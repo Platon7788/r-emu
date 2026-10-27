@@ -320,6 +320,13 @@ fn host_atom(key: &str, value: Option<&str>, test: bool) -> Result<bool, String>
         ("test", None) => test,
         ("windows", None) | ("debug_assertions", None) => true,
         ("unix", None) | ("miri", None) | ("doc", None) | ("doctest", None) => false,
+        // rdex's private x86 discovery validation build, declared in
+        // rdex/build.rs and set only by `RUSTFLAGS="--cfg rdex_x86_validation"`,
+        // which no gate step passes. Every rdex item behind it is written
+        // `any(test, rdex_x86_validation)`, so the gate's lib test build
+        // compiles and runs it; a bare `cfg(rdex_x86_validation)` would be
+        // false on every gate assignment and move PORTABILITY_ARMS.
+        ("rdex_x86_validation", None) => false,
         ("target_os", Some(v)) => v == "windows",
         ("target_arch", Some(v)) => v == "x86_64",
         ("target_pointer_width", Some(v)) => v == "64",

@@ -477,7 +477,7 @@ struct Engine<'a, 'c, 'p> {
     walk_geometry: Vec<(u32, u8)>,
     /// Independently proved seed rows, retained before proposal admission.
     root_count: usize,
-    #[cfg(rdex_x86_validation)]
+    #[cfg(any(test, rdex_x86_validation))]
     validation_residue: usize,
     /// Completed or locally cut walks, indexed by their root.
     bodies: BTreeMap<u32, Body>,
@@ -1967,7 +1967,7 @@ fn discover_with_work(
         walk_pending: Vec::new(),
         walk_geometry: Vec::new(),
         root_count: known.len(),
-        #[cfg(rdex_x86_validation)]
+        #[cfg(any(test, rdex_x86_validation))]
         validation_residue: 0,
         bodies: BTreeMap::new(),
         proposals: Vec::new(),
@@ -2147,7 +2147,7 @@ fn discover_with_work(
             let mut shadow = e.validation_enabled.then(|| e.fork(&mut shadow_budget));
             let clock = e.profile.clock();
             pending = e.judge();
-            #[cfg(rdex_x86_validation)]
+            #[cfg(any(test, rdex_x86_validation))]
             {
                 e.validation_residue += e.residue;
             }
@@ -2306,7 +2306,7 @@ fn discover_with_work(
         }
     }
     let usage = &mut out.usage;
-    #[cfg(rdex_x86_validation)]
+    #[cfg(any(test, rdex_x86_validation))]
     {
         usage.validation_call_viable = e
             .nodes

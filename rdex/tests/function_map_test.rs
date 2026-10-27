@@ -1758,3 +1758,41 @@ fn indexes_in_a_serialised_map_are_never_believed() {
     assert_eq!(tampered, map);
     assert_same_lookups(&map, &tampered, image.size_of_image());
 }
+
+// ===========================================================================
+// x86 discovery's serde legs, here because the gate runs this target with
+// `serde` on (moved from the lib's unit tests, which it runs without)
+// ===========================================================================
+
+#[cfg(feature = "serde")]
+#[test]
+fn old_shape_map_defaults_candidates_to_unproven() {
+    use rdex::function_map::{CandidateReason, FunctionMap};
+    // Literal old wire shape: neither a CandidateReason nor a fingerprint.
+    let old = r#"{"base":268435456,"is_64_bit":false,"functions":[],
+        "candidates":[{"start":4608,"evidence":[{"DirectCall":{"site":4096}}]}],
+        "data":[],"work":0,"diagnostics":{"entries":[]},"managed":null}"#;
+    let map: FunctionMap = serde_json::from_str(old).expect("pre-reason map loads");
+    assert_eq!(map.candidates()[0].reason, CandidateReason::Unproven);
+    assert_eq!(map.candidates()[0].start, 0x1200);
+    assert_eq!(
+        map,
+        serde_json::from_str::<FunctionMap>(&serde_json::to_string(&map).unwrap()).unwrap()
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn build_trace_is_not_a_serialized_or_fingerprinted_fact() {
+    use rdex::function_map::FunctionMap;
+    let mut fixture = Fixture::x86().section(Section::text(vec![0xC3; 0x10]));
+    fixture.entry_point = 0x1000;
+    let image = PeImage::load(&fixture.build()).expect("loads");
+    let map = FunctionMap::of(&image, None);
+    assert!(map.x86_discovery_trace().is_some());
+    let restored: FunctionMap =
+        serde_json::from_str(&serde_json::to_string(&map).unwrap()).unwrap();
+    assert!(restored.x86_discovery_trace().is_none());
+    assert_eq!(map, restored);
+    assert_eq!(map.fingerprint(), restored.fingerprint());
+}

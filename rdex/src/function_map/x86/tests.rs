@@ -427,22 +427,6 @@ fn every_evidence_and_seed_kind_has_an_explicit_tier() {
     );
 }
 
-#[cfg(feature = "serde")]
-#[test]
-fn old_shape_map_defaults_candidates_to_unproven() {
-    // Literal old wire shape: neither a CandidateReason nor a fingerprint.
-    let old = r#"{"base":268435456,"is_64_bit":false,"functions":[],
-        "candidates":[{"start":4608,"evidence":[{"DirectCall":{"site":4096}}]}],
-        "data":[],"work":0,"diagnostics":{"entries":[]},"managed":null}"#;
-    let map: FunctionMap = serde_json::from_str(old).expect("pre-reason map loads");
-    assert_eq!(map.candidates()[0].reason, Reason::Unproven);
-    assert_eq!(map.candidates()[0].start, 0x1200);
-    assert_eq!(
-        map,
-        serde_json::from_str::<FunctionMap>(&serde_json::to_string(&map).unwrap()).unwrap()
-    );
-}
-
 /// Lab: r5_cxx_* structural validators; every malformed table is atomic.
 #[test]
 fn funcinfo_checks_all_records_without_partial_results() {
@@ -1972,19 +1956,6 @@ fn exact_independent_budget_use_is_not_reported_as_a_cut() {
     assert!(work.instruction_cut.get());
     assert!(!work.relation_cut.get());
 }
-#[cfg(feature = "serde")]
-#[test]
-fn build_trace_is_not_a_serialized_or_fingerprinted_fact() {
-    let image = Fixture::new().image(true);
-    let map = FunctionMap::of(&image, None);
-    assert!(map.x86_discovery_trace().is_some());
-    let restored: FunctionMap =
-        serde_json::from_str(&serde_json::to_string(&map).unwrap()).unwrap();
-    assert!(restored.x86_discovery_trace().is_none());
-    assert_eq!(map, restored);
-    assert_eq!(map.fingerprint(), restored.fingerprint());
-}
-
 #[test]
 fn a_finished_walk_in_an_unfinished_round_is_not_a_settled_decision() {
     let mut f = Fixture::new();

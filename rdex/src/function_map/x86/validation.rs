@@ -304,7 +304,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             walk_pending: Vec::new(),
             walk_geometry: Vec::new(),
             root_count: self.root_count,
-            #[cfg(rdex_x86_validation)]
+            #[cfg(any(test, rdex_x86_validation))]
             validation_residue: self.validation_residue,
             bodies: self.bodies.clone(),
             proposals: self.proposals.clone(),
