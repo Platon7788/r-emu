@@ -1428,8 +1428,9 @@ fn x86_without_relocations_keeps_proposals_with_reasons() {
     assert_eq!(map.diagnostics().by_code("PE0376").len(), 1);
 }
 
-/// Task X86-RECALL C1 (V1): `without_x86_discovery` builds exactly FACTS
-/// 29's x86 map. The fixture and the expectations are FACTS 29's own test
+/// Task X86-RECALL C1 (V1): `without_x86_discovery` builds the same
+/// functions and candidates as FACTS 29's x86 map (the sets on real images:
+/// `x86_optout_sets.rs`). The fixture and the expectations are FACTS 29's own test
 /// (`x86_call_targets_are_candidates_never_starts`, at 2b477cdd), word for
 /// word; the reason is the one a FACTS 29 candidate deserializes with.
 #[test]

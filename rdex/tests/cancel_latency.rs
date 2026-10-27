@@ -3202,12 +3202,62 @@ fn every_function_map_file_that_ticks_is_a_checkpoint_source() {
         }
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = vec![
-        root.join("src/function_map.rs"),
-        root.join("src/pe_seh_x86.rs"),
-        root.join("src/loader_written.rs"),
-    ];
+    let mut files = vec![root.join("src/function_map.rs")];
     walk(&root.join("src/function_map"), &mut files);
+    // C1b part 3 (review finding 10): the readers x86 discovery calls are
+    // derived from its sources, not named here: the file of every `crate::`
+    // module (and submodule) its non-test files name. A ticking reader it
+    // starts to call is then checked like its own files.
+    let mut readers = std::collections::BTreeSet::new();
+    for path in &files {
+        let name = path.to_string_lossy().replace('\\', "/");
+        if !name.contains("src/function_map/x86")
+            || name.ends_with("tests.rs")
+            || name.contains("/tests/")
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let ident = |s: &str| -> String {
+            s.chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect()
+        };
+        for (at, _) in text.match_indices("crate::") {
+            let rest = &text[at + "crate::".len()..];
+            let paths: Vec<&str> = match rest.strip_prefix('{') {
+                Some(group) => group[..group.find('}').unwrap_or(group.len())]
+                    .split(',')
+                    .map(str::trim)
+                    .collect(),
+                None => vec![rest],
+            };
+            for path in paths {
+                let module = ident(path);
+                let inner = path
+                    .get(module.len()..)
+                    .and_then(|s| s.strip_prefix("::"))
+                    .map(ident)
+                    .unwrap_or_default();
+                for file in [
+                    format!("src/{module}.rs"),
+                    format!("src/{module}/mod.rs"),
+                    format!("src/{module}/{inner}.rs"),
+                ] {
+                    if !module.is_empty() && root.join(&file).is_file() {
+                        readers.insert(file);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        readers.contains("src/pe_seh_x86.rs") && readers.contains("src/loader_written.rs"),
+        "the readers x86 discovery calls were not found: {readers:?}"
+    );
+    files.extend(readers.iter().map(|file| root.join(file)));
+    files.sort();
+    files.dedup();
     let mut missing = Vec::new();
     let mut ticking = 0;
     for path in files {

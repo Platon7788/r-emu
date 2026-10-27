@@ -1366,8 +1366,10 @@ impl FunctionMapOptions {
         self.x86_trace
     }
 
-    /// Build the map of a PE32 image without x86 discovery: exactly what
-    /// FACTS 29 built. No direct-call target becomes a start; each is
+    /// Build the map of a PE32 image without x86 discovery: the same
+    /// functions and candidates as FACTS 29 (its fingerprint follows this
+    /// version's DOMAIN, and each candidate's `reason` is new). No
+    /// direct-call target becomes a start; each is
     /// offered as a [`Candidate`] (reason [`CandidateReason::Unproven`],
     /// evidence [`Evidence::DirectCall`]) from the straight-line descent,
     /// and none of the PE0370–PE0376 diagnostics is made. Discovery is on
