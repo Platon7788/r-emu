@@ -28,15 +28,19 @@ impl Offsets {
         debug_assert!(im < 16 && ims < 16 && dis < 16 && diss < 16);
         Self((im | ims << 4 | dis << 8 | diss << 12) as u16)
     }
+    #[inline]
     pub fn immediate_offset(self) -> usize {
         usize::from(self.0 & 15)
     }
+    #[inline]
     pub fn immediate_size(self) -> usize {
         usize::from(self.0 >> 4 & 15)
     }
+    #[inline]
     pub fn displacement_offset(self) -> usize {
         usize::from(self.0 >> 8 & 15)
     }
+    #[inline]
     pub fn displacement_size(self) -> usize {
         usize::from(self.0 >> 12)
     }
@@ -210,31 +214,43 @@ impl Facts {
             memo: 0,
         }
     }
+    // C1c: the accessors are `#[inline]`: they are read on every visit from
+    // other modules, whose codegen units a change elsewhere can separate
+    // from this one's (measured: the walk then runs 0.5 s slower on
+    // chrome.dll x86).
+    #[inline]
     fn flag(self, n: usize) -> bool {
         self.flags & (1 << n) != 0
     }
+    #[inline]
     pub fn result(self) -> Option<(Self, Offsets)> {
         (self.len != 0).then_some((self, self.offsets))
     }
+    #[inline]
     pub fn len(self) -> usize {
         self.len as usize
     }
+    #[inline]
     pub fn flow_control(self) -> FlowControl {
         self.flow
     }
     /// A near branch's target RVA, when the target lies above the base and
     /// fits 32 bits.
+    #[inline]
     pub fn near(self) -> Option<u32> {
         self.flag(NEAR).then_some(self.near)
     }
     /// The memory displacement as an RVA, under the same rule.
+    #[inline]
     pub fn memory_rva(self) -> Option<u32> {
         self.flag(MEMORY).then_some(self.memory)
     }
     /// An `FS:[0]` operand: FS segment and a zero 64-bit displacement.
+    #[inline]
     pub fn fs_zero(self) -> bool {
         self.flag(FS_ZERO)
     }
+    #[inline]
     pub fn op0_kind(self) -> OpKind {
         if self.flag(0) {
             OpKind::NearBranch32
@@ -244,6 +260,7 @@ impl Facts {
             OpKind::Register
         }
     }
+    #[inline]
     pub fn mnemonic(self) -> Mnemonic {
         if self.flag(2) {
             Mnemonic::Jmp
@@ -257,6 +274,7 @@ impl Facts {
             Mnemonic::INVALID
         }
     }
+    #[inline]
     pub fn op0_register(self) -> Register {
         if self.flag(7) {
             Register::EAX
@@ -264,6 +282,7 @@ impl Facts {
             Register::None
         }
     }
+    #[inline]
     pub fn memory_base(self) -> Register {
         if self.flag(8) {
             Register::None
@@ -271,6 +290,7 @@ impl Facts {
             Register::EAX
         }
     }
+    #[inline]
     pub fn memory_index(self) -> Register {
         if self.flag(9) {
             Register::None
@@ -278,6 +298,7 @@ impl Facts {
             Register::EAX
         }
     }
+    #[inline]
     pub fn memory_index_scale(self) -> u32 {
         if self.flag(10) { 4 } else { 1 }
     }
@@ -739,6 +760,7 @@ impl Page {
         }
     }
     /// The entry of `slot`, when it has one.
+    #[inline]
     fn id(&self, slot: u32) -> Option<usize> {
         let byte = self.map[slot as usize];
         let place = if byte != 0 {
@@ -810,15 +832,19 @@ fn bit(words: &[u64; 4], n: u32) -> bool {
     words[(n / 64) as usize] & (1 << (n % 64)) != 0
 }
 impl Decoded {
+    #[inline]
     fn entry(&self, id: usize) -> &Entry {
         &self.chunks[id / CHUNK][id % CHUNK]
     }
+    #[inline]
     fn entry_mut(&mut self, id: usize) -> &mut Entry {
         &mut self.chunks[id / CHUNK][id % CHUNK]
     }
+    #[inline]
     pub fn flags(&self, id: usize) -> u8 {
         self.entry(id).facts.verdict
     }
+    #[inline]
     pub fn set_flags(&mut self, id: usize, bits: u8) {
         self.entry_mut(id).facts.verdict |= bits;
     }
@@ -826,6 +852,7 @@ impl Decoded {
     /// generation `generation`. The hint page's bits answer when it is the
     /// page of `at` (`id(at)` was the last lookup); any other page asks the
     /// intervals themselves.
+    #[inline]
     pub fn data_at(&mut self, at: u32, data: &[(u32, u32)], generation: u32) -> bool {
         let Some(page) = self.pages.get_mut(self.hint).filter(|p| p.page == at >> 8) else {
             return super::data(data, at);
@@ -875,9 +902,11 @@ impl Decoded {
         self.round += 1;
         self.node_memo.clear();
     }
+    #[inline]
     pub fn memo(&self, id: usize) -> bool {
         u16::from(self.entry(id).facts.memo) == self.round
     }
+    #[inline]
     pub fn set_memo(&mut self, id: usize) {
         // The round is at most MAX_X86_PROMOTION_ROUNDS (asserted at `Facts`).
         let round = self.round as u8;
@@ -917,6 +946,7 @@ impl Decoded {
         self.entries
     }
     /// Point the hint at the page of `at` when it exists; never creates one.
+    #[inline]
     fn hint_page(&mut self, at: u32) -> Option<&mut Page> {
         let page = at >> 8;
         if self.pages.get(self.hint).is_none_or(|p| p.page != page) {
@@ -927,6 +957,7 @@ impl Decoded {
         Some(&mut self.pages[self.hint])
     }
     /// The entry of `at` when one exists; never creates a page or entry.
+    #[inline]
     pub fn find(&mut self, at: u32) -> Option<usize> {
         self.hint_page(at)?.id(at & 255)
     }
@@ -1198,6 +1229,7 @@ impl Decoded {
         Some(self.pages[self.hint].insert(slot, block))
     }
     /// The cached facts of entry `id`, once decoded.
+    #[inline]
     pub fn known(&self, id: usize) -> Option<Facts> {
         let facts = self.entry(id).facts;
         (facts.len != u8::MAX).then_some(facts)
@@ -1211,6 +1243,7 @@ impl Decoded {
     }
     /// Store the decode facts of entry `id`, keeping its verdict bits and
     /// its memo stamp.
+    #[inline]
     pub fn store(&mut self, id: usize, facts: Facts) {
         let entry = &mut self.entry_mut(id).facts;
         *entry = Facts {
@@ -1295,12 +1328,14 @@ impl Decoded {
     }
     /// The geometry row of `at` in the current walk, which visited it (its
     /// page is the hint), `u32::MAX` when it has none.
+    #[inline]
     pub fn geometry(&mut self, at: u32) -> u32 {
         let row = self
             .walk_slot(at, |_, _| false)
             .map_or(0, |state| *state >> 16);
         if row == 0 { u32::MAX } else { row as u32 - 1 }
     }
+    #[inline]
     pub fn set_geometry(&mut self, at: u32, position: usize) {
         // Unreachable: a walk's geometry holds one row per fresh instruction,
         // pushed only past the fresh-byte guard: fewer than 2^20 rows.
