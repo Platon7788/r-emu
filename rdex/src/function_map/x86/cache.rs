@@ -19,31 +19,36 @@ impl Hasher for RvaHasher {
     }
 }
 pub(super) type AddressMap<T> = HashMap<u32, T, BuildHasherDefault<RvaHasher>>;
+/// Immediate and displacement offsets and sizes, a nibble each: an offset
+/// lies inside a 15-byte instruction and a size is 0, 1, 2, 4 or 8.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(super) struct Offsets {
-    im: u8,
-    ims: u8,
-    dis: u8,
-    diss: u8,
-}
+pub(super) struct Offsets(u16);
 impl Offsets {
+    pub fn new(im: usize, ims: usize, dis: usize, diss: usize) -> Self {
+        debug_assert!(im < 16 && ims < 16 && dis < 16 && diss < 16);
+        Self((im | ims << 4 | dis << 8 | diss << 12) as u16)
+    }
     pub fn immediate_offset(self) -> usize {
-        self.im as usize
+        usize::from(self.0 & 15)
     }
     pub fn immediate_size(self) -> usize {
-        self.ims as usize
+        usize::from(self.0 >> 4 & 15)
     }
     pub fn displacement_offset(self) -> usize {
-        self.dis as usize
+        usize::from(self.0 >> 8 & 15)
     }
     pub fn displacement_size(self) -> usize {
-        self.diss as usize
+        usize::from(self.0 >> 12)
     }
 }
 /// The consumed decode facts. Addresses are kept as the image-relative values
 /// every reader computes from them (`checked_sub(base)` then `u32`), with a
 /// validity bit, rather than as 64-bit virtual addresses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `verdict` is not a decode fact: it carries the decode cache's immutable
+/// per-address verdict bits in the entry's spare byte, so one 16-byte entry
+/// answers a visit. Equality compares the decode facts only.
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Facts {
     near: u32,
     memory: u32,
@@ -51,7 +56,28 @@ pub(super) struct Facts {
     len: u8,
     flow: FlowControl,
     offsets: Offsets,
+    verdict: u8,
 }
+impl PartialEq for Facts {
+    fn eq(&self, other: &Self) -> bool {
+        (
+            self.near,
+            self.memory,
+            self.flags,
+            self.len,
+            self.flow,
+            self.offsets,
+        ) == (
+            other.near,
+            other.memory,
+            other.flags,
+            other.len,
+            other.flow,
+            other.offsets,
+        )
+    }
+}
+impl Eq for Facts {}
 const NEAR: usize = 11;
 const MEMORY: usize = 12;
 const FS_ZERO: usize = 13;
@@ -64,6 +90,7 @@ impl Facts {
             len: 0,
             flow: FlowControl::Next,
             offsets: Offsets::default(),
+            verdict: 0,
         }
     }
     pub fn from_raw(i: Instruction, o: ConstantOffsets, base: u64) -> Self {
@@ -99,12 +126,13 @@ impl Facts {
             flags,
             len: i.len() as u8,
             flow: i.flow_control(),
-            offsets: Offsets {
-                im: o.immediate_offset() as u8,
-                ims: o.immediate_size() as u8,
-                dis: o.displacement_offset() as u8,
-                diss: o.displacement_size() as u8,
-            },
+            offsets: Offsets::new(
+                o.immediate_offset(),
+                o.immediate_size(),
+                o.displacement_offset(),
+                o.displacement_size(),
+            ),
+            verdict: 0,
         }
     }
     fn flag(self, n: usize) -> bool {
@@ -302,10 +330,10 @@ const FIRST_CHUNK: usize = 1 << 10;
 /// pages and entries come from observed RVAs, never declared image/section
 /// counts.
 ///
-/// An entry is its 16 bytes of facts (asserted). Beside it, per entry id:
-/// one byte of immutable verdict bits (table root, R9, anchor, linked) and
-/// one bit of the round memo. Per-walk visit state lives in `Walked`, not
-/// here. The entry count is bounded by the distinct addresses decoded or
+/// An entry is 16 bytes (asserted): its facts and, in their spare byte, the
+/// immutable verdict bits (table root, R9, anchor, linked). Beside it, one
+/// bit of the round memo per entry id. Per-walk visit state lives in
+/// `Walked`, not here. The entry count is bounded by the distinct addresses decoded or
 /// visited, which the shared decode allowance and the instruction-work
 /// bound already bound.
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
@@ -316,8 +344,6 @@ pub(super) struct Decoded {
     previous: usize,
     chunks: Vec<Vec<Facts>>,
     len: usize,
-    /// Immutable verdict bits, one byte per entry id.
-    flags: Vec<u8>,
     /// The round memo: bit `id` is set iff entry `id` was charged in this
     /// round. A new round clears it: one bit per entry, so at most an eighth
     /// of a byte per entry is written per round.
@@ -349,7 +375,6 @@ impl Default for Decoded {
             previous: 0,
             chunks: Vec::new(),
             len: 0,
-            flags: Vec::new(),
             memo: Vec::new(),
             links: AddressMap::default(),
             node_memo: Vec::new(),
@@ -381,10 +406,10 @@ impl Decoded {
         &mut self.chunks[id / CHUNK][id % CHUNK]
     }
     pub fn flags(&self, id: usize) -> u8 {
-        self.flags[id]
+        self.entry(id).verdict
     }
     pub fn set_flags(&mut self, id: usize, bits: u8) {
-        self.flags[id] |= bits;
+        self.entry_mut(id).verdict |= bits;
     }
     /// Whether `at` lies in the published data intervals `data` of
     /// generation `generation`. The hint page's bits answer when it is the
@@ -450,7 +475,7 @@ impl Decoded {
             self.memo.resize(self.len.div_ceil(64), 0);
         }
         self.memo[id / 64] |= 1 << (id % 64);
-        if self.flags[id] & LINKED != 0 {
+        if self.flags(id) & LINKED != 0 {
             let node = self.links[&(id as u32)];
             self.node_memo.push(node);
         }
@@ -519,7 +544,6 @@ impl Decoded {
             self.chunks.push(Vec::with_capacity(CHUNK));
         }
         self.chunks[id / CHUNK].push(unknown);
-        self.flags.push(0);
         self.len += 1;
         self.pages[self.hint].ids[slot] =
             u32::try_from(id + 1).expect("instruction/candidate bounded cache");
@@ -530,8 +554,13 @@ impl Decoded {
         let facts = *self.entry(id);
         (facts.len != u8::MAX).then_some(facts)
     }
+    /// Store the decode facts of entry `id`, keeping its verdict bits.
     pub fn store(&mut self, id: usize, facts: Facts) {
-        *self.entry_mut(id) = facts;
+        let entry = self.entry_mut(id);
+        *entry = Facts {
+            verdict: entry.verdict,
+            ..facts
+        };
     }
 }
 
@@ -560,7 +589,11 @@ const WALKED_RETAINED: usize = 1 << 16;
 impl Walked {
     /// Start a walk: every slot of an earlier walk is stale.
     pub fn begin(&mut self) {
-        if self.slots.len() > WALKED_RETAINED {
+        // Most walks visit a hundred addresses or so: a table left large by
+        // one long walk would spread every later probe over its whole size.
+        if self.slots.len() > WALKED_RETAINED
+            || (self.slots.len() > 256 && self.len * 8 < self.slots.len())
+        {
             self.slots = Vec::new();
         }
         self.len = 0;
@@ -575,7 +608,9 @@ impl Walked {
     }
     fn find(&self, id: u32) -> usize {
         let mask = self.slots.len() - 1;
-        let mut at = (id.wrapping_mul(0x9e37_79b1) >> 7) as usize & mask;
+        // Fibonacci hashing: the product's top bits index the table.
+        let bits = mask.count_ones();
+        let mut at = (id.wrapping_mul(0x9e37_79b1) >> (32 - bits)) as usize & mask;
         loop {
             let slot = &self.slots[at];
             if slot.stamp != self.stamp || slot.id == id {
