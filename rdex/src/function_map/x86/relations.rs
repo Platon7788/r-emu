@@ -1,7 +1,7 @@
 //! Implicit containment graph. Range edges and shared instruction groups keep
 //! storage linear in owner geometry and instruction visits, even on nop slides.
 use super::bodies::BodyRef;
-use super::levels::{self, Chains, Spans};
+use super::levels::{self, Chains, Pool, Slice, Spans};
 use super::*;
 
 /// Where the index reads walked bodies from, by start address.
@@ -84,20 +84,24 @@ impl Graph for BTreeMap<u32, BTreeSet<u32>> {
         (counts, edges)
     }
 }
+/// An owner's geometry: its arrays are slices of the index's pools (C1c
+/// lever 3), not blocks of their own.
 struct Owner {
-    inside: Vec<(u32, u32)>,
-    ranges: Vec<(u32, u32)>,
-    strong: Instructions,
+    /// Its inside runs and its ranges, in `runs`.
+    inside: Slice,
+    ranges: Slice,
+    /// Its strong instructions' starts, in `starts`, and their lengths at
+    /// the same place of `lens`.
+    strong: Slice,
     /// Other owners' strong starts inside this owner's strong instructions,
     /// with their decode entry ids.
     conflicts: BTreeMap<u32, u32>,
 }
 // The index's weights (C1b part 2; the rules are in `x86.rs`).
 /// An owner's record in `owners`: the tree's first element, or a further
-/// one; and the headers of its four blocks (inside runs, ranges, strong
-/// starts and lengths), whose contents are charged per element.
-const OWNER_FIRST: u64 = btree_first(4, std::mem::size_of::<Owner>()) + 4 * SMALL_BLOCK_HEADER;
-const OWNER_MORE: u64 = btree_more(4, std::mem::size_of::<Owner>()) + 4 * SMALL_BLOCK_HEADER;
+/// one. Its arrays are counted with the pools, by capacity.
+const OWNER_FIRST: u64 = btree_first(4, std::mem::size_of::<Owner>());
+const OWNER_MORE: u64 = btree_more(4, std::mem::size_of::<Owner>());
 /// A conflict in its owner's `BTreeMap<u32, u32>`: the map's first, or a
 /// further one.
 const CONFLICT_FIRST: u64 = btree_first(4, 4);
@@ -125,10 +129,16 @@ struct Charge {
     rows: u64,
     /// This sync's staging lists, by capacity; zero between syncs.
     staged: u64,
+    /// The owners' pools, by capacity, and while one's first block grows,
+    /// its old block too (C1c lever 3).
+    pools: u64,
+    /// The reused per-owner run buffers, by capacity (C1c part 3): kept
+    /// across syncs and rebuilds, freed with the index.
+    scratch: u64,
 }
 impl Charge {
     fn total(&self) -> u64 {
-        self.heads + self.rows + self.staged
+        self.heads + self.rows + self.staged + self.pools + self.scratch
     }
     /// Become `next` when the ceiling admits it (a release always is).
     fn set(&mut self, work: &Work, next: Charge) -> bool {
@@ -156,6 +166,24 @@ impl Charge {
     /// it doubles, or grows to fit them, only once the ceiling admits its
     /// old and new blocks together, then counts the new one alone.
     fn stage_room<T>(&mut self, work: &Work, list: &mut Vec<T>, n: usize) -> bool {
+        self.list_room(work, list, n, |charge| &mut charge.staged)
+    }
+    /// Room for `n` more runs in a reused per-owner buffer (C1c part 3), as
+    /// `stage_room` makes it, counted in `scratch`.
+    fn scratch_room<T>(&mut self, work: &Work, list: &mut Vec<T>, n: usize) -> bool {
+        self.list_room(work, list, n, |charge| &mut charge.scratch)
+    }
+    /// Room for `n` more elements in `list`, counted in the term `term`
+    /// names: the list doubles, or grows to fit them, only once the
+    /// ceiling admits its old and new blocks together, then counts the new
+    /// one alone.
+    fn list_room<T>(
+        &mut self,
+        work: &Work,
+        list: &mut Vec<T>,
+        n: usize,
+        term: impl Fn(&mut Charge) -> &mut u64,
+    ) -> bool {
         if list.capacity() - list.len() >= n {
             return true;
         }
@@ -167,22 +195,54 @@ impl Charge {
         };
         let capacity = (list.capacity() * 2).max(list.len() + n).max(4);
         let new = heap_block(capacity * size);
+        let mut during = *self;
+        *term(&mut during) += new;
+        if !self.set(work, during) {
+            return false;
+        }
+        list.reserve_exact(capacity - list.len());
+        let mut after = *self;
+        *term(&mut after) -= old;
+        self.set(work, after)
+    }
+    /// Room for `n` more items in `pool` (C1c lever 3): a new block, or
+    /// the first block doubled in place, held with its old block while it
+    /// is copied, only once the ceiling admits it.
+    fn pool_room<T: Copy>(&mut self, work: &Work, pool: &mut Pool<T>, n: usize) -> bool {
+        let Some((capacity, in_place)) = pool.growth(n) else {
+            return true;
+        };
+        let size = std::mem::size_of::<T>();
+        let new = heap_block(capacity * size);
+        let old = if in_place {
+            heap_block(pool.last_capacity() * size)
+        } else {
+            0
+        };
         let during = Charge {
-            staged: self.staged + new,
+            pools: self.pools + new,
             ..*self
         };
         if !self.set(work, during) {
             return false;
         }
-        list.reserve_exact(capacity - list.len());
+        pool.grow(n);
         self.set(
             work,
             Charge {
-                staged: self.staged - old,
+                pools: self.pools - old,
                 ..*self
             },
         )
     }
+}
+/// What a pool holds, from its blocks' capacities: each a heap block.
+#[cfg(test)]
+fn pool_bytes<T: Copy>(pool: &Pool<T>) -> u64 {
+    pool.capacities()
+        .into_iter()
+        .map(|capacity| heap_block(capacity * std::mem::size_of::<T>()))
+        .sum()
 }
 /// Indexes are owned; only checkpoint and independent work counters are shared.
 /// `chains` holds, per decode entry, the owners with a strong instruction
@@ -206,8 +266,15 @@ pub(super) struct Relations<'c, 'p> {
     charge: Charge,
     /// Full geometry rebuilds forced by a changed non-call node, cumulative.
     rebuilds: usize,
-    /// Reused per-owner run buffers (owned runs; strong runs, then spans).
-    scratch: [Vec<(u32, u32)>; 2],
+    /// Reused per-owner run buffers (owned runs; strong runs, then spans;
+    /// inside runs), counted in `Charge::scratch` (C1c part 3).
+    scratch: [Vec<(u32, u32)>; 3],
+    /// The owners' arrays (C1c lever 3): inside runs and ranges in `runs`,
+    /// strong starts in `starts` and their lengths at the same places in
+    /// `lens`.
+    runs: Pool<(u32, u32)>,
+    starts: Pool<u32>,
+    lens: Pool<u8>,
     nodes: BTreeSet<u32>,
     active: BTreeSet<u32>,
     non_calls: BTreeSet<u32>,
@@ -290,7 +357,10 @@ impl<'c, 'p> Relations<'c, 'p> {
             stored_entries: 0,
             charge: Charge::default(),
             rebuilds: 0,
-            scratch: [Vec::new(), Vec::new()],
+            scratch: [Vec::new(), Vec::new(), Vec::new()],
+            runs: Pool::default(),
+            starts: Pool::default(),
+            lens: Pool::default(),
             nodes: BTreeSet::new(),
             active: BTreeSet::new(),
             non_calls: BTreeSet::new(),
@@ -406,8 +476,13 @@ impl<'c, 'p> Relations<'c, 'p> {
             }
             ids.clear_strong();
             self.stored_entries = 0;
-            // C1 part 2: the relation term is the rebuilt index's alone.
-            self.charge.set(&self.work, Charge::default());
+            // C1 part 2: the relation term is the rebuilt index's alone, and
+            // the reused buffers, which the rebuild keeps (C1c part 3).
+            let kept = Charge {
+                scratch: self.charge.scratch,
+                ..Charge::default()
+            };
+            self.charge.set(&self.work, kept);
             self.rebuilds += 1;
             candidates = bodies.starts();
             candidates.retain(|at| self.active.contains(at));
@@ -441,10 +516,18 @@ impl<'c, 'p> Relations<'c, 'p> {
                 body.self_bad.is_none() || node(owner).is_some_and(|n| n.table),
                 "an indexed discovery with a self conflict at {owner:#x}"
             );
-            // Reused scratch runs: no temporary allocation per owner.
-            let [mut owned, mut strong] = std::mem::take(&mut self.scratch);
+            // Reused scratch runs: no temporary allocation per owner, and
+            // each grown only within the ceiling (C1c part 3).
+            let [mut owned, mut strong, mut inside] = std::mem::take(&mut self.scratch);
             owned.clear();
             strong.clear();
+            inside.clear();
+            let runs = body.owners.len();
+            if !self.charge.scratch_room(&self.work, &mut owned, runs)
+                || !self.charge.scratch_room(&self.work, &mut strong, runs)
+            {
+                return;
+            }
             for run in body.owners {
                 if stride.tick() || !self.work.relation() {
                     return;
@@ -458,8 +541,14 @@ impl<'c, 'p> Relations<'c, 'p> {
             }
             merge_in_place(&mut owned);
             merge_in_place(&mut strong);
+            // The intersection has at most a run per run of either side.
+            if !self
+                .charge
+                .scratch_room(&self.work, &mut inside, owned.len() + strong.len())
+            {
+                return;
+            }
             let (mut a, mut b) = (0, 0);
-            let mut inside = Vec::new();
             while a < owned.len() && b < strong.len() {
                 if stride.tick() || !self.work.relation() {
                     return;
@@ -485,48 +574,57 @@ impl<'c, 'p> Relations<'c, 'p> {
                         return;
                     }
                     if body.entry(at, 0x20) {
+                        if !self.charge.scratch_room(&self.work, &mut inside, 1) {
+                            return;
+                        }
                         inside.push((at, at.saturating_add(1)));
                     }
                 }
             }
             merge_in_place(&mut inside);
-            // `strong` is free again: it collects the spans before merging.
-            let mut spans = strong;
-            spans.clear();
-            spans.extend_from_slice(&inside);
-            let count = body.strong().count();
             // The rows this owner links: its strong instructions (a test
             // fixture's own strong subset may hold a weak one).
             let linked = body
                 .strong()
                 .filter(|&(_, flags)| flags & 0x10 != 0)
                 .count();
-            // C1 part 2: the owner's record, before anything of it is made
-            // (C1b part 2: with its inside runs, already made in a block of
-            // their capacity, and its strong copy, made next). C1c part 1:
-            // its chain rows and their room in the staging lists too, in one
-            // charge per owner, so a bound that binds cuts before the owner
-            // rather than inside it.
+            // `strong` is free again: it collects the spans before merging,
+            // the inside runs and one per strong instruction.
+            let mut spans = strong;
+            spans.clear();
+            if !self
+                .charge
+                .scratch_room(&self.work, &mut spans, inside.len() + linked)
+            {
+                return;
+            }
+            spans.extend_from_slice(&inside);
+            // C1 part 2: the owner's record, before anything of it is made.
+            // C1c part 1: its chain rows and their room in the staging lists
+            // too, in one charge per owner, so a bound that binds cuts before
+            // the owner rather than inside it. C1c lever 3: its inside runs
+            // and strong copy go to the pools, whose room is made first.
             let record = if self.owners.is_empty() {
                 OWNER_FIRST
             } else {
                 OWNER_MORE
             };
-            let more = record
-                + inside.capacity() as u64 * INSIDE_RUN_BYTES
-                + count as u64 * STRONG_COPY_BYTES
-                + linked as u64 * CHAIN_BYTES;
+            let more = record + linked as u64 * CHAIN_BYTES;
             if (linked != 0 && !self.work.entry(self.stored_entries + linked - 1))
                 || !self.charge.rows(&self.work, more)
                 || !self.charge.stage_room(&self.work, &mut new_rows, linked)
                 || !self.charge.stage_room(&self.work, &mut new_starts, linked)
+                || !self
+                    .charge
+                    .pool_room(&self.work, &mut self.runs, inside.len())
+                || !self.charge.pool_room(&self.work, &mut self.starts, linked)
+                || !self.charge.pool_room(&self.work, &mut self.lens, linked)
             {
                 return;
             }
-            let mut instructions = Instructions {
-                starts: Vec::with_capacity(count),
-                flags: Vec::with_capacity(count),
-            };
+            let inside_slice = self.runs.push(&inside);
+            let strong_start = self.starts.open();
+            debug_assert_eq!(strong_start, self.lens.open());
             for (at, flags) in body.strong() {
                 if stride.tick() || !self.work.relation() {
                     return;
@@ -535,8 +633,8 @@ impl<'c, 'p> Relations<'c, 'p> {
                     continue;
                 }
                 let len = flags & 15;
-                instructions.starts.push(at);
-                instructions.flags.push(len);
+                self.starts.push_item(at);
+                self.lens.push_item(len);
                 // Linked at once: the joins below read every row of this
                 // round, and a start no owner held before is a new start.
                 let Some((id, fresh)) = self
@@ -555,14 +653,18 @@ impl<'c, 'p> Relations<'c, 'p> {
                     spans.push((at + 1, at.saturating_add(u32::from(len))));
                 }
             }
+            let strong = self.starts.close(strong_start);
+            debug_assert_eq!(strong, self.lens.close(strong_start));
             merge_in_place(&mut spans);
             // Each span is counted before its copy is made (C1b part 2), all
-            // of an owner's in one charge (C1c part 1).
+            // of an owner's in one charge (C1c part 1), its range copy in the
+            // pool (C1c lever 3).
             let n = spans.len();
             if n != 0
                 && (!self.work.entry(self.stored_entries + n - 1)
                     || !self.charge.rows(&self.work, n as u64 * SPAN_BYTES)
-                    || !self.charge.stage_room(&self.work, &mut added_ranges, n))
+                    || !self.charge.stage_room(&self.work, &mut added_ranges, n)
+                    || !self.charge.pool_room(&self.work, &mut self.runs, n))
             {
                 return;
             }
@@ -573,14 +675,14 @@ impl<'c, 'p> Relations<'c, 'p> {
                 added_ranges.push((lo, hi, owner));
                 self.stored_entries += 1;
             }
-            let ranges = spans.clone();
-            self.scratch = [owned, spans];
+            let ranges = self.runs.push(&spans);
+            self.scratch = [owned, spans, inside];
             self.owners.insert(
                 owner,
                 Owner {
-                    inside,
+                    inside: inside_slice,
                     ranges,
-                    strong: instructions,
+                    strong,
                     conflicts: BTreeMap::new(),
                 },
             );
@@ -741,6 +843,10 @@ impl<'c, 'p> Relations<'c, 'p> {
     /// False when cancelled: the rest goes to the reaper, as a cancelled
     /// call's work does, and the sync stops.
     fn free_index(&mut self, stride: &mut Stride<'_, '_>) -> bool {
+        // The pools are a few large blocks: freed at once (C1c lever 3).
+        drop(std::mem::take(&mut self.runs));
+        drop(std::mem::take(&mut self.starts));
+        drop(std::mem::take(&mut self.lens));
         let mut owners = std::mem::take(&mut self.owners).into_iter();
         for _ in owners.by_ref() {
             if stride.tick() {
@@ -792,20 +898,24 @@ impl<'c, 'p> Relations<'c, 'p> {
             return None;
         }
         let geometry = self.owners.get(&owner)?;
-        let i = geometry.strong.starts.partition_point(|&at| at < target);
+        let (starts, lens) = (
+            self.starts.get(geometry.strong),
+            self.lens.get(geometry.strong),
+        );
+        let i = starts.partition_point(|&at| at < target);
         for n in (0..i).rev() {
             if !self.work.relation() {
                 return None;
             }
-            let at = geometry.strong.starts[n];
+            let at = starts[n];
             if target - at >= 15 {
                 break;
             }
-            if target < at + u32::from(geometry.strong.flags[n]) {
+            if target < at + u32::from(lens[n]) {
                 return Some(Reason::Overlap { instruction: at });
             }
         }
-        if data(&geometry.inside, target) {
+        if data(self.runs.get(geometry.inside), target) {
             return Some(Reason::InsideBody { owner });
         }
         // The chain at `bad` holds exactly the indexed owners with a strong
@@ -813,7 +923,7 @@ impl<'c, 'p> Relations<'c, 'p> {
         // strong starts hold `bad`: one search per conflict, one unit each,
         // however many owners share that start. A conflict costs one unit and
         // its search one more, as one chain step did.
-        let starts = self.owners.get(&target).map(|t| &t.strong.starts);
+        let starts = self.owners.get(&target).map(|t| self.starts.get(t.strong));
         for &bad in geometry.conflicts.keys() {
             if !self.work.relation() {
                 return None;
@@ -872,7 +982,7 @@ impl Graph for Relations<'_, '_> {
                 break;
             }
             let mut any = false;
-            for &(lo, hi) in &geometry.ranges {
+            for &(lo, hi) in self.runs.get(geometry.ranges) {
                 if stride.tick() || !self.work.relation() {
                     return result;
                 }
@@ -896,7 +1006,7 @@ impl Graph for Relations<'_, '_> {
         if self.active.contains(&owner)
             && let Some(geometry) = self.owners.get(&owner)
         {
-            for &(lo, hi) in &geometry.ranges {
+            for &(lo, hi) in self.runs.get(geometry.ranges) {
                 if stride.tick() || !self.work.relation() {
                     break;
                 }
@@ -929,7 +1039,7 @@ impl Graph for Relations<'_, '_> {
             true
         });
         if let Some(geometry) = self.owners.get(&target) {
-            for bad in &geometry.strong.starts {
+            for bad in self.starts.get(geometry.strong) {
                 if stride.tick() || !self.work.relation() {
                     break;
                 }
@@ -983,7 +1093,8 @@ impl Graph for Relations<'_, '_> {
             if !self.active.contains(&owner) {
                 continue;
             }
-            for &(lo, hi) in &geometry.ranges {
+            let ranges = self.runs.get(geometry.ranges);
+            for &(lo, hi) in ranges {
                 if stride.tick() || !self.work.relation() {
                     return (BTreeMap::new(), 0);
                 }
@@ -993,7 +1104,7 @@ impl Graph for Relations<'_, '_> {
                 delta[b] -= 1;
             }
             if let Ok(i) = ids.binary_search(&owner)
-                && data(&geometry.ranges, owner)
+                && data(ranges, owner)
             {
                 delta[i] -= 1;
                 delta[i + 1] += 1;
@@ -1004,7 +1115,7 @@ impl Graph for Relations<'_, '_> {
                 if stride.tick() || !self.work.relation() {
                     return (BTreeMap::new(), 0);
                 }
-                if !data(&geometry.ranges, target)
+                if !data(ranges, target)
                     && let Ok(i) = ids.binary_search(&target)
                 {
                     delta[i] += 1;
@@ -1467,26 +1578,77 @@ mod tests {
             size_of::<BTreeSet<u32>>(),
         );
         covers("a back set", set, BACK_OWNER_MORE, 4, 0);
-        // An owner's record: its tree element, and the headers of its four
-        // blocks (16 bytes each at least).
-        let headers = 4 * SMALL_BLOCK_HEADER;
-        const { assert!(SMALL_BLOCK_HEADER >= 16) };
-        covers(
-            "owners",
-            OWNER_FIRST - headers,
-            OWNER_MORE - headers,
-            4,
-            size_of::<Owner>(),
-        );
-        // The per-element contents: a strong start and length, an inside
-        // run, a span's range copy, each with an eighth for its block.
+        // An owner's record: its tree element; its arrays are in the pools
+        // (C1c lever 3).
+        covers("owners", OWNER_FIRST, OWNER_MORE, 4, size_of::<Owner>());
         // A span: two levels' worth of `(lo, hi, owner)` and a prefix
-        // maximum while a merge runs, and its range copy.
+        // maximum while a merge runs.
         const {
-            assert!(STRONG_COPY_BYTES * 8 >= (4 + 1) * 9);
-            assert!(INSIDE_RUN_BYTES * 8 >= 8 * 9);
-            assert!(SPAN_BYTES >= 2 * (12 + 4) + 9);
+            assert!(SPAN_BYTES >= 2 * (12 + 4));
             assert!(CHAIN_BYTES == size_of::<(u32, u32)>() as u64);
         }
+    }
+    /// C1c lever 3 and part 3: the index's pools and reused buffers are
+    /// counted by their own capacities, and an owner's arrays read back as
+    /// they were stored, across pool blocks.
+    #[test]
+    fn the_pools_and_buffers_are_counted_and_read_back() {
+        let checkpoint = Checkpoint::never();
+        let work = Rc::new(Work::new());
+        let mut nodes = BTreeMap::new();
+        let mut bodies = BTreeMap::new();
+        // Owners of growing size, so the pools' first blocks double and new
+        // blocks follow; each a run of 1-byte strong instructions.
+        let mut at = 0x10_0000u32;
+        for n in 0..300u32 {
+            let len = 1 + n * 5;
+            let mut body = Body::default();
+            body.cover(at, at + len, false, false);
+            for k in 0..len {
+                body.strong.starts.push(at + k);
+                body.strong.flags.push(0x10 | 1);
+            }
+            nodes.insert(
+                at,
+                Node {
+                    accepted: true,
+                    call: true,
+                    ..Node::default()
+                },
+            );
+            bodies.insert(at, body);
+            at += len + 16;
+        }
+        let graph = Relations::new(&nodes, &bodies, work.clone(), &checkpoint);
+        assert!(!work.cut.get());
+        assert!(graph.starts.capacities().len() > 1);
+        assert_eq!(graph.starts.capacities(), graph.lens.capacities());
+        let pools = pool_bytes(&graph.runs) + pool_bytes(&graph.starts) + pool_bytes(&graph.lens);
+        assert_eq!(graph.charge.pools, pools);
+        let scratch: u64 = graph
+            .scratch
+            .iter()
+            .filter(|list| list.capacity() != 0)
+            .map(|list| heap_block(list.capacity() * 8))
+            .sum();
+        assert_eq!(graph.charge.scratch, scratch);
+        for (&owner, body) in &bodies {
+            let geometry = &graph.owners[&owner];
+            assert_eq!(graph.starts.get(geometry.strong), &body.strong.starts[..]);
+            assert!(graph.lens.get(geometry.strong).iter().all(|&len| len == 1));
+            assert_eq!(
+                graph.runs.get(geometry.inside),
+                &[(owner, body.owners[0].hi)]
+            );
+            // Its ranges are its inside runs and no more: 1-byte instructions.
+            assert_eq!(
+                graph.runs.get(geometry.ranges),
+                graph.runs.get(geometry.inside)
+            );
+        }
+        assert_eq!(
+            work.held[Held::Relations as usize].get(),
+            graph.charge.total()
+        );
     }
 }

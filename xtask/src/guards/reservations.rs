@@ -384,10 +384,16 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "a sync's staging list (rows, starts, spans or joined pairs it has already made from retained bodies) doubling, or grown to fit one retained owner's strong rows or spans, already counted from its body (C1c), charged to the retained-bytes ceiling first with its old and new blocks both held during the copy (C1b); no PE-declared count",
     ),
     (
-        "function_map/x86/relations.rs",
-        "count",
-        2,
-        "a retained body's strong instructions, already decoded and held in the body arena and counted from it, copied once into the owner index (S2b r6a, r6a2)",
+        "function_map/x86/levels.rs",
+        "capacity - only.len()",
+        1,
+        "the containment index's first pool block doubled in place from its own capacity up to POOL_BLOCK, to hold a retained owner's arrays (inside runs, ranges, strong starts and lengths) already counted from its body in the arena, after the retained-bytes ceiling admitted the old and new blocks (C1c)",
+    ),
+    (
+        "function_map/x86/levels.rs",
+        "capacity",
+        1,
+        "a new pool block of POOL_BLOCK items, or of exactly one retained owner's array when larger (counted from its body in the arena), after the retained-bytes ceiling admitted it (C1c)",
     ),
     (
         "function_map/x86/bodies.rs",

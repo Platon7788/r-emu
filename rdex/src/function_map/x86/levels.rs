@@ -8,9 +8,120 @@
 //! build. Queries read both levels; no answer depends on which level holds a
 //! span. A merge into the base builds the new base beside the old one, so for
 //! its duration the spans are held up to twice, each charged once to the
-//! relation-entry bound.
+//! relation-entry bound. `Pool`: the owners' immutable arrays (C1c lever 3).
 
-/// Rows per arena chunk: a full chunk is never moved or copied.
+/// Items per pool block: a full block is never moved or copied.
+pub(super) const POOL_BLOCK: usize = 1 << 16;
+/// The first pool block's initial capacity; it doubles up to POOL_BLOCK.
+const FIRST_POOL_BLOCK: usize = 1 << 8;
+
+/// Where an owner's array lies in a pool: its block, its first item there
+/// and its length.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct Slice {
+    block: u32,
+    start: u32,
+    len: u32,
+}
+
+/// Immutable arrays of owners in blocks (C1c lever 3), in place of one heap
+/// block per array: each array lies in one block; only the first block
+/// grows, by doubling up to POOL_BLOCK; past it, a new block of POOL_BLOCK
+/// items, or of exactly an array's items when it is larger. A block's tail
+/// left too short for the next array stays unused.
+#[derive(Default)]
+pub(super) struct Pool<T> {
+    blocks: Vec<Vec<T>>,
+}
+impl<T: Copy> Pool<T> {
+    /// The growth room for `n` more items needs, as `(capacity, in place)`
+    /// of the block they go to: `None` when the last block has room.
+    pub fn growth(&self, n: usize) -> Option<(usize, bool)> {
+        if n == 0 {
+            return None;
+        }
+        match self.blocks.as_slice() {
+            [.., last] if last.capacity() - last.len() >= n => None,
+            [] => Some((FIRST_POOL_BLOCK.max(n), false)),
+            [only] if only.capacity() < POOL_BLOCK && only.len() + n <= POOL_BLOCK => Some((
+                (only.capacity() * 2).max(only.len() + n).min(POOL_BLOCK),
+                true,
+            )),
+            _ => Some((POOL_BLOCK.max(n), false)),
+        }
+    }
+    /// The last block's capacity, which an in-place growth copies.
+    pub fn last_capacity(&self) -> usize {
+        self.blocks.last().map_or(0, Vec::capacity)
+    }
+    /// Make the room `growth` foretold for `n` items.
+    pub fn grow(&mut self, n: usize) {
+        match self.growth(n) {
+            None => {}
+            Some((capacity, true)) => {
+                let only = &mut self.blocks[0];
+                only.reserve_exact(capacity - only.len());
+            }
+            Some((capacity, false)) => self.blocks.push(Vec::with_capacity(capacity)),
+        }
+    }
+    /// Store `items` in the room made for them.
+    pub fn push(&mut self, items: &[T]) -> Slice {
+        debug_assert!(self.growth(items.len()).is_none());
+        let blocks = self.blocks.len();
+        let Some(block) = self.blocks.last_mut() else {
+            return Slice::default();
+        };
+        let start = block.len();
+        block.extend_from_slice(items);
+        // Unreachable: blocks, positions and lengths are bounded by the
+        // relation-entry bound's rows, far below 2^32.
+        let index = |n: usize| u32::try_from(n).expect("relation-entry bounded pool");
+        Slice {
+            block: index(blocks - 1),
+            start: index(start),
+            len: index(items.len()),
+        }
+    }
+    /// Where the next array begins in the last block, for `push_item` and
+    /// `close`.
+    pub fn open(&self) -> usize {
+        self.blocks.last().map_or(0, Vec::len)
+    }
+    /// Store one more item of the array begun at `open`, in the room made
+    /// for it.
+    pub fn push_item(&mut self, item: T) {
+        if let Some(block) = self.blocks.last_mut() {
+            debug_assert!(block.len() < block.capacity());
+            block.push(item);
+        }
+    }
+    /// The array begun at `start` (`open`) and pushed since.
+    pub fn close(&self, start: usize) -> Slice {
+        let blocks = self.blocks.len();
+        let end = self.open();
+        // Unreachable: as `push`'s.
+        let index = |n: usize| u32::try_from(n).expect("relation-entry bounded pool");
+        Slice {
+            block: index(blocks.saturating_sub(1)),
+            start: index(start),
+            len: index(end - start),
+        }
+    }
+    /// The items of `slice`.
+    pub fn get(&self, slice: Slice) -> &[T] {
+        if slice.len == 0 {
+            return &[];
+        }
+        let start = slice.start as usize;
+        &self.blocks[slice.block as usize][start..start + slice.len as usize]
+    }
+    /// The blocks' own capacities, for the tests.
+    #[cfg(test)]
+    pub fn capacities(&self) -> Vec<usize> {
+        self.blocks.iter().map(Vec::capacity).collect()
+    }
+}
 const CHAIN_CHUNK: usize = 1 << 16;
 /// The first chunk's initial capacity (8 KiB of rows). It grows by doubling
 /// to exactly CHAIN_CHUNK, as the decode cache's first chunk does, so a

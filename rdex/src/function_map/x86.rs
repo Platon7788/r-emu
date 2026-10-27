@@ -296,16 +296,11 @@ const SMALL_BLOCK_HEADER: u64 = 32;
 /// A chain row: its `(owner, next)` row in the arena (C1b: the owner's
 /// strong copy is charged with its record, where it is allocated).
 const CHAIN_BYTES: u64 = std::mem::size_of::<(u32, u32)>() as u64;
-/// A span: in the levels, 12 bytes and a 4-byte prefix maximum, held twice
-/// while a merge builds a level beside the old one; in its owner, the
-/// 8-byte range copy and an eighth of it for the block.
+/// A span in the levels: 12 bytes and a 4-byte prefix maximum, held twice
+/// while a merge builds a level beside the old one. Its owner's range copy
+/// is in the index's pools, counted by capacity (C1c lever 3).
 const SPAN_BYTES: u64 =
-    2 * (std::mem::size_of::<levels::Span>() + std::mem::size_of::<u32>()) as u64 + 8 + 1;
-/// An owner's strong copy, per instruction: a start and a length, and an
-/// eighth of them for the block.
-const STRONG_COPY_BYTES: u64 = 4 + 1 + 1;
-/// An owner's inside run, and an eighth of it for the block.
-const INSIDE_RUN_BYTES: u64 = 8 + 1;
+    2 * (std::mem::size_of::<levels::Span>() + std::mem::size_of::<u32>()) as u64;
 /// A decode page's index slot: a `(u32, usize)` item of the page index.
 const INDEX_SLOT_BYTES: u64 = hash_unit(std::mem::size_of::<(u32, usize)>());
 /// A proposal's support storage: a target in its owner's outgoing list and
