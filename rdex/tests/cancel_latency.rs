@@ -3207,17 +3207,35 @@ fn every_function_map_file_that_ticks_is_a_checkpoint_source() {
     // C1b part 3 (review finding 10): the readers x86 discovery calls are
     // derived from its sources, not named here: the file of every `crate::`
     // module (and submodule) its non-test files name. A ticking reader it
-    // starts to call is then checked like its own files.
+    // starts to call is then checked like its own files. C1c part 4: the
+    // derivation follows those readers' own `crate::` paths in turn, to a
+    // fixed point, so a ticking reader reached through another one is found
+    // too.
     let mut readers = std::collections::BTreeSet::new();
-    for path in &files {
+    let mut queue: Vec<PathBuf> = files
+        .iter()
+        .filter(|path| {
+            let name = path.to_string_lossy().replace('\\', "/");
+            name.contains("src/function_map/x86")
+                && !name.ends_with("tests.rs")
+                && !name.contains("/tests/")
+        })
+        .cloned()
+        .collect();
+    while let Some(path) = queue.pop() {
         let name = path.to_string_lossy().replace('\\', "/");
-        if !name.contains("src/function_map/x86")
-            || name.ends_with("tests.rs")
-            || name.contains("/tests/")
-        {
-            continue;
-        }
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // A reader's own test module names test-only paths, and a comment
+        // or a doc link names a path it does not call: neither is followed.
+        let text = text
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(&text);
+        let text: String = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let ident = |s: &str| -> String {
             s.chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -3244,8 +3262,11 @@ fn every_function_map_file_that_ticks_is_a_checkpoint_source() {
                     format!("src/{module}/mod.rs"),
                     format!("src/{module}/{inner}.rs"),
                 ] {
-                    if !module.is_empty() && root.join(&file).is_file() {
-                        readers.insert(file);
+                    if !module.is_empty()
+                        && root.join(&file).is_file()
+                        && readers.insert(file.clone())
+                    {
+                        queue.push(root.join(&file));
                     }
                 }
             }

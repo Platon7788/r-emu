@@ -32,7 +32,7 @@ fn record_from_a_facts_29_build() {
     });
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut text = String::from(
-        "# FACTS 29's x86 maps (2b477cdd, FunctionMap::of): input, file SHA-256, SHA-256 of the sorted starts, SHA-256 of the sorted candidates (start and evidence), starts, candidates.\n# Made by rdex/tests/x86_optout_record.rs; read by rdex/tests/x86_optout_sets.rs.\n",
+        "# FACTS 29's x86 maps (2b477cdd, FunctionMap::of): input, file SHA-256, SHA-256 of the sorted starts, SHA-256 of the sorted candidates (start and evidence, from its fields), starts, candidates.\n# Made by rdex/tests/x86_optout_record.rs; read by rdex/tests/x86_optout_sets.rs.\n",
     );
     for (name, path) in x86_optout::inputs(root) {
         let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
