@@ -17,6 +17,11 @@
 //! read again before the next round expires them, so it does not write them.
 use super::*;
 
+/// What one node holds here at the worst instant (C1b part 2; the rules are
+/// in `x86.rs`): its row, and its place among the flagged members.
+pub(super) const NODE_BYTES: u64 =
+    vec_unit(std::mem::size_of::<Row>()) + btree_more(4, std::mem::size_of::<usize>());
+
 /// Per node id, 12 bytes; the count is bounded by the candidate cap.
 #[derive(Clone, Copy)]
 struct Row {
@@ -81,6 +86,15 @@ fn force_ordered() -> bool {
 #[cfg(not(test))]
 fn force_ordered() -> bool {
     false
+}
+
+#[cfg(test)]
+impl Entries {
+    /// The bytes the rows hold, from their capacity (C1b part 2's per-kind
+    /// test).
+    pub fn retained_bytes(&self) -> u64 {
+        (self.rows.capacity() * std::mem::size_of::<Row>()) as u64
+    }
 }
 
 impl Engine<'_, '_, '_> {

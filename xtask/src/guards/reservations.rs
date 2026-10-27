@@ -289,15 +289,15 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "function_map/x86/levels.rs",
-        "to - self.heads.len()",
+        "capacity - self.heads.len()",
         1,
-        "the owner chains' head per decode entry, grown exactly to the decode cache's entries already held and charged to the retained-bytes ceiling first; no PE-declared count (S2b r6a2, C1)",
+        "the owner chains' head per decode entry, grown to the decode cache's entries already held or to twice its capacity (C1b: amortized doubling), and charged to the retained-bytes ceiling first, old and new arrays both while the copy runs; no PE-declared count (S2b r6a2, C1, C1b)",
     ),
     (
         "function_map/x86/levels.rs",
-        "to - self.lens.len()",
+        "capacity - self.lens.len()",
         1,
-        "the owner chains' instruction length per decode entry, as its head (S2b r6a2, C1)",
+        "the owner chains' instruction length per decode entry, as its head (S2b r6a2, C1, C1b)",
     ),
     (
         "function_map/x86/levels.rs",
@@ -370,6 +370,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "self.word_count()",
         1,
         "Sites::fill: one bit per byte the image holds (an eighth of the bytes present), the size charged to the retained-bytes ceiling before it is made (C1 part 2)",
+    ),
+    (
+        "function_map/x86/relations.rs",
+        "capacity - list.len()",
+        1,
+        "a sync's staging list (rows, starts, spans or joined pairs it has already made from retained bodies) doubling, charged to the retained-bytes ceiling first with its old and new blocks both held during the copy (C1b); no PE-declared count",
     ),
     (
         "function_map/x86/relations.rs",

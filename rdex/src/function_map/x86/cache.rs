@@ -276,6 +276,52 @@ impl Facts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// C1b part 2: the cache's charge is its buffers, read from their own
+    /// capacities, with a block slack each and a heap block and index item
+    /// per page; while a buffer grows, its old block is charged too, and
+    /// nothing else.
+    #[test]
+    fn the_decode_charge_is_its_buffers_and_its_copies() {
+        use std::mem::size_of;
+        let mut decoded = Decoded::default();
+        let mut growths = 0;
+        for n in 0..200_000u32 {
+            let at = n * 3;
+            let pages = decoded.pages.capacity();
+            let first = decoded.chunks.first().map_or(0, Vec::capacity);
+            let mut asked = None;
+            decoded.try_id(at, |_, during, after| {
+                asked = Some((during, after));
+                true
+            });
+            let (during, after) = asked.expect("a new entry is asked for");
+            let held: usize = decoded.chunks.iter().map(Vec::capacity).sum();
+            let buffers = decoded.chunks.len() + 1;
+            let expected = (held * size_of::<Entry>()
+                + decoded.pages.capacity() * size_of::<Page>()) as u64
+                + buffers as u64 * LARGE_BLOCK_SLACK
+                + decoded.pages.len() as u64 * (heap_block(1024) + INDEX_SLOT_BYTES);
+            assert_eq!(after, expected, "entry {n}");
+            assert_eq!(after, decoded.held_bytes(), "entry {n}");
+            let mut copied = 0;
+            if decoded.pages.capacity() != pages {
+                copied += pages * size_of::<Page>();
+            }
+            if decoded.chunks.len() == 1 && decoded.chunks[0].capacity() != first {
+                copied += first * size_of::<Entry>();
+            }
+            growths += usize::from(copied != 0);
+            assert_eq!(during - after, copied as u64, "entry {n}");
+        }
+        assert!(growths > 10);
+        assert!(decoded.chunks.len() > 2);
+        // An id box is a 1 KiB heap block; the page index item is at least
+        // a `(u32, usize)` slot and its control byte, three times over 7/8.
+        const {
+            assert!(ID_BOX_BYTES >= 1024 + 16);
+            assert!(INDEX_SLOT_BYTES * 7 >= 3 * 8 * (size_of::<(u32, usize)>() as u64 + 1));
+        }
+    }
     #[test]
     fn compact_size_and_consumed_fields() {
         assert_eq!(std::mem::size_of::<Facts>(), 16);
@@ -339,10 +385,14 @@ mod tests {
     #[test]
     fn strong_marks_answer_windows_across_pages() {
         let mut decoded = Decoded::default();
+        // C1b part 3: marking makes no entry.
+        assert!(decoded.mark_strong(0x10fe).is_none());
+        assert_eq!(decoded.len(), 0);
         for at in [0x10fe, 0x1100, 0x1102, 0x113f, 0x1140] {
-            assert!(decoded.mark_strong(at).1);
+            decoded.id(at);
+            assert!(decoded.mark_strong(at).expect("an entry").1);
         }
-        assert!(!decoded.mark_strong(0x1100).1);
+        assert!(!decoded.mark_strong(0x1100).expect("an entry").1);
         decoded.id(0x5000);
         assert_eq!(
             decoded.strong_window(0x10f8, 0x1108),
@@ -604,14 +654,17 @@ impl Decoded {
         (id != 0).then(|| id as usize - 1)
     }
     /// The entry of `at`, marked as a strong start of the containment
-    /// index; true when it was not marked before.
-    pub fn mark_strong(&mut self, at: u32) -> (usize, bool) {
-        let id = self.slot(at);
+    /// index; true when it was not marked before. `None` when `at` has no
+    /// entry: no entry is made here, outside the allowance and the ceiling
+    /// (C1b part 3). Every strong start was walked, so it has one; the
+    /// caller checks it as an invariant (`Invariant::StrongStartEntry`).
+    pub fn mark_strong(&mut self, at: u32) -> Option<(usize, bool)> {
+        let id = self.find(at)?;
         let words = &mut self.pages[self.hint].strong;
         let n = at & 255;
         let fresh = !bit(words, n);
         words[(n / 64) as usize] |= 1 << (n % 64);
-        (id, fresh)
+        Some((id, fresh))
     }
     /// The marked strong starts in `[lo, hi)`, at most 32 bytes: bit k is
     /// the start `lo + k`.
@@ -657,21 +710,54 @@ impl Decoded {
         let index = self.index.capacity() * (size_of::<u32>() + size_of::<usize>());
         (entries + pages + index) as u64
     }
+    /// R4's links, for the per-node bytes test (C1b part 2).
+    #[cfg(test)]
+    pub fn links_map(&self) -> &AddressMap<u32> {
+        &self.links
+    }
     /// Sizes for the opt-in profile line.
     pub fn stats(&self) -> String {
         format!("entries={} pages={}", self.len, self.pages.len())
     }
-    /// The bytes the cache holds (C1 part 2's `Held::Decode`): the entry
-    /// chunks and page records by capacity, and per page its id box and
-    /// index slot. Constant time. The tests check the count against it.
+    /// The bytes the cache holds (C1 part 2's `Held::Decode`), read from
+    /// the buffers themselves, independently of the running count it keeps
+    /// (C1b part 3): the entry chunks and the page records by capacity, each
+    /// buffer's block slack, and per page its id box and index slot.
     #[cfg(test)]
     pub fn held_bytes(&self) -> u64 {
-        self.held_with(self.entry_capacity, self.pages.capacity(), self.pages.len())
+        use std::mem::size_of;
+        let entries: usize = self.chunks.iter().map(Vec::capacity).sum();
+        let buffers = self.chunks.len() + usize::from(self.pages.capacity() != 0);
+        (entries * size_of::<Entry>() + self.pages.capacity() * size_of::<Page>()) as u64
+            + buffers as u64 * LARGE_BLOCK_SLACK
+            + self.pages.len() as u64 * (ID_BOX_BYTES + INDEX_SLOT_BYTES)
     }
+    /// What `held_with` counts at these capacities: the entry chunks and
+    /// page records by capacity, a block slack per buffer
+    /// (`LARGE_BLOCK_SLACK`), and per page its 1 KiB id box as a heap block
+    /// and its index item (C1b part 2).
     fn held_with(&self, entries: usize, page_capacity: usize, pages: usize) -> u64 {
         use std::mem::size_of;
+        let buffers = entries.div_ceil(CHUNK) + usize::from(page_capacity != 0);
         (entries * size_of::<Entry>() + page_capacity * size_of::<Page>()) as u64
-            + pages as u64 * (size_of::<[u32; 256]>() as u64 + INDEX_SLOT_BYTES)
+            + buffers as u64 * LARGE_BLOCK_SLACK
+            + pages as u64 * (ID_BOX_BYTES + INDEX_SLOT_BYTES)
+    }
+    /// The old blocks a growth copies from, held beside the new ones while
+    /// it runs (C1b part 2): the page records' when they grow to
+    /// `page_capacity`, and the first entry chunk's when it doubles.
+    fn copied(&self, growth: usize, page_capacity: usize) -> u64 {
+        use std::mem::size_of;
+        let pages = if page_capacity != self.pages.capacity() {
+            self.pages.capacity() * size_of::<Page>()
+        } else {
+            0
+        };
+        let first = match self.chunks.first() {
+            Some(first) if growth != 0 && self.len < CHUNK => first.capacity() * size_of::<Entry>(),
+            _ => 0,
+        };
+        (pages + first) as u64
     }
     /// The entry capacity one more entry adds: the first chunk starts at
     /// FIRST_CHUNK and doubles to CHUNK; past it, a new chunk every CHUNK.
@@ -690,22 +776,30 @@ impl Decoded {
             Some(_) => 0,
         }
     }
+    /// An entry made outside the allowance and the ceiling: the shadow's
+    /// and the tests' only (C1b part 3).
+    #[cfg(any(test, rdex_x86_validation))]
     fn slot(&mut self, at: u32) -> usize {
         // Unreachable: an admission that always answers true makes every
         // entry it is asked for.
-        self.slot_within(at, |_, _| true)
+        self.slot_within(at, |_, _, _| true)
             .expect("an unbounded slot is always made")
     }
     /// The entry of `at`, made only when `admit` allows it (review M1, C1
     /// finding 2: the decode-cache allowance; C1 part 2: the retained-bytes
     /// ceiling). `admit` is asked once, only when a new entry is needed,
-    /// with whether a new page comes with it and the bytes the cache would
-    /// then hold; only then does it grow. `None` when it refuses; an
-    /// existing entry is always answered.
-    pub fn try_id(&mut self, at: u32, admit: impl FnMut(bool, u64) -> bool) -> Option<usize> {
+    /// with whether a new page comes with it, the bytes the cache holds
+    /// while it grows (C1b part 2: the old blocks it copies from too) and
+    /// the bytes it then holds; only then does it grow. `None` when it
+    /// refuses; an existing entry is always answered.
+    pub fn try_id(&mut self, at: u32, admit: impl FnMut(bool, u64, u64) -> bool) -> Option<usize> {
         self.slot_within(at, admit)
     }
-    fn slot_within(&mut self, at: u32, mut admit: impl FnMut(bool, u64) -> bool) -> Option<usize> {
+    fn slot_within(
+        &mut self,
+        at: u32,
+        mut admit: impl FnMut(bool, u64, u64) -> bool,
+    ) -> Option<usize> {
         let page = at >> 8;
         // A walk leaves its page for one auxiliary decode (a call target)
         // and comes back: the previous hint answers that return.
@@ -723,12 +817,10 @@ impl Decoded {
             if known.is_none() {
                 // A new page is made only for a new entry.
                 let capacity = super::grown(self.pages.len(), self.pages.capacity());
-                let bytes = self.held_with(
-                    self.entry_capacity + self.entry_growth(),
-                    capacity,
-                    self.pages.len() + 1,
-                );
-                if !admit(true, bytes) {
+                let growth = self.entry_growth();
+                let bytes =
+                    self.held_with(self.entry_capacity + growth, capacity, self.pages.len() + 1);
+                if !admit(true, bytes + self.copied(growth, capacity), bytes) {
                     return None;
                 }
                 admitted = true;
@@ -758,17 +850,19 @@ impl Decoded {
             return Some(id as usize - 1);
         }
         let growth = self.entry_growth();
-        if !admitted
-            && !admit(
+        if !admitted {
+            let bytes = self.held_with(
+                self.entry_capacity + growth,
+                self.pages.capacity(),
+                self.pages.len(),
+            );
+            if !admit(
                 false,
-                self.held_with(
-                    self.entry_capacity + growth,
-                    self.pages.capacity(),
-                    self.pages.len(),
-                ),
-            )
-        {
-            return None;
+                bytes + self.copied(growth, self.pages.capacity()),
+                bytes,
+            ) {
+                return None;
+            }
         }
         let id = self.len;
         let mut unknown = Facts::invalid();

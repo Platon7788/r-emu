@@ -14,6 +14,10 @@
 //! support refusal is ever mistaken for the local pre-selection decision.
 use super::*;
 
+/// What one node holds here at the worst instant (C1b part 2; the rules are
+/// in `x86.rs`): its cached local judgement and its pending address.
+pub(super) const NODE_BYTES: u64 = vec_unit(std::mem::size_of::<Option<Node>>()) + vec_unit(4);
+
 #[derive(Default)]
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Judgement {

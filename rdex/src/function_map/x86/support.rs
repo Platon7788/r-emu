@@ -2,6 +2,20 @@
 //! has finalized its cut flag. No existing proposal is subsequently modified.
 use super::*;
 
+/// What one node holds here at the worst instant (C1b part 2; the rules are
+/// in `x86.rs`): its outgoing and incoming list headers and, once a list
+/// holds anything, its block of at least 4 ids (its further ids are the
+/// proposals' `SUPPORT_EDGE_BYTES`); its evidence, rejected, dirty and
+/// call-input bits; its proposer and demotion address; its dirty id; and
+/// per reach pass its input and reached bits and its marked, dirty and
+/// queued entries.
+pub(super) const NODE_BYTES: u64 = 2
+    * (vec_unit(std::mem::size_of::<Vec<usize>>()) + heap_block(4 * std::mem::size_of::<usize>()))
+    + 4 * vec_unit(1)
+    + 2 * vec_unit(4)
+    + vec_unit(std::mem::size_of::<usize>())
+    + 2 * (2 * vec_unit(1) + 3 * vec_unit(std::mem::size_of::<usize>()));
+
 #[derive(Default)]
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Support {

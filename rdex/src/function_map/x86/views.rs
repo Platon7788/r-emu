@@ -21,6 +21,16 @@ struct Witness {
     epoch: usize,
     best: Option<(u32, Reason)>,
 }
+/// What one node holds here at the worst instant (C1b part 2; the rules are
+/// in `x86.rs`): its places in the live and table sets, its two id-set bits
+/// (a byte, rounded up), its relation-dirty id, dirty and walked bits and
+/// relation input, and its witness.
+pub(super) const NODE_BYTES: u64 = 2 * btree_more(4, 0)
+    + 1
+    + vec_unit(std::mem::size_of::<usize>())
+    + 2 * vec_unit(1)
+    + vec_unit(std::mem::size_of::<Option<RelationInput>>())
+    + btree_more(4, std::mem::size_of::<Witness>());
 /// A set of node ids: one bit per admitted candidate, bounded by the
 /// candidate cap. Membership is a bit test; the members in address order
 /// are read through the node ids' address order.

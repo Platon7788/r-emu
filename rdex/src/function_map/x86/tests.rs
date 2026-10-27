@@ -3463,7 +3463,7 @@ fn a_refused_second_walk_cuts_its_proposals() {
 #[test]
 fn an_arena_overflow_drops_the_open_body() {
     let mut bodies = Bodies::default();
-    let free = |_| true;
+    let free = |_, _| true;
     bodies.begin();
     assert!(bodies.cover(0x1000, 0x1001, false, false, free));
     assert!(bodies.push(0x1000, 0x11, free));
@@ -3487,6 +3487,125 @@ fn an_arena_overflow_drops_the_open_body() {
     );
     let body = bodies.get(0).expect("stored");
     assert_eq!((body.owners.len(), body.starts), (1, &[0x1000][..]));
+}
+
+/// C1b part 2: the rules every weight is derived by, checked from first
+/// principles. A heap block holds at least its size rounded up to 16 bytes
+/// and a 16-byte header, and above 16 KiB its size rounded up to a 4 KiB
+/// page; a hash table of b buckets holds at most 7b/8 items, and while it
+/// grows to 2b, both tables and both control groups; a vector that doubles
+/// holds at most twice its elements, and while it grows, its old block too.
+#[test]
+fn the_weight_rules_bound_what_std_and_the_heap_hold() {
+    for size in [
+        1usize,
+        15,
+        16,
+        17,
+        100,
+        512,
+        513,
+        1000,
+        1024,
+        1376,
+        4097,
+        16 << 10,
+        (16 << 10) + 1,
+        1 << 20,
+        (1 << 20) + 1,
+    ] {
+        let block = heap_block(size);
+        assert!(block >= (size.div_ceil(16) * 16 + 16) as u64, "{size}");
+        // The low-fragmentation heap's granularity is 1/16 of the size's
+        // power-of-two range above 512 bytes.
+        if size > 512 && size <= 16 << 10 {
+            let granularity = size.next_power_of_two() / 16;
+            assert!(block >= (size.div_ceil(granularity) * granularity + 16) as u64);
+        }
+        if size > 16 << 10 {
+            assert!(block >= (size.div_ceil(4096) * 4096 + 48) as u64, "{size}");
+            assert!(block - size as u64 <= LARGE_BLOCK_SLACK, "{size}");
+        }
+    }
+    for slot in [8usize, 12, 16] {
+        for buckets in [32u64, 64, 1 << 10, 1 << 20] {
+            let items = buckets * 7 / 8;
+            let held = 3 * buckets * (slot as u64 + 1) + 2 * 16;
+            assert!(hash_unit(slot) * items >= held, "{slot} {buckets}");
+        }
+    }
+    assert_eq!(vec_unit(8), 3 * 8);
+    // A B-tree node, internal: 8 + 2 + 2 + 11 keys + 11 values, aligned to
+    // 8, and 12 edges; a further element is a fifth of the first.
+    assert_eq!(btree_node(4, 4), 104 + 96);
+    assert_eq!(btree_node(4, 0), 56 + 96);
+    assert_eq!(btree_node(4, 24), 320 + 96);
+    assert!(btree_first(4, 4) >= 200 + 16);
+    assert!(btree_more(4, 4) * 5 >= btree_first(4, 4));
+}
+
+/// C1b part 2: each per-unit weight is at least the sum, from first
+/// principles, of what it names: a hash item `24/7 (slot + 1)`, a further
+/// B-tree element a fifth of a node's heap block, a vector element three
+/// times its size.
+#[test]
+fn the_per_unit_weights_cover_what_they_name() {
+    use std::mem::size_of;
+    let hash = |slot: usize| (24.0 * (slot as f64 + 1.0) / 7.0).ceil() as u64;
+    let set_more = ((56 + 96 + 16) as f64 / 5.0).ceil() as u64;
+    let slot = hash(size_of::<(u32, Option<u32>)>()) + set_more + 3 * 4 + 3 * 8;
+    assert!(SLOT_BYTES >= slot, "{SLOT_BYTES} < {slot}");
+    let jump = hash(size_of::<(u32, Option<Jump>)>()) + 2 * set_more;
+    assert!(JUMP_BYTES >= jump, "{JUMP_BYTES} < {jump}");
+    let edge = 4 * 3 * size_of::<usize>() as u64;
+    assert!(SUPPORT_EDGE_BYTES >= edge, "{SUPPORT_EDGE_BYTES} < {edge}");
+    // A node: at least its row, address-index item, journal ids and
+    // order id; its support headers and bits; its judgement and R4 row.
+    let row =
+        3 * size_of::<nodes::Slot>() as u64 + hash(size_of::<(u32, usize)>()) + (8 * 3 + 4) * 8;
+    assert!(nodes::NODE_BYTES >= row, "{} < {row}", nodes::NODE_BYTES);
+    const {
+        assert!(support::NODE_BYTES >= 2 * 3 * size_of::<Vec<usize>>() as u64 + 2 * (32 + 16));
+        assert!(judgement::NODE_BYTES >= 3 * size_of::<Option<Node>>() as u64);
+        assert!(
+            NODE_BYTES
+                >= nodes::NODE_BYTES
+                    + support::NODE_BYTES
+                    + views::NODE_BYTES
+                    + judgement::NODE_BYTES
+                    + r4::NODE_BYTES
+                    + components::NODE_BYTES
+        );
+    }
+    println!(
+        "weights: chain {CHAIN_BYTES}, span {SPAN_BYTES}, slot {SLOT_BYTES}, jump {JUMP_BYTES}, support edge {SUPPORT_EDGE_BYTES}, index slot {INDEX_SLOT_BYTES}, id box {ID_BOX_BYTES}, node {NODE_BYTES} (nodes {}, support {}, views {}, judgement {}, r4 {}, components {})",
+        nodes::NODE_BYTES,
+        support::NODE_BYTES,
+        views::NODE_BYTES,
+        judgement::NODE_BYTES,
+        r4::NODE_BYTES,
+        components::NODE_BYTES
+    );
+}
+
+/// C1b part 3: a record whose index would equal the limit is refused, so
+/// the index `u32::MAX`, the "no body" sentinel, is never stored.
+#[test]
+fn a_record_index_at_the_limit_is_refused() {
+    let mut bodies = Bodies::default();
+    let free = |_, _| true;
+    // Empty bodies: only the record index can reach the limit.
+    for node in 0..2 {
+        bodies.begin();
+        let finished = bodies.finish(node, 0x1000, bodies::Scalars::default(), 1, free);
+        let expected = if node == 0 {
+            bodies::Finish::Stored
+        } else {
+            bodies::Finish::Overflow
+        };
+        assert_eq!(finished, expected, "node {node}");
+    }
+    assert!(bodies.walked(0) && !bodies.walked(1) && bodies.len() == 1);
 }
 
 /// Discovery with the production limits for `image`, and with the same
@@ -3792,7 +3911,10 @@ fn the_retained_bytes_ceiling_is_a_local_named_cut() {
     };
     let (clean, trace) = run(&Rc::new(Work::new()));
     assert_eq!(accepted(&clean), BTreeSet::from([0x1100, 0x1200, 0x1300]));
-    let limit = trace[1].held;
+    // The peak through round 2: a growth's copy or a sync's staging may
+    // hold more than the boundary does (C1b part 2).
+    let limit = trace[1].peak;
+    assert!(trace[1].peak >= trace[1].held);
     let work = Rc::new(Work {
         held_limit: limit,
         ..Work::new()

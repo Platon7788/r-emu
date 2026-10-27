@@ -61,6 +61,8 @@ pub(super) struct RoundTrace {
     pub decode: (usize, usize),
     /// What the retained-bytes ceiling counts at the boundary (C1 part 2).
     pub held: u64,
+    /// Its peak so far, growth copies and a sync's staging included (C1b).
+    pub peak: u64,
 }
 #[cfg(test)]
 std::thread_local! {
@@ -88,6 +90,17 @@ pub(super) fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<RoundTrace>) {
     drop(reset);
     (out, trace)
 }
+/// The bytes a hash table's buckets hold, from its capacity: at most 7/8
+/// of its buckets are usable, each a slot and a control byte, and a control
+/// group.
+#[cfg(test)]
+fn table_bytes<V>(map: &AddressMap<V>) -> u64 {
+    if map.capacity() == 0 {
+        return 0;
+    }
+    let buckets = (map.capacity() * 8 / 7 + 1).next_power_of_two();
+    (buckets * (std::mem::size_of::<(u32, V)>() + 1) + 16) as u64
+}
 #[cfg(test)]
 pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
     // C1 part 2, at every round boundary of every test: what the ceiling
@@ -107,8 +120,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
     );
     assert_eq!(
         held(Held::Proposals),
-        (e.proposals.capacity() * std::mem::size_of::<Proposal>()) as u64
-            + e.proposals.len() as u64 * SUPPORT_EDGE_BYTES,
+        proposal_bytes(e.proposals.capacity(), e.proposals.len()),
         "counted proposal bytes"
     );
     assert_eq!(held(Held::Nodes), e.nodes.len() as u64 * NODE_BYTES);
@@ -118,7 +130,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
     );
     assert_eq!(
         held(Held::Relocations),
-        e.reloc.bytes() + e.bits.bytes(),
+        relocation_bytes(&e.reloc, &e.bits),
         "counted relocation bytes"
     );
     assert_eq!(
@@ -126,6 +138,33 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
         e.work.held.iter().map(Cell::get).sum::<u64>()
     );
     assert!(e.work.held_total.get() <= e.work.held_limit);
+    // C1b part 2: what the per-unit weights stand for, read where the
+    // structures have capacities, is at most what they count; a table or
+    // vector of a handful of items is a constant of the memory statement.
+    use std::mem::size_of;
+    const SMALL: u64 = 16 << 10;
+    let per_node = e.nodes.retained_bytes()
+        + e.support.retained_bytes()
+        + e.entries.retained_bytes()
+        + (e.judgement.local.capacity() * size_of::<Option<Node>>()
+            + e.judgement.pending.capacity() * 4
+            + e.first_sites.capacity() * 4
+            + e.r3.capacity() * size_of::<Option<R3Row>>()) as u64
+        + table_bytes(e.decoded.links_map());
+    assert!(
+        per_node <= held(Held::Nodes) + held(Held::Proposals) + SMALL,
+        "per-node structures hold {per_node} bytes, counted {} and {}",
+        held(Held::Nodes),
+        held(Held::Proposals)
+    );
+    let dispatch = table_bytes(&e.tables)
+        + table_bytes(&e.jumps)
+        + (e.data.capacity() * 8 + e.judgement.data_slots.capacity() * 4) as u64;
+    assert!(
+        dispatch <= held(Held::Dispatch) + SMALL,
+        "dispatch caches hold {dispatch} bytes, counted {}",
+        held(Held::Dispatch)
+    );
     TRACE.with(|trace| {
         if let Some(trace) = trace.borrow_mut().as_mut() {
             trace.push(RoundTrace {
@@ -164,6 +203,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                 retained: e.retained_bytes(),
                 decode: (e.decoded.len(), e.decoded.pages()),
                 held: e.work.held_total.get(),
+                peak: e.work.held_peak.get(),
             });
         }
     });

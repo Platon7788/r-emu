@@ -21,6 +21,17 @@ pub(super) const R4: usize = 7;
 const JOURNALS: usize = 8;
 const ALL: u8 = ((1u16 << JOURNALS) - 1) as u8;
 
+/// What one node holds here at the worst instant (C1b part 2; the rules are
+/// in `x86.rs`): its row and its journal bits; its address-order id, held
+/// four times while `order` merges new ids (the old vector, the split-off
+/// new ids and the merged one); its id in each journal; its address-index
+/// item.
+pub(super) const NODE_BYTES: u64 = vec_unit(std::mem::size_of::<Slot>())
+    + vec_unit(1)
+    + 4 * std::mem::size_of::<usize>() as u64
+    + JOURNALS as u64 * vec_unit(std::mem::size_of::<usize>())
+    + hash_unit(std::mem::size_of::<(u32, usize)>());
+
 pub(super) struct Slot {
     at: u32,
     node: Node,
@@ -58,6 +69,22 @@ impl Clone for Slot {
 impl Nodes {
     pub fn len(&self) -> usize {
         self.rows.len()
+    }
+    /// The bytes the vectors hold, from their own capacities, and the
+    /// index's buckets (C1b part 2's per-kind test).
+    #[cfg(test)]
+    pub fn retained_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        let vectors = self.rows.capacity() * size_of::<Slot>()
+            + self.marked.capacity()
+            + self.order.capacity() * size_of::<usize>()
+            + self
+                .journals
+                .iter()
+                .map(|j| j.capacity() * size_of::<usize>())
+                .sum::<usize>();
+        let buckets = (self.index.capacity() * 8 / 7 + 1).next_power_of_two();
+        (vectors + buckets * (size_of::<(u32, usize)>() + 1)) as u64
     }
     /// The table roots admitted so far are all of them: every later node
     /// is a proposal, never a table.

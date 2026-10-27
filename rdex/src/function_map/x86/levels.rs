@@ -54,6 +54,11 @@ impl Chains {
             to.max(capacity * 2)
         }
     }
+    /// The head and length arrays' own capacities, for the tests.
+    #[cfg(test)]
+    pub fn capacities(&self) -> (usize, usize) {
+        (self.heads.capacity(), self.lens.capacity())
+    }
     /// The length of the instruction at a present entry.
     pub fn len_at(&self, id: usize) -> u8 {
         self.lens[id]
@@ -212,6 +217,31 @@ mod tests {
             true
         }));
         assert_eq!(seen, CHAIN_CHUNK / 5 + 1);
+    }
+    /// C1b part 1: the head arrays grow to the bound or twice their
+    /// capacity, whichever is more, exactly as `heads_after` foretells, so
+    /// a build linking past their end k times copies them O(log k) times.
+    #[test]
+    fn the_head_arrays_grow_by_doubling_as_foretold() {
+        let mut chains = Chains::default();
+        let mut grew = 0;
+        for id in 0..100_000 {
+            let before = chains.heads_capacity();
+            let foretold = chains.heads_after(id, id + 1);
+            chains.link(id, id + 1, 1, 1);
+            let (heads, lens) = chains.capacities();
+            assert_eq!((heads, lens), (foretold, foretold), "entry {id}");
+            if foretold != before {
+                grew += 1;
+                assert!(foretold >= 2 * before, "entry {id}: {before} -> {foretold}");
+            }
+        }
+        assert!(grew <= 18, "{grew} growths");
+        // A bound past twice the capacity is reached in one growth.
+        let foretold = chains.heads_after(1 << 20, 1 << 21);
+        chains.link(1 << 20, 1 << 21, 1, 1);
+        assert_eq!(chains.capacities(), (foretold, foretold));
+        assert_eq!(foretold, 1 << 21);
     }
     #[test]
     fn chains_and_levels_answer_as_one_index() {

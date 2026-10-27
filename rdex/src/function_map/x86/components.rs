@@ -9,6 +9,29 @@
 //! replace exactly their affected plans. Unchanged components retain the plan.
 use super::*;
 type Signature = Vec<(u32, bool, Vec<u32>)>;
+/// What one live node holds here at the worst instant (C1b part 2; the
+/// rules are in `x86.rs`). The sparse cache is kept only while it has at
+/// most one edge per live node, so each node is charged one edge: as an
+/// owner and as a target, its entry in `forward` and `reverse`, a whole
+/// first node of its set and one further element; the per-pass reverse
+/// adjacency's entry and block of at least 4 owners; in its component's
+/// signature, its row, its target list's block and one target; its plan
+/// step and demotion; and a whole plan with its demotion tree's first node,
+/// as if it were the only member of its component.
+pub(super) const NODE_BYTES: u64 = 2
+    * (btree_more(4, std::mem::size_of::<BTreeSet<u32>>()) + btree_first(4, 0) + btree_more(4, 0))
+    + btree_more(4, std::mem::size_of::<Vec<u32>>())
+    + heap_block(16)
+    + vec_unit(std::mem::size_of::<(u32, bool, Vec<u32>)>())
+    + heap_block(16)
+    + vec_unit(4)
+    + vec_unit(std::mem::size_of::<Step>())
+    + btree_more(4, 4)
+    + btree_more(
+        std::mem::size_of::<Signature>(),
+        std::mem::size_of::<Plan>(),
+    )
+    + btree_first(4, 4);
 #[derive(Default)]
 pub(super) struct Components {
     forward: BTreeMap<u32, BTreeSet<u32>>,
