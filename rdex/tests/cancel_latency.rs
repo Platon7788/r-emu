@@ -3142,6 +3142,21 @@ const CHECKPOINT_SOURCES: &[&str] = &[
     "src/function_map.rs",
     "src/function_map/discovery.rs",
     "src/function_map/fingerprint.rs",
+    // Task X86-RECALL C1 (audit X3): x86 discovery's checkpoints, and those
+    // of the readers it calls (EH4 and FuncInfo, the IAT intervals).
+    // `validation.rs` ticks only in the tests and the private validation
+    // build; it is listed so that every file of the tree that ticks is.
+    "src/function_map/x86.rs",
+    "src/function_map/x86/components.rs",
+    "src/function_map/x86/judgement.rs",
+    "src/function_map/x86/nodes.rs",
+    "src/function_map/x86/r4.rs",
+    "src/function_map/x86/relations.rs",
+    "src/function_map/x86/support.rs",
+    "src/function_map/x86/validation.rs",
+    "src/function_map/x86/views.rs",
+    "src/pe_seh_x86.rs",
+    "src/loader_written.rs",
     "src/minidump_modules.rs",
     // Task MODSRC: the module set's own checkpoints, in a submodule of
     // `minidump_modules` rather than in it.
@@ -3166,6 +3181,61 @@ const CHECKPOINT_SOURCES: &[&str] = &[
     "src/sandbox.rs",
     "src/virtual_calls.rs",
 ];
+
+/// Task X86-RECALL C1 (audit X3): every file of the function map's tree
+/// that ticks a stride or polls a checkpoint, and every reader x86
+/// discovery calls that does, is in [`CHECKPOINT_SOURCES`], so a checkpoint
+/// added or moved there moves the digest the asks authority pins. Before
+/// this, x86 discovery's eight ticking files were missing from the list,
+/// and its edits moved the asks with no digest change. Test files are
+/// exempt: they are not built into the doors measured.
+#[test]
+fn every_function_map_file_that_ticks_is_a_checkpoint_source() {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = vec![
+        root.join("src/function_map.rs"),
+        root.join("src/pe_seh_x86.rs"),
+        root.join("src/loader_written.rs"),
+    ];
+    walk(&root.join("src/function_map"), &mut files);
+    let mut missing = Vec::new();
+    let mut ticking = 0;
+    for path in files {
+        let name = path
+            .strip_prefix(root)
+            .expect("under the crate")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if name.ends_with("tests.rs") || name.contains("/tests/") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if [".tick(", "tick_by(", ".poll()"]
+            .iter()
+            .any(|probe| text.contains(probe))
+        {
+            ticking += 1;
+            if !CHECKPOINT_SOURCES.contains(&name.as_str()) {
+                missing.push(name);
+            }
+        }
+    }
+    assert!(ticking >= 12, "only {ticking} ticking files found");
+    assert!(
+        missing.is_empty(),
+        "these files tick but are not in CHECKPOINT_SOURCES, so the asks authority cannot see their checkpoints move: {missing:?}"
+    );
+}
 
 /// SHA-256 over [`CHECKPOINT_SOURCES`], comments and blank lines stripped
 /// (a comment edit does not move a checkpoint), each file named.
