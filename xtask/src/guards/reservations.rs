@@ -265,18 +265,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "function_map/x86.rs",
-        "kept",
-        2,
-        "a finished walk's deduplicated instruction geometry, already held in the walk buffer; the body's two vectors are sized once to it (S2b r6a)",
-    ),
-    (
-        "function_map/x86.rs",
-        "strong",
-        2,
-        "the strong subset of that held geometry, counted from it (S2b r6a)",
-    ),
-    (
-        "function_map/x86.rs",
         "self.nodes.len()",
         2,
         "dense lowest proposing site, and the immutable R2/R3 inputs, per already admitted candidate, bounded by the candidate allowance; no PE-declared count (S2b r6a, r6a2)",
@@ -307,9 +295,15 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "function_map/x86/relations.rs",
-        "body.strong.starts.len()",
+        "count",
         2,
-        "a retained body's strong instructions, already decoded and held, copied once into the owner index (S2b r6a)",
+        "a retained body's strong instructions, already decoded and held in the body arena and counted from it, copied once into the owner index (S2b r6a, r6a2)",
+    ),
+    (
+        "function_map/x86/bodies.rs",
+        "node + 1",
+        1,
+        "the body arena's record index per already admitted candidate, grown to a walked node's id, bounded by the candidate allowance; no PE-declared count (S2b r6a2)",
     ),
     // --- the decodes of task R39 Phase A ---
     (
