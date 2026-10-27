@@ -4063,4 +4063,78 @@ fn patch_words_over_zero_fill_are_not_backed_bytes() {
     assert_eq!(Backed::of(&PeImage::load(&file).unwrap()).bytes, 0x200);
 }
 
+/// C1c part 3: the relocation blocks are admitted, by a bound read from the
+/// directory's size, before any of them is read. A ceiling below that bound
+/// plus the sites and bits reads none and holds nothing for them; an
+/// admission that left the read out would fit under it.
+#[test]
+fn the_relocation_read_is_admitted_before_it_is_made() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.reloc
+        .extend((0..1000u32).flat_map(|n| [0x1000 + 4 * n, 0x3000 + 4 * n]));
+    let image = f.image(true);
+    let directory = image.data_directory(5).map_or(0, |(_, size)| size);
+    let bound = relocation_read_bound(directory);
+    let run = |work: Work| {
+        let work = Rc::new(work);
+        discover_with_work(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        );
+        work
+    };
+    let relocations = |work: &Work| work.held[Held::Relocations as usize].get();
+    let full = run(Work::new());
+    assert!(relocations(&full) > 0, "the sites are held");
+    assert!(!full.held_cut.get());
+    let refused = run(Work {
+        held_limit: bound,
+        ..Work::new()
+    });
+    assert!(refused.held_cut.get(), "the read bound {bound} is refused");
+    assert_eq!(relocations(&refused), 0, "nothing is held for the sites");
+}
+
+/// C1c part 3: a scope anchor row is charged to the ceiling once per
+/// instruction (`SCOPE_ANCHOR_BYTES`), in the EH caches' share of
+/// `Held::Dispatch`: 400 more anchoring `push imm32` instructions hold at
+/// least 400 rows more than none.
+#[test]
+fn every_scope_anchor_row_is_charged() {
+    const PUSHES: u32 = 400;
+    let dispatch = |pushes: u32| {
+        let mut f = Fixture::new();
+        f.put(0x1000, &[0xc3]);
+        for n in 0..pushes {
+            f.push(0x1100 + 5 * n, 0x3000);
+        }
+        let image = f.image(true);
+        let work = Rc::new(Work::new());
+        let (_, trace) = validation::capture(|| {
+            discover_with_work(
+                &image,
+                &BTreeSet::from([0x1000]),
+                &mut Budget::for_image(&image),
+                &Checkpoint::never(),
+                false,
+                work.clone(),
+                0,
+            )
+        });
+        assert!(!trace.is_empty(), "a round boundary was checked");
+        work.held[Held::Dispatch as usize].get()
+    };
+    let (none, some) = (dispatch(0), dispatch(PUSHES));
+    assert!(
+        some >= none + u64::from(PUSHES) * SCOPE_ANCHOR_BYTES,
+        "{PUSHES} anchors hold {some} bytes of dispatch, none {none}"
+    );
+}
+
 mod synthetic;
