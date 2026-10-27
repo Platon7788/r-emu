@@ -272,8 +272,8 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
         "function_map/x86.rs",
         "self.nodes.len()",
-        1,
-        "dense lowest proposing site per already admitted candidate, bounded by the candidate allowance; no PE-declared count (S2b r6a)",
+        2,
+        "dense lowest proposing site, and the immutable R2/R3 inputs, per already admitted candidate, bounded by the candidate allowance; no PE-declared count (S2b r6a, r6a2)",
     ),
     (
         "function_map/x86/r4.rs",

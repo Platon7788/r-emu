@@ -309,6 +309,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             bodies: self.bodies.clone(),
             proposals: self.proposals.clone(),
             first_sites: self.first_sites.clone(),
+            r3: self.r3.clone(),
             reloc: self.reloc.clone(),
             has_reloc: self.has_reloc,
             bits: self.bits.clone(),

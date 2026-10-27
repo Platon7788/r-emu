@@ -446,6 +446,14 @@ struct Jump {
     /// Complete with 1024 entries and a further code pointer: the table cut.
     cut_next: bool,
 }
+/// A proposal target's immutable R2/R3 inputs, by node id: its EH4 owner,
+/// and once decoded, its decode entry and facts. At most 32 bytes per node,
+/// bounded by the candidate cap.
+#[derive(Clone, Copy)]
+struct R3Row {
+    eh4: Option<u32>,
+    decode: Option<(u32, Facts)>,
+}
 /// Retained capacity of the reused walk stack between walks: 8 bytes per
 /// entry, so at most 32 KiB is kept. A walk that grew the stack further
 /// releases the excess when it finishes.
@@ -502,6 +510,8 @@ struct Engine<'a, 'c, 'p> {
     /// Lowest proposing site per node id (`u32::MAX`: none); 4 bytes per
     /// node, bounded by the candidate cap.
     first_sites: Vec<u32>,
+    /// Per node id, its immutable R2/R3 inputs once proposed.
+    r3: Vec<Option<R3Row>>,
     /// Validated HIGHLOW sites, including read-only metadata fields.
     reloc: BTreeSet<u32>,
     /// Whether the image permits promotion in the I386 domain.
@@ -714,6 +724,24 @@ impl<'a> Engine<'a, '_, '_> {
                 Facts::from_raw(i, o, self.image.base())
             });
             assert_eq!(facts, expected, "cached decode facts {at:#x}");
+        }
+        if !memo {
+            self.budget.charge(if facts.len() == 0 {
+                15
+            } else {
+                facts.len() as u64
+            });
+            self.decoded.set_memo(id);
+        }
+        facts.result()
+    }
+    /// `charged` for an entry whose facts are already in hand: the round
+    /// memo test, the allowance refusal and the shared charge, unchanged.
+    fn charged_known(&mut self, id: usize, facts: Facts) -> Option<(Facts, Offsets)> {
+        let memo = self.decoded.memo(id);
+        if !memo && self.budget.left < 15 {
+            self.decode_cut = true;
+            return None;
         }
         if !memo {
             self.budget.charge(if facts.len() == 0 {
@@ -1135,13 +1163,54 @@ impl<'a> Engine<'a, '_, '_> {
             self.first_sites.resize(self.nodes.len(), u32::MAX);
         }
         self.first_sites[id] = self.first_sites[id].min(site);
-        if let Some(&owner) = self.eh4.get(&target) {
+        if self.r3.len() <= id {
+            self.r3.resize(self.nodes.len(), None);
+        }
+        let row = match self.r3[id] {
+            Some(row) => row,
+            None => {
+                // The EH4 targets are fixed by the metadata scan, before any
+                // walk; the decode is filled in by the first charged one.
+                let row = R3Row {
+                    eh4: self.eh4.get(&target).copied(),
+                    decode: None,
+                };
+                self.r3[id] = Some(row);
+                row
+            }
+        };
+        if let Some(owner) = row.eh4 {
             let node = self.nodes.by_id_mut(id);
             node.reason = Some(Reason::ScopeFunclet { owner });
             node.rule = Some("R2");
             return;
         }
-        if let Some((i, _)) = self.auxiliary(target, Stage::R3)
+        // The same work unit, memo test and shared charge as a fresh R3
+        // decode; only the decode itself is replayed from this node's row.
+        let decoded = match row.decode {
+            Some((entry, facts)) => {
+                let before = self.budget.decoded;
+                let result = if self.work.instruction() {
+                    self.charged_known(entry as usize, facts)
+                } else {
+                    None
+                };
+                let bytes = self.budget.decoded - before;
+                self.auxiliary_counts(Stage::R3, 1, bytes);
+                result
+            }
+            None => {
+                let result = self.auxiliary(target, Stage::R3);
+                let entry = self.decoded.id(target);
+                if let Some(facts) = self.decoded.known(entry)
+                    && let Some(Some(row)) = self.r3.get_mut(id)
+                {
+                    row.decode = Some((entry as u32, facts));
+                }
+                result
+            }
+        };
+        if let Some((i, _)) = decoded
             && i.mnemonic() == Mnemonic::Jmp
             && i.len() == 5
             && let Some(destination) = i.near()
@@ -1982,6 +2051,7 @@ fn discover_with_work(
         bodies: Bodies::default(),
         proposals: Vec::new(),
         first_sites: Vec::new(),
+        r3: Vec::new(),
         reloc,
         has_reloc,
         bits,
