@@ -3817,6 +3817,58 @@ fn the_retained_bytes_ceiling_is_a_local_named_cut() {
     assert_eq!(reason(&out, 0x1200), Some(Reason::NotJudged));
 }
 
+/// C1 part 2: the containment index's term is its current value. A rebuild
+/// (forced here by a newly accepted non-call node) replaces it with the
+/// rebuilt index's, the same geometry's same bytes, never adds to it; a
+/// released index counts nothing.
+#[test]
+fn the_relation_term_is_the_current_index_not_a_running_total() {
+    let checkpoint = Checkpoint::never();
+    let work = Rc::new(Work::new());
+    let mut nodes = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
+    for n in 0..4u32 {
+        let at = 0x10_0000 + 0x100 * n;
+        nodes.insert(
+            at,
+            Node {
+                accepted: true,
+                call: true,
+                ..Node::default()
+            },
+        );
+        let mut body = Body::default();
+        body.cover(at, at + 8, false, false);
+        for k in 0..4 {
+            body.code.starts.push(at + 2 * k);
+            body.code.flags.push(0x12);
+            body.strong.starts.push(at + 2 * k);
+            body.strong.flags.push(0x12);
+        }
+        bodies.insert(at, body);
+    }
+    let relations = |work: &Work| work.held[Held::Relations as usize].get();
+    let mut graph = Relations::new(&nodes, &bodies, work.clone(), &checkpoint);
+    let first = relations(&work);
+    assert!(first > 0);
+    nodes.insert(
+        0x80_0000,
+        Node {
+            accepted: true,
+            ..Node::default()
+        },
+    );
+    graph.sync(&nodes, &bodies);
+    assert_eq!(graph.rebuilds(), 1);
+    assert_eq!(relations(&work), first, "a rebuild replaces the term");
+    assert_eq!(
+        work.held_total.get(),
+        work.held.iter().map(Cell::get).sum::<u64>()
+    );
+    graph.release();
+    assert_eq!(relations(&work), 0, "a released index holds nothing");
+}
+
 /// C1 part 2: the relocation bitset answers every RVA, and lists the sites
 /// in order, as the ordered set of the same sites did, the sites in zero
 /// fill included.
