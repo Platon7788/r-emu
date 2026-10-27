@@ -1718,7 +1718,10 @@ fn many_jumps_through_one_table_retain_no_per_jump_targets() {
     });
     let last = trace.last().expect("rounds");
     assert_eq!(last.jumps, JUMPS as usize);
-    assert!(last.slots > ENTRIES as usize, "every slot and the terminator");
+    assert!(
+        last.slots > ENTRIES as usize,
+        "every slot and the terminator"
+    );
     let per_jump_copies = (JUMPS * ENTRIES * 4) as usize;
     let bound = JUMPS as usize * 64 + WALK_PENDING_RETAINED * 8;
     assert!(
