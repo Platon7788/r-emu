@@ -2252,12 +2252,18 @@ fn work_cut_is_checked_before_the_round_memo() {
     f.branch(0x1000, 0xe8, 0x1100);
     f.branch(0x1005, 0xe8, 0x1200);
     f.put(0x100a, &[0xc3]);
-    // 0x1100 is walked first and memoises 0x1210.. on its tail path.
-    f.branch(0x1100, 0xe9, 0x1210);
+    // 0x1100 is walked first and memoises 0x1210.. on its tail path. Its
+    // entry is a nop, so R3 does not make it a jump thunk.
+    f.put(0x1100, &[0x90]);
+    f.branch(0x1101, 0xe9, 0x1210);
     f.put(0x1200, &[0x90; 0x20]);
     f.put(0x1220, &[0xc3]);
     let complete = compare_lab(&f, &[0x1000], None, 0);
-    assert!(accepted(&complete).contains(&0x1200));
+    assert_eq!(
+        accepted(&complete),
+        BTreeSet::from([0x1100, 0x1200]),
+        "both are walked bodies"
+    );
     let image = f.image(true);
     let (mut walk_cuts, mut r4_cuts) = (0, 0);
     for limit in 1..160 {
@@ -2284,12 +2290,14 @@ fn work_cut_is_checked_before_the_round_memo() {
             continue;
         }
         let last = trace.last().expect("a cut round is recorded");
+        // 0x1100's complete walk in the same round memoised 0x1210..0x1220.
+        let memoised = last.bodies.get(&0x1100).is_some_and(|b| !b.1);
         for (&at, &(bad, cut, end)) in &last.bodies {
             assert_eq!(
                 bad, None,
                 "limit {limit}: work cut labelled R6(a) in {at:#x}"
             );
-            walk_cuts += usize::from(at == 0x1200 && cut && end >= 0x1210);
+            walk_cuts += usize::from(memoised && at == 0x1200 && cut && end >= 0x1210);
         }
         for (&at, n) in &last.nodes {
             assert!(

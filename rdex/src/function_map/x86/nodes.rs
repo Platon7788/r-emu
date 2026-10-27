@@ -180,6 +180,14 @@ impl Nodes {
             self.order = merged;
         }
         self.sorted = self.order.len();
+        // Every reader of address order relies on this; validation checks it.
+        #[cfg(any(test, rdex_x86_validation))]
+        assert!(
+            self.order
+                .windows(2)
+                .all(|w| self.rows[w[0]].at < self.rows[w[1]].at),
+            "node ids out of address order"
+        );
     }
     pub fn begin(&mut self) {
         self.order();
