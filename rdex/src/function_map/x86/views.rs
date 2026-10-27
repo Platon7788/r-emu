@@ -21,16 +21,31 @@ struct Witness {
     epoch: usize,
     best: Option<(u32, Reason)>,
 }
-/// What one node holds here at the worst instant (C1b part 2; the rules are
-/// in `x86.rs`): its places in the live and table sets, its two id-set bits
-/// (a byte, rounded up), its relation-dirty id, dirty and walked bits and
-/// relation input, and its witness.
+/// What one node keeps here in every phase (C1b part 2, C1d part 2; the
+/// rules are in `x86.rs`): its places in the live and table sets, its two
+/// id-set bits (a byte, rounded up), its relation-dirty id, dirty and
+/// walked bits and relation input, and its witness.
 pub(super) const NODE_BYTES: u64 = 2 * btree_more(4, 0)
     + 1
-    + vec_unit(std::mem::size_of::<usize>())
-    + 2 * vec_unit(1)
-    + vec_unit(std::mem::size_of::<Option<RelationInput>>())
+    + vec_kept(std::mem::size_of::<usize>())
+    + 2 * vec_kept(1)
+    + vec_kept(std::mem::size_of::<Option<RelationInput>>())
     + btree_more(4, std::mem::size_of::<Witness>());
+/// The largest element of the lists above (C1d part 2).
+pub(super) const LARGEST_ELEMENT: u64 = {
+    let input = std::mem::size_of::<Option<RelationInput>>();
+    let id = std::mem::size_of::<usize>();
+    (if input > id { input } else { id }) as u64
+};
+/// What `relation_changes` holds per node beside the kept views (C1d part
+/// 2): the relation-dirty list it took, and the changes list it makes.
+pub(super) const CHANGES_BYTES: u64 = vec_kept(std::mem::size_of::<usize>()) + CHANGED_BYTES;
+/// The changes list `relation_changes` returns, which the sync and the
+/// selection read: a u32 per node in a doubling list.
+pub(super) const CHANGED_BYTES: u64 = vec_unit(4);
+/// The next walks' list (`IdSet::addresses`) while it is made: a u32 per
+/// node in a doubling list.
+pub(super) const NEXT_BYTES: u64 = vec_unit(4);
 /// A set of node ids: one bit per admitted candidate, bounded by the
 /// candidate cap. Membership is a bit test; the members in address order
 /// are read through the node ids' address order.

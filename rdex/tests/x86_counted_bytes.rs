@@ -11,11 +11,35 @@
 //!
 //! This replaces the weight tests that compare a weight with its own
 //! derivation (C1b's, kept as documentation): here a weight that is too
-//! small fails against the allocator, whatever its derivation said.
+//! small fails against the allocator, whatever its derivation said, on an
+//! input where its kind is most of what discovery holds.
 //!
-//! The inputs: every in-tree x86 image, a synthetic one whose discovery
-//! holds mostly nodes, and, while they are on this host, a few of its 32-bit
-//! system DLLs (only their memory is looked at here).
+//! What it does not establish (C1d part 3):
+//! - **Admission order.** It compares sizes, not the order of an admission
+//!   and the allocation it admits: a structure made a moment before it is
+//!   admitted, and admitted at once, holds the same bytes at every boundary
+//!   and at the peak. That order is pinned by tests in the crate that watch
+//!   the event itself (`the_relocation_read_is_admitted_before_it_is_made`).
+//! - **Every instant.** It compares the live bytes with the counted ones at
+//!   the boundaries (discovery's start, the relocation facts made, the
+//!   metadata scan done, every round), and each interval's live peak with
+//!   that interval's counted peak (C1d), not with the count of the same
+//!   instant: inside an interval, a shortfall at one instant is covered by
+//!   a larger count at another.
+//! - **One kind alone, on a real input.** The sums are compared, so one
+//!   kind's surplus covers another's shortfall. Each synthetic input below
+//!   is made so that one kind is most of what discovery holds, with an
+//!   allowance of 1 MiB: there a halved weight of that kind goes red. A
+//!   kind's weight is held to the allocator only on the input that makes
+//!   it dominant.
+//!
+//! The inputs: every in-tree x86 image; while they are on this host, a few
+//! of its 32-bit system DLLs (only their memory is looked at here); and
+//! five synthetic images, each dominated by one kind: nodes walked (calls
+//! to many leaves), nodes alone (calls to jump thunks, never walked), the
+//! decode cache (one long straight-line body), the containment index (many
+//! owners sharing one run of instructions) and the EH caches (many anchoring
+//! pushes).
 
 mod host_files;
 mod pe_fixture;
@@ -28,11 +52,11 @@ use rdex::function_map::{FunctionMap, x86_counted_bytes_probe};
 use rdex::pe_image::PeImage;
 
 /// What x86 discovery holds without counting it, as `rdex/src/limits.rs`
-/// states it (`X86_UNCOUNTED_BYTES`): the transient copies of one scope
-/// table's or FuncInfo's records, the IAT intervals, the walk stack kept
-/// between walks, hash tables under 32 buckets and vectors under their
-/// first growth.
-const UNCOUNTED: u64 = 24 << 20;
+/// states it (`X86_UNCOUNTED_BYTES`): the IAT intervals and the sort's
+/// buffer beside them, the targets of one FuncInfo handed to a walk step,
+/// the chain arena's slack, the walk stack kept between walks, hash tables
+/// under 32 buckets and vectors under their first growth.
+const UNCOUNTED: u64 = 34 << 20;
 
 /// Live heap bytes, and their peak since the last reset.
 static LIVE: AtomicU64 = AtomicU64::new(0);
@@ -98,43 +122,55 @@ static COUNTED_PEAK: AtomicU64 = AtomicU64::new(0);
 /// At the last boundary: the live bytes, and the count by kind.
 static LAST_LIVE: AtomicU64 = AtomicU64::new(0);
 static LAST_KINDS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// The live peak over the run.
+static LIVE_PEAK: AtomicU64 = AtomicU64::new(0);
 
+/// The probe: `held` counted now, `peak` the counted peak since the last
+/// boundary (C1d part 3), `kinds` the count by kind. The live peak is read,
+/// and restarted, per interval too, so each interval's live peak is held to
+/// that interval's counted peak, never to a larger count made elsewhere in
+/// the run.
 fn probe(held: u64, peak: u64, kinds: &[u64]) {
+    let now = LIVE.load(Ordering::Relaxed);
     if !STARTED.swap(true, Ordering::Relaxed) {
-        let live = LIVE.load(Ordering::Relaxed);
-        BASE.store(live, Ordering::Relaxed);
-        PEAK.store(live, Ordering::Relaxed);
+        BASE.store(now, Ordering::Relaxed);
+        PEAK.store(now, Ordering::Relaxed);
         return;
     }
     let base = BASE.load(Ordering::Relaxed);
-    let live = LIVE.load(Ordering::Relaxed).saturating_sub(base);
-    let live_peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+    let live = now.saturating_sub(base);
+    let live_peak = PEAK.swap(now, Ordering::Relaxed).saturating_sub(base);
     BOUNDARIES.fetch_add(1, Ordering::Relaxed);
     LIVE_OVER.fetch_max(live as i64 - held as i64, Ordering::Relaxed);
     PEAK_OVER.fetch_max(live_peak as i64 - peak as i64, Ordering::Relaxed);
     COUNTED_PEAK.fetch_max(peak, Ordering::Relaxed);
+    LIVE_PEAK.fetch_max(live_peak, Ordering::Relaxed);
     LAST_LIVE.store(live, Ordering::Relaxed);
     for (last, &kind) in LAST_KINDS.iter().zip(kinds) {
         last.store(kind, Ordering::Relaxed);
     }
 }
 
-/// One build at a time: the counters are the process's.
+/// One test at a time, from its first allocation to its last: the counters
+/// are the process's, so a test building its input on another thread would
+/// be seen as discovery's.
 static ONE: Mutex<()> = Mutex::new(());
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ONE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
-/// Build `bytes`' map under the probe; the boundaries seen, the most live
-/// bytes over the counted ones, the most peak over the counted peak, and
-/// the counted peak.
+/// Build `bytes`' map under the probe (the caller holds [`alone`]); the
+/// boundaries seen, the most live bytes over the counted ones, the most
+/// peak over the counted peak, and the counted peak.
 fn measure(bytes: &[u8]) -> (u64, i64, i64, u64) {
-    let _one = ONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let image = PeImage::load(bytes).expect("an in-tree or system PE32");
+    let image = PeImage::load(bytes).expect("an in-tree, synthetic or system PE32");
     STARTED.store(false, Ordering::Relaxed);
     BOUNDARIES.store(0, Ordering::Relaxed);
     LIVE_OVER.store(i64::MIN, Ordering::Relaxed);
     PEAK_OVER.store(i64::MIN, Ordering::Relaxed);
     COUNTED_PEAK.store(0, Ordering::Relaxed);
+    LIVE_PEAK.store(0, Ordering::Relaxed);
     x86_counted_bytes_probe(Some(probe));
     let map = FunctionMap::of(&image, None);
     x86_counted_bytes_probe(None);
@@ -151,25 +187,37 @@ fn measure(bytes: &[u8]) -> (u64, i64, i64, u64) {
 /// The functions of the last map `measure` built.
 static FUNCTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// The synthetic image's uncounted allowance: it has no scope table, no
-/// FuncInfo and no import, and its walks are of at most 501 instructions,
-/// so of `UNCOUNTED`'s terms only the small tables and vectors are left.
-/// At `UNCOUNTED` itself a node weight would have to fall below about 10
-/// bytes to show (measured: a weight of 0 exceeds it by 0.98 MB); at this
-/// one, below what a node holds at the peak.
+/// A synthetic image's uncounted allowance: none has a scope table that
+/// reads, a FuncInfo or an import, and their walk stacks stay small, so of
+/// `UNCOUNTED`'s terms only the small tables and vectors are left. At
+/// `UNCOUNTED` itself a weight would have to be far below what its kind
+/// holds to show; at this one, a halved weight of the dominant kind shows.
 const SYNTHETIC_UNCOUNTED: u64 = 1 << 20;
 
+/// The counted kinds, in `Held`'s order (`function_map/x86.rs`).
+const KINDS: [&str; 10] = [
+    "decode",
+    "bodies",
+    "walk",
+    "proposals",
+    "relations",
+    "dispatch",
+    "nodes",
+    "relocations",
+    "selection",
+    "components",
+];
+
 /// Measure `bytes` and hold what x86 discovery held to what it counted,
-/// beyond `allowed` bytes held uncounted.
-fn check(name: &str, bytes: &[u8], allowed: u64) {
+/// beyond `allowed` bytes held uncounted; the counts by kind at the last
+/// boundary.
+fn check(name: &str, bytes: &[u8], allowed: u64) -> [u64; 10] {
     let (boundaries, live_over, peak_over, counted) = measure(bytes);
-    let kinds: Vec<u64> = LAST_KINDS
-        .iter()
-        .map(|k| k.load(Ordering::Relaxed))
-        .collect();
+    let kinds: [u64; 10] = std::array::from_fn(|k| LAST_KINDS[k].load(Ordering::Relaxed));
     println!(
-        "{name}: {boundaries} boundaries, {} functions, counted peak {counted}, live over counted {live_over}, peak over counted peak {peak_over}, uncounted allowance {allowed}; at the last boundary live {} and by kind {kinds:?}",
+        "{name}: {boundaries} boundaries, {} functions, counted peak {counted}, live peak {}, live over counted {live_over}, peak over counted peak {peak_over}, uncounted allowance {allowed}; at the last boundary live {} and by kind {kinds:?}",
         FUNCTIONS.load(Ordering::Relaxed),
+        LIVE_PEAK.load(Ordering::Relaxed),
         LAST_LIVE.load(Ordering::Relaxed)
     );
     assert!(boundaries >= 2, "{name}: a start and a round");
@@ -180,6 +228,23 @@ fn check(name: &str, bytes: &[u8], allowed: u64) {
     assert!(
         peak_over <= allowed as i64,
         "{name}: x86 discovery's live peak exceeded its counted peak by {peak_over} bytes, beyond the {allowed} allowed uncounted"
+    );
+    kinds
+}
+
+/// [`check`] a synthetic image with the synthetic allowance, and require
+/// that `kind` is the largest counted kind at its last boundary: the kind
+/// whose weight this input holds to the allocator.
+fn check_dominated(name: &str, bytes: &[u8], kind: &str) {
+    let kinds = check(name, bytes, SYNTHETIC_UNCOUNTED);
+    let (largest, _) = kinds
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, &bytes)| bytes)
+        .expect("ten kinds");
+    assert_eq!(
+        KINDS[largest], kind,
+        "{name}: {kind} is not the largest counted kind ({kinds:?})"
     );
 }
 
@@ -194,7 +259,7 @@ const REPO: &[&str] = &[
 ];
 const SYSWOW64: &[&str] = &["kernel32.dll", "user32.dll", "msvcrt.dll", "shlwapi.dll"];
 
-/// The synthetic image's shape: its entry calls `MIDS` functions, each of
+/// The many-nodes image's shape: its entry calls `MIDS` functions, each of
 /// which calls `LEAVES` functions of its own.
 const MIDS: u32 = 200;
 const LEAVES: u32 = 500;
@@ -204,9 +269,14 @@ fn put(text: &mut [u8], at: u32, bytes: &[u8]) {
     text[at..at + bytes.len()].copy_from_slice(bytes);
 }
 
-fn call(text: &mut [u8], at: u32, target: u32) {
-    put(text, at, &[0xe8]);
+/// A `call rel32` (`0xe8`) or `jmp rel32` (`0xe9`) at `at` to `target`.
+fn branch(text: &mut [u8], opcode: u8, at: u32, target: u32) {
+    put(text, at, &[opcode]);
     put(text, at + 1, &target.wrapping_sub(at + 5).to_le_bytes());
+}
+
+fn call(text: &mut [u8], at: u32, target: u32) {
+    branch(text, 0xe8, at, target);
 }
 
 /// A PE32 whose discovery holds mostly nodes: `MIDS * LEAVES` leaves
@@ -259,8 +329,162 @@ fn many_nodes() -> Vec<u8> {
     .build()
 }
 
+/// A PE32 of `text` at `TEXT_RVA` (its entry there), `rdata` in a
+/// read-only section after it, and a relocation directory of the HIGHLOW
+/// `sites`, in blocks of one page each (C1d part 2).
+fn image(text: Vec<u8>, rdata: &[u8], sites: &[u32]) -> Vec<u8> {
+    use pe_fixture::{
+        DIRECTORY_BASERELOC, Fixture, IMAGE_REL_BASED_HIGHLOW, IMAGE_SCN_CNT_INITIALIZED_DATA,
+        IMAGE_SCN_MEM_READ, Section, TEXT_RVA,
+    };
+    let rdata_rva = (TEXT_RVA + text.len() as u32).next_multiple_of(0x1000);
+    let reloc_rva = (rdata_rva + rdata.len().max(1) as u32).next_multiple_of(0x1000);
+    let mut blocks = Vec::new();
+    let mut sites = sites.to_vec();
+    sites.sort_unstable();
+    for page in sites.chunk_by(|a, b| a & !0xfff == b & !0xfff) {
+        let entries = page.len().next_multiple_of(2);
+        blocks.extend((page[0] & !0xfff).to_le_bytes());
+        blocks.extend((8 + 2 * entries as u32).to_le_bytes());
+        for &site in page {
+            blocks.extend(((IMAGE_REL_BASED_HIGHLOW << 12) | (site & 0xfff) as u16).to_le_bytes());
+        }
+        if page.len() % 2 == 1 {
+            blocks.extend(0u16.to_le_bytes());
+        }
+    }
+    let size = blocks.len() as u32;
+    Fixture {
+        entry_point: TEXT_RVA,
+        size_of_image: (reloc_rva + size).next_multiple_of(0x1000),
+        ..Fixture::x86()
+    }
+    .section(Section::text(text))
+    .section(Section::new(
+        ".rdata",
+        rdata_rva,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        if rdata.is_empty() {
+            vec![0]
+        } else {
+            rdata.to_vec()
+        },
+    ))
+    .section(Section::new(
+        ".reloc",
+        reloc_rva,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        blocks,
+    ))
+    .directory(DIRECTORY_BASERELOC, reloc_rva, size)
+    .build()
+}
+
+/// `mov eax, imm32` at `TEXT_RVA` naming the entry's own address: the one
+/// relocation site a synthetic image needs for x86 discovery to run.
+fn anchor_entry(text: &mut [u8]) -> u32 {
+    use pe_fixture::{PREFERRED_BASE_32, TEXT_RVA};
+    put(text, TEXT_RVA, &[0xb8]);
+    put(
+        text,
+        TEXT_RVA + 1,
+        &(PREFERRED_BASE_32 as u32 + TEXT_RVA).to_le_bytes(),
+    );
+    TEXT_RVA + 1
+}
+
+/// Nodes alone (C1d part 2): the entry calls `THUNKS` distinct `jmp rel32`
+/// thunks. Each target is a node, refused as a jump thunk (R3) before any
+/// proposal is stored and never walked, so it holds a node and two decode
+/// entries; the entry's body holds a call instruction for it. Every other
+/// kind is a small share.
+const THUNKS: u32 = 100_000;
+fn many_thunks() -> Vec<u8> {
+    use pe_fixture::TEXT_RVA;
+    let calls = TEXT_RVA + 5;
+    let ret = calls + 5 * THUNKS;
+    let thunks = (ret + 1).next_multiple_of(16);
+    let end = thunks + 5 * THUNKS;
+    let mut text = vec![0xcc_u8; (end - TEXT_RVA) as usize];
+    let site = anchor_entry(&mut text);
+    for n in 0..THUNKS {
+        call(&mut text, calls + 5 * n, thunks + 5 * n);
+        branch(&mut text, 0xe9, thunks + 5 * n, ret);
+    }
+    put(&mut text, ret, &[0xc3]);
+    image(text, &[], &[site])
+}
+
+/// The decode cache (C1d part 2): one straight-line body of `STRAIGHT`
+/// one-byte instructions (`inc eax` and `dec eax` in turn), a node and an
+/// entry each.
+const STRAIGHT: u32 = 900_000;
+fn straight_line() -> Vec<u8> {
+    use pe_fixture::TEXT_RVA;
+    let mut text = vec![0xcc_u8; 5 + STRAIGHT as usize + 1];
+    let site = anchor_entry(&mut text);
+    for n in 0..STRAIGHT {
+        put(
+            &mut text,
+            TEXT_RVA + 5 + n,
+            &[if n % 2 == 0 { 0x40 } else { 0x48 }],
+        );
+    }
+    put(&mut text, TEXT_RVA + 5 + STRAIGHT, &[0xc3]);
+    image(text, &[], &[site])
+}
+
+/// The containment index (C1d part 2): the entry calls `OWNERS` targets
+/// `RUN / OWNERS` bytes apart in one run of `RUN` one-byte instructions
+/// ending in `ret`, so each owner's body is a suffix of the run, sharing its
+/// strong instructions with every owner before it: about `OWNERS * RUN / 2`
+/// chain rows. `PADDING` bytes of `int3` raise the image's decode budget,
+/// which the relation-entry and visit limits follow, above what that needs.
+const OWNERS: u32 = 500;
+const RUN: u32 = 4000;
+const PADDING: u32 = 8 << 20;
+fn shared_run() -> Vec<u8> {
+    use pe_fixture::TEXT_RVA;
+    let run = (TEXT_RVA + 5 + 5 * OWNERS + 1).next_multiple_of(16);
+    let mut text = vec![0xcc_u8; (run + RUN + 1 - TEXT_RVA + PADDING) as usize];
+    let site = anchor_entry(&mut text);
+    for n in 0..OWNERS {
+        call(&mut text, TEXT_RVA + 5 + 5 * n, run + n * (RUN / OWNERS));
+    }
+    put(&mut text, TEXT_RVA + 5 + 5 * OWNERS, &[0xc3]);
+    for n in 0..RUN {
+        put(&mut text, run + n, &[if n % 2 == 0 { 0x40 } else { 0x48 }]);
+    }
+    put(&mut text, run + RUN, &[0xc3]);
+    image(text, &[], &[site])
+}
+
+/// The EH caches (C1d part 2): after the entry's `ret`, `ANCHORS`
+/// `push imm32` instructions whose relocated immediates all name one table
+/// in a read-only section: the metadata scan records a scope anchor for
+/// each. Just past 2^18, so the anchor lists' last doubling, their most
+/// at once, comes near the scan's end and its count.
+const ANCHORS: u32 = 270_000;
+fn many_anchors() -> Vec<u8> {
+    use pe_fixture::{PREFERRED_BASE_32, TEXT_RVA};
+    let pushes = TEXT_RVA + 1;
+    let mut text = vec![0xcc_u8; (1 + 5 * ANCHORS) as usize];
+    put(&mut text, TEXT_RVA, &[0xc3]);
+    let table_rva = (TEXT_RVA + text.len() as u32).next_multiple_of(0x1000);
+    let table = PREFERRED_BASE_32 as u32 + table_rva;
+    let mut sites = Vec::with_capacity(ANCHORS as usize);
+    for n in 0..ANCHORS {
+        let at = pushes + 5 * n;
+        put(&mut text, at, &[0x68]);
+        put(&mut text, at + 1, &table.to_le_bytes());
+        sites.push(at + 1);
+    }
+    image(text, &[0; 64], &sites)
+}
+
 #[test]
 fn the_counted_bytes_cover_what_x86_discovery_holds() {
+    let _alone = alone();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let windows = std::env::var_os("SystemRoot")
         .map_or_else(|| std::path::PathBuf::from(r"C:\Windows"), Into::into);
@@ -298,9 +522,45 @@ fn the_counted_bytes_cover_what_x86_discovery_holds() {
         measured += 1;
     }
     assert!(measured >= REPO.len(), "every in-tree input is measured");
-    check("synthetic:many-nodes", &many_nodes(), SYNTHETIC_UNCOUNTED);
+    check_dominated("synthetic:many-nodes", &many_nodes(), "nodes");
     assert!(
         FUNCTIONS.load(Ordering::Relaxed) > u64::from(MIDS * LEAVES),
         "the synthetic image's leaves are functions"
     );
+}
+
+/// C1d part 2: a node-only input, the nodes' weight held to the allocator
+/// where nodes are almost all discovery holds.
+#[test]
+fn the_node_weight_covers_nodes_alone() {
+    let _alone = alone();
+    check_dominated("synthetic:node-only", &many_thunks(), "nodes");
+    assert!(
+        FUNCTIONS.load(Ordering::Relaxed) <= 2,
+        "the thunks' targets are refused, not functions"
+    );
+}
+
+/// C1d part 2: a decode-heavy input, the decode cache's weights held to
+/// the allocator.
+#[test]
+fn the_decode_cache_is_counted_on_a_long_body() {
+    let _alone = alone();
+    check_dominated("synthetic:decode-heavy", &straight_line(), "decode");
+}
+
+/// C1d part 2: a relation-heavy input, the containment index's weights
+/// held to the allocator.
+#[test]
+fn the_containment_index_is_counted_on_shared_instructions() {
+    let _alone = alone();
+    check_dominated("synthetic:relation-heavy", &shared_run(), "relations");
+}
+
+/// C1d part 2: an EH-heavy input, the scope anchors' weight held to the
+/// allocator.
+#[test]
+fn the_eh_caches_are_counted_on_many_anchors() {
+    let _alone = alone();
+    check_dominated("synthetic:eh-heavy", &many_anchors(), "dispatch");
 }

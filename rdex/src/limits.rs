@@ -1532,9 +1532,12 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // - per node, at most C of them: the node row and its address index (about
 //   56 B; C1c), support and reach state (about 60 B), views (about 48 B),
 //   the cached local judgement (16 B), the R3 row (32 B), the R4 row
-//   (12 B), the first proposing site (4 B), the body record (72 B), and a
-//   full containment pass's sets and counts: about 400 B, 0.42 GB at C, a
-//   constant; the sparse components cache, O(live), counted when made;
+//   (12 B), the first proposing site (4 B), the body record (72 B); and in
+//   one phase at a time (C1d: charged as the largest, not their sum) a
+//   full containment pass's sets and counts or the sparse cache's, about
+//   400 B, or the output's row, about 350 B: 0.42 GB at C, a constant;
+//   the sparse components cache's adjacency and plans, O(live), counted
+//   when made;
 // - walk buffers, reused across walks: the stack keeps at most 4096 entries
 //   (32 KiB) between walks, and the geometry buffer one 8 B row per fresh
 //   instruction of the largest walk, at most 2 * MAX_FUNCTION_DECODE_BYTES
@@ -1601,6 +1604,9 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 ///   doubling: 1 MiB;
 /// - the walk stack kept between walks: 32 KiB; hash tables under 32
 ///   buckets and vectors under their first growth: under 64 KiB;
+/// - the block slack (rounding and header) of a node's lists, which the
+///   node weight counts by element (C1d): at most 64 lists live at once,
+///   4,160 bytes each: 260 KiB;
 ///
 /// rounded up. The IAT read's own transients (the loader-written list and
 /// the import records, `loader_written.rs`) are the import readers', bounded

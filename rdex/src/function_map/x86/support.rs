@@ -2,19 +2,38 @@
 //! has finalized its cut flag. No existing proposal is subsequently modified.
 use super::*;
 
-/// What one node holds here at the worst instant (C1b part 2; the rules are
-/// in `x86.rs`): its outgoing and incoming list headers and, once a list
-/// holds anything, its block of at least 4 ids (its further ids are the
-/// proposals' `SUPPORT_EDGE_BYTES`); its evidence, rejected, dirty and
+/// What one node keeps here in every phase (C1b part 2, C1d part 2; the
+/// rules are in `x86.rs`): its outgoing and incoming list headers and, once
+/// a list holds anything, its block of at least 4 ids (its further ids are
+/// the proposals' `SUPPORT_EDGE_BYTES`); its evidence, rejected, dirty and
 /// call-input bits; its proposer and demotion address; its dirty id; and
 /// per reach pass its input and reached bits and its marked, dirty and
-/// queued entries.
+/// queued entries (u32 since C1c lever 4).
 pub(super) const NODE_BYTES: u64 = 2
-    * (vec_unit(std::mem::size_of::<Vec<u32>>()) + heap_block(4 * std::mem::size_of::<u32>()))
-    + 4 * vec_unit(1)
-    + 2 * vec_unit(4)
-    + vec_unit(std::mem::size_of::<usize>())
-    + 2 * (2 * vec_unit(1) + 3 * vec_unit(std::mem::size_of::<usize>()));
+    * (vec_kept(std::mem::size_of::<Vec<u32>>()) + heap_block(4 * std::mem::size_of::<u32>()))
+    + 4 * vec_kept(1)
+    + 3 * vec_kept(4)
+    + 2 * (2 * vec_kept(1) + 3 * vec_kept(4));
+/// The largest element of the lists above (C1d part 2): a list header.
+pub(super) const LARGEST_ELEMENT: u64 = std::mem::size_of::<Vec<u32>>() as u64;
+/// The dirty ids while the reason pass has taken them (C1d part 2): their
+/// list's room, at most two per node.
+pub(super) const DIRTY_TAKEN_BYTES: u64 = vec_kept(4);
+/// What a support pass holds per node beside the kept state (C1d part 2):
+/// the larger of its candidate list (the drained reach journal extended by
+/// the reach's dirty ids: its old block and its grown one, at most six ids
+/// per node) and, after it, the drained call journal with the recheck list
+/// (a usize per node in a doubling list; its ids per proposal are the
+/// proposals' `SUPPORT_EDGE_BYTES`).
+pub(super) const APPLY_BYTES: u64 = {
+    let candidates = 6 * 4;
+    let recheck = vec_kept(4) + vec_unit(std::mem::size_of::<usize>());
+    if candidates > recheck {
+        candidates
+    } else {
+        recheck
+    }
+};
 
 #[derive(Default)]
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]

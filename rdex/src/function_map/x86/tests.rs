@@ -3676,7 +3676,9 @@ fn the_weight_rules_bound_what_std_and_the_heap_hold() {
 /// C1b part 2: each per-unit weight is at least the sum, from first
 /// principles, of what it names: a hash item `24/7 (slot + 1)`, a further
 /// B-tree element a fifth of a node's heap block, a vector element three
-/// times its size.
+/// times its size (C1d: twice for a node's kept lists, with one list's
+/// growth charged once). Documentation of the derivation; the allocator
+/// test (`tests/x86_counted_bytes.rs`) is what holds a weight to bytes.
 #[test]
 fn the_per_unit_weights_cover_what_they_name() {
     use std::mem::size_of;
@@ -3688,33 +3690,45 @@ fn the_per_unit_weights_cover_what_they_name() {
     assert!(JUMP_BYTES >= jump, "{JUMP_BYTES} < {jump}");
     let edge = 4 * 3 * size_of::<usize>() as u64;
     assert!(SUPPORT_EDGE_BYTES >= edge, "{SUPPORT_EDGE_BYTES} < {edge}");
-    // A node: at least its row, address-index item, journal ids and
-    // order id (u32 ids, C1c lever 4); its support headers and bits; its
-    // judgement and R4 row.
+    // A node (C1d part 2: phase-aware): at least, kept, its row,
+    // address-index item, journal ids and order id at twice their size (u32
+    // ids, C1c lever 4); its support headers and bits; its judgement and R4
+    // row. Then one kept list's growth, at least the row's, and the largest
+    // phase, at least a full containment pass's and the sparse cache's.
     let row =
-        3 * size_of::<nodes::Slot>() as u64 + hash(size_of::<(u32, usize)>()) + (8 * 3 + 4) * 4;
+        2 * size_of::<nodes::Slot>() as u64 + hash(size_of::<(u32, usize)>()) + (8 * 2 + 2) * 4;
     assert!(nodes::NODE_BYTES >= row, "{} < {row}", nodes::NODE_BYTES);
     const {
-        assert!(support::NODE_BYTES >= 2 * 3 * size_of::<Vec<usize>>() as u64 + 2 * (32 + 16));
-        assert!(judgement::NODE_BYTES >= 3 * size_of::<Option<Node>>() as u64);
+        assert!(support::NODE_BYTES >= 2 * 2 * size_of::<Vec<usize>>() as u64 + 2 * (32 + 8));
+        assert!(judgement::NODE_BYTES >= 2 * size_of::<Option<Node>>() as u64);
+        assert!(NODE_GROWTH >= size_of::<nodes::Slot>() as u64);
         assert!(
-            NODE_BYTES
+            NODE_KEPT
                 >= nodes::NODE_BYTES
                     + support::NODE_BYTES
                     + views::NODE_BYTES
                     + judgement::NODE_BYTES
                     + r4::NODE_BYTES
-                    + components::NODE_BYTES
         );
+        assert!(phase_bytes(&NODE_PHASES) >= relations::SELECTION_NODE_BYTES);
+        assert!(phase_bytes(&NODE_PHASES) >= components::NODE_BYTES);
+        assert!(NODE_BYTES == NODE_KEPT + NODE_GROWTH + phase_bytes(&NODE_PHASES));
     }
+    let phases: Vec<String> = NODE_PHASES
+        .iter()
+        .map(|(name, bytes)| format!("{name} {bytes}"))
+        .collect();
     println!(
-        "weights: chain {CHAIN_BYTES}, span {SPAN_BYTES}, slot {SLOT_BYTES}, jump {JUMP_BYTES}, support edge {SUPPORT_EDGE_BYTES}, index slot {INDEX_SLOT_BYTES}, node {NODE_BYTES} (nodes {}, support {}, views {}, judgement {}, r4 {}, components {})",
+        "weights: chain {CHAIN_BYTES}, span {SPAN_BYTES}, slot {SLOT_BYTES}, jump {JUMP_BYTES}, support edge {SUPPORT_EDGE_BYTES}, index slot {INDEX_SLOT_BYTES}, node {NODE_BYTES} = kept {NODE_KEPT} (nodes {}, support {}, views {}, judgement {}, r4 {}) + growth {NODE_GROWTH} + phase {} (selection {}, components {}; {})",
         nodes::NODE_BYTES,
         support::NODE_BYTES,
         views::NODE_BYTES,
         judgement::NODE_BYTES,
         r4::NODE_BYTES,
-        components::NODE_BYTES
+        phase_bytes(&NODE_PHASES),
+        relations::SELECTION_NODE_BYTES,
+        components::NODE_BYTES,
+        phases.join(", ")
     );
 }
 

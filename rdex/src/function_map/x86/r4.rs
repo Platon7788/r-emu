@@ -17,10 +17,13 @@
 //! read again before the next round expires them, so it does not write them.
 use super::*;
 
-/// What one node holds here at the worst instant (C1b part 2; the rules are
-/// in `x86.rs`): its row, and its place among the flagged members.
+/// What one node keeps here in every phase (C1b part 2, C1d part 2; the
+/// rules are in `x86.rs`): its row, and its place among the flagged
+/// members.
 pub(super) const NODE_BYTES: u64 =
-    vec_unit(std::mem::size_of::<Row>()) + btree_more(4, std::mem::size_of::<usize>());
+    vec_kept(std::mem::size_of::<Row>()) + btree_more(4, std::mem::size_of::<usize>());
+/// The largest element of the lists above (C1d part 2).
+pub(super) const LARGEST_ELEMENT: u64 = std::mem::size_of::<Row>() as u64;
 
 /// Per node id, 12 bytes; the count is bounded by the candidate cap.
 #[derive(Clone, Copy)]

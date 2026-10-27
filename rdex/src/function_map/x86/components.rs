@@ -15,12 +15,17 @@ type Signature = Vec<(u32, bool, Vec<u32>)>;
 /// rows on the component search's stack (its own, and one per edge, at most
 /// one edge per live node while the cache is kept); its plan's place in the
 /// merge (a reference, a position and a head in the ready or cyclic set)
-/// and its demotion in the merged answer. Everything the cache keeps, and
-/// what a plan holds while it is made, is counted when it is made
-/// (`Components::held`, through `Graph::components`), not per node: a
+/// and its demotion in the merged answer; and (C1d) the lists the update
+/// asks the graph for (`relations::ASKED_NODE_BYTES`). Everything the cache
+/// keeps, and what a plan holds while it is made, is counted when it is
+/// made (`Components::held`, through `Graph::components`), not per node: a
 /// dense image keeps none of it.
-pub(super) const NODE_BYTES: u64 =
-    3 * btree_more(4, 0) + 3 * vec_unit(4) + 2 * vec_unit(8) + btree_more(16, 0) + btree_more(4, 4);
+pub(super) const NODE_BYTES: u64 = 3 * btree_more(4, 0)
+    + 3 * vec_unit(4)
+    + 2 * vec_unit(8)
+    + btree_more(16, 0)
+    + btree_more(4, 4)
+    + relations::ASKED_NODE_BYTES;
 /// A key of `forward` or `reverse` (C1c part 3): its element of the map
 /// and its set's first node.
 const KEY_BYTES: u64 = btree_more(4, std::mem::size_of::<BTreeSet<u32>>()) + btree_first(4, 0);

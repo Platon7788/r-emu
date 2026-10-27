@@ -21,16 +21,25 @@ pub(super) const R4: usize = 7;
 const JOURNALS: usize = 8;
 const ALL: u8 = ((1u16 << JOURNALS) - 1) as u8;
 
-/// What one node holds here at the worst instant (C1b part 2; the rules are
-/// in `x86.rs`): its row and its journal bits; its address-order id, held
-/// four times while `order` merges new ids (the old vector, the split-off
-/// new ids and the merged one); its id in each journal; its address-index
-/// item.
-pub(super) const NODE_BYTES: u64 = vec_unit(std::mem::size_of::<Slot>())
-    + vec_unit(1)
-    + 4 * std::mem::size_of::<u32>() as u64
-    + JOURNALS as u64 * vec_unit(std::mem::size_of::<u32>())
+/// What one node keeps here in every phase (C1b part 2, C1d part 2; the
+/// rules are in `x86.rs`): its row and its journal bits; its address-order
+/// id; its id in each journal (a journal holds each id once); its
+/// address-index item (a hash item, its table's growth included).
+pub(super) const NODE_BYTES: u64 = vec_kept(std::mem::size_of::<Slot>())
+    + vec_kept(1)
+    + vec_kept(4)
+    + JOURNALS as u64 * vec_kept(4)
     + hash_unit(std::mem::size_of::<(u32, usize)>());
+/// The largest element of the lists above (C1d part 2).
+pub(super) const LARGEST_ELEMENT: u64 = std::mem::size_of::<Slot>() as u64;
+/// What `order` holds per node beside the kept order while it merges new
+/// ids (C1d part 2): the new ids split off and the merged list, each made
+/// at its length (the kept order is not grown: it already held them).
+pub(super) const ORDER_BYTES: u64 = 2 * 4;
+/// A journal's list while `drain` has handed it over (C1d part 2): its
+/// room, at most two ids per node, beside the journal regrowing in its kept
+/// term.
+pub(super) const DRAINED_BYTES: u64 = vec_kept(4);
 
 /// A node's row (C1c lever 4: 40 bytes, its rule a byte and its generation
 /// a round count).

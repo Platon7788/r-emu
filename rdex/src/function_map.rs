@@ -1310,13 +1310,13 @@ impl X86DiscoveryTrace {
 
 /// Test seam (task X86-RECALL C1c part 3), not a supported item: `probe`
 /// is told, on this thread, the bytes x86 discovery's retained-bytes
-/// ceiling counts, their peak and the count by kind (decode cache, body
-/// arena, walk buffers, proposals, containment index, dispatch and EH
-/// caches, nodes, relocations, selection, component plans), when
-/// discovery starts and at
-/// every round boundary, so a test can hold them against what a counting
-/// allocator sees live (`rdex/tests/x86_counted_bytes.rs`). `None` clears
-/// it.
+/// ceiling counts, their peak since it was last told (C1d) and the count by
+/// kind (decode cache, body arena, walk buffers, proposals, containment
+/// index, dispatch and EH caches, nodes, relocations, selection, component
+/// plans), when discovery starts, once its relocation facts are made, once
+/// its metadata scan is done and at every round boundary, so a test can
+/// hold them against what a counting allocator sees live
+/// (`rdex/tests/x86_counted_bytes.rs`). `None` clears it.
 #[doc(hidden)]
 pub fn x86_counted_bytes_probe(probe: Option<fn(u64, u64, &[u64])>) {
     x86::set_round_probe(probe);

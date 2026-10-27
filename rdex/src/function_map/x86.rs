@@ -298,12 +298,27 @@ const HELD_KINDS: usize = 10;
 // - each heap block costs its size rounded up to its bucket, and a header
 //   (`heap_block`); a buffer counted by capacity costs at most
 //   `LARGE_BLOCK_SLACK` more.
+// C1d part 2: a node's weight is phase-aware. What a node holds in every
+// phase is summed, a list it keeps at twice its elements (`vec_kept`): the
+// old block of a list's growth is live only while that list grows, and one
+// list grows at a time, so the largest element of any kept list is charged
+// once (`NODE_GROWTH`). What a node holds only in one phase (a pass's sets
+// and lists, freed when it ends) is charged as the largest phase's, for no
+// two phases are live at once (`NODE_PHASES`).
 // The tests in `x86/tests.rs` (`weights`) check each against independent
-// layout arithmetic and the structures' own capacities.
+// layout arithmetic and the structures' own capacities, and
+// `tests/x86_counted_bytes.rs` against a counting allocator.
 
 /// Bytes a `Vec` element holds at the worst instant: three copies.
 const fn vec_unit(size: usize) -> u64 {
     3 * size as u64
+}
+/// Bytes an element of a kept `Vec` holds outside its own growth (C1d part
+/// 2): a list grown by doubling, or resized to a length, has at most twice
+/// its elements' room; while it grows its old block too, which a node's
+/// weight charges once for all its lists (`NODE_GROWTH`).
+const fn vec_kept(size: usize) -> u64 {
+    2 * size as u64
 }
 /// The heap's cost for one block of `size` bytes: rounded up to 16 bytes up
 /// to 512, to an eighth of the next power of two up to 16 KiB (twice the
@@ -405,25 +420,123 @@ const fn growing_block(n: usize, size: usize) -> u64 {
 /// seen set and in the cut set, each a `BTreeSet<u32>`.
 const JUMP_BYTES: u64 =
     hash_unit(std::mem::size_of::<(u32, Option<Jump>)>()) + 2 * btree_more(4, 0);
-/// A node, beyond its body record (in `Held::Bodies`): what each module
-/// holds for it (each states its own derivation), and here its first
-/// proposing site, its R3 row, its R4 link and memo log entry in the decode
-/// cache, its places in the containment index's three sets and in a
-/// rebuild's two candidate lists; and what a full containment pass holds
-/// for it (C1c part 3).
-const NODE_BYTES: u64 = relations::SELECTION_NODE_BYTES
-    + nodes::NODE_BYTES
+/// The largest of `values`.
+const fn largest(values: &[u64]) -> u64 {
+    let mut out = 0;
+    let mut at = 0;
+    while at < values.len() {
+        if values[at] > out {
+            out = values[at];
+        }
+        at += 1;
+    }
+    out
+}
+/// What a node holds in every phase (C1d part 2), beyond its body record
+/// (in `Held::Bodies`): what each module keeps for it (each states its own
+/// derivation), and here its first proposing site, its R3 row, its R4 link
+/// (a hash item) and memo log entry in the decode cache, its places in the
+/// containment index's three sets, and its place in the walk list a round
+/// walks (the list the previous judgement made, kept through the round).
+const NODE_KEPT: u64 = nodes::NODE_BYTES
     + support::NODE_BYTES
     + views::NODE_BYTES
     + judgement::NODE_BYTES
     + r4::NODE_BYTES
-    + components::NODE_BYTES
-    + vec_unit(4)
-    + vec_unit(std::mem::size_of::<Option<R3Row>>())
+    + vec_kept(4)
+    + vec_kept(std::mem::size_of::<Option<R3Row>>())
     + hash_unit(std::mem::size_of::<(u32, u32)>())
-    + vec_unit(4)
+    + vec_kept(4)
     + 3 * btree_more(4, 0)
-    + 2 * vec_unit(4);
+    + vec_kept(4);
+/// The old block of the one kept list growing at a time (C1d part 2): the
+/// largest element of a node's kept lists.
+const NODE_GROWTH: u64 = largest(&[
+    nodes::LARGEST_ELEMENT,
+    support::LARGEST_ELEMENT,
+    views::LARGEST_ELEMENT,
+    judgement::LARGEST_ELEMENT,
+    r4::LARGEST_ELEMENT,
+    std::mem::size_of::<Option<R3Row>>() as u64,
+]);
+/// What one phase of a round holds for a node beside its kept state, freed
+/// when the phase ends (C1d part 2); a list made in the phase at its worst
+/// instant (`vec_unit`). The phases, in a round's order:
+/// - `order`: the new ids merged into the address order;
+/// - `reason`: the reason pass's list, the drained journal extended by the
+///   dirty ids taken from support (its old block and its grown one), and
+///   that taken list;
+/// - `r4`: the drained journal with the linked ids (a usize list), then the
+///   memo log taken with them; or the flagged rows or the ordered pass's
+///   entries, each fewer;
+/// - `viable`, `views`, `publish`: a drained journal;
+/// - `support`: a support pass's own (`support::APPLY_BYTES`);
+/// - `changes`: the views' relation changes being made;
+/// - `sync`: the changes, and a rebuild's two candidate lists;
+/// - `select`: the changes, and the larger of a full containment pass's
+///   (`relations::SELECTION_NODE_BYTES`) and the sparse components cache's
+///   (`components::NODE_BYTES`): the cache runs the full pass only once
+///   its own scratch is freed;
+/// - `after`: the changes and the selection's demotions, with a list the
+///   graph is asked for (an owner's targets or a target's owners, as a set
+///   and as a list), or with a support pass's own (the recheck);
+/// - `next`: the next round's walk list being made;
+/// - `rollback`: after a cut, the round's walks and the settled bodies, as
+///   sets;
+/// - `output`: once the rounds end, the output's candidate (a row and its
+///   evidence's block) or accepted row, and its rule in the rules map and
+///   that map's copy in the trace.
+const NODE_PHASES: [(&str, u64); 14] = [
+    ("order", nodes::ORDER_BYTES),
+    (
+        "reason",
+        nodes::DRAINED_BYTES + 2 * vec_kept(4) + support::DIRTY_TAKEN_BYTES,
+    ),
+    (
+        "r4",
+        nodes::DRAINED_BYTES + vec_unit(std::mem::size_of::<usize>()) + vec_kept(4),
+    ),
+    ("viable", nodes::DRAINED_BYTES),
+    ("views", nodes::DRAINED_BYTES),
+    ("publish", nodes::DRAINED_BYTES),
+    ("support", support::APPLY_BYTES),
+    ("changes", views::CHANGES_BYTES),
+    ("sync", views::CHANGED_BYTES + 2 * vec_unit(4)),
+    (
+        "select",
+        views::CHANGED_BYTES + largest(&[relations::SELECTION_NODE_BYTES, components::NODE_BYTES]),
+    ),
+    (
+        "after",
+        views::CHANGED_BYTES
+            + btree_more(4, 4)
+            + largest(&[relations::ASKED_NODE_BYTES, support::APPLY_BYTES]),
+    ),
+    ("next", views::NEXT_BYTES),
+    ("rollback", 2 * btree_more(4, 0)),
+    (
+        "output",
+        vec_unit(std::mem::size_of::<Candidate>())
+            + heap_block(std::mem::size_of::<Evidence>())
+            + vec_unit(std::mem::size_of::<(u32, u32)>())
+            + 2 * btree_more(4, std::mem::size_of::<&str>()),
+    ),
+];
+/// The largest phase's bytes per node.
+const fn phase_bytes(phases: &[(&str, u64)]) -> u64 {
+    let mut out = 0;
+    let mut at = 0;
+    while at < phases.len() {
+        if phases[at].1 > out {
+            out = phases[at].1;
+        }
+        at += 1;
+    }
+    out
+}
+/// A node's weight (C1d part 2): what it keeps, the one growing list's old
+/// block, and its largest phase's.
+const NODE_BYTES: u64 = NODE_KEPT + NODE_GROWTH + phase_bytes(&NODE_PHASES);
 
 /// What the walk stack, of `pending` entries' capacity, and the geometry
 /// buffer, of `geometry` rows', hold (`Held::Walk`).
@@ -467,7 +580,9 @@ fn walk_room(
 // lists, at the instant they overlap: the IAT intervals' list and the
 // sort's merge buffer beside it (two blocks of at most every slot, each
 // with its block slack), the targets of one FuncInfo handed to a walk step,
-// the chain arena's slack, the walk stack kept and the small tables.
+// the chain arena's slack, the walk stack kept, the small tables, and (C1d
+// part 2) the block slack of a node's lists, which its weight counts by
+// element: at most 64 lists live at once (45 kept, the rest a phase's).
 const _: () = assert!(
     crate::limits::X86_UNCOUNTED_BYTES
         >= 2 * (crate::limits::MAX_LOADER_WRITTEN_RANGES as u64 * 8 + LARGE_BLOCK_SLACK)
@@ -477,6 +592,7 @@ const _: () = assert!(
             + (1 << 20)
             + (32 << 10)
             + (64 << 10)
+            + 64 * LARGE_BLOCK_SLACK
 );
 
 /// The capacity a full vector of `len` grows to: double, at least 4.
@@ -533,6 +649,10 @@ struct Work {
     held: [Cell<u64>; HELD_KINDS],
     held_total: Cell<u64>,
     held_peak: Cell<u64>,
+    /// The sum's peak since the counted-bytes probe last read it (C1d part
+    /// 3: the probe holds each interval's live peak to this one, not to the
+    /// whole run's).
+    held_since: Cell<u64>,
     /// Each kind's bytes when the sum peaked, for PE0370.
     held_at_peak: [Cell<u64>; HELD_KINDS],
     /// The counts are the peak's: `held_at_peak` is stale and unread.
@@ -570,6 +690,7 @@ impl Work {
             held: Default::default(),
             held_total: Cell::new(0),
             held_peak: Cell::new(0),
+            held_since: Cell::new(0),
             held_at_peak: Default::default(),
             held_live: Cell::new(true),
             held_limit: crate::limits::MAX_X86_RETAINED_BYTES,
@@ -606,9 +727,12 @@ impl Work {
         }
         slot.set(bytes);
         self.held_total.set(total);
-        if total > self.held_peak.get() {
-            self.held_peak.set(total);
-            self.held_live.set(true);
+        if total > self.held_since.get() {
+            self.held_since.set(total);
+            if total > self.held_peak.get() {
+                self.held_peak.set(total);
+                self.held_live.set(true);
+            }
         }
         true
     }
@@ -943,23 +1067,25 @@ pub(super) type RoundProbe = fn(u64, u64, &[u64]);
 
 std::thread_local! {
     /// The counted-bytes probe (C1c part 3): told, on the discovery
-    /// thread, the bytes the ceiling counts and their peak, when discovery
-    /// starts and at every round boundary. A test seam only
-    /// (`rdex/tests/x86_counted_bytes.rs`, which holds them against what a
-    /// counting allocator sees live); `None`, the default, costs a load per
-    /// round.
+    /// thread, the bytes the ceiling counts and their peak since it was
+    /// last told (C1d part 3), when discovery starts, once the relocation
+    /// facts are made, once the metadata scan is done, and at every round
+    /// boundary. A test seam only (`rdex/tests/x86_counted_bytes.rs`, which
+    /// holds them against what a counting allocator sees live); `None`,
+    /// the default, costs a load per boundary.
     static ROUND_PROBE: Cell<Option<RoundProbe>> = const { Cell::new(None) };
 }
 /// Set or clear this thread's counted-bytes probe.
 pub(super) fn set_round_probe(probe: Option<RoundProbe>) {
     ROUND_PROBE.with(|slot| slot.set(probe));
 }
-/// Tell this thread's probe what `work` counts: the sum, its peak, and the
-/// sum by kind, in `Held` order.
+/// Tell this thread's probe what `work` counts: the sum, its peak since the
+/// probe was last told, and the sum by kind, in `Held` order.
 fn round_probe(work: &Work) {
     if let Some(probe) = ROUND_PROBE.with(Cell::get) {
         let kinds = work.held.each_ref().map(Cell::get);
-        probe(work.held_total.get(), work.held_peak.get(), &kinds);
+        probe(work.held_total.get(), work.held_since.get(), &kinds);
+        work.held_since.set(work.held_total.get());
     }
 }
 
@@ -3533,6 +3659,9 @@ fn discover_with_work(
         && !image.relocations_are_stripped()
         && image.data_directory(5).is_some()
         && (!reloc.is_empty() || any_highlow);
+    // C1d part 3: a boundary of the counted-bytes probe, so the read's
+    // admission is held to its own interval, not to the scan's.
+    round_probe(&work);
     let mut e = Engine {
         #[cfg(any(test, rdex_x86_validation))]
         round_profile: validation::RoundProfile::new(),
@@ -3628,6 +3757,8 @@ fn discover_with_work(
     }
     let facts_clock = e.profile.clock();
     e.facts();
+    // C1d part 3: the scan's interval ends here for the probe.
+    round_probe(&e.work);
     if let Some(clock) = facts_clock {
         eprintln!(
             "x86 facts: {:.6}s {}",
@@ -4093,6 +4224,10 @@ fn discover_with_work(
     usage.scan_spending = e.scan_spending.clone();
     usage.table_slot_reads = e.table_slot_reads;
     e.notes(&out, reasons, converged);
+    // C1d part 3 (Codex P2-5): a probe boundary once the output is made,
+    // while every structure is still held (the node weight's `output`
+    // phase).
+    round_probe(&e.work);
     if let Some(total_clock) = total_clock {
         let p = &e.profile;
         let total = total_clock.elapsed();
@@ -4255,14 +4390,23 @@ impl Engine<'_, '_, '_> {
             reads += usize::from(read.records != 0);
             refused += usize::from(read.refused);
             if read.refused && failures.len() < 4 {
-                let anchors: BTreeSet<u32> = self
-                    .scope_anchors
-                    .iter()
-                    .filter(|&&(t, _)| t == table)
-                    .map(|&(_, at)| at)
-                    .collect();
+                // C1d part 2: the table's first four anchors by address and
+                // their count. A set of all of them, as before, made a
+                // transient as large as the anchors, uncounted (the
+                // counting allocator's output boundary found it).
+                let mut anchors = BTreeSet::new();
+                let mut rows = 0usize;
+                for &(t, at) in &self.scope_anchors {
+                    if t == table {
+                        rows += 1;
+                        anchors.insert(at);
+                        if anchors.len() > 4 {
+                            anchors.pop_last();
+                        }
+                    }
+                }
                 failures.push(format!(
-                    "table {table:#x}, anchors {:?}: {}",
+                    "table {table:#x}, anchors {:?} of {rows} rows: {}",
                     (!anchors.is_empty()).then_some(&anchors),
                     read.failure.unwrap_or("record 0 refused")
                 ));
