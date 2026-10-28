@@ -488,10 +488,23 @@ fn s3_late_chains_have_identical_route_decisions() {
     for k in [1, 3] {
         for reverse in [false, true] {
             let f = late_chain(k);
-            let v = Variant { reverse, ..variant("R-inh-sb-ehu") };
+            let v = Variant {
+                reverse,
+                ..variant("R-inh-sb-ehu")
+            };
             let scan = f.run(&[0x1000], v);
-            let anchor = f.run(&[0x1000], Variant { s3_scan_skip_all: true, ..v });
-            assert_eq!(decisions(&scan), decisions(&anchor), "k={k}, reverse={reverse}");
+            let anchor = f.run(
+                &[0x1000],
+                Variant {
+                    s3_scan_skip_all: true,
+                    ..v
+                },
+            );
+            assert_eq!(
+                decisions(&scan),
+                decisions(&anchor),
+                "k={k}, reverse={reverse}"
+            );
             assert_eq!(anchor.cxx_slot_refusals.len(), k as usize * 2);
             assert!(anchor.rounds >= k as usize + 1);
         }
@@ -546,8 +559,44 @@ fn s3_a_copy_run_is_checked_against_the_frozen_file() {
 
 #[test]
 fn s3_off_is_the_instrumented_ehu_guard() {
-    let ehu = Variant { name: "", ..variant("R-inh-sb-ehu") };
-    let off = Variant { name: "", ..variant("S3-off") };
+    let ehu = Variant {
+        name: "",
+        ..variant("R-inh-sb-ehu")
+    };
+    let off = Variant {
+        name: "",
+        ..variant("S3-off")
+    };
     assert_eq!(format!("{off:?}"), format!("{ehu:?}"));
-    assert_eq!(variants().len(), super::super::x86_recall::variants().len() + 1);
+    assert_eq!(
+        variants().len(),
+        super::super::x86_recall::variants().len() + 1
+    );
+}
+
+#[test]
+fn s3_walk_order_decisions() {
+    for delayed in [false, true] {
+        for build in [switch_inside_f as fn(bool) -> Fixture, thunk_chain] {
+            let f = build(delayed);
+            let roots: &[u32] = if delayed {
+                &[0x1000]
+            } else {
+                &[0x1000, 0x1100]
+            };
+            let v = variant("R-inh-sb-ehu");
+            assert_eq!(
+                decisions(&f.run(roots, v)),
+                decisions(&f.run(roots, Variant { reverse: true, ..v }))
+            );
+        }
+    }
+    for k in [1, 3] {
+        let f = late_chain(k);
+        let v = variant("R-inh-sb-ehu");
+        assert_eq!(
+            decisions(&f.run(&[0x1000], v)),
+            decisions(&f.run(&[0x1000], Variant { reverse: true, ..v }))
+        );
+    }
 }

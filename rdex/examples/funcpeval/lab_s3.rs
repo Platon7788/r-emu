@@ -19,17 +19,21 @@ use std::time::Instant;
 
 /// The measured plan: (module, variant, row label). The references first,
 /// so every S3 row can be compared with them.
-const PLAN: [(&str, &str, &str); 5] = [
+const PLAN: [(&str, &str, &str); 6] = [
     ("frozen", "S2-eh", "S2-eh"),
     ("frozen", "R-inh-sb-ehu", "R-inh-sb-ehu"),
     ("s3", "S2-eh", "S2-eh@s3"),
     ("s3", "S3-off", "S3-off"),
+    ("s3", "R-inh-sb-ehu", "R-inh-sb-ehu@reverse"),
     ("s3", "R-inh-sb-ehu", "R-inh-sb-ehu@anchored-only"),
 ];
 
 /// `routes` measures just the frozen oracle, its guard, and anchored route.
 pub(super) fn labels() -> Vec<&'static str> {
-    PLAN.iter().map(|p| p.2).chain(["none", "routes"]).collect()
+    PLAN.iter()
+        .map(|p| p.2)
+        .chain(["none", "routes", "measure"])
+        .collect()
 }
 
 struct HashWriter(Sha256);
@@ -509,10 +513,15 @@ pub(super) fn measure(
     let mut frozen_s2eh: Option<Vec<(&'static str, String)>> = None;
     for &(module, name, label) in &PLAN {
         if only.is_some_and(|o| {
-            if o == "routes" {
+            if o == "measure" {
+                !matches!(label, "S2-eh" | "R-inh-sb-ehu" | "S2-eh@s3" | "S3-off")
+            } else if o == "routes" {
                 !matches!(
                     label,
-                    "R-inh-sb-ehu" | "S3-off" | "R-inh-sb-ehu@anchored-only"
+                    "R-inh-sb-ehu"
+                        | "S3-off"
+                        | "R-inh-sb-ehu@reverse"
+                        | "R-inh-sb-ehu@anchored-only"
                 )
             } else {
                 o != label
@@ -532,6 +541,7 @@ pub(super) fn measure(
         } else {
             let mut v = s3::variants().into_iter().find(|v| v.name == name).unwrap();
             v.s3_scan_skip_all = label.ends_with("@anchored-only");
+            v.reverse = label.ends_with("@reverse");
             let r = s3::run(image, map, v, &mut || false)?;
             let seconds = began.elapsed().as_secs_f64();
             let mut s = summary!(&r);
@@ -620,6 +630,29 @@ pub(super) fn measure(
         {
             row["copy_differs_from_frozen"] = json!(differing(&ehu.fields, &summary.fields));
         }
+        if label == "R-inh-sb-ehu@reverse" {
+            let normal = off.as_ref().expect("order guard");
+            let mut diff = decision_diff(image, normal, None, summary, &gt);
+            let mut e2 = 0;
+            let mut other = 0;
+            for item in diff["rows"].as_array_mut().unwrap() {
+                let at = item["rva"].as_u64().unwrap() as u32;
+                let kind = |r: Option<&String>| r.map(|s| s.split('(').next().unwrap().to_owned());
+                let allowed = normal.accepted.get(&at) == summary.accepted.get(&at)
+                    && normal.refused.contains_key(&at) == summary.refused.contains_key(&at)
+                    && kind(normal.refused.get(&at)) == kind(summary.refused.get(&at))
+                    && normal.rule.get(&at) == summary.rule.get(&at);
+                if allowed {
+                    e2 += 1;
+                } else {
+                    other += 1;
+                }
+                item["class"] = json!(if allowed { "E2" } else { "other" });
+            }
+            diff["E2"] = json!(e2);
+            diff["other"] = json!(other);
+            row["order_diff"] = diff;
+        }
         if label == "R-inh-sb-ehu@anchored-only"
             && let Some(ehu) = &ehu
         {
@@ -693,13 +726,13 @@ pub(super) fn measure(
             anyhow::bail!("instrumentation guard differs: {} {label}", sample.label());
         }
         if row
-            .get("decision_diff_vs_ehu")
-            .is_some_and(|d| d["U"].as_u64().unwrap_or(0) != 0)
+            .get("order_diff")
+            .is_some_and(|d| d["other"].as_u64().unwrap_or(0) != 0)
         {
             anyhow::bail!(
-                "route decisions differ: {}: {}",
+                "order decisions differ: {}: {}",
                 sample.label(),
-                row["decision_diff_vs_ehu"]
+                row["order_diff"]
             );
         }
         match label {
