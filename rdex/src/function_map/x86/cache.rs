@@ -387,7 +387,7 @@ mod tests {
             if k % 20 == 0 {
                 made.push((0x4100 + k, decoded.id(0x4100 + k)));
             }
-            let page = &decoded.pages[decoded.index[&0x40]];
+            let page = &decoded.pages[decoded.index[&0x40] as usize];
             assert_eq!(usize::from(page.count), k as usize + 1);
             assert_eq!(page.full, k == 255);
         }
@@ -655,7 +655,10 @@ const FIRST_CHUNK: usize = 1 << 10;
 /// bound, and at most `BLOCK - 1` unused per page.
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Decoded {
-    index: AddressMap<usize>,
+    /// A page's place in `pages`, by page. S3-V lever 4: a `u32`, for a
+    /// page is an RVA over 256, so its place is below 2^24; an item is
+    /// half a `(u32, usize)` one, which `INDEX_SLOT_BYTES` still charges.
+    index: AddressMap<u32>,
     pages: Vec<Page>,
     hint: usize,
     previous: usize,
@@ -993,7 +996,7 @@ impl Decoded {
     fn hint_page(&mut self, at: u32) -> Option<&mut Page> {
         let page = at >> 8;
         if self.pages.get(self.hint).is_none_or(|p| p.page != page) {
-            let &found = self.index.get(&page)?;
+            let found = *self.index.get(&page)? as usize;
             self.previous = self.hint;
             self.hint = found;
         }
@@ -1058,7 +1061,7 @@ impl Decoded {
         let entries = self.chunks.iter().map(Vec::capacity).sum::<usize>() * size_of::<Entry>();
         let pages =
             self.pages.capacity() * size_of::<Page>() + self.pages.len() * size_of::<[u8; 256]>();
-        let index = self.index.capacity() * (size_of::<u32>() + size_of::<usize>());
+        let index = self.index.capacity() * size_of::<(u32, u32)>();
         (entries + pages + index) as u64
     }
     /// R4's links, for the per-node bytes test (C1b part 2).
@@ -1197,7 +1200,7 @@ impl Decoded {
         }
         let mut admitted = false;
         if self.pages.get(self.hint).is_none_or(|p| p.page != page) {
-            let known = self.index.get(&page).copied();
+            let known = self.index.get(&page).map(|&id| id as usize);
             if known.is_none() {
                 // A new page is made only for a new entry.
                 let capacity = super::grown(self.pages.len(), self.pages.capacity());
@@ -1217,7 +1220,9 @@ impl Decoded {
             } else {
                 let id = self.pages.len();
                 self.pages.push(Page::new(page));
-                self.index.insert(page, id);
+                // Unreachable: one page per 256 RVAs of a u32.
+                self.index
+                    .insert(page, u32::try_from(id).expect("a page per 256 RVAs"));
                 id
             };
         }

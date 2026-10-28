@@ -55,7 +55,9 @@ const _: () = assert!(std::mem::size_of::<Slot>() <= 40);
 #[derive(Default)]
 pub(super) struct Nodes {
     // Point lookup only; iteration/range queries use the ordered id vector.
-    index: AddressMap<usize>,
+    // S3-V lever 4: ids are u32 (dense indexes of distinct u32 RVAs), so an
+    // item is half a `(u32, usize)` one, which `NODE_BYTES` still charges.
+    index: AddressMap<u32>,
     /// Indexed by id; one byte of journal membership bits per id.
     rows: Vec<Slot>,
     marked: Vec<u8>,
@@ -97,7 +99,7 @@ impl Nodes {
                 .map(|j| j.capacity() * size_of::<u32>())
                 .sum::<usize>();
         let buckets = (self.index.capacity() * 8 / 7 + 1).next_power_of_two();
-        (vectors + buckets * (size_of::<(u32, usize)>() + 1)) as u64
+        (vectors + buckets * (size_of::<(u32, u32)>() + 1)) as u64
     }
     /// The table roots admitted so far are all of them: every later node
     /// is a proposal, never a table.
@@ -114,7 +116,7 @@ impl Nodes {
             .is_none_or(|roots| self.rows[id].node.table == (id < roots))
     }
     pub fn id(&self, at: u32) -> Option<usize> {
-        self.index.get(&at).copied()
+        self.index.get(&at).map(|&id| id as usize)
     }
     pub fn get(&self, at: &u32) -> Option<&Node> {
         self.id(*at).map(|id| self.by_id(id))
@@ -201,7 +203,9 @@ impl Nodes {
             return;
         }
         let id = self.rows.len();
-        self.index.insert(at, id);
+        // Unreachable: node ids are dense indexes of distinct u32 RVAs.
+        self.index
+            .insert(at, u32::try_from(id).expect("candidate-bounded node id"));
         self.rows.push(Slot {
             at,
             node,
