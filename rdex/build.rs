@@ -33,6 +33,39 @@ fn main() {
     // RUSTFLAGS (which the producer digest already hashes).
     println!("cargo:rustc-check-cfg=cfg(rdex_x86_validation)");
     let manifest = PathBuf::from(cargo_set("CARGO_MANIFEST_DIR"));
+    // The comparison example needs final source sets, including nodes that
+    // never flip in the round journal. Generate an instrumented oracle copy
+    // outside the source tree; the runner verifies its decisions against the
+    // frozen original before using the additional observations.
+    let lab_dir = manifest.join("examples/funcpeval");
+    let lab = lab_dir.join("x86_recall.rs");
+    if lab.exists() {
+        println!("cargo:rerun-if-changed={}", lab.display());
+        let mut source = std::fs::read_to_string(&lab).expect("read frozen oracle");
+        source = source.replace("//!", "//");
+        source = source.replace(
+            "#[cfg(test)]\n#[path = \"x86_recall_tests.rs\"]",
+            "#[cfg(any())]\n#[path = \"x86_recall_tests.rs\"]",
+        );
+        for name in ["x86_cxx.rs", "x86_trace.rs", "x86_recall_tests.rs"] {
+            let path = lab_dir.join(name).to_string_lossy().replace('\\', "/");
+            source = source.replace(
+                &format!("#[path = \"{name}\"]"),
+                &format!("#[path = \"{path}\"]"),
+            );
+        }
+        let declaration = "pub(super) struct ResultSet {";
+        assert_eq!(source.matches(declaration).count(), 1);
+        source = source.replace(
+            declaration,
+            "pub(super) struct ResultSet {\n    pub node_sources: BTreeMap<u32, BTreeSet<Source>>,",
+        );
+        let construction = "    Ok(ResultSet {";
+        assert_eq!(source.matches(construction).count(), 1);
+        source = source.replace(construction, "    Ok(ResultSet {\n        node_sources: e.nodes.iter().filter(|(_, n)| !n.table).map(|(&at, n)| (at, n.sources.clone())).collect(),");
+        let destination = PathBuf::from(cargo_set("OUT_DIR")).join("x86_evidence_oracle.rs");
+        std::fs::write(destination, source).expect("write instrumented oracle");
+    }
     for (label, relative) in
         producer_digest::missing_roots(&manifest, producer_digest::PRODUCER_ROOTS)
     {

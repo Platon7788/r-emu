@@ -47,8 +47,59 @@ pub(super) fn seed_map(map: &FunctionMap) -> anyhow::Result<FunctionMap> {
     anyhow::bail!("frozen comparison requires --features serde")
 }
 
+fn oracle_variant(s3: bool) -> x86_recall::Variant {
+    let name = if s3 { "R-inh-sb-ehu" } else { "S2-eh" };
+    x86_recall::variants()
+        .into_iter()
+        .find(|v| v.name == name)
+        .expect("frozen laboratory variant")
+}
+
 fn kinds(evidence: &[Evidence]) -> BTreeSet<String> {
     evidence.iter().map(super::kind_of).collect()
+}
+
+fn source_name(source: super::x86_evidence_oracle::Source) -> &'static str {
+    use super::x86_evidence_oracle::Source;
+    match source {
+        Source::DirectCall => "direct call",
+        Source::RelocatedPointer => "relocated pointer",
+        Source::CodeImmediate => "code immediate",
+        Source::JumpThunkTarget => "jump thunk target",
+    }
+}
+
+fn refused_sources(
+    image: &PeImage,
+    seeds: &FunctionMap,
+    oracle: &x86_recall::ResultSet,
+) -> anyhow::Result<BTreeMap<u32, BTreeSet<String>>> {
+    let variant = super::x86_evidence_oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "R-inh-sb-ehu")
+        .expect("frozen variant");
+    let observed = super::x86_evidence_oracle::run(image, seeds, variant, &mut || false)?;
+    anyhow::ensure!(
+        format!("{:?}", observed.accepted) == format!("{:?}", oracle.accepted)
+            && format!("{:?}", observed.refused) == format!("{:?}", oracle.refused)
+            && observed.rule == oracle.rule
+            && !observed.cancelled,
+        "instrumented oracle decisions differ from frozen oracle"
+    );
+    oracle
+        .refused
+        .keys()
+        .map(|&at| {
+            let sources = observed
+                .node_sources
+                .get(&at)
+                .ok_or_else(|| anyhow::anyhow!("missing lab source set for {at:#x}"))?;
+            Ok((
+                at,
+                sources.iter().map(|&s| source_name(s).to_owned()).collect(),
+            ))
+        })
+        .collect()
 }
 
 fn reason(reason: CandidateReason) -> String {
@@ -69,6 +120,7 @@ fn reason(reason: CandidateReason) -> String {
 struct View {
     starts: BTreeMap<u32, BTreeSet<String>>,
     candidates: BTreeMap<u32, String>,
+    candidate_evidence: BTreeMap<u32, BTreeSet<String>>,
     rules: BTreeMap<u32, &'static str>,
     seeds: BTreeMap<u32, BTreeSet<String>>,
 }
@@ -105,6 +157,12 @@ fn compare_views(expected: &View, actual: &View) -> Vec<Value> {
         &actual.candidates,
         &mut differences,
     );
+    field(
+        "candidate/evidence",
+        &expected.candidate_evidence,
+        &actual.candidate_evidence,
+        &mut differences,
+    );
     field("rule", &expected.rules, &actual.rules, &mut differences);
     field("seed", &expected.seeds, &actual.seeds, &mut differences);
     differences
@@ -116,6 +174,7 @@ struct Lab<'a> {
     accepted: &'a BTreeMap<u32, BTreeSet<x86_recall::Source>>,
     refused: &'a BTreeMap<u32, x86_recall::Reason>,
     rules: &'a BTreeMap<u32, &'static str>,
+    candidate_evidence: Option<&'a BTreeMap<u32, BTreeSet<String>>>,
 }
 
 /// The two views compared, each built from its own side only. The lab's:
@@ -142,7 +201,9 @@ fn views(
             .or_default()
             .extend(sources.iter().map(|s| match s {
                 x86_recall::Source::DirectCall => "direct call".to_owned(),
-                _ => format!("unexpected S2 source {s:?}"),
+                x86_recall::Source::RelocatedPointer => "relocated pointer".to_owned(),
+                x86_recall::Source::CodeImmediate => "code immediate".to_owned(),
+                x86_recall::Source::JumpThunkTarget => "jump thunk target".to_owned(),
             }));
     }
     let actual = functions
@@ -168,6 +229,7 @@ fn views(
             .map(|(&at, r)| (at, format!("{r:?}")))
             .collect(),
         rules: lab.rules.clone(),
+        candidate_evidence: lab.candidate_evidence.cloned().unwrap_or_default(),
         seeds: oracle_seeds,
     };
     let got = View {
@@ -177,6 +239,14 @@ fn views(
             .map(|c| (c.start, reason(c.reason)))
             .collect(),
         rules: trace.rules.clone(),
+        candidate_evidence: if lab.candidate_evidence.is_some() {
+            candidates
+                .iter()
+                .map(|c| (c.start, kinds(&c.evidence)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        },
         seeds: actual_seeds,
     };
     (wanted, got)
@@ -211,6 +281,7 @@ fn row(map: &FunctionMap, sample: &Sample, truth: &Truth) -> Value {
 pub(super) fn measure(
     path: &Path,
     compare: bool,
+    s3: bool,
     sample: &Sample,
     image: &PeImage,
     map: &FunctionMap,
@@ -220,15 +291,13 @@ pub(super) fn measure(
     let mut differences = Vec::new();
     if compare && !image.is_64_bit() {
         let seeds = seed_map(map)?;
-        let variant = x86_recall::variants()
-            .into_iter()
-            .find(|v| v.name == "S2-eh")
-            .ok_or_else(|| anyhow::anyhow!("frozen S2-eh variant is missing"))?;
+        let variant = oracle_variant(s3);
         let clock = std::time::Instant::now();
         let oracle = x86_recall::run(image, &seeds, variant, &mut || false)?;
         result["oracle_seconds"] = json!(clock.elapsed().as_secs_f64());
         eprintln!(
-            "S2-eh laboratory {}: {:.6}s",
+            "{} laboratory {}: {:.6}s",
+            variant.name,
             sample.label(),
             clock.elapsed().as_secs_f64()
         );
@@ -236,12 +305,18 @@ pub(super) fn measure(
         let trace = map
             .x86_discovery_trace()
             .ok_or_else(|| anyhow::anyhow!("library build trace missing"))?;
+        let candidate_evidence = if s3 {
+            Some(refused_sources(image, &seeds, &oracle)?)
+        } else {
+            None
+        };
         let (wanted, got) = views(
             seeds.functions(),
             Lab {
                 accepted: &oracle.accepted,
                 refused: &oracle.refused,
                 rules: &oracle.rule,
+                candidate_evidence: candidate_evidence.as_ref(),
             },
             map.functions(),
             map.candidates(),
@@ -339,7 +414,7 @@ pub(super) fn measure(
                 trace.bounds["promotion_rounds"].used,
             ),
         ] {
-            if expected != actual {
+            if !s3 && expected != actual {
                 differences.push(json!({"kind":"shared_accounting","bound":name,"expected":expected,"actual":actual}));
             }
         }
@@ -382,6 +457,11 @@ pub(super) fn measure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn s3_mode_selects_the_frozen_ehu_variant() {
+        assert_eq!(oracle_variant(true).name, "R-inh-sb-ehu");
+        assert_eq!(oracle_variant(false).name, "S2-eh");
+    }
     fn control() -> View {
         View {
             starts: BTreeMap::from([
@@ -389,6 +469,7 @@ mod tests {
                 (0x1200, BTreeSet::from(["direct call".into()])),
             ]),
             candidates: BTreeMap::from([(0x1400, "NoRelocations".into())]),
+            candidate_evidence: BTreeMap::new(),
             rules: BTreeMap::new(),
             seeds: BTreeMap::from([(0x1000, BTreeSet::from(["seed".into()]))]),
         }
@@ -433,6 +514,20 @@ mod tests {
             compare_views(&v, &other)
                 .iter()
                 .any(|x| x["rva"] == 0x1200 && x["kind"] == "start/evidence")
+        );
+    }
+    #[test]
+    fn equality_adapter_reports_refusal_evidence_changes() {
+        let mut expected = control();
+        expected
+            .candidate_evidence
+            .insert(0x1400, BTreeSet::from(["code immediate".into()]));
+        let mut actual = expected.clone();
+        actual.candidate_evidence.get_mut(&0x1400).unwrap().clear();
+        assert!(
+            compare_views(&expected, &actual)
+                .iter()
+                .any(|x| x["rva"] == 0x1400 && x["kind"] == "candidate/evidence")
         );
     }
     #[test]
@@ -510,6 +605,7 @@ mod tests {
                 accepted: &s.accepted,
                 refused: &s.refused,
                 rules: &s.rules,
+                candidate_evidence: None,
             },
             &s.functions,
             &s.candidates,
