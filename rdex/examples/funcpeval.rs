@@ -65,6 +65,9 @@
 //! `--x86-recall-s1 <new.jsonl>` additionally measures the experimental x86
 //! descent and its alternatives. Promotion is off in the library. The output
 //! file must not exist: a failed run cannot be hidden by appending a rerun.
+//! `--x86-recall-s3 <new.jsonl>` measures X86-RECALL S3-L: the frozen
+//! references and the S3 variants of the patched copy (`funcpeval/lab_s3.rs`);
+//! `--x86-s3-only <label>` runs one of them alone, or `none`, for a peak.
 //!
 //! This is an off-line measurement like `cargo xtask coverage`, **not** a gate
 //! step: it needs a corpus that is not in this repository and never will be.
@@ -81,6 +84,15 @@ mod lab;
 mod library_compare;
 #[path = "funcpeval/x86_recall.rs"]
 mod x86_recall;
+// X86-RECALL S3-L: the frozen laboratory plus one explicit patch, kept in
+// the frozen file's layout (rustfmt would move the patch's markers), and
+// its adapter.
+#[rustfmt::skip]
+#[allow(dead_code, reason = "the patched copy keeps the frozen file's unused reporting fields")]
+#[path = "funcpeval/x86_recall_s3.rs"]
+mod x86_recall_s3;
+#[path = "funcpeval/lab_s3.rs"]
+mod lab_s3;
 
 /// How much of the ground truth must land inside an executable section before
 /// the derived load address is believed. Below it the sample is reported as a
@@ -440,6 +452,7 @@ fn measure(
     diagnostic: bool,
     library: Option<(&Path, bool)>,
     without_x86: bool,
+    s3: Option<(&Path, Option<&str>)>,
 ) -> Result<(Measured, String), String> {
     let bytes = std::fs::read(&sample.binary).map_err(|e| format!("{}: {e}", sample.label()))?;
     let image = PeImage::load(&bytes)
@@ -447,10 +460,11 @@ fn measure(
     let began = Instant::now();
     // The library rows read the x86 discovery trace, which a build keeps
     // only when asked; an ordinary run (and its timing) builds none.
-    // `--without-x86-discovery` builds FACTS 29's x86 map.
-    let map = if library.is_some() || without_x86 {
+    // `--without-x86-discovery` builds FACTS 29's x86 map. The S3 rows
+    // read the trace's pre-discovery seeds.
+    let map = if library.is_some() || without_x86 || s3.is_some() {
         let mut options = rdex::function_map::FunctionMapOptions::new();
-        if library.is_some() {
+        if library.is_some() || s3.is_some() {
             options = options.with_x86_discovery_trace();
         }
         if without_x86 {
@@ -620,6 +634,13 @@ fn measure(
         lab::measure(path, sample, &image, &seeds, &truth, diagnostic)
             .map_err(|e| format!("S1: {e:#}"))?;
     }
+    if let Some((path, only)) = s3 {
+        let seeds = library_compare::seed_map(&map).map_err(|e| format!("seed map: {e:#}"))?;
+        drop(map);
+        lab_s3::measure(path, sample, &image, &seeds, &truth, only)
+            .map_err(|e| format!("S3: {e:#}"))?;
+        return Ok((m, note));
+    }
     if let Some((path, compare)) = library {
         library_compare::measure(path, compare, sample, &image, &map, &truth)
             .map_err(|e| format!("library: {e:#}"))?;
@@ -786,7 +807,7 @@ fn samples_of(dataset: &Path) -> Vec<Sample> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>] [--x86-recall-diagnostic] [--x86-library-equality <new.jsonl> | --library-jsonl <new.jsonl>] [--without-x86-discovery]"
+        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>] [--x86-recall-diagnostic] [--x86-library-equality <new.jsonl> | --library-jsonl <new.jsonl>] [--without-x86-discovery] [--x86-recall-s3 <new.jsonl> [--x86-s3-only <label>]]"
     );
     eprintln!();
     eprintln!("Each <dir> is searched for datasets shaped");
@@ -808,6 +829,8 @@ fn main() {
     let mut diagnostic = false;
     let mut library: Option<(PathBuf, bool)> = None;
     let mut without_x86 = false;
+    let mut s3: Option<PathBuf> = None;
+    let mut s3_only: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -830,6 +853,20 @@ fn main() {
                 i += 1;
                 let Some(value) = args.get(i) else { usage() };
                 library = Some((PathBuf::from(value), compare));
+            }
+            "--x86-recall-s3" => {
+                i += 1;
+                let Some(value) = args.get(i) else { usage() };
+                s3 = Some(PathBuf::from(value));
+            }
+            "--x86-s3-only" => {
+                i += 1;
+                let Some(value) = args.get(i) else { usage() };
+                if !lab_s3::labels().contains(&value.as_str()) {
+                    eprintln!("--x86-s3-only takes one of {:?}", lab_s3::labels());
+                    std::process::exit(2);
+                }
+                s3_only = Some(value.clone());
             }
             "--x86-recall-s1" => {
                 i += 1;
@@ -858,6 +895,26 @@ fn main() {
             .open(path)
             .unwrap_or_else(|e| {
                 eprintln!("library output {}: {e}", path.display());
+                std::process::exit(2)
+            });
+    }
+    if s3.is_some() && (s1.is_some() || library.is_some() || without_x86) {
+        eprintln!(
+            "--x86-recall-s3 runs alone: not with --x86-recall-s1, a library comparison or --without-x86-discovery"
+        );
+        std::process::exit(2);
+    }
+    if s3_only.is_some() && s3.is_none() {
+        eprintln!("--x86-s3-only requires --x86-recall-s3");
+        std::process::exit(2);
+    }
+    if let Some(path) = &s3 {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap_or_else(|e| {
+                eprintln!("S3 output {}: {e}", path.display());
                 std::process::exit(2)
             });
     }
@@ -912,6 +969,7 @@ fn main() {
                 .as_ref()
                 .map(|(path, compare)| (path.as_path(), *compare)),
             without_x86,
+            s3.as_deref().map(|path| (path, s3_only.as_deref())),
         ) {
             Ok((m, note)) => {
                 println!("== {}", sample.label());

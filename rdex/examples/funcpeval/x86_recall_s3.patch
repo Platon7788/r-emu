@@ -1,0 +1,425 @@
+diff --git a/rdex/examples/funcpeval/x86_recall.rs b/rdex/examples/funcpeval/x86_recall_s3.rs
+index 321569e2..7b5c7d92 100644
+--- a/rdex/examples/funcpeval/x86_recall.rs
++++ b/rdex/examples/funcpeval/x86_recall_s3.rs
+@@ -1,6 +1,10 @@
+ //! X86-RECALL S1 laboratory. Compiled by funcpeval, never by the library.
+ //! Promotion, the serialized Candidate and the x64 path remain untouched.
+ //! This is Rust descent over rdex's readers, not the design's Python prototype.
++//! s3: X86-RECALL S3-L: this file is the frozen `x86_recall.rs` plus the one
++//! s3: proposed patch `x86_recall_s3.patch`; every line it adds carries `s3:`.
++//! s3: S3-off, S3-fp (fact-set restart), S3-pre (anchor pre-pass) and S3-df
++//! s3: (deferred thunk forwarding) are variants of R-inh-sb-ehu.
+ 
+ #[path = "x86_cxx.rs"]
+ mod cxx;
+@@ -55,6 +59,10 @@ pub(super) struct Variant {
+     pub tail_as_owned: bool,
+     pub bytes: Option<u64>,
+     pub rounds: usize,
++    pub s3_fp: bool,  // s3: restart from scratch while walks find new FuncInfo slots
++    pub s3_pre: bool, // s3: read every relocated push-imm32 C++ anchor before round 1
++    pub s3_df: bool,  // s3: forward a pointer through a thunk only after a converged round
++    pub s3_scan_skip_all: bool, // s3: fixture seam: no table by the code-immediate route
+ }
+ 
+ impl Default for Variant {
+@@ -88,6 +96,10 @@ impl Default for Variant {
+             tail_as_owned: false,
+             bytes: None,
+             rounds: MAX_ROUNDS,
++            s3_fp: false,            // s3:
++            s3_pre: false,           // s3:
++            s3_df: false,            // s3:
++            s3_scan_skip_all: false, // s3:
+         }
+     }
+ }
+@@ -152,9 +164,31 @@ pub(super) fn variants() -> Vec<Variant> {
+             cxx_unified: true,
+             ..frozen()
+         },
++        s3_variant("S3-off"), // s3:
++        Variant { // s3:
++            s3_fp: true,           // s3:
++            ..s3_variant("S3-fp")  // s3:
++        }, // s3:
++        Variant { // s3:
++            s3_pre: true,           // s3:
++            ..s3_variant("S3-pre")  // s3:
++        }, // s3:
++        Variant { // s3:
++            s3_df: true,           // s3:
++            ..s3_variant("S3-df")  // s3:
++        }, // s3:
+     ]
+ }
+ 
++fn s3_variant(name: &'static str) -> Variant { // s3:
++    // s3: R-inh-sb-ehu under another name
++    Variant { // s3:
++        name,              // s3:
++        cxx_site: true,    // s3:
++        cxx_unified: true, // s3:
++        ..frozen()         // s3:
++    } // s3:
++} // s3:
+ #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+ pub(super) enum Source {
+     DirectCall,
+@@ -629,6 +663,12 @@ pub(super) struct ResultSet {
+     pub scope_records_read: u64,
+     pub cxx_forwarded_refusals: Vec<(u32, u32, u32, u32)>,
+     pub rule: BTreeMap<u32, &'static str>,
++    pub restarts: usize, // s3: S3-fp restarts, each charged to the same budget
++    pub s3_tables_seeded: Vec<u32>, // s3: FuncInfo tables the last iteration read before round 1
++    pub s3_deferred_unreleased: usize, // s3: S3-df forwards a cut left unreleased
++    pub proposals_by_source: BTreeMap<String, usize>, // s3: every proposal made, by source
++    pub relation_rows: [usize; 3], // s3: ownership, alignment and span rows
++    pub jump_tables: Vec<(u32, u32, u32, usize)>, // s3: F4: table, first owner, jmp site, entries read
+ }
+ 
+ fn decode(image: &PeImage, at: u32) -> Option<(Instruction, iced_x86::ConstantOffsets)> {
+@@ -730,6 +770,9 @@ struct Engine<'a, 'p> {
+     relation_instruction_scans: u64,
+     cycle_choices: usize,
+     support_residue: usize,
++    s3_deferred: Vec<Proposal>, // s3: S3-df: forwarded pointer proposals held back
++    s3_release: bool,           // s3: S3-df: the held forwards were released
++    s3_jump_tables: BTreeMap<u32, (u32, u32, usize)>, // s3: F4: table -> (owner, jmp site, entries)
+ }
+ 
+ impl Engine<'_, '_> {
+@@ -924,6 +967,9 @@ impl Engine<'_, '_> {
+             }
+         }
+         for table in referenced {
++            if self.variant.s3_scan_skip_all { // s3:
++                continue; // s3:
++            } // s3: fixture seam (EH4 tables too)
+             if self.variant.cxx_eh {
+                 if self.variant.cxx_unified {
+                     if self.variant.cxx_scan_skip != Some(table) {
+@@ -940,6 +986,46 @@ impl Engine<'_, '_> {
+         }
+     }
+ 
++    // s3: S3-pre: each relocated push imm32 in code whose pointer is a C++
++    // s3: registration (an EH thunk, FS:[0] after the push) goes through the
++    // s3: anchored route before round 1, charged like any instruction read.
++    // s3: The operand search is eh4_tables's: the first offset that decodes.
++    fn s3_prepass(&mut self) { // s3:
++        let image = self.image; // s3:
++        let memory = image.as_memory(); // s3:
++        let sites: Vec<_> = self // s3:
++            .reloc // s3:
++            .iter() // s3:
++            .copied() // s3:
++            .filter(|&site| image.is_code_rva(site)) // s3:
++            .collect(); // s3:
++        for site in sites { // s3:
++            if self.checkpoint.tick() || self.left < 15 { // s3:
++                break; // s3:
++            } // s3:
++            let Some(target) = pointer(image, site).filter(|&t| image.is_code_rva(t)) else { // s3:
++                continue; // s3:
++            }; // s3:
++            for delta in 1..=11 { // s3:
++                let Some(at) = site.checked_sub(delta) else { // s3:
++                    continue; // s3:
++                }; // s3:
++                let Some((i, offsets)) = self.instruction(at) else { // s3:
++                    continue; // s3:
++                }; // s3:
++                if offsets.immediate_size() != 4 || offsets.immediate_offset() as u32 != delta { // s3:
++                    continue; // s3:
++                } // s3:
++                if i.mnemonic() == Mnemonic::Push // s3:
++                    && self.touches_fs(at + i.len() as u32) // s3:
++                    && rdex::pe_cxx_eh::x86_eh_thunk(&memory, image.base(), target).is_some() // s3:
++                { // s3:
++                    self.anchored(at, &i, &offsets); // s3:
++                } // s3:
++                break; // s3:
++            } // s3:
++        } // s3:
++    } // s3:
+     fn eh4_records(&mut self, table: u32) -> Vec<(u32, &'static str)> {
+         if let Some(cached) = self.scope_cache.get(&table) {
+             return cached.clone();
+@@ -1063,6 +1149,7 @@ impl Engine<'_, '_> {
+                         .push(self.proposals.len());
+                     self.proposals.push(p.clone());
+                 }
++                let s3_pointer = p.source == Source::RelocatedPointer && p.owner.is_none(); // s3:
+                 p.target = target;
+                 p.source = Source::JumpThunkTarget;
+                 if !self.variant.thunk_inheritance {
+@@ -1070,6 +1157,11 @@ impl Engine<'_, '_> {
+                     p.call_like = false;
+                     p.root = false;
+                 }
++                if self.variant.s3_df && !self.s3_release && s3_pointer { // s3:
++                    // s3: S3-df holds the forward
++                    self.s3_deferred.push(p); // s3:
++                    break; // s3:
++                } // s3:
+                 continue;
+             }
+             if self.variant.cxx_unified {
+@@ -1537,6 +1629,9 @@ impl Engine<'_, '_> {
+                                 targets
+                             };
+                             let entries = targets.len();
++                            self.s3_jump_tables // s3:
++                                .entry(table) // s3:
++                                .or_insert((start, at, entries)); // s3: F4
+                             for (n, target) in targets.into_iter().enumerate() {
+                                 let slot = table + 4 * n as u32;
+                                 self.consumed.insert(slot);
+@@ -2557,12 +2652,119 @@ pub(super) fn run(
+     run_seeded(image, map, variant, poll, None)
+ }
+ 
++// s3: What one iteration hands the next: the one budget's state, the unique
++// s3: byte bits, and the FuncInfo tables read before round 1.
++#[derive(Default)] // s3:
++struct S3Carry { // s3:
++    left: Option<u64>,        // s3: decode bytes left in the shared budget
++    asks: u64,                // s3:
++    ticks: u32,               // s3:
++    scopes_read: Option<u64>, // s3: scope records read against the one per-image cap
++    bits: Option<Bits>,       // s3:
++    tables: BTreeSet<u32>,    // s3: seeded before round 1
++    found: BTreeSet<u32>,     // s3: tables of the slots the iteration did not start with
++} // s3:
+ fn run_seeded(
++    // s3: the S3-fp fixed point; one iteration for every other variant
++    image: &PeImage,                // s3:
++    map: &FunctionMap,              // s3:
++    variant: Variant,               // s3:
++    poll: &mut dyn FnMut() -> bool, // s3:
++    seeds: Option<&BTreeSet<u32>>,  // s3:
++) -> anyhow::Result<ResultSet> { // s3:
++    #[cfg(all(test, feature = "serde"))] // s3: replay the caller's exact cancellation answers
++    { // s3:
++        let mut polls = Vec::new(); // s3:
++        let r = s3_fixed_point( // s3:
++            image,   // s3:
++            map,     // s3:
++            variant, // s3:
++            &mut || { // s3:
++                let cancelled = poll(); // s3:
++                polls.push(cancelled); // s3:
++                cancelled // s3:
++            }, // s3:
++            seeds,   // s3:
++        )?; // s3:
++        crate::lab_s3::cross_check(image, map, &variant, seeds, &polls, &r); // s3:
++        Ok(r) // s3:
++    } // s3:
++    #[cfg(not(all(test, feature = "serde")))] // s3:
++    s3_fixed_point(image, map, variant, poll, seeds) // s3:
++} // s3:
++fn s3_fixed_point( // s3:
++    image: &PeImage,                // s3:
++    map: &FunctionMap,              // s3:
++    variant: Variant,               // s3:
++    poll: &mut dyn FnMut() -> bool, // s3:
++    seeds: Option<&BTreeSet<u32>>,  // s3:
++) -> anyhow::Result<ResultSet> { // s3:
++    let mut carry = S3Carry::default(); // s3:
++    let mut r = s3_iteration(image, map, variant, &mut *poll, seeds, &mut carry)?; // s3:
++    if !variant.s3_fp { // s3:
++        return Ok(r); // s3:
++    } // s3:
++    // s3: Earlier iterations' work: rounds, decode bytes, unique bytes, states, bytes by round.
++    let mut acc: ( // s3:
++        usize,                            // s3:
++        u64,                              // s3:
++        u64,                              // s3:
++        Vec<serde_json::Value>,           // s3:
++        Vec<BTreeMap<&'static str, u64>>, // s3:
++    ) = Default::default(); // s3:
++    let mut done: Option<ResultSet> = None; // s3: the last completed iteration
++    let mut restarts = 0; // s3:
++    loop { // s3:
++        let completed = r.convergence.is_some() && !r.capped && !r.cancelled; // s3:
++        let fresh = !carry.found.is_subset(&carry.tables); // s3: a slot it did not start with
++        for mut state in std::mem::take(&mut r.round_state) { // s3:
++            // s3: rounds count on
++            state["round"] = serde_json::json!(state["round"].as_u64().unwrap_or(0) + acc.0 as u64); // s3:
++            acc.3.push(state); // s3:
++        } // s3:
++        acc.4.extend(std::mem::take(&mut r.round_bytes)); // s3:
++        acc.0 += r.rounds; // s3:
++        acc.1 += r.decoded; // s3:
++        acc.2 += r.unique_bytes; // s3:
++        if completed && fresh { // s3:
++            // s3: restart from scratch with the enlarged fact set
++            carry.tables.extend(std::mem::take(&mut carry.found)); // s3:
++            done = Some(r); // s3:
++            restarts += 1; // s3:
++            r = s3_iteration(image, map, variant, &mut *poll, seeds, &mut carry)?; // s3:
++            continue; // s3:
++        } // s3:
++        if !completed && let Some(mut last) = done.take() { // s3:
++            // s3: publish the last completed iteration
++            last.ceilings.extend(r.ceilings.iter().copied()); // s3: the restart's own cut
++            last.ceilings // s3:
++                .insert("S3 restart cut (PE0370): the last completed iteration is published"); // s3:
++            last.capped = true; // s3:
++            last.convergence = None; // s3:
++            last.cancelled = r.cancelled; // s3:
++            last.asks = r.asks; // s3:
++            last.scope_records_read = r.scope_records_read; // s3:
++            r = last; // s3:
++        } else if let Some(at) = r.convergence { // s3:
++            r.convergence = Some(at + acc.0 - r.rounds); // s3:
++        } // s3:
++        r.rounds = acc.0; // s3:
++        r.decoded = acc.1; // s3:
++        r.unique_bytes = acc.2; // s3:
++        r.round_state = acc.3; // s3:
++        r.round_bytes = acc.4; // s3:
++        r.restarts = restarts; // s3:
++        return Ok(r); // s3:
++    } // s3:
++} // s3:
++fn s3_iteration( // s3:
++    // s3: the frozen run_seeded, one iteration under a carried budget
+     image: &PeImage,
+     map: &FunctionMap,
+     variant: Variant,
+     poll: &mut dyn FnMut() -> bool,
+     seeds: Option<&BTreeSet<u32>>,
++    carry: &mut S3Carry, // s3:
+ ) -> anyhow::Result<ResultSet> {
+     let code: u64 = image
+         .sections()
+@@ -2636,6 +2838,9 @@ fn run_seeded(
+     for &site in &reloc {
+         bits.set(site, 3);
+     }
++    if let Some(carried) = carry.bits.take() { // s3:
++        bits = carried; // s3:
++    } // s3: unique bytes count once
+     let mut e = Engine {
+         image,
+         variant,
+@@ -2687,13 +2892,31 @@ fn run_seeded(
+         relation_instruction_scans: 0,
+         cycle_choices: 0,
+         support_residue: 0,
++        s3_deferred: Vec::new(),         // s3:
++        s3_release: false,               // s3:
++        s3_jump_tables: BTreeMap::new(), // s3:
+     };
++    if let Some(left) = carry.left { // s3:
++        e.left = left; // s3:
++    } // s3: the one budget, never refilled
++    e.checkpoint.asks = carry.asks; // s3:
++    e.checkpoint.ticks = carry.ticks; // s3:
+     if variant.cxx_unified {
+         e.scopes_read = variant.cxx_scope_start;
+     }
++    if let Some(read) = carry.scopes_read { // s3:
++        e.scopes_read = read; // s3:
++    } // s3: the one scope cap
+     if !variant.s2_scope || variant.s2_eh {
+         e.eh4_tables();
+     }
++    for &table in &carry.tables { // s3:
++        e.unified_cxx(table, "restart"); // s3:
++    } // s3: S3-fp's enlarged fact set
++    if variant.s3_pre { // s3:
++        e.s3_prepass(); // s3:
++    } // s3:
++    let s3_start: BTreeSet<u32> = e.cxx_slots.keys().copied().collect(); // s3: the slots it starts with
+     if !variant.s2_scope {
+         e.relocated(map)?;
+     }
+@@ -2777,6 +3000,19 @@ fn run_seeded(
+         }
+         pending.sort_unstable();
+         pending.dedup();
++        // s3: S3-df: a round that changed nothing releases the held forwards
++        // s3: once, and a judgement must see them before a witness.
++        let s3_now = variant.s3_df // s3:
++            && !e.s3_release // s3:
++            && pending.is_empty() // s3:
++            && new_walks.is_empty() // s3:
++            && before == e.state(); // s3:
++        if s3_now { // s3:
++            e.s3_release = true; // s3:
++            for p in std::mem::take(&mut e.s3_deferred) { // s3:
++                e.propose(p); // s3:
++            } // s3:
++        } // s3:
+         let after = e.state();
+         let previous: HashMap<_, _> = before.iter().map(|state| (state.0, state)).collect();
+         let flips: Vec<_> = after.iter().filter_map(|state| {
+@@ -2797,7 +3033,7 @@ fn run_seeded(
+                 (!state.1 && previous.get(&state.0).is_some_and(|v| v.1)).then_some(state.0)
+             })
+             .collect();
+-        let unchanged = pending.is_empty() && new_walks.is_empty() && before == after;
++        let unchanged = pending.is_empty() && new_walks.is_empty() && before == after && !s3_now; // s3:
+         if unchanged {
+             convergence = Some(rounds);
+         }
+@@ -2926,7 +3162,43 @@ fn run_seeded(
+             );
+         }
+     }
++    carry.left = Some(e.left); // s3:
++    carry.asks = e.checkpoint.asks; // s3:
++    carry.ticks = e.checkpoint.ticks; // s3:
++    carry.scopes_read = Some(e.scopes_read); // s3:
++    carry.found = e // s3:
++        .cxx_slots // s3:
++        .iter() // s3:
++        .filter(|(site, _)| !s3_start.contains(site)) // s3:
++        .map(|(_, &(table, _))| table) // s3:
++        .collect(); // s3:
++    carry.bits = Some(std::mem::replace(&mut e.bits, Bits { runs: Vec::new() })); // s3:
++    if !e.s3_deferred.is_empty() { // s3:
++        e.ceilings // s3:
++            .insert("S3-df: held forwards were never released"); // s3:
++    } // s3:
++    let s3_seeded = carry.tables.iter().copied().collect(); // s3:
++    let mut s3_by_source = BTreeMap::new(); // s3:
++    for p in &e.proposals { // s3:
++        *s3_by_source.entry(format!("{:?}", p.source)).or_default() += 1; // s3:
++    } // s3:
++    let s3_rows = [ // s3:
++        e.relations.ownership.len(), // s3:
++        e.relations.alignment.len(), // s3:
++        e.relations.spans.len(),     // s3:
++    ]; // s3:
++    let s3_tables = e // s3:
++        .s3_jump_tables // s3:
++        .iter() // s3:
++        .map(|(&table, &(owner, at, n))| (table, owner, at, n)) // s3:
++        .collect(); // s3:
+     Ok(ResultSet {
++        restarts: 0, // s3: set by s3_fixed_point
++        s3_tables_seeded: s3_seeded, // s3:
++        s3_deferred_unreleased: e.s3_deferred.len(), // s3:
++        proposals_by_source: s3_by_source, // s3:
++        relation_rows: s3_rows, // s3:
++        jump_tables: s3_tables, // s3:
+         cxx_forwarded_refusals: e.proposals.iter().filter_map(|p| {
+             e.cxx_forwarded_refusal(p).map(|origin| (e.cxx_slots[&p.site].0, p.site, origin, p.target))
+         }).collect::<BTreeSet<_>>().into_iter().collect(),
+@@ -3042,6 +3314,9 @@ fn run_seeded(
+     })
+ }
+ 
++#[cfg(test)] // s3:
++#[path = "x86_recall_s3_tests.rs"] // s3:
++mod s3_tests; // s3:
+ #[cfg(test)]
+ #[path = "x86_recall_tests.rs"]
+-mod tests;
++mod tests; // s3:
