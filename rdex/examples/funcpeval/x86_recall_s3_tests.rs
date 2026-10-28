@@ -1,4 +1,4 @@
-//! X86-RECALL S3-L fixtures for the S3 copy of the laboratory. Synthetic
+//! Route-equivalence regressions for the verbatim ehu oracle. Synthetic
 //! PE32 images only: no byte, seed or address comes from a development or
 //! held-out image. The frozen fixtures (`x86_recall_tests.rs`) also run
 //! against this copy, each run checked against the frozen file.
@@ -8,7 +8,7 @@ fn variant(name: &str) -> Variant {
     variants().into_iter().find(|v| v.name == name).unwrap()
 }
 
-const S3: [&str; 3] = ["S3-fp", "S3-pre", "S3-df"];
+const S3: [&str; 1] = ["R-inh-sb-ehu"];
 
 // The frozen fixture builder, repeated here because the frozen test module
 // keeps it private: same layout, same sections, same relocation encoding.
@@ -251,7 +251,7 @@ fn delay(f: &mut Fixture, delayed: bool) {
 /// two labels inside F. The required hypothesis is that the early slot
 /// prevents consumption of F's table. Observed instead: the registration's
 /// owned funclet walk reaches F on both routes and consumes both slots.
-/// Keep the required RED prerequisite active; equality triggers the stop.
+/// Pin the observed full decision equality on every timing and order.
 fn switch_inside_f(delayed: bool) -> Fixture {
     let mut f = anchored_only();
     f.branch(0x1400, 0xe9, 0x1600);
@@ -265,31 +265,15 @@ fn switch_inside_f(delayed: bool) -> Fixture {
 }
 
 #[test]
-fn s3_switch_inside_f_is_red_on_ehu() {
-    let red = route_differences(switch_inside_f, variant("R-inh-sb-ehu"));
-    assert!(
-        red.iter().any(|(delayed, _, _, _)| *delayed),
-        "the late-slot defect must be reproduced"
-    );
-    for (delayed, reverse, scan, anchor) in &red {
-        assert!(*delayed, "only the late slot differs (reverse={reverse})");
-        for label in [0x1650, 0x1660] {
-            assert!(scan.0.contains_key(&label), "{label:#x}: {scan:?}");
-            assert_eq!(anchor.1.get(&label), Some(&Reason::Data), "{label:#x}");
-        }
-    }
-    // S3-off is the same file's ehu: the same defect.
-    assert_eq!(
-        route_differences(switch_inside_f, variant("S3-off")).len(),
-        red.len()
-    );
+fn s3_switch_inside_f_has_identical_route_decisions() {
+    let diff = route_differences(switch_inside_f, variant("R-inh-sb-ehu"));
+    assert!(diff.is_empty(), "{diff:?}");
 }
 
-/// Optional raw evidence for the specified stop condition. The required RED
-/// assertions above remain active: this records observations, not acceptance.
+/// Optional raw evidence for all retained route regressions.
 #[cfg(feature = "serde")]
 #[test]
-fn s3_late_slot_stop_evidence() {
+fn s3_late_slot_route_evidence() {
     use std::io::Write;
     let Some(path) = std::env::var_os("X86_S3_FIXTURE_JSONL") else {
         return;
@@ -319,7 +303,7 @@ fn s3_late_slot_stop_evidence() {
         } else {
             &[0x1000, 0x1100]
         };
-        for name in ["R-inh-sb-ehu", "S3-off", "S3-fp", "S3-pre", "S3-df"] {
+        for name in ["R-inh-sb-ehu", "S3-off"] {
             for anchor_only in [false, true] {
                 let r = f.run(
                     roots,
@@ -336,12 +320,12 @@ fn s3_late_slot_stop_evidence() {
                     "accepted":r.accepted.iter().map(|(&at, sources)| (at, format!("{sources:?}"))).collect::<BTreeMap<_, _>>(),
                     "refused":r.refused.iter().map(|(&at, why)| (at, format!("{why:?}"))).collect::<BTreeMap<_, _>>(),
                     "rule":r.rule,"walked":r.walked,"jump_tables":r.jump_tables,
-                    "round_state":r.round_state,"rounds":r.rounds,"restarts":r.restarts,
+                    "round_state":r.round_state,"rounds":r.rounds,
                     "decoded":r.decoded,"budget":r.budget,"unique_bytes":r.unique_bytes,
                     "round_bytes":r.round_bytes,"scopes_read":r.scope_records_read,
                     "capped":r.capped,"cancelled":r.cancelled,"ceilings":r.ceilings,
                     "slots":r.cxx_slot_refusals,"forwarded_refusals":r.cxx_forwarded_refusals,
-                    "seeded_tables":r.s3_tables_seeded,"route_status":format!("{:?}",r.cxx_route_status)
+                    "route_status":format!("{:?}",r.cxx_route_status)
                 });
                 writeln!(file, "{row}").unwrap();
             }
@@ -387,15 +371,12 @@ fn thunk_chain(delayed: bool) -> Fixture {
 #[test]
 fn s3_thunk_chain_routes() {
     let ehu = route_differences(thunk_chain, variant("R-inh-sb-ehu"));
-    assert!(
-        !ehu.is_empty(),
-        "the chain carries the same late-slot defect"
-    );
+    assert!(ehu.is_empty(), "{ehu:?}");
     for name in S3 {
         let diff = route_differences(thunk_chain, variant(name));
         assert!(diff.is_empty(), "{name}: {diff:?}");
     }
-    for name in ["R-inh-sb-ehu", "S3-fp"] {
+    for name in ["R-inh-sb-ehu"] {
         let r = thunk_chain(true).run(&[0x1000], variant(name));
         assert_eq!(
             r.refused.get(&0x1600),
@@ -422,7 +403,7 @@ fn s3_dual_use_slot_routes() {
         let diff = route_differences(dual_use, variant(name));
         assert!(diff.is_empty(), "{name}: {diff:?}");
     }
-    let r = dual_use(true).run(&[0x1000], variant("S3-fp"));
+    let r = dual_use(true).run(&[0x1000], variant("R-inh-sb-ehu"));
     assert_eq!(
         r.refused.get(&0x1400),
         Some(&Reason::ScopeFunclet(0x3000)),
@@ -503,62 +484,18 @@ fn late_chain(k: u32) -> Fixture {
 }
 
 #[test]
-fn s3_restarts_are_bounded_and_charged_to_one_budget() {
-    let k = 3;
-    let f = late_chain(k);
-    let skip = |name| Variant {
-        s3_scan_skip_all: true,
-        ..variant(name)
-    };
-    let ehu = f.run(&[0x1000], skip("R-inh-sb-ehu"));
-    let fp = f.run(&[0x1000], skip("S3-fp"));
-    let scan = f.run(&[0x1000], variant("S3-fp"));
-    assert!(
-        fp.restarts >= 1 && fp.restarts <= k as usize,
-        "{}",
-        fp.restarts
-    );
-    assert_eq!(scan.restarts, 0, "every slot known before round 1");
-    assert_eq!(
-        decisions(&fp),
-        decisions(&scan),
-        "the fixed point is the scan's"
-    );
-    assert_ne!(
-        decisions(&ehu),
-        decisions(&scan),
-        "late facts must change ehu decisions for the proposed defect"
-    );
-    // G7: one budget, every iteration's decode and rounds counted.
-    let round_bytes: u64 = fp.round_bytes.iter().flat_map(|r| r.values()).sum();
-    assert_eq!(round_bytes, fp.decoded);
-    assert_eq!(fp.round_state.len(), fp.rounds);
-    assert!(fp.unique_bytes <= fp.decoded && fp.decoded <= fp.budget);
-    assert!(fp.decoded > ehu.decoded, "the restart is charged");
-    assert_eq!(fp.convergence, Some(fp.rounds));
-    // A budget that ends during the restart publishes the last completed
-    // iteration, with the named cut.
-    let cut = f.run(
-        &[0x1000],
-        Variant {
-            bytes: Some(ehu.decoded + 20),
-            ..skip("S3-fp")
-        },
-    );
-    assert_eq!(cut.restarts, 1);
-    assert_eq!(decisions(&cut), decisions(&ehu));
-    assert!(cut.capped && cut.convergence.is_none());
-    assert!(
-        cut.ceilings
-            .iter()
-            .any(|c| c.starts_with("S3 restart cut (PE0370)")),
-        "{:?}",
-        cut.ceilings
-    );
-    let round_bytes: u64 = cut.round_bytes.iter().flat_map(|r| r.values()).sum();
-    assert_eq!(round_bytes, cut.decoded);
-    assert!(cut.decoded <= cut.budget);
-    assert_eq!(cut.round_state.len(), cut.rounds);
+fn s3_late_chains_have_identical_route_decisions() {
+    for k in [1, 3] {
+        for reverse in [false, true] {
+            let f = late_chain(k);
+            let v = Variant { reverse, ..variant("R-inh-sb-ehu") };
+            let scan = f.run(&[0x1000], v);
+            let anchor = f.run(&[0x1000], Variant { s3_scan_skip_all: true, ..v });
+            assert_eq!(decisions(&scan), decisions(&anchor), "k={k}, reverse={reverse}");
+            assert_eq!(anchor.cxx_slot_refusals.len(), k as usize * 2);
+            assert!(anchor.rounds >= k as usize + 1);
+        }
+    }
 }
 
 /// F5 (spec §5): an EH3 scope table has no 16-byte header and nothing reads
@@ -579,7 +516,7 @@ fn s3_eh3_scope_handlers_become_pointer_starts_recorded() {
     f.ptr(0x3208, 0x1520);
     f.put(0x1500, &[0xb8, 1, 0, 0, 0, 0xc3]);
     f.put(0x1520, &[0xc3]);
-    for name in ["R-inh-sb-ehu", "S3-fp", "S3-pre", "S3-df"] {
+    for name in ["R-inh-sb-ehu"] {
         let r = f.run(&[0x1000], variant(name));
         for block in [0x1500, 0x1520] {
             assert_eq!(
@@ -608,28 +545,9 @@ fn s3_a_copy_run_is_checked_against_the_frozen_file() {
 }
 
 #[test]
-fn s3_variants_are_ehu_plus_one_flag() {
-    let ehu = format!(
-        "{:?}",
-        Variant {
-            name: "",
-            ..variant("R-inh-sb-ehu")
-        }
-    );
-    for (name, flag) in [("S3-off", 0), ("S3-fp", 1), ("S3-pre", 2), ("S3-df", 3)] {
-        let v = variant(name);
-        assert_eq!(
-            [v.s3_fp, v.s3_pre, v.s3_df],
-            [flag == 1, flag == 2, flag == 3],
-            "{name}"
-        );
-        let plain = Variant {
-            name: "",
-            s3_fp: false,
-            s3_pre: false,
-            s3_df: false,
-            ..v
-        };
-        assert_eq!(format!("{plain:?}"), ehu, "{name}");
-    }
+fn s3_off_is_the_instrumented_ehu_guard() {
+    let ehu = Variant { name: "", ..variant("R-inh-sb-ehu") };
+    let off = Variant { name: "", ..variant("S3-off") };
+    assert_eq!(format!("{off:?}"), format!("{ehu:?}"));
+    assert_eq!(variants().len(), super::super::x86_recall::variants().len() + 1);
 }

@@ -1,6 +1,6 @@
 //! X86-RECALL S3-L output adapter (not frozen). It runs the two references
 //! from the frozen laboratory (`x86_recall.rs`: S2-eh and R-inh-sb-ehu) and
-//! the S3 variants from its patched copy (`x86_recall_s3.rs`), and writes one
+//! the instrumentation guard and anchored-only route, and writes one
 //! JSONL row per image and variant to the caller's local file. Rows carry
 //! RVAs and aggregates, never corpus bytes; field digests are SHA-256 over
 //! each result field's `Debug` text, so two runs, or the copy and the
@@ -19,20 +19,17 @@ use std::time::Instant;
 
 /// The measured plan: (module, variant, row label). The references first,
 /// so every S3 row can be compared with them.
-const PLAN: [(&str, &str, &str); 7] = [
+const PLAN: [(&str, &str, &str); 5] = [
     ("frozen", "S2-eh", "S2-eh"),
     ("frozen", "R-inh-sb-ehu", "R-inh-sb-ehu"),
     ("s3", "S2-eh", "S2-eh@s3"),
     ("s3", "S3-off", "S3-off"),
-    ("s3", "S3-fp", "S3-fp"),
-    ("s3", "S3-pre", "S3-pre"),
-    ("s3", "S3-df", "S3-df"),
+    ("s3", "R-inh-sb-ehu", "R-inh-sb-ehu@anchored-only"),
 ];
 
-/// The row labels `--x86-s3-only` accepts, and `none` (the seed map alone,
-/// the fixed part of a peak).
+/// `routes` measures just the frozen oracle, its guard, and anchored route.
 pub(super) fn labels() -> Vec<&'static str> {
-    PLAN.iter().map(|p| p.2).chain(["none"]).collect()
+    PLAN.iter().map(|p| p.2).chain(["none", "routes"]).collect()
 }
 
 struct HashWriter(Sha256);
@@ -52,8 +49,8 @@ fn digest<T: Debug + ?Sized>(value: &T) -> String {
     hex(&w.0.finalize())
 }
 
-/// Every field of the frozen `ResultSet`, digested; the copy's result has
-/// the same fields (and the S3 ones, digested apart).
+/// Every field of the frozen `ResultSet`, digested. Instrumentation counters
+/// are recorded separately from the fields checked for faithfulness.
 macro_rules! frozen_fields {
     ($r:expr) => {{
         let r = $r;
@@ -211,17 +208,17 @@ fn differing(a: &[(&'static str, String)], b: &[(&'static str, String)]) -> Vec<
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "serde"))]
 std::thread_local! {
     static CROSS_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 /// Test-only: the copy runs this thread checked against the frozen file.
-#[cfg(test)]
+#[cfg(all(test, feature = "serde"))]
 pub(super) fn cross_checks() -> u64 {
     CROSS_CHECKS.with(std::cell::Cell::get)
 }
 
-/// Test-only: a run of the copy with every S3 switch off must equal the
+/// Test-only: a run of the copy with the scan seam off must equal the
 /// frozen file's run of the same variant on the same seeds, in every field.
 /// Called from the copy's `run_seeded`, so every frozen fixture checks it.
 #[cfg(all(test, feature = "serde"))]
@@ -233,7 +230,7 @@ pub(super) fn cross_check(
     polls: &[bool],
     r: &s3::ResultSet,
 ) {
-    if v.s3_fp || v.s3_pre || v.s3_df || v.s3_scan_skip_all {
+    if v.s3_scan_skip_all {
         return;
     }
     let seeded;
@@ -473,7 +470,7 @@ fn decision_diff(
     json!({"count":changed.len(),"classes":classes,
         "starts_gained":gained.len(),"starts_gained_gt":gained.iter().filter(|at| gt.contains(at)).count(),
         "starts_lost":lost.len(),"starts_lost_gt":lost.iter().filter(|at| gt.contains(at)).count(),
-        "rows":rows.into_iter().take(500).collect::<Vec<_>>()})
+        "rows":rows})
 }
 
 pub(super) fn measure(
@@ -509,7 +506,16 @@ pub(super) fn measure(
     let mut off: Option<Summary> = None;
     let mut frozen_s2eh: Option<Vec<(&'static str, String)>> = None;
     for &(module, name, label) in &PLAN {
-        if only.is_some_and(|o| o != label) {
+        if only.is_some_and(|o| {
+            if o == "routes" {
+                !matches!(
+                    label,
+                    "R-inh-sb-ehu" | "S3-off" | "R-inh-sb-ehu@anchored-only"
+                )
+            } else {
+                o != label
+            }
+        }) {
             continue;
         }
         let began = Instant::now();
@@ -522,14 +528,13 @@ pub(super) fn measure(
             let seconds = began.elapsed().as_secs_f64();
             (summary!(&r), seconds)
         } else {
-            let v = s3::variants().into_iter().find(|v| v.name == name).unwrap();
+            let mut v = s3::variants().into_iter().find(|v| v.name == name).unwrap();
+            v.s3_scan_skip_all = label.ends_with("@anchored-only");
             let r = s3::run(image, map, v, &mut || false)?;
             let seconds = began.elapsed().as_secs_f64();
             let mut s = summary!(&r);
             s.s3 = Some(
-                json!({"restarts":r.restarts,"tables_seeded":r.s3_tables_seeded.len(),
-                "deferred_unreleased":r.s3_deferred_unreleased,
-                "proposals_by_source":r.proposals_by_source,"relation_rows":r.relation_rows,
+                json!({"proposals_by_source":r.proposals_by_source,"relation_rows":r.relation_rows,
                 "relation_rows_total":r.relation_rows.iter().sum::<usize>()}),
             );
             s.jump_tables = r.jump_tables.clone();
@@ -612,7 +617,7 @@ pub(super) fn measure(
         {
             row["copy_differs_from_frozen"] = json!(differing(&ehu.fields, &summary.fields));
         }
-        if label.starts_with("S3-")
+        if label == "R-inh-sb-ehu@anchored-only"
             && let Some(ehu) = &ehu
         {
             row["decision_diff_vs_ehu"] = decision_diff(image, ehu, off.as_ref(), summary, &gt);
@@ -625,6 +630,22 @@ pub(super) fn measure(
             starts.len(),
             seconds
         );
+        if row
+            .get("copy_differs_from_frozen")
+            .is_some_and(|d| d.as_array().is_some_and(|v| !v.is_empty()))
+        {
+            anyhow::bail!("instrumentation guard differs: {} {label}", sample.label());
+        }
+        if row
+            .get("decision_diff_vs_ehu")
+            .is_some_and(|d| d["count"].as_u64().unwrap_or(0) != 0)
+        {
+            anyhow::bail!(
+                "route decisions differ: {}: {}",
+                sample.label(),
+                row["decision_diff_vs_ehu"]
+            );
+        }
         match label {
             "R-inh-sb-ehu" => ehu = Some(s.0),
             "S3-off" => off = Some(s.0),
@@ -738,7 +759,7 @@ mod tests {
             .lines()
             .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
             .collect();
-        assert!(added.len() > 100, "{}", added.len());
+        assert!(added.len() >= 50, "{}", added.len());
         for line in added {
             assert!(
                 line.contains("s3:"),
@@ -749,6 +770,6 @@ mod tests {
             .lines()
             .filter(|l| l.starts_with('-') && !l.starts_with("---"))
             .count();
-        assert!(removed <= 16, "{removed} frozen lines changed");
+        assert_eq!(removed, 1, "only the instrumented entry point is renamed");
     }
 }

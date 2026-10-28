@@ -66,11 +66,16 @@
 //! descent and its alternatives. Promotion is off in the library. The output
 //! file must not exist: a failed run cannot be hidden by appending a rerun.
 //! `--x86-recall-s3 <new.jsonl>` measures X86-RECALL S3-L: the frozen
-//! references and the S3 variants of the patched copy (`funcpeval/lab_s3.rs`);
+//! references, instrumentation guard and anchored-only route;
 //! `--x86-s3-only <label>` runs one of them alone, or `none`, for a peak.
 //!
 //! This is an off-line measurement like `cargo xtask coverage`, **not** a gate
 //! step: it needs a corpus that is not in this repository and never will be.
+
+#![allow(
+    clippy::duplicate_mod,
+    reason = "the independent oracle guard recompiles the hash-pinned helpers and fixtures"
+)]
 
 use rdex::function_map::{Evidence, FunctionMap};
 use rdex::pe_image::PeImage;
@@ -84,7 +89,7 @@ mod lab;
 mod library_compare;
 #[path = "funcpeval/x86_recall.rs"]
 mod x86_recall;
-// X86-RECALL S3-L: the frozen laboratory plus one explicit patch, kept in
+// X86-RECALL S3-L: the frozen laboratory plus an instrumentation patch, kept in
 // the frozen file's layout (rustfmt would move the patch's markers), and
 // its adapter.
 #[rustfmt::skip]
@@ -986,6 +991,9 @@ fn main() {
                 println!("   {why}");
                 println!();
                 failures.push(why);
+                if s3.is_some() {
+                    std::process::exit(1);
+                }
             }
         }
     }
