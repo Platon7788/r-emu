@@ -4126,6 +4126,10 @@ fn discover_with_work(
             out.accepted.push((at, site));
         }
     }
+    // C1e2: PE0372's text is admitted before the bounds and PE0370 are
+    // read, so a refusal there is their cut and an admission is inside
+    // their peak.
+    let scope_text = e.scope_text();
     let usage = &mut out.usage;
     #[cfg(any(test, rdex_x86_validation))]
     {
@@ -4243,7 +4247,7 @@ fn discover_with_work(
     usage.auxiliary_visits = by_stage(&e.auxiliary_visits, &e.auxiliary_visits);
     usage.scan_spending = e.scan_spending.clone();
     usage.table_slot_reads = e.table_slot_reads;
-    e.notes(&out, reasons, converged);
+    e.notes(&out, reasons, converged, scope_text);
     // C1d part 3 (Codex P2-5): a probe boundary once the output is made,
     // while every structure is still held (the node weight's `output`
     // phase).
@@ -4337,8 +4341,70 @@ pub(super) fn reason_label(reason: Reason) -> &'static str {
     }
 }
 
+/// PE0372's inputs, read and admitted before the bounds are (C1e2): the
+/// first four refused tables, each with its anchor rows and its parser's
+/// reason; the anchored tables' counts; and whether the retained-bytes
+/// ceiling admitted the whole text.
+struct ScopeText {
+    failing: [(u32, usize, &'static str); 4],
+    failed: usize,
+    records: u64,
+    reads: usize,
+    refused: usize,
+    full: bool,
+}
+
 impl Engine<'_, '_, '_> {
-    fn notes(&mut self, out: &Output, reasons: BTreeMap<&'static str, usize>, converged: bool) {
+    /// Read the scope tables for PE0372 and admit its text (C1d2) with the
+    /// EH caches, before anything reports the retained-bytes peak or cut
+    /// (C1e2). None when cancelled.
+    fn scope_text(&mut self) -> Option<ScopeText> {
+        // The first four refused tables: each one's anchor rows, counted
+        // without a copy, and its parser's reason.
+        let mut failing = [(0u32, 0usize, ""); 4];
+        let mut failed = 0usize;
+        let mut records = 0u64;
+        let mut reads = 0usize;
+        let mut refused = 0usize;
+        for (&table, read) in &self.scope {
+            if self.stride.tick() {
+                return None;
+            }
+            records += u64::from(read.records);
+            reads += usize::from(read.records != 0);
+            refused += usize::from(read.refused);
+            if read.refused && failed < 4 {
+                let rows = self
+                    .scope_anchors
+                    .iter()
+                    .filter(|&&(t, _)| t == table)
+                    .count();
+                failing[failed] = (table, rows, read.failure.unwrap_or("record 0 refused"));
+                failed += 1;
+            }
+        }
+        // C1d2: the text's bytes, the anchor set and each line while it is
+        // made, are admitted with the EH caches first; only a refusal there
+        // bounds a table's line to its first four anchors and says so.
+        let full = !(refused > 0 || self.scope_cut)
+            || failed == 0
+            || self.hold_eh_while(failure_text_bytes(&failing[..failed]));
+        Some(ScopeText {
+            failing,
+            failed,
+            records,
+            reads,
+            refused,
+            full,
+        })
+    }
+    fn notes(
+        &mut self,
+        out: &Output,
+        reasons: BTreeMap<&'static str, usize>,
+        converged: bool,
+        scope_text: Option<ScopeText>,
+    ) {
         if self.budget.long_walks > 0
             || self.budget.walks_not_made > 0
             || self.budget.candidates_capped
@@ -4398,30 +4464,17 @@ impl Engine<'_, '_, '_> {
             self.work.held_at_peak(),
             self.work.invariant.get().unwrap_or("none")
         );
-        // The first four refused tables: each one's anchor rows, counted
-        // without a copy, and its parser's reason.
-        let mut failing = [(0u32, 0usize, ""); 4];
-        let mut failed = 0usize;
-        let mut records = 0u64;
-        let mut reads = 0usize;
-        let mut refused = 0usize;
-        for (&table, read) in &self.scope {
-            if self.stride.tick() {
-                return;
-            }
-            records += u64::from(read.records);
-            reads += usize::from(read.records != 0);
-            refused += usize::from(read.refused);
-            if read.refused && failed < 4 {
-                let rows = self
-                    .scope_anchors
-                    .iter()
-                    .filter(|&&(t, _)| t == table)
-                    .count();
-                failing[failed] = (table, rows, read.failure.unwrap_or("record 0 refused"));
-                failed += 1;
-            }
-        }
+        let Some(ScopeText {
+            failing,
+            failed,
+            records,
+            reads,
+            refused,
+            full,
+        }) = scope_text
+        else {
+            return;
+        };
         if reads > 0 {
             self.diagnostics.push(Refusal::note(
                 "x86 scope tables",
@@ -4434,12 +4487,9 @@ impl Engine<'_, '_, '_> {
         }
         if refused > 0 || self.scope_cut {
             // C1d2: PE0372 reports a parser's refusal, not a cut, so every
-            // anchor of a failed table is named, as before C1d. The text's
-            // bytes, the anchor set and each line while it is made, are
-            // admitted with the EH caches first; only a refusal there
-            // bounds a table's line to its first four anchors and says so.
+            // anchor of a failed table is named, as before C1d, unless the
+            // admission in `scope_text` refused the text.
             let failing = &failing[..failed];
-            let full = failing.is_empty() || self.hold_eh_while(failure_text_bytes(failing));
             let mut failures = Vec::new();
             for &(table, rows, reason) in failing {
                 if full {

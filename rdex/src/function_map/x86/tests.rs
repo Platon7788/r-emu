@@ -1722,16 +1722,44 @@ fn a_pe0372_text_the_ceiling_refuses_is_bounded_and_says_so() {
         full.contains("Some({4096, 4101,") && full.contains(", 7091}):"),
         "{full}"
     );
-    let summary = &clean.diagnostics.by_code("PE0370")[0].message;
-    let peak: u64 = summary
-        .split("MAX_X86_RETAINED_BYTES=")
-        .nth(1)
-        .and_then(|rest| rest.split(": peak ").nth(1))
-        .and_then(|rest| rest.split(',').next())
-        .and_then(|peak| peak.parse().ok())
-        .expect("PE0370 names the peak");
-    let work = Rc::new(Work {
+    // C1e2: PE0370's retained-bytes field and the public bound agree, and
+    // the text's admission is inside the peak they report.
+    let retained = |out: &Output| {
+        let summary = &out.diagnostics.by_code("PE0370")[0].message;
+        let field = summary
+            .split("MAX_X86_RETAINED_BYTES=")
+            .nth(1)
+            .and_then(|rest| rest.split("; at the peak").next())
+            .expect("PE0370 names the retained bytes")
+            .to_owned();
+        let peak: u64 = field
+            .split(": peak ")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .and_then(|peak| peak.parse().ok())
+            .expect("PE0370 names the peak");
+        let bound = &out.usage.bounds["retained_bytes"];
+        assert_eq!(bound.used, peak, "{summary}");
+        (field, peak, bound.bound)
+    };
+    let (field, peak, bound) = retained(&clean);
+    assert!(field.ends_with("cut=false") && !bound, "{field}");
+    assert!(clean.diagnostics.by_code("PE0115").is_empty());
+    // The text's admission is inside the reported peak: at that ceiling the
+    // whole text is admitted and nothing is cut.
+    let at_peak = run(&Rc::new(Work {
         held_limit: peak,
+        ..Work::new()
+    }));
+    assert_eq!(&at_peak.diagnostics.by_code("PE0372")[0].message, full);
+    let (field, _, bound) = retained(&at_peak);
+    assert!(field.ends_with("cut=false") && !bound, "{field}");
+    assert!(at_peak.diagnostics.by_code("PE0115").is_empty());
+    // The text is the last thing admitted, and the run's peak: one byte
+    // less refuses it.
+    let limit = peak - 1;
+    let work = Rc::new(Work {
+        held_limit: limit,
         ..Work::new()
     });
     let out = run(&work);
@@ -1742,6 +1770,29 @@ fn a_pe0372_text_the_ceiling_refuses_is_bounded_and_says_so() {
             "table 0x3000, anchors Some({{4096, 4101, 4106, 4111}}) of {PUSHES} rows (the rest not named: MAX_X86_RETAINED_BYTES refused the text): "
         )),
         "{message}"
+    );
+    // The refusal is a cut wherever the retained bytes are reported: the
+    // public bound, PE0370's field and its local cut, and PE0115. The
+    // refused text never counted, so the final peak is below the clean one.
+    let (field, refused_peak, bound) = retained(&out);
+    assert!(bound, "the public retained-bytes bound is cut");
+    assert_eq!(
+        field,
+        format!("{limit}: peak {refused_peak}, cut=true"),
+        "PE0370's retained-bytes field"
+    );
+    assert!(refused_peak < limit, "{refused_peak} < {limit}");
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(summary.contains("; local cut=true;"), "{summary}");
+    assert!(summary.contains(", local work=true; "), "{summary}");
+    let ceiling = &out.diagnostics.by_code("PE0115");
+    assert_eq!(ceiling.len(), 1, "PE0115 names the cut");
+    assert!(
+        ceiling[0]
+            .message
+            .contains("independent work bound reached=true"),
+        "{}",
+        ceiling[0].message
     );
 }
 
