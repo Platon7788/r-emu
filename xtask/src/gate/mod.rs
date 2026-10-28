@@ -14,6 +14,7 @@ mod symbol_store;
 pub(crate) mod test_run;
 mod test_summary;
 pub(crate) mod tree;
+pub(crate) mod x86_optout_host;
 
 use crate::facts::{FACTS_MARKER_REF, MarkerOutcome, advance_facts_marker, run_api_step};
 use crate::gate::metadata_store::metadata_store_pass_line;
@@ -25,6 +26,7 @@ use crate::gate::symbol_store::symbol_store_pass_line;
 use crate::gate::test_run::{LockMode, TestRunError, is_test_run, run_test_split};
 use crate::gate::test_summary::parse_cargo_test_summary;
 use crate::gate::tree::{Tree, tree_digest};
+use crate::gate::x86_optout_host::x86_optout_host_pass_line;
 use crate::host_lock::{HELD_ENV, LockInfo};
 use crate::util::{cargo_bin, exit_code_byte, fail_with, os_refused_to_start_it, workspace_root};
 use std::path::Path;
@@ -208,12 +210,14 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     let store_line = symbol_store_pass_line(&facts);
     let metadata_line = metadata_store_pass_line(&facts);
     let room_line = room_pass_line(&facts);
+    let optout_line = x86_optout_host_pass_line(&facts);
     if let Err(why) = preflight(facts) {
         return fail("preflight", &why, 1);
     }
     eprintln!("{store_line}");
     eprintln!("{metadata_line}");
     eprintln!("{room_line}");
+    eprintln!("{optout_line}");
     eprintln!(
         "host: x86-64 Windows with AVX — the differential oracle will really run; {}; pefile {}",
         semver_checks_version().unwrap_or_else(|| "cargo-semver-checks (version unknown)".into()),

@@ -27,6 +27,7 @@ pub(crate) const CAPABLE: HostFacts = HostFacts {
     admin_share: Ok(String::new()),
     dump_folder_corpus: Ok(String::new()),
     job: Ok(()),
+    x86_optout_host: Ok(5),
 };
 
 /// A scratch metadata store under TEMP, removed on drop.

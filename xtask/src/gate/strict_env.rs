@@ -510,7 +510,9 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // while it is the file the FACTS 29 record names (its SHA-256). A host
     // without them, or after a Windows update, skips them by name; unset,
     // the opt-out would be held to the seven in-tree images alone and the
-    // gate would still be green.
+    // gate would still be green. The pre-flight checks the five digests
+    // first and refuses a host that moved them at `[1/N]` (C1d2,
+    // `gate/x86_optout_host.rs`).
     ("RDEX_REQUIRE_X86_OPTOUT_HOST", "1"),
     // R21 known-truth probe fixture, built and executed at both widths.
     ("RDEX_REQUIRE_PROBE_ORACLE", "1"),

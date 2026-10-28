@@ -9,6 +9,7 @@ use crate::gate::room::{
     dir_size, drive_of, gb, gb_up, path_units, temp_dir,
 };
 use crate::gate::symbol_store::{check_gate_pdbs, symbol_store_roots};
+use crate::gate::x86_optout_host::{X86_OPTOUT_RECORD, x86_optout_host_of, x86_optout_system_root};
 use crate::util::{cargo_bin, workspace_root};
 use std::path::Path;
 use std::process::Command;
@@ -133,6 +134,13 @@ pub(crate) struct HostFacts {
     /// forbids nesting — would otherwise first be seen at step 4. Asked of a
     /// child (`xtask __job-probe`), so the gate itself joins no job here.
     pub(crate) job: Result<(), String>,
+    /// The SysWOW64 rows of the x86 opt-out record (task X86-RECALL C1d2):
+    /// `Ok(rows)` when each of this host's files is the one the record names
+    /// by SHA-256, `Err(why)` naming each that is not.
+    /// `rdex/tests/x86_optout_sets.rs` compares only a recorded file, and
+    /// under `RDEX_REQUIRE_X86_OPTOUT_HOST=1` a row it skipped fails step 5;
+    /// a Windows update that moves one is said here, at `[1/N]`.
+    pub(crate) x86_optout_host: Result<usize, String>,
 }
 
 /// The host the administrative-share probe asks: `localhost`, or
@@ -258,6 +266,7 @@ impl HostFacts {
             job: std::env::current_exe()
                 .map_err(|e| format!("cannot name this executable to probe with: {e}"))
                 .and_then(|exe| crate::job::probe_in_child(&exe)),
+            x86_optout_host: x86_optout_host_of(X86_OPTOUT_RECORD, &x86_optout_system_root()),
         }
     }
 }
@@ -560,6 +569,15 @@ pub(crate) fn preflight(facts: HostFacts) -> Result<(), String> {
     };
     if facts.job.is_err() {
         missing.push(&job_line);
+    }
+    let optout_line = match &facts.x86_optout_host {
+        Ok(_) => String::new(),
+        Err(why) => format!(
+            "  - this host's SysWOW64 files are not the ones rdex/tests/x86_optout.recorded names ({why}): rdex/tests/x86_optout_sets.rs compares the x86 opt-out on them only while each is the file recorded, and RDEX_REQUIRE_X86_OPTOUT_HOST=1 makes a row it skipped a failure at step 5. After a Windows update, regenerate the record as rdex/tests/x86_optout_record.rs says (XTASK_X86_OPTOUT_SYSTEM_ROOT overrides the Windows directory for this check alone); this leg does not skip under the gate"
+        ),
+    };
+    if facts.x86_optout_host.is_err() {
+        missing.push(&optout_line);
     }
     let room_lines = room_problems(&facts.build_room, &facts.temp_room);
     missing.extend(room_lines.iter().map(String::as_str));
@@ -951,8 +969,10 @@ mod tests {
             admin_share: Err(r"\\localhost\C$\ does not answer: refused".to_string()),
             dump_folder_corpus: Err("RDEX_DUMP_FOLDER_CORPUS is not set".to_string()),
             job: Err("AssignProcessToJobObject(this process) failed: denied".to_string()),
+            x86_optout_host: Err("C:/nowhere/SysWOW64/user32.dll cannot be read".to_string()),
         })
         .expect_err("nothing about this host can run the oracle");
+        assert!(err.contains("RDEX_REQUIRE_X86_OPTOUT_HOST"), "{err}");
         assert!(err.contains("RDEX_REQUIRE_ADMIN_SHARE"), "{err}");
         assert!(err.contains("RDEX_REQUIRE_DUMP_FOLDER_CORPUS"), "{err}");
         assert!(err.contains("kill-on-close job"), "{err}");
