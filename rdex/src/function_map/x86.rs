@@ -77,6 +77,7 @@ mod bodies;
 use bodies::Bodies;
 mod levels;
 mod relations;
+mod sources;
 use relations::{Graph, Relations};
 #[cfg(any(test, rdex_x86_validation))]
 fn retained_graph<'c, 'p>(graph: validation::CheckedGraph<'c, 'p>) -> Relations<'c, 'p> {

@@ -170,6 +170,56 @@ fn taken_arm_call() {
 
 /// S3's data pointer is an independent root, even without a calling owner.
 #[test]
+#[ignore = "S3-P1 2a in progress"]
+fn s3_library_accepts_a_relocated_pointer_root() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    f.ptr(0x3100, 0x1200);
+    assert!(accepted(&f.run(&[0x1000])).contains(&0x1200));
+}
+
+#[test]
+fn s3_relocated_pointer_selection_filters_sites_and_targets() {
+    let mut f = Fixture::new();
+    f.put(0x1200, &[0xc3]);
+    f.ptr(0x3100, 0x1200);
+    f.ptr(0x3110, 0x3000);
+    f.ptr(0x3120, 0x1000);
+    f.word(0x3124, 0x1000_2000);
+    f.ptr(0x3130, 0x1000); // A lone pointer to the section start remains eligible.
+    f.ptr(0x3140, 0x1200);
+    f.reloc.remove(&0x3140); // Pointer-shaped bytes alone are not evidence.
+    f.ptr(0x1001, 0x1200);
+    let image = f.image(true);
+    let checkpoint = Checkpoint::never();
+    let mut sites = Sites::over(&image, &checkpoint);
+    sites.fill(
+        relocation_blocks(&image).unwrap().0,
+        &mut checkpoint.stride(cancel::PER_ITEM),
+    );
+    let collect = |loader: &[(u32, u32)], data: &[(u32, u32)]| {
+        sources::RelocatedPointers::new(&image, &sites, loader, data, &checkpoint)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(collect(&[], &[]), vec![(0x3100, 0x1200), (0x3130, 0x1000)]);
+    assert_eq!(collect(&[(0x3100, 0x3104)], &[]), vec![(0x3130, 0x1000)]);
+    assert_eq!(collect(&[], &[(0x1200, 0x1201)]), vec![(0x3130, 0x1000)]);
+    let writable = PeImage::load(&f.file_with(true, test_image::RDATA | 0x8000_0000)).unwrap();
+    assert!(
+        sources::RelocatedPointers::new(&writable, &sites, &[], &[], &checkpoint)
+            .next()
+            .is_none()
+    );
+    let cancelled: crate::cancel::CancelProbe = std::sync::Arc::new(|| true);
+    let stopped = Checkpoint::new(Some(&cancelled));
+    let mut iter = sources::RelocatedPointers::new(&image, &sites, &[], &[], &stopped);
+    assert_eq!(iter.next(), None);
+    assert_eq!(iter.next(), None);
+}
+
+/// S3's data pointer is an independent root, even without a calling owner.
+#[test]
 fn s3_oracle_accepts_a_relocated_pointer_root() {
     let mut f = Fixture::new();
     f.put(0x1000, &[0xc3]);
