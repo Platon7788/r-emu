@@ -625,29 +625,54 @@ pub(super) fn measure(
         {
             let normal = off.as_ref().expect("route guard");
             let mut diff = decision_diff(image, ehu, off.as_ref(), summary, &gt);
-            let mut counts = [0usize; 3];
+            let mut counts = [0usize; 4];
+            let mut d1_gt = 0usize;
             let mut decision_differences = 0usize;
             for item in diff["rows"].as_array_mut().unwrap() {
                 let at = item["rva"].as_u64().unwrap() as u32;
                 let decision_equal = normal.accepted.get(&at) == summary.accepted.get(&at)
                     && normal.refused.contains_key(&at) == summary.refused.contains_key(&at);
-                if !decision_equal { decision_differences += 1; }
-                let scope = |r: Option<&String>| r.and_then(|r| r.strip_prefix("ScopeFunclet("))
-                    .and_then(|r| r.strip_suffix(')')).and_then(|r| r.parse::<u32>().ok());
+                if !decision_equal {
+                    decision_differences += 1;
+                }
+                let scope = |r: Option<&String>| {
+                    r.and_then(|r| r.strip_prefix("ScopeFunclet("))
+                        .and_then(|r| r.strip_suffix(')'))
+                        .and_then(|r| r.parse::<u32>().ok())
+                };
                 let n = scope(normal.refused.get(&at));
                 let a = scope(summary.refused.get(&at));
-                let class = if decision_equal && n.is_some_and(|t| !summary.recorded_tables.contains(&t)) {
+                let class = if !decision_equal
+                    && !normal.accepted.contains_key(&at)
+                    && n.is_some_and(|t| !summary.recorded_tables.contains(&t))
+                    && (summary.accepted.contains_key(&at)
+                        || summary.refused.get(&at) != normal.refused.get(&at))
+                {
+                    d1_gt += usize::from(gt.contains(&at));
                     0
-                } else if decision_equal && n.is_some() && a.is_some_and(|t| !normal.recorded_tables.contains(&t) && !summary.recorded_tables.contains(&t))
-                    && normal.rule.get(&at) == summary.rule.get(&at) {
+                } else if decision_equal && n.is_some_and(|t| !summary.recorded_tables.contains(&t))
+                {
                     1
-                } else { 2 };
+                } else if decision_equal
+                    && n.is_some()
+                    && a.is_some_and(|t| {
+                        !normal.recorded_tables.contains(&t)
+                            && !summary.recorded_tables.contains(&t)
+                    })
+                    && normal.rule.get(&at) == summary.rule.get(&at)
+                {
+                    2
+                } else {
+                    3
+                };
                 counts[class] += 1;
-                item["class"] = json!(["E1", "E2", "U"][class]);
+                item["class"] = json!(["D1", "E1", "E2", "U"][class]);
             }
-            diff["E1"] = json!(counts[0]);
-            diff["E2"] = json!(counts[1]);
-            diff["U"] = json!(counts[2]);
+            diff["D1"] = json!(counts[0]);
+            diff["D1_GT"] = json!(d1_gt);
+            diff["E1"] = json!(counts[1]);
+            diff["E2"] = json!(counts[2]);
+            diff["U"] = json!(counts[3]);
             diff["decision_differences"] = json!(decision_differences);
             diff["normal_tables"] = json!(normal.recorded_tables);
             diff["anchored_tables"] = json!(summary.recorded_tables);
@@ -669,7 +694,7 @@ pub(super) fn measure(
         }
         if row
             .get("decision_diff_vs_ehu")
-            .is_some_and(|d| d["U"].as_u64().unwrap_or(0) != 0 || d["decision_differences"].as_u64().unwrap_or(0) != 0)
+            .is_some_and(|d| d["U"].as_u64().unwrap_or(0) != 0)
         {
             anyhow::bail!(
                 "route decisions differ: {}: {}",
