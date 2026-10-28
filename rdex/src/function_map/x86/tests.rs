@@ -168,6 +168,67 @@ fn taken_arm_call() {
     assert_eq!(accepted(&f.run(&[0x1000])), BTreeSet::from([0x1200]));
 }
 
+/// S3's data pointer is an independent root, even without a calling owner.
+#[test]
+fn s3_oracle_accepts_a_relocated_pointer_root() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    f.ptr(0x3100, 0x1200);
+    let image = f.image(true);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "R-inh-sb-ehu")
+        .unwrap();
+    let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    assert_eq!(
+        result.accepted.get(&0x1200),
+        Some(&BTreeSet::from([oracle::Source::RelocatedPointer]))
+    );
+}
+
+#[test]
+fn s3_oracle_accepts_a_relocated_code_immediate() {
+    let mut f = Fixture::new();
+    f.push(0x1000, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    let image = f.image(true);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "R-inh-sb-ehu")
+        .unwrap();
+    let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    assert_eq!(
+        result.accepted.get(&0x1200),
+        Some(&BTreeSet::from([oracle::Source::CodeImmediate]))
+    );
+}
+
+/// A call's support survives a direct jump thunk as forwarded evidence.
+#[test]
+fn s3_oracle_forwards_a_call_through_a_jump_thunk() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1300);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1300, 0xe9, 0x1400);
+    f.put(0x1400, &[0xc3]);
+    let image = f.image(true);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "R-inh-sb-ehu")
+        .unwrap();
+    let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    assert_eq!(
+        result.refused.get(&0x1300),
+        Some(&oracle::Reason::JumpThunkTarget(0x1400))
+    );
+    assert_eq!(
+        result.accepted.get(&0x1400),
+        Some(&BTreeSet::from([oracle::Source::JumpThunkTarget]))
+    );
+}
+
 /// Lab: tail_then_call_q1_thunk_inheritance_and_m3_m9i (S2 omits forwarding).
 #[test]
 fn tail_owned_call_and_discovered_thunk() {
