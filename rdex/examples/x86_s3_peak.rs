@@ -1,5 +1,6 @@
 //! S3 peak driver: one image and one frozen laboratory variant per process.
 #[path = "funcpeval/x86_recall.rs"]
+#[allow(dead_code)]
 mod x86_recall;
 use rdex::{function_map::FunctionMap, pe_image::PeImage};
 fn main() -> anyhow::Result<()> {

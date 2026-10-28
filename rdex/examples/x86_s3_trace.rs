@@ -1,5 +1,6 @@
 //! S3 trace driver for a target and its first proposer.
 #[path = "funcpeval/x86_recall_s3.rs"]
+#[allow(dead_code)]
 mod x86_recall_s3;
 use rdex::{function_map::FunctionMap, pe_image::PeImage};
 fn main() -> anyhow::Result<()> {
