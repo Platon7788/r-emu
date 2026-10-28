@@ -1618,6 +1618,10 @@ struct R3Row {
 /// entry, so at most 32 KiB is kept. A walk that grew the stack further
 /// releases the excess when it finishes.
 const WALK_PENDING_RETAINED: usize = 4096;
+/// The longest walk geometry the stable sort orders (S3-V lever 6): the rows
+/// its 4 KiB stack scratch holds (`core::slice::sort::stable`, which takes
+/// the heap only for a longer slice).
+const STACK_SORTED_ROWS: usize = 4096 / std::mem::size_of::<(u32, u8)>();
 
 /// A stored image piece: its RVA range, its bytes and a decoder over them.
 type Stretch<'a> = (usize, usize, &'a [u8], Decoder<'a>);
@@ -3021,7 +3025,18 @@ impl<'a> Engine<'a, '_, '_> {
         let mut pc = self.profile.clock();
         // Immutable bytes give one length per address. OR the path strength
         // flags exactly as the previous BTreeMap did, in the same RVA order.
-        geometry.sort_unstable_by_key(|&(at, _)| at);
+        // S3-V lever 6: a walk's rows are a few ascending runs (each path
+        // pushes its fresh instructions in address order), which the stable
+        // sort merges rather than partitions. Up to `STACK_SORTED_ROWS` rows
+        // its scratch is its own 4 KiB on the stack, never the heap; a longer
+        // walk keeps the in-place sort. Equal keys would be one address,
+        // whose flags the loop below ORs in any order, so the rows kept are
+        // the same either way.
+        if geometry.len() <= STACK_SORTED_ROWS {
+            geometry.sort_by_key(|&(at, _)| at);
+        } else {
+            geometry.sort_unstable_by_key(|&(at, _)| at);
+        }
         let mut kept = 0;
         for index in 0..geometry.len() {
             let (at, flags) = geometry[index];
