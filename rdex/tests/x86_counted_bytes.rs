@@ -33,13 +33,23 @@
 //!   kind's weight is held to the allocator only on the input that makes
 //!   it dominant.
 //!
+//! - **The node weight's margin** (C1d2). The node weight charges its kept
+//!   lists at twice their elements and its phases as disjoint in time, so
+//!   on a node-dominated input it stays far above what is live, and the
+//!   allocator check alone could not see it halved. There the nodes are
+//!   also held to the margin the weight's derivation states, 1.5 times the
+//!   live bytes the other kinds leave uncovered (`check_node_margin`), at
+//!   the round boundaries.
+//!
 //! The inputs: every in-tree x86 image; while they are on this host, a few
 //! of its 32-bit system DLLs (only their memory is looked at here); and
-//! five synthetic images, each dominated by one kind: nodes walked (calls
-//! to many leaves), nodes alone (calls to jump thunks, never walked), the
-//! decode cache (one long straight-line body), the containment index (many
-//! owners sharing one run of instructions) and the EH caches (many anchoring
-//! pushes).
+//! seven synthetic images, each dominated by one kind: nodes walked (calls
+//! to many leaves), the same with six containment cycles beside the leaves
+//! (so the selection runs the full pass over every node), nodes alone
+//! (calls to jump thunks, never walked) at two counts, one just past a
+//! doubling of every list a node keeps, the decode cache (one long
+//! straight-line body), the containment index (many owners sharing one run
+//! of instructions) and the EH caches (many anchoring pushes).
 
 mod host_files;
 mod pe_fixture;
@@ -124,6 +134,16 @@ static LAST_LIVE: AtomicU64 = AtomicU64::new(0);
 static LAST_KINDS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// The live peak over the run.
 static LIVE_PEAK: AtomicU64 = AtomicU64::new(0);
+/// The most, over the round boundaries, that the node weight's stated
+/// margin was short (C1d2): the nodes' share of what is live, taken as all
+/// the live bytes the other kinds' counts do not cover, times
+/// `NODE_MARGIN`, less what the nodes are counted at.
+static NODE_MARGIN_SHORT: AtomicI64 = AtomicI64::new(i64::MIN);
+/// The node weight's stated margin over the measured figure (C1d part 2,
+/// `function_map/x86.rs`): at least 1.5 times it, as halves.
+const NODE_MARGIN_HALVES: i64 = 3;
+/// The index of `nodes` in [`KINDS`].
+const NODES: usize = 6;
 
 /// The probe: `held` counted now, `peak` the counted peak since the last
 /// boundary (C1d part 3), `kinds` the count by kind. The live peak is read,
@@ -146,6 +166,12 @@ fn probe(held: u64, peak: u64, kinds: &[u64]) {
     COUNTED_PEAK.fetch_max(peak, Ordering::Relaxed);
     LIVE_PEAK.fetch_max(live_peak, Ordering::Relaxed);
     LAST_LIVE.store(live, Ordering::Relaxed);
+    let nodes = kinds.get(NODES).copied().unwrap_or(0) as i64;
+    let others = held as i64 - nodes;
+    NODE_MARGIN_SHORT.fetch_max(
+        (NODE_MARGIN_HALVES * (live as i64 - others) - 2 * nodes) / 2,
+        Ordering::Relaxed,
+    );
     for (last, &kind) in LAST_KINDS.iter().zip(kinds) {
         last.store(kind, Ordering::Relaxed);
     }
@@ -171,6 +197,7 @@ fn measure(bytes: &[u8]) -> (u64, i64, i64, u64) {
     PEAK_OVER.store(i64::MIN, Ordering::Relaxed);
     COUNTED_PEAK.store(0, Ordering::Relaxed);
     LIVE_PEAK.store(0, Ordering::Relaxed);
+    NODE_MARGIN_SHORT.store(i64::MIN, Ordering::Relaxed);
     x86_counted_bytes_probe(Some(probe));
     let map = FunctionMap::of(&image, None);
     x86_counted_bytes_probe(None);
@@ -248,6 +275,22 @@ fn check_dominated(name: &str, bytes: &[u8], kind: &str) {
     );
 }
 
+/// After [`check_dominated`] on a node-dominated input: the node weight
+/// keeps its stated margin (C1d2). At every round boundary the nodes are
+/// counted at least 1.5 times the live bytes the other kinds' counts leave
+/// uncovered (all of which this charges to the nodes), within the
+/// synthetic allowance. The allocator check alone holds the weight only to
+/// what is live; this holds it to the margin its derivation states, so a
+/// weight cut by half goes red here where the live bytes cannot see it.
+fn check_node_margin(name: &str) {
+    let short = NODE_MARGIN_SHORT.load(Ordering::Relaxed);
+    println!("{name}: node margin short by {short} bytes at most");
+    assert!(
+        short <= SYNTHETIC_UNCOUNTED as i64,
+        "{name}: the nodes are counted {short} bytes under 1.5 times the live bytes the other kinds leave uncovered, beyond the {SYNTHETIC_UNCOUNTED} allowed"
+    );
+}
+
 const REPO: &[&str] = &[
     "tests/class_witness/bin/exports-x86-gr-o2.bin",
     "tests/class_witness/bin/exports-x86-nogr-o2.bin",
@@ -285,6 +328,17 @@ fn call(text: &mut [u8], at: u32, target: u32) {
 /// kinds' margins on a real image cover it. The entry's first instruction
 /// carries the one relocation site x86 discovery needs to run.
 fn many_nodes() -> Vec<u8> {
+    many_nodes_with(0)
+}
+
+/// [`many_nodes`] with `cycles` more pairs called by the last mid, each two
+/// functions one byte apart whose bodies hold each other's start
+/// (`nop; nop; jz -4; ret`, called at its first and its second byte): a
+/// containment cycle of two. Past five cycles the sparse components cache
+/// leaves the selection to the full containment pass (`components.rs`),
+/// which then runs over every live node: the node weight's `select` phase,
+/// with nodes still most of what discovery holds (C1d2).
+fn many_nodes_with(cycles: u32) -> Vec<u8> {
     use pe_fixture::{
         DIRECTORY_BASERELOC, Fixture, IMAGE_REL_BASED_HIGHLOW, IMAGE_SCN_CNT_INITIALIZED_DATA,
         IMAGE_SCN_MEM_READ, PREFERRED_BASE_32, Section, TEXT_RVA,
@@ -292,8 +346,19 @@ fn many_nodes() -> Vec<u8> {
     const MID_RVA: u32 = TEXT_RVA + 0x1000;
     const MID_STRIDE: u32 = 0x1000;
     const LEAF_RVA: u32 = MID_RVA + MIDS * MID_STRIDE;
-    let end = LEAF_RVA + MIDS * LEAVES * 16;
+    let pairs = LEAF_RVA + MIDS * LEAVES * 16;
+    let end = pairs + cycles * 16;
     let mut text = vec![0xcc_u8; (end - TEXT_RVA) as usize];
+    // The last mid calls the pairs after its leaves: they are proposed in
+    // the round the leaves are, so the selection that meets the cycles has
+    // every leaf live.
+    let last = MID_RVA + (MIDS - 1) * MID_STRIDE + 5 * LEAVES;
+    for n in 0..cycles {
+        let at = pairs + 16 * n;
+        put(&mut text, at, &[0x90, 0x90, 0x74, 0xfc, 0xc3]);
+        call(&mut text, last + 10 * n, at);
+        call(&mut text, last + 10 * n + 5, at + 1);
+    }
     let entry = PREFERRED_BASE_32 as u32 + TEXT_RVA;
     put(&mut text, TEXT_RVA, &[0xb8]);
     put(&mut text, TEXT_RVA + 1, &entry.to_le_bytes());
@@ -305,7 +370,8 @@ fn many_nodes() -> Vec<u8> {
             call(&mut text, at + 5 * leaf, target);
             put(&mut text, target, &[0x31, 0xc0, 0xc3]);
         }
-        put(&mut text, at + 5 * LEAVES, &[0xc3]);
+        let pair_calls = if mid == MIDS - 1 { 2 * cycles } else { 0 };
+        put(&mut text, at + 5 * (LEAVES + pair_calls), &[0xc3]);
     }
     put(&mut text, TEXT_RVA + 5 + 5 * MIDS, &[0xc3]);
     let reloc_rva = end.next_multiple_of(0x1000);
@@ -399,15 +465,22 @@ fn anchor_entry(text: &mut [u8]) -> u32 {
 /// entries; the entry's body holds a call instruction for it. Every other
 /// kind is a small share.
 const THUNKS: u32 = 100_000;
+/// C1d2: just past a power of two, so every list kept per node has just
+/// doubled and holds twice its elements, the worst the node weight's kept
+/// term (`vec_kept`) charges for.
+const THUNKS_PAST_DOUBLING: u32 = (1 << 17) + 64;
 fn many_thunks() -> Vec<u8> {
+    many_thunks_of(THUNKS)
+}
+fn many_thunks_of(count: u32) -> Vec<u8> {
     use pe_fixture::TEXT_RVA;
     let calls = TEXT_RVA + 5;
-    let ret = calls + 5 * THUNKS;
+    let ret = calls + 5 * count;
     let thunks = (ret + 1).next_multiple_of(16);
-    let end = thunks + 5 * THUNKS;
+    let end = thunks + 5 * count;
     let mut text = vec![0xcc_u8; (end - TEXT_RVA) as usize];
     let site = anchor_entry(&mut text);
-    for n in 0..THUNKS {
+    for n in 0..count {
         call(&mut text, calls + 5 * n, thunks + 5 * n);
         branch(&mut text, 0xe9, thunks + 5 * n, ret);
     }
@@ -523,6 +596,7 @@ fn the_counted_bytes_cover_what_x86_discovery_holds() {
     }
     assert!(measured >= REPO.len(), "every in-tree input is measured");
     check_dominated("synthetic:many-nodes", &many_nodes(), "nodes");
+    check_node_margin("synthetic:many-nodes");
     assert!(
         FUNCTIONS.load(Ordering::Relaxed) > u64::from(MIDS * LEAVES),
         "the synthetic image's leaves are functions"
@@ -535,10 +609,50 @@ fn the_counted_bytes_cover_what_x86_discovery_holds() {
 fn the_node_weight_covers_nodes_alone() {
     let _alone = alone();
     check_dominated("synthetic:node-only", &many_thunks(), "nodes");
+    check_node_margin("synthetic:node-only");
     assert!(
         FUNCTIONS.load(Ordering::Relaxed) <= 2,
         "the thunks' targets are refused, not functions"
     );
+}
+
+/// C1d2 (opus P3-1): many nodes and a full containment pass over all of
+/// them, the input that exercises the node weight's largest phase
+/// (`select`). The phases are charged as disjoint in time, kept + growth +
+/// the largest phase, not their sum; with nodes most of what discovery
+/// holds, the live peak of the round whose selection runs the full pass
+/// staying within that round's counted peak (and the 1 MiB allowance) is
+/// that disjointness, measured. `six_containment_cycles_leave_the_selection_to_the_full_pass`
+/// in the crate pins that six cycles take the full pass.
+#[test]
+fn the_node_weight_covers_a_full_selection_pass() {
+    let _alone = alone();
+    check_dominated(
+        "synthetic:nodes-selected",
+        &many_nodes_with(SELECTION_CYCLES),
+        "nodes",
+    );
+    check_node_margin("synthetic:nodes-selected");
+    assert!(
+        FUNCTIONS.load(Ordering::Relaxed) > u64::from(MIDS * LEAVES),
+        "the synthetic image's leaves are functions"
+    );
+}
+/// The containment cycles that move the selection to the full pass: one
+/// more than the sparse cache plans (`components.rs`).
+const SELECTION_CYCLES: u32 = 6;
+
+/// C1d2: nodes alone, past a doubling of every list a node keeps: where
+/// the kept term's factor of two is reached, not assumed.
+#[test]
+fn the_node_weight_covers_nodes_alone_past_a_doubling() {
+    let _alone = alone();
+    check_dominated(
+        "synthetic:node-only-doubled",
+        &many_thunks_of(THUNKS_PAST_DOUBLING),
+        "nodes",
+    );
+    check_node_margin("synthetic:node-only-doubled");
 }
 
 /// C1d part 2: a decode-heavy input, the decode cache's weights held to

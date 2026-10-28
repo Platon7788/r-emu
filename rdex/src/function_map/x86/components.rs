@@ -260,6 +260,13 @@ fn plan<G: Graph>(
         bytes: 0,
     }
 }
+#[cfg(test)]
+std::thread_local! {
+    /// Under the tests, the selections this thread left to the full pass
+    /// after the sparse attempt (C1d2): a test reads it to see that its
+    /// input reaches the full pass's per-node sets.
+    pub(super) static FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 /// The one density test: E, counted as `Graph::counts` counts it, exceeds
 /// the live candidates. A dense graph runs the unchanged full pass.
 fn dense(edges: u64, live: &BTreeSet<u32>) -> bool {
@@ -405,7 +412,11 @@ impl Components {
         // scratch at once (the node weight charges the larger, not both).
         let selection = self
             .select_plans(live, g, tables, changes, checkpoint)
-            .unwrap_or_else(|| relations::select(live, g, tables, checkpoint));
+            .unwrap_or_else(|| {
+                #[cfg(test)]
+                FALLBACKS.with(|n| n.set(n.get() + 1));
+                relations::select(live, g, tables, checkpoint)
+            });
         // What is kept, a release only (all of it was admitted).
         g.components(self.held());
         selection

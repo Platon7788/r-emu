@@ -1607,6 +1607,13 @@ fn scope_and_demotion_diagnostics_are_asserted_with_anchor_and_table() {
         message.contains("4096"),
         "anchor instruction RVA is present: {message}"
     );
+    // C1d2: a parser's refusal far below every bound: its text is the one
+    // before C1d, whole.
+    assert_eq!(MAX_SCOPE_RECORDS_PER_IMAGE, 4_194_304);
+    assert_eq!(
+        message,
+        "1 anchor table(s) failed record 0/header; 1 records charged, MAX_SCOPE_RECORDS_PER_IMAGE=4194304; first failures [\"table 0x3000, anchors Some({4096}): enclosing level is not an earlier record or -2\"]"
+    );
     let mut d = Fixture::new();
     d.branch(0x1000, 0xe8, 0x1200);
     d.branch(0x1005, 0xe8, 0x1240);
@@ -1614,6 +1621,128 @@ fn scope_and_demotion_diagnostics_are_asserted_with_anchor_and_table() {
     d.put(0x1200, &[0x75, 0x3e, 0xc3]);
     d.put(0x1240, &[0xc3]);
     assert!(!d.run(&[0x1000]).diagnostics.by_code("PE0374").is_empty());
+}
+
+/// C1d2 (the controller's ruling on PE0372): a refused table anchored by
+/// six pushes names all six, below every bound, not the first four.
+#[test]
+fn a_refused_scope_table_names_every_anchor_below_the_bounds() {
+    let mut f = Fixture::new();
+    for n in 0..6 {
+        f.push(0x1000 + 5 * n, 0x3000);
+    }
+    f.branch(0x101e, 0xe8, 0x1700);
+    f.put(0x1023, &[0xc3]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.word(0x3010, 0);
+    f.ptr(0x3018, 0x1400);
+    f.put(0x1400, &[0xc3]);
+    let out = f.run(&[0x1000]);
+    let message = &out.diagnostics.by_code("PE0372")[0].message;
+    assert!(
+        message.contains(
+            "[\"table 0x3000, anchors Some({4096, 4101, 4106, 4111, 4116, 4121}): enclosing level is not an earlier record or -2\"]"
+        ),
+        "every anchor is named: {message}"
+    );
+    assert!(!message.contains("rows"), "{message}");
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(!summary.contains("local cut=true"), "{summary}");
+}
+
+/// C1d2 (opus P3-1): the shape `x86_counted_bytes.rs`'s node-and-selection
+/// input relies on. Pairs of functions one byte apart whose bodies hold
+/// each other's start are containment cycles of two; with five of them the
+/// sparse components cache decides the selection, with six it leaves it to
+/// the full pass over every live node, whatever the leaves beside them.
+#[test]
+fn six_containment_cycles_leave_the_selection_to_the_full_pass() {
+    let fallbacks = |cycles: u32| {
+        let mut f = Fixture::new();
+        let mut at = 0x1000;
+        for n in 0..20 {
+            let leaf = 0x1400 + 16 * n;
+            f.branch(at, 0xe8, leaf);
+            f.put(leaf, &[0x31, 0xc0, 0xc3]);
+            at += 5;
+        }
+        for n in 0..cycles {
+            let pair = 0x1800 + 16 * n;
+            f.put(pair, &[0x90, 0x90, 0x74, 0xfc, 0xc3]);
+            f.branch(at, 0xe8, pair);
+            f.branch(at + 5, 0xe8, pair + 1);
+            at += 10;
+        }
+        f.put(at, &[0xc3]);
+        let before = components::FALLBACKS.with(Cell::get);
+        let out = f.run(&[0x1000]);
+        let after = components::FALLBACKS.with(Cell::get);
+        for n in 0..cycles {
+            let pair = 0x1800 + 16 * n;
+            assert!(
+                accepted(&out).contains(&pair) != accepted(&out).contains(&(pair + 1)),
+                "one of the pair at {pair:#x} is selected"
+            );
+        }
+        after - before
+    };
+    assert_eq!(fallbacks(5), 0, "five cycles are the sparse cache's");
+    assert!(fallbacks(6) > 0, "six cycles are the full pass's");
+}
+
+/// C1d2: only when the retained-bytes ceiling refuses PE0372's text is a
+/// table's line bounded to its first four anchors, and the line says so.
+/// The ceiling here is the run's own peak before its diagnostics: every
+/// decision is the unbounded run's.
+#[test]
+fn a_pe0372_text_the_ceiling_refuses_is_bounded_and_says_so() {
+    const PUSHES: u32 = 600;
+    let mut f = Fixture::new();
+    for n in 0..PUSHES {
+        f.push(0x1000 + 5 * n, 0x3000);
+    }
+    f.put(0x1000 + 5 * PUSHES, &[0xc3]);
+    f.word(0x3010, 0);
+    let image = f.image(true);
+    let run = |work: &Rc<Work>| {
+        discover_with_work(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        )
+    };
+    let clean = run(&Rc::new(Work::new()));
+    let full = &clean.diagnostics.by_code("PE0372")[0].message;
+    // The last of the 600 anchors, 0x1000 + 5 * 599, is named.
+    assert!(
+        full.contains("Some({4096, 4101,") && full.contains(", 7091}):"),
+        "{full}"
+    );
+    let summary = &clean.diagnostics.by_code("PE0370")[0].message;
+    let peak: u64 = summary
+        .split("MAX_X86_RETAINED_BYTES=")
+        .nth(1)
+        .and_then(|rest| rest.split(": peak ").nth(1))
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|peak| peak.parse().ok())
+        .expect("PE0370 names the peak");
+    let work = Rc::new(Work {
+        held_limit: peak,
+        ..Work::new()
+    });
+    let out = run(&work);
+    assert_eq!(accepted(&out), accepted(&clean));
+    let message = &out.diagnostics.by_code("PE0372")[0].message;
+    assert!(
+        message.contains(&format!(
+            "table 0x3000, anchors Some({{4096, 4101, 4106, 4111}}) of {PUSHES} rows (the rest not named: MAX_X86_RETAINED_BYTES refused the text): "
+        )),
+        "{message}"
+    );
 }
 
 /// Lab r6_eh4_weak_anchor_keeps_funclet_strong, in the selected S2-eh shape.
@@ -3534,6 +3663,34 @@ fn every_invariant_site_is_a_named_local_cut_in_a_release_build() {
             "{site:?}"
         );
     }
+}
+
+/// C1d2 (opus P3-2): a walk state with no decode page is a broken
+/// invariant, named as one, and never reported as the retained-bytes cut.
+#[test]
+fn a_walk_state_without_a_page_is_an_invariant_not_a_ceiling_cut() {
+    let f = every_check_fixture();
+    let (out, fired) = broken(Invariant::WalkStatePage, 0, || f.run(&[0x1000]));
+    let out = out.unwrap_or_else(|_| panic!("a missing page panicked"));
+    assert!(fired, "the walk never asked for a walk state");
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(
+        summary.contains("invariant check failed=a visited instruction has a decode page"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains(&format!(
+            "MAX_X86_RETAINED_BYTES={}: peak ",
+            crate::limits::MAX_X86_RETAINED_BYTES
+        )) && summary
+            .split("MAX_X86_RETAINED_BYTES=")
+            .nth(1)
+            .is_some_and(|rest| rest
+                .split(';')
+                .next()
+                .is_some_and(|s| s.ends_with("cut=false"))),
+        "a missing page is not the retained-bytes cut: {summary}"
+    );
 }
 
 /// C1 finding 3: a view refresh stopped by a broken check leaves the views

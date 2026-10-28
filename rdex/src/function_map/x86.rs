@@ -416,6 +416,30 @@ const fn growing_block(n: usize, size: usize) -> u64 {
         heap_block(n * size) + heap_block(2 * n * size)
     }
 }
+/// What PE0372's text holds at most while it is made (C1d2), for the
+/// `(table, anchor rows, reason)` of each failed table it names: one table's
+/// anchor set at a time, a `BTreeSet<u32>`; each table's line, a `String`
+/// grown by doubling and kept until the message is made; and the message,
+/// which quotes every line. A line is at most 48 bytes, 12 per anchor (ten
+/// digits and a separator) and its reason; the message at most 256 bytes
+/// beside its quoted lines.
+fn failure_text_bytes(failing: &[(u32, usize, &str)]) -> u64 {
+    let mut set = 0;
+    let mut lines = 0;
+    let mut quoted = 0;
+    for &(_, rows, reason) in failing {
+        if rows > 0 {
+            set = u64::max(
+                set,
+                btree_first(4, 0) + (rows as u64 - 1) * btree_more(4, 0),
+            );
+        }
+        let line = 48 + 12 * rows + reason.len();
+        lines += growing_block(line, 1);
+        quoted += line + 4;
+    }
+    set + lines + growing_block(256 + quoted, 1)
+}
 /// A jump row: its cache item (`(u32, Option<Jump>)`), its table in the
 /// seen set and in the cut set, each a `BTreeSet<u32>`.
 const JUMP_BYTES: u64 =
@@ -978,10 +1002,13 @@ enum Invariant {
     /// An indexed owner's strong start was walked, so it has a decode
     /// entry: marking it makes none (C1b part 3).
     StrongStartEntry,
+    /// A visited instruction has a decode page: the walk makes its entry
+    /// before it visits it (C1d2: a missing page is this, not a cut).
+    WalkStatePage,
 }
 impl Invariant {
     #[cfg(test)]
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Eh4Fixed,
         Self::ProposalsAfterWalk,
         Self::BodyOnce,
@@ -999,6 +1026,7 @@ impl Invariant {
         Self::OuterStartEntry,
         Self::IndexedOwner,
         Self::StrongStartEntry,
+        Self::WalkStatePage,
     ];
     /// The name PE0370 gives the failed check.
     fn name(self) -> &'static str {
@@ -1020,6 +1048,7 @@ impl Invariant {
             Self::OuterStartEntry => "a strong start before a new start has an entry",
             Self::IndexedOwner => "a conflict's owner is indexed",
             Self::StrongStartEntry => "a strong start has a decode entry",
+            Self::WalkStatePage => "a visited instruction has a decode page",
         }
     }
 }
@@ -2677,6 +2706,14 @@ impl<'a> Engine<'a, '_, '_> {
                             work.grow(Held::Decode, during, after)
                         }) {
                         cache::Visit::Refused => {
+                            body.cut = true;
+                            break;
+                        }
+                        // C1d2: a broken invariant, named as one; never the
+                        // retained-bytes cut. Its injection was asked in
+                        // the cache.
+                        cache::Visit::Missing => {
+                            work.verdict(false, Invariant::WalkStatePage);
                             body.cut = true;
                             break;
                         }
@@ -4378,7 +4415,10 @@ impl Engine<'_, '_, '_> {
             self.work.held_at_peak(),
             self.work.invariant.get().unwrap_or("none")
         );
-        let mut failures = Vec::new();
+        // The first four refused tables: each one's anchor rows, counted
+        // without a copy, and its parser's reason.
+        let mut failing = [(0u32, 0usize, ""); 4];
+        let mut failed = 0usize;
         let mut records = 0u64;
         let mut reads = 0usize;
         let mut refused = 0usize;
@@ -4389,27 +4429,14 @@ impl Engine<'_, '_, '_> {
             records += u64::from(read.records);
             reads += usize::from(read.records != 0);
             refused += usize::from(read.refused);
-            if read.refused && failures.len() < 4 {
-                // C1d part 2: the table's first four anchors by address and
-                // their count. A set of all of them, as before, made a
-                // transient as large as the anchors, uncounted (the
-                // counting allocator's output boundary found it).
-                let mut anchors = BTreeSet::new();
-                let mut rows = 0usize;
-                for &(t, at) in &self.scope_anchors {
-                    if t == table {
-                        rows += 1;
-                        anchors.insert(at);
-                        if anchors.len() > 4 {
-                            anchors.pop_last();
-                        }
-                    }
-                }
-                failures.push(format!(
-                    "table {table:#x}, anchors {:?} of {rows} rows: {}",
-                    (!anchors.is_empty()).then_some(&anchors),
-                    read.failure.unwrap_or("record 0 refused")
-                ));
+            if read.refused && failed < 4 {
+                let rows = self
+                    .scope_anchors
+                    .iter()
+                    .filter(|&&(t, _)| t == table)
+                    .count();
+                failing[failed] = (table, rows, read.failure.unwrap_or("record 0 refused"));
+                failed += 1;
             }
         }
         if reads > 0 {
@@ -4423,8 +4450,60 @@ impl Engine<'_, '_, '_> {
             ));
         }
         if refused > 0 || self.scope_cut {
-            self.diagnostics.push(Refusal::degraded("x86 scope tables",
-                format!("{refused} anchor table(s) failed record 0/header; {} records charged, MAX_SCOPE_RECORDS_PER_IMAGE={MAX_SCOPE_RECORDS_PER_IMAGE}; first failures {failures:?}", self.scope_visits), diagnostics::X86_SCOPE_TABLE_REFUSED));
+            // C1d2: PE0372 reports a parser's refusal, not a cut, so every
+            // anchor of a failed table is named, as before C1d. The text's
+            // bytes, the anchor set and each line while it is made, are
+            // admitted with the EH caches first; only a refusal there
+            // bounds a table's line to its first four anchors and says so.
+            let failing = &failing[..failed];
+            let full = failing.is_empty() || self.hold_eh_while(failure_text_bytes(failing));
+            let mut failures = Vec::new();
+            for &(table, rows, reason) in failing {
+                if full {
+                    let anchors: BTreeSet<u32> = self
+                        .scope_anchors
+                        .iter()
+                        .filter(|&&(t, _)| t == table)
+                        .map(|&(_, at)| at)
+                        .collect();
+                    failures.push(format!(
+                        "table {table:#x}, anchors {:?}: {}",
+                        (!anchors.is_empty()).then_some(&anchors),
+                        reason
+                    ));
+                } else {
+                    let mut anchors = BTreeSet::new();
+                    for &(t, at) in &self.scope_anchors {
+                        if t == table {
+                            anchors.insert(at);
+                            if anchors.len() > 4 {
+                                anchors.pop_last();
+                            }
+                        }
+                    }
+                    failures.push(format!(
+                        "table {table:#x}, anchors {:?} of {rows} rows (the rest not named: MAX_X86_RETAINED_BYTES refused the text): {}",
+                        (!anchors.is_empty()).then_some(&anchors),
+                        reason
+                    ));
+                }
+            }
+            let message = format!(
+                "{refused} anchor table(s) failed record 0/header; {} records charged, MAX_SCOPE_RECORDS_PER_IMAGE={MAX_SCOPE_RECORDS_PER_IMAGE}; first failures {failures:?}",
+                self.scope_visits
+            );
+            drop(failures);
+            // What the diagnostic keeps stays counted (a release of the
+            // admission above, never a growth).
+            let kept = heap_block(message.capacity());
+            self.diagnostics.push(Refusal::degraded(
+                "x86 scope tables",
+                message,
+                diagnostics::X86_SCOPE_TABLE_REFUSED,
+            ));
+            if full && !failing.is_empty() {
+                self.hold_eh(kept);
+            }
         }
         if !self.table_cuts.is_empty() {
             self.diagnostics.push(Refusal::degraded("x86 jump tables",

@@ -502,10 +502,6 @@ mod tests {
         decoded.next_round();
         assert!(!decoded.memo(id) && decoded.flags(id) == TABLE_ROOT | R9_KNOWN);
     }
-    /// C1c lever 5: the walk state is the current walk's, per RVA, in the
-    /// pool's quarter blocks; a new walk meets none of an old walk's state,
-    /// the memo stamp and the facts are the entry's own, and the pool grows
-    /// only when admitted, counted with the cache.
     /// Whether a visit was made, and if so whether it was the first.
     fn made(visit: Visit) -> Option<bool> {
         match visit {
@@ -513,6 +509,10 @@ mod tests {
             _ => None,
         }
     }
+    /// C1c lever 5: the walk state is the current walk's, per RVA, in the
+    /// pool's quarter blocks; a new walk meets none of an old walk's state,
+    /// the memo stamp and the facts are the entry's own, and the pool grows
+    /// only when admitted, counted with the cache.
     #[test]
     fn the_walk_state_is_the_walks_own() {
         let free = |_, _| true;
@@ -550,6 +550,12 @@ mod tests {
         decoded.id(0x2000);
         assert_eq!(decoded.visit(0x1000, 1 << 15, 1, free), Visit::Dominated);
         assert_eq!(decoded.geometry(0x1000), row as u32);
+        // C1d2: an RVA with no page is a broken invariant, not a refusal,
+        // and makes no state.
+        assert!(decoded.find(0x50_0000).is_none());
+        assert_eq!(decoded.visit(0x50_0000, 0, 1, free), Visit::Missing);
+        assert!(decoded.find(0x50_0000).is_none());
+        assert_eq!(decoded.taken, 3);
         // A new walk meets none of it, and reuses the blocks.
         decoded.begin_walk();
         decoded.id(0x1000);
@@ -718,6 +724,10 @@ pub(super) enum Visit {
     Dominated,
     /// The walk-state pool could not grow within the ceiling.
     Refused,
+    /// `at` has no page (C1d2): every caller makes its entry first, so this
+    /// is a broken invariant, never a ceiling's cut. The walk names it as
+    /// one (`Invariant::WalkStatePage`).
+    Missing,
 }
 /// One RVA's walk state in the current walk (C1d part 4): its block of the
 /// pool and its place there. Blocks are indexes, so it stays valid while
@@ -1304,14 +1314,25 @@ impl Decoded {
     /// The walk state of `at`, an RVA with an entry: its quarter's block in
     /// the pool, made when the current walk first meets the quarter. A new
     /// block that the pool has no room for grows it, when `admit` admits
-    /// the bytes the cache holds while it grows and then; `None` when it
-    /// refuses. The page is the hint when `id(at)` or `find(at)` was the
-    /// last lookup; C1d part 4: checked in every build, and found when it
-    /// is not (`None` when `at` has no page).
-    fn walk_slot(&mut self, at: u32, admit: impl FnOnce(u64, u64) -> bool) -> Option<WalkState> {
+    /// the bytes the cache holds while it grows and then; `Visit::Refused`
+    /// when it refuses. The page is the hint when `id(at)` or `find(at)` was
+    /// the last lookup; C1d part 4: checked in every build, and found when
+    /// it is not. C1d2: `Visit::Missing` when `at` has no page, a broken
+    /// invariant kept apart from the refusal.
+    fn walk_slot(
+        &mut self,
+        at: u32,
+        admit: impl FnOnce(u64, u64) -> bool,
+    ) -> Result<WalkState, Visit> {
         let walk = self.walk;
-        if self.pages.get(self.hint).is_none_or(|p| p.page != at >> 8) {
-            self.hint_page(at)?;
+        if self.pages.get(self.hint).is_none_or(|p| p.page != at >> 8)
+            && self.hint_page(at).is_none()
+        {
+            return Err(Visit::Missing);
+        }
+        // The tests break the invariant here as a future caller would.
+        if super::invariant_injected(super::Invariant::WalkStatePage) {
+            return Err(Visit::Missing);
         }
         let hint = self.hint;
         let slot = (at & 255) as usize;
@@ -1328,7 +1349,7 @@ impl Decoded {
                     let now = self.held_now();
                     let after = now - pool_bytes(self.pool.capacity()) + pool_bytes(capacity);
                     if !admit(after + pool_bytes(self.pool.capacity()), after) {
-                        return None;
+                        return Err(Visit::Refused);
                     }
                     self.pool.reserve_exact(capacity - self.pool.len());
                 }
@@ -1342,7 +1363,7 @@ impl Decoded {
                 u32::try_from(self.taken).expect("one-function walk bound");
             self.taken += 1;
         }
-        Some(WalkState {
+        Ok(WalkState {
             block: self.pages[hint].quarters[quarter],
             place: (slot % QUARTER) as u32,
         })
@@ -1355,7 +1376,8 @@ impl Decoded {
     /// Record a visit of `at` in the current walk (C1c lever 5; its page is
     /// the hint): `Dominated` when an earlier visit of this walk dominates
     /// it, else whether it is the first and where its state is; `Refused`
-    /// when the walk state could not grow within `admit`.
+    /// when the walk state could not grow within `admit`; `Missing` when
+    /// `at` has no page.
     pub fn visit(
         &mut self,
         at: u32,
@@ -1363,8 +1385,9 @@ impl Decoded {
         bit: u16,
         admit: impl FnOnce(u64, u64) -> bool,
     ) -> Visit {
-        let Some(at_state) = self.walk_slot(at, admit) else {
-            return Visit::Refused;
+        let at_state = match self.walk_slot(at, admit) {
+            Ok(state) => state,
+            Err(failed) => return failed,
         };
         let state = self.state_mut(at_state);
         let mask = *state as u16;
