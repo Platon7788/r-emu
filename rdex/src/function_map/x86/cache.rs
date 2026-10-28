@@ -371,6 +371,35 @@ mod tests {
             assert!(INDEX_SLOT_BYTES * 7 >= 3 * 8 * (size_of::<(u32, usize)>() as u64 + 1));
         }
     }
+    /// S3-V lever 4, review follow-up: the page index's `u32` places
+    /// round-trip for pages at both ends of the RVA space, the top page
+    /// (2^24 - 1) included. A place itself near 2^24 is not built: it needs
+    /// 2^24 pages of more than 256 bytes each, over 4 GiB.
+    #[test]
+    fn page_places_round_trip_at_the_ends_of_the_rva_space() {
+        let mut decoded = Decoded::default();
+        let ats = [
+            0u32,
+            0xff,
+            0x100,
+            0x7fff_ffff,
+            0x8000_0000,
+            u32::MAX - 256,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        let made: Vec<_> = ats.iter().map(|&at| (at, decoded.id(at))).collect();
+        for &(at, id) in &made {
+            assert_eq!(decoded.find(at), Some(id), "{at:#x}");
+            let place = decoded.index[&(at >> 8)];
+            assert_eq!(decoded.pages[place as usize].page, at >> 8, "{at:#x}");
+        }
+        assert_eq!(
+            decoded.pages[decoded.index[&0xff_ffff] as usize].page,
+            0xff_ffff
+        );
+        assert_eq!(decoded.index.len(), 6, "one place per distinct page");
+    }
     /// C1c lever 2: a page's place map answers every slot in any insertion
     /// order, the 256th entry included; its entries take blocks of `BLOCK`
     /// ids, interleaved with another page's, and keep their ids.
@@ -924,8 +953,13 @@ impl Decoded {
         }
         bit(&page.data, at & 255)
     }
-    /// The relocation bits of `[lo, hi)` (at most 32 bytes) when the range lies
-    /// in the hint page, else `None`. `bits` fills the page once.
+    /// The relocation bits of `[lo, hi)` when the range lies in the hint page,
+    /// else `None`. `bits` fills the page once.
+    ///
+    /// Precondition: `0 < hi` and `lo <= hi <= lo + 32`, so the window fits
+    /// the returned `u32`. It is checked only by a `debug_assert!`; release
+    /// builds truncate a longer window. The one caller, `r9_bad`, asks for
+    /// one instruction, at most 18 bytes.
     pub fn reloc_window(&mut self, lo: u32, hi: u32, bits: &Bits) -> Option<u32> {
         let page = &mut self.pages[self.hint];
         if lo >> 8 != page.page || (hi - 1) >> 8 != page.page {

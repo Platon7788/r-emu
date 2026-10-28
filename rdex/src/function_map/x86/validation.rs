@@ -39,6 +39,8 @@ pub(super) struct RoundTrace {
     pub scope_cut: bool,
     /// Every body's first bad instruction, cut flag and highest covered end.
     pub bodies: BTreeMap<u32, (Option<u32>, bool, u32)>,
+    /// Every body's retained instruction rows, `(start, flags)` in order.
+    pub rows: BTreeMap<u32, Vec<(u32, u8)>>,
     /// Bytes held by the dispatch cache and the walk stack at the boundary.
     pub dispatch_bytes: usize,
     /// Distinct indirect jumps and dispatch slots cached at the boundary.
@@ -191,6 +193,20 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                     .map(|(at, b)| {
                         let end = b.owners.iter().map(|r| r.hi).max().unwrap_or(at);
                         (at, (b.bad, b.cut, end))
+                    })
+                    .collect(),
+                rows: e
+                    .bodies
+                    .iter()
+                    .map(|(at, b)| {
+                        (
+                            at,
+                            b.starts
+                                .iter()
+                                .copied()
+                                .zip(b.flags.iter().copied())
+                                .collect(),
+                        )
                     })
                     .collect(),
                 dispatch_bytes: e.retained_dispatch_bytes(),

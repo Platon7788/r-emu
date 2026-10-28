@@ -3037,6 +3037,13 @@ impl<'a> Engine<'a, '_, '_> {
         } else {
             geometry.sort_unstable_by_key(|&(at, _)| at);
         }
+        // The claim above, checked: a walk pushes a row only for a state with
+        // none (`geometry_of`), so the keys are unique and the sorted rows are
+        // strictly ascending; the two sorts give one permutation.
+        debug_assert!(
+            geometry.windows(2).all(|w| w[0].0 < w[1].0),
+            "a walk's geometry rows are not strictly ascending by address"
+        );
         let mut kept = 0;
         for index in 0..geometry.len() {
             let (at, flags) = geometry[index];

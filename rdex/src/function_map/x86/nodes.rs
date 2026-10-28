@@ -376,6 +376,28 @@ impl NodeRows for BTreeMap<u32, Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// S3-V lever 4, review follow-up: the index's `u32` ids round-trip for
+    /// nodes at both ends of the RVA space, `u32::MAX` included, and stay
+    /// put across a reorder. An id itself near `u32::MAX` is not built: it
+    /// needs 2^32 rows of up to 40 bytes each.
+    #[test]
+    fn node_ids_round_trip_at_the_ends_of_the_rva_space() {
+        let mut nodes = Nodes::default();
+        let ats = [u32::MAX, 0, u32::MAX - 1, 0x8000_0000, 1];
+        for &at in &ats {
+            nodes.insert(at, Node::default());
+        }
+        nodes.order();
+        for (id, &at) in ats.iter().enumerate() {
+            assert_eq!(nodes.id(at), Some(id), "{at:#x}");
+            assert_eq!(nodes.address(id), at);
+        }
+        assert_eq!(nodes.id(u32::MAX - 2), None);
+        assert_eq!(
+            nodes.iter().map(|(&at, _)| at).collect::<Vec<_>>(),
+            vec![0, 1, 0x8000_0000, u32::MAX - 1, u32::MAX]
+        );
+    }
     #[test]
     fn ids_survive_ordering_and_generations_detect_only_boundary_changes() {
         let mut nodes = Nodes::default();

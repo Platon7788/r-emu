@@ -4573,6 +4573,35 @@ fn every_scope_anchor_row_is_charged() {
     );
 }
 
+/// S3-V lever 6, review follow-up: walks of 512 rows (the stable sort's
+/// longest, `STACK_SORTED_ROWS`) and 513 (the unstable sort's shortest) keep
+/// the same rows, each one per instruction in address order. The walk pushes
+/// two ascending runs out of order (a jump to a high block that jumps back),
+/// so either sort has to reorder them.
+#[test]
+fn walks_either_side_of_the_stable_sort_bound_keep_the_same_rows() {
+    assert_eq!(STACK_SORTED_ROWS, 512);
+    for rows in [STACK_SORTED_ROWS, STACK_SORTED_ROWS + 1] {
+        let mut f = Fixture::new();
+        let high = 0x1400u32;
+        let (low_nops, high_nops) = (rows as u32 - 203, 200u32);
+        f.branch(0x1000, 0xe9, high);
+        f.put(0x1005, &vec![0x90; low_nops as usize]);
+        f.put(0x1005 + low_nops, &[0xc3]);
+        f.put(high, &vec![0x90; high_nops as usize]);
+        f.branch(high + high_nops, 0xe9, 0x1005);
+        let mut expected = vec![(0x1000u32, 0x15u8)];
+        expected.extend((0..=low_nops).map(|k| (0x1005 + k, 0x11)));
+        expected.extend((0..high_nops).map(|k| (high + k, 0x11)));
+        expected.push((high + high_nops, 0x15));
+        assert_eq!(expected.len(), rows);
+        let (_, trace) = validation::capture(|| f.run(&[0x1000]));
+        let last = trace.last().expect("rounds");
+        assert_eq!(last.rows[&0x1000], expected, "{rows} rows");
+        compare_lab(&f, &[0x1000], None, 0);
+    }
+}
+
 /// S3-V lever 2: the word reads answer what the bit loops they replaced
 /// answered, over runs with unaligned and touching edges, for every window
 /// start and width a walk asks.
@@ -4616,7 +4645,9 @@ fn relocation_windows_read_by_word_answer_the_bit_loops() {
         let _ = decoded.id(at);
         let page = at >> 8 << 8;
         for lo in page..page + 256 {
-            for width in 1..=18u32 {
+            // Review S3-V: the empty window and the 32-byte one, the most a
+            // cached window holds, beside every width a walk asks (1..=18).
+            for width in 0..=32u32 {
                 let hi = lo + width;
                 let expected: u32 = (lo..hi)
                     .filter(|at| set.contains(at))
@@ -4632,22 +4663,98 @@ fn relocation_windows_read_by_word_answer_the_bit_loops() {
             }
         }
     }
-    for n in 0..200 {
-        let words = [next(), next(), next()];
-        let start = (next() % 192) as usize;
-        let count = 1 + (next() % 64) as usize;
-        let expected: u64 = (0..count)
+    // Review S3-V: every count from the empty span to a whole word, at
+    // aligned, unaligned and past-the-end starts, then random ones.
+    let words = [next(), next(), next()];
+    let span = |start: usize, count: usize| -> u64 {
+        (0..count)
             .filter(|&k| {
                 let b = start + k;
                 b < 192 && words[b / 64] & (1 << (b % 64)) != 0
             })
             .map(|k| 1u64 << k)
-            .sum();
+            .sum()
+    };
+    for start in [
+        0usize, 1, 63, 64, 65, 127, 128, 129, 150, 191, 192, 200, 256,
+    ] {
+        for count in 0..=64usize {
+            assert_eq!(
+                bit_span(&words, start, count),
+                span(start, count),
+                "{start} {count}"
+            );
+        }
+    }
+    assert_eq!(bit_span(&words, 17, 0), 0, "an empty span");
+    assert_eq!(bit_span(&words, 64, 64), words[1], "a whole aligned word");
+    for n in 0..200 {
+        let start = (next() % 192) as usize;
+        let count = (next() % 65) as usize;
         assert_eq!(
             bit_span(&words, start, count),
-            expected,
+            span(start, count),
             "{n}: {start} {count}"
         );
+    }
+    // Review S3-V: runs at the top of the RVA space, where `window64`'s end
+    // saturates at `u32::MAX`, against the same bit-by-bit oracle.
+    let top = vec![(u32::MAX - 200, u32::MAX - 130), (u32::MAX - 100, u32::MAX)];
+    let mut bits = Bits::new(top.clone());
+    let mut set = BTreeSet::new();
+    for &(lo, hi) in &top {
+        for at in lo..hi {
+            if next() % 3 == 0 {
+                bits.set(at);
+                set.insert(at);
+            }
+        }
+    }
+    bits.set(u32::MAX);
+    assert!(!bits.get(u32::MAX), "no run holds u32::MAX itself");
+    for lo in (u32::MAX - 260)..=u32::MAX {
+        let expected: u64 = (0..64u32)
+            .filter_map(|k| lo.checked_add(k))
+            .filter(|at| set.contains(at))
+            .map(|at| 1u64 << (at - lo))
+            .sum();
+        assert_eq!(bits.window64(lo), expected, "window64 {lo:#x}");
+    }
+    assert_eq!(
+        bits.window64(u32::MAX - 10),
+        (0..10u32)
+            .filter(|k| set.contains(&(u32::MAX - 10 + k)))
+            .map(|k| 1u64 << k)
+            .sum::<u64>(),
+        "window64(u32::MAX - 10) reads only the ten sites below u32::MAX"
+    );
+    for lo in (u32::MAX - 260)..(u32::MAX - 32) {
+        for width in 0..=32u32 {
+            let hi = lo + width;
+            let expected: u32 = (lo..hi)
+                .filter(|at| set.contains(at))
+                .map(|at| 1u32 << (at - lo))
+                .sum();
+            assert_eq!(bits.relocation_window(lo, hi), expected, "{lo:#x}..{hi:#x}");
+        }
+    }
+    // The cached page at the top of the RVA space, filled by `window64` reads
+    // that saturate, for every window up to 32 bytes that stays on it.
+    let mut decoded = cache::Decoded::default();
+    let _ = decoded.id(u32::MAX - 50);
+    for lo in 0xffff_ff00..(u32::MAX - 32) {
+        for width in 1..=32u32 {
+            let hi = lo + width;
+            let expected: u32 = (lo..hi)
+                .filter(|at| set.contains(at))
+                .map(|at| 1u32 << (at - lo))
+                .sum();
+            assert_eq!(
+                decoded.reloc_window(lo, hi, &bits),
+                Some(expected),
+                "top page {lo:#x}..{hi:#x}"
+            );
+        }
     }
 }
 

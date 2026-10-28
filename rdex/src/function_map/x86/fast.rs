@@ -449,6 +449,102 @@ mod tests {
         assert_eq!(groups, GROUPS);
     }
 
+    /// Review S3-V: a hand-written golden list, read from the SDM rather than
+    /// from `one_byte`/`two_byte`, so an arm changed in the functions and the
+    /// tables together still goes red here: length, flow, branch target,
+    /// displacement and immediate offsets, op0-is-EAX and the named mnemonic,
+    /// or a refusal.
+    #[test]
+    fn a_hand_written_golden_list_of_shapes() {
+        use FlowControl::{
+            Call, ConditionalBranch, IndirectBranch, IndirectCall, Next, Return,
+            UnconditionalBranch,
+        };
+        use Mnemonic::{Call as CALL, INVALID as UNNAMED, Jmp, Mov, Push};
+        let ip = 0x40_1000u64;
+        type Golden = (
+            u8,
+            FlowControl,
+            Option<u64>,
+            (u8, u8),
+            (u8, u8),
+            bool,
+            Mnemonic,
+        );
+        #[rustfmt::skip]
+        let cases: &[(&[u8], Option<Golden>)] = &[
+            // C7 /0: mov r/m32, imm32; the immediate is four bytes.
+            (&[0xc7, 0x00, 0x78, 0x56, 0x34, 0x12], Some((6, Next, None, (0, 0), (2, 4), false, Mov))),
+            (&[0xc7, 0x05, 0, 0x10, 0x40, 0, 0x78, 0x56, 0x34, 0x12], Some((10, Next, None, (2, 4), (6, 4), false, Mov))),
+            (&[0xc7, 0x40, 0x08, 1, 0, 0, 0], Some((7, Next, None, (2, 1), (3, 4), false, Mov))),
+            (&[0xc7, 0xc0, 1, 0, 0, 0], Some((6, Next, None, (0, 0), (2, 4), true, Mov))),
+            (&[0xc7, 0xc8, 1, 0, 0, 0], None),
+            (&[0xc7, 0x00, 0x78, 0x56], None),
+            (&[0xc6, 0x00, 0x12], Some((3, Next, None, (0, 0), (2, 1), false, Mov))),
+            (&[0xc6, 0x08, 0x12], None),
+            // Group 1 immediates: 81 imm32, 83 and 80 imm8.
+            (&[0x81, 0xc0, 0x78, 0x56, 0x34, 0x12], Some((6, Next, None, (0, 0), (2, 4), true, UNNAMED))),
+            (&[0x83, 0xc0, 0x01], Some((3, Next, None, (0, 0), (2, 1), true, UNNAMED))),
+            (&[0x80, 0xc0, 0x01], Some((3, Next, None, (0, 0), (2, 1), false, UNNAMED))),
+            // Group 3: test has an immediate, not and neg have none.
+            (&[0xf7, 0x00, 0x78, 0x56, 0x34, 0x12], Some((6, Next, None, (0, 0), (2, 4), false, UNNAMED))),
+            (&[0xf7, 0x10], Some((2, Next, None, (0, 0), (0, 0), false, UNNAMED))),
+            (&[0xf6, 0xc0, 0x12], Some((3, Next, None, (0, 0), (2, 1), false, UNNAMED))),
+            (&[0xf6, 0xd8], Some((2, Next, None, (0, 0), (0, 0), false, UNNAMED))),
+            // Group 5, group 4 and 8F /0.
+            (&[0xff, 0x15, 0, 0x20, 0x40, 0], Some((6, IndirectCall, None, (2, 4), (0, 0), false, CALL))),
+            (&[0xff, 0xe0], Some((2, IndirectBranch, None, (0, 0), (0, 0), true, Jmp))),
+            (&[0xff, 0x30], Some((2, Next, None, (0, 0), (0, 0), false, Push))),
+            (&[0xff, 0x38], None),
+            (&[0xfe, 0x00], Some((2, Next, None, (0, 0), (0, 0), false, UNNAMED))),
+            (&[0xfe, 0x10], None),
+            (&[0x8f, 0x00], Some((2, Next, None, (0, 0), (0, 0), false, UNNAMED))),
+            (&[0x8f, 0x08], None),
+            // Two-byte opcodes.
+            (&[0x0f, 0x1f, 0x00], Some((3, Next, None, (0, 0), (0, 0), false, UNNAMED))),
+            (&[0x0f, 0x1f, 0x44, 0x00, 0x00], Some((5, Next, None, (4, 1), (0, 0), false, UNNAMED))),
+            (&[0x0f, 0x1f, 0x08], None),
+            (&[0x0f, 0x84, 0x10, 0, 0, 0], Some((6, ConditionalBranch, Some(ip + 0x16), (0, 0), (2, 4), false, UNNAMED))),
+            (&[0x0f, 0xb6, 0xc0], Some((3, Next, None, (0, 0), (0, 0), true, UNNAMED))),
+            (&[0x0f, 0xaf, 0xc1], Some((3, Next, None, (0, 0), (0, 0), true, UNNAMED))),
+            (&[0x0f, 0x94, 0xc0], Some((3, Next, None, (0, 0), (0, 0), false, UNNAMED))),
+            (&[0x0f, 0x0b], None),
+            // Branches, pushes, returns and moves without ModRM.
+            (&[0xe8, 0, 0, 0, 0], Some((5, Call, Some(ip + 5), (0, 0), (1, 4), false, CALL))),
+            (&[0xeb, 0xfe], Some((2, UnconditionalBranch, Some(ip), (0, 0), (1, 1), false, Jmp))),
+            (&[0x74, 0x02], Some((2, ConditionalBranch, Some(ip + 4), (0, 0), (1, 1), false, UNNAMED))),
+            (&[0x68, 0x78, 0x56, 0x34, 0x12], Some((5, Next, None, (0, 0), (1, 4), false, Push))),
+            (&[0x6a, 0x12], Some((2, Next, None, (0, 0), (1, 1), false, Push))),
+            (&[0x69, 0xc0, 0x78, 0x56, 0x34, 0x12], Some((6, Next, None, (0, 0), (2, 4), true, UNNAMED))),
+            (&[0x6b, 0xc0, 0x12], Some((3, Next, None, (0, 0), (2, 1), true, UNNAMED))),
+            (&[0xc2, 0x08, 0x00], Some((3, Return, None, (0, 0), (1, 2), false, UNNAMED))),
+            (&[0xc3], Some((1, Return, None, (0, 0), (0, 0), false, UNNAMED))),
+            (&[0xb8, 0x78, 0x56, 0x34, 0x12], Some((5, Next, None, (0, 0), (1, 4), true, Mov))),
+            (&[0xb9, 0x78, 0x56, 0x34, 0x12], Some((5, Next, None, (0, 0), (1, 4), false, Mov))),
+            (&[0xa9, 0x78, 0x56, 0x34, 0x12], Some((5, Next, None, (0, 0), (1, 4), true, UNNAMED))),
+            (&[0x8b, 0x04, 0x24], Some((3, Next, None, (0, 0), (0, 0), true, Mov))),
+            (&[0x8b, 0x05, 0, 0x20, 0x40, 0], Some((6, Next, None, (2, 4), (0, 0), true, Mov))),
+            // LEA is memory-only; a prefix is left to iced.
+            (&[0x8d, 0x00], Some((2, Next, None, (0, 0), (0, 0), true, UNNAMED))),
+            (&[0x8d, 0xc0], None),
+            (&[0x66, 0x90], None),
+        ];
+        for (bytes, expected) in cases {
+            let got = parts(bytes, ip).map(|p| {
+                (
+                    p.len,
+                    p.flow,
+                    p.near,
+                    p.displacement_at,
+                    p.immediate,
+                    p.op0_eax,
+                    p.mnemonic,
+                )
+            });
+            assert_eq!(&got, expected, "{bytes:02x?}");
+        }
+    }
+
     /// Every opcode the fast decoder answers, with every ModRM byte, every
     /// SIB byte where one follows, and displacement and immediate bytes
     /// drawn from patterns that cover sign, zero and the top bit; at two
@@ -466,8 +562,20 @@ mod tests {
         ];
         let mut answered = 0u64;
         let mut opcodes = 0;
+        // Review S3-V: per opcode index, the ModRM reg values (of the byte
+        // after the opcode) of the windows answered, so a lookup that wrongly
+        // refuses a shape goes red below even though a refusal is allowed.
+        let mut regs = [0u8; 512];
         let mut check = |bytes: &[u8], ip: u64| {
             if let Some(p) = parts(bytes, ip) {
+                let (index, next) = if bytes[0] == 0x0f {
+                    (0x100 | usize::from(bytes[1]), 2)
+                } else {
+                    (usize::from(bytes[0]), 1)
+                };
+                if let Some(&modrm) = bytes.get(next) {
+                    regs[index] |= 1 << ((modrm >> 3) & 7);
+                }
                 answered += 1;
                 assert_eq!(
                     Facts::from_parts(&p, base),
@@ -537,5 +645,28 @@ mod tests {
         }
         assert!(opcodes > 150, "fast opcodes {opcodes}");
         assert!(answered > 1_000_000, "answered windows {answered}");
+        // Every shape the functions give was answered by `parts` for some
+        // full window: for an ungrouped opcode under every reg value, for a
+        // grouped one under each reg it accepts.
+        let mut shapes = 0;
+        for (index, &seen) in regs.iter().enumerate() {
+            let (two, op) = (index & 0x100 != 0, (index & 0xff) as u8);
+            for reg in 0..8u8 {
+                let asked = grouped(two, op).then_some(reg);
+                let shape = if two {
+                    two_byte(op, asked)
+                } else {
+                    one_byte(op, asked)
+                };
+                if shape.is_some() {
+                    shapes += 1;
+                    assert!(
+                        seen & 1 << reg != 0,
+                        "{index:#x} reg {reg}: refused in every window"
+                    );
+                }
+            }
+        }
+        assert!(shapes > 150 * 8, "answered (opcode, reg) shapes {shapes}");
     }
 }
