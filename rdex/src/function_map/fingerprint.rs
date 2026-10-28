@@ -416,6 +416,14 @@ impl<'c, 'p> Encoder<'c, 'p> {
                 self.u8(6);
                 self.u32(*site);
             }
+            Evidence::CodeImmediate { site } => {
+                self.u8(10);
+                self.u32(*site);
+            }
+            Evidence::JumpThunkTarget { site } => {
+                self.u8(11);
+                self.u32(*site);
+            }
             Evidence::VtableSlot {
                 vtable,
                 class,
@@ -926,6 +934,8 @@ pub(super) mod samples {
             Evidence::DirectCall { .. } => Evidence::DirectCall { site: 1 },
             Evidence::DelayLoadStub { .. } => Evidence::DelayLoadStub { iat_rva: 1 },
             Evidence::RelocatedPointer { .. } => Evidence::RelocatedPointer { site: 1 },
+            Evidence::CodeImmediate { .. } => Evidence::CodeImmediate { site: 1 },
+            Evidence::JumpThunkTarget { .. } => Evidence::JumpThunkTarget { site: 1 },
             Evidence::VtableSlot { .. } => Evidence::VtableSlot {
                 vtable: 1,
                 class: None,

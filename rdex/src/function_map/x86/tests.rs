@@ -398,6 +398,28 @@ fn containment_cycle_keeps_the_lowest_source_component() {
 }
 
 #[test]
+fn s3_evidence_is_inferred() {
+    use crate::evidence::Tier;
+    use crate::function_map::{Function, FunctionCode, Name, NameSource};
+    for evidence in [
+        Evidence::CodeImmediate { site: 0x1001 },
+        Evidence::JumpThunkTarget { site: 0x1002 },
+    ] {
+        let function = Function {
+            start: 0x1200,
+            extent: None,
+            fragments: Vec::new(),
+            name: Name::Synthetic,
+            source: NameSource::Address,
+            aliases: Vec::new(),
+            evidence: vec![evidence],
+            code: FunctionCode::Native,
+        };
+        assert_eq!(function.tier(), Tier::Inferred);
+    }
+}
+
+#[test]
 fn every_evidence_and_seed_kind_has_an_explicit_tier() {
     use crate::evidence::Tier;
     use crate::function_map::{Function, FunctionCode, Name, NameSource, fingerprint};
@@ -421,6 +443,8 @@ fn every_evidence_and_seed_kind_has_an_explicit_tier() {
             | Evidence::Seed(_) => Tier::Proven,
             Evidence::DirectCall { .. }
             | Evidence::RelocatedPointer { .. }
+            | Evidence::CodeImmediate { .. }
+            | Evidence::JumpThunkTarget { .. }
             | Evidence::ImportThunk { .. }
             | Evidence::DelayLoadStub { .. } => Tier::Inferred,
         };

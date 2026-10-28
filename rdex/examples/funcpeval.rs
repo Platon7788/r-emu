@@ -279,6 +279,8 @@ fn kind_of(evidence: &Evidence) -> String {
         Evidence::DirectCall { .. } => "direct call".to_string(),
         Evidence::DelayLoadStub { .. } => "delay-load stub".to_string(),
         Evidence::RelocatedPointer { .. } => "relocated pointer".to_string(),
+        Evidence::CodeImmediate { .. } => "code immediate".to_string(),
+        Evidence::JumpThunkTarget { .. } => "jump thunk target".to_string(),
         Evidence::VtableSlot { .. } => "RTTI vtable slot".to_string(),
         Evidence::ImportThunk { .. } => "import thunk".to_string(),
         Evidence::MethodDef { .. } => "MethodDef row".to_string(),

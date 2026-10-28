@@ -563,6 +563,16 @@ pub enum Evidence {
         /// The RVA of the pointer.
         site: u32,
     },
+    /// A relocated immediate in a walked push or move instruction names this start.
+    CodeImmediate {
+        /// The RVA of the immediate field.
+        site: u32,
+    },
+    /// A proposal forwarded through a direct jump thunk names this start.
+    JumpThunkTarget {
+        /// The RVA of the original proposing site.
+        site: u32,
+    },
     /// Slot `slot` of the vtable at `vtable`, of `class` when type
     /// recovery knows it.
     VtableSlot {
@@ -673,6 +683,8 @@ impl Function {
             },
             Evidence::DirectCall { .. }
             | Evidence::RelocatedPointer { .. }
+            | Evidence::CodeImmediate { .. }
+            | Evidence::JumpThunkTarget { .. }
             | Evidence::ImportThunk { .. }
             | Evidence::DelayLoadStub { .. } => false,
         }) {
@@ -3525,6 +3537,8 @@ fn describe(evidence: &[Evidence]) -> String {
             Evidence::Seed(kind) => kind.label().to_string(),
             Evidence::DirectCall { .. } => "a direct call target".to_string(),
             Evidence::RelocatedPointer { .. } => "a relocated code pointer".to_string(),
+            Evidence::CodeImmediate { .. } => "a relocated code immediate".to_string(),
+            Evidence::JumpThunkTarget { .. } => "a forwarded jump thunk target".to_string(),
             Evidence::DelayLoadStub { .. } => "a delay-load stub".to_string(),
             Evidence::VtableSlot { .. } => "a vtable slot".to_string(),
             Evidence::ImportThunk { .. } => "an import thunk".to_string(),
@@ -4642,7 +4656,7 @@ mod facts_tests {
     /// constant is the last line of defence, not the first: the tag and
     /// per-field tests below hold the encoding whatever the constant says.
     const EVERY_VARIANT_FINGERPRINT: &str =
-        "8af66bdf06796771920564654ea4edde2f95ac7a21bb1b1b15073c7ae25d77ce";
+        "ff7e05a9465c2de56679ca0cffa171845a8f0fa14ad11d9aa596ed76422460d8";
 
     fn every_entry_kind() -> Vec<Evidence> {
         [
@@ -4876,6 +4890,8 @@ mod facts_tests {
             Evidence::DirectCall { site: 0x1234 },
             Evidence::DelayLoadStub { iat_rva: 0x3008 },
             Evidence::RelocatedPointer { site: 0x3100 },
+            Evidence::CodeImmediate { site: 0x1238 },
+            Evidence::JumpThunkTarget { site: 0x123c },
             Evidence::VtableSlot {
                 vtable: 0x1_8000_3200,
                 class: Some("ns::Widget".to_string()),
@@ -5618,6 +5634,20 @@ mod facts_tests {
             ("Evidence::RelocatedPointer.site", |m| {
                 for e in evidence_mut(m) {
                     if let Evidence::RelocatedPointer { site } = e {
+                        *site ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::CodeImmediate.site", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::CodeImmediate { site } = e {
+                        *site ^= 1;
+                    }
+                }
+            }),
+            ("Evidence::JumpThunkTarget.site", |m| {
+                for e in evidence_mut(m) {
+                    if let Evidence::JumpThunkTarget { site } = e {
                         *site ^= 1;
                     }
                 }
