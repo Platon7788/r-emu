@@ -12,6 +12,7 @@ use iced_x86::{FlowControl, Mnemonic};
 
 /// How an opcode's first operand is formed.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 enum Op0 {
     /// The ModRM r/m operand.
     E,
@@ -27,6 +28,7 @@ enum Op0 {
 
 /// One opcode's shape.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq, Debug))]
 struct Shape {
     modrm: bool,
     /// Immediate bytes after ModRM, SIB and displacement.
@@ -70,8 +72,8 @@ const fn named(s: Shape, mnemonic: Mnemonic) -> Shape {
 }
 
 /// The one-byte opcodes answered here, with the ModRM reg values a group
-/// opcode accepts (`None`: any).
-fn one_byte(op: u8, reg: Option<u8>) -> Option<Shape> {
+/// opcode accepts (`None`: any). A `const fn`: `SHAPES` is its answers.
+const fn one_byte(op: u8, reg: Option<u8>) -> Option<Shape> {
     use Op0::*;
     Some(match op {
         // ALU r/m, reg and AL/EAX, imm: add, or, adc, sbb, and, sub, xor, cmp.
@@ -85,7 +87,7 @@ fn one_byte(op: u8, reg: Option<u8>) -> Option<Shape> {
         },
         0x40..=0x5f => {
             let s = shape(false, 0, Low, true);
-            if (0x50..=0x57).contains(&op) {
+            if matches!(op, 0x50..=0x57) {
                 named(s, Mnemonic::Push)
             } else {
                 s
@@ -109,7 +111,7 @@ fn one_byte(op: u8, reg: Option<u8>) -> Option<Shape> {
             memory_only: true,
             ..shape(true, 0, G, true)
         },
-        0x8f if reg == Some(0) => shape(true, 0, E, true),
+        0x8f if matches!(reg, Some(0)) => shape(true, 0, E, true),
         0x90 => shape(false, 0, Other, true),
         0x98 | 0x99 => shape(false, 0, Other, true),
         0xa8 => shape(false, 1, Acc, false),
@@ -126,8 +128,8 @@ fn one_byte(op: u8, reg: Option<u8>) -> Option<Shape> {
             flow: FlowControl::Return,
             ..shape(false, 0, Other, true)
         },
-        0xc6 if reg == Some(0) => named(shape(true, 1, E, false), Mnemonic::Mov),
-        0xc7 if reg == Some(0) => named(shape(true, 4, E, true), Mnemonic::Mov),
+        0xc6 if matches!(reg, Some(0)) => named(shape(true, 1, E, false), Mnemonic::Mov),
+        0xc7 if matches!(reg, Some(0)) => named(shape(true, 4, E, true), Mnemonic::Mov),
         0xc9 => shape(false, 0, Other, true),
         0xcc => Shape {
             flow: FlowControl::Interrupt,
@@ -166,10 +168,10 @@ fn one_byte(op: u8, reg: Option<u8>) -> Option<Shape> {
 }
 
 /// The 0F-prefixed opcodes answered here.
-fn two_byte(op: u8, reg: Option<u8>) -> Option<Shape> {
+const fn two_byte(op: u8, reg: Option<u8>) -> Option<Shape> {
     use Op0::*;
     Some(match op {
-        0x1f if reg == Some(0) => shape(true, 0, E, true),
+        0x1f if matches!(reg, Some(0)) => shape(true, 0, E, true),
         0x40..=0x4f => shape(true, 0, G, true),
         0x80..=0x8f => branch(4, Mnemonic::INVALID, FlowControl::ConditionalBranch),
         0x90..=0x9f => shape(true, 0, E, false),
@@ -180,9 +182,57 @@ fn two_byte(op: u8, reg: Option<u8>) -> Option<Shape> {
 }
 
 /// Whether the opcode needs its ModRM reg field to choose a shape.
-fn grouped(two: bool, op: u8) -> bool {
+const fn grouped(two: bool, op: u8) -> bool {
     !two && matches!(op, 0x8f | 0xc6 | 0xc7 | 0xf6 | 0xf7 | 0xfe | 0xff) || two && op == 0x1f
 }
+
+/// The shape of opcode `index` (`0x100` set for a 0F opcode) and, for a
+/// grouped one, ModRM reg `reg`: exactly `one_byte`'s or `two_byte`'s answer.
+const fn shape_of(index: usize, reg: Option<u8>) -> Option<Shape> {
+    let op = (index & 0xff) as u8;
+    if index & 0x100 != 0 {
+        two_byte(op, reg)
+    } else {
+        one_byte(op, reg)
+    }
+}
+/// The grouped opcodes: 7 one-byte and 0F 1F.
+const GROUPS: usize = 8;
+/// S3-V lever 3: the shapes `parts` reads, computed from `one_byte` and
+/// `two_byte` when the crate is built, so a decode reads two table rows
+/// rather than walking a match: per opcode index, its group's number plus
+/// one (0 for an ungrouped opcode); per ungrouped opcode, its shape; per
+/// group, its shape for each ModRM reg.
+struct Tables {
+    group: [u8; 512],
+    shapes: [Option<Shape>; 512],
+    grouped: [[Option<Shape>; 8]; GROUPS],
+}
+static TABLES: Tables = {
+    let mut t = Tables {
+        group: [0; 512],
+        shapes: [None; 512],
+        grouped: [[None; 8]; GROUPS],
+    };
+    let mut groups = 0;
+    let mut index = 0;
+    while index < 512 {
+        if grouped(index & 0x100 != 0, (index & 0xff) as u8) {
+            let mut reg = 0;
+            while reg < 8 {
+                t.grouped[groups][reg] = shape_of(index, Some(reg as u8));
+                reg += 1;
+            }
+            groups += 1;
+            t.group[index] = groups as u8;
+        } else {
+            t.shapes[index] = shape_of(index, None);
+        }
+        index += 1;
+    }
+    assert!(groups == GROUPS);
+    t
+};
 
 /// The parts of the unprefixed instruction at the start of `bytes`, which
 /// is the whole decode window, at virtual address `ip`; `None` leaves the
@@ -194,17 +244,13 @@ pub(super) fn parts(bytes: &[u8], ip: u64) -> Option<Parts> {
     } else {
         (false, first, 1usize)
     };
-    let shape = if grouped(two, op) {
-        let reg = (bytes.get(at)? >> 3) & 7;
-        if two {
-            two_byte(op, Some(reg))?
-        } else {
-            one_byte(op, Some(reg))?
+    let index = usize::from(two) << 8 | usize::from(op);
+    let shape = match TABLES.group[index] {
+        0 => TABLES.shapes[index]?,
+        group => {
+            let reg = (bytes.get(at)? >> 3) & 7;
+            TABLES.grouped[usize::from(group - 1)][usize::from(reg)]?
         }
-    } else if two {
-        two_byte(op, None)?
-    } else {
-        one_byte(op, None)?
     };
     let mut p = Parts {
         len: 0,
@@ -369,6 +415,38 @@ mod tests {
                 "unnamed mnemonic {at}"
             );
         }
+    }
+
+    /// S3-V lever 3: the tables answer what the functions answer, for every
+    /// opcode, the grouped ones for every ModRM reg, and only the grouped
+    /// ones read a reg.
+    #[test]
+    fn the_shape_tables_are_the_functions_answers() {
+        let mut groups = 0;
+        for index in 0..512usize {
+            let (two, op) = (index & 0x100 != 0, (index & 0xff) as u8);
+            let function = |reg| {
+                if two {
+                    two_byte(op, reg)
+                } else {
+                    one_byte(op, reg)
+                }
+            };
+            assert_eq!(TABLES.group[index] != 0, grouped(two, op), "{index:#x}");
+            if TABLES.group[index] == 0 {
+                assert_eq!(TABLES.shapes[index], function(None), "{index:#x}");
+            } else {
+                groups += 1;
+                for reg in 0..8u8 {
+                    assert_eq!(
+                        TABLES.grouped[usize::from(TABLES.group[index] - 1)][usize::from(reg)],
+                        function(Some(reg)),
+                        "{index:#x} reg {reg}"
+                    );
+                }
+            }
+        }
+        assert_eq!(groups, GROUPS);
     }
 
     /// Every opcode the fast decoder answers, with every ModRM byte, every
