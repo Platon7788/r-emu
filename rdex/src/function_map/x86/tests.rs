@@ -4573,4 +4573,82 @@ fn every_scope_anchor_row_is_charged() {
     );
 }
 
+/// S3-V lever 2: the word reads answer what the bit loops they replaced
+/// answered, over runs with unaligned and touching edges, for every window
+/// start and width a walk asks.
+#[test]
+fn relocation_windows_read_by_word_answer_the_bit_loops() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    // Runs with gaps, an unaligned start, a run of fewer than 64 bytes and
+    // two touching runs.
+    let chunks = vec![
+        (0x1003, 0x10f0),
+        (0x1100, 0x1137),
+        (0x1137, 0x1400),
+        (0x1500, 0x1600),
+    ];
+    let mut bits = Bits::new(chunks.clone());
+    let mut set = BTreeSet::new();
+    for &(lo, hi) in &chunks {
+        for at in lo..hi {
+            if next() % 5 == 0 {
+                bits.set(at);
+                set.insert(at);
+            }
+        }
+    }
+    for lo in 0x0fc0..0x1640u32 {
+        let expected: u64 = (0..64)
+            .filter(|&k| set.contains(&(lo + k)))
+            .map(|k| 1u64 << k)
+            .sum();
+        assert_eq!(bits.window64(lo), expected, "window64 {lo:#x}");
+    }
+    let mut decoded = cache::Decoded::default();
+    for at in [0x1003u32, 0x1100, 0x1200, 0x1300, 0x1500] {
+        let _ = decoded.id(at);
+        let page = at >> 8 << 8;
+        for lo in page..page + 256 {
+            for width in 1..=18u32 {
+                let hi = lo + width;
+                let expected: u32 = (lo..hi)
+                    .filter(|at| set.contains(at))
+                    .map(|at| 1u32 << (at - lo))
+                    .sum();
+                let got = decoded.reloc_window(lo, hi, &bits);
+                if (hi - 1) >> 8 == at >> 8 {
+                    assert_eq!(got, Some(expected), "reloc_window {lo:#x}..{hi:#x}");
+                } else {
+                    assert_eq!(got, None, "a window off the page {lo:#x}..{hi:#x}");
+                }
+                assert_eq!(bits.relocation_window(lo, hi), expected, "{lo:#x}..{hi:#x}");
+            }
+        }
+    }
+    for n in 0..200 {
+        let words = [next(), next(), next()];
+        let start = (next() % 192) as usize;
+        let count = 1 + (next() % 64) as usize;
+        let expected: u64 = (0..count)
+            .filter(|&k| {
+                let b = start + k;
+                b < 192 && words[b / 64] & (1 << (b % 64)) != 0
+            })
+            .map(|k| 1u64 << k)
+            .sum();
+        assert_eq!(
+            bit_span(&words, start, count),
+            expected,
+            "{n}: {start} {count}"
+        );
+    }
+}
+
 mod synthetic;

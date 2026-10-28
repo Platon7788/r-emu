@@ -935,13 +935,10 @@ impl Decoded {
             }
             page.filled = true;
         }
-        let mut mask = 0;
-        for at in lo..hi {
-            if bit(&page.reloc, at & 255) {
-                mask |= 1 << (at - lo);
-            }
-        }
-        Some(mask)
+        // S3-V lever 2: the window's bits in one word read; `hi - lo` is at
+        // most 32, so they fit the mask.
+        debug_assert!(hi - lo <= 32, "a relocation window of {} bytes", hi - lo);
+        Some(super::bit_span(&page.reloc, (lo & 255) as usize, (hi - lo) as usize) as u32)
     }
     /// Expire every round memo; facts, verdicts and walk stamps are kept.
     pub fn next_round(&mut self) {

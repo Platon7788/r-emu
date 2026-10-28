@@ -1385,6 +1385,24 @@ impl seh::RelocationSites for Sites {
     }
 }
 
+/// Bits `n..n + count` of the bitset `words` (bit k of word w is bit
+/// 64 w + k), `count` at most 64, as the low bits of a word; bits past the
+/// last word read as clear (S3-V lever 2: a word read, never a bit loop).
+#[inline]
+fn bit_span(words: &[u64], n: usize, count: usize) -> u64 {
+    debug_assert!(count <= 64, "a span of {count} bits");
+    let (word, shift) = (n / 64, n % 64);
+    let mut bits = words.get(word).copied().unwrap_or(0) >> shift;
+    if shift != 0 {
+        bits |= words.get(word + 1).copied().unwrap_or(0) << (64 - shift);
+    }
+    if count < 64 {
+        bits & ((1u64 << count) - 1)
+    } else {
+        bits
+    }
+}
+
 /// One live bit per present executable byte: the HIGHLOW site. Holes do not
 /// allocate SizeOfImage bytes. The round decode memo is a stamp in the decode
 /// cache, so no per-round clear of these words is needed.
@@ -1478,7 +1496,8 @@ impl Bits {
         }
         mask
     }
-    /// The bits of `[lo, lo+64)`: bit k is the site `lo+k`.
+    /// The bits of `[lo, lo+64)`: bit k is the site `lo+k`. S3-V lever 2:
+    /// each run's overlap is read a word at a time, not a bit at a time.
     fn window64(&self, lo: u32) -> u64 {
         let hi = lo.saturating_add(64);
         let mut i = self.runs.partition_point(|r| r.1 <= lo);
@@ -1486,11 +1505,10 @@ impl Bits {
         while let Some((start, end, words)) = self.runs.get(i)
             && *start < hi
         {
-            for at in lo.max(*start)..hi.min(*end) {
-                let n = (at - start) as usize;
-                if words[n / 64] & (1 << (n % 64)) != 0 {
-                    mask |= 1 << (at - lo);
-                }
+            let (from, to) = (lo.max(*start), hi.min(*end));
+            if from < to {
+                mask |=
+                    bit_span(words, (from - start) as usize, (to - from) as usize) << (from - lo);
             }
             i += 1;
         }
@@ -1970,10 +1988,11 @@ impl<'a> Engine<'a, '_, '_> {
             Some(mask) => mask,
             None => self.bits.relocation_window(lo, next),
         };
-        for site in lo..next {
-            if mask & (1 << (site - lo)) == 0 {
-                continue;
-            }
+        // S3-V lever 2: only the window's sites are visited, lowest first.
+        let mut sites = mask;
+        while sites != 0 {
+            let site = lo + sites.trailing_zeros();
+            sites &= sites - 1;
             if !(site == at.saturating_add(offsets.immediate_offset() as u32)
                 && offsets.immediate_size() == 4)
                 && !(site == at.saturating_add(offsets.displacement_offset() as u32)
