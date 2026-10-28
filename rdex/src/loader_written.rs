@@ -272,13 +272,28 @@ pub(crate) fn loader_written_ranges_with(
     Ok(out)
 }
 
+/// What [`iat_intervals_with`] read: the intervals, a refused admission, or
+/// a fill walk that visited a different number of slots than the count
+/// walk. The last is a broken invariant (both walks read one immutable
+/// image), never a defect of the file, so it is not an `Err`: the caller
+/// names it as an invariant (C1e2 re-review P3-1).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum IatIntervals {
+    /// The admitted intervals, one per IAT or delay-IAT slot.
+    Read(Vec<(u32, u32)>),
+    /// The admission refused the bytes; nothing was allocated.
+    Refused,
+    /// The fill walk's slots, then the count walk's.
+    FillMismatch { filled: usize, counted: usize },
+}
+
 /// Validate without import/export records, count actual slots, then admit the
-/// intervals and sorting scratch before allocating. None means admission refused.
+/// intervals and sorting scratch before allocating.
 pub(crate) fn iat_intervals_with(
     image: &PeImage,
     checkpoint: &crate::cancel::Checkpoint<'_>,
     admit: impl FnOnce(u64) -> bool,
-) -> Result<Option<Vec<(u32, u32)>>> {
+) -> Result<IatIntervals> {
     let is_iat = |kind| matches!(kind, LoaderWrittenKind::Iat | LoaderWrittenKind::DelayIat);
     let mut count = 0;
     walk_ranges::<true>(image, checkpoint, &mut |kind, _, _| {
@@ -288,12 +303,12 @@ pub(crate) fn iat_intervals_with(
     })?;
     // Counted from validated slots, never a file-declared count.
     if !admit(iat_bytes(count)) {
-        return Ok(None);
+        return Ok(IatIntervals::Refused);
     }
     let mut out = interval_rows(count);
     // The fill walk is the count walk over the same image; were it ever to
     // visit more slots, they are not pushed past the admitted capacity, and
-    // any difference refuses the read.
+    // any difference is reported as the broken invariant it is.
     let mut filled = 0usize;
     walk_ranges::<true>(image, checkpoint, &mut |kind, rva, len| {
         if is_iat(kind) {
@@ -303,13 +318,13 @@ pub(crate) fn iat_intervals_with(
             }
         }
     })?;
-    debug_assert_eq!(filled, count, "the fill walk visited the counted slots");
     if filled != count {
-        return Err(anyhow!(
-            "the IAT fill walk visited {filled} slots where the count walk visited {count}"
-        ));
+        return Ok(IatIntervals::FillMismatch {
+            filled,
+            counted: count,
+        });
     }
-    Ok(Some(out))
+    Ok(IatIntervals::Read(out))
 }
 
 /// The interval vector for `count` admitted rows (C1e2): its allocation and
@@ -802,9 +817,8 @@ mod interval_tests {
                     .collect();
                 assert_eq!(
                     iat_intervals_with(image, &crate::cancel::Checkpoint::never(), |_| true)
-                        .unwrap()
                         .unwrap(),
-                    expected
+                    IatIntervals::Read(expected)
                 );
                 Some(
                     full.iter()
@@ -1022,7 +1036,7 @@ mod interval_tests {
         })
         .unwrap();
         assert_eq!(seen, iat_bytes(1000));
-        assert!(refused.is_none());
+        assert_eq!(refused, IatIntervals::Refused);
         assert_eq!(allocations(), before);
         let admitted = iat_intervals_with(&image, &crate::cancel::Checkpoint::never(), |_| {
             assert_eq!(
@@ -1032,8 +1046,10 @@ mod interval_tests {
             );
             true
         })
-        .unwrap()
         .unwrap();
+        let IatIntervals::Read(admitted) = admitted else {
+            panic!("an accepted admission read no intervals: {admitted:?}");
+        };
         assert_eq!(admitted.len(), 1000);
         assert_eq!(admitted.capacity(), 1000, "made at the admitted count");
         assert_eq!(allocations(), before + 1);

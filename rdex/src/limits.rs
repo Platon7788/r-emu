@@ -1602,9 +1602,8 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 /// - the targets of one FuncInfo handed to a walk step, a list of exactly
 ///   its records, at most MAX_CXX_EH_STATES + MAX_CXX_EH_HANDLERS_TOTAL
 ///   rows of 4 B: 512 KiB and a block's slack (one EH4 table's: under
-///   1 KiB). The records
-///   themselves are admitted before they are read (C1d), from the
-///   header's counts, each held to its ceiling;
+///   1 KiB). The records themselves are admitted before they are read
+///   (C1d), from the header's counts, each held to its ceiling;
 /// - the chain arena's last chunk beyond its rows and the first chunk's
 ///   doubling: 1 MiB;
 /// - the walk stack kept between walks: 32 KiB; hash tables under 32
@@ -1615,8 +1614,10 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 ///
 /// rounded up to a whole MiB (3 MiB), and 1 MiB of slack: the walk stack's
 /// and the small tables' terms are stated sizes, not derived per block,
-/// and the count-only walk's other loader legs read fixed-size structures
-/// they do not list; 1 MiB is also the allowance at which the synthetic
+/// and the count-only walk's other loader legs hold small bounded
+/// structures they do not list, the largest of them the TLS callback list:
+/// at most [`MAX_TLS_CALLBACKS`] (4,096) entries of 8 B, 32 KiB, about
+/// 48 KiB with its doubling; 1 MiB is also the allowance at which the synthetic
 /// inputs of `tests/x86_counted_bytes.rs` show a halved weight. Until C1e2
 /// this was 34 MiB, about 31 MiB above its terms once the IAT intervals
 /// were counted. That test holds the counted bytes plus this to what a

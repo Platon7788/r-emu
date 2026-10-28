@@ -3651,16 +3651,21 @@ fn broken<T>(
 /// One root whose calls reach every invariant check: a jump table read by
 /// one walk (0x11fc falls into it) and replayed by another (0x1200), a
 /// misaligned pair whose strong instructions conflict (0x1600, 0x1601), and
-/// a call chain that takes several rounds (0x1700).
+/// a call chain that takes several rounds (0x1700), and an unseeded
+/// `jmp [iat]` thunk whose R4 judgement reads the IAT (0x1900, C1e2
+/// re-review P3-1).
 fn every_check_fixture() -> Fixture {
     let mut f = Fixture::new();
-    for (n, target) in [0x1200, 0x11fc, 0x1600, 0x1601, 0x1700]
+    for (n, target) in [0x1200, 0x11fc, 0x1600, 0x1601, 0x1700, 0x1900]
         .into_iter()
         .enumerate()
     {
         f.branch(0x1000 + 5 * n as u32, 0xe8, target);
     }
-    f.put(0x1019, &[0xc3]);
+    f.put(0x101e, &[0xc3]);
+    f.put(0x1900, &[0xff, 0x25]);
+    f.ptr(0x1902, 0x3da0);
+    iat_directory(&mut f);
     f.put(0x11fc, &[0x90; 4]);
     f.put(0x1200, &[0xff, 0x24, 0x85]);
     f.ptr(0x1203, 0x1800);
@@ -3714,6 +3719,57 @@ fn every_invariant_site_is_a_named_local_cut_in_a_release_build() {
             "{site:?}"
         );
     }
+}
+
+/// One import descriptor whose IAT slot 0x3da0 an unseeded `jmp [iat]`
+/// thunk reads (the data of `an_unseeded_iat_thunk_has_the_r4_reason`).
+fn iat_directory(f: &mut Fixture) {
+    for (at, value) in [
+        (0x3d00, 0x3d80),
+        (0x3d0c, 0x3d50),
+        (0x3d10, 0x3da0),
+        (0x3d80, 0x8000_0001),
+        (0x3da0, 0x8000_0001),
+    ] {
+        f.word(at, value);
+    }
+    f.data[0xd50..0xd5d].copy_from_slice(b"kernel32.dll\0");
+}
+
+/// C1e2 re-review P3-1: an IAT fill walk that visits a different number
+/// of slots than its count walk is a broken invariant, named in PE0370,
+/// never a refusal of the file (PE0091); R4 then has no IAT evidence.
+#[test]
+fn an_iat_fill_walk_mismatch_is_an_invariant_not_a_source_refusal() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xff, 0x25]);
+    f.ptr(0x1202, 0x3da0);
+    iat_directory(&mut f);
+    let clean = f.run(&[0x1000]);
+    assert_eq!(
+        reason(&clean, 0x1200),
+        Some(Reason::ImportThunk { iat_rva: 0x3da0 })
+    );
+    let (out, fired) = broken(Invariant::IatFillWalk, 0, || f.run(&[0x1000]));
+    let out = out.unwrap_or_else(|_| panic!("a fill-walk mismatch panicked"));
+    assert!(fired, "R4 never read the IAT");
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(
+        summary.contains("invariant check failed=the IAT fill walk visits the counted slots"),
+        "{summary}"
+    );
+    assert!(
+        out.diagnostics
+            .by_code(diagnostics::FUNCTION_MAP_SOURCE_REFUSED)
+            .is_empty(),
+        "a broken invariant is not a source refusal"
+    );
+    assert_ne!(
+        reason(&out, 0x1200),
+        Some(Reason::ImportThunk { iat_rva: 0x3da0 })
+    );
 }
 
 /// C1d2 (opus P3-2): a walk state with no decode page is a broken

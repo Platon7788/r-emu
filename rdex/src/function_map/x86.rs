@@ -1008,10 +1008,14 @@ enum Invariant {
     /// A visited instruction has a decode page: the walk makes its entry
     /// before it visits it (C1d2: a missing page is this, not a cut).
     WalkStatePage,
+    /// The IAT read's fill walk visits the slots its count walk counted:
+    /// both walk one immutable image (C1e2 re-review P3-1: a difference
+    /// is this, not a refusal of the file).
+    IatFillWalk,
 }
 impl Invariant {
     #[cfg(test)]
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Eh4Fixed,
         Self::ProposalsAfterWalk,
         Self::BodyOnce,
@@ -1030,6 +1034,7 @@ impl Invariant {
         Self::IndexedOwner,
         Self::StrongStartEntry,
         Self::WalkStatePage,
+        Self::IatFillWalk,
     ];
     /// The name PE0370 gives the failed check.
     fn name(self) -> &'static str {
@@ -1052,6 +1057,7 @@ impl Invariant {
             Self::IndexedOwner => "a conflict's owner is indexed",
             Self::StrongStartEntry => "a strong start has a decode entry",
             Self::WalkStatePage => "a visited instruction has a decode page",
+            Self::IatFillWalk => "the IAT fill walk visits the counted slots",
         }
     }
 }
@@ -2311,8 +2317,19 @@ impl<'a> Engine<'a, '_, '_> {
                     self.hold_eh(bytes)
                 });
             match read {
-                Ok(Some(read)) => ranges = read,
-                Ok(None) => {} // Admission recorded the retained-bytes cut.
+                Ok(crate::loader_written::IatIntervals::Read(read)) => {
+                    // The check's test-only injection is asked here.
+                    if self.work.holds(true, Invariant::IatFillWalk) {
+                        ranges = read;
+                    }
+                }
+                // Admission recorded the retained-bytes cut.
+                Ok(crate::loader_written::IatIntervals::Refused) => {}
+                // C1e2 re-review P3-1: a broken invariant, named as one in
+                // PE0370; the IAT evidence is off, as for any cut.
+                Ok(crate::loader_written::IatIntervals::FillMismatch { .. }) => {
+                    self.work.verdict(false, Invariant::IatFillWalk);
+                }
                 Err(error) => self.diagnostics.push(Refusal::degraded(
                     "x86 IAT evidence",
                     format!("loader_written failed; R4 cannot judge IAT membership: {error}"),
