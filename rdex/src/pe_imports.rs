@@ -542,6 +542,14 @@ fn walk_image_imports(image: &PeImage) -> Walk<ImportWalk> {
 /// RVA, whatever its size ([`ModuleSource::directory_rva`]) — and held to
 /// `IMAGE_DIRECTORY_ENTRY_IAT` when the source declares one.
 fn imports_of<S: ModuleSource + ?Sized>(source: &S, backing: Backing) -> Walk<ImportWalk> {
+    imports_mode::<S, false>(source, backing, &mut |_| {})
+}
+
+fn imports_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
+    source: &S,
+    backing: Backing,
+    slot: &mut dyn FnMut(u32),
+) -> Walk<ImportWalk> {
     let Some(directory_rva) = source
         .directory_rva(pe::IMAGE_DIRECTORY_ENTRY_IMPORT)
         .map_err(headers)?
@@ -555,18 +563,26 @@ fn imports_of<S: ModuleSource + ?Sized>(source: &S, backing: Backing) -> Walk<Im
     let iat_directory = source
         .directory(pe::IMAGE_DIRECTORY_ENTRY_IAT)
         .map_err(headers)?;
-    walk_imports(
+    walk_imports::<S, COUNT>(
         source,
         ThunkWidth::of_source(source),
         directory_rva,
         iat_directory,
         backing,
+        slot,
     )
 }
 
 /// The delay-load import directory of `source`, found by its RVA as the
 /// import directory is.
 fn delay_imports_of<S: ModuleSource + ?Sized>(source: &S) -> Walk<ImportWalk> {
+    delay_imports_mode::<S, false>(source, &mut |_| {})
+}
+
+fn delay_imports_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
+    source: &S,
+    slot: &mut dyn FnMut(u32),
+) -> Walk<ImportWalk> {
     let Some(directory_rva) = source
         .directory_rva(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
         .map_err(headers)?
@@ -577,7 +593,11 @@ fn delay_imports_of<S: ModuleSource + ?Sized>(source: &S) -> Walk<ImportWalk> {
             zero_filled: Vec::new(),
         });
     };
-    walk_delay_imports(source, ThunkWidth::of_source(source), directory_rva)
+    if COUNT {
+        walk_delay_mode::<S, COUNT>(source, ThunkWidth::of_source(source), directory_rva, slot)
+    } else {
+        walk_delay_imports(source, ThunkWidth::of_source(source), directory_rva)
+    }
 }
 
 /// A header or slot refusal of a module in guest memory, as
@@ -863,20 +883,20 @@ pub(crate) struct ImportWalk {
 /// the same, and nothing past the read is looked at but what the source
 /// lent with it (task ARCH-AUDIT-3b: without it the port cost the import
 /// doors 8–19 %, measured).
-struct Reader<'a, S: ?Sized> {
+struct Reader<'a, S: ?Sized, const COUNT: bool = false> {
     source: &'a S,
-    who: String,
+    who: std::borrow::Cow<'a, str>,
     size_of_image: u32,
     zero_filled: std::cell::RefCell<Vec<ZeroFilledRead>>,
     /// The last piece the source lent as held bytes, and its RVA.
     view: std::cell::Cell<Option<(u32, &'a [u8])>>,
 }
 
-impl<'a, S: ModuleSource + ?Sized> Reader<'a, S> {
+impl<'a, S: ModuleSource + ?Sized, const COUNT: bool> Reader<'a, S, COUNT> {
     fn new(source: &'a S) -> Self {
         Reader {
             source,
-            who: source.who().into_owned(),
+            who: source.who(),
             size_of_image: source.size_of_image(),
             zero_filled: std::cell::RefCell::new(Vec::new()),
             view: std::cell::Cell::new(None),
@@ -886,7 +906,7 @@ impl<'a, S: ModuleSource + ?Sized> Reader<'a, S> {
     fn inside(&self, what: What<'_>, rva: u32, size: u32) -> Walk<()> {
         if u64::from(rva) + u64::from(size) > u64::from(self.size_of_image) {
             return Err(PeImportsError::OutsideImage {
-                image: self.who.clone(),
+                image: self.who.to_string(),
                 what: what(),
                 rva,
                 size,
@@ -933,12 +953,12 @@ impl<'a, S: ModuleSource + ?Sized> Reader<'a, S> {
             return Ok(());
         }
         let read = read_rva(self.source, rva, into).map_err(|hole| PeImportsError::Unreadable {
-            image: self.who.clone(),
+            image: self.who.to_string(),
             what: what(),
             rva,
             reason: hole.reason,
         })?;
-        if read.zero_filled {
+        if read.zero_filled && !COUNT {
             self.zero_filled.borrow_mut().push(ZeroFilledRead {
                 what: what(),
                 rva,
@@ -957,15 +977,16 @@ impl<'a, S: ModuleSource + ?Sized> Reader<'a, S> {
     /// A NUL-terminated string at `rva`, at most [`MAX_IMPORT_NAME_LENGTH`]
     /// bytes before the NUL: a first read of [`STRING_FIRST_CHUNK`] bytes,
     /// then the rest a page at a time.
-    fn c_string(&self, what: What<'_>, rva: u32) -> Walk<Vec<u8>> {
+    fn c_string(&self, what: What<'_>, rva: u32) -> Walk<(Vec<u8>, usize)> {
         self.inside(what, rva, 1)?;
         let mut bytes = Vec::new();
+        let mut length = 0;
         let mut at = rva;
         let mut first = true;
         loop {
             if at >= self.size_of_image {
                 return Err(PeImportsError::StringUnterminated {
-                    image: self.who.clone(),
+                    image: self.who.to_string(),
                     what: what(),
                     rva,
                     size_of_image: self.size_of_image,
@@ -977,20 +998,25 @@ impl<'a, S: ModuleSource + ?Sized> Reader<'a, S> {
                 chunk_end = chunk_end.min(at.saturating_add(STRING_FIRST_CHUNK));
                 first = false;
             }
-            let mut chunk = vec![0u8; (chunk_end - at) as usize];
-            self.read(what, at, &mut chunk)?;
+            let mut scratch = [0u8; STRING_CHUNK as usize];
+            let chunk = &mut scratch[..(chunk_end - at) as usize];
+            self.read(what, at, chunk)?;
             let nul = chunk.iter().position(|&byte| byte == 0);
-            bytes.extend_from_slice(&chunk[..nul.unwrap_or(chunk.len())]);
-            if bytes.len() > MAX_IMPORT_NAME_LENGTH {
+            let used = nul.unwrap_or(chunk.len());
+            length += used;
+            if !COUNT {
+                bytes.extend_from_slice(&chunk[..used]);
+            }
+            if length > MAX_IMPORT_NAME_LENGTH {
                 return Err(PeImportsError::NameTooLong {
-                    image: self.who.clone(),
+                    image: self.who.to_string(),
                     what: what(),
                     rva,
                     cap: MAX_IMPORT_NAME_LENGTH,
                 });
             }
             if nul.is_some() {
-                return Ok(bytes);
+                return Ok((bytes, length));
             }
             at = chunk_end;
         }
@@ -1003,7 +1029,7 @@ impl<'a, S: ModuleSource + ?Sized> Reader<'a, S> {
             .checked_mul(u64::from(stride))
             .and_then(|offset| u32::try_from(u64::from(base) + offset).ok())
             .ok_or_else(|| PeImportsError::OutsideImage {
-                image: self.who.clone(),
+                image: self.who.to_string(),
                 what: what(),
                 rva: base,
                 size: index.saturating_mul(stride).saturating_add(stride),
@@ -1017,18 +1043,18 @@ impl<'a, S: ModuleSource + ?Sized> Reader<'a, S> {
 }
 
 /// What one thunk names: an ordinal, or the name at a hint/name RVA.
-fn thunk_name<S: ModuleSource + ?Sized>(
-    reader: &Reader<'_, S>,
+fn thunk_name<S: ModuleSource + ?Sized, const COUNT: bool>(
+    reader: &Reader<'_, S, COUNT>,
     width: ThunkWidth,
     value: u64,
     library: &str,
     index: u32,
-) -> Walk<ImportName> {
+) -> Walk<Option<ImportName>> {
     if value & width.ordinal_flag() != 0 {
-        return Ok(ImportName::Ordinal(value as u16));
+        return Ok((!COUNT).then_some(ImportName::Ordinal(value as u16)));
     }
     let hint_name_rva = u32::try_from(value).map_err(|_| PeImportsError::ThunkNotAnRva {
-        image: reader.who.clone(),
+        image: reader.who.to_string(),
         library: library.to_string(),
         index,
         value,
@@ -1037,17 +1063,15 @@ fn thunk_name<S: ModuleSource + ?Sized>(
     let what = || format!("the hint/name entry of import {index} of `{library}`");
     reader.inside(&what, hint_name_rva, 2)?;
     let name_rva = hint_name_rva + 2;
-    let name = reader.c_string(&what, name_rva)?;
-    if name.is_empty() {
+    let (name, length) = reader.c_string(&what, name_rva)?;
+    if length == 0 {
         return Err(PeImportsError::EmptyImportName {
-            image: reader.who.clone(),
+            image: reader.who.to_string(),
             library: library.to_string(),
             rva: hint_name_rva,
         });
     }
-    Ok(ImportName::Named(
-        String::from_utf8_lossy(&name).into_owned(),
-    ))
+    Ok((!COUNT).then(|| ImportName::Named(String::from_utf8_lossy(&name).into_owned())))
 }
 
 /// The library a descriptor of the `which` chain names at `rva`, refused
@@ -1068,24 +1092,28 @@ fn thunk_name<S: ModuleSource + ?Sized>(
 /// name in the zeroed tail is that, and the walk answers it with the
 /// `PE0016` taint rather than refusing the directory
 /// (`pe_imports_memory_test::import_tables_read_from_a_zeroed_tail_are_named_pe0016`).
-fn library_name<S: ModuleSource + ?Sized>(
-    reader: &Reader<'_, S>,
+fn library_name<S: ModuleSource + ?Sized, const COUNT: bool>(
+    reader: &Reader<'_, S, COUNT>,
     which: &str,
     descriptor: u32,
     rva: u32,
-) -> Walk<String> {
+) -> Walk<std::borrow::Cow<'static, str>> {
     if rva == 0 {
         return Err(PeImportsError::NoLibraryName {
-            image: reader.who.clone(),
+            image: reader.who.to_string(),
             which: which.to_string(),
             descriptor,
         });
     }
-    let name = reader.c_string(
+    let (name, _) = reader.c_string(
         &|| format!("the library name of {which} descriptor {descriptor}"),
         rva,
     )?;
-    Ok(String::from_utf8_lossy(&name).into_owned())
+    Ok(if COUNT {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        std::borrow::Cow::Owned(String::from_utf8_lossy(&name).into_owned())
+    })
 }
 
 /// **The import core.** The descriptor chain at `directory_rva`, each
@@ -1094,14 +1122,15 @@ fn library_name<S: ModuleSource + ?Sized>(
 /// nowhere on a [`Backing::Memory`] (an [`ImportNote::NoNameTable`]
 /// instead) — and each slot held to `iat_directory` when the image
 /// declares one.
-fn walk_imports<S: ModuleSource + ?Sized>(
+fn walk_imports<S: ModuleSource + ?Sized, const COUNT: bool>(
     source: &S,
     width: ThunkWidth,
     directory_rva: u32,
     iat_directory: Option<(u32, u32)>,
     backing: Backing,
+    slot: &mut dyn FnMut(u32),
 ) -> Walk<ImportWalk> {
-    let reader = Reader::new(source);
+    let reader = Reader::<S, COUNT>::new(source);
     let stride = width.bytes() as u32;
     let mut imports = Vec::new();
     let mut notes = Vec::new();
@@ -1136,13 +1165,16 @@ fn walk_imports<S: ModuleSource + ?Sized>(
             // as a refusal. The name, when there is one, is said if it reads.
             let library = (library_rva != 0)
                 .then(|| library_name(&reader, "import", descriptor, library_rva).ok())
-                .flatten();
-            notes.push(ImportNote::ChainEnded {
-                descriptor: descriptor as usize,
-                library,
-                name_rva: library_rva,
-                first_thunk,
-            });
+                .flatten()
+                .map(std::borrow::Cow::into_owned);
+            if !COUNT {
+                notes.push(ImportNote::ChainEnded {
+                    descriptor: descriptor as usize,
+                    library,
+                    name_rva: library_rva,
+                    first_thunk,
+                });
+            }
             break;
         }
         let library = library_name(&reader, "import", descriptor, library_rva)?;
@@ -1161,9 +1193,9 @@ fn walk_imports<S: ModuleSource + ?Sized>(
                 slots_read += 1;
                 slots += 1;
             }
-            if slots != 0 {
+            if slots != 0 && !COUNT {
                 notes.push(ImportNote::NoNameTable {
-                    library,
+                    library: library.into_owned(),
                     descriptor: descriptor as usize,
                     first_thunk,
                     slots,
@@ -1176,8 +1208,8 @@ fn walk_imports<S: ModuleSource + ?Sized>(
             // The file says this descriptor was bound: its FirstThunk holds
             // addresses, and there is no other table the names are in.
             return Err(PeImportsError::BoundWithoutLookupTable {
-                image: reader.who.clone(),
-                library,
+                image: reader.who.to_string(),
+                library: library.into_owned(),
                 descriptor,
                 time_date_stamp,
             });
@@ -1201,9 +1233,9 @@ fn walk_imports<S: ModuleSource + ?Sized>(
                     u64::from(rva) + u64::from(stride) <= u64::from(reader.size_of_image)
                 })
                 .ok_or_else(|| PeImportsError::SlotOutsideImage {
-                    image: reader.who.clone(),
+                    image: reader.who.to_string(),
                     which: "import".to_string(),
-                    library: library.clone(),
+                    library: library.to_string(),
                     index,
                     first_thunk,
                     width: stride,
@@ -1214,13 +1246,13 @@ fn walk_imports<S: ModuleSource + ?Sized>(
                 let directory_end = u64::from(iat_directory_rva) + u64::from(iat_directory_size);
                 if iat_rva < iat_directory_rva || slot_end > directory_end {
                     let import = PeImport {
-                        library: library.clone(),
-                        name,
+                        library: library.to_string(),
+                        name: name.unwrap_or(ImportName::Ordinal(0)),
                         iat_rva,
                     };
                     return Err(PeImportsError::SlotOutsideIatDirectory {
-                        image: reader.who.clone(),
-                        library,
+                        image: reader.who.to_string(),
+                        library: library.into_owned(),
                         index,
                         name: import.trampoline_name(),
                         iat_rva,
@@ -1230,11 +1262,15 @@ fn walk_imports<S: ModuleSource + ?Sized>(
                     });
                 }
             }
-            imports.push(PeImport {
-                library: library.clone(),
-                name,
-                iat_rva,
-            });
+            if COUNT {
+                slot(iat_rva);
+            } else {
+                imports.push(PeImport {
+                    library: library.to_string(),
+                    name: name.expect("full mode keeps names"),
+                    iat_rva,
+                });
+            }
         }
     }
     Ok(ImportWalk {
@@ -1253,7 +1289,16 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
     width: ThunkWidth,
     directory_rva: u32,
 ) -> Walk<ImportWalk> {
-    let reader = Reader::new(source);
+    walk_delay_mode::<S, false>(source, width, directory_rva, &mut |_| {})
+}
+
+fn walk_delay_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
+    source: &S,
+    width: ThunkWidth,
+    directory_rva: u32,
+    visit: &mut dyn FnMut(u32),
+) -> Walk<ImportWalk> {
+    let reader = Reader::<S, COUNT>::new(source);
     let stride = width.bytes() as u32;
     let mut imports = Vec::new();
     let mut notes = Vec::new();
@@ -1293,19 +1338,22 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
             let rva_based = attributes & pe::IMAGE_DELAYLOAD_RVA_BASED != 0;
             let library = (name_rva != 0 && rva_based)
                 .then(|| library_name(&reader, "delay-load", descriptor, name_rva).ok())
-                .flatten();
-            notes.push(ImportNote::DelayDescriptorSkipped {
-                descriptor: descriptor as usize,
-                library,
-                name_rva,
-                iat_rva,
-                attributes,
-            });
+                .flatten()
+                .map(std::borrow::Cow::into_owned);
+            if !COUNT {
+                notes.push(ImportNote::DelayDescriptorSkipped {
+                    descriptor: descriptor as usize,
+                    library,
+                    name_rva,
+                    iat_rva,
+                    attributes,
+                });
+            }
             continue;
         }
         if attributes & pe::IMAGE_DELAYLOAD_RVA_BASED == 0 {
             return Err(PeImportsError::DelayNotRvaBased {
-                image: reader.who.clone(),
+                image: reader.who.to_string(),
                 attributes,
             });
         }
@@ -1313,8 +1361,8 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
         let name_thunks_rva = field(16);
         if name_thunks_rva == 0 {
             return Err(PeImportsError::DelayDescriptorIncomplete {
-                image: reader.who.clone(),
-                library,
+                image: reader.who.to_string(),
+                library: library.into_owned(),
                 iat_rva,
                 name_table_rva: name_thunks_rva,
             });
@@ -1336,19 +1384,23 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
                     u64::from(rva) + u64::from(stride) <= u64::from(reader.size_of_image)
                 })
                 .ok_or_else(|| PeImportsError::SlotOutsideImage {
-                    image: reader.who.clone(),
+                    image: reader.who.to_string(),
                     which: "delay-load".to_string(),
-                    library: library.clone(),
+                    library: library.to_string(),
                     index,
                     first_thunk: iat_rva,
                     width: stride,
                     size_of_image: reader.size_of_image,
                 })?;
-            imports.push(PeImport {
-                library: library.clone(),
-                name,
-                iat_rva: slot,
-            });
+            if COUNT {
+                visit(slot);
+            } else {
+                imports.push(PeImport {
+                    library: library.to_string(),
+                    name: name.expect("full mode keeps names"),
+                    iat_rva: slot,
+                });
+            }
         }
     }
     Ok(ImportWalk {
@@ -1362,14 +1414,14 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
 /// [`MAX_IMPORT_DESCRIPTORS`] by name — wave 6 task 11 (GW-1). The chain is
 /// NUL-terminated inside the image, so without the bound a chain that never
 /// ends is walked to the end of a gigabyte image before anything is said.
-fn count_descriptor<S: ModuleSource + ?Sized>(
-    reader: &Reader<'_, S>,
+fn count_descriptor<S: ModuleSource + ?Sized, const COUNT: bool>(
+    reader: &Reader<'_, S, COUNT>,
     count: &mut usize,
     which: &str,
 ) -> Walk<()> {
     if *count == MAX_IMPORT_DESCRIPTORS {
         return Err(PeImportsError::TooManyDescriptors {
-            image: reader.who.clone(),
+            image: reader.who.to_string(),
             which: which.to_string(),
             cap: MAX_IMPORT_DESCRIPTORS,
         });
@@ -1384,15 +1436,15 @@ fn count_descriptor<S: ModuleSource + ?Sized>(
 /// per-descriptor bound would let [`MAX_IMPORT_DESCRIPTORS`] descriptors
 /// each read a thunk list of that length. Since task R2 it counts the slots
 /// of a descriptor the memory reader could only count, not name, too.
-fn count_slot<S: ModuleSource + ?Sized>(
-    reader: &Reader<'_, S>,
+fn count_slot<S: ModuleSource + ?Sized, const COUNT: bool>(
+    reader: &Reader<'_, S, COUNT>,
     read: u32,
     which: &str,
     library: &str,
 ) -> Walk<()> {
     if read >= MAX_IAT_SLOTS {
         return Err(PeImportsError::TooManySlots {
-            image: reader.who.clone(),
+            image: reader.who.to_string(),
             which: which.to_string(),
             library: library.to_string(),
             cap: MAX_IAT_SLOTS,
@@ -2064,6 +2116,21 @@ pub(crate) fn captured_iat_slots(
         }
     }
     Ok(slots)
+}
+
+/// The same import walks, retaining no names, notes or zero-fill descriptions.
+/// The visitor sees only slots the full reader would return (not bound-only slots).
+pub(crate) fn visit_import_slots(
+    image: &PeImage,
+    delay: bool,
+    slot: &mut dyn FnMut(u32),
+) -> Walk<()> {
+    if delay {
+        delay_imports_mode::<_, true>(image, slot)?;
+    } else {
+        imports_mode::<_, true>(image, Backing::of(image), slot)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

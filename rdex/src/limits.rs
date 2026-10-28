@@ -1578,10 +1578,9 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // allowance admits are charged only at RVAs the image does not back (C1
 // finding 2), so the cache holds at most 3 X + 65,536 entries, all inside
 // the ceiling. Worst case, whatever the input: MAX_X86_RETAINED_BYTES plus
-// X86_UNCOUNTED_BYTES, the constant term below, plus the import readers'
-// own memory while the IAT intervals are read once (bounded by their
-// ceilings, MAX_IMPORT_SLOTS imports and MAX_IMPORT_NAME_LENGTH names, not
-// by this module). A released index (a cut, the end of a build) is freed
+// X86_UNCOUNTED_BYTES, the constant term below. The IAT read validates names
+// without retaining them; its interval rows and sorting scratch are admitted
+// before allocation. A released index (a cut, the end of a build) is freed
 // by the reaper while nothing grows. Measured (C1d, `tests/x86_counted_bytes.rs`,
 // a counting allocator, at every boundary and per interval's peak): on
 // chrome.dll x86 the counted peak is 1.48 times the live one; on every
@@ -1594,10 +1593,8 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 /// What x86 discovery holds without counting it, because it does not grow
 /// with the input (task X86-RECALL C1c part 3, C1d): 34 MiB, the sum of
 /// what can be live at once:
-/// - the IAT intervals: one list of exactly the IAT and delay-IAT slots
-///   the read made, at most MAX_LOADER_WRITTEN_RANGES rows of 8 B, merged
-///   in place, and while it is sorted the sort's merge buffer of as many
-///   rows beside it: 2 x 16 MiB, each with its block slack;
+/// - the export address table used to validate the IAT read: at most
+///   65,536 entries, and one read buffer beside it: under 512 KiB;
 /// - the targets of one FuncInfo handed to a walk step, a list of exactly
 ///   its records, at most MAX_CXX_EH_STATES + MAX_CXX_EH_HANDLERS_TOTAL
 ///   rows of 4 B: 512 KiB (one EH4 table's: under 1 KiB). The records
@@ -1611,10 +1608,9 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 ///   node weight counts by element (C1d): at most 64 lists live at once,
 ///   4,160 bytes each: 260 KiB;
 ///
-/// rounded up. The IAT read's own transients (the loader-written list and
-/// the import records, `loader_written.rs`) are the import readers', bounded
-/// by their ceilings (see the statement above). `tests/x86_counted_bytes.rs`
-/// holds the counted bytes plus this to what a counting allocator sees.
+/// rounded up, retaining the prior allowance. The IAT intervals and sorting
+/// scratch are now counted. `tests/x86_counted_bytes.rs` holds the counted
+/// bytes plus this to what a counting allocator sees.
 pub(crate) const X86_UNCOUNTED_BYTES: u64 = 34 << 20;
 
 /// Per-image decoder visits, including auxiliary calls and round memo hits.
@@ -1733,8 +1729,7 @@ pub(crate) const MAX_X86_UNBACKED_DECODE_PAGES: u64 = 1 << 10;
 /// names, each counted where it grows, by capacity or by a weight that
 /// bounds it at the worst instant, admitted before it is made. What it
 /// bounds is absolute: x86 discovery holds at most this plus
-/// [`X86_UNCOUNTED_BYTES`] (and the import readers' own memory while the
-/// IAT is read once). A refusal is a local cut, named in PE0370; completed
+/// [`X86_UNCOUNTED_BYTES`]. A refusal is a local cut, named in PE0370; completed
 /// decisions stand. The weights (derived in `function_map/x86.rs`,
 /// `x86/relations.rs`, `x86/components.rs` and per module for a node):
 /// chain row 8 B, span 32 B, conflict 81 to 832 B and owner record 183 B

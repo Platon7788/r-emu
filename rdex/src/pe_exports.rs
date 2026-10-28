@@ -632,7 +632,6 @@ pub fn read_pe_exports_with_notes(image: &PeImage) -> Result<(Vec<PeExport>, Vec
 }
 
 /// [`read_pe_exports_with_notes`] with its refusal typed.
-/// [`read_pe_exports_with_notes`] with its refusal typed.
 pub fn read_pe_exports_with_notes_typed(
     image: &PeImage,
 ) -> std::result::Result<(Vec<PeExport>, Vec<LoadNote>), PeExportsError> {
@@ -743,9 +742,18 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
     source: &S,
     directory: (u32, u32),
 ) -> std::result::Result<Walked, PeExportsError> {
+    walk_exports_mode::<S, false>(source, directory, &mut |_| {})
+}
+
+/// Full and count-only export reads share header, table and string validation.
+fn walk_exports_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
+    source: &S,
+    directory: (u32, u32),
+    wow64: &mut dyn FnMut(u32),
+) -> std::result::Result<Walked, PeExportsError> {
     type Walk<T> = std::result::Result<T, PeExportsError>;
     let (directory_rva, directory_size) = directory;
-    let who = source.who().into_owned();
+    let who = source.who();
     let size_of_image = source.size_of_image();
     let mut notes = Vec::new();
     // Reads answered in part with zero fill (`Unmapped`, `Truncated`),
@@ -753,11 +761,13 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
     // over a zeroed tail (fix round 1, L6).
     let zero_filled: std::cell::RefCell<Vec<ZeroFilledRead>> = std::cell::RefCell::new(Vec::new());
     let note_zero_filled = |what: &str, rva: u32, size: u32| {
-        zero_filled.borrow_mut().push(ZeroFilledRead {
-            what: what.to_string(),
-            rva,
-            size,
-        });
+        if !COUNT {
+            zero_filled.borrow_mut().push(ZeroFilledRead {
+                what: what.to_string(),
+                rva,
+                size,
+            });
+        }
     };
 
     // Bounds and a read, both in RVAs: every range is checked against
@@ -766,14 +776,14 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
         let end = rva
             .checked_add(size)
             .ok_or_else(|| PeExportsError::TableOverflowsRva {
-                image: who.clone(),
+                image: who.to_string(),
                 table: what.to_string(),
                 rva,
                 size,
             })?;
         if end > size_of_image {
             return Err(PeExportsError::OutsideImage {
-                image: who.clone(),
+                image: who.to_string(),
                 table: what.to_string(),
                 rva,
                 size,
@@ -783,7 +793,7 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
         Ok(())
     };
     let unreadable = |what: &str, rva: u32, reason: String| PeExportsError::Unreadable {
-        image: who.clone(),
+        image: who.to_string(),
         what: what.to_string(),
         rva,
         reason,
@@ -793,7 +803,7 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
         let size = count
             .checked_mul(width)
             .ok_or_else(|| PeExportsError::CountOverflowsSize {
-                image: who.clone(),
+                image: who.to_string(),
                 table: what.to_string(),
                 count,
                 entry_size: width,
@@ -836,13 +846,14 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
     // into a page the source does not hold is an error naming it. `None`
     // when the string reaches `SizeOfImage` without a NUL: the caller
     // decides whether that is a dropped name (`PE1013`) or a refusal.
-    let read_name = |what: &str, rva: u32| -> Walk<Option<String>> {
-        let (bytes, filled) = match name_bytes(source, rva, size_of_image) {
-            NameBytes::Terminated { bytes, zero_filled } => (bytes, zero_filled),
+    let read_name_bytes = |what: &str, rva: u32| -> Walk<Option<NameBuffer>> {
+        let mut bytes = NameBuffer::new();
+        let filled = match name_bytes(source, rva, size_of_image, &mut bytes) {
+            NameBytes::Terminated { zero_filled } => zero_filled,
             NameBytes::Unterminated => return Ok(None),
             NameBytes::TooLong => {
                 return Err(PeExportsError::NameTooLong {
-                    image: who.clone(),
+                    image: who.to_string(),
                     what: what.to_string(),
                     rva,
                     cap: MAX_EXPORT_NAME_LENGTH,
@@ -862,19 +873,24 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
                     .saturating_add(1),
             );
         }
-        String::from_utf8(bytes)
-            .map(Some)
+        std::str::from_utf8(&bytes)
+            .map(|_| ())
             .map_err(|error| PeExportsError::NameNotUtf8 {
-                image: who.clone(),
+                image: who.to_string(),
                 what: what.to_string(),
                 rva,
                 reason: error.to_string(),
-            })
+            })?;
+        Ok(Some(bytes))
+    };
+
+    let read_name = |what: &str, rva: u32| -> Walk<Option<String>> {
+        Ok(read_name_bytes(what, rva)?.map(|bytes| bytes.as_str().to_owned()))
     };
 
     if directory_size < EXPORT_DIRECTORY_SIZE {
         return Err(PeExportsError::TooSmall {
-            image: who.clone(),
+            image: who.to_string(),
             rva: directory_rva,
             size: directory_size,
             minimum: EXPORT_DIRECTORY_SIZE,
@@ -898,7 +914,7 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
     }
     let ordinal_base =
         u16::try_from(ordinal_base).map_err(|_| PeExportsError::OrdinalBaseAboveU16 {
-            image: who.clone(),
+            image: who.to_string(),
             base: ordinal_base,
         })?;
     let directory_extent =
@@ -934,7 +950,7 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
         let max_count = u32::from(u16::MAX - ordinal_base) + 1;
         if number_of_functions > max_count {
             return Err(PeExportsError::OrdinalsPastU16 {
-                image: who.clone(),
+                image: who.to_string(),
                 number_of_functions,
                 ordinal_base,
             });
@@ -947,18 +963,160 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
         )?
     };
 
+    if COUNT {
+        // Validate whole declared tables before following any names, just as
+        // the full read does. Neither a declared count nor a name is reserved.
+        let validate = |what: &str, rva: u32, count: u32, width: u32| -> Walk<()> {
+            let size =
+                count
+                    .checked_mul(width)
+                    .ok_or_else(|| PeExportsError::CountOverflowsSize {
+                        image: who.to_string(),
+                        table: what.to_owned(),
+                        count,
+                        entry_size: width,
+                    })?;
+            inside(what, rva, size)?;
+            let mut scratch = [0u8; 4096];
+            let mut at = 0;
+            while at < size {
+                let len = (size - at).min(scratch.len() as u32) as usize;
+                read_rva(source, rva + at, &mut scratch[..len])
+                    .map_err(|hole| unreadable(what, rva, hole.reason))?;
+                at += len as u32;
+            }
+            Ok(())
+        };
+        if address_of_names != 0 {
+            if address_of_name_ordinals == 0 {
+                return Err(PeExportsError::NamesWithoutOrdinals {
+                    image: who.to_string(),
+                    address_of_names,
+                });
+            }
+            if number_of_names > MAX_EXPORT_ENTRIES {
+                return Err(PeExportsError::CountAboveCeiling {
+                    image: who.to_string(),
+                    declared: number_of_names,
+                    cap: MAX_EXPORT_ENTRIES,
+                });
+            }
+            if number_of_names != 0 {
+                validate(
+                    "the export name pointer table",
+                    address_of_names,
+                    number_of_names,
+                    4,
+                )?;
+                validate(
+                    "the export ordinal table",
+                    address_of_name_ordinals,
+                    number_of_names,
+                    2,
+                )?;
+            }
+        }
+        // Every forwarder is validated even when no name matches. The local
+        // address table has at most 65,536 rows (the ordinal check above).
+        for (index, &address) in addresses.iter().enumerate() {
+            if !directory_extent.contains(&u64::from(address)) {
+                continue;
+            }
+            let ordinal = ordinal_base + index as u16;
+            let Some(forward) = read_name_bytes("the forwarder string", address)? else {
+                return Err(PeExportsError::ForwarderUnterminated {
+                    image: who.to_string(),
+                    ordinal,
+                    rva: address,
+                    size_of_image,
+                });
+            };
+            let forward = forward.as_str();
+            let Some((_, symbol)) = forward.rsplit_once('.') else {
+                return Err(PeExportsError::ForwarderWithoutDot {
+                    image: who.to_string(),
+                    ordinal,
+                    forward: forward.to_owned(),
+                });
+            };
+            if let Some(digits) = symbol.strip_prefix('#') {
+                if parse_forwarded_ordinal(digits).is_none() {
+                    return Err(PeExportsError::ForwarderOrdinalNotU16 {
+                        image: who.to_string(),
+                        ordinal,
+                        forward: forward.to_owned(),
+                    });
+                }
+            } else if symbol.is_empty() {
+                return Err(PeExportsError::ForwarderWithoutSymbol {
+                    image: who.to_string(),
+                    ordinal,
+                    forward: forward.to_owned(),
+                });
+            }
+        }
+        let mut named = [0u64; 1024];
+        let mut last = None;
+        for position in 0..if address_of_names == 0 {
+            0
+        } else {
+            number_of_names
+        } {
+            let mut pointer = [0u8; 4];
+            read_rva(source, address_of_names + 4 * position, &mut pointer).map_err(|hole| {
+                unreadable(
+                    "the export name pointer table",
+                    address_of_names,
+                    hole.reason,
+                )
+            })?;
+            let pointer = u32::from_le_bytes(pointer);
+            let mut index = [0u8; 2];
+            read_rva(source, address_of_name_ordinals + 2 * position, &mut index).map_err(
+                |hole| {
+                    unreadable(
+                        "the export ordinal table",
+                        address_of_name_ordinals,
+                        hole.reason,
+                    )
+                },
+            )?;
+            let index = u16::from_le_bytes(index) as usize;
+            if last == Some((pointer, index)) {
+                continue;
+            }
+            last = Some((pointer, index));
+            if pointer >= size_of_image {
+                continue;
+            }
+            if let Some(name) = read_name_bytes("export name", pointer)?
+                && name.as_str() == "Wow64Transition"
+                && index < addresses.len()
+            {
+                named[index / 64] |= 1 << (index % 64);
+            }
+        }
+        for (index, &address) in addresses.iter().enumerate() {
+            if named[index / 64] & (1 << (index % 64)) != 0
+                && !directory_extent.contains(&u64::from(address))
+            {
+                wow64(address);
+            }
+        }
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
     let (name_positions, name_pointers, name_ordinals, collapsed) = if address_of_names == 0 {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new())
     } else {
         if address_of_name_ordinals == 0 {
             return Err(PeExportsError::NamesWithoutOrdinals {
-                image: who.clone(),
+                image: who.to_string(),
                 address_of_names,
             });
         }
         if number_of_names > MAX_EXPORT_ENTRIES {
             return Err(PeExportsError::CountAboveCeiling {
-                image: who.clone(),
+                image: who.to_string(),
                 declared: number_of_names,
                 cap: MAX_EXPORT_ENTRIES,
             });
@@ -1047,7 +1205,7 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
             )?
             else {
                 return Err(PeExportsError::ForwarderUnterminated {
-                    image: who.clone(),
+                    image: who.to_string(),
                     ordinal,
                     rva: address,
                     size_of_image,
@@ -1055,7 +1213,7 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
             };
             let Some((library, symbol)) = forward.rsplit_once('.') else {
                 return Err(PeExportsError::ForwarderWithoutDot {
-                    image: who.clone(),
+                    image: who.to_string(),
                     ordinal,
                     forward,
                 });
@@ -1065,7 +1223,7 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
                     library: library.to_owned(),
                     ordinal: parse_forwarded_ordinal(digits).ok_or_else(|| {
                         PeExportsError::ForwarderOrdinalNotU16 {
-                            image: who.clone(),
+                            image: who.to_string(),
                             ordinal,
                             forward: forward.clone(),
                         }
@@ -1073,7 +1231,7 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
                 },
                 None if symbol.is_empty() => {
                     return Err(PeExportsError::ForwarderWithoutSymbol {
-                        image: who.clone(),
+                        image: who.to_string(),
                         ordinal,
                         forward: forward.clone(),
                     });
@@ -1216,11 +1374,49 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
     Ok((out, notes, zero_filled.into_inner()))
 }
 
+/// One bounded string on the stack, shared by the full and count-only walks.
+struct NameBuffer {
+    bytes: [u8; MAX_EXPORT_NAME_LENGTH + 1],
+    length: usize,
+}
+impl NameBuffer {
+    fn new() -> Self {
+        Self {
+            bytes: [0; MAX_EXPORT_NAME_LENGTH + 1],
+            length: 0,
+        }
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.bytes[self.length..][..bytes.len()].copy_from_slice(bytes);
+        self.length += bytes.len();
+    }
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(self).expect("validated name")
+    }
+}
+impl std::ops::Deref for NameBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+/// Validate every export while comparing the WoW64 name in place.
+pub(crate) fn visit_wow64_exports(image: &PeImage, slot: &mut dyn FnMut(u32)) -> Result<()> {
+    if let Some(directory) = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT) {
+        walk_exports_mode::<_, true>(image, directory, slot)?;
+    }
+    Ok(())
+}
+
 /// What [`name_bytes`] found at a string's RVA.
 enum NameBytes {
     /// The bytes before the NUL, and whether any byte up to and including
     /// the NUL was zero fill the source does not hold (`Truncated`).
-    Terminated { bytes: Vec<u8>, zero_filled: bool },
+    Terminated { zero_filled: bool },
     /// `SizeOfImage` came before a NUL.
     Unterminated,
     /// More than [`MAX_EXPORT_NAME_LENGTH`] bytes and no NUL.
@@ -1238,10 +1434,14 @@ enum NameBytes {
 /// window runs past what the source spans (a module mapped where
 /// `base + SizeOfImage` passes the top of the address space) is read byte
 /// by byte through [`read_rva`], which names that hole.
-fn name_bytes<S: RvaBytes + ?Sized>(source: &S, rva: u32, size_of_image: u32) -> NameBytes {
+fn name_bytes<S: RvaBytes + ?Sized>(
+    source: &S,
+    rva: u32,
+    size_of_image: u32,
+    bytes: &mut NameBuffer,
+) -> NameBytes {
     let start = u64::from(rva);
     let end = (start + MAX_EXPORT_NAME_LENGTH as u64 + 1).min(u64::from(size_of_image));
-    let mut bytes = Vec::new();
     if start < end && end <= source.byte_len() {
         let mut at = start;
         for chunk in Chunks::new(source, start, end - start) {
@@ -1250,24 +1450,15 @@ fn name_bytes<S: RvaBytes + ?Sized>(source: &S, rva: u32, size_of_image: u32) ->
                 Chunk::Held(held) => {
                     if let Some(nul) = held.iter().position(|&byte| byte == 0) {
                         bytes.extend_from_slice(&held[..nul]);
-                        return NameBytes::Terminated {
-                            bytes,
-                            zero_filled: false,
-                        };
+                        return NameBytes::Terminated { zero_filled: false };
                     }
                     bytes.extend_from_slice(&held);
                 }
                 Chunk::Zero(_) => {
-                    return NameBytes::Terminated {
-                        bytes,
-                        zero_filled: false,
-                    };
+                    return NameBytes::Terminated { zero_filled: false };
                 }
                 Chunk::Truncated(_) => {
-                    return NameBytes::Terminated {
-                        bytes,
-                        zero_filled: true,
-                    };
+                    return NameBytes::Terminated { zero_filled: true };
                 }
                 // The read rule's answer for space the host maps nothing
                 // in (task ARCH-AUDIT-2a0 fix round 1): a hole of its kind.
@@ -1290,7 +1481,6 @@ fn name_bytes<S: RvaBytes + ?Sized>(source: &S, rva: u32, size_of_image: u32) ->
                 Err(hole) => return NameBytes::Hole(hole),
                 Ok(read) if byte[0] == 0 => {
                     return NameBytes::Terminated {
-                        bytes,
                         zero_filled: read.zero_filled,
                     };
                 }

@@ -378,10 +378,10 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "Backed::of: the backed executable ranges already collected from the image's held runs, merged into at most as many (C1 finding 7)",
     ),
     (
-        "function_map/x86.rs",
-        "read.iter().filter(|r| iat(&r.kind)).count()",
+        "loader_written.rs",
+        "count",
         1,
-        "is_iat: the IAT and delay-IAT slots the loader-written read already made (each held to MAX_IAT_SLOTS by its reader, at most MAX_LOADER_WRITTEN_RANGES), one block merged in place, a term of X86_UNCOUNTED_BYTES (C1d)",
+        "iat_intervals_with: actual validated slots counted by the same import walks, each checked against SizeOfImage and the IAT directory when present, at most MAX_LOADER_WRITTEN_RANGES; both rows and sorting scratch admitted before this allocation (C1e)",
     ),
     (
         "function_map/x86.rs",
@@ -1065,12 +1065,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "addresses.len()",
         1,
         "one export per address already read from the address table",
-    ),
-    (
-        "pe_imports.rs",
-        "(chunk_end - at) as usize",
-        1,
-        "a string read a chunk at a time: at most one STRING_CHUNK page, and the first chunk STRING_FIRST_CHUNK",
     ),
     (
         "executor.rs",

@@ -62,8 +62,8 @@ use rdex::function_map::{FunctionMap, x86_counted_bytes_probe};
 use rdex::pe_image::PeImage;
 
 /// What x86 discovery holds without counting it, as `rdex/src/limits.rs`
-/// states it (`X86_UNCOUNTED_BYTES`): the IAT intervals and the sort's
-/// buffer beside them, the targets of one FuncInfo handed to a walk step,
+/// states it (`X86_UNCOUNTED_BYTES`): the bounded export address read,
+/// the targets of one FuncInfo handed to a walk step,
 /// the chain arena's slack, the walk stack kept between walks, hash tables
 /// under 32 buckets and vectors under their first growth.
 const UNCOUNTED: u64 = 34 << 20;
@@ -71,6 +71,9 @@ const UNCOUNTED: u64 = 34 << 20;
 /// Live heap bytes, and their peak since the last reset.
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static PEAK: AtomicU64 = AtomicU64::new(0);
+static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+static ALLOCATED_BASE: AtomicU64 = AtomicU64::new(0);
+static LAST_ALLOCATED: AtomicU64 = AtomicU64::new(0);
 
 struct Counting;
 
@@ -86,6 +89,7 @@ unsafe impl GlobalAlloc for Counting {
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
             let size = layout.size() as u64;
+            ALLOCATED.fetch_add(size, Ordering::Relaxed);
             grew(LIVE.fetch_add(size, Ordering::Relaxed) + size);
         }
         p
@@ -95,6 +99,7 @@ unsafe impl GlobalAlloc for Counting {
         let p = unsafe { System.alloc_zeroed(layout) };
         if !p.is_null() {
             let size = layout.size() as u64;
+            ALLOCATED.fetch_add(size, Ordering::Relaxed);
             grew(LIVE.fetch_add(size, Ordering::Relaxed) + size);
         }
         p
@@ -110,6 +115,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: the caller's contract for `realloc`, passed on.
         let p = unsafe { System.realloc(ptr, layout, new_size) };
         if !p.is_null() {
+            ALLOCATED.fetch_add(new_size as u64, Ordering::Relaxed);
             LIVE.fetch_add(new_size as u64, Ordering::Relaxed);
             LIVE.fetch_sub(layout.size() as u64, Ordering::Relaxed);
         }
@@ -155,8 +161,13 @@ fn probe(held: u64, peak: u64, kinds: &[u64]) {
     if !STARTED.swap(true, Ordering::Relaxed) {
         BASE.store(now, Ordering::Relaxed);
         PEAK.store(now, Ordering::Relaxed);
+        ALLOCATED_BASE.store(ALLOCATED.load(Ordering::Relaxed), Ordering::Relaxed);
         return;
     }
+    LAST_ALLOCATED.store(
+        ALLOCATED.load(Ordering::Relaxed) - ALLOCATED_BASE.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
     let base = BASE.load(Ordering::Relaxed);
     let live = now.saturating_sub(base);
     let live_peak = PEAK.swap(now, Ordering::Relaxed).saturating_sub(base);
@@ -677,4 +688,65 @@ fn the_containment_index_is_counted_on_shared_instructions() {
 fn the_eh_caches_are_counted_on_many_anchors() {
     let _alone = alone();
     check_dominated("synthetic:eh-heavy", &many_anchors(), "dispatch");
+}
+
+/// A million references to one maximum-length name must retain intervals,
+/// not a million copies of the name. The probe starts after image loading.
+#[test]
+fn a_million_long_named_imports_hold_only_intervals() {
+    use pe_fixture::*;
+    let _alone = alone();
+    const SLOTS: u32 = 1 << 20;
+    let (mut imports, iat) = bulk_import_section(RDATA_RVA, 1, SLOTS, 4, |_, _| 0);
+    let hint = RDATA_RVA + imports.len() as u32;
+    imports.extend([0, 0]);
+    imports.extend(std::iter::repeat_n(b'a', 4096));
+    imports.push(0);
+    for index in 0..SLOTS {
+        write32(&mut imports, 40 + index as usize * 4, hint);
+    }
+    let mut text = vec![0xcc; 0x1000];
+    // A direct call proposes an unseeded import thunk, triggering R4's IAT read.
+    text[..6].copy_from_slice(&[0xe8, 0xfb, 1, 0, 0, 0xc3]);
+    text[0x200..0x202].copy_from_slice(&[0xff, 0x25]);
+    write32(&mut text, 0x202, PREFERRED_BASE_32 as u32 + iat);
+    let end = (RDATA_RVA + imports.len() as u32).next_multiple_of(0x1000);
+    let mut reloc = TEXT_RVA.to_le_bytes().to_vec();
+    reloc.extend(12u32.to_le_bytes());
+    reloc.extend(((IMAGE_REL_BASED_HIGHLOW << 12) | 0x202).to_le_bytes());
+    reloc.extend(0u16.to_le_bytes());
+    let bytes = Fixture {
+        entry_point: TEXT_RVA,
+        size_of_image: end + 0x1000,
+        ..Fixture::x86()
+    }
+    .section(Section::text(text))
+    .section(Section::rdata(imports))
+    .section(Section::new(
+        ".reloc",
+        end,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        reloc,
+    ))
+    .directory(DIRECTORY_IMPORT, RDATA_RVA, 40)
+    .directory(DIRECTORY_IAT, iat, (SLOTS + 1) * 4)
+    .directory(DIRECTORY_BASERELOC, end, 12)
+    .build();
+    check("synthetic:long-named-iat", &bytes, SYNTHETIC_UNCOUNTED);
+    let dispatch = LAST_KINDS[5].load(Ordering::Relaxed);
+    assert!(
+        dispatch >= u64::from(SLOTS) * 8,
+        "R4 did not retain the IAT rows: {dispatch}"
+    );
+    let peak = LIVE_PEAK.load(Ordering::Relaxed);
+    let allocated = LAST_ALLOCATED.load(Ordering::Relaxed);
+    println!("long-named IAT: peak {peak}, total allocated {allocated}");
+    assert!(
+        allocated <= u64::from(SLOTS) * 8 * 6 + SYNTHETIC_UNCOUNTED,
+        "per-slot name allocation: {allocated} bytes"
+    );
+    assert!(
+        peak <= u64::from(SLOTS) * 8 * 3 + SYNTHETIC_UNCOUNTED,
+        "{SLOTS} long named imports used {peak} bytes"
+    );
 }

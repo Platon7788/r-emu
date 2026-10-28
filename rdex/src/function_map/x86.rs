@@ -601,15 +601,14 @@ fn walk_room(
 }
 
 // C1c part 3, C1d: the memory statement's constant term covers what it
-// lists, at the instant they overlap: the IAT intervals' list and the
-// sort's merge buffer beside it (two blocks of at most every slot, each
-// with its block slack), the targets of one FuncInfo handed to a walk step,
+// lists, at the instant they overlap: the export address table and its
+// read buffer (at most 65,536 u32s each), the targets of one FuncInfo handed to a walk step,
 // the chain arena's slack, the walk stack kept, the small tables, and (C1d
 // part 2) the block slack of a node's lists, which its weight counts by
 // element: at most 64 lists live at once (45 kept, the rest a phase's).
 const _: () = assert!(
     crate::limits::X86_UNCOUNTED_BYTES
-        >= 2 * (crate::limits::MAX_LOADER_WRITTEN_RANGES as u64 * 8 + LARGE_BLOCK_SLACK)
+        >= (512 << 10)
             + (crate::limits::MAX_CXX_EH_STATES as u64 + crate::limits::MAX_CXX_EH_HANDLERS_TOTAL)
                 * 4
             + LARGE_BLOCK_SLACK
@@ -1734,7 +1733,8 @@ struct Engine<'a, 'c, 'p> {
     scope_anchors: Vec<(u32, u32)>,
     /// What the EH metadata and anchor caches hold, counted with the
     /// dispatch caches (C1c part 3): `scope`, `cxx`, `anchors`, `fs`,
-    /// `eh4`, `funclets`, `cache_collisions` and `scope_anchors`.
+    /// `eh4`, `funclets`, `cache_collisions`, `scope_anchors`, and the IAT
+    /// intervals with their sorting scratch.
     eh_bytes: u64,
     /// Peak per-walk fresh decode bytes, in the lab accounting.
     peak_walk: u64,
@@ -2301,31 +2301,14 @@ impl<'a> Engine<'a, '_, '_> {
     }
     fn is_iat(&mut self, slot: u32) -> bool {
         if self.iat.is_none() {
-            let iat = |kind: &crate::loader_written::LoaderWrittenKind| {
-                matches!(
-                    kind,
-                    crate::loader_written::LoaderWrittenKind::Iat
-                        | crate::loader_written::LoaderWrittenKind::DelayIat
-                )
-            };
             let mut ranges = Vec::new();
-            match crate::loader_written::loader_written_ranges_with(self.image, self.checkpoint) {
-                Ok(read) => {
-                    // C1d: one block of exactly the slots the read already
-                    // made (never a count the file declares, and at most
-                    // MAX_LOADER_WRITTEN_RANGES), not a doubling list; it
-                    // is merged in place below. Both are the memory
-                    // statement's constant term (`X86_UNCOUNTED_BYTES`).
-                    ranges = Vec::with_capacity(read.iter().filter(|r| iat(&r.kind)).count());
-                    for range in read {
-                        if self.stride.tick() {
-                            break;
-                        }
-                        if iat(&range.kind) {
-                            ranges.push((range.rva, range.rva.saturating_add(range.len)));
-                        }
-                    }
-                }
+            let read =
+                crate::loader_written::iat_intervals_with(self.image, self.checkpoint, |bytes| {
+                    self.hold_eh(bytes)
+                });
+            match read {
+                Ok(Some(read)) => ranges = read,
+                Ok(None) => {} // Admission recorded the retained-bytes cut.
                 Err(error) => self.diagnostics.push(Refusal::degraded(
                     "x86 IAT evidence",
                     format!("loader_written failed; R4 cannot judge IAT membership: {error}"),

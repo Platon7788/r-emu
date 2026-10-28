@@ -253,28 +253,6 @@ impl Reader<'_> {
     }
 }
 
-/// Where [`loader_written_ranges_with`] puts the ranges: the ceiling and the
-/// cancel probe are asked on every one.
-struct Sink<'c, 'p> {
-    out: Vec<LoaderWritten>,
-    stride: crate::cancel::Stride<'c, 'p>,
-}
-
-impl Sink<'_, '_> {
-    fn push(&mut self, kind: LoaderWrittenKind, rva: u32, len: u32) -> Result<()> {
-        if self.out.len() == MAX_LOADER_WRITTEN_RANGES {
-            bail!(
-                "the image declares more than MAX_LOADER_WRITTEN_RANGES ({MAX_LOADER_WRITTEN_RANGES}) ranges the loader writes"
-            );
-        }
-        if self.stride.tick() {
-            return Err(anyhow::Error::new(crate::cancel::Cancelled));
-        }
-        self.out.push(LoaderWritten { kind, rva, len });
-        Ok(())
-    }
-}
-
 /// Every range of `image` the loader writes after mapping it.
 pub(crate) fn loader_written_ranges(image: &PeImage) -> Result<Vec<LoaderWritten>> {
     loader_written_ranges_with(image, &crate::cancel::Checkpoint::never())
@@ -287,19 +265,99 @@ pub(crate) fn loader_written_ranges_with(
     image: &PeImage,
     checkpoint: &crate::cancel::Checkpoint<'_>,
 ) -> Result<Vec<LoaderWritten>> {
+    let mut out = Vec::new();
+    walk_ranges::<false>(image, checkpoint, &mut |kind, rva, len| {
+        out.push(LoaderWritten { kind, rva, len });
+    })?;
+    Ok(out)
+}
+
+/// Validate without import/export records, count actual slots, then admit the
+/// intervals and sorting scratch before allocating. None means admission refused.
+pub(crate) fn iat_intervals_with(
+    image: &PeImage,
+    checkpoint: &crate::cancel::Checkpoint<'_>,
+    admit: impl FnOnce(u64) -> bool,
+) -> Result<Option<Vec<(u32, u32)>>> {
+    let is_iat = |kind| matches!(kind, LoaderWrittenKind::Iat | LoaderWrittenKind::DelayIat);
+    let mut count = 0;
+    walk_ranges::<true>(image, checkpoint, &mut |kind, _, _| {
+        if is_iat(kind) {
+            count += 1;
+        }
+    })?;
+    // Counted from validated slots, never a file-declared count.
+    if !admit(iat_bytes(count)) {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    INTERVAL_ALLOCATIONS.with(|n| n.set(n.get() + 1));
+    let mut out = Vec::with_capacity(count);
+    walk_ranges::<true>(image, checkpoint, &mut |kind, rva, len| {
+        if is_iat(kind) {
+            out.push((rva, rva.saturating_add(len)));
+        }
+    })?;
+    Ok(Some(out))
+}
+
+pub(crate) fn iat_bytes(rows: usize) -> u64 {
+    if rows == 0 {
+        return 0;
+    }
+    // Two blocks with allocator slack overlap during the stable sort.
+    2 * (rows as u64 * 8 + 4160)
+}
+
+#[cfg(test)]
+thread_local! {
+    static INTERVAL_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn walk_ranges<const COUNT: bool>(
+    image: &PeImage,
+    checkpoint: &crate::cancel::Checkpoint<'_>,
+    visit: &mut impl FnMut(LoaderWrittenKind, u32, u32),
+) -> Result<()> {
     let reader = Reader { image };
     let width: u32 = if image.is_64_bit() { 8 } else { 4 };
-    let mut sink = Sink {
-        out: Vec::new(),
-        stride: checkpoint.stride(4096),
+    let mut rows = 0;
+    let mut stride = checkpoint.stride(4096);
+    let mut push = |kind, rva, len| {
+        if rows == MAX_LOADER_WRITTEN_RANGES {
+            bail!(
+                "the image declares more than MAX_LOADER_WRITTEN_RANGES ({MAX_LOADER_WRITTEN_RANGES}) ranges the loader writes"
+            );
+        }
+        if stride.tick() {
+            return Err(anyhow::Error::new(crate::cancel::Cancelled));
+        }
+        rows += 1;
+        visit(kind, rva, len);
+        Ok(())
     };
-    let mut push = |kind, rva, len| sink.push(kind, rva, len);
-
-    for import in read_pe_imports(image)? {
-        push(LoaderWrittenKind::Iat, import.iat_rva, width)?;
-    }
-    for import in read_pe_delay_imports(image)? {
-        push(LoaderWrittenKind::DelayIat, import.iat_rva, width)?;
+    if COUNT {
+        for (delay, kind) in [
+            (false, LoaderWrittenKind::Iat),
+            (true, LoaderWrittenKind::DelayIat),
+        ] {
+            let mut error = None;
+            crate::pe_imports::visit_import_slots(image, delay, &mut |rva| {
+                if error.is_none() {
+                    error = push(kind, rva, width).err();
+                }
+            })?;
+            if let Some(error) = error {
+                return Err(error);
+            }
+        }
+    } else {
+        for import in read_pe_imports(image)? {
+            push(LoaderWrittenKind::Iat, import.iat_rva, width)?;
+        }
+        for import in read_pe_delay_imports(image)? {
+            push(LoaderWrittenKind::DelayIat, import.iat_rva, width)?;
+        }
     }
     if let Some(directory) = image.data_directory_rva(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) {
         let mut at = u64::from(directory);
@@ -374,7 +432,17 @@ pub(crate) fn loader_written_ranges_with(
         }
     }
 
-    if !image.is_64_bit() {
+    if !image.is_64_bit() && COUNT {
+        let mut error = None;
+        crate::pe_exports::visit_wow64_exports(image, &mut |rva| {
+            if error.is_none() {
+                error = push(LoaderWrittenKind::Wow64Transition, rva, 4).err();
+            }
+        })?;
+        if let Some(error) = error {
+            return Err(error);
+        }
+    } else if !image.is_64_bit() {
         for export in read_pe_exports(image)? {
             if let PeExportTarget::Address { rva } = export.target
                 && export.names().any(|name| name == "Wow64Transition")
@@ -393,7 +461,7 @@ pub(crate) fn loader_written_ranges_with(
             4,
         )?;
     }
-    Ok(sink.out)
+    Ok(())
 }
 
 /// The `rel32` sites of the table's function overrides.
@@ -676,5 +744,213 @@ mod tests {
         let error = format!("{:#}", result.expect_err("an RVA past u32 is refused"));
         assert!(error.contains("0xffffffff"), "{error}");
         assert!(pushed.is_empty(), "{pushed:x?}");
+    }
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use super::*;
+    use crate::parsed_image::pe_fixture::*;
+
+    fn compare(image: &PeImage) {
+        let full = loader_written_ranges(image);
+        let mut compact = Vec::new();
+        let counted = walk_ranges::<true>(
+            image,
+            &crate::cancel::Checkpoint::never(),
+            &mut |kind, rva, len| {
+                compact.push(LoaderWritten { kind, rva, len });
+            },
+        );
+        match (full, counted) {
+            (Ok(full), Ok(())) => {
+                assert_eq!(full, compact);
+                let expected: Vec<_> = full
+                    .iter()
+                    .filter(|r| {
+                        matches!(r.kind, LoaderWrittenKind::Iat | LoaderWrittenKind::DelayIat)
+                    })
+                    .map(|r| (r.rva, r.rva.saturating_add(r.len)))
+                    .collect();
+                assert_eq!(
+                    iat_intervals_with(image, &crate::cancel::Checkpoint::never(), |_| true)
+                        .unwrap()
+                        .unwrap(),
+                    expected
+                );
+            }
+            (Err(_), Err(_)) => {}
+            (full, counted) => panic!("different loader verdicts: {full:?}, {counted:?}"),
+        }
+    }
+
+    #[test]
+    fn count_only_equals_full_on_every_in_tree_pe() {
+        fn visit(path: &std::path::Path, count: &mut usize) {
+            use std::io::Read;
+            for entry in std::fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_symlink() {
+                    continue;
+                }
+                if path.is_dir() {
+                    if !matches!(
+                        path.file_name().and_then(|s| s.to_str()),
+                        Some(".git" | "target" | ".superpowers")
+                    ) {
+                        visit(&path, count);
+                    }
+                    continue;
+                }
+                let mut file = std::fs::File::open(&path).unwrap();
+                let mut magic = [0; 2];
+                if file.read(&mut magic).unwrap() != 2 || magic != *b"MZ" {
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap();
+                if let Ok((image, _)) = PeImage::load_lenient(&bytes) {
+                    compare(&image);
+                    *count += 1;
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let mut count = 0;
+        visit(root, &mut count);
+        assert!(count >= 7, "only {count} in-tree PEs compared");
+        println!("{count} in-tree PEs: equal intervals and failure verdicts");
+    }
+
+    #[test]
+    fn count_only_equals_full_on_reader_edges() {
+        for wide in [false, true] {
+            for f in leniency_fixtures(wide) {
+                if let Ok((image, _)) = PeImage::load_lenient(&f.file) {
+                    compare(&image);
+                }
+            }
+            for f in lenient_fixtures(wide) {
+                if let Ok((image, _)) = PeImage::load_lenient(&f.file) {
+                    compare(&image);
+                }
+            }
+            let width = if wide { 8 } else { 4 };
+            for delay in [false, true] {
+                let (mut data, iat) = if delay {
+                    bulk_delay_import_section(RDATA_RVA, 1, 3, width)
+                } else {
+                    bulk_import_section(RDATA_RVA, 1, 3, width, |_, _| 0)
+                };
+                let lookup = RDATA_RVA + if delay { 64 } else { 40 };
+                let hint = RDATA_RVA + data.len() as u32;
+                data.extend([0, 0]);
+                data.extend(std::iter::repeat_n(b'a', 4097));
+                data.push(0);
+                // Ordinal, exactly 4096 bytes, 4097 bytes, empty, bad thunk.
+                for name in [
+                    if wide { 1u64 << 63 | 1 } else { 0x8000_0001u64 },
+                    hint as u64,
+                    hint as u64 + 1,
+                    hint as u64 + 4097,
+                    TEXT_RVA as u64, // In-image address without a readable section.
+                    u32::MAX as u64,
+                ] {
+                    let mut bytes = data.clone();
+                    for slot in 0..3 {
+                        let at = (lookup - RDATA_RVA + slot * width) as usize;
+                        bytes[at..at + width as usize]
+                            .copy_from_slice(&name.to_le_bytes()[..width as usize]);
+                    }
+                    let fixture = if wide { Fixture::x64() } else { Fixture::x86() };
+                    let file = fixture
+                        .section(Section::rdata(bytes))
+                        .directory(
+                            if delay {
+                                DIRECTORY_DELAY_IMPORT
+                            } else {
+                                DIRECTORY_IMPORT
+                            },
+                            RDATA_RVA,
+                            1,
+                        )
+                        .directory(DIRECTORY_IAT, iat, 4 * width)
+                        .build();
+                    compare(&PeImage::load(&file).unwrap());
+                    // Cuts through descriptors, lookup tables, and names. Lenient
+                    // mapping serves the missing tail as zero fill.
+                    for keep in [0x410, 0x430, file.len() - 4096, file.len() - 2] {
+                        if let Ok((image, _)) = PeImage::load_lenient(&file[..keep]) {
+                            compare(&image);
+                        }
+                    }
+                }
+            }
+            // Names, aliases, duplicate rows, invalid indices, malformed UTF-8,
+            // overlong strings and forwarder failures, including unused ones.
+            for name in [
+                "Wow64Transition",
+                "other",
+                "x.dll.#65536",
+                "x.dll.",
+                "nodot",
+            ] {
+                let file = aliased_exports(
+                    wide,
+                    &[Exported::Rva(TEXT_RVA), Exported::Forward(name)],
+                    &[
+                        (0, "first"),
+                        (0, "Wow64Transition"),
+                        (0, "Wow64Transition"),
+                        (9, "unused"),
+                    ],
+                );
+                compare(&PeImage::load(&file).unwrap());
+            }
+            for bytes in [
+                vec![0xff, 0],
+                vec![b'a'; 4098],
+                b"Wow64Transition\0".to_vec(),
+            ] {
+                let (mut data, directory) = raw_export_section(RDATA_RVA, 1, &[TEXT_RVA], 2, "x");
+                let pointer = RDATA_RVA + data.len() as u32;
+                let names_at = u32::from_le_bytes(data[32..36].try_into().unwrap());
+                write32(&mut data, (names_at - RDATA_RVA) as usize, pointer);
+                data.extend(bytes);
+                let fixture = if wide { Fixture::x64() } else { Fixture::x86() };
+                let file = fixture
+                    .section(Section::rdata(data))
+                    .directory(DIRECTORY_EXPORT, directory.0, directory.1)
+                    .build();
+                compare(&PeImage::load(&file).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn interval_allocation_follows_admission() {
+        let (data, _) = bulk_import_section(RDATA_RVA, 1, 1000, 4, |_, _| 0);
+        let file = Fixture::x86()
+            .section(Section::rdata(data))
+            .directory(DIRECTORY_IMPORT, RDATA_RVA, 40)
+            .build();
+        let image = PeImage::load(&file).unwrap();
+        let mut seen = 0;
+        let before = INTERVAL_ALLOCATIONS.with(std::cell::Cell::get);
+        let refused = iat_intervals_with(&image, &crate::cancel::Checkpoint::never(), |bytes| {
+            seen = bytes;
+            false
+        })
+        .unwrap();
+        assert_eq!(seen, iat_bytes(1000));
+        assert!(refused.is_none());
+        assert_eq!(INTERVAL_ALLOCATIONS.with(std::cell::Cell::get), before);
+        let admitted = iat_intervals_with(&image, &crate::cancel::Checkpoint::never(), |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.len(), 1000);
+        assert_eq!(INTERVAL_ALLOCATIONS.with(std::cell::Cell::get), before + 1);
     }
 }
