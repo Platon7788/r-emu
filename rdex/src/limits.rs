@@ -1591,13 +1591,18 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // 1 MiB, where a halved weight of that kind shows.
 
 /// What x86 discovery holds without counting it, because it does not grow
-/// with the input (task X86-RECALL C1c part 3, C1d): 34 MiB, the sum of
-/// what can be live at once:
+/// with the input (task X86-RECALL C1c part 3, C1d, C1e2): 4 MiB, the sum
+/// of what can be live at once, about 2.37 MiB, and a stated slack:
 /// - the export address table used to validate the IAT read: at most
-///   65,536 entries, and one read buffer beside it: under 512 KiB;
+///   65,536 entries of 4 B, and its read buffer beside it while it is
+///   converted (the buffer's own last growth, 128 KiB beside 256 KiB, is
+///   less): 512 KiB and two blocks' slack (4,160 B each);
+/// - the count-only import walk's one string page, reused for every name
+///   (C1e2): 4 KiB and a block's slack;
 /// - the targets of one FuncInfo handed to a walk step, a list of exactly
 ///   its records, at most MAX_CXX_EH_STATES + MAX_CXX_EH_HANDLERS_TOTAL
-///   rows of 4 B: 512 KiB (one EH4 table's: under 1 KiB). The records
+///   rows of 4 B: 512 KiB and a block's slack (one EH4 table's: under
+///   1 KiB). The records
 ///   themselves are admitted before they are read (C1d), from the
 ///   header's counts, each held to its ceiling;
 /// - the chain arena's last chunk beyond its rows and the first chunk's
@@ -1608,10 +1613,15 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 ///   node weight counts by element (C1d): at most 64 lists live at once,
 ///   4,160 bytes each: 260 KiB;
 ///
-/// rounded up, retaining the prior allowance. The IAT intervals and sorting
-/// scratch are now counted. `tests/x86_counted_bytes.rs` holds the counted
-/// bytes plus this to what a counting allocator sees.
-pub(crate) const X86_UNCOUNTED_BYTES: u64 = 34 << 20;
+/// rounded up to a whole MiB (3 MiB), and 1 MiB of slack: the walk stack's
+/// and the small tables' terms are stated sizes, not derived per block,
+/// and the count-only walk's other loader legs read fixed-size structures
+/// they do not list; 1 MiB is also the allowance at which the synthetic
+/// inputs of `tests/x86_counted_bytes.rs` show a halved weight. Until C1e2
+/// this was 34 MiB, about 31 MiB above its terms once the IAT intervals
+/// were counted. That test holds the counted bytes plus this to what a
+/// counting allocator sees; `function_map/x86.rs` asserts the sum.
+pub(crate) const X86_UNCOUNTED_BYTES: u64 = 4 << 20;
 
 /// Per-image decoder visits, including auxiliary calls and round memo hits.
 /// `measured:` 2026-10-27 at commit 02b55dd2, over all 138 development x86

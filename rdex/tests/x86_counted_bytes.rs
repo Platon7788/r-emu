@@ -58,15 +58,18 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
+use rdex::ParsedImage;
 use rdex::function_map::{FunctionMap, x86_counted_bytes_probe};
 use rdex::pe_image::PeImage;
+use rdex::pe_imports::PeImport;
 
 /// What x86 discovery holds without counting it, as `rdex/src/limits.rs`
 /// states it (`X86_UNCOUNTED_BYTES`): the bounded export address read,
+/// the count-only import walk's string page,
 /// the targets of one FuncInfo handed to a walk step,
 /// the chain arena's slack, the walk stack kept between walks, hash tables
 /// under 32 buckets and vectors under their first growth.
-const UNCOUNTED: u64 = 34 << 20;
+const UNCOUNTED: u64 = 4 << 20;
 
 /// Live heap bytes, and their peak since the last reset.
 static LIVE: AtomicU64 = AtomicU64::new(0);
@@ -200,7 +203,7 @@ fn alone() -> std::sync::MutexGuard<'static, ()> {
 /// Build `bytes`' map under the probe (the caller holds [`alone`]); the
 /// boundaries seen, the most live bytes over the counted ones, the most
 /// peak over the counted peak, and the counted peak.
-fn measure(bytes: &[u8]) -> (u64, i64, i64, u64) {
+fn measure(bytes: &[u8], build: fn(&PeImage) -> FunctionMap) -> (u64, i64, i64, u64) {
     let image = PeImage::load(bytes).expect("an in-tree, synthetic or system PE32");
     STARTED.store(false, Ordering::Relaxed);
     BOUNDARIES.store(0, Ordering::Relaxed);
@@ -210,7 +213,7 @@ fn measure(bytes: &[u8]) -> (u64, i64, i64, u64) {
     LIVE_PEAK.store(0, Ordering::Relaxed);
     NODE_MARGIN_SHORT.store(i64::MIN, Ordering::Relaxed);
     x86_counted_bytes_probe(Some(probe));
-    let map = FunctionMap::of(&image, None);
+    let map = build(&image);
     x86_counted_bytes_probe(None);
     FUNCTIONS.store(map.functions().len() as u64, Ordering::Relaxed);
     drop(map);
@@ -250,7 +253,17 @@ const KINDS: [&str; 10] = [
 /// beyond `allowed` bytes held uncounted; the counts by kind at the last
 /// boundary.
 fn check(name: &str, bytes: &[u8], allowed: u64) -> [u64; 10] {
-    let (boundaries, live_over, peak_over, counted) = measure(bytes);
+    check_built(name, bytes, allowed, |image| FunctionMap::of(image, None))
+}
+
+/// [`check`], the map built by `build`.
+fn check_built(
+    name: &str,
+    bytes: &[u8],
+    allowed: u64,
+    build: fn(&PeImage) -> FunctionMap,
+) -> [u64; 10] {
+    let (boundaries, live_over, peak_over, counted) = measure(bytes, build);
     let kinds: [u64; 10] = std::array::from_fn(|k| LAST_KINDS[k].load(Ordering::Relaxed));
     println!(
         "{name}: {boundaries} boundaries, {} functions, counted peak {counted}, live peak {}, live over counted {live_over}, peak over counted peak {peak_over}, uncounted allowance {allowed}; at the last boundary live {} and by kind {kinds:?}",
@@ -732,7 +745,22 @@ fn a_million_long_named_imports_hold_only_intervals() {
     .directory(DIRECTORY_IAT, iat, (SLOTS + 1) * 4)
     .directory(DIRECTORY_BASERELOC, end, 12)
     .build();
-    check("synthetic:long-named-iat", &bytes, SYNTHETIC_UNCOUNTED);
+    // C1e2: the map's own import table is handed in empty. Read by the
+    // public import reader, it would hold a 4,096-byte name per slot and a
+    // `__imp_` data name per slot, about 9 GB of process peak, outside the
+    // probe's boundaries. x86 discovery reads the IAT from the image itself
+    // (R4, `loader_written`), so what is measured here is unchanged.
+    check_built(
+        "synthetic:long-named-iat",
+        &bytes,
+        SYNTHETIC_UNCOUNTED,
+        |image| {
+            FunctionMap::of_parsed(
+                &ParsedImage::new(image).with_imports(Vec::<PeImport>::new(), Vec::new()),
+                None,
+            )
+        },
+    );
     let dispatch = LAST_KINDS[5].load(Ordering::Relaxed);
     assert!(
         dispatch >= u64::from(SLOTS) * 8,

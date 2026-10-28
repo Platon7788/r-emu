@@ -846,11 +846,13 @@ fn walk_exports_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
     // into a page the source does not hold is an error naming it. `None`
     // when the string reaches `SizeOfImage` without a NUL: the caller
     // decides whether that is a dropped name (`PE1013`) or a refusal.
-    let read_name_bytes = |what: &str, rva: u32| -> Walk<Option<NameBuffer>> {
-        let mut bytes = NameBuffer::new();
-        let filled = match name_bytes(source, rva, size_of_image, &mut bytes) {
+    // Into `bytes`, emptied first (C1e2: the count-only walk reuses one
+    // buffer); false when unterminated.
+    let read_name_into = |what: &str, rva: u32, bytes: &mut NameBuffer| -> Walk<bool> {
+        bytes.clear();
+        let filled = match name_bytes(source, rva, size_of_image, bytes) {
             NameBytes::Terminated { zero_filled } => zero_filled,
-            NameBytes::Unterminated => return Ok(None),
+            NameBytes::Unterminated => return Ok(false),
             NameBytes::TooLong => {
                 return Err(PeExportsError::NameTooLong {
                     image: who.to_string(),
@@ -873,7 +875,7 @@ fn walk_exports_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
                     .saturating_add(1),
             );
         }
-        std::str::from_utf8(&bytes)
+        std::str::from_utf8(bytes)
             .map(|_| ())
             .map_err(|error| PeExportsError::NameNotUtf8 {
                 image: who.to_string(),
@@ -881,7 +883,11 @@ fn walk_exports_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
                 rva,
                 reason: error.to_string(),
             })?;
-        Ok(Some(bytes))
+        Ok(true)
+    };
+    let read_name_bytes = |what: &str, rva: u32| -> Walk<Option<NameBuffer>> {
+        let mut bytes = NameBuffer::new();
+        Ok(read_name_into(what, rva, &mut bytes)?.then_some(bytes))
     };
 
     let read_name = |what: &str, rva: u32| -> Walk<Option<String>> {
@@ -964,6 +970,9 @@ fn walk_exports_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
     };
 
     if COUNT {
+        // One name buffer for every name and forwarder this walk reads
+        // (C1e2), not a zeroed one per string.
+        let mut name = NameBuffer::new();
         // Validate whole declared tables before following any names, just as
         // the full read does. Neither a declared count nor a name is reserved.
         let validate = |what: &str, rva: u32, count: u32, width: u32| -> Walk<()> {
@@ -1023,15 +1032,15 @@ fn walk_exports_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
                 continue;
             }
             let ordinal = ordinal_base + index as u16;
-            let Some(forward) = read_name_bytes("the forwarder string", address)? else {
+            if !read_name_into("the forwarder string", address, &mut name)? {
                 return Err(PeExportsError::ForwarderUnterminated {
                     image: who.to_string(),
                     ordinal,
                     rva: address,
                     size_of_image,
                 });
-            };
-            let forward = forward.as_str();
+            }
+            let forward = name.as_str();
             let Some((_, symbol)) = forward.rsplit_once('.') else {
                 return Err(PeExportsError::ForwarderWithoutDot {
                     image: who.to_string(),
@@ -1089,7 +1098,7 @@ fn walk_exports_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
             if pointer >= size_of_image {
                 continue;
             }
-            if let Some(name) = read_name_bytes("export name", pointer)?
+            if read_name_into("export name", pointer, &mut name)?
                 && name.as_str() == "Wow64Transition"
                 && index < addresses.len()
             {
@@ -1385,6 +1394,9 @@ impl NameBuffer {
             bytes: [0; MAX_EXPORT_NAME_LENGTH + 1],
             length: 0,
         }
+    }
+    fn clear(&mut self) {
+        self.length = 0;
     }
     fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.bytes[self.length..][..bytes.len()].copy_from_slice(bytes);

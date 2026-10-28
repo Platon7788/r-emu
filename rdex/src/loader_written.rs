@@ -290,15 +290,35 @@ pub(crate) fn iat_intervals_with(
     if !admit(iat_bytes(count)) {
         return Ok(None);
     }
-    #[cfg(test)]
-    INTERVAL_ALLOCATIONS.with(|n| n.set(n.get() + 1));
-    let mut out = Vec::with_capacity(count);
+    let mut out = interval_rows(count);
+    // The fill walk is the count walk over the same image; were it ever to
+    // visit more slots, they are not pushed past the admitted capacity, and
+    // any difference refuses the read.
+    let mut filled = 0usize;
     walk_ranges::<true>(image, checkpoint, &mut |kind, rva, len| {
         if is_iat(kind) {
-            out.push((rva, rva.saturating_add(len)));
+            filled += 1;
+            if out.len() < count {
+                out.push((rva, rva.saturating_add(len)));
+            }
         }
     })?;
+    debug_assert_eq!(filled, count, "the fill walk visited the counted slots");
+    if filled != count {
+        return Err(anyhow!(
+            "the IAT fill walk visited {filled} slots where the count walk visited {count}"
+        ));
+    }
     Ok(Some(out))
+}
+
+/// The interval vector for `count` admitted rows (C1e2): its allocation and
+/// the test's marker of it in one place, so a test that watches the marker
+/// from inside the admission sees an allocation made before it.
+fn interval_rows(count: usize) -> Vec<(u32, u32)> {
+    #[cfg(test)]
+    INTERVAL_ALLOCATIONS.with(|n| n.set(n.get() + 1));
+    Vec::with_capacity(count)
 }
 
 pub(crate) fn iat_bytes(rows: usize) -> u64 {
@@ -752,7 +772,15 @@ mod interval_tests {
     use super::*;
     use crate::parsed_image::pe_fixture::*;
 
-    fn compare(image: &PeImage) {
+    /// The tracked PEs that load, at least: the count on 2026-10-28.
+    const IN_TREE_PES: usize = 104;
+    /// The reader-edge fixtures that load and that do not, then the
+    /// truncation cuts that load and that do not.
+    const EDGE_LOADS: (usize, usize, usize, usize) = (66, 0, 96, 0);
+
+    /// Compare the full and count-only walks over `image`: the number of
+    /// `Wow64Transition` rows when both read it, None when both refuse.
+    fn compare(image: &PeImage) -> Option<usize> {
         let full = loader_written_ranges(image);
         let mut compact = Vec::new();
         let counted = walk_ranges::<true>(
@@ -778,64 +806,91 @@ mod interval_tests {
                         .unwrap(),
                     expected
                 );
+                Some(
+                    full.iter()
+                        .filter(|r| r.kind == LoaderWrittenKind::Wow64Transition)
+                        .count(),
+                )
             }
-            (Err(_), Err(_)) => {}
+            (Err(_), Err(_)) => None,
             (full, counted) => panic!("different loader verdicts: {full:?}, {counted:?}"),
         }
     }
 
     #[test]
     fn count_only_equals_full_on_every_in_tree_pe() {
-        fn visit(path: &std::path::Path, count: &mut usize) {
-            use std::io::Read;
-            for entry in std::fs::read_dir(path).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.path();
-                if entry.file_type().unwrap().is_symlink() {
-                    continue;
-                }
-                if path.is_dir() {
-                    if !matches!(
-                        path.file_name().and_then(|s| s.to_str()),
-                        Some(".git" | "target" | ".superpowers")
-                    ) {
-                        visit(&path, count);
-                    }
-                    continue;
-                }
-                let mut file = std::fs::File::open(&path).unwrap();
-                let mut magic = [0; 2];
-                if file.read(&mut magic).unwrap() != 2 || magic != *b"MZ" {
-                    continue;
-                }
-                let bytes = std::fs::read(&path).unwrap();
-                if let Ok((image, _)) = PeImage::load_lenient(&bytes) {
-                    compare(&image);
-                    *count += 1;
-                }
-            }
-        }
+        use std::io::Read;
+        // C1e2: the tracked files only, as git lists them, so a copy or a
+        // scratch directory in the checkout is never read; a file that
+        // cannot be opened or read (held by another process, say) is
+        // counted and named, not a panic.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
-            .unwrap();
+            .expect("the workspace root");
+        let listed = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "-z"])
+            .output()
+            .expect("git lists the tracked files");
+        assert!(listed.status.success(), "git ls-files: {listed:?}");
         let mut count = 0;
-        visit(root, &mut count);
-        assert!(count >= 7, "only {count} in-tree PEs compared");
-        println!("{count} in-tree PEs: equal intervals and failure verdicts");
+        let mut unread = Vec::new();
+        for name in listed.stdout.split(|&byte| byte == 0) {
+            if name.is_empty() {
+                continue;
+            }
+            let path = root.join(String::from_utf8_lossy(name).as_ref());
+            let mut magic = [0; 2];
+            let opened = std::fs::File::open(&path).and_then(|mut file| file.read(&mut magic));
+            match opened {
+                Ok(2) if magic == *b"MZ" => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    unread.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
+            }
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    unread.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            if let Ok((image, _)) = PeImage::load_lenient(&bytes) {
+                compare(&image);
+                count += 1;
+            }
+        }
+        println!(
+            "{count} tracked PEs: equal intervals and failure verdicts; {} unread: {unread:?}",
+            unread.len()
+        );
+        assert!(count >= IN_TREE_PES, "only {count} tracked PEs compared");
     }
 
     #[test]
     fn count_only_equals_full_on_reader_edges() {
+        // C1e2: what loads is compared and what does not is counted, each
+        // count held to what these fixtures give, so a fixture that stops
+        // loading cannot drop out unseen.
+        let (mut fixtures, mut fixtures_unloaded) = (0, 0);
+        let (mut cuts, mut cuts_unloaded) = (0, 0);
+        let load = |file: &[u8], loaded: &mut usize, unloaded: &mut usize| {
+            if let Ok((image, _)) = PeImage::load_lenient(file) {
+                compare(&image);
+                *loaded += 1;
+            } else {
+                *unloaded += 1;
+            }
+        };
         for wide in [false, true] {
             for f in leniency_fixtures(wide) {
-                if let Ok((image, _)) = PeImage::load_lenient(&f.file) {
-                    compare(&image);
-                }
+                load(&f.file, &mut fixtures, &mut fixtures_unloaded);
             }
             for f in lenient_fixtures(wide) {
-                if let Ok((image, _)) = PeImage::load_lenient(&f.file) {
-                    compare(&image);
-                }
+                load(&f.file, &mut fixtures, &mut fixtures_unloaded);
             }
             let width = if wide { 8 } else { 4 };
             for delay in [false, true] {
@@ -882,20 +937,26 @@ mod interval_tests {
                     // Cuts through descriptors, lookup tables, and names. Lenient
                     // mapping serves the missing tail as zero fill.
                     for keep in [0x410, 0x430, file.len() - 4096, file.len() - 2] {
-                        if let Ok((image, _)) = PeImage::load_lenient(&file[..keep]) {
-                            compare(&image);
-                        }
+                        load(&file[..keep], &mut cuts, &mut cuts_unloaded);
                     }
                 }
             }
             // Names, aliases, duplicate rows, invalid indices, malformed UTF-8,
             // overlong strings and forwarder failures, including unused ones.
-            for name in [
-                "Wow64Transition",
-                "other",
-                "x.dll.#65536",
-                "x.dll.",
-                "nodot",
+            // A PE32 image's export named `Wow64Transition` is one row per
+            // address index however many names name it; the loader reads no
+            // PE32+ export directory. Every forwarder but the valid one
+            // refuses a PE32 read (`None`), though no name uses it, and so
+            // does a name that is not UTF-8 or is too long.
+            let wow64 = Some(usize::from(!wide));
+            let refused = wide.then_some(0);
+            for (name, rows) in [
+                ("x.dll.Sym", wow64),
+                ("Wow64Transition", refused),
+                ("other", refused),
+                ("x.dll.#65536", refused),
+                ("x.dll.", refused),
+                ("nodot", refused),
             ] {
                 let file = aliased_exports(
                     wide,
@@ -907,12 +968,12 @@ mod interval_tests {
                         (9, "unused"),
                     ],
                 );
-                compare(&PeImage::load(&file).unwrap());
+                assert_eq!(compare(&PeImage::load(&file).unwrap()), rows, "{name}");
             }
-            for bytes in [
-                vec![0xff, 0],
-                vec![b'a'; 4098],
-                b"Wow64Transition\0".to_vec(),
+            for (bytes, rows) in [
+                (vec![0xff, 0], refused),
+                (vec![b'a'; 4098], refused),
+                (b"Wow64Transition\0".to_vec(), wow64),
             ] {
                 let (mut data, directory) = raw_export_section(RDATA_RVA, 1, &[TEXT_RVA], 2, "x");
                 let pointer = RDATA_RVA + data.len() as u32;
@@ -924,9 +985,17 @@ mod interval_tests {
                     .section(Section::rdata(data))
                     .directory(DIRECTORY_EXPORT, directory.0, directory.1)
                     .build();
-                compare(&PeImage::load(&file).unwrap());
+                assert_eq!(compare(&PeImage::load(&file).unwrap()), rows);
             }
         }
+        println!(
+            "fixtures {fixtures} loaded, {fixtures_unloaded} not; truncation cuts {cuts} loaded, {cuts_unloaded} not"
+        );
+        assert_eq!(
+            (fixtures, fixtures_unloaded, cuts, cuts_unloaded),
+            EDGE_LOADS,
+            "fixtures loaded and not, truncation cuts loaded and not"
+        );
     }
 
     #[test]
@@ -937,20 +1006,36 @@ mod interval_tests {
             .directory(DIRECTORY_IMPORT, RDATA_RVA, 40)
             .build();
         let image = PeImage::load(&file).unwrap();
+        let allocations = || INTERVAL_ALLOCATIONS.with(std::cell::Cell::get);
         let mut seen = 0;
-        let before = INTERVAL_ALLOCATIONS.with(std::cell::Cell::get);
+        let before = allocations();
+        // C1e2: the admission itself sees no allocation yet, refused or
+        // accepted: the marker sits in the allocating helper.
         let refused = iat_intervals_with(&image, &crate::cancel::Checkpoint::never(), |bytes| {
             seen = bytes;
+            assert_eq!(
+                allocations(),
+                before,
+                "allocated before a refused admission"
+            );
             false
         })
         .unwrap();
         assert_eq!(seen, iat_bytes(1000));
         assert!(refused.is_none());
-        assert_eq!(INTERVAL_ALLOCATIONS.with(std::cell::Cell::get), before);
-        let admitted = iat_intervals_with(&image, &crate::cancel::Checkpoint::never(), |_| true)
-            .unwrap()
-            .unwrap();
+        assert_eq!(allocations(), before);
+        let admitted = iat_intervals_with(&image, &crate::cancel::Checkpoint::never(), |_| {
+            assert_eq!(
+                allocations(),
+                before,
+                "allocated before an accepted admission"
+            );
+            true
+        })
+        .unwrap()
+        .unwrap();
         assert_eq!(admitted.len(), 1000);
-        assert_eq!(INTERVAL_ALLOCATIONS.with(std::cell::Cell::get), before + 1);
+        assert_eq!(admitted.capacity(), 1000, "made at the admitted count");
+        assert_eq!(allocations(), before + 1);
     }
 }

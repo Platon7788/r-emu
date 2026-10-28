@@ -600,15 +600,19 @@ fn walk_room(
     true
 }
 
-// C1c part 3, C1d: the memory statement's constant term covers what it
-// lists, at the instant they overlap: the export address table and its
-// read buffer (at most 65,536 u32s each), the targets of one FuncInfo handed to a walk step,
+// C1c part 3, C1d, C1e2: the memory statement's constant term covers what
+// it lists, at the instant they overlap: the export address table and its
+// read buffer (at most 65,536 u32s each, two blocks), the count-only import
+// walk's string page, the targets of one FuncInfo handed to a walk step,
 // the chain arena's slack, the walk stack kept, the small tables, and (C1d
 // part 2) the block slack of a node's lists, which its weight counts by
 // element: at most 64 lists live at once (45 kept, the rest a phase's).
 const _: () = assert!(
     crate::limits::X86_UNCOUNTED_BYTES
         >= (512 << 10)
+            + 2 * LARGE_BLOCK_SLACK
+            + (4 << 10)
+            + LARGE_BLOCK_SLACK
             + (crate::limits::MAX_CXX_EH_STATES as u64 + crate::limits::MAX_CXX_EH_HANDLERS_TOTAL)
                 * 4
             + LARGE_BLOCK_SLACK

@@ -890,6 +890,10 @@ struct Reader<'a, S: ?Sized, const COUNT: bool = false> {
     zero_filled: std::cell::RefCell<Vec<ZeroFilledRead>>,
     /// The last piece the source lent as held bytes, and its RVA.
     view: std::cell::Cell<Option<(u32, &'a [u8])>>,
+    /// The count-only walk's one string page, reused by every string it
+    /// reads (C1e2): a full walk keeps its page on the stack, and this
+    /// stays empty.
+    scratch: std::cell::RefCell<Vec<u8>>,
 }
 
 impl<'a, S: ModuleSource + ?Sized, const COUNT: bool> Reader<'a, S, COUNT> {
@@ -900,6 +904,11 @@ impl<'a, S: ModuleSource + ?Sized, const COUNT: bool> Reader<'a, S, COUNT> {
             size_of_image: source.size_of_image(),
             zero_filled: std::cell::RefCell::new(Vec::new()),
             view: std::cell::Cell::new(None),
+            scratch: std::cell::RefCell::new(if COUNT {
+                vec![0; STRING_CHUNK as usize]
+            } else {
+                Vec::new()
+            }),
         }
     }
 
@@ -983,6 +992,7 @@ impl<'a, S: ModuleSource + ?Sized, const COUNT: bool> Reader<'a, S, COUNT> {
         let mut length = 0;
         let mut at = rva;
         let mut first = true;
+        let mut reused = self.scratch.borrow_mut();
         loop {
             if at >= self.size_of_image {
                 return Err(PeImportsError::StringUnterminated {
@@ -998,7 +1008,13 @@ impl<'a, S: ModuleSource + ?Sized, const COUNT: bool> Reader<'a, S, COUNT> {
                 chunk_end = chunk_end.min(at.saturating_add(STRING_FIRST_CHUNK));
                 first = false;
             }
-            let mut scratch = [0u8; STRING_CHUNK as usize];
+            let mut page;
+            let scratch: &mut [u8] = if COUNT {
+                &mut reused
+            } else {
+                page = [0u8; STRING_CHUNK as usize];
+                &mut page
+            };
             let chunk = &mut scratch[..(chunk_end - at) as usize];
             self.read(what, at, chunk)?;
             let nul = chunk.iter().position(|&byte| byte == 0);
