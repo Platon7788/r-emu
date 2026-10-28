@@ -1,5 +1,5 @@
---- a/x86_recall.rs
-+++ b/x86_recall_s3.rs
+--- a/rdex/examples/funcpeval/x86_recall.rs
++++ b/rdex/examples/funcpeval/x86_recall_s3.rs
 @@ -2,6 +2,9 @@
  //! Promotion, the serialized Candidate and the x64 path remain untouched.
  //! This is Rust descent over rdex's readers, not the design's Python prototype.
@@ -10,7 +10,7 @@
  #[path = "x86_cxx.rs"]
  mod cxx;
  #[path = "x86_trace.rs"]
-@@ -52,6 +55,7 @@
+@@ -52,6 +55,7 @@ pub(super) struct Variant {
      pub thunk_inheritance: bool,
      pub stop_tail: bool,
      pub reverse: bool,
@@ -18,7 +18,7 @@
      pub tail_as_owned: bool,
      pub bytes: Option<u64>,
      pub rounds: usize,
-@@ -85,6 +89,7 @@
+@@ -85,6 +89,7 @@ impl Default for Variant {
              thunk_inheritance: true,
              stop_tail: true,
              reverse: false,
@@ -26,7 +26,7 @@
              tail_as_owned: false,
              bytes: None,
              rounds: MAX_ROUNDS,
-@@ -131,6 +136,12 @@
+@@ -131,6 +136,12 @@ pub(super) fn variants() -> Vec<Variant> {
              path_strength: true,
              ..Default::default()
          },
@@ -39,25 +39,35 @@
          frozen(),
          Variant {
              name: "S2-scope",
-@@ -614,6 +625,9 @@
+@@ -614,6 +625,10 @@ pub(super) struct ResultSet {
      pub asks: u64,
      pub max_table: usize,
      pub containment_cycles: usize,
 +    pub proposals_by_source: BTreeMap<String, usize>, // s3:
 +    pub relation_rows: [usize; 3], // s3:
 +    pub jump_tables: Vec<(u32, u32, u32, usize)>, // s3:
++    pub recorded_tables: BTreeSet<u32>, // s3:
      pub support_residue: usize,
      pub unique_bytes: u64,
      pub relation_instruction_scans: u64,
-@@ -729,6 +743,7 @@
+@@ -729,6 +744,8 @@ struct Engine<'a, 'p> {
      relations: Relations,
      relation_instruction_scans: u64,
      cycle_choices: usize,
 +    s3_jump_tables: BTreeMap<u32, (u32, u32, usize)>, // s3:
++    s3_recorded_tables: BTreeSet<u32>, // s3:
      support_residue: usize,
  }
  
-@@ -923,6 +938,10 @@
+@@ -835,6 +852,7 @@ impl Engine<'_, '_> {
+     }
+ 
+     fn record_cxx_slots(&mut self, table: u32, records: &[(u32, u32)]) {
++        if !records.is_empty() { self.s3_recorded_tables.insert(table); } // s3:
+         if !self.variant.cxx_unified {
+             for &(site, target) in records {
+                 self.cxx_eh.entry(target).or_insert((table, site));
+@@ -923,6 +941,10 @@ impl Engine<'_, '_> {
                  }
              }
          }
@@ -68,7 +78,15 @@
          for table in referenced {
              if self.variant.cxx_eh {
                  if self.variant.cxx_unified {
-@@ -1536,6 +1555,9 @@
+@@ -1009,6 +1031,7 @@ impl Engine<'_, '_> {
+                 },
+             ));
+         }
++        if !result.is_empty() { self.s3_recorded_tables.insert(table); } // s3:
+         self.scope_cache.insert(table, result.clone());
+         result
+     }
+@@ -1536,6 +1559,9 @@ impl Engine<'_, '_> {
                                  self.tables.insert(table, targets.clone());
                                  targets
                              };
@@ -78,7 +96,7 @@
                              let entries = targets.len();
                              for (n, target) in targets.into_iter().enumerate() {
                                  let slot = table + 4 * n as u32;
-@@ -2557,7 +2579,28 @@
+@@ -2557,7 +2583,28 @@ pub(super) fn run(
      run_seeded(image, map, variant, poll, None)
  }
  
@@ -108,15 +126,16 @@
      image: &PeImage,
      map: &FunctionMap,
      variant: Variant,
-@@ -2686,6 +2729,7 @@
+@@ -2686,6 +2733,8 @@ fn run_seeded(
          relations: Relations::default(),
          relation_instruction_scans: 0,
          cycle_choices: 0,
 +        s3_jump_tables: BTreeMap::new(), // s3:
++        s3_recorded_tables: BTreeSet::new(), // s3:
          support_residue: 0,
      };
      if variant.cxx_unified {
-@@ -2926,7 +2970,21 @@
+@@ -2926,7 +2975,22 @@ fn run_seeded(
              );
          }
      }
@@ -135,10 +154,11 @@
 +        proposals_by_source, // s3:
 +        relation_rows, // s3:
 +        jump_tables, // s3:
++        recorded_tables: e.s3_recorded_tables.clone(), // s3:
          cxx_forwarded_refusals: e.proposals.iter().filter_map(|p| {
              e.cxx_forwarded_refusal(p).map(|origin| (e.cxx_slots[&p.site].0, p.site, origin, p.target))
          }).collect::<BTreeSet<_>>().into_iter().collect(),
-@@ -3042,6 +3100,9 @@
+@@ -3042,6 +3106,9 @@ fn run_seeded(
      })
  }
  

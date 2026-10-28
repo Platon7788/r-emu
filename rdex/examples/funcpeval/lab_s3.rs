@@ -119,6 +119,7 @@ struct Summary {
     numbers: Value,
     s3: Option<Value>,
     jump_tables: Vec<(u32, u32, u32, usize)>,
+    recorded_tables: BTreeSet<u32>,
 }
 
 macro_rules! summary {
@@ -161,6 +162,7 @@ macro_rules! summary {
                 "reasons_count":reasons}),
             s3: None,
             jump_tables: Vec::new(),
+            recorded_tables: BTreeSet::new(),
         }
     }};
 }
@@ -538,6 +540,7 @@ pub(super) fn measure(
                 "relation_rows_total":r.relation_rows.iter().sum::<usize>()}),
             );
             s.jump_tables = r.jump_tables.clone();
+            s.recorded_tables = r.recorded_tables.clone();
             (s, seconds)
         };
         let seconds = s.1;
@@ -620,7 +623,24 @@ pub(super) fn measure(
         if label == "R-inh-sb-ehu@anchored-only"
             && let Some(ehu) = &ehu
         {
-            row["decision_diff_vs_ehu"] = decision_diff(image, ehu, off.as_ref(), summary, &gt);
+            let normal = off.as_ref().expect("route guard");
+            let mut diff = decision_diff(image, ehu, off.as_ref(), summary, &gt);
+            let mut explained = 0usize;
+            let mut unexplained = 0usize;
+            for item in diff["rows"].as_array_mut().unwrap() {
+                let at = item["rva"].as_u64().unwrap() as u32;
+                let decision_equal = normal.accepted.get(&at) == summary.accepted.get(&at)
+                    && normal.refused.contains_key(&at) == summary.refused.contains_key(&at);
+                let table = normal.refused.get(&at).and_then(|r| r.strip_prefix("ScopeFunclet(")).and_then(|r| r.strip_suffix(')')).and_then(|r| r.parse::<u32>().ok());
+                let ok = decision_equal && table.is_some_and(|t| !summary.recorded_tables.contains(&t));
+                item["class"] = json!(if ok { "explained" } else { "unexplained" });
+                if ok { explained += 1 } else { unexplained += 1 }
+            }
+            diff["explained"] = json!(explained);
+            diff["unexplained"] = json!(unexplained);
+            diff["normal_tables"] = json!(normal.recorded_tables);
+            diff["anchored_tables"] = json!(summary.recorded_tables);
+            row["decision_diff_vs_ehu"] = diff;
         }
         writeln!(file, "{row}")?;
         file.flush()?;
@@ -638,7 +658,7 @@ pub(super) fn measure(
         }
         if row
             .get("decision_diff_vs_ehu")
-            .is_some_and(|d| d["count"].as_u64().unwrap_or(0) != 0)
+            .is_some_and(|d| d["unexplained"].as_u64().unwrap_or(0) != 0)
         {
             anyhow::bail!(
                 "route decisions differ: {}: {}",

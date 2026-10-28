@@ -628,6 +628,7 @@ pub(super) struct ResultSet {
     pub proposals_by_source: BTreeMap<String, usize>, // s3:
     pub relation_rows: [usize; 3], // s3:
     pub jump_tables: Vec<(u32, u32, u32, usize)>, // s3:
+    pub recorded_tables: BTreeSet<u32>, // s3:
     pub support_residue: usize,
     pub unique_bytes: u64,
     pub relation_instruction_scans: u64,
@@ -744,6 +745,7 @@ struct Engine<'a, 'p> {
     relation_instruction_scans: u64,
     cycle_choices: usize,
     s3_jump_tables: BTreeMap<u32, (u32, u32, usize)>, // s3:
+    s3_recorded_tables: BTreeSet<u32>, // s3:
     support_residue: usize,
 }
 
@@ -850,6 +852,7 @@ impl Engine<'_, '_> {
     }
 
     fn record_cxx_slots(&mut self, table: u32, records: &[(u32, u32)]) {
+        if !records.is_empty() { self.s3_recorded_tables.insert(table); } // s3:
         if !self.variant.cxx_unified {
             for &(site, target) in records {
                 self.cxx_eh.entry(target).or_insert((table, site));
@@ -1028,6 +1031,7 @@ impl Engine<'_, '_> {
                 },
             ));
         }
+        if !result.is_empty() { self.s3_recorded_tables.insert(table); } // s3:
         self.scope_cache.insert(table, result.clone());
         result
     }
@@ -2730,6 +2734,7 @@ fn run_seeded_inner( // s3:
         relation_instruction_scans: 0,
         cycle_choices: 0,
         s3_jump_tables: BTreeMap::new(), // s3:
+        s3_recorded_tables: BTreeSet::new(), // s3:
         support_residue: 0,
     };
     if variant.cxx_unified {
@@ -2985,6 +2990,7 @@ fn run_seeded_inner( // s3:
         proposals_by_source, // s3:
         relation_rows, // s3:
         jump_tables, // s3:
+        recorded_tables: e.s3_recorded_tables.clone(), // s3:
         cxx_forwarded_refusals: e.proposals.iter().filter_map(|p| {
             e.cxx_forwarded_refusal(p).map(|origin| (e.cxx_slots[&p.site].0, p.site, origin, p.target))
         }).collect::<BTreeSet<_>>().into_iter().collect(),
