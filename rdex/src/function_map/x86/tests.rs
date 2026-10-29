@@ -6010,3 +6010,12 @@ fn s3_source_cut_excludes_proposals_after_the_retained_support_phase() {
         vec![Evidence::CodeImmediate { site: 0x1101 }]
     );
 }
+#[test]
+fn r9_branch_only_journal_charges_only_target_addresses() {
+    let work = Work::new();
+    let mut events = R9Events::default();
+    for at in 0..100 {
+        assert!(events.push(R9Event::Target(at), &work, 0, 0));
+    }
+    assert!(events.bytes() <= exact_block(128, std::mem::size_of::<u32>()));
+}

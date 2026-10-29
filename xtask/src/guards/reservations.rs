@@ -391,9 +391,9 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "function_map/x86.rs",
-        "capacity - self.events.len()",
-        1,
-        "per-walk R9 target/violation events doubled from actual visited paths, bounded by instruction visits; old and new blocks are admitted under Held::Walk before allocation",
+        "capacity - len",
+        2,
+        "the separate per-walk R9 target and violation journals double from actual visited paths, bounded by instruction visits; both retained blocks and the old growing block are admitted under Held::Walk before either reservation",
     ),
     (
         "function_map/x86.rs",

@@ -263,47 +263,85 @@ enum R9Event {
 }
 #[derive(Default)]
 struct R9Events {
-    events: Vec<R9Event>,
+    targets: Vec<u32>,
+    violations: Vec<(u32, usize, usize)>,
 }
 impl R9Events {
     fn bytes(&self) -> u64 {
-        exact_block(self.events.capacity(), std::mem::size_of::<R9Event>())
+        exact_block(self.targets.capacity(), std::mem::size_of::<u32>())
+            + exact_block(
+                self.violations.capacity(),
+                std::mem::size_of::<(u32, usize, usize)>(),
+            )
     }
     fn push(&mut self, event: R9Event, work: &Work, pending: usize, geometry: usize) -> bool {
-        if self.events.len() == self.events.capacity() {
-            let capacity = grown(self.events.len(), self.events.capacity());
-            let bytes = walk_bytes(pending, geometry)
-                + exact_block(capacity, std::mem::size_of::<R9Event>());
-            if !work.grow(Held::Walk, bytes + self.bytes(), bytes) {
+        let (len, old, unit) = match event {
+            R9Event::Target(_) => (
+                self.targets.len(),
+                self.targets.capacity(),
+                std::mem::size_of::<u32>(),
+            ),
+            R9Event::Violation { .. } => (
+                self.violations.len(),
+                self.violations.capacity(),
+                std::mem::size_of::<(u32, usize, usize)>(),
+            ),
+        };
+        if len == old {
+            let capacity = grown(len, old);
+            let bytes = walk_bytes(pending, geometry) + self.bytes() - exact_block(old, unit)
+                + exact_block(capacity, unit);
+            if !work.grow(Held::Walk, bytes + exact_block(old, unit), bytes) {
                 return false;
             }
-            self.events.reserve_exact(capacity - self.events.len());
+            match event {
+                R9Event::Target(_) => self.targets.reserve_exact(capacity - len),
+                R9Event::Violation { .. } => self.violations.reserve_exact(capacity - len),
+            }
         }
-        self.events.push(event);
+        match event {
+            R9Event::Target(at) => self.targets.push(at),
+            R9Event::Violation { at, begin, end } => self.violations.push((at, begin, end)),
+        }
         true
     }
     fn finish(&mut self, proposals: &mut [Proposal], stride: &mut Stride<'_, '_>) -> bool {
-        self.events.sort_unstable_by_key(|event| match event {
-            R9Event::Target(at) => (*at, false),
-            R9Event::Violation { at, .. } => (*at, true),
-        });
+        // No boundary lookup is consumed without a violation. Keep the same
+        // cancellation work even when no sorting or proposal edits are needed.
+        if self.violations.is_empty() {
+            for _ in &self.targets {
+                if stride.tick() {
+                    return false;
+                }
+            }
+            return true;
+        }
+        self.targets.sort_unstable();
+        self.violations.sort_unstable_by_key(|&(at, _, _)| at);
         let mut boundary = 0;
-        for event in &self.events {
+        let mut targets = self.targets.iter().peekable();
+        for &(at, begin, end) in &self.violations {
+            while targets.peek().is_some_and(|&&target| target <= at) {
+                if stride.tick() {
+                    return false;
+                }
+                boundary = *targets.next().unwrap();
+            }
             if stride.tick() {
                 return false;
             }
-            match *event {
-                R9Event::Target(at) => boundary = at,
-                R9Event::Violation { begin, end, .. } => {
-                    for p in &mut proposals[begin..end] {
-                        if stride.tick() {
-                            return false;
-                        }
-                        if p.site >= boundary {
-                            p.status |= PROPOSAL_INVALID;
-                        }
-                    }
+            for p in &mut proposals[begin..end] {
+                if stride.tick() {
+                    return false;
                 }
+                if p.site >= boundary {
+                    p.status |= PROPOSAL_INVALID;
+                }
+            }
+        }
+        for _ in targets {
+            if stride.tick() {
+                return false;
             }
         }
         true
@@ -3452,13 +3490,10 @@ impl<'a> Engine<'a, '_, '_> {
         // flags exactly as the previous BTreeMap did, in the same RVA order.
         if self.profile.enabled {
             self.profile.walk_work[0] += 1;
-            self.profile.walk_work[1] += u64::from(!r9.events.is_empty());
-            self.profile.walk_work[2] += r9.events.len() as u64;
-            self.profile.walk_work[3] += r9
-                .events
-                .iter()
-                .filter(|e| matches!(e, R9Event::Violation { .. }))
-                .count() as u64;
+            self.profile.walk_work[1] +=
+                u64::from(!r9.targets.is_empty() || !r9.violations.is_empty());
+            self.profile.walk_work[2] += (r9.targets.len() + r9.violations.len()) as u64;
+            self.profile.walk_work[3] += r9.violations.len() as u64;
         }
         let clock = self.profile.clock();
         body.cut |= !r9.finish(&mut self.proposals, &mut self.stride);
