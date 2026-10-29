@@ -1,11 +1,12 @@
 //! Append-only proposal adjacency. A proposal is published only after its walk
-//! has finalized its cut flag. No existing proposal is subsequently modified.
+//! has finalized its cut and invalid flags. No existing proposal is subsequently modified.
 use super::*;
 
 /// What one node keeps here in every phase (C1b part 2, C1d part 2; the
 /// rules are in `x86.rs`): its outgoing and incoming list headers and, once
 /// a list holds anything, its block of at least 4 ids (its further ids are
-/// the proposals' `SUPPORT_EDGE_BYTES`); its evidence, rejected, dirty and
+/// the proposals' `SUPPORT_EDGE_BYTES`); its first rejected proposal and reason;
+/// its evidence, root, invalid-target, dirty and
 /// call-input bits; its proposer and demotion address; its dirty id; and
 /// per reach pass its input and reached bits and its marked, dirty and
 /// queued entries (u32 since C1c lever 4).
@@ -13,7 +14,8 @@ pub(super) const NODE_BYTES: u64 = 2
     * (vec_kept(std::mem::size_of::<Vec<u32>>()) + heap_block(4 * std::mem::size_of::<u32>()))
     + vec_kept(std::mem::size_of::<Vec<u32>>())
     + heap_block(4 * std::mem::size_of::<u32>())
-    + 6 * vec_kept(1)
+    + 5 * vec_kept(1)
+    + vec_kept(std::mem::size_of::<Rejected>())
     + vec_kept(std::mem::size_of::<Option<Reason>>())
     + 3 * vec_kept(4)
     + 2 * (2 * vec_kept(1) + 3 * vec_kept(4));
@@ -38,6 +40,20 @@ pub(super) const APPLY_BYTES: u64 = {
     }
 };
 
+#[derive(Clone, Copy)]
+pub(super) struct Rejected {
+    proposal: usize,
+    reason: Option<Reason>,
+}
+impl Default for Rejected {
+    fn default() -> Self {
+        Self {
+            proposal: usize::MAX,
+            reason: None,
+        }
+    }
+}
+
 #[derive(Default)]
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Support {
@@ -46,8 +62,8 @@ pub(super) struct Support {
     pub evidence: Vec<bool>,
     pub roots: Vec<bool>,
     pub root_reason: Vec<Option<Reason>>,
-    pub rejected: Vec<bool>,
-    pub guarded: Vec<bool>,
+    rejected: Vec<Rejected>,
+    pub invalid: Vec<bool>,
     call_incoming: Vec<Vec<u32>>,
     pub proposer: Vec<u32>,
     pub dirty: Vec<bool>,
@@ -78,6 +94,9 @@ impl Support {
             self.mark_dirty(id);
             self.new_targets.push(id);
         }
+    }
+    pub fn refusal(&self, id: usize) -> Option<Reason> {
+        self.rejected[id].reason
     }
     pub fn has_call_evidence(&self, id: usize) -> bool {
         !self.call_incoming[id].is_empty()
@@ -119,6 +138,7 @@ impl Support {
         proposals: &[Proposal],
         nodes: &Nodes,
         stride: &mut Stride<'_, '_>,
+        consumed: &BTreeSet<u32>,
     ) -> bool {
         // Review M3: this storage is bounded by the candidate cap (per node)
         // and the proposals (per edge); its ceiling is stated in limits.rs,
@@ -139,8 +159,8 @@ impl Support {
         self.evidence.resize(nodes.len(), false);
         self.roots.resize(nodes.len(), false);
         self.root_reason.resize(nodes.len(), None);
-        self.rejected.resize(nodes.len(), false);
-        self.guarded.resize(nodes.len(), false);
+        self.rejected.resize(nodes.len(), Rejected::default());
+        self.invalid.resize(nodes.len(), false);
         self.call_incoming.resize_with(nodes.len(), Vec::new);
         self.proposer.resize(nodes.len(), u32::MAX);
         self.dirty.resize(nodes.len(), true);
@@ -151,7 +171,7 @@ impl Support {
         self.new_targets.clear();
         self.pass = 0;
         let mut owners = Vec::new();
-        for p in &proposals[self.indexed..] {
+        for (offset, p) in proposals[self.indexed..].iter().enumerate() {
             if stride.tick() {
                 self.poisoned = true;
                 return false;
@@ -159,12 +179,11 @@ impl Support {
             let target = p.target_id as usize;
             self.mark_dirty(target);
             self.new_targets.push(target);
-            if p.cut {
-                self.rejected[target] = true;
-                continue;
-            }
-            if p.guard {
-                self.guarded[target] = true;
+            self.invalid[target] |= p.invalid();
+            if !p.admissible() {
+                if self.rejected[target].proposal == usize::MAX {
+                    self.rejected[target].proposal = self.indexed + offset;
+                }
                 continue;
             }
             if p.call_like {
@@ -203,6 +222,22 @@ impl Support {
         self.new_targets.sort_unstable();
         self.new_targets.dedup();
         self.indexed = proposals.len();
+        // Guard refusal reads the previous round's accepted owners and the
+        // current consumed slots, before local judgement edits either node.
+        for id in 0..nodes.len() {
+            if stride.tick() {
+                self.poisoned = true;
+                return false;
+            }
+            let index = self.rejected[id].proposal;
+            if index != usize::MAX {
+                let reason = proposals[index].refusal(nodes, consumed);
+                if self.rejected[id].reason != reason {
+                    self.rejected[id].reason = reason;
+                    self.mark_dirty(id);
+                }
+            }
+        }
         true
     }
 

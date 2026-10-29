@@ -279,7 +279,7 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "function_map/x86/support.rs",
         "nodes.len()",
         14,
-        "the adjacency/evidence fields, call-only incoming adjacency and Guard CF rejection bit, the mutable root-admission and refusal arrays, the call-refresh input bit and three fields in each of the two reach caches, per already admitted dense node, bounded by the candidate allowance and stated in limits.rs (review M3: not charged to the relation entries); never a PE declaration (S2b r4, r6a, r6b)",
+        "the adjacency/evidence fields, call-only incoming adjacency, invalid-target bit and first-rejection identity/reason, the mutable root-admission and refusal arrays, the call-refresh input bit and three fields in each of the two reach caches, per already admitted dense node, bounded by the candidate allowance and stated in limits.rs (review M3: not charged to the relation entries); never a PE declaration (S2b r4, r6a, r6b)",
     ),
     (
         "function_map/x86.rs",
@@ -388,6 +388,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "capacity - pending.len()",
         1,
         "the walk stack doubled from its own capacity, or grown to the entries about to be pushed (at most a jump table's 1,024 or a FuncInfo's targets already read), after the retained-bytes ceiling admitted it (C1 part 2)",
+    ),
+    (
+        "function_map/x86.rs",
+        "capacity - self.events.len()",
+        1,
+        "per-walk R9 target/violation events doubled from actual visited paths, bounded by instruction visits; old and new blocks are admitted under Held::Walk before allocation",
     ),
     (
         "function_map/x86.rs",

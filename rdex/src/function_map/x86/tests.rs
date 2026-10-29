@@ -408,6 +408,145 @@ fn s3_oracle_forwards_a_call_through_a_jump_thunk() {
     );
 }
 
+#[test]
+fn s3_library_forwards_owned_sources_through_jump_thunks() {
+    for call in [false, true] {
+        let mut f = Fixture::new();
+        if call {
+            f.branch(0x1000, 0xe8, 0x1300);
+        } else {
+            f.push(0x1000, 0x1300);
+        }
+        f.put(0x1005, &[0xc3]);
+        f.branch(0x1300, 0xe9, 0x1400);
+        f.branch(0x1400, 0xe9, 0x1500);
+        f.put(0x1500, &[0xc3]);
+        let out = f.run(&[0x1000]);
+        assert_eq!(accepted(&out), BTreeSet::from([0x1500]));
+        assert_eq!(
+            reason(&out, 0x1300),
+            Some(Reason::JumpThunkTarget { target: 0x1400 })
+        );
+        assert_eq!(
+            reason(&out, 0x1400),
+            Some(Reason::JumpThunkTarget { target: 0x1500 })
+        );
+        let site = if call { 0x1000 } else { 0x1001 };
+        assert!(
+            out.accepted
+                .contains(&(0x1500, Evidence::JumpThunkTarget { site }))
+        );
+    }
+}
+
+#[test]
+fn s3_forwarding_preserves_call_status_for_tail_containment() {
+    for call in [false, true] {
+        let mut f = Fixture::new();
+        if call {
+            f.branch(0x1000, 0xe8, 0x1300);
+        } else {
+            f.push(0x1000, 0x1300);
+        }
+        f.branch(0x1005, 0xe9, 0x1500);
+        f.branch(0x1300, 0xe9, 0x1500);
+        f.put(0x1500, &[0xc3]);
+        let out = f.run(&[0x1000]);
+        assert_eq!(accepted(&out).contains(&0x1500), call);
+        if !call {
+            assert_eq!(
+                reason(&out, 0x1500),
+                Some(Reason::InsideBody { owner: 0x1000 })
+            );
+        }
+    }
+}
+
+#[test]
+fn s3_forwarding_cycle_stops_before_a_third_proposal() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1300);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1300, 0xe9, 0x1400);
+    f.branch(0x1400, 0xe9, 0x1300);
+    let image = f.image(true);
+    let work = Rc::new(Work {
+        proposal_limit: 2,
+        ..Work::for_image(&image, u64::MAX)
+    });
+    let out = discover_with_work(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        false,
+        work.clone(),
+        0,
+    );
+    assert!(accepted(&out).is_empty());
+    assert_eq!(
+        reason(&out, 0x1300),
+        Some(Reason::JumpThunkTarget { target: 0x1400 })
+    );
+    assert_eq!(
+        reason(&out, 0x1400),
+        Some(Reason::JumpThunkTarget { target: 0x1300 })
+    );
+    assert!(!work.proposal_cut.get());
+}
+
+#[test]
+fn s3_forwarded_calls_bypass_guard_but_immediates_do_not() {
+    for call in [false, true] {
+        let mut f = Fixture::new();
+        if call {
+            f.branch(0x1000, 0xe8, 0x1300);
+        } else {
+            f.push(0x1000, 0x1300);
+        }
+        f.put(0x1005, &[0xc3]);
+        f.branch(0x1300, 0xe9, 0x1500);
+        f.put(0x1500, &[0xc3]);
+        let image = f.image(true);
+        let out = discover_metadata(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            &[],
+            true,
+        );
+        assert_eq!(accepted(&out).contains(&0x1500), call);
+        if !call {
+            let candidate = out.candidates.iter().find(|c| c.start == 0x1500).unwrap();
+            assert_eq!(candidate.reason, Reason::NotInGuardTable);
+            assert!(candidate.evidence.is_empty());
+        }
+    }
+}
+
+#[test]
+fn s3_owned_forwarding_is_independent_of_a_refused_cxx_slot() {
+    let mut f = Fixture::cxx();
+    f.branch(0x1400, 0xe9, 0x1600);
+    f.put(0x1600, &[0xc3]);
+    f.branch(0x1000, 0xe8, 0x1400);
+    f.put(0x1005, &[0xc3]);
+    let out = f.run(&[0x1000, 0x1100]);
+    assert_eq!(
+        reason(&out, 0x1400),
+        Some(Reason::JumpThunkTarget { target: 0x1600 })
+    );
+    assert!(
+        out.accepted
+            .contains(&(0x1600, Evidence::JumpThunkTarget { site: 0x1000 }))
+    );
+    assert!(
+        !out.accepted
+            .contains(&(0x1600, Evidence::JumpThunkTarget { site: 0x3034 }))
+    );
+}
+
 /// Lab: tail_then_call_q1_thunk_inheritance_and_m3_m9i (S2 omits forwarding).
 #[test]
 fn tail_owned_call_and_discovered_thunk() {
@@ -416,10 +555,10 @@ fn tail_owned_call_and_discovered_thunk() {
     f.branch(0x1100, 0xe8, 0x1300);
     f.put(0x1105, &[0xc3]);
     f.put(0x1300, &[0xc3]);
-    assert!(accepted(&f.run(&[0x1000, 0x1100])).contains(&0x1300));
+    assert!(accepted(&f.run_s2(&[0x1000, 0x1100])).contains(&0x1300));
     f.branch(0x1300, 0xe9, 0x1400);
     f.put(0x1400, &[0xc3]);
-    let out = f.run(&[0x1000, 0x1100]);
+    let out = f.run_s2(&[0x1000, 0x1100]);
     assert_eq!(
         reason(&out, 0x1300),
         Some(Reason::JumpThunkTarget { target: 0x1400 })
@@ -1631,7 +1770,7 @@ fn strict_r2_and_r3_call_flags_match_frozen_lab() {
             f.ptr(0x3018, 0x1200);
         }
         let image = f.image(true);
-        let (actual, trace) = validation::capture(|| f.run(&[0x1000]));
+        let (actual, trace) = validation::capture(|| f.run_s2(&[0x1000]));
         let expected = lab(&image, &[0x1000], None, 0);
         assert_eq!(decisions(&actual), lab_decisions(&expected));
         let differences = round_observable_differences(&trace, &expected);
@@ -3401,7 +3540,7 @@ fn proposed_nodes() -> (Nodes, Vec<Proposal>) {
         proposals.push(Proposal {
             owner_id: 0,
             target_id: n,
-            cut: false,
+            status: 0,
             call_like: true,
             ..Proposal::default()
         });
@@ -3416,7 +3555,7 @@ fn a_cancelled_prepare_keeps_every_unmarked_journal_entry() {
     let (nodes, _) = proposed_nodes();
     let never = Checkpoint::never();
     let mut support = Support::default();
-    assert!(support.sync(&[], &nodes, &mut never.stride(1)));
+    assert!(support.sync(&[], &nodes, &mut never.stride(1), &BTreeSet::new()));
     support.take_dirty();
     support.dirty.fill(false);
     let mut judgement = Judgement {
@@ -3449,17 +3588,22 @@ fn a_cancelled_support_sync_is_never_read_again() {
     let (mut nodes, proposals) = proposed_nodes();
     let never = Checkpoint::never();
     let mut whole = Support::default();
-    assert!(whole.sync(&proposals, &nodes, &mut never.stride(1)));
+    assert!(whole.sync(&proposals, &nodes, &mut never.stride(1), &BTreeSet::new()));
     assert_eq!(whole.outgoing[0].len(), 9);
     let mut support = Support::default();
     let probe = cancelling_after(4);
     let checkpoint = Checkpoint::new(Some(&probe));
-    assert!(!support.sync(&proposals, &nodes, &mut checkpoint.stride(1)));
+    assert!(!support.sync(
+        &proposals,
+        &nodes,
+        &mut checkpoint.stride(1),
+        &BTreeSet::new()
+    ));
     assert!(support.poisoned());
     assert!(support.outgoing[0].len() < 9, "the batch was cut part way");
     assert_eq!(support.indexed(), 0, "nothing was published as indexed");
     // A later round, without a probe: the cache refuses to be read.
-    assert!(!support.sync(&proposals, &nodes, &mut never.stride(1)));
+    assert!(!support.sync(&proposals, &nodes, &mut never.stride(1), &BTreeSet::new()));
     let before: Vec<_> = nodes.iter().map(|(&at, n)| (at, n.clone())).collect();
     let mut examples = BTreeSet::new();
     assert_eq!(
@@ -3480,7 +3624,7 @@ fn a_cancelled_reach_update_is_never_read_again() {
     let proposals = &proposals[..8];
     let never = Checkpoint::never();
     let mut whole = Support::default();
-    assert!(whole.sync(proposals, &nodes, &mut never.stride(1)));
+    assert!(whole.sync(proposals, &nodes, &mut never.stride(1), &BTreeSet::new()));
     let mut reference = nodes.clone();
     let mut examples = BTreeSet::new();
     assert_eq!(
@@ -3488,7 +3632,7 @@ fn a_cancelled_reach_update_is_never_read_again() {
         1
     );
     let mut support = Support::default();
-    assert!(support.sync(proposals, &nodes, &mut never.stride(1)));
+    assert!(support.sync(proposals, &nodes, &mut never.stride(1), &BTreeSet::new()));
     let probe = cancelling_after(2);
     let checkpoint = Checkpoint::new(Some(&probe));
     assert_eq!(
@@ -3502,7 +3646,7 @@ fn a_cancelled_reach_update_is_never_read_again() {
         support.apply(&mut nodes, &mut examples, &mut never.stride(1)),
         0
     );
-    assert!(!support.sync(proposals, &nodes, &mut never.stride(1)));
+    assert!(!support.sync(proposals, &nodes, &mut never.stride(1), &BTreeSet::new()));
     assert_eq!(
         support.apply(&mut nodes, &mut examples, &mut never.stride(1)),
         0
@@ -5170,14 +5314,14 @@ fn s3_withdrawing_the_last_root_retracts_a_supported_cycle() {
         Proposal {
             owner_id: 0,
             target_id: 1,
-            cut: false,
+            status: 0,
             call_like: true,
             ..Proposal::default()
         },
         Proposal {
             owner_id: 1,
             target_id: 0,
-            cut: false,
+            status: 0,
             call_like: true,
             ..Proposal::default()
         },
@@ -5185,12 +5329,12 @@ fn s3_withdrawing_the_last_root_retracts_a_supported_cycle() {
     let checkpoint = Checkpoint::never();
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
     let mut support = Support::default();
-    assert!(support.sync(&edges, &nodes, &mut stride));
+    assert!(support.sync(&edges, &nodes, &mut stride, &BTreeSet::new()));
     support.set_root(0, true, None);
     let mut examples = BTreeSet::new();
     assert_eq!(support.apply(&mut nodes, &mut examples, &mut stride), 0);
     assert_eq!(support.apply(&mut nodes, &mut examples, &mut stride), 0);
-    assert!(support.sync(&edges, &nodes, &mut stride));
+    assert!(support.sync(&edges, &nodes, &mut stride, &BTreeSet::new()));
     support.set_root(0, false, Some(Reason::Data));
     assert_eq!(support.apply(&mut nodes, &mut examples, &mut stride), 2);
     assert!(!nodes.by_id(0).accepted && !nodes.by_id(1).accepted);
@@ -5321,4 +5465,274 @@ fn s3_a_non_code_cf_entry_still_restricts_pointer_roots() {
             .iter()
             .any(|c| c.start == 0x1200 && c.reason == Reason::NotInGuardTable)
     );
+}
+
+fn s3_guard_image(f: &mut Fixture) -> PeImage {
+    f.word(0x3c00, 0x60);
+    f.ptr(0x3c50, 0x3b00);
+    f.word(0x3c54, 1);
+    f.word(0x3c58, 0x400);
+    f.word(0x3b00, 0x3000);
+    let mut file = f.file(true);
+    let slot = 0x58 + 0x60 + 10 * 8;
+    file[slot..slot + 4].copy_from_slice(&0x3c00u32.to_le_bytes());
+    file[slot + 4..slot + 8].copy_from_slice(&0x60u32.to_le_bytes());
+    PeImage::load(&file).unwrap()
+}
+
+#[test]
+fn s3_review_r9_invalidates_immediates_and_their_forwarded_destinations() {
+    for forward in [false, true] {
+        let mut f = Fixture::new();
+        f.branch(0x1000, 0xe8, 0x1100);
+        f.push(0x1005, 0x1300);
+        f.put(0x100a, &[0xb8]);
+        f.ptr(0x100c, 0x3000);
+        f.put(0x1100, &[0xc3]);
+        f.put(0x1300, &[0xc3]);
+        if forward {
+            f.branch(0x1300, 0xe9, 0x1400);
+        }
+        f.put(0x1400, &[0xc3]);
+        let target = if forward { 0x1400 } else { 0x1300 };
+        let image = f.image(true);
+        let variant = oracle::variants()
+            .into_iter()
+            .find(|v| v.name == "R-inh-sb-ehu")
+            .unwrap();
+        let expected =
+            oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+        assert_eq!(
+            expected.refused.get(&target),
+            Some(&oracle::Reason::BodyInconsistent(0x1006))
+        );
+        let out = f.run(&[0x1000]);
+        assert_eq!(
+            reason(&out, target),
+            Some(Reason::BodyInconsistent { at: 0x1006 })
+        );
+        assert_eq!(out.rules.get(&target), Some(&"R9"));
+        f.reloc.remove(&0x100c);
+        f.put(0x100a, &[0xc3]);
+        assert!(accepted(&f.run(&[0x1000])).contains(&target));
+    }
+}
+
+#[test]
+fn s3_review_guard_refusal_tracks_a_demoted_owner() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.put(0x1005, &[0xc3]);
+    f.push(0x1100, 0x1300);
+    f.put(0x1105, &[0x66; 15]);
+    f.put(0x1300, &[0xc3]);
+    let image = s3_guard_image(&mut f);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "R-inh-sb-ehu")
+        .unwrap();
+    let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    assert_eq!(
+        expected.refused.get(&0x1300),
+        Some(&oracle::Reason::ProposerDemoted(0x1100))
+    );
+    let out = discover_metadata(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        &[],
+        true,
+    );
+    assert_eq!(
+        reason(&out, 0x1300),
+        Some(Reason::ProposerDemoted { proposer: 0x1100 })
+    );
+}
+
+#[test]
+fn s3_review_containment_retains_only_first_support_pass_evidence() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1400);
+    f.put(0x1005, &[0xc3]);
+    f.push(0x1100, 0x1600);
+    f.branch(0x1105, 0xe9, 0x1600);
+    f.put(0x1400, &[0x75, 0x1e]);
+    f.branch(0x1402, 0xe8, 0x1600);
+    f.put(0x1407, &[0xc3]);
+    f.ptr(0x1420, 0x1800);
+    f.put(0x1600, &[0xc3]);
+    f.put(0x1800, &[0xc3]);
+    let out = f.run(&[0x1000, 0x1100]);
+    let candidate = out.candidates.iter().find(|c| c.start == 0x1600).unwrap();
+    assert_eq!(candidate.reason, Reason::InsideBody { owner: 0x1100 });
+    assert_eq!(
+        candidate.evidence,
+        vec![Evidence::CodeImmediate { site: 0x1101 }]
+    );
+}
+
+#[test]
+fn s3_review_origin_refusal_clears_early_owned_thunk_sources() {
+    let mut f = Fixture::cxx();
+    f.push(0x1000, 0x1400);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1400, 0xe9, 0x1600);
+    f.put(0x1600, &[0xc3]);
+    let image = s3_guard_image(&mut f);
+    let out = discover_metadata(
+        &image,
+        &BTreeSet::from([0x1000, 0x1100]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        &[],
+        true,
+    );
+    let candidate = out.candidates.iter().find(|c| c.start == 0x1400).unwrap();
+    assert_eq!(candidate.reason, Reason::ScopeFunclet { owner: 0x3000 });
+    assert!(candidate.evidence.is_empty(), "{:?}", candidate.evidence);
+}
+
+#[test]
+fn s3_review_first_rejected_proposal_controls_the_reason() {
+    for cut_first in [true, false] {
+        let mut nodes = Nodes::default();
+        nodes.insert(
+            0x1000,
+            Node {
+                table: true,
+                accepted: true,
+                ..Node::default()
+            },
+        );
+        nodes.insert(0x1300, Node::default());
+        nodes.order();
+        let cut = Proposal {
+            owner_id: 0,
+            target_id: 1,
+            call_like: true,
+            status: PROPOSAL_CUT,
+            ..Proposal::default()
+        };
+        let guarded = Proposal {
+            owner_id: 0,
+            target_id: 1,
+            guard: true,
+            source: OwnedSource::CodeImmediate,
+            ..Proposal::default()
+        };
+        let proposals = if cut_first {
+            [cut, guarded]
+        } else {
+            [guarded, cut]
+        };
+        let checkpoint = Checkpoint::never();
+        let mut support = Support::default();
+        assert!(support.sync(
+            &proposals,
+            &nodes,
+            &mut checkpoint.stride(cancel::PER_ITEM),
+            &BTreeSet::new()
+        ));
+        assert_eq!(
+            support.refusal(1),
+            Some(if cut_first {
+                Reason::NotJudged
+            } else {
+                Reason::NotInGuardTable
+            })
+        );
+    }
+}
+
+#[test]
+fn s3_review_late_branch_boundary_preserves_an_earlier_immediate() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0x75, 0x1e]);
+    f.branch(0x1002, 0xe8, 0x1100);
+    f.push(0x1007, 0x1300);
+    f.put(0x100c, &[0xb8]);
+    f.ptr(0x100e, 0x3000);
+    f.put(0x1020, &[0xeb, 0xea]);
+    f.put(0x1100, &[0xc3]);
+    f.put(0x1300, &[0xc3]);
+    let image = f.image(true);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "R-inh-sb-ehu")
+        .unwrap();
+    let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    assert!(expected.accepted.contains_key(&0x1300));
+    assert!(
+        f.run(&[0x1000])
+            .accepted
+            .contains(&(0x1300, Evidence::CodeImmediate { site: 0x1008 }))
+    );
+}
+
+#[test]
+fn s3_review_consumed_guard_site_precedes_owner_demotion() {
+    let mut nodes = Nodes::default();
+    nodes.insert(0x1000, Node::default());
+    nodes.insert(0x1300, Node::default());
+    nodes.order();
+    let proposals = [Proposal {
+        owner_id: 0,
+        target_id: 1,
+        site: 0x1001,
+        guard: true,
+        source: OwnedSource::CodeImmediate,
+        ..Proposal::default()
+    }];
+    let checkpoint = Checkpoint::never();
+    let mut support = Support::default();
+    assert!(support.sync(
+        &proposals,
+        &nodes,
+        &mut checkpoint.stride(cancel::PER_ITEM),
+        &BTreeSet::from([0x1001])
+    ));
+    assert_eq!(support.refusal(1), Some(Reason::Data));
+}
+
+#[test]
+fn s3_review_r3_keeps_early_root_evidence_with_an_independent_call() {
+    for cxx in [false, true] {
+        let mut f = if cxx { Fixture::cxx() } else { Fixture::new() };
+        let thunk = if cxx { 0x1400 } else { 0x1300 };
+        let slot = if cxx { 0x3034 } else { 0x3100 };
+        f.ptr(slot, thunk);
+        f.branch(0x1000, 0xe8, thunk);
+        f.put(0x1005, &[0xc3]);
+        f.branch(thunk, 0xe9, 0x1600);
+        f.put(0x1600, &[0xc3]);
+        let image = s3_guard_image(&mut f);
+        let roots = if cxx {
+            BTreeSet::from([0x1000, 0x1100])
+        } else {
+            BTreeSet::from([0x1000])
+        };
+        let out = discover_metadata(
+            &image,
+            &roots,
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            &[],
+            true,
+        );
+        let candidate = out.candidates.iter().find(|c| c.start == thunk).unwrap();
+        assert_eq!(candidate.reason, Reason::JumpThunkTarget { target: 0x1600 });
+        assert!(
+            candidate
+                .evidence
+                .contains(&Evidence::RelocatedPointer { site: slot }),
+            "{:?}",
+            candidate.evidence
+        );
+        assert!(
+            candidate
+                .evidence
+                .contains(&Evidence::DirectCall { site: 0x1000 })
+        );
+    }
 }

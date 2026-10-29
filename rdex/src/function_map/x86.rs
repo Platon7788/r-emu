@@ -168,8 +168,10 @@ struct Proposal {
     guard: bool,
     owner_id: u32,
     target_id: u32,
-    cut: bool,
+    status: u8,
 }
+const PROPOSAL_CUT: u8 = 1;
+const PROPOSAL_INVALID: u8 = 2;
 const _: () = assert!(std::mem::size_of::<Proposal>() == 16);
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -189,6 +191,35 @@ impl OwnedSource {
     }
 }
 impl Proposal {
+    fn cut(&self) -> bool {
+        self.status & PROPOSAL_CUT != 0
+    }
+    fn invalid(&self) -> bool {
+        self.status & PROPOSAL_INVALID != 0
+    }
+    fn admissible(&self) -> bool {
+        self.status == 0 && !self.guard
+    }
+    fn refusal(&self, nodes: &Nodes, consumed: &BTreeSet<u32>) -> Option<Reason> {
+        if self.invalid() {
+            Some(Reason::BodyInconsistent { at: self.site })
+        } else if self.cut() {
+            Some(Reason::NotJudged)
+        } else if self.guard {
+            Some(if consumed.contains(&self.site) {
+                Reason::Data
+            } else if !nodes.by_id(self.owner_id as usize).accepted {
+                Reason::ProposerDemoted {
+                    proposer: self.owner(nodes),
+                }
+            } else {
+                Reason::NotInGuardTable
+            })
+        } else {
+            None
+        }
+    }
+
     /// The owner's address.
     fn owner(&self, nodes: &Nodes) -> u32 {
         nodes.address(self.owner_id as usize)
@@ -197,6 +228,62 @@ impl Proposal {
     #[cfg(any(test, rdex_x86_validation))]
     fn target(&self, nodes: &Nodes) -> u32 {
         nodes.address(self.target_id as usize)
+    }
+}
+
+/// Per-walk branch boundaries and R9 regions, represented as proposal ranges
+/// rather than copies of every region's proposal ids. Sorted targets precede
+/// violations at the same address, including targets found by a later arm.
+enum R9Event {
+    Target(u32),
+    Violation { at: u32, begin: usize, end: usize },
+}
+#[derive(Default)]
+struct R9Events {
+    events: Vec<R9Event>,
+}
+impl R9Events {
+    fn bytes(&self) -> u64 {
+        exact_block(self.events.capacity(), std::mem::size_of::<R9Event>())
+    }
+    fn push(&mut self, event: R9Event, work: &Work, pending: usize, geometry: usize) -> bool {
+        if self.events.len() == self.events.capacity() {
+            let capacity = grown(self.events.len(), self.events.capacity());
+            let bytes = walk_bytes(pending, geometry)
+                + exact_block(capacity, std::mem::size_of::<R9Event>());
+            if !work.grow(Held::Walk, bytes + self.bytes(), bytes) {
+                return false;
+            }
+            self.events.reserve_exact(capacity - self.events.len());
+        }
+        self.events.push(event);
+        true
+    }
+    fn finish(&mut self, proposals: &mut [Proposal], stride: &mut Stride<'_, '_>) -> bool {
+        self.events.sort_unstable_by_key(|event| match event {
+            R9Event::Target(at) => (*at, false),
+            R9Event::Violation { at, .. } => (*at, true),
+        });
+        let mut boundary = 0;
+        for event in &self.events {
+            if stride.tick() {
+                return false;
+            }
+            match *event {
+                R9Event::Target(at) => boundary = at,
+                R9Event::Violation { begin, end, .. } => {
+                    for p in &mut proposals[begin..end] {
+                        if stride.tick() {
+                            return false;
+                        }
+                        if p.site >= boundary {
+                            p.status |= PROPOSAL_INVALID;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -613,12 +700,13 @@ fn walk_room(
     pending: &mut Vec<(u32, bool, bool, bool, bool)>,
     geometry: usize,
     n: usize,
+    r9_bytes: u64,
 ) -> bool {
     if pending.capacity() - pending.len() >= n {
         return true;
     }
     let capacity = (pending.capacity() * 2).max(pending.len() + n).max(16);
-    let bytes = walk_bytes(capacity, geometry);
+    let bytes = walk_bytes(capacity, geometry) + r9_bytes;
     let old = pending.capacity() * std::mem::size_of::<(u32, bool, bool, bool, bool)>();
     if !work.grow(Held::Walk, bytes + old as u64, bytes) {
         return false;
@@ -1649,10 +1737,14 @@ struct Probes {
     fast_memory: u64,
 }
 /// A proposal target's immutable R2/R3 inputs, by node id: its EH4 owner,
-/// and once decoded, its decode entry and facts. At most 32 bytes per node,
-/// bounded by the candidate cap.
+/// and once decoded, its decode entry and facts. Storage includes a chain
+/// mark and is bounded by the candidate cap.
 #[derive(Clone, Copy)]
 struct R3Row {
+    /// A chain's first proposal index plus one. Marked only after append, so
+    /// the next chain has a distinct token without a separate seen collection.
+    /// This field is charged by the per-node Option<R3Row> weight.
+    chain: usize,
     eh4: Option<u32>,
     decode: Option<(u32, Facts)>,
 }
@@ -2606,9 +2698,10 @@ impl<'a> Engine<'a, '_, '_> {
             if self.stride.tick() {
                 return;
             }
-            if !p.cut
-                && !p.guard
-                && (!eligible_only || self.nodes.by_id(p.owner_id as usize).accepted)
+            if p.admissible()
+                && (!eligible_only
+                    || (self.nodes.by_id(p.owner_id as usize).accepted
+                        && self.nodes.by_id(p.target_id as usize).accepted))
             {
                 let site = &mut self.first_sites[p.target_id as usize][p.source as usize];
                 *site = (*site).min(p.site);
@@ -2626,137 +2719,170 @@ impl<'a> Engine<'a, '_, '_> {
     fn propose_owned(
         &mut self,
         owner_id: u32,
-        target: u32,
+        mut target: u32,
         site: u32,
-        source: OwnedSource,
+        mut source: OwnedSource,
         call_like: bool,
     ) -> bool {
-        if !self.image.is_code_rva(target) {
-            return true;
-        }
-        if !self.work.admit(
-            (self.proposals.len() + self.root_proposals.len()) as u64,
-            self.work.proposal_limit,
-            &self.work.proposal_cut,
-        ) {
-            return false;
-        }
-        let id = match self.nodes.id(target) {
-            Some(id) => id,
-            None if self.nodes.len() >= self.budget.candidate_limit => {
-                self.capped = true;
-                self.budget.candidates_capped = true;
+        let chain = self.proposals.len() + 1;
+        loop {
+            if self.stride.tick() {
+                return false;
+            }
+            if !self.image.is_code_rva(target) {
                 return true;
             }
-            None => {
-                // C1 part 2: a node is made only within the ceiling.
-                if !self
-                    .work
-                    .hold(Held::Nodes, (self.nodes.len() as u64 + 1) * NODE_BYTES)
-                {
-                    return false;
+            // A repeated thunk consumes no new proposal or decode allowance.
+            if self
+                .nodes
+                .id(target)
+                .and_then(|id| self.r3.get(id))
+                .and_then(|row| *row)
+                .is_some_and(|row| row.chain == chain)
+            {
+                return true;
+            }
+            if !self.work.admit(
+                (self.proposals.len() + self.root_proposals.len()) as u64,
+                self.work.proposal_limit,
+                &self.work.proposal_cut,
+            ) {
+                return false;
+            }
+            let id = match self.nodes.id(target) {
+                Some(id) => id,
+                None if self.nodes.len() >= self.budget.candidate_limit => {
+                    self.capped = true;
+                    self.budget.candidates_capped = true;
+                    return true;
                 }
-                self.nodes.insert(target, Node::default());
-                self.nodes.len() - 1
+                None => {
+                    // C1 part 2: a node is made only within the ceiling.
+                    if !self
+                        .work
+                        .hold(Held::Nodes, (self.nodes.len() as u64 + 1) * NODE_BYTES)
+                    {
+                        return false;
+                    }
+                    self.nodes.insert(target, Node::default());
+                    self.nodes.len() - 1
+                }
+            };
+            if self.nodes.by_id(id).table {
+                return true;
             }
-        };
-        if self.nodes.by_id(id).table {
-            return true;
-        }
-        if self.first_sites.len() <= id {
-            self.first_sites.resize(self.nodes.len(), [u32::MAX; 3]);
-        }
-        if self.r3.len() <= id {
-            self.r3.resize(self.nodes.len(), None);
-        }
-        let row = match self.r3[id] {
-            Some(row) => row,
-            None => {
-                // The EH4 targets are fixed by the metadata scan, before any
-                // walk; the decode is filled in by the first charged one.
-                let row = R3Row {
-                    eh4: self.eh4.get(&target).copied(),
-                    decode: None,
-                };
-                self.r3[id] = Some(row);
-                row
+            if self.first_sites.len() <= id {
+                self.first_sites.resize(self.nodes.len(), [u32::MAX; 3]);
             }
-        };
-        if let Some(owner) = row.eh4 {
-            self.first_sites[id][source as usize] = self.first_sites[id][source as usize].min(site);
+            if self.r3.len() <= id {
+                self.r3.resize(self.nodes.len(), None);
+            }
+            let row = match self.r3[id] {
+                Some(row) => row,
+                None => {
+                    // The EH4 targets are fixed by the metadata scan, before any
+                    // walk; the decode is filled in by the first charged one.
+                    let row = R3Row {
+                        chain: 0,
+                        eh4: self.eh4.get(&target).copied(),
+                        decode: None,
+                    };
+                    self.r3[id] = Some(row);
+                    row
+                }
+            };
+            if let Some(owner) = row.eh4 {
+                self.first_sites[id][source as usize] =
+                    self.first_sites[id][source as usize].min(site);
 
-            let node = self.nodes.by_id_mut(id);
-            node.reason = Some(Reason::ScopeFunclet { owner });
-            node.rule = Some(Rule::R2);
-            return true;
-        }
-        // The same work unit, memo test and shared charge as a fresh R3
-        // decode; only the decode itself is replayed from this node's row.
-        let decoded = match row.decode {
-            Some((entry, facts)) => {
-                let before = self.budget.decoded;
-                let result = if self.work.instruction() {
-                    self.charged_known(entry as usize, facts)
-                } else {
-                    None
-                };
-                let bytes = self.budget.decoded - before;
-                self.auxiliary_counts(Stage::R3, 1, bytes);
-                result
+                let node = self.nodes.by_id_mut(id);
+                node.reason = Some(Reason::ScopeFunclet { owner });
+                node.rule = Some(Rule::R2);
+                return true;
             }
-            None => {
-                let result = self.auxiliary(target, Stage::R3);
-                // Never makes an entry: a refused decode (work or the
-                // decode-cache allowance) has none to record.
-                if let Some(entry) = self.decoded.find(target)
-                    && let Some(facts) = self.decoded.known(entry)
-                    && let Some(Some(row)) = self.r3.get_mut(id)
-                {
-                    row.decode = Some((entry as u32, facts));
+            // The same work unit, memo test and shared charge as a fresh R3
+            // decode; only the decode itself is replayed from this node's row.
+            let decoded = match row.decode {
+                Some((entry, facts)) => {
+                    let before = self.budget.decoded;
+                    let result = if self.work.instruction() {
+                        self.charged_known(entry as usize, facts)
+                    } else {
+                        None
+                    };
+                    let bytes = self.budget.decoded - before;
+                    self.auxiliary_counts(Stage::R3, 1, bytes);
+                    result
                 }
-                result
+                None => {
+                    let result = self.auxiliary(target, Stage::R3);
+                    // Never makes an entry: a refused decode (work or the
+                    // decode-cache allowance) has none to record.
+                    if let Some(entry) = self.decoded.find(target)
+                        && let Some(facts) = self.decoded.known(entry)
+                        && let Some(Some(row)) = self.r3.get_mut(id)
+                    {
+                        row.decode = Some((entry as u32, facts));
+                    }
+                    result
+                }
+            };
+            let mut forward = None;
+            if let Some((i, _)) = decoded
+                && i.mnemonic() == Mnemonic::Jmp
+                && i.len() == 5
+                && let Some(destination) = i.near()
+            {
+                self.first_sites[id][source as usize] =
+                    self.first_sites[id][source as usize].min(site);
+                let node = self.nodes.by_id_mut(id);
+                node.reason = Some(Reason::JumpThunkTarget {
+                    target: destination,
+                });
+                node.rule = Some(Rule::R3);
+                #[cfg(test)]
+                if self.work.s2_sources {
+                    return true;
+                }
+                forward = Some(destination);
             }
-        };
-        if let Some((i, _)) = decoded
-            && i.mnemonic() == Mnemonic::Jmp
-            && i.len() == 5
-            && let Some(destination) = i.near()
-        {
-            self.first_sites[id][source as usize] = self.first_sites[id][source as usize].min(site);
-            let node = self.nodes.by_id_mut(id);
-            node.reason = Some(Reason::JumpThunkTarget {
-                target: destination,
-            });
-            node.rule = Some(Rule::R3);
-            return true;
+            // C1 part 2: the proposal and its support edges within the ceiling.
+            // C1b part 2: while the list grows, its old block too.
+            let capacity = grown(self.proposals.len(), self.proposals.capacity());
+            let bytes = proposal_bytes(capacity, self.proposals.len() + 1);
+            let old = if capacity == self.proposals.capacity() {
+                0
+            } else {
+                self.proposals.capacity() * std::mem::size_of::<Proposal>()
+            };
+            if !self.work.grow(Held::Proposals, bytes + old as u64, bytes) {
+                return false;
+            }
+            self.proposals
+                .reserve_exact(capacity - self.proposals.len());
+            let proposal = Proposal {
+                site,
+                source,
+                call_like,
+                guard: !call_like && self.has_cf,
+                owner_id,
+                target_id: id as u32,
+                status: 0,
+            };
+            #[cfg(any(test, rdex_x86_validation))]
+            self.record_proposal(&proposal, target);
+            self.proposals.push(proposal);
+            self.r3[id]
+                .as_mut()
+                .expect("a proposed node has an R3 row")
+                .chain = chain;
+            if let Some(destination) = forward {
+                target = destination;
+                source = OwnedSource::JumpThunkTarget;
+            } else {
+                return true;
+            }
         }
-        // C1 part 2: the proposal and its support edges within the ceiling.
-        // C1b part 2: while the list grows, its old block too.
-        let capacity = grown(self.proposals.len(), self.proposals.capacity());
-        let bytes = proposal_bytes(capacity, self.proposals.len() + 1);
-        let old = if capacity == self.proposals.capacity() {
-            0
-        } else {
-            self.proposals.capacity() * std::mem::size_of::<Proposal>()
-        };
-        if !self.work.grow(Held::Proposals, bytes + old as u64, bytes) {
-            return false;
-        }
-        self.proposals
-            .reserve_exact(capacity - self.proposals.len());
-        let proposal = Proposal {
-            site,
-            source,
-            call_like,
-            guard: !call_like && self.has_cf,
-            owner_id,
-            target_id: id as u32,
-            cut: false,
-        };
-        #[cfg(any(test, rdex_x86_validation))]
-        self.record_proposal(&proposal, target);
-        self.proposals.push(proposal);
-        true
     }
     /// C1d part 3: the shadow's record of a proposal about to be pushed, by
     /// address, and the check that its ids name those addresses: the owner
@@ -2797,7 +2923,8 @@ impl<'a> Engine<'a, '_, '_> {
         pending.clear();
         let mut geometry = std::mem::take(&mut self.walk_geometry);
         geometry.clear();
-        if walk_room(&self.work, &mut pending, geometry.capacity(), 1) {
+        let mut r9 = R9Events::default();
+        if walk_room(&self.work, &mut pending, geometry.capacity(), 1, r9.bytes()) {
             pending.push((start, false, false, false, true));
         } else {
             body.cut = true;
@@ -2808,6 +2935,7 @@ impl<'a> Engine<'a, '_, '_> {
         let mut expected_visited = BTreeMap::<u32, u16>::new();
         let mut local = 0u64;
         while let Some((mut at, mut tail, mut weak, mut after_call, mut strong)) = pending.pop() {
+            let mut segment = self.proposals.len();
             loop {
                 if self.stride.tick() {
                     body.cut = true;
@@ -2925,8 +3053,21 @@ impl<'a> Engine<'a, '_, '_> {
                     break;
                 };
                 if self.r9_bad(visit_id, at, next, offsets) {
-                    // S2 proposes only at calls: every call resets the local
-                    // R9 region, so it contains no outstanding proposals.
+                    if segment < self.proposals.len()
+                        && !r9.push(
+                            R9Event::Violation {
+                                at,
+                                begin: segment,
+                                end: self.proposals.len(),
+                            },
+                            &self.work,
+                            pending.capacity(),
+                            geometry.capacity(),
+                        )
+                    {
+                        body.cut = true;
+                        break;
+                    }
                     if !after_call {
                         body.bad(at, Rule::R9);
                     }
@@ -2942,7 +3083,7 @@ impl<'a> Engine<'a, '_, '_> {
                     // limits.rs, not charged to the relation entries; C1
                     // part 2: grown within the retained-bytes ceiling).
                     let capacity = geometry.capacity().max(2).saturating_mul(2);
-                    let bytes = walk_bytes(pending.capacity(), capacity);
+                    let bytes = walk_bytes(pending.capacity(), capacity) + r9.bytes();
                     let old = geometry.capacity() * std::mem::size_of::<(u32, u8)>();
                     if !self.work.grow(Held::Walk, bytes + old as u64, bytes) {
                         body.cut = true;
@@ -2976,6 +3117,7 @@ impl<'a> Engine<'a, '_, '_> {
                     &mut pending,
                     geometry.capacity(),
                     funclets.len(),
+                    r9.bytes(),
                 ) {
                     body.cut = true;
                     break;
@@ -3059,12 +3201,14 @@ impl<'a> Engine<'a, '_, '_> {
                             body.cut = true;
                             break;
                         }
+                        segment = self.proposals.len();
                         weak = true;
                         after_call = true;
                         strong = false;
                         at = next;
                     }
                     FlowControl::IndirectCall => {
+                        segment = self.proposals.len();
                         weak = true;
                         after_call = true;
                         strong = false;
@@ -3072,7 +3216,22 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     FlowControl::ConditionalBranch => {
                         if let Some(target) = i.near() {
-                            if !walk_room(&self.work, &mut pending, geometry.capacity(), 1) {
+                            if !r9.push(
+                                R9Event::Target(target),
+                                &self.work,
+                                pending.capacity(),
+                                geometry.capacity(),
+                            ) {
+                                body.cut = true;
+                                break;
+                            }
+                            if !walk_room(
+                                &self.work,
+                                &mut pending,
+                                geometry.capacity(),
+                                1,
+                                r9.bytes(),
+                            ) {
                                 body.cut = true;
                                 break;
                             }
@@ -3085,13 +3244,23 @@ impl<'a> Engine<'a, '_, '_> {
                         let Some(target) = i.near() else {
                             break;
                         };
+                        if !r9.push(
+                            R9Event::Target(target),
+                            &self.work,
+                            pending.capacity(),
+                            geometry.capacity(),
+                        ) {
+                            body.cut = true;
+                            break;
+                        }
                         if i.len() == 5 {
                             if self.nodes.id(target).is_some_and(|id| known.contains(id)) {
                                 break;
                             }
                             tail = true;
                         }
-                        if !walk_room(&self.work, &mut pending, geometry.capacity(), 1) {
+                        if !walk_room(&self.work, &mut pending, geometry.capacity(), 1, r9.bytes())
+                        {
                             body.cut = true;
                             break;
                         }
@@ -3134,14 +3303,33 @@ impl<'a> Engine<'a, '_, '_> {
                             } else {
                                 MAX_X86_JUMP_TABLE_ENTRIES
                             };
-                            if !walk_room(&self.work, &mut pending, geometry.capacity(), most) {
+                            if !walk_room(
+                                &self.work,
+                                &mut pending,
+                                geometry.capacity(),
+                                most,
+                                r9.bytes(),
+                            ) {
                                 body.cut = true;
                                 break;
                             }
+                            let work = self.work.clone();
+                            let pending_capacity = pending.capacity();
+                            let geometry_capacity = geometry.capacity();
+                            let mut r9_cut = false;
                             let (entries, cut) = self.dispatch(&mut jump, |target| {
-                                pending.push((target, false, weak, after_call, false));
+                                if r9.push(
+                                    R9Event::Target(target),
+                                    &work,
+                                    pending_capacity,
+                                    geometry_capacity,
+                                ) {
+                                    pending.push((target, false, weak, after_call, false));
+                                } else {
+                                    r9_cut = true;
+                                }
                             });
-                            body.cut |= cut;
+                            body.cut |= cut || r9_cut;
                             self.max_table = self.max_table.max(entries);
                             if entries == MAX_X86_JUMP_TABLE_ENTRIES && jump.cut_next {
                                 self.table_cuts.insert(jump.table);
@@ -3162,6 +3350,12 @@ impl<'a> Engine<'a, '_, '_> {
         let mut pc = self.profile.clock();
         // Immutable bytes give one length per address. OR the path strength
         // flags exactly as the previous BTreeMap did, in the same RVA order.
+        body.cut |= !r9.finish(&mut self.proposals, &mut self.stride);
+        drop(r9);
+        self.work.hold(
+            Held::Walk,
+            walk_bytes(pending.capacity(), geometry.capacity()),
+        );
         // S3-V lever 6: a walk's rows are a few ascending runs (each path
         // pushes its fresh instructions in address order), which the stable
         // sort merges rather than partitions. Up to `STACK_SORTED_ROWS` rows
@@ -3247,7 +3441,7 @@ impl<'a> Engine<'a, '_, '_> {
                 if self.stride.tick() {
                     break;
                 }
-                proposal.cut = true;
+                proposal.status |= PROPOSAL_CUT;
             }
         }
         geometry.clear();
@@ -3337,10 +3531,12 @@ impl<'a> Engine<'a, '_, '_> {
         if !self.work.holds(
             self.support.indexed() <= self.proposals.len(),
             Invariant::ProposalsAppendOnly,
-        ) || !self
-            .support
-            .sync(&self.proposals, &self.nodes, &mut self.stride)
-        {
+        ) || !self.support.sync(
+            &self.proposals,
+            &self.nodes,
+            &mut self.stride,
+            &self.table_slots,
+        ) {
             return Vec::new();
         }
         self.refresh_roots();
@@ -3381,6 +3577,7 @@ impl<'a> Engine<'a, '_, '_> {
                     node.reason = Some(reason);
                     node.rule = reason_rule(reason);
                     node.accepted = false;
+                    self.first_sites[id] = [u32::MAX; 3];
                     self.judgement.local[id] = Some(node.clone());
                     self.support.dirty[id] = false;
                     return;
@@ -3447,21 +3644,20 @@ impl<'a> Engine<'a, '_, '_> {
                             .flatten()
                     })
                     .or_else(|| {
-                        (!self.support.evidence[id] && self.support.guarded[id])
-                            .then_some(Reason::NotInGuardTable)
-                    })
-                    .or_else(|| {
-                        (!self.support.evidence[id] && self.support.rejected[id])
-                            .then_some(Reason::NotJudged)
+                        (!self.support.evidence[id])
+                            .then(|| self.support.refusal(id))
+                            .flatten()
                     });
                 node.rule = node.reason.and_then(|reason| match reason {
-                    Reason::BodyInconsistent { .. } => body.and_then(|b| {
-                        if b.self_bad.is_some() {
-                            Some(Rule::R6b)
-                        } else {
-                            b.bad_rule
-                        }
-                    }),
+                    Reason::BodyInconsistent { .. } => body
+                        .and_then(|b| {
+                            if b.self_bad.is_some() {
+                                Some(Rule::R6b)
+                            } else {
+                                b.bad_rule
+                            }
+                        })
+                        .or_else(|| self.support.invalid[id].then_some(Rule::R9)),
                     other => reason_rule(other),
                 });
                 node.accepted = node.reason.is_none() && self.support.evidence[id];
@@ -3530,6 +3726,7 @@ impl<'a> Engine<'a, '_, '_> {
             &mut self.demoted_examples,
             &mut self.stride,
         );
+        self.refresh_owned_sources(true);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Support1, clock);
         self.profile.part("support1", &mut pc);
@@ -3696,6 +3893,7 @@ impl<'a> Engine<'a, '_, '_> {
             &mut self.demoted_examples,
             &mut self.stride,
         );
+        self.refresh_owned_sources(true);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Support2, clock);
         self.profile.part("support2", &mut pc);
@@ -4108,7 +4306,7 @@ fn discover_with_metadata(
             let now: Vec<_> = e
                 .proposals
                 .iter()
-                .map(|p| (p.owner(&e.nodes), p.target(&e.nodes), p.cut))
+                .map(|p| (p.owner(&e.nodes), p.target(&e.nodes), p.cut()))
                 .collect();
             assert!(
                 now.starts_with(&proposals_seen),

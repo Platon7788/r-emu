@@ -295,6 +295,7 @@ impl Engine<'_, '_, '_> {
                 && let Some(facts) = self.decoded.known(entry)
             {
                 self.r3[id] = Some(R3Row {
+                    chain: 0,
                     eh4: None,
                     decode: Some((entry as u32, facts)),
                 });
@@ -371,9 +372,14 @@ impl Engine<'_, '_, '_> {
                 .id(target)
                 .expect("a root proposal was admitted as a node");
             self.support.set_root(id, admitted, origin.or(reason));
+            let keep_early = matches!(
+                self.nodes.by_id(id).reason,
+                Some(Reason::JumpThunkTarget { .. })
+            ) && (admitted || self.support.has_calls(id) || origin.is_none());
             if admitted || self.support.has_calls(id) || origin.is_some() {
                 for index in begin..end {
-                    let observed = self.root_refusal(&self.root_proposals[index]).is_none();
+                    let observed = self.root_refusal(&self.root_proposals[index]).is_none()
+                        || (keep_early && self.root_proposals[index].observed);
                     self.root_proposals[index].observed = observed;
                 }
             }

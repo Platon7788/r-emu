@@ -176,7 +176,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                 proposals: e
                     .proposals
                     .iter()
-                    .map(|p| (p.owner(&e.nodes), p.target(&e.nodes), p.cut))
+                    .map(|p| (p.owner(&e.nodes), p.target(&e.nodes), p.cut()))
                     .collect(),
                 funclets: e.funclets.clone(),
                 cycles: e.cycles,
@@ -485,6 +485,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         let clock = self.round_profile.clock();
         let mut evidence = BTreeSet::new();
         let mut rejected = BTreeMap::new();
+        let mut invalid_targets = BTreeSet::new();
         let mut calls = BTreeSet::new();
         let mut origins = BTreeMap::new();
         for p in &self.root_proposals {
@@ -510,14 +511,25 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             if self.stride.tick() {
                 break;
             }
-            if !proposal.cut && !proposal.guard {
+            if proposal.invalid() {
+                invalid_targets.insert(target);
+            }
+            if proposal.admissible() {
                 evidence.insert(target);
                 if proposal.call_like {
                     calls.insert(target);
                 }
             } else {
-                rejected.entry(target).or_insert(if proposal.cut {
+                rejected.entry(target).or_insert(if proposal.invalid() {
+                    Reason::BodyInconsistent { at: proposal.site }
+                } else if proposal.cut() {
                     Reason::NotJudged
+                } else if self.table_slots.contains(&proposal.site) {
+                    Reason::Data
+                } else if !self.nodes.by_id(proposal.owner_id as usize).accepted {
+                    Reason::ProposerDemoted {
+                        proposer: proposal.owner(&self.nodes),
+                    }
                 } else {
                     Reason::NotInGuardTable
                 });
@@ -589,13 +601,16 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                         .flatten()
                 });
             node.rule = node.reason.and_then(|reason| match reason {
-                Reason::BodyInconsistent { .. } => bodies.get(&at).and_then(|b| {
-                    if b.self_bad.is_some() {
-                        Some(Rule::R6b)
-                    } else {
-                        b.bad_rule
-                    }
-                }),
+                Reason::BodyInconsistent { .. } => bodies
+                    .get(&at)
+                    .and_then(|b| {
+                        if b.self_bad.is_some() {
+                            Some(Rule::R6b)
+                        } else {
+                            b.bad_rule
+                        }
+                    })
+                    .or_else(|| invalid_targets.contains(&at).then_some(Rule::R9)),
                 other => reason_rule(other),
             });
             node.accepted = node.reason.is_none() && evidence.contains(&at);
@@ -753,11 +768,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             if self.stride.tick() {
                 break;
             }
-            if !p.cut
-                && !p.guard
-                && p.call_like
-                && self.nodes.get(&owner).is_some_and(|n| n.accepted)
-            {
+            if p.admissible() && p.call_like && self.nodes.get(&owner).is_some_and(|n| n.accepted) {
                 calls.insert(target);
             }
         }
@@ -784,7 +795,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             if self.stride.tick() {
                 return;
             }
-            if !p.cut && !p.guard {
+            if p.admissible() {
                 support.entry(owner).or_default().insert(target);
             }
         }
