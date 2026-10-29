@@ -154,6 +154,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
             + e.judgement.pending.capacity() * 4
             + e.first_sites.capacity() * 12
             + e.source_inputs.capacity()
+            + e.source_stamps.capacity() * 4
             + e.r3.capacity() * size_of::<Option<R3Row>>()) as u64
         + table_bytes(e.decoded.links_map());
     assert!(
@@ -432,6 +433,9 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             has_cf: self.has_cf,
             first_sites: self.first_sites.clone(),
             source_inputs: self.source_inputs.clone(),
+            source_stamps: self.source_stamps.clone(),
+            source_ticks: self.source_ticks,
+            source_clock: self.source_clock,
             source_prefix: self.source_prefix,
             r3: self.r3.clone(),
             reloc: self.reloc.clone(),

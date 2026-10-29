@@ -434,3 +434,79 @@ fn root_output_bytes() -> u64 {
         + vec_unit(std::mem::size_of::<(u32, Evidence)>())
         + heap_block(std::mem::size_of::<Evidence>())
 }
+/// Publication epochs let unchanged predicates inherit a completed snapshot.
+/// Explicit stamps also retain the processed prefix of a cancelled pass.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Publication([u8; 4]);
+const _: () = assert!(3 * MAX_X86_PROMOTION_ROUNDS < u8::MAX as usize);
+impl Publication {
+    pub fn observe(&mut self, flags: &mut u8, phase: usize, previous: u8, tick: u8, publish: bool) {
+        let bit = 1 << (phase + 3);
+        if publish {
+            self.0[phase] = tick;
+            *flags |= bit;
+        } else {
+            if *flags & bit != 0 {
+                self.0[phase] = self.0[phase].max(previous);
+            }
+            *flags &= !bit;
+        }
+    }
+    pub fn phase(&self, flags: u8, ticks: &[u8; 4]) -> u8 {
+        let mut last = 0;
+        let mut phase = SOURCES_UNPUBLISHED;
+        for (index, &tick) in ticks.iter().enumerate() {
+            let stamp = self.0[index].max(if flags & (1 << (index + 3)) != 0 {
+                tick
+            } else {
+                0
+            });
+            if stamp > last {
+                last = stamp;
+                phase = index as u8;
+            }
+        }
+        phase
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    #[test]
+    fn lazy_publication_matches_eager_refresh_and_partial_cuts() {
+        for seed in 0..100u64 {
+            let mut random = seed + 1;
+            let mut value = Publication::default();
+            let mut flags = 0;
+            let mut ticks = [0; 4];
+            let mut active = [false; 4];
+            let mut eager = SOURCES_UNPUBLISHED;
+            let mut tick = 0;
+            for _ in 0..64 {
+                for phase in 0..3 {
+                    tick += 1;
+                    random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let publish = random >> 63 != 0;
+                    if publish != active[phase] || ticks[phase] == 0 {
+                        value.observe(&mut flags, phase, ticks[phase], tick, publish);
+                        active[phase] = publish;
+                    }
+                    ticks[phase] = tick;
+                    if publish {
+                        eager = phase as u8;
+                    }
+                    assert_eq!(value.phase(flags, &ticks), eager);
+                }
+            }
+            // Only this node was processed before cancellation: no global advance.
+            tick += 1;
+            value.observe(&mut flags, 3, ticks[3], tick, true);
+            assert_eq!(value.phase(flags, &ticks), 3);
+            // Reset by an origin refusal must discard all earlier publications.
+            value = Publication::default();
+            flags &= 7;
+            assert_eq!(value.phase(flags, &ticks), SOURCES_UNPUBLISHED);
+        }
+    }
+}

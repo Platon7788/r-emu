@@ -27,6 +27,7 @@ const ALL: u8 = ((1u16 << JOURNALS) - 1) as u8;
 /// address-index item (a hash item, its table's growth included).
 pub(super) const NODE_BYTES: u64 = vec_kept(std::mem::size_of::<Slot>())
     + vec_kept(1)
+    + 3 * vec_kept(1)
     + vec_kept(4)
     + JOURNALS as u64 * vec_kept(4)
     + hash_unit(std::mem::size_of::<(u32, usize)>());
@@ -61,6 +62,8 @@ pub(super) struct Nodes {
     /// Indexed by id; one byte of journal membership bits per id.
     rows: Vec<Slot>,
     marked: Vec<u8>,
+    /// Independent source snapshot edits, one bit per node and decision point.
+    source_dirty: [Vec<u64>; 3],
     /// Ids in address order; `order[..sorted]` is sorted, the rest is new.
     /// Ids are u32 (C1c lever 4): dense indexes of distinct u32 RVAs.
     order: Vec<u32>,
@@ -91,6 +94,11 @@ impl Nodes {
     pub fn retained_bytes(&self) -> u64 {
         use std::mem::size_of;
         let vectors = self.rows.capacity() * size_of::<Slot>()
+            + self
+                .source_dirty
+                .iter()
+                .map(|bits| bits.capacity() * size_of::<u64>())
+                .sum::<usize>()
             + self.marked.capacity()
             + self.order.capacity() * size_of::<u32>()
             + self
@@ -128,8 +136,17 @@ impl Nodes {
         &self.rows[id].node
     }
     pub fn by_id_mut(&mut self, id: usize) -> &mut Node {
+        self.note_source(id);
         self.note_id(id);
         &mut self.rows[id].node
+    }
+    pub fn note_source(&mut self, id: usize) {
+        for bits in &mut self.source_dirty {
+            bits[id / 64] |= 1 << (id % 64);
+        }
+    }
+    pub fn take_source_word(&mut self, phase: usize, word: usize) -> u64 {
+        std::mem::take(&mut self.source_dirty[phase][word])
     }
     fn note_id(&mut self, id: usize) {
         let marked = self.marked[id];
@@ -172,6 +189,7 @@ impl Nodes {
         let before = node.clone();
         edit(node);
         if *node != before {
+            self.note_source(id);
             self.note_id(id);
         }
     }
@@ -213,6 +231,10 @@ impl Nodes {
             generation: 0,
         });
         self.marked.push(0);
+        for bits in &mut self.source_dirty {
+            bits.resize((id + 1).div_ceil(64), 0);
+        }
+        self.note_source(id);
         // Unreachable: node ids are dense indexes of distinct u32 RVAs.
         self.order
             .push(u32::try_from(id).expect("node ids fit u32"));

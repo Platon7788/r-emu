@@ -112,6 +112,9 @@ impl Support {
     }
     /// Every id marked dirty since the last call, each once. Bits stay set
     /// until the local reason pass recomputes the node.
+    pub fn source_changes(&self) -> &[u32] {
+        &self.dirty_ids
+    }
     pub fn take_dirty(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.dirty_ids)
     }

@@ -643,6 +643,7 @@ const NODE_KEPT: u64 = nodes::NODE_BYTES
     + judgement::NODE_BYTES
     + r4::NODE_BYTES
     + vec_kept(12)
+    + vec_kept(4)
     + vec_kept(1)
     + vec_kept(std::mem::size_of::<Option<R3Row>>())
     + hash_unit(std::mem::size_of::<(u32, u32)>())
@@ -1894,8 +1895,13 @@ struct Engine<'a, 'c, 'p> {
     /// 12 bytes per node, bounded by the candidate cap.
     first_sites: Vec<[u32; 3]>,
     /// Owner acceptance at support1, support2 and output (low three bits),
-    /// and the last applicable source publication phase (upper bits).
+    /// and active publication predicates for the four decision points.
     source_inputs: Vec<u8>,
+    /// Last explicit publication per decision point, four bytes per node.
+    /// Unchanged active predicates inherit the completed pass's global tick.
+    source_stamps: Vec<sources::Publication>,
+    source_ticks: [u8; 4],
+    source_clock: u8,
     /// Only the proposal prefix present at a saved publication can contribute.
     source_prefix: [usize; 4],
     /// Per node id, its immutable R2/R3 inputs once proposed.
@@ -2757,48 +2763,65 @@ impl<'a> Engine<'a, '_, '_> {
         let eligible_only = phase != 0;
         let clock = self.profile.clock();
         let work = usize::from(eligible_only);
-        self.source_inputs
-            .resize(self.nodes.len(), SOURCES_UNPUBLISHED << 3);
+        let phase_index = usize::from(phase);
+        self.source_inputs.resize(self.nodes.len(), 0);
+        self.source_stamps
+            .resize(self.nodes.len(), sources::Publication::default());
+        self.source_clock += 1;
+        let tick = self.source_clock;
+        let mut visited = 0;
         if self.profile.enabled {
             self.profile.refresh_work[work][0] += 1;
         }
-        for id in 0..self.nodes.len() {
-            if self.profile.enabled {
-                self.profile.refresh_work[work][1] += 1;
-            }
-            if self.stride.tick() {
-                return;
-            }
-            let node = self.nodes.by_id(id);
-            if eligible_only {
-                let bit = 1 << (phase - 1);
-                self.source_inputs[id] =
-                    (self.source_inputs[id] & !bit) | if node.accepted { bit } else { 0 };
-            }
-            if !node.table
-                && (!eligible_only || node.accepted)
-                && !self.eh4.contains_key(&self.nodes.address(id))
-                && !matches!(node.reason, Some(Reason::JumpThunkTarget { .. }))
-                && (eligible_only || self.support.evidence[id])
-            {
-                self.first_sites[id] = [u32::MAX; 3];
-                self.source_inputs[id] = (self.source_inputs[id] & 7) | (phase << 3);
-            } else if !eligible_only
-                && (self.eh4.contains_key(&self.nodes.address(id))
-                    || matches!(node.reason, Some(Reason::JumpThunkTarget { .. })))
-            {
-                // R2/R3 retain their early source observations. Admissible
-                // proposals merge into those observations without clearing.
-                self.source_inputs[id] &= 7;
+        for word in 0..self.nodes.len().div_ceil(64) {
+            let mut dirty = if phase == 3 {
+                u64::MAX
+            } else {
+                self.nodes.take_source_word(phase_index, word)
+            };
+            while dirty != 0 {
+                let id = word * 64 + dirty.trailing_zeros() as usize;
+                dirty &= dirty - 1;
+                if id >= self.nodes.len() {
+                    break;
+                }
+                if self.stride.tick() {
+                    return;
+                }
+                visited += 1;
+                if self.profile.enabled {
+                    self.profile.refresh_work[work][1] += 1;
+                }
+                let node = self.nodes.by_id(id);
+                if eligible_only {
+                    let bit = 1 << (phase - 1);
+                    self.source_inputs[id] =
+                        (self.source_inputs[id] & !bit) | if node.accepted { bit } else { 0 };
+                }
+                let early = self.eh4.contains_key(&self.nodes.address(id))
+                    || matches!(node.reason, Some(Reason::JumpThunkTarget { .. }));
+                let clear = !node.table
+                    && (!eligible_only || node.accepted)
+                    && !early
+                    && (eligible_only || self.support.evidence[id]);
+                let publish = clear || (!eligible_only && early);
+                if clear {
+                    self.first_sites[id] = [u32::MAX; 3];
+                }
+                self.source_stamps[id].observe(
+                    &mut self.source_inputs[id],
+                    phase_index,
+                    self.source_ticks[phase_index],
+                    tick,
+                    publish,
+                );
             }
         }
+        self.source_ticks[phase_index] = tick;
         if self.profile.enabled {
-            eprintln!(
-                "x86 work call owned: phase={phase} nodes={} proposals=0",
-                self.nodes.len()
-            );
+            eprintln!("x86 work call owned: phase={phase} nodes={visited} proposals=0");
         }
-        self.source_prefix[usize::from(phase)] = self.proposals.len();
+        self.source_prefix[phase_index] = self.proposals.len();
         self.profile.source_refresh[work] += elapsed(clock);
     }
 
@@ -2815,7 +2838,8 @@ impl<'a> Engine<'a, '_, '_> {
             if self.stride.tick() {
                 return;
             }
-            let phase = self.source_inputs[p.target_id as usize] >> 3;
+            let phase = self.source_stamps[p.target_id as usize]
+                .phase(self.source_inputs[p.target_id as usize], &self.source_ticks);
             if phase < SOURCES_UNPUBLISHED
                 && index < self.source_prefix[usize::from(phase)]
                 && p.admissible()
@@ -3689,6 +3713,9 @@ impl<'a> Engine<'a, '_, '_> {
         self.profile.part("support_sync", &mut pc);
         self.refresh_roots();
         self.profile.part("roots", &mut pc);
+        for &id in self.support.source_changes() {
+            self.nodes.note_source(id as usize);
+        }
         self.refresh_owned_sources(0);
         self.profile.part("owned_all", &mut pc);
         if !self
@@ -3728,8 +3755,8 @@ impl<'a> Engine<'a, '_, '_> {
                     node.rule = reason_rule(reason);
                     node.accepted = false;
                     self.first_sites[id] = [u32::MAX; 3];
-                    self.source_inputs[id] =
-                        (self.source_inputs[id] & 7) | (SOURCES_UNPUBLISHED << 3);
+                    self.source_inputs[id] &= 7;
+                    self.source_stamps[id] = sources::Publication::default();
                     self.judgement.local[id] = Some(node.clone());
                     self.support.dirty[id] = false;
                     return;
@@ -4365,6 +4392,9 @@ fn discover_with_metadata(
         has_cf,
         first_sites: Vec::new(),
         source_inputs: Vec::new(),
+        source_stamps: Vec::new(),
+        source_ticks: [0; 4],
+        source_clock: 0,
         source_prefix: [0; 4],
         r3: Vec::new(),
         reloc,
@@ -5027,6 +5057,7 @@ fn discover_with_metadata(
         e.reloc,
         e.first_sites,
         e.source_inputs,
+        e.source_stamps,
         e.data,
         e.table_slots,
         e.tables,
