@@ -11,7 +11,9 @@ use super::*;
 /// queued entries (u32 since C1c lever 4).
 pub(super) const NODE_BYTES: u64 = 2
     * (vec_kept(std::mem::size_of::<Vec<u32>>()) + heap_block(4 * std::mem::size_of::<u32>()))
-    + 5 * vec_kept(1)
+    + vec_kept(std::mem::size_of::<Vec<u32>>())
+    + heap_block(4 * std::mem::size_of::<u32>())
+    + 6 * vec_kept(1)
     + vec_kept(std::mem::size_of::<Option<Reason>>())
     + 3 * vec_kept(4)
     + 2 * (2 * vec_kept(1) + 3 * vec_kept(4));
@@ -45,6 +47,8 @@ pub(super) struct Support {
     pub roots: Vec<bool>,
     pub root_reason: Vec<Option<Reason>>,
     pub rejected: Vec<bool>,
+    pub guarded: Vec<bool>,
+    call_incoming: Vec<Vec<u32>>,
     pub proposer: Vec<u32>,
     pub dirty: Vec<bool>,
     /// Ids whose `dirty` bit went from false to true, each once (C1d: u32
@@ -75,6 +79,9 @@ impl Support {
             self.new_targets.push(id);
         }
     }
+    pub fn has_call_evidence(&self, id: usize) -> bool {
+        !self.call_incoming[id].is_empty()
+    }
     pub fn has_calls(&self, id: usize) -> bool {
         !self.incoming[id].is_empty()
     }
@@ -96,7 +103,7 @@ impl Support {
             l.capacity() * std::mem::size_of::<Vec<u32>>()
                 + l.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<u32>()
         };
-        (lists(&self.outgoing) + lists(&self.incoming)) as u64
+        (lists(&self.outgoing) + lists(&self.incoming) + lists(&self.call_incoming)) as u64
     }
     /// Proposals already indexed: a prefix of the append-only list.
     pub fn indexed(&self) -> usize {
@@ -133,6 +140,8 @@ impl Support {
         self.roots.resize(nodes.len(), false);
         self.root_reason.resize(nodes.len(), None);
         self.rejected.resize(nodes.len(), false);
+        self.guarded.resize(nodes.len(), false);
+        self.call_incoming.resize_with(nodes.len(), Vec::new);
         self.proposer.resize(nodes.len(), u32::MAX);
         self.dirty.resize(nodes.len(), true);
         self.dirty_ids
@@ -153,6 +162,16 @@ impl Support {
             if p.cut {
                 self.rejected[target] = true;
                 continue;
+            }
+            if p.guard {
+                self.guarded[target] = true;
+                continue;
+            }
+            if p.call_like {
+                let list = &mut self.call_incoming[target];
+                if list.last() != Some(&p.owner_id) {
+                    list.push(p.owner_id);
+                }
             }
             let owner = p.owner_id as usize;
             self.evidence[target] = true;
@@ -284,7 +303,7 @@ impl Support {
             }
             let n = nodes.by_id(id);
             if n.accepted && !n.table {
-                let call = self.incoming[id]
+                let call = self.call_incoming[id]
                     .iter()
                     .any(|&owner| nodes.by_id(owner as usize).accepted);
                 if n.call != call {

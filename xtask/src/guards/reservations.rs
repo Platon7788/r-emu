@@ -278,8 +278,8 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
         "function_map/x86/support.rs",
         "nodes.len()",
-        12,
-        "six adjacency/evidence fields, the mutable root-admission and refusal arrays, the call-refresh input bit and three fields in each of the two reach caches, per already admitted dense node, bounded by the candidate allowance and stated in limits.rs (review M3: not charged to the relation entries); never a PE declaration (S2b r4, r6a, r6b)",
+        14,
+        "the adjacency/evidence fields, call-only incoming adjacency and Guard CF rejection bit, the mutable root-admission and refusal arrays, the call-refresh input bit and three fields in each of the two reach caches, per already admitted dense node, bounded by the candidate allowance and stated in limits.rs (review M3: not charged to the relation entries); never a PE declaration (S2b r4, r6a, r6b)",
     ),
     (
         "function_map/x86.rs",

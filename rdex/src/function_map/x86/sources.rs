@@ -281,7 +281,7 @@ impl Engine<'_, '_, '_> {
                 forwarded,
                 observed: false,
             });
-            self.first_sites.resize(self.nodes.len(), u32::MAX);
+            self.first_sites.resize(self.nodes.len(), [u32::MAX; 3]);
             self.r3.resize(self.nodes.len(), None);
             if let Some(&owner) = self.eh4.get(&target) {
                 self.root_proposals.last_mut().unwrap().observed = true;

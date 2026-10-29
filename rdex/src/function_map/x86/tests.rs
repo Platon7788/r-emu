@@ -278,6 +278,112 @@ fn s3_oracle_accepts_a_relocated_code_immediate() {
     );
 }
 
+#[test]
+fn s3_library_accepts_code_immediates_and_their_calls() {
+    for opcode in [0x68, 0xb8] {
+        let mut f = Fixture::new();
+        f.put(0x1000, &[opcode]);
+        f.ptr(0x1001, 0x1200);
+        f.put(0x1005, &[0xc3]);
+        f.branch(0x1200, 0xe8, 0x1400);
+        f.put(0x1205, &[0xc3]);
+        f.put(0x1400, &[0xc3]);
+        let out = f.run(&[0x1000]);
+        assert_eq!(accepted(&out), BTreeSet::from([0x1200, 0x1400]));
+        assert!(
+            out.accepted
+                .contains(&(0x1200, Evidence::CodeImmediate { site: 0x1001 }))
+        );
+        assert!(
+            out.accepted
+                .contains(&(0x1400, Evidence::DirectCall { site: 0x1200 }))
+        );
+        f.reloc.remove(&0x1001);
+        assert!(accepted(&f.run(&[0x1000])).is_empty());
+    }
+}
+
+#[test]
+fn s3_summary_counts_relocated_root_proposals() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    f.ptr(0x3100, 0x1200);
+    let out = f.run(&[0x1000]);
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(summary.contains("proposals 1/"), "{summary}");
+}
+
+#[test]
+fn s3_guard_rejected_immediate_has_no_observed_evidence() {
+    let mut f = Fixture::new();
+    f.push(0x1000, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    let image = f.image(true);
+    let out = discover_metadata(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        &[],
+        true,
+    );
+    let candidate = out.candidates.iter().find(|c| c.start == 0x1200).unwrap();
+    assert_eq!(candidate.reason, Reason::NotInGuardTable);
+    assert!(candidate.evidence.is_empty());
+}
+
+#[test]
+fn s3_code_immediate_is_non_call_support_in_a_tail() {
+    let mut f = Fixture::new();
+    f.push(0x1000, 0x1200);
+    f.branch(0x1005, 0xe9, 0x1200);
+    f.put(0x1200, &[0xc3]);
+    assert_eq!(
+        reason(&f.run(&[0x1000]), 0x1200),
+        Some(Reason::InsideBody { owner: 0x1000 })
+    );
+    // A genuine call at the same target grants the call-specific tail exception.
+    f.branch(0x1100, 0xe8, 0x1200);
+    f.put(0x1105, &[0xc3]);
+    let out = f.run(&[0x1000, 0x1100]);
+    assert!(accepted(&out).contains(&0x1200));
+    assert!(
+        out.accepted
+            .contains(&(0x1200, Evidence::CodeImmediate { site: 0x1001 }))
+    );
+    assert!(
+        out.accepted
+            .contains(&(0x1200, Evidence::DirectCall { site: 0x1100 }))
+    );
+}
+
+#[test]
+fn s3_early_r2_sources_survive_a_root_at_the_same_target() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    f.push(0x1600, 0x3000);
+    f.word(0x3010, 0xffff_fffe);
+    f.ptr(0x3018, 0x1200);
+    f.ptr(0x3100, 0x1200);
+    let out = f.run(&[0x1000]);
+    let candidate = out.candidates.iter().find(|c| c.start == 0x1200).unwrap();
+    assert_eq!(candidate.reason, Reason::ScopeFunclet { owner: 0x3000 });
+    assert!(
+        candidate
+            .evidence
+            .contains(&Evidence::DirectCall { site: 0x1000 })
+    );
+    assert!(
+        candidate
+            .evidence
+            .contains(&Evidence::RelocatedPointer { site: 0x3100 })
+    );
+}
+
 /// A call's support survives a direct jump thunk as forwarded evidence.
 #[test]
 fn s3_oracle_forwards_a_call_through_a_jump_thunk() {
@@ -3296,6 +3402,8 @@ fn proposed_nodes() -> (Nodes, Vec<Proposal>) {
             owner_id: 0,
             target_id: n,
             cut: false,
+            call_like: true,
+            ..Proposal::default()
         });
     }
     (nodes, proposals)
@@ -5063,11 +5171,15 @@ fn s3_withdrawing_the_last_root_retracts_a_supported_cycle() {
             owner_id: 0,
             target_id: 1,
             cut: false,
+            call_like: true,
+            ..Proposal::default()
         },
         Proposal {
             owner_id: 1,
             target_id: 0,
             cut: false,
+            call_like: true,
+            ..Proposal::default()
         },
     ];
     let checkpoint = Checkpoint::never();

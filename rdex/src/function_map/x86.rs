@@ -112,8 +112,9 @@ struct Node {
     /// Lab x86_recall.rs:1768-1789 refreshes accepted non-table nodes from
     /// eligible evidence; :1987-1990 assigns the admissible proposal OR only
     /// when evidence exists. Otherwise retain the previous value (sticky).
-    /// S2 stores only DirectCall proposals (call_like=true); cut proposals are
-    /// inadmissible, and R2/R3 never publish one. A raw call is not evidence.
+    /// Owned proposals preserve their call status separately from support;
+    /// cut or Guard CF rejected proposals are inadmissible. A raw call is
+    /// not evidence.
     call: bool,
     reason: Option<Reason>,
     rule: Option<Rule>,
@@ -155,16 +156,38 @@ impl Rule {
     }
 }
 
-/// A stored DirectCall proposal: the node ids of its owner and target
-/// (their addresses are the nodes'), and its cut flag (C1c lever 4: 12
-/// bytes; a cut proposal is kept, for it is rejected evidence).
+/// An owned proposal: owner/target ids, source site and kind, inherited
+/// call status and immutable admission flags. Cut proposals remain diagnostic
+/// evidence; all 16 bytes and their adjacency are charged before allocation.
+#[derive(Default)]
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 struct Proposal {
+    site: u32,
+    source: OwnedSource,
+    call_like: bool,
+    guard: bool,
     owner_id: u32,
     target_id: u32,
     cut: bool,
 }
-const _: () = assert!(std::mem::size_of::<Proposal>() == 12);
+const _: () = assert!(std::mem::size_of::<Proposal>() == 16);
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+enum OwnedSource {
+    #[default]
+    DirectCall,
+    CodeImmediate,
+    JumpThunkTarget,
+}
+impl OwnedSource {
+    fn evidence(self, site: u32) -> Evidence {
+        match self {
+            Self::DirectCall => Evidence::DirectCall { site },
+            Self::CodeImmediate => Evidence::CodeImmediate { site },
+            Self::JumpThunkTarget => Evidence::JumpThunkTarget { site },
+        }
+    }
+}
 impl Proposal {
     /// The owner's address.
     fn owner(&self, nodes: &Nodes) -> u32 {
@@ -379,9 +402,10 @@ const SPAN_BYTES: u64 =
 /// A decode page's index slot: a `(u32, usize)` item of the page index.
 const INDEX_SLOT_BYTES: u64 = hash_unit(std::mem::size_of::<(u32, usize)>());
 /// A proposal's support storage: a target in its owner's outgoing list and
-/// an owner in its target's incoming list (both kept), and the same two in
+/// an owner in its target's incoming list and call-only incoming list, and the same two in
 /// a sync's staging lists, each a `usize` in a doubling `Vec`.
-const SUPPORT_EDGE_BYTES: u64 = 4 * vec_unit(std::mem::size_of::<usize>());
+const SUPPORT_EDGE_BYTES: u64 =
+    4 * vec_unit(std::mem::size_of::<usize>()) + vec_unit(std::mem::size_of::<u32>());
 /// A dispatch slot read: its slot-cache item (`(u32, Option<u32>)`), its
 /// consumed-slot mark in a `BTreeSet<u32>`, its data-slot journal entry
 /// (`u32`) and its data interval (`(u32, u32)`, rebuilt beside the old).
@@ -470,7 +494,7 @@ const NODE_KEPT: u64 = nodes::NODE_BYTES
     + views::NODE_BYTES
     + judgement::NODE_BYTES
     + r4::NODE_BYTES
-    + vec_kept(4)
+    + vec_kept(12)
     + vec_kept(std::mem::size_of::<Option<R3Row>>())
     + hash_unit(std::mem::size_of::<(u32, u32)>())
     + vec_kept(4)
@@ -544,8 +568,8 @@ const NODE_PHASES: [(&str, u64); 14] = [
     (
         "output",
         vec_unit(std::mem::size_of::<Candidate>())
-            + heap_block(std::mem::size_of::<Evidence>())
-            + vec_unit(std::mem::size_of::<(u32, Evidence)>())
+            + heap_block(3 * std::mem::size_of::<Evidence>())
+            + 3 * vec_unit(std::mem::size_of::<(u32, Evidence)>())
             + 2 * btree_more(4, std::mem::size_of::<&str>()),
     ),
 ];
@@ -650,7 +674,7 @@ struct Work {
     entries_peak: Cell<u64>,
     entry_limit: u64,
     entry_cut: Cell<bool>,
-    /// Stored DirectCall proposals (review H1, r6b2): each is 20 bytes plus
+    /// Stored owned proposals (review H1, r6b2): each is 16 bytes plus
     /// 16 bytes of support adjacency, one per call visit, so without its own
     /// bound they follow instruction work, not the image.
     proposal_limit: u64,
@@ -1675,7 +1699,7 @@ struct Engine<'a, 'c, 'p> {
     stride: Stride<'c, 'p>,
     /// The oracle-shared charged-decode and candidate allowances.
     budget: &'a mut Budget,
-    /// One provisional decision per table root or DirectCall target.
+    /// One provisional decision per table root or proposed target.
     nodes: Nodes,
     views: Views,
     decoded: Decoded,
@@ -1697,14 +1721,14 @@ struct Engine<'a, 'c, 'p> {
     validation_residue: usize,
     /// Completed or locally cut walks, indexed by their root's node id.
     bodies: Bodies,
-    /// DirectCall proposing sites; storage is bounded by instruction visits.
+    /// Owned sources and their sites; storage is bounded by proposal admission.
     proposals: Vec<Proposal>,
     root_proposals: Vec<sources::Root>,
     cxx_slots: BTreeMap<u32, (u32, u32)>,
     has_cf: bool,
-    /// Lowest proposing site per node id (`u32::MAX`: none); 4 bytes per
-    /// node, bounded by the candidate cap.
-    first_sites: Vec<u32>,
+    /// Lowest observed site for each owned source per node (`u32::MAX`: none);
+    /// 12 bytes per node, bounded by the candidate cap.
+    first_sites: Vec<[u32; 3]>,
     /// Per node id, its immutable R2/R3 inputs once proposed.
     r3: Vec<Option<R3Row>>,
     /// Validated HIGHLOW sites, including read-only metadata fields.
@@ -2555,12 +2579,58 @@ impl<'a> Engine<'a, '_, '_> {
         self.scope_anchors.push((table, at));
         true
     }
+    fn proposal_count(&self) -> usize {
+        self.proposals.len() + self.root_proposals.len()
+    }
+    fn refresh_owned_sources(&mut self, eligible_only: bool) {
+        for id in 0..self.nodes.len() {
+            if self.stride.tick() {
+                return;
+            }
+            if !self.nodes.by_id(id).table
+                && !self.eh4.contains_key(&self.nodes.address(id))
+                && !matches!(
+                    self.nodes.by_id(id).reason,
+                    Some(Reason::JumpThunkTarget { .. })
+                )
+                && if eligible_only {
+                    self.nodes.by_id(id).accepted
+                } else {
+                    self.support.evidence[id]
+                }
+            {
+                self.first_sites[id] = [u32::MAX; 3];
+            }
+        }
+        for p in &self.proposals {
+            if self.stride.tick() {
+                return;
+            }
+            if !p.cut
+                && !p.guard
+                && (!eligible_only || self.nodes.by_id(p.owner_id as usize).accepted)
+            {
+                let site = &mut self.first_sites[p.target_id as usize][p.source as usize];
+                *site = (*site).min(p.site);
+            }
+        }
+    }
     /// One node lookup per call site. An existing node that this proposal
     /// does not edit is not journaled: no journal consumer reads a proposal
     /// through the node (support reads the proposal list itself).
     /// `false` when the proposal bound or the retained-bytes ceiling refused
     /// it (a local cut): the call is then not proposed.
     fn propose(&mut self, owner_id: u32, target: u32, site: u32) -> bool {
+        self.propose_owned(owner_id, target, site, OwnedSource::DirectCall, true)
+    }
+    fn propose_owned(
+        &mut self,
+        owner_id: u32,
+        target: u32,
+        site: u32,
+        source: OwnedSource,
+        call_like: bool,
+    ) -> bool {
         if !self.image.is_code_rva(target) {
             return true;
         }
@@ -2594,9 +2664,8 @@ impl<'a> Engine<'a, '_, '_> {
             return true;
         }
         if self.first_sites.len() <= id {
-            self.first_sites.resize(self.nodes.len(), u32::MAX);
+            self.first_sites.resize(self.nodes.len(), [u32::MAX; 3]);
         }
-        self.first_sites[id] = self.first_sites[id].min(site);
         if self.r3.len() <= id {
             self.r3.resize(self.nodes.len(), None);
         }
@@ -2614,6 +2683,8 @@ impl<'a> Engine<'a, '_, '_> {
             }
         };
         if let Some(owner) = row.eh4 {
+            self.first_sites[id][source as usize] = self.first_sites[id][source as usize].min(site);
+
             let node = self.nodes.by_id_mut(id);
             node.reason = Some(Reason::ScopeFunclet { owner });
             node.rule = Some(Rule::R2);
@@ -2651,6 +2722,7 @@ impl<'a> Engine<'a, '_, '_> {
             && i.len() == 5
             && let Some(destination) = i.near()
         {
+            self.first_sites[id][source as usize] = self.first_sites[id][source as usize].min(site);
             let node = self.nodes.by_id_mut(id);
             node.reason = Some(Reason::JumpThunkTarget {
                 target: destination,
@@ -2673,6 +2745,10 @@ impl<'a> Engine<'a, '_, '_> {
         self.proposals
             .reserve_exact(capacity - self.proposals.len());
         let proposal = Proposal {
+            site,
+            source,
+            call_like,
+            guard: !call_like && self.has_cf,
             owner_id,
             target_id: id as u32,
             cut: false,
@@ -2948,6 +3024,29 @@ impl<'a> Engine<'a, '_, '_> {
                     #[cfg(test)]
                     {
                         self.probes.funclet_walked += 1;
+                    }
+                }
+                #[cfg(not(test))]
+                let collect_immediates = true;
+                #[cfg(test)]
+                let collect_immediates = !self.work.s2_sources;
+                if collect_immediates
+                    && offsets.immediate_size() == 4
+                    && matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Mov)
+                {
+                    let site = at + offsets.immediate_offset() as u32;
+                    if self.reloc.contains(&site)
+                        && let Some(target) = pointer(self.image, site)
+                        && !self.propose_owned(
+                            start_id,
+                            target,
+                            site,
+                            OwnedSource::CodeImmediate,
+                            false,
+                        )
+                    {
+                        body.cut = true;
+                        break;
                     }
                 }
                 match i.flow_control() {
@@ -3245,6 +3344,7 @@ impl<'a> Engine<'a, '_, '_> {
             return Vec::new();
         }
         self.refresh_roots();
+        self.refresh_owned_sources(false);
         if !self
             .judgement
             .prepare(&self.nodes, &mut self.support, &mut self.stride)
@@ -3347,6 +3447,10 @@ impl<'a> Engine<'a, '_, '_> {
                             .flatten()
                     })
                     .or_else(|| {
+                        (!self.support.evidence[id] && self.support.guarded[id])
+                            .then_some(Reason::NotInGuardTable)
+                    })
+                    .or_else(|| {
                         (!self.support.evidence[id] && self.support.rejected[id])
                             .then_some(Reason::NotJudged)
                     });
@@ -3362,7 +3466,7 @@ impl<'a> Engine<'a, '_, '_> {
                 });
                 node.accepted = node.reason.is_none() && self.support.evidence[id];
                 if self.support.evidence[id] {
-                    node.call = self.support.has_calls(id);
+                    node.call = self.support.has_call_evidence(id);
                 }
                 self.judgement.local[id] = Some(node.clone());
                 self.support.dirty[id] = false;
@@ -4262,6 +4366,7 @@ fn discover_with_metadata(
             n.rule = Some(Rule::R7);
         }
     }
+    e.refresh_owned_sources(true);
     let mut out = Output {
         accepted: Vec::new(),
         candidates: Vec::new(),
@@ -4277,14 +4382,20 @@ fn discover_with_metadata(
         if n.table {
             continue;
         }
-        let call_site = e
-            .nodes
-            .id(at)
-            .and_then(|id| e.first_sites.get(id).copied())
-            .filter(|&site| site != u32::MAX);
         let mut evidence = Vec::new();
-        if let Some(site) = call_site {
-            evidence.push(Evidence::DirectCall { site });
+        if let Some(sites) = e.nodes.id(at).and_then(|id| e.first_sites.get(id)) {
+            for (source, &site) in [
+                OwnedSource::DirectCall,
+                OwnedSource::CodeImmediate,
+                OwnedSource::JumpThunkTarget,
+            ]
+            .iter()
+            .zip(sites)
+            {
+                if site != u32::MAX {
+                    evidence.push(source.evidence(site));
+                }
+            }
         }
         let begin = e.root_proposals.partition_point(|p| p.target < at);
         for p in e.root_proposals[begin..]
@@ -4472,7 +4583,7 @@ fn discover_with_metadata(
             e.relations.as_ref().map_or(0, Relations::rebuilds),
             e.decoded.stats(),
             e.bodies.len(),
-            e.proposals.len()
+            e.proposal_count()
         );
     }
     out.diagnostics = std::mem::take(&mut e.diagnostics);
@@ -4642,7 +4753,7 @@ impl Engine<'_, '_, '_> {
             self.scc_used,
             self.scc_limit,
             self.scc_cut,
-            self.proposals.len(),
+            self.proposal_count(),
             self.work.proposal_limit,
             self.work.proposal_cut.get(),
             self.table_slot_reads,
@@ -4756,8 +4867,8 @@ impl Engine<'_, '_, '_> {
                 "No usable HIGHLOW relocation directory; no discovered entry is promoted (NoRelocations). A dump needs the directory from capture or its matched file.", diagnostics::X86_DISCOVERY_NO_RELOCATIONS));
         }
         self.diagnostics.push(Refusal::note("x86 discovery", format!(
-            "{} rounds; witness={converged}; walk_bytes={walk_bytes}; {} DirectCall proposals; {} DirectCall starts promoted; candidates by reason {:?}; {} byte(s) decoded; {} unique jump tables, {} entry slots followed (maximum read {}), {} table cuts; ceilings: walk={}, image={}, candidates={}, scopes={}, rounds={}, local work={}; order independence is claimed only without cuts; {work_note}",
-            self.rounds, self.proposals.len(), out.accepted.len(), reasons, self.budget.decoded,
+            "{} rounds; witness={converged}; walk_bytes={walk_bytes}; {} proposals; {} starts promoted; candidates by reason {:?}; {} byte(s) decoded; {} unique jump tables, {} entry slots followed (maximum read {}), {} table cuts; ceilings: walk={}, image={}, candidates={}, scopes={}, rounds={}, local work={}; order independence is claimed only without cuts; {work_note}",
+            self.rounds, self.proposal_count(), out.accepted.len(), reasons, self.budget.decoded,
             self.tables_seen.len(), self.table_slots.len(), self.max_table, self.table_cuts.len(),
             self.budget.long_walks, self.budget.walks_not_made, self.budget.candidates_capped,
             self.scope_cut, self.rounds_cut, self.work.cut.get()), diagnostics::X86_DISCOVERY_SUMMARY));

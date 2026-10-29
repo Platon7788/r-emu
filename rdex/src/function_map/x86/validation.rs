@@ -150,7 +150,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
         + e.entries.retained_bytes()
         + (e.judgement.local.capacity() * size_of::<Option<Node>>()
             + e.judgement.pending.capacity() * 4
-            + e.first_sites.capacity() * 4
+            + e.first_sites.capacity() * 12
             + e.r3.capacity() * size_of::<Option<R3Row>>()) as u64
         + table_bytes(e.decoded.links_map());
     assert!(
@@ -510,11 +510,17 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             if self.stride.tick() {
                 break;
             }
-            if !proposal.cut {
+            if !proposal.cut && !proposal.guard {
                 evidence.insert(target);
-                calls.insert(target);
+                if proposal.call_like {
+                    calls.insert(target);
+                }
             } else {
-                rejected.entry(target).or_insert(Reason::NotJudged);
+                rejected.entry(target).or_insert(if proposal.cut {
+                    Reason::NotJudged
+                } else {
+                    Reason::NotInGuardTable
+                });
             }
         }
         #[cfg(any(test, rdex_x86_validation))]
@@ -747,7 +753,11 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             if self.stride.tick() {
                 break;
             }
-            if !p.cut && self.nodes.get(&owner).is_some_and(|n| n.accepted) {
+            if !p.cut
+                && !p.guard
+                && p.call_like
+                && self.nodes.get(&owner).is_some_and(|n| n.accepted)
+            {
                 calls.insert(target);
             }
         }
@@ -774,7 +784,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             if self.stride.tick() {
                 return;
             }
-            if !p.cut {
+            if !p.cut && !p.guard {
                 support.entry(owner).or_default().insert(target);
             }
         }
