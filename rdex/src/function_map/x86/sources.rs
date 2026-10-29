@@ -343,10 +343,16 @@ impl Engine<'_, '_, '_> {
     }
 
     pub(super) fn refresh_roots(&mut self) {
+        if self.profile.enabled {
+            self.profile.refresh_work[2][0] += 1;
+        }
         let mut begin = 0;
         while begin < self.root_proposals.len() {
             if self.stride.tick() {
                 return;
+            }
+            if self.profile.enabled {
+                self.profile.refresh_work[2][1] += 1;
             }
             let target = self.root_proposals[begin].target;
             let end = begin + self.root_proposals[begin..].partition_point(|p| p.target == target);
@@ -356,6 +362,9 @@ impl Engine<'_, '_, '_> {
             for p in &self.root_proposals[begin..end] {
                 if self.stride.tick() {
                     return;
+                }
+                if self.profile.enabled {
+                    self.profile.refresh_work[2][2] += 1;
                 }
                 let refusal = self.root_refusal(p);
                 admitted |= refusal.is_none();
@@ -378,6 +387,9 @@ impl Engine<'_, '_, '_> {
             ) && (admitted || self.support.has_calls(id) || origin.is_none());
             if admitted || self.support.has_calls(id) || origin.is_some() {
                 for index in begin..end {
+                    if self.profile.enabled {
+                        self.profile.refresh_work[2][2] += 1;
+                    }
                     let observed = self.root_refusal(&self.root_proposals[index]).is_none()
                         || (keep_early && self.root_proposals[index].observed);
                     self.root_proposals[index].observed = observed;

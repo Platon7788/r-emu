@@ -20,6 +20,7 @@ struct Profile {
     build: Duration,
     select: Duration,
     source_refresh: [Duration; 2],
+    refresh_work: [[u64; 3]; 3],
     /// Sub-phases named by `PARTS`, read only when enabled.
     parts: [Duration; PARTS.len()],
 }
@@ -2700,12 +2701,18 @@ impl<'a> Engine<'a, '_, '_> {
     }
     fn refresh_owned_sources(&mut self, eligible_only: bool) {
         let clock = self.profile.clock();
+        if self.profile.enabled {
+            self.profile.refresh_work[usize::from(eligible_only)][0] += 1;
+        }
         self.refresh_owned_sources_inner(eligible_only);
         self.profile.source_refresh[usize::from(eligible_only)] += elapsed(clock);
     }
 
     fn refresh_owned_sources_inner(&mut self, eligible_only: bool) {
         for id in 0..self.nodes.len() {
+            if self.profile.enabled {
+                self.profile.refresh_work[usize::from(eligible_only)][1] += 1;
+            }
             if self.stride.tick() {
                 return;
             }
@@ -2725,6 +2732,9 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         for p in &self.proposals {
+            if self.profile.enabled {
+                self.profile.refresh_work[usize::from(eligible_only)][2] += 1;
+            }
             if self.stride.tick() {
                 return;
             }
@@ -4833,6 +4843,15 @@ fn discover_with_metadata(
     round_probe(&e.work);
     if let Some(total_clock) = total_clock {
         let p = &e.profile;
+        for (name, counts) in ["owned_all", "owned_eligible", "roots"]
+            .iter()
+            .zip(p.refresh_work)
+        {
+            eprintln!(
+                "x86 work {name}: calls={} nodes={} proposals={}",
+                counts[0], counts[1], counts[2]
+            );
+        }
         eprintln!(
             "x86 sources: all={:.6} eligible={:.6}",
             p.source_refresh[0].as_secs_f64(),
