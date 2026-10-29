@@ -18,7 +18,7 @@ struct Profile {
     walk: Duration,
     walk_sources: Duration,
     walk_r9: Duration,
-    walk_work: [u64; 4],
+    walk_work: [u64; 6],
     judge: Duration,
     build: Duration,
     select: Duration,
@@ -28,7 +28,7 @@ struct Profile {
     /// Sub-phases named by `PARTS`, read only when enabled.
     parts: [Duration; PARTS.len()],
 }
-const PARTS: [&str; 17] = [
+const PARTS: [&str; 19] = [
     "sync",
     "reason",
     "r4",
@@ -46,6 +46,8 @@ const PARTS: [&str; 17] = [
     "support_sync",
     "roots",
     "owned_all",
+    "source_init",
+    "source_output",
 ];
 impl Profile {
     fn clock(&self) -> Option<Instant> {
@@ -3338,6 +3340,9 @@ impl<'a> Engine<'a, '_, '_> {
                     && offsets.immediate_size() == 4
                     && matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Mov)
                 {
+                    if self.profile.enabled {
+                        self.profile.walk_work[4] += 1;
+                    }
                     let site = at + offsets.immediate_offset() as u32;
                     if self.reloc.contains(&site)
                         && let Some(target) = pointer(self.image, site)
@@ -4461,7 +4466,9 @@ fn discover_with_metadata(
     #[cfg(not(test))]
     let collect_sources = true;
     if collect_sources {
+        let mut clock = e.profile.clock();
         e.relocated(metadata);
+        e.profile.part("source_init", &mut clock);
     }
     // C1d part 3: the scan's interval ends here for the probe.
     round_probe(&e.work);
@@ -4798,6 +4805,8 @@ fn discover_with_metadata(
         rules: BTreeMap::new(),
         usage: super::X86DiscoveryTrace::default(),
     };
+    let mut output_clock = e.profile.clock();
+    let mut root_comparisons = 0u64;
     let mut reasons = BTreeMap::new();
     for (&at, n) in &e.nodes {
         if e.stride.tick() {
@@ -4821,7 +4830,12 @@ fn discover_with_metadata(
                 }
             }
         }
-        let begin = e.root_proposals.partition_point(|p| p.target < at);
+        let begin = e.root_proposals.partition_point(|p| {
+            if e.profile.enabled {
+                root_comparisons += 1;
+            }
+            p.target < at
+        });
         for p in e.root_proposals[begin..]
             .iter()
             .take_while(|p| p.target == at)
@@ -4857,6 +4871,10 @@ fn discover_with_metadata(
             out.accepted
                 .extend(evidence.into_iter().map(|evidence| (at, evidence)));
         }
+    }
+    e.profile.part("source_output", &mut output_clock);
+    if e.profile.enabled {
+        eprintln!("x86 output root comparisons={root_comparisons}");
     }
     // C1e2: PE0372's text is admitted before the bounds and PE0370 are
     // read, so a refusal there is their cut and an admission is inside
@@ -4994,6 +5012,10 @@ fn discover_with_metadata(
             e.profile.walk_work[1],
             e.profile.walk_work[2],
             e.profile.walk_work[3]
+        );
+        eprintln!(
+            "x86 immediate qualification: checks={} cached_negative={}",
+            e.profile.walk_work[4], e.profile.walk_work[5]
         );
         for (name, counts) in ["owned_all", "owned_eligible", "roots"]
             .iter()

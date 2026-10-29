@@ -473,6 +473,9 @@ impl<'c, 'p> Relations<'c, 'p> {
             self.linear_calls.set(0);
             self.index_calls.set(0);
         }
+        let profiling = std::env::var_os("RDEX_X86_PROFILE").is_some();
+        let input_clock = profiling.then(Instant::now);
+        let mut refused = 0u64;
         let mut non_calls_changed = false;
         let mut candidates = Vec::new();
         for &at in changes {
@@ -481,6 +484,9 @@ impl<'c, 'p> Relations<'c, 'p> {
             }
             let n = node(at);
             let accepted = n.is_some_and(|n| n.accepted);
+            if profiling && !accepted {
+                refused += 1;
+            }
             let discovery = n.is_some_and(|n| n.accepted && !n.table);
             let non_call = n.is_some_and(|n| n.accepted && !n.table && !n.call);
             for (set, present) in [(&mut self.active, accepted), (&mut self.nodes, discovery)] {
@@ -498,6 +504,13 @@ impl<'c, 'p> Relations<'c, 'p> {
             if accepted && !self.owners.contains_key(&at) && bodies.body(at).is_some() {
                 candidates.push(at);
             }
+        }
+        if let Some(clock) = input_clock {
+            eprintln!(
+                "x86 relations inputs: changes={} refused={refused} seconds={:.6}",
+                changes.len(),
+                clock.elapsed().as_secs_f64()
+            );
         }
         // Non-call weak-entry exceptions are outside S2's DirectCall sources.
         // Until their geometry is stable they must invalidate cached geometry.
