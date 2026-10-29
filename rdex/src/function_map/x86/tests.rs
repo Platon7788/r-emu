@@ -100,6 +100,15 @@ impl Fixture {
             &Checkpoint::never(),
         )
     }
+    fn run_s2(&self, roots: &[u32]) -> Output {
+        let image = self.image(true);
+        discover_s2(
+            &image,
+            &roots.iter().copied().collect(),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+        )
+    }
     fn cxx() -> Self {
         let mut f = Self::new();
         f.put(0x1000, &[0xc3]);
@@ -150,6 +159,21 @@ fn discover_fixed(image: &PeImage, roots: &BTreeSet<u32>, budget: &mut Budget) -
 fn accepted(out: &Output) -> BTreeSet<u32> {
     out.accepted.iter().map(|p| p.0).collect()
 }
+
+/// Historical S2 source/accounting fixtures keep their frozen input domain;
+/// S3 fixtures and production always use the ordinary discovery entry point.
+fn discover_s2(
+    image: &PeImage,
+    roots: &BTreeSet<u32>,
+    budget: &mut Budget,
+    checkpoint: &Checkpoint<'_>,
+) -> Output {
+    let work = Work {
+        s2_sources: true,
+        ..Work::for_image(image, budget.byte_limit)
+    };
+    discover_with_work(image, roots, budget, checkpoint, false, Rc::new(work), 0)
+}
 fn reason(out: &Output, at: u32) -> Option<Reason> {
     out.candidates
         .iter()
@@ -170,7 +194,6 @@ fn taken_arm_call() {
 
 /// S3's data pointer is an independent root, even without a calling owner.
 #[test]
-#[ignore = "S3-P1 2a in progress"]
 fn s3_library_accepts_a_relocated_pointer_root() {
     let mut f = Fixture::new();
     f.put(0x1000, &[0xc3]);
@@ -342,7 +365,7 @@ fn cxx_registration_walks_calls_without_reference_proposals() {
     f.branch(0x1400, 0xe8, 0x1600);
     f.put(0x1405, &[0xc3]);
     f.put(0x1600, &[0xc3]);
-    let out = f.run(&[0x1000, 0x1100]);
+    let out = f.run_s2(&[0x1000, 0x1100]);
     assert_eq!(accepted(&out), BTreeSet::from([0x1600]));
     assert!(out.candidates.is_empty());
 }
@@ -378,7 +401,7 @@ fn handler_mov_requires_relocation_at_plus_one() {
     f.put(0x1405, &[0xc3]);
     f.put(0x1600, &[0xc3]);
     f.reloc.remove(&0x1701);
-    assert!(!accepted(&f.run(&[0x1000, 0x1100])).contains(&0x1600));
+    assert!(!accepted(&f.run_s2(&[0x1000, 0x1100])).contains(&0x1600));
 }
 
 /// Lab: r2_fix5_overlap_blames_the_misaligned_decode_only.
@@ -959,7 +982,9 @@ fn jump_tables_in_code_or_data_follow_cases_without_proposing_labels() {
         f.ptr(table + 4, 0x1420);
         let out = f.run(&[0x1000]);
         assert_eq!(accepted(&out), BTreeSet::from([0x1200, 0x1500]));
-        assert!(reason(&out, 0x1400).is_none() && reason(&out, 0x1420).is_none());
+        let expected = (table == 0x3000).then_some(Reason::Data);
+        assert_eq!(reason(&out, 0x1400), expected);
+        assert_eq!(reason(&out, 0x1420), expected);
     }
 }
 
@@ -1361,11 +1386,12 @@ fn compare_lab_image(image: &PeImage, roots: &[u32], bytes: Option<u64>, scope: 
     // An image's own budget gets the production limits, relative to it; a
     // test-sized byte budget (far below any image's 1 MiB floor) keeps the
     // constants, so a shared-budget cut is what such a fixture measures.
-    let work = if bytes.is_none() {
+    let mut work = if bytes.is_none() {
         Work::for_image(image, budget.byte_limit)
     } else {
         Work::new()
     };
+    work.s2_sources = true;
     let out = discover_with_work(
         image,
         &roots.iter().copied().collect(),
@@ -3182,7 +3208,10 @@ fn many_walks_over_one_funclet_table_are_charged_and_journaled_once() {
     }
     f.put(0x1000 + 5 * WALKS, &[0xc3]);
     let image = f.image(true);
-    let work = Rc::new(Work::new());
+    let work = Rc::new(Work {
+        s2_sources: true,
+        ..Work::new()
+    });
     let (out, trace) = validation::capture(|| {
         discover_with_work(
             &image,
@@ -3206,6 +3235,7 @@ fn many_walks_over_one_funclet_table_are_charged_and_journaled_once() {
     // name, after the root's complete round.
     let work = Rc::new(Work {
         relation_limit: work.relations.get() - walked / 2,
+        s2_sources: true,
         ..Work::new()
     });
     let cut = discover_with_work(
@@ -3624,7 +3654,10 @@ fn proposal_and_dispatch_slot_bounds_are_local_and_named() {
         let whole = f.run(&[0x1000]);
         assert!(accepted(&whole).contains(&0x1200), "{table}");
         let image = f.image(true);
-        let work = Rc::new(work);
+        let work = Rc::new(Work {
+            s2_sources: true,
+            ..work
+        });
         let out = discover_with_work(
             &image,
             &BTreeSet::from([0x1000]),
@@ -4894,3 +4927,286 @@ fn relocation_windows_read_by_word_answer_the_bit_loops() {
 }
 
 mod synthetic;
+
+#[test]
+fn s3_relocation_cursor_polls_inside_an_empty_tail() {
+    let sites = Sites {
+        stretches: vec![(0, 6_400_000, 0)],
+        words: vec![0; 100_000],
+        outside: vec![],
+        count: 0,
+    };
+    let f = Fixture::new();
+    let image = f.image(true);
+    let probe = cancelling_after(1);
+    let checkpoint = Checkpoint::new(Some(&probe));
+    let mut iter = sources::RelocatedPointers::new(&image, &sites, &[], &[], &checkpoint);
+    assert_eq!(iter.next(), None);
+    assert!(
+        checkpoint.was_cancelled(),
+        "the empty bitmap scan must ask the probe"
+    );
+}
+
+#[test]
+fn s3_consumed_relocated_root_is_withdrawn() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xff, 0x24, 0x85]);
+    f.ptr(0x1003, 0x3100);
+    f.ptr(0x3100, 0x1200);
+    f.put(0x1200, &[0xc3]);
+    let out = f.run(&[0x1000]);
+    assert!(!accepted(&out).contains(&0x1200));
+    assert_eq!(reason(&out, 0x1200), Some(Reason::Data));
+}
+
+#[test]
+fn s3_cxx_slot_refuses_only_its_own_root_and_forwarding() {
+    let mut f = Fixture::cxx();
+    f.branch(0x1400, 0xe9, 0x1600);
+    f.put(0x1600, &[0xc3]);
+    let out = f.run(&[0x1000, 0x1100]);
+    assert_eq!(
+        reason(&out, 0x1400),
+        Some(Reason::ScopeFunclet { owner: 0x3000 })
+    );
+    assert_eq!(
+        reason(&out, 0x1600),
+        Some(Reason::ProposerDemoted { proposer: 0x1400 })
+    );
+    f.ptr(0x3100, 0x1600);
+    assert_eq!(
+        reason(&f.run(&[0x1000, 0x1100]), 0x1600),
+        Some(Reason::InsideBody { owner: 0x1100 })
+    );
+    f.branch(0x1000, 0xe8, 0x1600);
+    f.put(0x1005, &[0xc3]);
+    let independent = f.run(&[0x1000, 0x1100]);
+    assert!(accepted(&independent).contains(&0x1600));
+    assert!(
+        independent
+            .accepted
+            .contains(&(0x1600, Evidence::RelocatedPointer { site: 0x3100 }))
+    );
+    assert!(
+        !independent
+            .accepted
+            .iter()
+            .any(|(at, e)| *at == 0x1600 && matches!(e, Evidence::JumpThunkTarget { .. }))
+    );
+}
+
+#[test]
+fn s3_relocated_root_publishes_its_slot_evidence() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    f.ptr(0x3100, 0x1200);
+    f.ptr(0x3104, 0x1200);
+    let map = FunctionMap::of(&f.image(true), None);
+    let function = map.function_starting_at(0x1200).unwrap();
+    assert!(
+        function
+            .evidence
+            .contains(&Evidence::RelocatedPointer { site: 0x3100 })
+    );
+    assert!(
+        function
+            .evidence
+            .contains(&Evidence::RelocatedPointer { site: 0x3104 })
+    );
+    assert!(
+        !function
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::DirectCall { .. }))
+    );
+}
+
+#[test]
+fn s3_a_tail_owned_non_call_root_is_contained() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe9, 0x1200);
+    f.put(0x1200, &[0xc3]);
+    f.ptr(0x3100, 0x1200);
+    let image = f.image(true);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "R-inh-sb-ehu")
+        .unwrap();
+    let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    assert_eq!(
+        expected.refused.get(&0x1200),
+        Some(&oracle::Reason::InsideBody(0x1000))
+    );
+    assert_eq!(
+        reason(&f.run(&[0x1000]), 0x1200),
+        Some(Reason::InsideBody { owner: 0x1000 })
+    );
+}
+
+#[test]
+fn s3_withdrawing_the_last_root_retracts_a_supported_cycle() {
+    let mut nodes = Nodes::default();
+    for at in [0x1200, 0x1600] {
+        nodes.insert(
+            at,
+            Node {
+                accepted: true,
+                ..Node::default()
+            },
+        );
+    }
+    nodes.order();
+    let edges = [
+        Proposal {
+            owner_id: 0,
+            target_id: 1,
+            cut: false,
+        },
+        Proposal {
+            owner_id: 1,
+            target_id: 0,
+            cut: false,
+        },
+    ];
+    let checkpoint = Checkpoint::never();
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    let mut support = Support::default();
+    assert!(support.sync(&edges, &nodes, &mut stride));
+    support.set_root(0, true, None);
+    let mut examples = BTreeSet::new();
+    assert_eq!(support.apply(&mut nodes, &mut examples, &mut stride), 0);
+    assert_eq!(support.apply(&mut nodes, &mut examples, &mut stride), 0);
+    assert!(support.sync(&edges, &nodes, &mut stride));
+    support.set_root(0, false, Some(Reason::Data));
+    assert_eq!(support.apply(&mut nodes, &mut examples, &mut stride), 2);
+    assert!(!nodes.by_id(0).accepted && !nodes.by_id(1).accepted);
+}
+
+#[test]
+fn s3_a_later_dispatch_withdraws_an_already_reached_root() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1100, &[0xff, 0x24, 0x85]);
+    f.ptr(0x1103, 0x3100);
+    f.ptr(0x3100, 0x1200);
+    f.put(0x1200, &[0xc3]);
+    let image = f.image(true);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "R-inh-sb-ehu")
+        .unwrap();
+    let frozen = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    let last = frozen
+        .round_state
+        .iter()
+        .flat_map(|r| r["flips"].as_array().unwrap())
+        .rev()
+        .find(|n| n["rva"] == 0x1200)
+        .unwrap();
+    assert_eq!(last["new"]["reason"], "Data");
+    assert_eq!(last["new"]["sources_mask"], 2);
+    let (out, rounds) = validation::capture(|| f.run(&[0x1000]));
+    assert!(rounds.first().unwrap().nodes[&0x1200].accepted);
+    assert_eq!(reason(&out, 0x1200), Some(Reason::Data));
+    assert!(!accepted(&out).contains(&0x1200));
+    // The frozen oracle retains the last observed source on a node when
+    // no admissible proposal remains (origin-site refusals clear it).
+    assert!(
+        out.candidates
+            .iter()
+            .find(|c| c.start == 0x1200)
+            .unwrap()
+            .evidence
+            .contains(&Evidence::RelocatedPointer { site: 0x3100 })
+    );
+}
+
+#[test]
+fn s3_loader_written_slots_are_not_root_sources() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    for (at, value) in [
+        (0x3d00, 0x3d80),
+        (0x3d0c, 0x3d50),
+        (0x3d10, 0x3da0),
+        (0x3d80, 0x8000_0001),
+    ] {
+        f.word(at, value);
+    }
+    f.data[0xd50..0xd5d].copy_from_slice(b"kernel32.dll\0");
+    f.ptr(0x3da0, 0x1200);
+    let out = f.run(&[0x1000]);
+    assert!(!accepted(&out).contains(&0x1200));
+    assert!(reason(&out, 0x1200).is_none());
+}
+
+#[test]
+fn s3_metadata_data_excludes_a_relocated_target() {
+    use crate::function_map::{DataKind, DataSymbol, NameSource};
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    f.ptr(0x3100, 0x1200);
+    let image = f.image(true);
+    let metadata = [DataSymbol {
+        start: 0x1200,
+        extent: Some(0x1200..0x1201),
+        name: "data".into(),
+        source: NameSource::Address,
+        kind: DataKind::ExportedData,
+    }];
+    let out = discover_metadata(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        &metadata,
+        false,
+    );
+    assert!(!accepted(&out).contains(&0x1200));
+    assert!(reason(&out, 0x1200).is_none());
+}
+
+#[test]
+fn s3_a_non_code_cf_entry_still_restricts_pointer_roots() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    f.ptr(0x3100, 0x1200);
+    f.word(0x3c00, 0x60);
+    f.ptr(0x3c50, 0x3b00);
+    f.word(0x3c54, 1);
+    f.word(0x3c58, 0x400);
+    f.word(0x3b00, 0x3000);
+    let mut file = f.file(true);
+    let slot = 0x58 + 0x60 + 10 * 8;
+    file[slot..slot + 4].copy_from_slice(&0x3c00u32.to_le_bytes());
+    file[slot + 4..slot + 8].copy_from_slice(&0x60u32.to_le_bytes());
+    let image = PeImage::load(&file).unwrap();
+    let cf = crate::pe_load_config::read_guard_table(
+        &image,
+        crate::pe_load_config::GuardTable::CfFunction,
+    )
+    .unwrap();
+    assert_eq!(cf.len(), 1);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "R-inh-sb-ehu")
+        .unwrap();
+    let frozen = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    assert_eq!(
+        frozen.refused.get(&0x1200),
+        Some(&oracle::Reason::NotInGuardTable)
+    );
+    let map = FunctionMap::of(&image, None);
+    assert!(map.function_starting_at(0x1200).is_none());
+    assert!(
+        map.candidates()
+            .iter()
+            .any(|c| c.start == 0x1200 && c.reason == Reason::NotInGuardTable)
+    );
+}

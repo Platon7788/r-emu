@@ -614,6 +614,21 @@ impl<'c, 'p> Relations<'c, 'p> {
                     }
                 }
             }
+            // Tail-owned bytes contain non-call discoveries too. Union the
+            // strong-path and weak-entry exceptions before publishing spans.
+            for run in body.owners.iter().filter(|run| run.tail) {
+                for &at in self.non_calls.range(run.lo..run.hi) {
+                    if stride.tick() || !self.work.relation() {
+                        return;
+                    }
+                    if !run.weak || body.entry(at, 0x20) {
+                        if !self.charge.scratch_room(&self.work, &mut inside, 1) {
+                            return;
+                        }
+                        inside.push((at, at.saturating_add(1)));
+                    }
+                }
+            }
             merge_in_place(&mut inside);
             // The rows this owner links: its strong instructions (a test
             // fixture's own strong subset may hold a weak one).

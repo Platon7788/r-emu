@@ -349,6 +349,15 @@ thread_local! {
     static INTERVAL_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Visit validated ranges without constructing import/export records.
+pub(crate) fn visit_ranges_with(
+    image: &PeImage,
+    checkpoint: &crate::cancel::Checkpoint<'_>,
+    visit: &mut impl FnMut(LoaderWrittenKind, u32, u32),
+) -> Result<()> {
+    walk_ranges::<true>(image, checkpoint, visit)
+}
+
 fn walk_ranges<const COUNT: bool>(
     image: &PeImage,
     checkpoint: &crate::cancel::Checkpoint<'_>,

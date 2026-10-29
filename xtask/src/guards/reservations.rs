@@ -216,6 +216,30 @@ fn is_compile_time_size(size: &str) -> bool {
 /// calls.
 const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
+        "function_map/x86/sources.rs",
+        "count",
+        1,
+        "one interval per actual validated loader write, counted by a record-free visitor before allocation and admitted under Held::Sources; not a declared table count",
+    ),
+    (
+        "function_map/x86/sources.rs",
+        "metadata.len() + 16",
+        1,
+        "already read data symbols plus at most sixteen data directories; interval and merge buffers admitted under Held::Sources before allocation",
+    ),
+    (
+        "function_map/x86/sources.rs",
+        "capacity - self.root_proposals.len()",
+        1,
+        "root rows doubled from their own admitted count within the shared proposal bound; old and new blocks admitted under Held::Sources before growth",
+    ),
+    (
+        "function_map/x86/sources.rs",
+        "self.nodes.len()",
+        2,
+        "first-site and R3 rows for nodes already admitted under the candidate allowance and Held::Nodes; their per-node bytes include both arrays",
+    ),
+    (
         "function_map/x86/components.rs",
         "plans.len()",
         1,
@@ -254,8 +278,8 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
         "function_map/x86/support.rs",
         "nodes.len()",
-        10,
-        "six adjacency/evidence fields, the call-refresh input bit and three fields in each of the two reach caches, per already admitted dense node, bounded by the candidate allowance and stated in limits.rs (review M3: not charged to the relation entries); never a PE declaration (S2b r4, r6a, r6b)",
+        12,
+        "six adjacency/evidence fields, the mutable root-admission and refusal arrays, the call-refresh input bit and three fields in each of the two reach caches, per already admitted dense node, bounded by the candidate allowance and stated in limits.rs (review M3: not charged to the relation entries); never a PE declaration (S2b r4, r6a, r6b)",
     ),
     (
         "function_map/x86.rs",

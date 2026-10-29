@@ -29,7 +29,7 @@ fn compare(
     differences: &mut Vec<serde_json::Value>,
 ) -> Output {
     let (out, trace) = validation::capture(|| {
-        discover(
+        discover_s2(
             image,
             &roots.iter().copied().collect(),
             &mut Budget::for_image(image),
@@ -438,11 +438,12 @@ fn seeded_delta_transitions_match_frozen_lab() {
                 );
                 // Production limits for the image's own budget (see
                 // `compare_lab_image`).
-                let work = if bytes.is_none() {
+                let mut work = if bytes.is_none() {
                     Work::for_image(&image, budget.byte_limit)
                 } else {
                     Work::new()
                 };
+                work.s2_sources = true;
                 discover_with_work(
                     &image,
                     &roots.iter().copied().collect(),

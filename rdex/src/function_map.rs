@@ -1115,6 +1115,9 @@ fn rva_of(image: &PeImage, va: u64) -> Option<u32> {
 struct Builder<'a, 'c, 'p> {
     image: &'a PeImage,
     starts: BTreeMap<u32, Vec<Evidence>>,
+    /// A parsed nonempty CF table restricts pointer proposals even when no
+    /// entry qualifies as a code seed.
+    has_cf: bool,
     data: Vec<DataSymbol>,
     diagnostics: Diagnostics,
     /// See [`FunctionMap::build_work`].
@@ -1566,6 +1569,7 @@ impl FunctionMap {
         let mut b = Builder {
             image,
             starts: BTreeMap::new(),
+            has_cf: false,
             data: Vec::new(),
             diagnostics: Diagnostics::new(),
             work: 0,
@@ -1714,6 +1718,7 @@ impl FunctionMap {
         // --- The load config: Guard CF and SafeSEH.
         match read_guard_table(image, GuardTable::CfFunction) {
             Ok(entries) => {
+                b.has_cf = !entries.is_empty();
                 let mut stride = checkpoint.stride(cancel::PER_ITEM);
                 for entry in entries {
                     if stride.tick() {
@@ -3315,7 +3320,8 @@ fn discover(
         }
     } else if let Some(trace) = x86_trace {
         let known: BTreeSet<u32> = b.starts.keys().copied().collect();
-        let found = x86::discover(image, &known, &mut budget, checkpoint);
+        let found =
+            x86::discover_metadata(image, &known, &mut budget, checkpoint, &b.data, b.has_cf);
         let seeds = std::mem::take(&mut trace.seeds);
         *trace = found.usage;
         trace.seeds = seeds;
@@ -3323,16 +3329,11 @@ fn discover(
             return found.candidates;
         }
         let mut stride = checkpoint.stride(cancel::PER_ITEM);
-        for (target, site) in found.accepted {
+        for (target, evidence) in found.accepted {
             if stride.tick() {
                 return found.candidates;
             }
-            b.start(
-                Some(target),
-                va(target),
-                Evidence::DirectCall { site },
-                "direct call target",
-            );
+            b.start(Some(target), va(target), evidence, "x86 discovery target");
         }
         b.diagnostics.entries.extend(found.diagnostics.entries);
         return found.candidates;

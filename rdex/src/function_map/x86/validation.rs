@@ -386,7 +386,8 @@ fn changes(before: &[(u32, Node)], after: &[(u32, Node)]) -> (usize, usize, usiz
     }
     (changed, new + after.len() - b, removed + before.len() - a)
 }
-// Frozen before the dense/delta work. This path deliberately re-judges every
+// Full reference from before the dense/delta work, extended with root inputs.
+// This path deliberately re-judges every
 // node, rebuilds support twice and constructs a fresh containment index each
 // round. It starts from an independent copy of the pre-judgement state, so it
 // shares neither memo bits nor spending with the production judgement.
@@ -422,6 +423,9 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             validation_residue: self.validation_residue,
             bodies: self.bodies.clone(),
             proposals: self.proposals.clone(),
+            root_proposals: self.root_proposals.clone(),
+            cxx_slots: self.cxx_slots.clone(),
+            has_cf: self.has_cf,
             first_sites: self.first_sites.clone(),
             r3: self.r3.clone(),
             reloc: self.reloc.clone(),
@@ -481,6 +485,24 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         let clock = self.round_profile.clock();
         let mut evidence = BTreeSet::new();
         let mut rejected = BTreeMap::new();
+        let mut calls = BTreeSet::new();
+        let mut origins = BTreeMap::new();
+        for p in &self.root_proposals {
+            if self.stride.tick() {
+                break;
+            }
+            if let Some(reason) = self.root_refusal(p) {
+                rejected.entry(p.target).or_insert(reason);
+                if matches!(
+                    reason,
+                    Reason::ScopeFunclet { .. } | Reason::ProposerDemoted { .. }
+                ) {
+                    origins.entry(p.target).or_insert(reason);
+                }
+            } else {
+                evidence.insert(p.target);
+            }
+        }
         // C1d part 3: the reference reads each proposal's addresses from its
         // own record, never through the ids production reads.
         assert_eq!(self.proposal_rvas.len(), self.proposals.len());
@@ -490,6 +512,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             }
             if !proposal.cut {
                 evidence.insert(target);
+                calls.insert(target);
             } else {
                 rejected.entry(target).or_insert(Reason::NotJudged);
             }
@@ -498,11 +521,36 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         self.round_profile.finish(Phase::Evidence, clock);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
-        for (&at, node) in &mut self.nodes {
+        for (id, (&at, node)) in (&mut self.nodes).into_iter().enumerate() {
             if self.stride.tick() {
                 break;
             }
-            if node.table || matches!(node.reason, Some(Reason::JumpThunkTarget { .. })) {
+            if node.table {
+                continue;
+            }
+            if !evidence.contains(&at)
+                && let Some(&reason) = origins.get(&at)
+            {
+                node.reason = Some(reason);
+                node.rule = reason_rule(reason);
+                node.accepted = false;
+                node.viable = false;
+                continue;
+            }
+            if let Some(Some(R3Row {
+                decode: Some((_, facts)),
+                ..
+            })) = self.r3.get(id)
+                && facts.mnemonic() == Mnemonic::Jmp
+                && facts.len() == 5
+                && let Some(target) = facts.near()
+            {
+                node.reason = Some(Reason::JumpThunkTarget { target });
+                node.rule = Some(Rule::R3);
+                node.accepted = false;
+                continue;
+            }
+            if matches!(node.reason, Some(Reason::JumpThunkTarget { .. })) {
                 continue;
             }
             node.reason = bodies
@@ -546,7 +594,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             });
             node.accepted = node.reason.is_none() && evidence.contains(&at);
             if evidence.contains(&at) {
-                node.call = true;
+                node.call = calls.contains(&at);
             }
         }
         #[cfg(any(test, rdex_x86_validation))]
@@ -635,6 +683,17 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             if node.table {
                 reached.insert(at);
                 queue.push_back(at);
+            }
+        }
+        for p in &self.root_proposals {
+            if self.stride.tick() {
+                return 0;
+            }
+            if self.root_refusal(p).is_none()
+                && self.nodes.get(&p.target).is_some_and(|n| n.accepted)
+                && reached.insert(p.target)
+            {
+                queue.push_back(p.target);
             }
         }
         for (&owner, targets) in graph {
@@ -1073,7 +1132,7 @@ impl Graph for CheckedGraph<'_, '_> {
 }
 
 /// Frozen 21136b05 relations.rs SHA256 e47855c36e203065b407b494d9fc9b5a250905247b03939f970ee251473d9415
-/// Only constructor test-cfg and visibility adapted; algorithm unchanged.
+/// The pre-delta graph reference, extended with S3 non-call tail ownership.
 #[allow(
     dead_code,
     reason = "Independent frozen oracle deliberately retains all original graph paths"
@@ -1291,6 +1350,14 @@ mod frozen {
                         return;
                     }
                     if body.entry(at, 0x20, self.checkpoint) && data(&owned, at) {
+                        inside.push((at, at.saturating_add(1)));
+                    }
+                    if body.owners.iter().any(|run| {
+                        run.tail
+                            && run.lo <= at
+                            && at < run.hi
+                            && (!run.weak || body.entry(at, 0x20, self.checkpoint))
+                    }) {
                         inside.push((at, at.saturating_add(1)));
                     }
                 }

@@ -280,8 +280,10 @@ enum Held {
     /// The sparse components cache's plans, each counted when it is made
     /// (C1c part 3); their rows are counted per node.
     Components,
+    /// Root source rows and the admitted initial exclusion intervals.
+    Sources,
 }
-const HELD_KINDS: usize = 10;
+const HELD_KINDS: usize = 11;
 // How every weight is derived (C1b part 2). A weight is an upper bound on
 // what one unit holds at the worst instant, never an average, and is
 // computed from the stored types' `size_of`:
@@ -543,7 +545,7 @@ const NODE_PHASES: [(&str, u64); 14] = [
         "output",
         vec_unit(std::mem::size_of::<Candidate>())
             + heap_block(std::mem::size_of::<Evidence>())
-            + vec_unit(std::mem::size_of::<(u32, u32)>())
+            + vec_unit(std::mem::size_of::<(u32, Evidence)>())
             + 2 * btree_more(4, std::mem::size_of::<&str>()),
     ),
 ];
@@ -690,6 +692,9 @@ struct Work {
     /// The first invariant check that failed (review M3): a local cut in a
     /// release build, never a panic of the host.
     invariant: Cell<Option<&'static str>>,
+    /// Preserve the frozen S2 accounting fixtures while sources are ported.
+    #[cfg(test)]
+    s2_sources: bool,
 }
 impl Work {
     fn new() -> Self {
@@ -724,6 +729,8 @@ impl Work {
             held_limit: crate::limits::MAX_X86_RETAINED_BYTES,
             held_cut: Cell::new(false),
             invariant: Cell::new(None),
+            #[cfg(test)]
+            s2_sources: false,
         }
     }
     /// Set what `kind` holds to `bytes` (C1 part 2), unless that would grow
@@ -1319,7 +1326,14 @@ impl Sites {
     }
     /// The lowest site at or above `from`: the sites in ascending order,
     /// one call each, with no copy of them.
+    #[cfg(test)]
     fn next_from(&self, from: u32) -> Option<u32> {
+        self.next_from_checked(from, &mut || false)
+    }
+    fn next_from_checked(&self, from: u32, stop: &mut impl FnMut() -> bool) -> Option<u32> {
+        if stop() {
+            return None;
+        }
         let mut held = None;
         let mut i = self.stretches.partition_point(|s| s.1 <= from);
         while let Some(&(lo, hi, first)) = self.stretches.get(i) {
@@ -1328,6 +1342,9 @@ impl Sites {
             let mut w = first + n / 64;
             let mut word = self.words[w] & (!0u64 << (n % 64));
             loop {
+                if stop() {
+                    return None;
+                }
                 if word != 0 {
                     held = Some(lo + ((w - first) * 64) as u32 + word.trailing_zeros());
                     break;
@@ -1628,7 +1645,7 @@ const STACK_SORTED_ROWS: usize = 4096 / std::mem::size_of::<(u32, u8)>();
 type Stretch<'a> = (usize, usize, &'a [u8], Decoder<'a>);
 
 pub(super) struct Output {
-    pub accepted: Vec<(u32, u32)>,
+    pub accepted: Vec<(u32, Evidence)>,
     pub candidates: Vec<Candidate>,
     pub diagnostics: Diagnostics,
     pub rules: BTreeMap<u32, &'static str>,
@@ -1682,6 +1699,9 @@ struct Engine<'a, 'c, 'p> {
     bodies: Bodies,
     /// DirectCall proposing sites; storage is bounded by instruction visits.
     proposals: Vec<Proposal>,
+    root_proposals: Vec<sources::Root>,
+    cxx_slots: BTreeMap<u32, (u32, u32)>,
+    has_cf: bool,
     /// Lowest proposing site per node id (`u32::MAX`: none); 4 bytes per
     /// node, bounded by the candidate cap.
     first_sites: Vec<u32>,
@@ -2160,6 +2180,20 @@ impl<'a> Engine<'a, '_, '_> {
             if !self.hold_eh(key + rows) {
                 return Vec::new();
             }
+            if let Some(records) = &records {
+                for &(site, target) in records {
+                    if self.stride.tick() {
+                        break;
+                    }
+                    if !self.cxx_slots.contains_key(&site)
+                        && !self.hold_eh(tree_element(self.cxx_slots.is_empty(), 4, 8))
+                    {
+                        break;
+                    }
+                    let chosen = self.cxx_slots.entry(site).or_insert((table, target));
+                    *chosen = (*chosen).min((table, target));
+                }
+            }
             self.cxx.insert(table, records);
         }
         // The targets handed to the caller: one list of exactly the records'
@@ -2220,7 +2254,10 @@ impl<'a> Engine<'a, '_, '_> {
         let mut referenced = Vec::new();
         // The sites in ascending order straight from the bitset: no copy.
         let mut from = Some(0);
-        while let Some(site) = from.and_then(|from| self.reloc.next_from(from)) {
+        while let Some(site) = from.and_then(|from| {
+            self.reloc
+                .next_from_checked(from, &mut || self.stride.tick())
+        }) {
             from = site.checked_add(1);
             if self.stride.tick() || self.budget.left < 15 || self.work.cut.get() {
                 break;
@@ -2528,7 +2565,7 @@ impl<'a> Engine<'a, '_, '_> {
             return true;
         }
         if !self.work.admit(
-            self.proposals.len() as u64,
+            (self.proposals.len() + self.root_proposals.len()) as u64,
             self.work.proposal_limit,
             &self.work.proposal_cut,
         ) {
@@ -3168,6 +3205,7 @@ impl<'a> Engine<'a, '_, '_> {
         self.decoded.retained_bytes()
             + self.bodies.retained_bytes()
             + (self.proposals.capacity() * size_of::<Proposal>()) as u64
+            + (self.root_proposals.capacity() * size_of::<sources::Root>()) as u64
             + self.support.retained_bytes()
             + (self.tables.capacity() * size_of::<(u32, Option<u32>)>()) as u64
             + self.retained_dispatch_bytes() as u64
@@ -3206,6 +3244,7 @@ impl<'a> Engine<'a, '_, '_> {
         {
             return Vec::new();
         }
+        self.refresh_roots();
         if !self
             .judgement
             .prepare(&self.nodes, &mut self.support, &mut self.stride)
@@ -3231,7 +3270,35 @@ impl<'a> Engine<'a, '_, '_> {
             let id = id as usize;
             let at = self.nodes.address(id);
             self.nodes.edit(id, |node| {
-                if node.table || matches!(node.reason, Some(Reason::JumpThunkTarget { .. })) {
+                if node.table {
+                    return;
+                }
+                if !self.support.evidence[id]
+                    && let Some(
+                        reason @ (Reason::ScopeFunclet { .. } | Reason::ProposerDemoted { .. }),
+                    ) = self.support.root_reason[id]
+                {
+                    node.reason = Some(reason);
+                    node.rule = reason_rule(reason);
+                    node.accepted = false;
+                    self.judgement.local[id] = Some(node.clone());
+                    self.support.dirty[id] = false;
+                    return;
+                }
+                if let Some(Some(R3Row {
+                    decode: Some((_, facts)),
+                    ..
+                })) = self.r3.get(id)
+                    && facts.mnemonic() == Mnemonic::Jmp
+                    && facts.len() == 5
+                    && let Some(target) = facts.near()
+                {
+                    node.reason = Some(Reason::JumpThunkTarget { target });
+                    node.rule = Some(Rule::R3);
+                    node.accepted = false;
+                    return;
+                }
+                if matches!(node.reason, Some(Reason::JumpThunkTarget { .. })) {
                     return;
                 }
                 if !self.support.dirty[id] {
@@ -3275,6 +3342,11 @@ impl<'a> Engine<'a, '_, '_> {
                         })
                     })
                     .or_else(|| {
+                        (!self.support.evidence[id])
+                            .then_some(self.support.root_reason[id])
+                            .flatten()
+                    })
+                    .or_else(|| {
                         (!self.support.evidence[id] && self.support.rejected[id])
                             .then_some(Reason::NotJudged)
                     });
@@ -3290,7 +3362,7 @@ impl<'a> Engine<'a, '_, '_> {
                 });
                 node.accepted = node.reason.is_none() && self.support.evidence[id];
                 if self.support.evidence[id] {
-                    node.call = true;
+                    node.call = self.support.has_calls(id);
                 }
                 self.judgement.local[id] = Some(node.clone());
                 self.support.dirty[id] = false;
@@ -3369,19 +3441,6 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let mut live = std::mem::take(&mut self.views.live);
         let relation_changes = self.views.relation_changes(&self.nodes);
-        // Review L-g: S2 accepts DirectCall targets only, so no accepted
-        // discovery is non-call, and the index's exclusion of tail-owned runs
-        // never meets the lab's tail-owned edge to a non-call node.
-        #[cfg(debug_assertions)]
-        for at in &relation_changes {
-            debug_assert!(
-                !self
-                    .nodes
-                    .get(at)
-                    .is_some_and(|n| n.accepted && !n.table && !n.call),
-                "an accepted non-call discovery at {at:#x}"
-            );
-        }
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::LiveTables, phase_clock);
         self.profile.part("views", &mut pc);
@@ -3616,6 +3675,7 @@ fn reason_rule(reason: Reason) -> Option<Rule> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn discover(
     image: &PeImage,
     known: &BTreeSet<u32>,
@@ -3625,6 +3685,7 @@ pub(super) fn discover(
     discover_ordered(image, known, budget, checkpoint, false)
 }
 
+#[cfg(test)]
 fn discover_ordered(
     image: &PeImage,
     known: &BTreeSet<u32>,
@@ -3643,6 +3704,7 @@ fn discover_ordered(
     )
 }
 
+#[cfg(test)]
 fn discover_with_work(
     image: &PeImage,
     known: &BTreeSet<u32>,
@@ -3651,6 +3713,52 @@ fn discover_with_work(
     reverse: bool,
     work: Rc<Work>,
     initial_scope: u64,
+) -> Output {
+    discover_with_metadata(
+        image,
+        known,
+        budget,
+        checkpoint,
+        reverse,
+        work,
+        initial_scope,
+        &[],
+        false,
+    )
+}
+
+pub(super) fn discover_metadata(
+    image: &PeImage,
+    known: &BTreeSet<u32>,
+    budget: &mut Budget,
+    checkpoint: &Checkpoint<'_>,
+    metadata: &[super::DataSymbol],
+    has_cf: bool,
+) -> Output {
+    discover_with_metadata(
+        image,
+        known,
+        budget,
+        checkpoint,
+        false,
+        Rc::new(Work::for_image(image, budget.byte_limit)),
+        0,
+        metadata,
+        has_cf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_with_metadata(
+    image: &PeImage,
+    known: &BTreeSet<u32>,
+    budget: &mut Budget,
+    checkpoint: &Checkpoint<'_>,
+    reverse: bool,
+    work: Rc<Work>,
+    initial_scope: u64,
+    metadata: &[super::DataSymbol],
+    has_cf: bool,
 ) -> Output {
     let total_clock = std::env::var_os("RDEX_X86_PROFILE").map(|_| Instant::now());
     round_probe(&work);
@@ -3726,7 +3834,7 @@ fn discover_with_work(
         // blocks are freed.
         work.hold(Held::Relocations, relocation_bytes(&reloc, &bits));
         let mut at = 0;
-        while let Some(site) = reloc.next_from(at) {
+        while let Some(site) = reloc.next_from_checked(at, &mut || stride.tick()) {
             if stride.tick() {
                 break;
             }
@@ -3779,6 +3887,9 @@ fn discover_with_work(
         validation_residue: 0,
         bodies: Bodies::default(),
         proposals: Vec::new(),
+        root_proposals: Vec::new(),
+        cxx_slots: BTreeMap::new(),
+        has_cf,
         first_sites: Vec::new(),
         r3: Vec::new(),
         reloc,
@@ -3840,6 +3951,13 @@ fn discover_with_work(
     }
     let facts_clock = e.profile.clock();
     e.facts();
+    #[cfg(test)]
+    let collect_sources = !e.work.s2_sources;
+    #[cfg(not(test))]
+    let collect_sources = true;
+    if collect_sources {
+        e.relocated(metadata);
+    }
     // C1d part 3: the scan's interval ends here for the probe.
     round_probe(&e.work);
     if let Some(clock) = facts_clock {
@@ -4159,12 +4277,27 @@ fn discover_with_work(
         if n.table {
             continue;
         }
-        let site = e
+        let call_site = e
             .nodes
             .id(at)
             .and_then(|id| e.first_sites.get(id).copied())
-            .filter(|&site| site != u32::MAX)
-            .unwrap_or(at);
+            .filter(|&site| site != u32::MAX);
+        let mut evidence = Vec::new();
+        if let Some(site) = call_site {
+            evidence.push(Evidence::DirectCall { site });
+        }
+        let begin = e.root_proposals.partition_point(|p| p.target < at);
+        for p in e.root_proposals[begin..]
+            .iter()
+            .take_while(|p| p.target == at)
+        {
+            if e.stride.tick() {
+                break;
+            }
+            if e.root_refusal(p).is_none() || p.observed {
+                evidence.push(p.evidence());
+            }
+        }
         let reason = if n.accepted {
             domain_reason(image.machine(), e.has_reloc, e.reloc_refused)
         } else {
@@ -4182,11 +4315,12 @@ fn discover_with_work(
             *reasons.entry(reason_label(reason)).or_insert(0usize) += 1;
             out.candidates.push(Candidate {
                 start: at,
-                evidence: vec![Evidence::DirectCall { site }],
+                evidence,
                 reason,
             });
         } else {
-            out.accepted.push((at, site));
+            out.accepted
+                .extend(evidence.into_iter().map(|evidence| (at, evidence)));
         }
     }
     // C1e2: PE0372's text is admitted before the bounds and PE0370 are
@@ -4229,7 +4363,7 @@ fn discover_with_work(
         ),
         (
             "proposals",
-            e.proposals.len() as u64,
+            (e.proposals.len() + e.root_proposals.len()) as u64,
             e.work.proposal_limit,
             e.work.proposal_cut.get(),
         ),
@@ -4350,6 +4484,8 @@ fn discover_with_work(
     checkpoint.release((
         e.bodies,
         e.proposals,
+        e.root_proposals,
+        e.cxx_slots,
         e.nodes,
         e.bits,
         e.reloc,
@@ -4489,7 +4625,7 @@ impl Engine<'_, '_, '_> {
             walk_bytes += body.bytes;
         }
         let work_note = format!(
-            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: unbacked entries {}/{}, cut={}, unbacked pages {}/{}, cut={}; decode cache holds {} entries, {} pages; MAX_X86_RETAINED_BYTES={}: peak {}, cut={}; at the peak by kind (decode, bodies, walk, proposals, relations, dispatch and EH caches, nodes, relocations, selection, component plans) {:?}; invariant check failed={}",
+            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: unbacked entries {}/{}, cut={}, unbacked pages {}/{}, cut={}; decode cache holds {} entries, {} pages; MAX_X86_RETAINED_BYTES={}: peak {}, cut={}; at the peak by kind (decode, bodies, walk, proposals, relations, dispatch and EH caches, nodes, relocations, selection, component plans, root sources) {:?}; invariant check failed={}",
             self.work.instruction_limit,
             self.work.instructions.get(),
             self.work.relation_limit,

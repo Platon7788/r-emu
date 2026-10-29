@@ -11,7 +11,8 @@ use super::*;
 /// queued entries (u32 since C1c lever 4).
 pub(super) const NODE_BYTES: u64 = 2
     * (vec_kept(std::mem::size_of::<Vec<u32>>()) + heap_block(4 * std::mem::size_of::<u32>()))
-    + 4 * vec_kept(1)
+    + 5 * vec_kept(1)
+    + vec_kept(std::mem::size_of::<Option<Reason>>())
     + 3 * vec_kept(4)
     + 2 * (2 * vec_kept(1) + 3 * vec_kept(4));
 /// The largest element of the lists above (C1d part 2): a list header.
@@ -41,6 +42,8 @@ pub(super) struct Support {
     /// Targets of each owner, by node id (C1c lever 4: u32 ids).
     pub outgoing: Vec<Vec<u32>>,
     pub evidence: Vec<bool>,
+    pub roots: Vec<bool>,
+    pub root_reason: Vec<Option<Reason>>,
     pub rejected: Vec<bool>,
     pub proposer: Vec<u32>,
     pub dirty: Vec<bool>,
@@ -63,6 +66,18 @@ pub(super) struct Support {
     poisoned: bool,
 }
 impl Support {
+    pub fn set_root(&mut self, id: usize, admitted: bool, reason: Option<Reason>) {
+        if self.roots[id] != admitted || self.root_reason[id] != reason {
+            self.roots[id] = admitted;
+            self.root_reason[id] = reason;
+            self.evidence[id] = admitted || !self.incoming[id].is_empty();
+            self.mark_dirty(id);
+            self.new_targets.push(id);
+        }
+    }
+    pub fn has_calls(&self, id: usize) -> bool {
+        !self.incoming[id].is_empty()
+    }
     pub fn mark_dirty(&mut self, id: usize) {
         if !self.dirty[id] {
             self.dirty[id] = true;
@@ -115,6 +130,8 @@ impl Support {
         let old = self.dirty.len();
         self.outgoing.resize_with(nodes.len(), Vec::new);
         self.evidence.resize(nodes.len(), false);
+        self.roots.resize(nodes.len(), false);
+        self.root_reason.resize(nodes.len(), None);
         self.rejected.resize(nodes.len(), false);
         self.proposer.resize(nodes.len(), u32::MAX);
         self.dirty.resize(nodes.len(), true);
@@ -199,6 +216,7 @@ impl Support {
             nodes,
             &self.outgoing,
             &self.incoming,
+            &self.roots,
             &self.new_targets,
             &changed,
             stride,
@@ -307,11 +325,13 @@ impl Reach {
     /// id's accepted bit equals its recorded input. False when a cancel
     /// stopped it, or stopped an earlier update: the inputs then hold part
     /// of an update and are never read again (review L7).
+    #[allow(clippy::too_many_arguments)] // Parallel adjacency, roots and delta inputs.
     fn update(
         &mut self,
         nodes: &Nodes,
         outgoing: &[Vec<u32>],
         incoming: &[Vec<u32>],
+        roots: &[bool],
         targets: &[usize],
         changed: &[u32],
         stride: &mut Stride<'_, '_>,
@@ -319,15 +339,17 @@ impl Reach {
         if self.poisoned {
             return false;
         }
-        let done = self.update_all(nodes, outgoing, incoming, targets, changed, stride);
+        let done = self.update_all(nodes, outgoing, incoming, roots, targets, changed, stride);
         self.poisoned = !done;
         done
     }
+    #[allow(clippy::too_many_arguments)] // Same inputs as the cancellation wrapper.
     fn update_all(
         &mut self,
         nodes: &Nodes,
         outgoing: &[Vec<u32>],
         incoming: &[Vec<u32>],
+        roots: &[bool],
         targets: &[usize],
         changed: &[u32],
         stride: &mut Stride<'_, '_>,
@@ -385,6 +407,7 @@ impl Reach {
             }
             let id = id as usize;
             if nodes.by_id(id).table
+                || (roots[id] && self.input[id])
                 || (self.input[id]
                     && incoming[id].iter().any(|&owner| {
                         self.marked[owner as usize] != self.epoch && self.reached[owner as usize]

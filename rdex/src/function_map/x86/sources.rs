@@ -1,8 +1,6 @@
 //! Streaming source selection over the library's validated relocation sites.
 use super::*;
 
-// Admission into the support graph is still pending.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct RelocatedPointers<'a> {
     image: &'a PeImage,
     sites: &'a Sites,
@@ -12,7 +10,6 @@ pub(super) struct RelocatedPointers<'a> {
     checkpoint: &'a Checkpoint<'a>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<'a> RelocatedPointers<'a> {
     /// `loader` and `data` are sorted, merged half-open intervals.
     pub fn new(
@@ -31,13 +28,25 @@ impl<'a> RelocatedPointers<'a> {
             checkpoint,
         }
     }
+    pub fn starting_at(mut self, from: u32) -> Self {
+        self.from = Some(from);
+        self
+    }
 }
 
 impl Iterator for RelocatedPointers<'_> {
     type Item = (u32, u32);
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(site) = self.from.and_then(|from| self.sites.next_from(from)) {
+        if self.checkpoint.poll() {
+            self.from = None;
+            return None;
+        }
+        let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
+        while let Some(site) = self
+            .from
+            .and_then(|from| self.sites.next_from_checked(from, &mut || stride.tick()))
+        {
             self.from = site.checked_add(1);
             if self.checkpoint.poll() {
                 self.from = None;
@@ -85,4 +94,298 @@ impl Iterator for RelocatedPointers<'_> {
         self.from = None;
         None
     }
+}
+
+/// Ownerless proposals are stored apart from call adjacency: they seed reach
+/// without adding an artificial owner or making a table root immutable.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Root {
+    pub target: u32,
+    pub site: u32,
+    pub forwarded: bool,
+    /// Diagnostic source retained when every proposal becomes inadmissible.
+    /// It never grants support; an origin-site refusal clears it.
+    pub observed: bool,
+}
+impl Root {
+    pub fn evidence(self) -> Evidence {
+        if self.forwarded {
+            Evidence::JumpThunkTarget { site: self.site }
+        } else {
+            Evidence::RelocatedPointer { site: self.site }
+        }
+    }
+}
+
+impl Engine<'_, '_, '_> {
+    fn root_bytes(&self) -> u64 {
+        exact_block(self.root_proposals.capacity(), std::mem::size_of::<Root>())
+            + self.root_proposals.len() as u64 * root_output_bytes()
+    }
+
+    pub(super) fn relocated(&mut self, metadata: &[super::super::DataSymbol]) {
+        let mut count = 0usize;
+        let mut only_iat = true;
+        let result = crate::loader_written::visit_ranges_with(
+            self.image,
+            self.checkpoint,
+            &mut |kind, _, _| {
+                count += 1;
+                only_iat &= matches!(
+                    kind,
+                    crate::loader_written::LoaderWrittenKind::Iat
+                        | crate::loader_written::LoaderWrittenKind::DelayIat
+                );
+            },
+        );
+        if let Err(error) = result {
+            self.diagnostics.push(Refusal::degraded(
+                "x86 relocated pointers",
+                format!("loader-written exclusions could not be read: {error}"),
+                diagnostics::FUNCTION_MAP_SOURCE_REFUSED,
+            ));
+            return;
+        }
+        // Exact-capacity input lists and at most two sort/merge buffers. The
+        // reader's count walk constructs no import/export record collection.
+        let transient = 4 * (exact_block(count, 8) + exact_block(metadata.len() + 16, 8));
+        if !self.work.hold(Held::Sources, transient) {
+            return;
+        }
+        let mut loader = Vec::with_capacity(count);
+        let mut filled = 0usize;
+        let result = crate::loader_written::visit_ranges_with(
+            self.image,
+            self.checkpoint,
+            &mut |_, at, len| {
+                filled += 1;
+                if loader.len() < count {
+                    loader.push((at, at.saturating_add(len)));
+                }
+            },
+        );
+        if result.is_err() || filled != count {
+            self.diagnostics.push(Refusal::degraded(
+                "x86 relocated pointers",
+                "loader-written exclusion fill did not complete",
+                diagnostics::FUNCTION_MAP_SOURCE_REFUSED,
+            ));
+            return;
+        }
+        let mut excluded = Vec::with_capacity(metadata.len() + 16);
+        for symbol in metadata {
+            if self.stride.tick() {
+                return;
+            }
+            excluded.push((
+                symbol.start,
+                symbol
+                    .extent
+                    .as_ref()
+                    .map_or(symbol.start.saturating_add(1), |r| r.end),
+            ));
+        }
+        for index in 0..16 {
+            if let Some((at, len)) = self.image.data_directory(index) {
+                excluded.push((at, at.saturating_add(len)));
+            }
+        }
+        super::super::discovery::merge_in_place_under(&mut loader, self.checkpoint);
+        super::super::discovery::merge_in_place_under(&mut excluded, self.checkpoint);
+        let mut from = Some(0);
+        while let Some((site, target)) = from.and_then(|from| {
+            RelocatedPointers::new(self.image, &self.reloc, &loader, &excluded, self.checkpoint)
+                .starting_at(from)
+                .next()
+        }) {
+            from = site.checked_add(1);
+            if !self.propose_root(target, site, transient) {
+                break;
+            }
+        }
+        // R4 needs precisely these intervals when there are no other loader
+        // writes. Move the admitted block into its existing cache rather than
+        // allocating and sorting a million IAT rows a second time.
+        if only_iat
+            && self.work.holds(true, Invariant::IatFillWalk)
+            && self.hold_eh(crate::loader_written::iat_bytes(loader.capacity()))
+        {
+            self.iat = Some(loader);
+        } else {
+            drop(loader);
+        }
+        drop(excluded);
+        self.work.hold(Held::Sources, self.root_bytes());
+        self.root_proposals
+            .sort_unstable_by_key(|p| (p.target, p.site, p.forwarded));
+    }
+
+    fn propose_root(&mut self, mut target: u32, site: u32, transient: u64) -> bool {
+        let begin = self.root_proposals.len();
+        let mut forwarded = false;
+        loop {
+            if self.stride.tick()
+                || !self.image.is_code_rva(target)
+                || self.root_proposals[begin..]
+                    .iter()
+                    .any(|p| p.target == target)
+            {
+                break;
+            }
+            let id = if let Some(id) = self.nodes.id(target) {
+                id
+            } else {
+                if self.nodes.len() >= self.budget.candidate_limit {
+                    self.capped = true;
+                    self.budget.candidates_capped = true;
+                    break;
+                }
+                if !self
+                    .work
+                    .hold(Held::Nodes, (self.nodes.len() as u64 + 1) * NODE_BYTES)
+                {
+                    return false;
+                }
+                self.nodes.insert(target, Node::default());
+                self.nodes.len() - 1
+            };
+            if self.nodes.by_id(id).table {
+                break;
+            }
+            if !self.work.admit(
+                (self.proposals.len() + self.root_proposals.len()) as u64,
+                self.work.proposal_limit,
+                &self.work.proposal_cut,
+            ) {
+                return false;
+            }
+            let capacity = grown(self.root_proposals.len(), self.root_proposals.capacity());
+            let bytes = exact_block(capacity, std::mem::size_of::<Root>())
+                + (self.root_proposals.len() as u64 + 1) * root_output_bytes();
+            let old = if capacity == self.root_proposals.capacity() {
+                0
+            } else {
+                exact_block(self.root_proposals.capacity(), std::mem::size_of::<Root>())
+            };
+            if !self
+                .work
+                .grow(Held::Sources, transient + bytes + old, transient + bytes)
+            {
+                return false;
+            }
+            self.root_proposals
+                .reserve_exact(capacity - self.root_proposals.len());
+            self.root_proposals.push(Root {
+                target,
+                site,
+                forwarded,
+                observed: false,
+            });
+            self.first_sites.resize(self.nodes.len(), u32::MAX);
+            self.r3.resize(self.nodes.len(), None);
+            if let Some(&owner) = self.eh4.get(&target) {
+                self.root_proposals.last_mut().unwrap().observed = true;
+                let node = self.nodes.by_id_mut(id);
+                node.reason = Some(Reason::ScopeFunclet { owner });
+                node.rule = Some(Rule::R2);
+                break;
+            }
+            let decoded = self.auxiliary(target, Stage::R3);
+            if let Some(entry) = self.decoded.find(target)
+                && let Some(facts) = self.decoded.known(entry)
+            {
+                self.r3[id] = Some(R3Row {
+                    eh4: None,
+                    decode: Some((entry as u32, facts)),
+                });
+            }
+            if let Some((i, _)) = decoded
+                && i.mnemonic() == Mnemonic::Jmp
+                && i.len() == 5
+                && let Some(destination) = i.near()
+            {
+                let node = self.nodes.by_id_mut(id);
+                node.reason = Some(Reason::JumpThunkTarget {
+                    target: destination,
+                });
+                node.rule = Some(Rule::R3);
+                self.root_proposals.last_mut().unwrap().observed = true;
+                target = destination;
+                forwarded = true;
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    pub(super) fn root_refusal(&self, p: &Root) -> Option<Reason> {
+        // R2 records its source before the oracle constructs a proposal.
+        if self.eh4.contains_key(&p.target) {
+            return None;
+        }
+        if let Some(&(table, target)) = self.cxx_slots.get(&p.site) {
+            if !p.forwarded && target == p.target {
+                return Some(Reason::ScopeFunclet { owner: table });
+            }
+            if p.forwarded && pointer(self.image, p.site) == Some(target) {
+                return Some(Reason::ProposerDemoted { proposer: target });
+            }
+        }
+        if !p.forwarded && self.table_slots.contains(&p.site) {
+            return Some(Reason::Data);
+        }
+        if self.has_cf {
+            return Some(Reason::NotInGuardTable);
+        }
+        None
+    }
+
+    pub(super) fn refresh_roots(&mut self) {
+        let mut begin = 0;
+        while begin < self.root_proposals.len() {
+            if self.stride.tick() {
+                return;
+            }
+            let target = self.root_proposals[begin].target;
+            let end = begin + self.root_proposals[begin..].partition_point(|p| p.target == target);
+            let mut admitted = false;
+            let mut reason = None;
+            let mut origin = None;
+            for p in &self.root_proposals[begin..end] {
+                if self.stride.tick() {
+                    return;
+                }
+                let refusal = self.root_refusal(p);
+                admitted |= refusal.is_none();
+                reason = reason.or(refusal);
+                if matches!(
+                    refusal,
+                    Some(Reason::ScopeFunclet { .. } | Reason::ProposerDemoted { .. })
+                ) {
+                    origin = origin.or(refusal);
+                }
+            }
+            let id = self
+                .nodes
+                .id(target)
+                .expect("a root proposal was admitted as a node");
+            self.support.set_root(id, admitted, origin.or(reason));
+            if admitted || self.support.has_calls(id) || origin.is_some() {
+                for index in begin..end {
+                    let observed = self.root_refusal(&self.root_proposals[index]).is_none();
+                    self.root_proposals[index].observed = observed;
+                }
+            }
+            begin = end;
+        }
+    }
+}
+
+fn root_output_bytes() -> u64 {
+    // Output can retain every root's evidence, in a candidate vector or an
+    // accepted row, including both blocks during vector growth.
+    vec_unit(std::mem::size_of::<Evidence>())
+        + vec_unit(std::mem::size_of::<(u32, Evidence)>())
+        + heap_block(std::mem::size_of::<Evidence>())
 }
