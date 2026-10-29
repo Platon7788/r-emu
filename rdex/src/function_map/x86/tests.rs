@@ -5940,3 +5940,73 @@ fn s3_full_shadow_strict_funcinfo_cut_is_recomputed() {
     let out = s3_shadow_run(&Fixture::cxx(), None, MAX_SCOPE_RECORDS_PER_IMAGE - 1);
     assert!(out.usage.bounds["scope_records"].bound);
 }
+
+#[test]
+fn s3_source_cut_before_first_judgement_keeps_unpublished_evidence_empty() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1100, 0xe8, 0x1300);
+    f.put(0x1105, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    f.put(0x1300, &[0xc3]);
+    let image = f.image(true);
+    let work = Rc::new(Work {
+        proposal_limit: 1,
+        ..Work::new()
+    });
+    let out = discover_with_work(
+        &image,
+        &[0x1000, 0x1100].into(),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        false,
+        work.clone(),
+        0,
+    );
+    assert!(work.proposal_cut.get());
+    let candidate = out.candidates.iter().find(|c| c.start == 0x1200).unwrap();
+    assert_eq!(candidate.reason, Reason::NotJudged);
+    assert!(
+        candidate.evidence.is_empty(),
+        "unpublished sources: {:?}",
+        candidate.evidence
+    );
+}
+
+#[test]
+fn s3_source_cut_excludes_proposals_after_the_retained_support_phase() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1400);
+    f.branch(0x1005, 0xe8, 0x1800);
+    f.put(0x100a, &[0xc3]);
+    f.push(0x1100, 0x1600);
+    f.branch(0x1105, 0xe9, 0x1600);
+    f.branch(0x1400, 0xe8, 0x1600);
+    f.put(0x1405, &[0xc3]);
+    f.branch(0x1800, 0xe8, 0x1900);
+    f.put(0x1805, &[0xc3]);
+    f.put(0x1600, &[0xc3]);
+    f.put(0x1900, &[0xc3]);
+    let image = f.image(true);
+    let work = Rc::new(Work {
+        proposal_limit: 4,
+        ..Work::new()
+    });
+    let out = discover_with_work(
+        &image,
+        &[0x1000, 0x1100].into(),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        false,
+        work.clone(),
+        0,
+    );
+    assert!(work.proposal_cut.get());
+    let candidate = out.candidates.iter().find(|c| c.start == 0x1600).unwrap();
+    assert_eq!(candidate.reason, Reason::InsideBody { owner: 0x1100 });
+    assert_eq!(
+        candidate.evidence,
+        vec![Evidence::CodeImmediate { site: 0x1101 }]
+    );
+}

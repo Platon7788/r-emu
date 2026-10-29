@@ -343,6 +343,7 @@ impl Engine<'_, '_, '_> {
     }
 
     pub(super) fn refresh_roots(&mut self) {
+        let before = self.profile.refresh_work[2];
         if self.profile.enabled {
             self.profile.refresh_work[2][0] += 1;
         }
@@ -396,6 +397,13 @@ impl Engine<'_, '_, '_> {
                 }
             }
             begin = end;
+        }
+        if self.profile.enabled {
+            eprintln!(
+                "x86 work call roots: nodes={} proposals={}",
+                self.profile.refresh_work[2][1] - before[1],
+                self.profile.refresh_work[2][2] - before[2]
+            );
         }
     }
 }
