@@ -76,7 +76,15 @@ fn main() {
             "\"round\":rounds,\"pending\":pending,\"accepted_added\":added",
         );
         let destination = PathBuf::from(cargo_set("OUT_DIR")).join("x86_evidence_oracle.rs");
-        std::fs::write(destination, source).expect("write instrumented oracle");
+        std::fs::write(destination, &source).expect("write instrumented oracle");
+        // The shared library oracle also owns the historical frozen tests.
+        // Example adapters suppress those tests because they already include
+        // the original oracle in the same crate.
+        let disabled = "#[cfg(any())]\n";
+        assert_eq!(source.matches(disabled).count(), 1);
+        let shadow_source = source.replace(disabled, "#[cfg(test)]\n");
+        let destination = PathBuf::from(cargo_set("OUT_DIR")).join("x86_shadow_oracle.rs");
+        std::fs::write(destination, shadow_source).expect("write shared shadow oracle");
     }
     for (label, relative) in
         producer_digest::missing_roots(&manifest, producer_digest::PRODUCER_ROOTS)

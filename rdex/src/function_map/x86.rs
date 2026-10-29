@@ -19,6 +19,7 @@ struct Profile {
     judge: Duration,
     build: Duration,
     select: Duration,
+    source_refresh: [Duration; 2],
     /// Sub-phases named by `PARTS`, read only when enabled.
     parts: [Duration; PARTS.len()],
 }
@@ -2683,6 +2684,12 @@ impl<'a> Engine<'a, '_, '_> {
         self.proposals.len() + self.root_proposals.len()
     }
     fn refresh_owned_sources(&mut self, eligible_only: bool) {
+        let clock = self.profile.clock();
+        self.refresh_owned_sources_inner(eligible_only);
+        self.profile.source_refresh[usize::from(eligible_only)] += elapsed(clock);
+    }
+
+    fn refresh_owned_sources_inner(&mut self, eligible_only: bool) {
         for id in 0..self.nodes.len() {
             if self.stride.tick() {
                 return;
@@ -4808,6 +4815,11 @@ fn discover_with_metadata(
     round_probe(&e.work);
     if let Some(total_clock) = total_clock {
         let p = &e.profile;
+        eprintln!(
+            "x86 sources: all={:.6} eligible={:.6}",
+            p.source_refresh[0].as_secs_f64(),
+            p.source_refresh[1].as_secs_f64()
+        );
         let total = total_clock.elapsed();
         eprintln!(
             "x86 phases: walk={:.6} judge={:.6} relations_build={:.6} select={:.6} other={:.6} total={:.6}",
@@ -5128,14 +5140,15 @@ impl Engine<'_, '_, '_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, rdex_x86_validation))]
 #[allow(
     dead_code,
     clippy::single_element_loop,
     clippy::useless_vec,
     reason = "The frozen test-only oracle includes unused reporting fields and historical fixture style; its source remains unchanged"
 )]
-#[path = "../../examples/funcpeval/x86_recall.rs"]
-mod oracle;
+mod oracle {
+    include!(concat!(env!("OUT_DIR"), "/x86_shadow_oracle.rs"));
+}
 #[cfg(test)]
 mod tests;

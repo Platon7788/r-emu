@@ -1,20 +1,11 @@
 //! Full discovery recomputed by the frozen S3 ehu engine, never by the
 //! production proposal, support, memo or containment implementation.
 use super::*;
+use crate::function_map::x86::oracle;
 use crate::function_map::{
     Function, FunctionCode, FunctionMap, FunctionMapFingerprint, Name, NameSource,
 };
 use serde_json::{Value, json};
-
-#[allow(
-    dead_code,
-    clippy::single_element_loop,
-    clippy::useless_vec,
-    reason = "Generated frozen oracle retains historical fixtures and reporting fields"
-)]
-mod oracle {
-    include!(concat!(env!("OUT_DIR"), "/x86_evidence_oracle.rs"));
-}
 
 pub(in crate::function_map::x86) struct Shadow {
     expected: oracle::ResultSet,
