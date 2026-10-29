@@ -327,6 +327,8 @@ fn host_atom(key: &str, value: Option<&str>, test: bool) -> Result<bool, String>
         // compiles and runs it; a bare `cfg(rdex_x86_validation)` would be
         // false on every gate assignment and move PORTABILITY_ARMS.
         ("rdex_x86_validation", None) => false,
+        // Private corpus control; its enabled arm is exercised by lib tests.
+        ("rdex_x86_order_probe", None) => false,
         ("target_os", Some(v)) => v == "windows",
         ("target_arch", Some(v)) => v == "x86_64",
         ("target_pointer_width", Some(v)) => v == "64",

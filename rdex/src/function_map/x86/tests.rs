@@ -5736,3 +5736,11 @@ fn s3_review_r3_keeps_early_root_evidence_with_an_independent_call() {
         );
     }
 }
+
+#[test]
+fn order_probe_is_explicit_and_default_off() {
+    assert!(!reverse_walks(None));
+    assert!(!reverse_walks(Some("0")));
+    assert!(!reverse_walks(Some("")));
+    assert!(reverse_walks(Some("1")));
+}

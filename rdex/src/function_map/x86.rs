@@ -4029,6 +4029,12 @@ fn discover_with_work(
     )
 }
 
+/// Private corpus order control; ordinary builds have no environment seam.
+#[cfg(any(test, rdex_x86_order_probe))]
+fn reverse_walks(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 pub(super) fn discover_metadata(
     image: &PeImage,
     known: &BTreeSet<u32>,
@@ -4037,12 +4043,16 @@ pub(super) fn discover_metadata(
     metadata: &[super::DataSymbol],
     has_cf: bool,
 ) -> Output {
+    #[cfg(any(test, rdex_x86_order_probe))]
+    let reverse = reverse_walks(std::env::var("RDEX_X86_REVERSE_WALKS").ok().as_deref());
+    #[cfg(not(any(test, rdex_x86_order_probe)))]
+    let reverse = false;
     discover_with_metadata(
         image,
         known,
         budget,
         checkpoint,
-        false,
+        reverse,
         Rc::new(Work::for_image(image, budget.byte_limit)),
         0,
         metadata,

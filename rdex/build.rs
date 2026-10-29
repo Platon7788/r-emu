@@ -32,6 +32,7 @@ fn main() {
     // Internal test/runner instrumentation, enabled explicitly through
     // RUSTFLAGS (which the producer digest already hashes).
     println!("cargo:rustc-check-cfg=cfg(rdex_x86_validation)");
+    println!("cargo:rustc-check-cfg=cfg(rdex_x86_order_probe)");
     let manifest = PathBuf::from(cargo_set("CARGO_MANIFEST_DIR"));
     // The comparison example needs final source sets, including nodes that
     // never flip in the round journal. Generate an instrumented oracle copy

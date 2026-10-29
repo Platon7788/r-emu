@@ -269,7 +269,7 @@ fn row(map: &FunctionMap, sample: &Sample, truth: &Truth) -> Value {
             .entry(name.split('(').next().unwrap_or(&name).to_owned())
             .or_default() += 1;
     }
-    json!({"sample":sample.label(),"starts":starts,"gt":gt.len(),"tp":starts.intersection(&gt).count(),
+    json!({"sample":sample.label(),"fingerprint":format!("{:?}",map.fingerprint()),"starts":starts,"gt":gt.len(),"tp":starts.intersection(&gt).count(),
         "fp_inside":starts.difference(&gt).filter(|&&at|truth.contains(at)).count(),
         "fp_outside":starts.difference(&gt).filter(|&&at|!truth.contains(at)).count(),
         "proven":proven.len(),"inferred":inferred.len(),"candidates":map.candidates().len(),
