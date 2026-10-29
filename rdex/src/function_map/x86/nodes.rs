@@ -148,6 +148,9 @@ impl Nodes {
     pub fn take_source_word(&mut self, phase: usize, word: usize) -> u64 {
         std::mem::take(&mut self.source_dirty[phase][word])
     }
+    pub fn source_changed(&self, id: usize) -> bool {
+        self.source_dirty[0][id / 64] & (1 << (id % 64)) != 0
+    }
     fn note_id(&mut self, id: usize) {
         let marked = self.marked[id];
         if marked == ALL {

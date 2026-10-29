@@ -357,9 +357,6 @@ impl Engine<'_, '_, '_> {
             if self.stride.tick() {
                 return;
             }
-            if self.profile.enabled {
-                self.profile.refresh_work[2][1] += 1;
-            }
             let target = self.root_proposals[begin].target;
             let mut end = begin + 1;
             while end < self.root_proposals.len() && self.root_proposals[end].target == target {
@@ -372,6 +369,16 @@ impl Engine<'_, '_, '_> {
                 .nodes
                 .id(target)
                 .expect("a root proposal was admitted as a node");
+            // Observation reads node reason and incoming-call presence. Node
+            // edits and support changes share the all-source dirty bitmap;
+            // the following snapshot consumes it only after this pass.
+            if !self.roots_dirty && !self.nodes.source_changed(id) {
+                begin = end;
+                continue;
+            }
+            if self.profile.enabled {
+                self.profile.refresh_work[2][1] += 1;
+            }
             let mut admitted = self.support.roots[id];
             let mut origin = self.support.root_reason[id].filter(|reason| {
                 matches!(

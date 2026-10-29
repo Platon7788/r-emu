@@ -3716,11 +3716,11 @@ impl<'a> Engine<'a, '_, '_> {
             return Vec::new();
         }
         self.profile.part("support_sync", &mut pc);
-        self.refresh_roots();
-        self.profile.part("roots", &mut pc);
         for &id in self.support.source_changes() {
             self.nodes.note_source(id as usize);
         }
+        self.refresh_roots();
+        self.profile.part("roots", &mut pc);
         self.refresh_owned_sources(0);
         self.profile.part("owned_all", &mut pc);
         if !self
