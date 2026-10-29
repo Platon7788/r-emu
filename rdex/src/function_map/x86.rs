@@ -1845,6 +1845,8 @@ struct Engine<'a, 'c, 'p> {
     /// Owned sources and their sites; storage is bounded by proposal admission.
     proposals: Vec<Proposal>,
     root_proposals: Vec<sources::Root>,
+    /// Root eligibility changes only with consumed slots or C++ slot facts.
+    roots_dirty: bool,
     cxx_slots: BTreeMap<u32, (u32, u32)>,
     has_cf: bool,
     /// Lowest observed site for each owned source per node (`u32::MAX`: none);
@@ -2273,6 +2275,7 @@ impl<'a> Engine<'a, '_, '_> {
             };
             entries += 1;
             if self.table_slots.insert(slot) {
+                self.roots_dirty = true;
                 self.judgement.data_slots.push(slot);
             }
             push(target);
@@ -2340,6 +2343,7 @@ impl<'a> Engine<'a, '_, '_> {
                     {
                         break;
                     }
+                    self.roots_dirty = true;
                     let chosen = self.cxx_slots.entry(site).or_insert((table, target));
                     *chosen = (*chosen).min((table, target));
                 }
@@ -4293,6 +4297,7 @@ fn discover_with_metadata(
         bodies: Bodies::default(),
         proposals: Vec::new(),
         root_proposals: Vec::new(),
+        roots_dirty: true,
         cxx_slots: BTreeMap::new(),
         has_cf,
         first_sites: Vec::new(),

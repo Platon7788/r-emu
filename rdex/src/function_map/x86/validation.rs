@@ -427,6 +427,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             bodies: self.bodies.clone(),
             proposals: self.proposals.clone(),
             root_proposals: self.root_proposals.clone(),
+            roots_dirty: self.roots_dirty,
             cxx_slots: self.cxx_slots.clone(),
             has_cf: self.has_cf,
             first_sites: self.first_sites.clone(),

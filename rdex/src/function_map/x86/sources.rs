@@ -106,7 +106,10 @@ pub(super) struct Root {
     /// Diagnostic source retained when every proposal becomes inadmissible.
     /// It never grants support; an origin-site refusal clears it.
     pub observed: bool,
+    /// Eligibility at the last changed-input refresh; observed is still updated each judgement.
+    admissible: bool,
 }
+const _: () = assert!(std::mem::size_of::<Root>() == 12);
 impl Root {
     pub fn evidence(self) -> Evidence {
         if self.forwarded {
@@ -275,11 +278,13 @@ impl Engine<'_, '_, '_> {
             }
             self.root_proposals
                 .reserve_exact(capacity - self.root_proposals.len());
+            self.roots_dirty = true;
             self.root_proposals.push(Root {
                 target,
                 site,
                 forwarded,
                 observed: false,
+                admissible: false,
             });
             self.first_sites.resize(self.nodes.len(), [u32::MAX; 3]);
             self.r3.resize(self.nodes.len(), None);
@@ -356,48 +361,62 @@ impl Engine<'_, '_, '_> {
                 self.profile.refresh_work[2][1] += 1;
             }
             let target = self.root_proposals[begin].target;
-            let end = begin + self.root_proposals[begin..].partition_point(|p| p.target == target);
-            let mut admitted = false;
-            let mut reason = None;
-            let mut origin = None;
-            for p in &self.root_proposals[begin..end] {
+            let mut end = begin + 1;
+            while end < self.root_proposals.len() && self.root_proposals[end].target == target {
                 if self.stride.tick() {
                     return;
                 }
-                if self.profile.enabled {
-                    self.profile.refresh_work[2][2] += 1;
-                }
-                let refusal = self.root_refusal(p);
-                admitted |= refusal.is_none();
-                reason = reason.or(refusal);
-                if matches!(
-                    refusal,
-                    Some(Reason::ScopeFunclet { .. } | Reason::ProposerDemoted { .. })
-                ) {
-                    origin = origin.or(refusal);
-                }
+                end += 1;
             }
             let id = self
                 .nodes
                 .id(target)
                 .expect("a root proposal was admitted as a node");
-            self.support.set_root(id, admitted, origin.or(reason));
+            let mut admitted = self.support.roots[id];
+            let mut origin = self.support.root_reason[id].filter(|reason| {
+                matches!(
+                    reason,
+                    Reason::ScopeFunclet { .. } | Reason::ProposerDemoted { .. }
+                )
+            });
+            if self.roots_dirty {
+                admitted = false;
+                let mut reason = None;
+                origin = None;
+                for index in begin..end {
+                    if self.stride.tick() {
+                        return;
+                    }
+                    if self.profile.enabled {
+                        self.profile.refresh_work[2][2] += 1;
+                    }
+                    let refusal = self.root_refusal(&self.root_proposals[index]);
+                    self.root_proposals[index].admissible = refusal.is_none();
+                    admitted |= refusal.is_none();
+                    reason = reason.or(refusal);
+                    if matches!(
+                        refusal,
+                        Some(Reason::ScopeFunclet { .. } | Reason::ProposerDemoted { .. })
+                    ) {
+                        origin = origin.or(refusal);
+                    }
+                }
+                self.support.set_root(id, admitted, origin.or(reason));
+            }
             let keep_early = matches!(
                 self.nodes.by_id(id).reason,
                 Some(Reason::JumpThunkTarget { .. })
             ) && (admitted || self.support.has_calls(id) || origin.is_none());
             if admitted || self.support.has_calls(id) || origin.is_some() {
                 for index in begin..end {
-                    if self.profile.enabled {
-                        self.profile.refresh_work[2][2] += 1;
-                    }
-                    let observed = self.root_refusal(&self.root_proposals[index]).is_none()
+                    let observed = self.root_proposals[index].admissible
                         || (keep_early && self.root_proposals[index].observed);
                     self.root_proposals[index].observed = observed;
                 }
             }
             begin = end;
         }
+        self.roots_dirty = false;
         if self.profile.enabled {
             eprintln!(
                 "x86 work call roots: nodes={} proposals={}",
