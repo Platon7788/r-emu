@@ -23,9 +23,24 @@ struct Profile {
     /// Sub-phases named by `PARTS`, read only when enabled.
     parts: [Duration; PARTS.len()],
 }
-const PARTS: [&str; 14] = [
-    "sync", "reason", "r4", "viable", "support1", "views", "support2", "best", "residue", "next",
-    "order", "data", "w_tail", "w_store",
+const PARTS: [&str; 17] = [
+    "sync",
+    "reason",
+    "r4",
+    "viable",
+    "support1",
+    "views",
+    "support2",
+    "best",
+    "residue",
+    "next",
+    "order",
+    "data",
+    "w_tail",
+    "w_store",
+    "support_sync",
+    "roots",
+    "owned_all",
 ];
 impl Profile {
     fn clock(&self) -> Option<Instant> {
@@ -3554,8 +3569,11 @@ impl<'a> Engine<'a, '_, '_> {
         ) {
             return Vec::new();
         }
+        self.profile.part("support_sync", &mut pc);
         self.refresh_roots();
+        self.profile.part("roots", &mut pc);
         self.refresh_owned_sources(false);
+        self.profile.part("owned_all", &mut pc);
         if !self
             .judgement
             .prepare(&self.nodes, &mut self.support, &mut self.stride)
