@@ -93,16 +93,32 @@ impl Fixture {
     }
     fn run(&self, roots: &[u32]) -> Output {
         let image = self.image(true);
-        discover(
+        let mut work = Work::for_image(&image, Budget::for_image(&image).byte_limit);
+        work.s3_shadow = true;
+        discover_with_work(
+            &image,
+            &roots.iter().copied().collect(),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            false,
+            Rc::new(work),
+            0,
+        )
+    }
+    fn run_s2(&self, roots: &[u32]) -> Output {
+        let image = self.image(true);
+        discover_s2(
             &image,
             &roots.iter().copied().collect(),
             &mut Budget::for_image(&image),
             &Checkpoint::never(),
         )
     }
-    fn run_s2(&self, roots: &[u32]) -> Output {
+    /// The frozen oracle refuses a malformed loader directory before discovery.
+    /// The library's explicit source-refusal contract is asserted by its fixture.
+    fn run_source_refused(&self, roots: &[u32]) -> Output {
         let image = self.image(true);
-        discover_s2(
+        discover(
             &image,
             &roots.iter().copied().collect(),
             &mut Budget::for_image(&image),
@@ -1165,14 +1181,14 @@ fn an_unseeded_iat_thunk_has_the_r4_reason() {
 #[test]
 fn an_oversized_jump_table_is_cut_at_the_frozen_limit() {
     let mut f = Fixture::new();
-    f.data.resize(0x2000, 0);
+    f.data.resize(0x3000, 0);
     f.branch(0x1000, 0xe8, 0x1200);
     f.put(0x1005, &[0xc3]);
     f.put(0x1200, &[0xff, 0x24, 0x85]);
-    f.ptr(0x1203, 0x3000);
+    f.ptr(0x1203, 0x4000);
     f.put(0x1400, &[0xc3]);
     for n in 0..1025 {
-        f.ptr(0x3000 + n * 4, 0x1400);
+        f.ptr(0x4000 + n * 4, 0x1400);
     }
     let out = f.run(&[0x1000]);
     assert_eq!(reason(&out, 0x1200), Some(Reason::NotJudged));
@@ -2479,6 +2495,7 @@ fn a_walk_past_the_retained_stack_releases_the_excess() {
 
 #[test]
 fn independent_relation_cut_preserves_an_earlier_complete_decision() {
+    let cut_checks = validation::s3::cut_checks();
     let mut f = Fixture::new();
     f.branch(0x1000, 0xe8, 0x1100);
     f.put(0x1005, &[0xc3]);
@@ -2518,6 +2535,7 @@ fn independent_relation_cut_preserves_an_earlier_complete_decision() {
         found,
         "a local relation cut must not wipe a completed prior judgement"
     );
+    assert!(validation::s3::cut_checks() > cut_checks);
 }
 #[test]
 fn shared_64_scope_records_and_1024_table_entries_match_lab() {
@@ -2632,7 +2650,7 @@ fn malformed_iat_read_is_named_instead_of_silently_disabling_r4() {
     f.word(0x3d00, 0xffff_f000);
     f.word(0x3d0c, 0xffff_e000);
     f.word(0x3d10, 0x3da0);
-    let out = f.run(&[0x1000]);
+    let out = f.run_source_refused(&[0x1000]);
     assert!(
         out.diagnostics
             .entries
@@ -4716,6 +4734,7 @@ fn table_root_entries_are_held_to_the_allowance() {
 /// whose third round must hold more than the first two did.
 #[test]
 fn the_retained_bytes_ceiling_is_a_local_named_cut() {
+    let cut_checks = validation::s3::cut_checks();
     let mut f = Fixture::new();
     for (at, target) in [(0x1000, 0x1100), (0x1100, 0x1200), (0x1200, 0x1300)] {
         f.branch(at, 0xe8, target);
@@ -4765,6 +4784,7 @@ fn the_retained_bytes_ceiling_is_a_local_named_cut() {
     // the cut round, is not judged.
     assert_eq!(accepted(&out), BTreeSet::from([0x1100]));
     assert_eq!(reason(&out, 0x1200), Some(Reason::NotJudged));
+    assert!(validation::s3::cut_checks() > cut_checks);
 }
 
 /// C1 part 2: the containment index's term is its current value. A rebuild
@@ -5743,4 +5763,180 @@ fn order_probe_is_explicit_and_default_off() {
     assert!(!reverse_walks(Some("0")));
     assert!(!reverse_walks(Some("")));
     assert!(reverse_walks(Some("1")));
+}
+
+#[test]
+fn s3_full_shadow_recomputes_pointer_immediate_and_forwarding_rounds() {
+    let mut f = Fixture::new();
+    f.ptr(0x3100, 0x1200);
+    f.push(0x1200, 0x1400);
+    f.put(0x1205, &[0xc3]);
+    f.branch(0x1400, 0xe9, 0x1600);
+    f.put(0x1600, &[0xc3]);
+    f.put(0x1000, &[0xc3]);
+    let image = f.image(true);
+    let roots = BTreeSet::from([0x1000]);
+    let mut shadow =
+        validation::s3::Shadow::new(&image, &roots, &Budget::for_image(&image), &[], 0, false);
+    let (out, trace) = validation::capture(|| {
+        discover(
+            &image,
+            &roots,
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+        )
+    });
+    for round in &trace {
+        shadow.check(
+            round.round,
+            &round
+                .nodes
+                .iter()
+                .map(|(&at, n)| (at, n.clone()))
+                .collect::<Vec<_>>(),
+            &round.pending,
+        );
+    }
+    assert_eq!(shadow.checked(), trace.len());
+    assert!(trace.len() >= 3);
+    shadow.finish(&out);
+}
+
+#[test]
+#[should_panic(expected = "S3 shadow round")]
+fn s3_full_shadow_detects_an_injected_transition() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.ptr(0x3100, 0x1200);
+    f.put(0x1200, &[0xc3]);
+    let image = f.image(true);
+    let roots = BTreeSet::from([0x1000]);
+    let mut shadow =
+        validation::s3::Shadow::new(&image, &roots, &Budget::for_image(&image), &[], 0, false);
+    let (_, mut trace) = validation::capture(|| {
+        discover(
+            &image,
+            &roots,
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+        )
+    });
+    trace[0].nodes.get_mut(&0x1200).unwrap().accepted = false;
+    shadow.check(
+        trace[0].round,
+        &trace[0]
+            .nodes
+            .iter()
+            .map(|(&at, n)| (at, n.clone()))
+            .collect::<Vec<_>>(),
+        &trace[0].pending,
+    );
+}
+
+#[test]
+fn s3_full_shadow_is_connected_to_discovery() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.ptr(0x3100, 0x1200);
+    f.put(0x1200, &[0xc3]);
+    let image = f.image(true);
+    let mut work = Work::for_image(&image, Budget::for_image(&image).byte_limit);
+    work.s3_shadow = true;
+    let work = Rc::new(work);
+    let out = discover_with_work(
+        &image,
+        &[0x1000].into(),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        false,
+        work.clone(),
+        0,
+    );
+    assert!(work.s3_shadow_rounds.get() >= 2);
+    assert_eq!(accepted(&out), [0x1200].into());
+}
+
+fn s3_shadow_run(f: &Fixture, bytes: Option<u64>, scope: u64) -> Output {
+    let image = f.image(true);
+    let mut budget = bytes.map_or_else(
+        || Budget::for_image(&image),
+        |n| Budget::with_limits(n, crate::limits::MAX_FUNCTION_CANDIDATES),
+    );
+    let mut work = Work::for_image(&image, budget.byte_limit);
+    work.s3_shadow = true;
+    let work = Rc::new(work);
+    let out = discover_with_work(
+        &image,
+        &[0x1000].into(),
+        &mut budget,
+        &Checkpoint::never(),
+        false,
+        work.clone(),
+        scope,
+    );
+    assert!(work.s3_shadow_rounds.get() > 0);
+    out
+}
+
+#[test]
+fn s3_full_shadow_decode_cut_checks_the_final_refusals() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0x90; 100]);
+    f.put(0x1264, &[0xc3]);
+    let out = s3_shadow_run(&f, Some(40), 0);
+    assert!(out.usage.bounds["decode_bytes"].bound);
+}
+
+#[test]
+fn s3_full_shadow_round_cut_checks_unwalked_candidates() {
+    let mut f = Fixture::new();
+    for n in 0..70 {
+        let at = 0x1000 + 8 * n;
+        f.branch(at, 0xe8, at + 8);
+        f.put(at + 5, &[0xc3]);
+    }
+    f.put(0x1000 + 8 * 70, &[0xc3]);
+    let out = s3_shadow_run(&f, None, 0);
+    assert!(out.usage.bounds["promotion_rounds"].bound);
+}
+
+#[test]
+fn s3_full_shadow_scope_cut_keeps_source_rounds_running() {
+    let mut f = Fixture::new();
+    f.push(0x1000, 0x3000);
+    f.branch(0x1005, 0xe8, 0x1700);
+    f.branch(0x100a, 0xe8, 0x1200);
+    f.put(0x100f, &[0xc3]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.put(0x1200, &[0xc3]);
+    f.word(0x3010, 0xffff_fffe);
+    f.ptr(0x3018, 0x1400);
+    f.put(0x1400, &[0xc3]);
+    let out = s3_shadow_run(&f, None, MAX_SCOPE_RECORDS_PER_IMAGE);
+    assert!(out.usage.bounds["scope_records"].bound);
+    assert!(accepted(&out).contains(&0x1200));
+}
+
+#[test]
+fn s3_full_shadow_table_entry_cut_checks_consumed_pointer_slots() {
+    let mut f = Fixture::new();
+    f.data.resize(0x3000, 0);
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xff, 0x24, 0x85]);
+    f.ptr(0x1203, 0x4000);
+    f.put(0x1400, &[0xc3]);
+    for n in 0..1025 {
+        f.ptr(0x4000 + 4 * n, 0x1400);
+    }
+    let out = s3_shadow_run(&f, None, 0);
+    assert!(out.usage.bounds["jump_entries_per_table"].bound);
+}
+
+#[test]
+fn s3_full_shadow_strict_funcinfo_cut_is_recomputed() {
+    let out = s3_shadow_run(&Fixture::cxx(), None, MAX_SCOPE_RECORDS_PER_IMAGE - 1);
+    assert!(out.usage.bounds["scope_records"].bound);
 }

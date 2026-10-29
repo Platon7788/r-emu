@@ -807,6 +807,10 @@ struct Work {
     /// Preserve the frozen S2 accounting fixtures while sources are ported.
     #[cfg(test)]
     s2_sources: bool,
+    #[cfg(test)]
+    s3_shadow: bool,
+    #[cfg(test)]
+    s3_shadow_rounds: Cell<usize>,
 }
 impl Work {
     fn new() -> Self {
@@ -843,6 +847,10 @@ impl Work {
             invariant: Cell::new(None),
             #[cfg(test)]
             s2_sources: false,
+            #[cfg(test)]
+            s3_shadow: false,
+            #[cfg(test)]
+            s3_shadow_rounds: Cell::new(0),
         }
     }
     /// Set what `kind` holds to `bytes` (C1 part 2), unless that would grow
@@ -4073,6 +4081,14 @@ fn discover_with_metadata(
     has_cf: bool,
 ) -> Output {
     let total_clock = std::env::var_os("RDEX_X86_PROFILE").map(|_| Instant::now());
+    #[cfg(any(test, rdex_x86_validation))]
+    let s3_shadow_enabled = validation::shadow_enabled();
+    #[cfg(test)]
+    let s3_shadow_enabled = s3_shadow_enabled && work.s3_shadow;
+    #[cfg(any(test, rdex_x86_validation))]
+    let mut s3_shadow = s3_shadow_enabled.then(|| {
+        validation::s3::Shadow::new(image, known, budget, metadata, initial_scope, reverse)
+    });
     round_probe(&work);
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
     let mut nodes = Nodes::default();
@@ -4454,7 +4470,8 @@ fn discover_with_metadata(
             #[cfg(any(test, rdex_x86_validation))]
             let mut shadow_budget = e.budget.clone();
             #[cfg(any(test, rdex_x86_validation))]
-            let mut shadow = e.validation_enabled.then(|| e.fork(&mut shadow_budget));
+            let mut shadow =
+                (e.validation_enabled && s3_shadow.is_none()).then(|| e.fork(&mut shadow_budget));
             let clock = e.profile.clock();
             pending = e.judge();
             #[cfg(any(test, rdex_x86_validation))]
@@ -4474,12 +4491,25 @@ fn discover_with_metadata(
         } else {
             #[cfg(any(test, rdex_x86_validation))]
             if e.validation_enabled {
-                validation::skip_round(e.rounds, "walk local cut");
+                eprintln!(
+                    "x86 shadow: round={} local cut; checking rollback contract",
+                    e.rounds
+                );
             }
         }
         #[cfg(test)]
         validation::record(&e, &pending);
+        #[cfg(any(test, rdex_x86_validation))]
+        if let Some(shadow) = s3_shadow.as_mut().filter(|_| !e.work.cut.get()) {
+            shadow.check(e.rounds, &e.state(), &pending);
+            #[cfg(test)]
+            e.work.s3_shadow_rounds.set(shadow.checked());
+        }
         if e.work.cut.get() {
+            #[cfg(any(test, rdex_x86_validation))]
+            let cut_state = e
+                .validation_enabled
+                .then(|| validation::s3::CutState::new(&e, &round_walks));
             // Freeze the last complete judgement. Only unsettled work is refused.
             // Only a cut needs a frozen rollback set. A body first walked in
             // this round was not settled at its entry, even if it finished.
@@ -4495,6 +4525,14 @@ fn discover_with_metadata(
                 })
                 .collect();
             e.nodes.rollback(&settled_bodies, &e.eh4, &mut e.stride);
+            #[cfg(any(test, rdex_x86_validation))]
+            if let Some(expected) = cut_state.filter(|_| !checkpoint.was_cancelled()) {
+                expected.check(&e);
+            }
+            #[cfg(any(test, rdex_x86_validation))]
+            {
+                s3_shadow = None;
+            }
             e.capped = true;
             break;
         }
@@ -4795,6 +4833,13 @@ fn discover_with_metadata(
         );
     }
     out.diagnostics = std::mem::take(&mut e.diagnostics);
+    #[cfg(any(test, rdex_x86_validation))]
+    if let Some(shadow) = s3_shadow
+        .as_ref()
+        .filter(|_| !e.work.cut.get() && !checkpoint.was_cancelled())
+    {
+        shadow.finish(&out);
+    }
     if let Some(graph) = e.relations.take() {
         graph.release();
     }

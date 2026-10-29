@@ -59,11 +59,22 @@ fn main() {
         assert_eq!(source.matches(declaration).count(), 1);
         source = source.replace(
             declaration,
-            "pub(super) struct ResultSet {\n    pub node_sources: BTreeMap<u32, BTreeSet<Source>>,",
+            "pub(super) struct ResultSet {\n\x20\x20\x20\x20pub initial_state: Vec<serde_json::Value>,\n\x20\x20\x20\x20pub node_sources: BTreeMap<u32, BTreeSet<Source>>,",
         );
-        let construction = "    Ok(ResultSet {";
+        let construction = "\x20\x20\x20\x20Ok(ResultSet {";
         assert_eq!(source.matches(construction).count(), 1);
-        source = source.replace(construction, "    Ok(ResultSet {\n        node_sources: e.nodes.iter().filter(|(_, n)| !n.table).map(|(&at, n)| (at, n.sources.clone())).collect(),");
+        source = source.replace(construction, "\x20\x20\x20\x20Ok(ResultSet {\n\x20\x20\x20\x20\x20\x20\x20\x20initial_state,\n\x20\x20\x20\x20\x20\x20\x20\x20node_sources: e.nodes.iter().filter(|(_, n)| !n.table).map(|(&at, n)| (at, n.sources.clone())).collect(),");
+        let rounds = "\x20\x20\x20\x20let mut round_state = Vec::new();";
+        assert_eq!(source.matches(rounds).count(), 1);
+        source = source.replace(rounds, "\x20\x20\x20\x20let initial_state = e.state().iter().map(|s| serde_json::json!({\"rva\":s.0,\"accepted\":s.1,\"viable\":s.2,\"call_like\":s.3,\"sources_mask\":s.4,\"reason\":s.5.as_ref().map(|r|format!(\"{r:?}\"))})).collect();\n\x20\x20\x20\x20let mut round_state = Vec::new();");
+        // Preserve the oracle's actual queue, including re-walks and the
+        // last cut round where no following new_walks row exists.
+        let journal = "\"round\":rounds,\"accepted_added\":added";
+        assert_eq!(source.matches(journal).count(), 1);
+        source = source.replace(
+            journal,
+            "\"round\":rounds,\"pending\":pending,\"accepted_added\":added",
+        );
         let destination = PathBuf::from(cargo_set("OUT_DIR")).join("x86_evidence_oracle.rs");
         std::fs::write(destination, source).expect("write instrumented oracle");
     }

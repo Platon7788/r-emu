@@ -34,7 +34,7 @@
 #![cfg_attr(not(test), deny(unused_crate_dependencies))]
 
 // The immutable laboratory is compiled only by the library's oracle tests.
-#[cfg(test)]
+#[cfg(any(test, rdex_x86_validation))]
 extern crate self as rdex;
 
 // `clap` belongs to the `rdex` binary (`src/main.rs`), not to this library. A

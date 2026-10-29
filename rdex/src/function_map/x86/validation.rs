@@ -7,6 +7,8 @@ use super::*;
 use std::io::Write;
 use std::path::PathBuf;
 
+pub(super) mod s3;
+
 /// Tests always validate: no unsafe process environment mutation, even under
 /// the parallel test harness. Production validation builds remain opt-in.
 pub(super) fn shadow_enabled() -> bool {
@@ -959,8 +961,12 @@ pub(super) fn compare(
     expected_next: &[u32],
 ) {
     let round = actual.rounds;
-    if actual.work.cut.get() || expected.work.cut.get() || actual.checkpoint.was_cancelled() {
-        skip_round(round, "local/cancel cut");
+    if actual.checkpoint.was_cancelled() {
+        skip_round(round, "cancelled");
+        return;
+    }
+    if actual.work.cut.get() || expected.work.cut.get() {
+        // The independent cut contract is checked after production rollback.
         return;
     }
     // Instruction visits are semantic charge sites. The optimized relation
