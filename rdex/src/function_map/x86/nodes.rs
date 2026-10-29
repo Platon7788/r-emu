@@ -52,7 +52,7 @@ pub(super) struct Slot {
     generation: u32,
 }
 const _: () = assert!(std::mem::size_of::<Slot>() <= 40);
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 #[derive(Default)]
 pub(super) struct Nodes {
     // Point lookup only; iteration/range queries use the ordered id vector.
@@ -73,7 +73,7 @@ pub(super) struct Nodes {
     /// Once sealed: the table roots are exactly the first ids.
     roots: Option<usize>,
 }
-#[cfg(any(test, rdex_x86_validation))]
+#[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
 impl Clone for Slot {
     fn clone(&self) -> Self {
         Self {
@@ -91,6 +91,7 @@ impl Nodes {
     /// The bytes the vectors hold, from their own capacities, and the
     /// index's buckets (C1b part 2's per-kind test).
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn retained_bytes(&self) -> u64 {
         use std::mem::size_of;
         let vectors = self.rows.capacity() * size_of::<Slot>()
@@ -274,7 +275,7 @@ impl Nodes {
         }
         self.sorted = self.order.len();
         // Every reader of address order relies on this; validation checks it.
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         assert!(
             self.order
                 .windows(2)
@@ -337,16 +338,16 @@ impl Nodes {
             }
         }
     }
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     pub fn keys(&self) -> impl Iterator<Item = &u32> {
         self.order.iter().map(|&id| &self.rows[id as usize].at)
     }
     /// Id order, not address order: every caller is per-node independent.
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Node> {
         self.rows.iter_mut().map(|slot| &mut slot.node)
     }
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     pub fn iter(&self) -> impl Iterator<Item = (&u32, &Node)> {
         self.order.iter().map(|&id| {
             let slot = &self.rows[id as usize];
@@ -382,16 +383,19 @@ impl<'a> IntoIterator for &'a mut Nodes {
     }
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 pub(super) trait NodeRows {
     fn rows(&self) -> impl Iterator<Item = (&u32, &Node)>;
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 impl NodeRows for Nodes {
     fn rows(&self) -> impl Iterator<Item = (&u32, &Node)> {
         self.iter()
     }
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 impl NodeRows for BTreeMap<u32, Node> {
     fn rows(&self) -> impl Iterator<Item = (&u32, &Node)> {
         self.iter()
@@ -399,6 +403,7 @@ impl NodeRows for BTreeMap<u32, Node> {
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 mod tests {
     use super::*;
     /// S3-V lever 4, review follow-up: the index's `u32` ids round-trip for

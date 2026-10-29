@@ -527,6 +527,56 @@ pub fn read_guard_table(image: &PeImage, which: GuardTable) -> Result<Vec<GuardT
     guard_table_of(image, which)
 }
 
+/// Membership without allocating a table, used after a discovery storage cut.
+pub(crate) fn guard_table_contains<S: ModuleSource + ?Sized>(
+    image: &S,
+    which: GuardTable,
+    target: u32,
+) -> Result<bool> {
+    let Some((_, structure, layout)) = structure_of(image)? else {
+        return Ok(false);
+    };
+    let (table, count) = which.fields(layout);
+    let Some((rva, count)) = declared_table(image, &structure, which.field_name(), table, count)?
+    else {
+        return Ok(false);
+    };
+    let flags = field(&structure, layout.guard_flags)
+        .ok_or_else(|| anyhow::anyhow!("Guard table stride is absent from the load config"))?;
+    let stride = guard_table_stride(flags as u32);
+    let length = usize::try_from(count)
+        .ok()
+        .and_then(|n| n.checked_mul(stride))
+        .ok_or_else(|| anyhow::anyhow!("Guard table length overflows"))?;
+    if u64::from(rva)
+        .checked_add(length as u64)
+        .is_none_or(|end| end > image.byte_len())
+    {
+        bail!("Guard table runs past the mapped image");
+    }
+    if let Some(absent) = first_absent(image, rva, length as u64) {
+        bail!("Guard table is not all held at RVA {absent:#x}");
+    }
+    if let Ok(table) = image.slice(u64::from(rva), length as u64) {
+        return Ok(table.chunks_exact(stride).any(|raw| {
+            raw.iter().any(|&byte| byte != 0)
+                && u32::from_le_bytes(raw[..4].try_into().expect("four bytes")) == target
+        }));
+    }
+    for index in 0..count {
+        let at = u64::from(rva) + index * stride as u64;
+        let mut raw = [0; 19];
+        read_rva(image, at as u32, &mut raw[..stride])
+            .map_err(|_| anyhow::anyhow!("Guard table entry is not held"))?;
+        if raw[..stride].iter().any(|&byte| byte != 0)
+            && u32::from_le_bytes(raw[..4].try_into().expect("four bytes")) == target
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// [`read_guard_table`]'s one body, over any [`ModuleSource`] (task
 /// ARCH-AUDIT-3d: type recovery reads a mapped module's Guard CF table
 /// through it rather than through a copy of the module loaded as an

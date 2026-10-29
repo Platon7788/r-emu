@@ -329,6 +329,11 @@ fn host_atom(key: &str, value: Option<&str>, test: bool) -> Result<bool, String>
         ("rdex_x86_validation", None) => false,
         // Private corpus control; its enabled arm is exercised by lib tests.
         ("rdex_x86_order_probe", None) => false,
+        // build.rs enables the regenerated shadow in ordinary test builds
+        // whenever this source is present, including without extra RUSTFLAGS.
+        ("rdex_x86_lab", None) => workspace_root()
+            .join("rdex/examples/funcpeval/x86_recall.rs")
+            .is_file(),
         ("target_os", Some(v)) => v == "windows",
         ("target_arch", Some(v)) => v == "x86_64",
         ("target_pointer_width", Some(v)) => v == "64",
@@ -1812,6 +1817,20 @@ mod rules {
 
     const LIB_WITH_PROBE: &str = "#[cfg(feature = \"oracle\")]\npub mod probe;\n";
     const PROBE: &str = "pub struct P;\n#[cfg(test)]\nmod tests {\n #[test]\n fn runs() {}\n}\n";
+
+    #[test]
+    fn in_tree_x86_shadow_requires_a_running_lib_test_configuration() {
+        let tree = [(
+            "rdex/src/lib.rs",
+            "#[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]\n#[test]\nfn shadow() {}\n",
+        )];
+        assert_eq!(refused(&tree, &commands()), Vec::<String>::new());
+        let mut without_run = commands();
+        without_run.pop();
+        let red = refused(&tree, &without_run);
+        assert_eq!(red.len(), 1, "{red:?}");
+        assert!(red[0].contains("no `cargo test` command"), "{red:?}");
+    }
 
     #[test]
     fn predicates_parse_at_any_depth_and_unknown_atoms_are_refused_by_name() {

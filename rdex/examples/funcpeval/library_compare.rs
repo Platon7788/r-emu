@@ -59,6 +59,7 @@ fn kinds(evidence: &[Evidence]) -> BTreeSet<String> {
     evidence.iter().map(super::kind_of).collect()
 }
 
+#[cfg(rdex_x86_validation)]
 fn source_name(source: super::x86_evidence_oracle::Source) -> &'static str {
     use super::x86_evidence_oracle::Source;
     match source {
@@ -69,14 +70,22 @@ fn source_name(source: super::x86_evidence_oracle::Source) -> &'static str {
     }
 }
 
-fn refused_sources(
+struct OracleObservation {
+    sources: BTreeMap<u32, BTreeSet<String>>,
+    #[cfg(rdex_x86_validation)]
+    flags: BTreeMap<u32, (bool, bool)>,
+}
+
+#[cfg(rdex_x86_validation)]
+fn oracle_observation(
     image: &PeImage,
     seeds: &FunctionMap,
     oracle: &x86_recall::ResultSet,
-) -> anyhow::Result<BTreeMap<u32, BTreeSet<String>>> {
+    s3: bool,
+) -> anyhow::Result<OracleObservation> {
     let variant = super::x86_evidence_oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == oracle_variant(s3).name)
         .expect("frozen variant");
     let observed = super::x86_evidence_oracle::run(image, seeds, variant, &mut || false)?;
     anyhow::ensure!(
@@ -86,7 +95,7 @@ fn refused_sources(
             && !observed.cancelled,
         "instrumented oracle decisions differ from frozen oracle"
     );
-    oracle
+    let sources = oracle
         .refused
         .keys()
         .map(|&at| {
@@ -99,7 +108,66 @@ fn refused_sources(
                 sources.iter().map(|&s| source_name(s).to_owned()).collect(),
             ))
         })
-        .collect()
+        .collect::<anyhow::Result<_>>()?;
+    Ok(OracleObservation {
+        sources,
+        flags: replay_flags(&observed.initial_state, &oracle.round_state)?,
+    })
+}
+
+#[cfg(not(rdex_x86_validation))]
+fn oracle_observation(
+    _image: &PeImage,
+    _seeds: &FunctionMap,
+    _oracle: &x86_recall::ResultSet,
+    _s3: bool,
+) -> anyhow::Result<OracleObservation> {
+    anyhow::bail!("S3 evidence comparison requires --cfg rdex_x86_validation")
+}
+#[cfg(any(test, rdex_x86_validation))]
+fn replay_flags(
+    initial: &[Value],
+    rounds: &[Value],
+) -> anyhow::Result<BTreeMap<u32, (bool, bool)>> {
+    let mut flags = BTreeMap::new();
+    for state in initial {
+        let at = state["rva"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("lab initial rva missing"))? as u32;
+        flags.insert(
+            at,
+            (
+                state["call_like"]
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("lab initial call missing"))?,
+                state["viable"]
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("lab initial viable missing"))?,
+            ),
+        );
+    }
+    for round in rounds {
+        for flip in round["flips"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("lab flips missing"))?
+        {
+            let at = flip["rva"]
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("lab rva missing"))? as u32;
+            flags.insert(
+                at,
+                (
+                    flip["new"]["call_like"]
+                        .as_bool()
+                        .ok_or_else(|| anyhow::anyhow!("lab call missing"))?,
+                    flip["new"]["viable"]
+                        .as_bool()
+                        .ok_or_else(|| anyhow::anyhow!("lab viable missing"))?,
+                ),
+            );
+        }
+    }
+    Ok(flags)
 }
 
 fn reason(reason: CandidateReason) -> String {
@@ -305,8 +373,8 @@ pub(super) fn measure(
         let trace = map
             .x86_discovery_trace()
             .ok_or_else(|| anyhow::anyhow!("library build trace missing"))?;
-        let candidate_evidence = if s3 {
-            Some(refused_sources(image, &seeds, &oracle)?)
+        let observed = if s3 || cfg!(rdex_x86_validation) {
+            Some(oracle_observation(image, &seeds, &oracle, s3)?)
         } else {
             None
         };
@@ -316,7 +384,7 @@ pub(super) fn measure(
                 accepted: &oracle.accepted,
                 refused: &oracle.refused,
                 rules: &oracle.rule,
-                candidate_evidence: candidate_evidence.as_ref(),
+                candidate_evidence: observed.as_ref().filter(|_| s3).map(|o| &o.sources),
             },
             map.functions(),
             map.candidates(),
@@ -326,29 +394,10 @@ pub(super) fn measure(
         differences = compare_views(&wanted, &got);
         #[cfg(rdex_x86_validation)]
         {
-            let mut flags = BTreeMap::new();
-            for round in &oracle.round_state {
-                for flip in round["flips"]
-                    .as_array()
-                    .ok_or_else(|| anyhow::anyhow!("lab flips missing"))?
-                {
-                    let at = flip["rva"]
-                        .as_u64()
-                        .ok_or_else(|| anyhow::anyhow!("lab rva missing"))?
-                        as u32;
-                    flags.insert(
-                        at,
-                        (
-                            flip["new"]["call_like"]
-                                .as_bool()
-                                .ok_or_else(|| anyhow::anyhow!("lab call missing"))?,
-                            flip["new"]["viable"]
-                                .as_bool()
-                                .ok_or_else(|| anyhow::anyhow!("lab viable missing"))?,
-                        ),
-                    );
-                }
-            }
+            let flags = &observed
+                .as_ref()
+                .expect("validation oracle observation")
+                .flags;
             let (call_viable, cycles, residue) = trace.validation_fields();
             for at in flags
                 .keys()
@@ -461,6 +510,18 @@ mod tests {
     fn s3_mode_selects_the_frozen_ehu_variant() {
         assert_eq!(oracle_variant(true).name, "R-inh-sb-ehu");
         assert_eq!(oracle_variant(false).name, "S2-eh");
+    }
+    #[test]
+    fn flags_include_initial_nodes_that_never_flip() {
+        let initial = vec![
+            json!({"rva":0x871f,"call_like":false,"viable":false}),
+            json!({"rva":0x1000,"call_like":false,"viable":true}),
+        ];
+        let rounds = vec![json!({"flips":[{"rva":0x1000,"new":{"call_like":true,"viable":true}}]})];
+        assert_eq!(
+            replay_flags(&initial, &rounds).unwrap(),
+            BTreeMap::from([(0x1000, (true, true)), (0x871f, (false, false))])
+        );
     }
     fn control() -> View {
         View {

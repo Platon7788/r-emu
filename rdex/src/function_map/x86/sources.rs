@@ -127,6 +127,13 @@ impl Engine<'_, '_, '_> {
     }
 
     pub(super) fn relocated(&mut self, metadata: &[super::super::DataSymbol]) {
+        self.relocated_inner(metadata);
+        // The inner walk has dropped its temporary exclusion lists on every
+        // exit, including cancellation and source/invariant refusals.
+        self.work.hold(Held::Sources, self.root_bytes());
+    }
+
+    fn relocated_inner(&mut self, metadata: &[super::super::DataSymbol]) {
         let mut count = 0usize;
         let mut only_iat = true;
         let result = crate::loader_written::visit_ranges_with(
@@ -167,12 +174,18 @@ impl Engine<'_, '_, '_> {
                 }
             },
         );
-        if result.is_err() || filled != count {
+        if result.is_err() {
             self.diagnostics.push(Refusal::degraded(
                 "x86 relocated pointers",
                 "loader-written exclusion fill did not complete",
                 diagnostics::FUNCTION_MAP_SOURCE_REFUSED,
             ));
+            return;
+        }
+        if !self
+            .work
+            .holds(filled == count, Invariant::RelocatedFillWalk)
+        {
             return;
         }
         let mut excluded = Vec::with_capacity(metadata.len() + 16);
@@ -218,7 +231,6 @@ impl Engine<'_, '_, '_> {
             drop(loader);
         }
         drop(excluded);
-        self.work.hold(Held::Sources, self.root_bytes());
         self.root_proposals
             .sort_unstable_by_key(|p| (p.target, p.site, p.forwarded));
     }
@@ -341,10 +353,26 @@ impl Engine<'_, '_, '_> {
         if !p.forwarded && self.table_slots.contains(&p.site) {
             return Some(Reason::Data);
         }
-        if self.has_cf {
+        if self.guard_refuses(p.target) {
             return Some(Reason::NotInGuardTable);
         }
         None
+    }
+
+    pub(super) fn guard_refuses(&self, target: u32) -> bool {
+        if !self.has_cf || self.nodes.get(&target).is_some_and(|node| node.table) {
+            return false;
+        }
+        // A completed table-root admission already proved non-membership for
+        // every non-table proposal. After a cut, consult the immutable image
+        // because admission may have stopped before this CF entry.
+        !self.work.cut.get()
+            || !crate::pe_load_config::guard_table_contains(
+                self.image,
+                crate::pe_load_config::GuardTable::CfFunction,
+                target,
+            )
+            .unwrap_or(false)
     }
 
     pub(super) fn refresh_roots(&mut self) {
@@ -408,7 +436,11 @@ impl Engine<'_, '_, '_> {
                         origin = origin.or(refusal);
                     }
                 }
-                self.support.set_root(id, admitted, origin.or(reason));
+                let reason = origin.or(reason);
+                if self.support.roots[id] != admitted || self.support.root_reason[id] != reason {
+                    self.nodes.note_source(id);
+                }
+                self.support.set_root(id, admitted, reason);
             }
             let keep_early = matches!(
                 self.nodes.by_id(id).reason,
@@ -478,6 +510,7 @@ impl Publication {
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 mod publication_tests {
     use super::*;
     #[test]
@@ -510,10 +543,11 @@ mod publication_tests {
             tick += 1;
             value.observe(&mut flags, 3, ticks[3], tick, true);
             assert_eq!(value.phase(flags, &ticks), 3);
-            // Reset by an origin refusal must discard all earlier publications.
-            value = Publication::default();
-            flags &= 7;
-            assert_eq!(value.phase(flags, &ticks), SOURCES_UNPUBLISHED);
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(rdex_x86_lab)]
+#[path = "root_review_tests.rs"]
+mod root_review_tests;

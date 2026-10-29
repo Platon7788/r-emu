@@ -140,7 +140,7 @@ static PEAK_OVER: AtomicI64 = AtomicI64::new(i64::MIN);
 static COUNTED_PEAK: AtomicU64 = AtomicU64::new(0);
 /// At the last boundary: the live bytes, and the count by kind.
 static LAST_LIVE: AtomicU64 = AtomicU64::new(0);
-static LAST_KINDS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static LAST_KINDS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 /// The live peak over the run.
 static LIVE_PEAK: AtomicU64 = AtomicU64::new(0);
 /// The most, over the round boundaries, that the node weight's stated
@@ -236,7 +236,7 @@ static FUNCTIONS: AtomicU64 = AtomicU64::new(0);
 const SYNTHETIC_UNCOUNTED: u64 = 1 << 20;
 
 /// The counted kinds, in `Held`'s order (`function_map/x86.rs`).
-const KINDS: [&str; 11] = [
+const KINDS: [&str; 12] = [
     "decode",
     "bodies",
     "walk",
@@ -248,12 +248,13 @@ const KINDS: [&str; 11] = [
     "selection",
     "components",
     "sources",
+    "source rollback",
 ];
 
 /// Measure `bytes` and hold what x86 discovery held to what it counted,
 /// beyond `allowed` bytes held uncounted; the counts by kind at the last
 /// boundary.
-fn check(name: &str, bytes: &[u8], allowed: u64) -> [u64; 11] {
+fn check(name: &str, bytes: &[u8], allowed: u64) -> [u64; 12] {
     check_built(name, bytes, allowed, |image| FunctionMap::of(image, None))
 }
 
@@ -263,9 +264,9 @@ fn check_built(
     bytes: &[u8],
     allowed: u64,
     build: fn(&PeImage) -> FunctionMap,
-) -> [u64; 11] {
+) -> [u64; 12] {
     let (boundaries, live_over, peak_over, counted) = measure(bytes, build);
-    let kinds: [u64; 11] = std::array::from_fn(|k| LAST_KINDS[k].load(Ordering::Relaxed));
+    let kinds: [u64; 12] = std::array::from_fn(|k| LAST_KINDS[k].load(Ordering::Relaxed));
     println!(
         "{name}: {boundaries} boundaries, {} functions, counted peak {counted}, live peak {}, live over counted {live_over}, peak over counted peak {peak_over}, uncounted allowance {allowed}; at the last boundary live {} and by kind {kinds:?}",
         FUNCTIONS.load(Ordering::Relaxed),
@@ -293,7 +294,7 @@ fn check_dominated(name: &str, bytes: &[u8], kind: &str) {
         .iter()
         .enumerate()
         .max_by_key(|&(_, &bytes)| bytes)
-        .expect("eleven kinds");
+        .expect("twelve kinds");
     assert_eq!(
         KINDS[largest], kind,
         "{name}: {kind} is not the largest counted kind ({kinds:?})"

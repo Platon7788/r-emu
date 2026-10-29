@@ -28,21 +28,20 @@ fn cargo_set(name: &str) -> String {
     })
 }
 
-fn main() {
-    // Internal test/runner instrumentation, enabled explicitly through
-    // RUSTFLAGS (which the producer digest already hashes).
-    println!("cargo:rustc-check-cfg=cfg(rdex_x86_validation)");
-    println!("cargo:rustc-check-cfg=cfg(rdex_x86_order_probe)");
-    let manifest = PathBuf::from(cargo_set("CARGO_MANIFEST_DIR"));
+fn generate_oracles(manifest: &std::path::Path, out: &std::path::Path) {
     // The comparison example needs final source sets, including nodes that
     // never flip in the round journal. Generate an instrumented oracle copy
     // outside the source tree; the runner verifies its decisions against the
     // frozen original before using the additional observations.
     let lab_dir = manifest.join("examples/funcpeval");
     let lab = lab_dir.join("x86_recall.rs");
+    println!("cargo:rerun-if-changed={}", lab_dir.display());
     if lab.exists() {
+        println!("cargo:rustc-cfg=rdex_x86_lab");
         println!("cargo:rerun-if-changed={}", lab.display());
-        let mut source = std::fs::read_to_string(&lab).expect("read frozen oracle");
+        let mut source = std::fs::read_to_string(&lab)
+            .expect("read frozen oracle")
+            .replace("\r\n", "\n");
         source = source.replace("//!", "//");
         source = source.replace(
             "#[cfg(test)]\n#[path = \"x86_recall_tests.rs\"]",
@@ -75,7 +74,7 @@ fn main() {
             journal,
             "\"round\":rounds,\"pending\":pending,\"accepted_added\":added",
         );
-        let destination = PathBuf::from(cargo_set("OUT_DIR")).join("x86_evidence_oracle.rs");
+        let destination = out.join("x86_evidence_oracle.rs");
         std::fs::write(destination, &source).expect("write instrumented oracle");
         // The shared library oracle also owns the historical frozen tests.
         // Example adapters suppress those tests because they already include
@@ -83,9 +82,19 @@ fn main() {
         let disabled = "#[cfg(any())]\n";
         assert_eq!(source.matches(disabled).count(), 1);
         let shadow_source = source.replace(disabled, "#[cfg(test)]\n");
-        let destination = PathBuf::from(cargo_set("OUT_DIR")).join("x86_shadow_oracle.rs");
+        let destination = out.join("x86_shadow_oracle.rs");
         std::fs::write(destination, shadow_source).expect("write shared shadow oracle");
     }
+}
+
+fn main() {
+    // Internal test/runner instrumentation, enabled explicitly through
+    // RUSTFLAGS (which the producer digest already hashes).
+    println!("cargo:rustc-check-cfg=cfg(rdex_x86_validation)");
+    println!("cargo:rustc-check-cfg=cfg(rdex_x86_lab)");
+    println!("cargo:rustc-check-cfg=cfg(rdex_x86_order_probe)");
+    let manifest = PathBuf::from(cargo_set("CARGO_MANIFEST_DIR"));
+    generate_oracles(&manifest, &PathBuf::from(cargo_set("OUT_DIR")));
     for (label, relative) in
         producer_digest::missing_roots(&manifest, producer_digest::PRODUCER_ROOTS)
     {
@@ -150,4 +159,68 @@ fn main() {
         format!("[{}]\n", literal.join(", ")),
     )
     .expect("writing the producer digest");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_oracles;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "rdex-build-oracle-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(path.join("examples/funcpeval")).unwrap();
+            std::fs::create_dir(path.join("out")).unwrap();
+            Self(path)
+        }
+        fn run(&self) {
+            generate_oracles(&self.0, &self.0.join("out"));
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    #[test]
+    fn ordinary_build_ignores_missing_lab() {
+        let tree = Scratch::new();
+        tree.run();
+        assert_eq!(std::fs::read_dir(tree.0.join("out")).unwrap().count(), 0);
+    }
+    #[test]
+    fn ordinary_build_generates_shadow_when_lab_is_present() {
+        let tree = Scratch::new();
+        std::fs::write(
+            tree.0.join("examples/funcpeval/x86_recall.rs"),
+            include_str!("examples/funcpeval/x86_recall.rs"),
+        )
+        .unwrap();
+        tree.run();
+        assert!(tree.0.join("out/x86_shadow_oracle.rs").is_file());
+    }
+    #[test]
+    fn validation_normalizes_crlf_before_instrumentation() {
+        let tree = Scratch::new();
+        let oracle = tree.0.join("examples/funcpeval/x86_recall.rs");
+        let source = include_str!("examples/funcpeval/x86_recall.rs").replace("\r\n", "\n");
+        std::fs::write(&oracle, &source).unwrap();
+        tree.run();
+        let outputs = ["x86_evidence_oracle.rs", "x86_shadow_oracle.rs"];
+        let expected = outputs.map(|name| std::fs::read(tree.0.join("out").join(name)).unwrap());
+        std::fs::write(&oracle, source.replace('\n', "\r\n")).unwrap();
+        tree.run();
+        for (name, expected) in outputs.into_iter().zip(expected) {
+            assert_eq!(
+                std::fs::read(tree.0.join("out").join(name)).unwrap(),
+                expected
+            );
+        }
+    }
 }

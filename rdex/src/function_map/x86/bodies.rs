@@ -138,7 +138,7 @@ fn next_block<T>(blocks: &[Vec<T>], moving: usize, n: usize, size: usize) -> (us
 }
 
 #[derive(Default)]
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 pub(super) struct Bodies {
     /// Per node id: its record, `u32::MAX` while it has no body.
     by_node: Vec<u32>,
@@ -163,6 +163,7 @@ impl Bodies {
     }
     /// The bytes the arena holds, from its own capacities.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn retained_bytes(&self) -> u64 {
         use std::mem::size_of;
         let items = |caps: usize, size: usize| (caps * size) as u64;
@@ -180,6 +181,7 @@ impl Bodies {
     /// block and chunk by capacity, with a block slack each. The tests
     /// check the count against it.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn held(&self) -> u64 {
         fn blocks<T>(list: &[Vec<T>]) -> u64 {
             list.iter().map(|b| block::<T>(b.capacity())).sum()
@@ -192,6 +194,7 @@ impl Bodies {
     }
     /// The count the arena keeps (`Held::Bodies`).
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn held_count(&self) -> u64 {
         self.held
     }
@@ -469,7 +472,7 @@ impl Bodies {
         self.records.iter().flatten().map(|r| (r.at, self.view(r)))
     }
     /// The owned copies the frozen validation readers take.
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     pub fn to_map(&self) -> BTreeMap<u32, Body> {
         self.iter()
             .map(|(at, b)| {
@@ -497,6 +500,7 @@ impl Bodies {
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 mod tests {
     use super::*;
     /// C1b part 2, C1c lever 3: the arena's count is its blocks and chunks

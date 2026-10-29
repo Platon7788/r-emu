@@ -24,6 +24,7 @@ impl BodySource for Walked<'_> {
     }
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 impl BodySource for BTreeMap<u32, Body> {
     fn body(&self, at: u32) -> Option<BodyRef<'_>> {
         self.get(&at).map(Body::view)
@@ -91,6 +92,7 @@ fn stack_room<G: Graph, T>(graph: &G, stack: &mut Vec<T>) -> bool {
     graph.scratch(new)
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 impl Graph for BTreeMap<u32, BTreeSet<u32>> {
     fn keys(&self) -> Vec<u32> {
         self.keys().copied().collect()
@@ -271,6 +273,7 @@ impl Charge {
 }
 /// What a pool holds, from its blocks' capacities: each a heap block.
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 fn pool_bytes<T: Copy>(pool: &Pool<T>) -> u64 {
     pool.capacities()
         .into_iter()
@@ -282,12 +285,13 @@ fn pool_bytes<T: Copy>(pool: &Pool<T>) -> u64 {
 /// starting there. `back[at]` contains owners whose strong span contains that
 /// instruction start. Neither index contains owner/target pairs.
 pub(super) struct Relations<'c, 'p> {
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     pub(super) linear_calls: Cell<usize>,
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     pub(super) index_calls: Cell<usize>,
     /// The tests' own decode-entry ids, for graphs built without an engine.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     ids: Decoded,
     owners: BTreeMap<u32, Owner>,
     chains: Chains,
@@ -330,7 +334,7 @@ fn merge_in_place(runs: &mut Vec<(u32, u32)>) {
     runs.truncate(kept);
 }
 impl<'c, 'p> Relations<'c, 'p> {
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     pub(super) fn component_diagnostic(&mut self, live: &BTreeSet<u32>) -> serde_json::Value {
         let original = std::mem::replace(&mut self.work, Rc::new(Work::new()));
         let mut parents: BTreeMap<u32, u32> = live.iter().map(|&at| (at, at)).collect();
@@ -369,7 +373,7 @@ impl<'c, 'p> Relations<'c, 'p> {
         serde_json::json!({"live":live.len(),"edges":edges,"components":sizes.len(),
             "largest_component":sizes.values().copied().max().unwrap_or(0),"complete":complete})
     }
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     pub(super) fn checkpoint(&self) -> &'c Checkpoint<'p> {
         self.checkpoint
     }
@@ -377,11 +381,12 @@ impl<'c, 'p> Relations<'c, 'p> {
         // A new index holds nothing yet (C1 part 2).
         work.hold(Held::Relations, 0);
         Self {
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             linear_calls: Cell::new(0),
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             index_calls: Cell::new(0),
             #[cfg(test)]
+            #[cfg(rdex_x86_lab)]
             ids: Decoded::default(),
             owners: BTreeMap::new(),
             chains: Chains::default(),
@@ -402,6 +407,7 @@ impl<'c, 'p> Relations<'c, 'p> {
         }
     }
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub(super) fn new(
         nodes: &BTreeMap<u32, Node>,
         bodies: &BTreeMap<u32, Body>,
@@ -417,6 +423,7 @@ impl<'c, 'p> Relations<'c, 'p> {
     /// every graph query filters `active`; their storage is still charged.
     /// This permits reactivation without re-copying instruction spans.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub(super) fn sync(&mut self, nodes: &impl NodeRows, bodies: &BTreeMap<u32, Body>) {
         let rows: BTreeMap<_, _> = nodes.rows().map(|(&at, n)| (at, n)).collect();
         let changes: Vec<_> = rows.keys().chain(self.active.iter()).copied().collect();
@@ -429,7 +436,13 @@ impl<'c, 'p> Relations<'c, 'p> {
                 ids.set_len(id, flags & 15);
             }
         }
-        self.sync_diff(|at| rows.get(&at).copied(), bodies, &changes, &mut ids);
+        self.sync_diff(
+            |at| rows.get(&at).copied(),
+            bodies,
+            &changes,
+            &mut ids,
+            false,
+        );
         self.ids = ids;
     }
     /// `ids` is the engine's decode cache: every strong instruction start
@@ -440,8 +453,15 @@ impl<'c, 'p> Relations<'c, 'p> {
         bodies: &Bodies,
         changes: &[u32],
         ids: &mut Decoded,
+        profiling: bool,
     ) {
-        self.sync_diff(|at| nodes.get(&at), &Walked { nodes, bodies }, changes, ids);
+        self.sync_diff(
+            |at| nodes.get(&at),
+            &Walked { nodes, bodies },
+            changes,
+            ids,
+            profiling,
+        );
     }
     fn sync_diff<'n>(
         &mut self,
@@ -449,8 +469,9 @@ impl<'c, 'p> Relations<'c, 'p> {
         bodies: &impl BodySource,
         changes: &[u32],
         ids: &mut Decoded,
+        profiling: bool,
     ) {
-        self.sync_rows(node, bodies, changes, ids);
+        self.sync_rows(node, bodies, changes, ids, profiling);
         // C1b part 2: the staging lists were freed with the sync.
         self.charge.set(
             &self.work,
@@ -466,14 +487,14 @@ impl<'c, 'p> Relations<'c, 'p> {
         bodies: &impl BodySource,
         changes: &[u32],
         ids: &mut Decoded,
+        profiling: bool,
     ) {
         let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         {
             self.linear_calls.set(0);
             self.index_calls.set(0);
         }
-        let profiling = std::env::var_os("RDEX_X86_PROFILE").is_some();
         let input_clock = profiling.then(Instant::now);
         let mut refused = 0u64;
         let mut non_calls_changed = false;
@@ -1129,7 +1150,7 @@ impl Graph for Relations<'_, '_> {
             return Vec::new();
         }
         if live.len().saturating_mul(2) < self.owners.len() {
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             self.linear_calls.set(self.linear_calls.get() + 1);
             let mut out = Vec::new();
             let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
@@ -1143,7 +1164,7 @@ impl Graph for Relations<'_, '_> {
             }
             out
         } else {
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             self.index_calls.set(self.index_calls.get() + 1);
             self.incoming(target)
                 .into_iter()
@@ -1526,6 +1547,7 @@ pub(super) fn select_counted<G: Graph>(
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 mod tests {
     use super::*;
     /// An accepted call target whose body is one strong instruction.

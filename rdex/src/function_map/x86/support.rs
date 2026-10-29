@@ -55,7 +55,7 @@ impl Default for Rejected {
 }
 
 #[derive(Default)]
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 pub(super) struct Support {
     /// Targets of each owner, by node id (C1c lever 4: u32 ids).
     pub outgoing: Vec<Vec<u32>>,
@@ -120,6 +120,7 @@ impl Support {
     }
     /// The bytes the proposal adjacency holds, from its own capacities.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn retained_bytes(&self) -> u64 {
         let lists = |l: &Vec<Vec<u32>>| {
             l.capacity() * std::mem::size_of::<Vec<u32>>()
@@ -133,6 +134,7 @@ impl Support {
     }
     /// Whether a cancelled pass left this cache unusable.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn poisoned(&self) -> bool {
         self.poisoned || self.reach.iter().any(|r| r.poisoned)
     }
@@ -356,7 +358,7 @@ impl Support {
 }
 
 #[derive(Default)]
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 struct Reach {
     input: Vec<bool>,
     reached: Vec<bool>,

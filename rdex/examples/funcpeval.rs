@@ -89,6 +89,7 @@ mod lab;
 mod library_compare;
 #[path = "funcpeval/x86_recall.rs"]
 mod x86_recall;
+#[cfg(rdex_x86_validation)]
 #[allow(dead_code)]
 mod x86_evidence_oracle {
     include!(concat!(env!("OUT_DIR"), "/x86_evidence_oracle.rs"));

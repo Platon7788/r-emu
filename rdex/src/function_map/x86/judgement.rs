@@ -22,7 +22,7 @@ pub(super) const NODE_BYTES: u64 = vec_kept(std::mem::size_of::<Option<Node>>())
 pub(super) const LARGEST_ELEMENT: u64 = std::mem::size_of::<Option<Node>>() as u64;
 
 #[derive(Default)]
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 pub(super) struct Judgement {
     pub local: Vec<Option<Node>>,
     pub pending: Vec<u32>,

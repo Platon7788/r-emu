@@ -304,6 +304,7 @@ impl Facts {
     }
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 mod tests {
     use super::*;
     /// C1b part 2: the cache's charge is its buffers, read from their own
@@ -682,7 +683,7 @@ const FIRST_CHUNK: usize = 1 << 10;
 /// entry count is bounded by the distinct addresses decoded or visited,
 /// which the shared decode allowance and the instruction-work bound already
 /// bound, and at most `BLOCK - 1` unused per page.
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 pub(super) struct Decoded {
     /// A page's place in `pages`, by page. S3-V lever 4: a `u32`, for a
     /// page is an RVA over 256, so its place is below 2^24; an item is
@@ -779,7 +780,7 @@ const _: () = assert!(FIRST_CHUNK.is_multiple_of(BLOCK) && CHUNK.is_multiple_of(
 const MAP_BYTES: u64 = heap_block(256);
 /// The hot fields first: the page, the walk state's keys, its place map and
 /// its blocks, which every lookup and visit reads.
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 #[repr(C)]
 struct Page {
     page: u32,
@@ -1013,7 +1014,7 @@ impl Decoded {
     }
     /// The entry of `at`, made outside the allowance and the ceiling: the
     /// shadow's and the tests' own lookups only.
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     pub fn id(&mut self, at: u32) -> usize {
         self.slot(at)
     }
@@ -1090,6 +1091,7 @@ impl Decoded {
     /// chunks, the page records and their place maps, and the page index (a
     /// key and a value per slot). The tests' memory figure.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn retained_bytes(&self) -> u64 {
         use std::mem::size_of;
         let entries = self.chunks.iter().map(Vec::capacity).sum::<usize>() * size_of::<Entry>();
@@ -1100,6 +1102,7 @@ impl Decoded {
     }
     /// R4's links, for the per-node bytes test (C1b part 2).
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn links_map(&self) -> &AddressMap<u32> {
         &self.links
     }
@@ -1118,6 +1121,7 @@ impl Decoded {
     /// buffer's block slack, and per page its place map as a heap block
     /// (C1c lever 2) and its index slot.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn held_bytes(&self) -> u64 {
         use std::mem::size_of;
         let entries: usize = self.chunks.iter().map(Vec::capacity).sum();
@@ -1191,7 +1195,7 @@ impl Decoded {
     }
     /// An entry made outside the allowance and the ceiling: the shadow's
     /// and the tests' only (C1b part 3).
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     fn slot(&mut self, at: u32) -> usize {
         // Unreachable: an admission that always answers true makes every
         // entry it is asked for.
@@ -1318,6 +1322,7 @@ impl Decoded {
     }
     /// A test fixture's decode of entry `id`: an instruction of `len` bytes.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn set_len(&mut self, id: usize, len: u8) {
         let mut facts = Facts::invalid();
         facts.len = len;
@@ -1451,12 +1456,14 @@ impl Decoded {
     }
     /// The geometry row of `at` in the current walk, for the tests.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     fn geometry(&mut self, at: u32) -> u32 {
         self.walk_slot(at, |_, _| false)
             .map_or(u32::MAX, |state| self.geometry_of(state))
     }
     /// The pool's blocks, for the tests.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     fn pool_capacity(&self) -> usize {
         self.pool.capacity()
     }

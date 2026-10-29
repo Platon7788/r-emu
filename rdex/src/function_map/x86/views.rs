@@ -16,7 +16,7 @@ struct RelationInput {
     call: bool,
     body: bool,
 }
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 struct Witness {
     epoch: usize,
     best: Option<(u32, Reason)>,
@@ -89,7 +89,7 @@ impl IdSet {
 }
 
 #[derive(Default)]
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 pub(super) struct Views {
     pub live: BTreeSet<u32>,
     pub tables: BTreeSet<u32>,
@@ -237,6 +237,7 @@ impl Views {
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 mod tests {
     use super::*;
     #[test]

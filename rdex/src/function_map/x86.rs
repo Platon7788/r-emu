@@ -5,7 +5,7 @@
 //! laboratory's diagnostic per-byte maps. No file count reserves memory.
 
 use std::cell::Cell;
-#[cfg(any(test, rdex_x86_validation))]
+#[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -18,7 +18,7 @@ struct Profile {
     walk: Duration,
     walk_sources: Duration,
     walk_r9: Duration,
-    walk_work: [u64; 6],
+    walk_work: [u64; 5],
     judge: Duration,
     build: Duration,
     select: Duration,
@@ -69,9 +69,9 @@ fn elapsed(clock: Option<Instant>) -> Duration {
     clock.map_or(Duration::ZERO, |clock| clock.elapsed())
 }
 
-#[cfg(any(test, rdex_x86_validation))]
+#[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
 mod validation;
-#[cfg(any(test, rdex_x86_validation))]
+#[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
 use validation::Phase;
 
 mod cache;
@@ -93,6 +93,7 @@ mod r4;
 
 mod nodes;
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 use nodes::NodeRows;
 use nodes::Nodes;
 
@@ -100,13 +101,14 @@ mod bodies;
 use bodies::Bodies;
 mod levels;
 mod relations;
+mod source_rollback;
 mod sources;
 use relations::{Graph, Relations};
-#[cfg(any(test, rdex_x86_validation))]
+#[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
 fn retained_graph<'c, 'p>(graph: validation::CheckedGraph<'c, 'p>) -> Relations<'c, 'p> {
     graph.into_inner()
 }
-#[cfg(not(any(test, rdex_x86_validation)))]
+#[cfg(not(all(rdex_x86_lab, any(test, rdex_x86_validation))))]
 fn retained_graph<'c, 'p>(graph: Relations<'c, 'p>) -> Relations<'c, 'p> {
     graph
 }
@@ -183,7 +185,7 @@ impl Rule {
 /// call status and immutable admission flags. Cut proposals remain diagnostic
 /// evidence; all 16 bytes and their adjacency are charged before allocation.
 #[derive(Default)]
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 struct Proposal {
     site: u32,
     source: OwnedSource,
@@ -250,7 +252,7 @@ impl Proposal {
         nodes.address(self.owner_id as usize)
     }
     /// The target's address.
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     fn target(&self, nodes: &Nodes) -> u32 {
         nodes.address(self.target_id as usize)
     }
@@ -362,7 +364,7 @@ struct Run {
 /// instruction; overlapping instruction runs cannot invalidate a binary search.
 /// The validation readers' and the fixtures' shape (C1c lever 3: discovery
 /// keeps instructions in the body arena and the index's pools).
-#[cfg(any(test, rdex_x86_validation))]
+#[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
 #[derive(Default, Clone)]
 struct Instructions {
     starts: Vec<u32>,
@@ -370,7 +372,7 @@ struct Instructions {
 }
 /// An owned body: the frozen validation readers' and the hand fixtures'
 /// shape. Discovery itself keeps bodies in the `Bodies` arena.
-#[cfg(any(test, rdex_x86_validation))]
+#[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
 #[derive(Default, Clone)]
 struct Body {
     owners: Vec<Run>,
@@ -382,9 +384,10 @@ struct Body {
     cut: bool,
     bytes: u64,
 }
-#[cfg(any(test, rdex_x86_validation))]
+#[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
 impl Body {
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     fn cover(&mut self, lo: u32, hi: u32, tail: bool, weak: bool) {
         if let Some(last) = self.owners.last_mut()
             && last.hi == lo
@@ -405,6 +408,7 @@ impl Body {
     /// The borrowed view the containment index reads: the fixture's own
     /// strong subset, as it was written.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     fn view(&self) -> bodies::BodyRef<'_> {
         bodies::BodyRef {
             owners: &self.owners,
@@ -455,8 +459,10 @@ enum Held {
     Components,
     /// Root source rows and the admitted initial exclusion intervals.
     Sources,
+    /// Source publication saved while a judgement can still roll back.
+    SourceRollback,
 }
-const HELD_KINDS: usize = 11;
+const HELD_KINDS: usize = 12;
 // How every weight is derived (C1b part 2). A weight is an upper bound on
 // what one unit holds at the worst instant, never an average, and is
 // computed from the stored types' `size_of`:
@@ -815,7 +821,7 @@ fn grown(len: usize, capacity: usize) -> usize {
 /// Values are calibrated from the complete development maximum, then multiplied
 /// by four, and follow the image's decode budget (`Work::for_budget`). No
 /// shared decode charge is changed by either guard.
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 struct Work {
     instructions: Cell<u64>,
     relations: Cell<u64>,
@@ -871,10 +877,16 @@ struct Work {
     invariant: Cell<Option<&'static str>>,
     /// Preserve the frozen S2 accounting fixtures while sources are ported.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     s2_sources: bool,
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     s3_shadow: bool,
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
+    cut_after_source_phase1: Option<usize>,
+    #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     s3_shadow_rounds: Cell<usize>,
 }
 impl Work {
@@ -911,10 +923,16 @@ impl Work {
             held_cut: Cell::new(false),
             invariant: Cell::new(None),
             #[cfg(test)]
+            #[cfg(rdex_x86_lab)]
             s2_sources: false,
             #[cfg(test)]
+            #[cfg(rdex_x86_lab)]
             s3_shadow: false,
             #[cfg(test)]
+            #[cfg(rdex_x86_lab)]
+            cut_after_source_phase1: None,
+            #[cfg(test)]
+            #[cfg(rdex_x86_lab)]
             s3_shadow_rounds: Cell::new(0),
         }
     }
@@ -1205,10 +1223,12 @@ enum Invariant {
     /// both walk one immutable image (C1e2 re-review P3-1: a difference
     /// is this, not a refusal of the file).
     IatFillWalk,
+    RelocatedFillWalk,
 }
 impl Invariant {
     #[cfg(test)]
-    const ALL: [Self; 19] = [
+    #[cfg(rdex_x86_lab)]
+    const ALL: [Self; 20] = [
         Self::Eh4Fixed,
         Self::ProposalsAfterWalk,
         Self::BodyOnce,
@@ -1228,6 +1248,7 @@ impl Invariant {
         Self::StrongStartEntry,
         Self::WalkStatePage,
         Self::IatFillWalk,
+        Self::RelocatedFillWalk,
     ];
     /// The name PE0370 gives the failed check.
     fn name(self) -> &'static str {
@@ -1251,11 +1272,13 @@ impl Invariant {
             Self::StrongStartEntry => "a strong start has a decode entry",
             Self::WalkStatePage => "a visited instruction has a decode page",
             Self::IatFillWalk => "the IAT fill walk visits the counted slots",
+            Self::RelocatedFillWalk => "the relocated exclusion fill visits the counted ranges",
         }
     }
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 std::thread_local! {
     /// Test-only: break one invariant check, as a release build would meet
     /// a future bug, so the named cut is observed instead of the debug
@@ -1266,6 +1289,7 @@ std::thread_local! {
     static INVARIANT_FIRED: Cell<bool> = const { Cell::new(false) };
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 fn invariant_injected(site: Invariant) -> bool {
     match INJECT_INVARIANT.with(Cell::get) {
         Some((at, 0)) if at == site => {
@@ -1280,14 +1304,15 @@ fn invariant_injected(site: Invariant) -> bool {
     }
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 fn invariant_fired() -> bool {
     INVARIANT_FIRED.with(Cell::get)
 }
-#[cfg(not(test))]
+#[cfg(not(all(test, rdex_x86_lab)))]
 fn invariant_injected(_: Invariant) -> bool {
     false
 }
-#[cfg(not(test))]
+#[cfg(not(all(test, rdex_x86_lab)))]
 fn invariant_fired() -> bool {
     false
 }
@@ -1326,7 +1351,7 @@ fn round_probe(work: &Work) {
 /// moved image wrote over that fill (C1 finding 7). Ranges ascending and
 /// disjoint, 8 bytes each: at most one per section and captured stretch.
 #[derive(Default)]
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 struct Backed {
     ranges: Vec<(u32, u32)>,
     /// The range the last query found: walks ask about neighbouring RVAs.
@@ -1385,7 +1410,7 @@ impl Backed {
 /// vector and an ordered set, about 16 to 24 bytes per site; a site
 /// answers exactly as it did there.
 #[derive(Default)]
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 struct Sites {
     /// `(lo, hi, first word)` per stretch of held bytes, ascending and
     /// disjoint, touching pieces joined.
@@ -1512,6 +1537,7 @@ impl Sites {
     /// The lowest site at or above `from`: the sites in ascending order,
     /// one call each, with no copy of them.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     fn next_from(&self, from: u32) -> Option<u32> {
         self.next_from_checked(from, &mut || false)
     }
@@ -1609,7 +1635,7 @@ fn bit_span(words: &[u64], n: usize, count: usize) -> u64 {
 /// One live bit per present executable byte: the HIGHLOW site. Holes do not
 /// allocate SizeOfImage bytes. The round decode memo is a stamp in the decode
 /// cache, so no per-round clear of these words is needed.
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 struct Bits {
     runs: Vec<(u32, u32, Vec<u64>)>,
 }
@@ -1718,6 +1744,7 @@ impl Bits {
         mask
     }
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     fn get(&self, at: u32) -> bool {
         let i = self.runs.partition_point(|run| run.1 <= at);
         self.runs.get(i).is_some_and(|(lo, _, words)| {
@@ -1795,6 +1822,7 @@ const _: () = copy::<Jump>();
 
 /// Test-only counters, read by the fixtures through the round trace.
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 #[derive(Clone, Copy, Default)]
 struct Probes {
     /// R4's measured stride units and its closed-form passes.
@@ -1842,17 +1870,17 @@ pub(super) struct Output {
 }
 
 struct Engine<'a, 'c, 'p> {
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     round_profile: validation::RoundProfile,
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     validation_enabled: bool,
     /// The shadow's own record of each proposal, by address (C1d part 3):
     /// the walk's start and the call's target, taken where they are met,
     /// never through the node ids, which `propose` checks against it.
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     proposal_rvas: Vec<(u32, u32)>,
     /// The start of the walk being made, for `proposal_rvas`.
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     walking: u32,
     relations: Option<Relations<'c, 'p>>,
     profile: Profile,
@@ -1874,6 +1902,7 @@ struct Engine<'a, 'c, 'p> {
     /// R4 entry membership, charges and immutable verdicts.
     entries: r4::Entries,
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     probes: Probes,
     /// Reused walk stack: (address, tail, weak, after-call, strong). Its
     /// capacity kept between walks is at most `WALK_PENDING_RETAINED`.
@@ -1882,7 +1911,7 @@ struct Engine<'a, 'c, 'p> {
     walk_geometry: Vec<(u32, u8)>,
     /// Independently proved seed rows, retained before proposal admission.
     root_count: usize,
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     validation_residue: usize,
     /// Completed or locally cut walks, indexed by their root's node id.
     bodies: Bodies,
@@ -1904,6 +1933,8 @@ struct Engine<'a, 'c, 'p> {
     source_stamps: Vec<sources::Publication>,
     source_ticks: [u8; 4],
     source_clock: u8,
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
+    source_reference: validation::s3::SourceReference,
     /// Only the proposal prefix present at a saved publication can contribute.
     source_prefix: [usize; 4],
     /// Per node id, its immutable R2/R3 inputs once proposed.
@@ -2018,7 +2049,7 @@ struct Engine<'a, 'c, 'p> {
 
 /// The reference decode: a fresh decoder over `SparseImage::get`'s window.
 /// Validation compares every cached fact against it.
-#[cfg(any(test, rdex_x86_validation))]
+#[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
 fn decode(image: &PeImage, at: u32) -> Option<(Instruction, ConstantOffsets)> {
     if !image.is_code_rva(at) {
         return None;
@@ -2080,6 +2111,7 @@ impl<'a> Engine<'a, '_, '_> {
             )
         {
             #[cfg(test)]
+            #[cfg(rdex_x86_lab)]
             {
                 self.probes.fast_memory +=
                     u64::from(parts.base || parts.index || parts.displacement_at.1 != 0);
@@ -2103,6 +2135,7 @@ impl<'a> Engine<'a, '_, '_> {
             };
             if let Some(parts) = fast::parts(&bytes, base.saturating_add(u64::from(at))) {
                 #[cfg(test)]
+                #[cfg(rdex_x86_lab)]
                 {
                     self.probes.fast_memory +=
                         u64::from(parts.base || parts.index || parts.displacement_at.1 != 0);
@@ -2153,7 +2186,7 @@ impl<'a> Engine<'a, '_, '_> {
             self.decoded.store(id, facts);
             facts
         });
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         if self.validation_enabled {
             let raw = decode(self.image, at);
             assert_eq!(
@@ -2769,7 +2802,10 @@ impl<'a> Engine<'a, '_, '_> {
         self.source_inputs.resize(self.nodes.len(), 0);
         self.source_stamps
             .resize(self.nodes.len(), sources::Publication::default());
-        self.source_clock += 1;
+        self.source_clock = self
+            .source_clock
+            .checked_add(1)
+            .expect("x86 source publication clock exhausted");
         let tick = self.source_clock;
         let mut visited = 0;
         if self.profile.enabled {
@@ -2821,7 +2857,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         self.source_ticks[phase_index] = tick;
         if self.profile.enabled {
-            eprintln!("x86 work call owned: phase={phase} nodes={visited} proposals=0");
+            eprintln!("x86 work call owned: phase={phase} nodes={visited}");
         }
         self.source_prefix[phase_index] = self.proposals.len();
         self.profile.source_refresh[work] += elapsed(clock);
@@ -2840,8 +2876,12 @@ impl<'a> Engine<'a, '_, '_> {
             if self.stride.tick() {
                 return;
             }
-            let phase = self.source_stamps[p.target_id as usize]
-                .phase(self.source_inputs[p.target_id as usize], &self.source_ticks);
+            // A walk can cut before the first refresh has initialized these
+            // arrays. Such targets have no completed source observation.
+            let Some(stamp) = self.source_stamps.get(p.target_id as usize) else {
+                continue;
+            };
+            let phase = stamp.phase(self.source_inputs[p.target_id as usize], &self.source_ticks);
             if phase < SOURCES_UNPUBLISHED
                 && index < self.source_prefix[usize::from(phase)]
                 && p.admissible()
@@ -2853,7 +2893,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         if self.profile.enabled {
             eprintln!(
-                "x86 work call materialize: nodes=0 proposals={}",
+                "x86 work call materialize: proposals={}",
                 self.proposals.len()
             );
         }
@@ -2958,6 +2998,8 @@ impl<'a> Engine<'a, '_, '_> {
             if let Some(owner) = row.eh4 {
                 self.first_sites[id][source as usize] =
                     self.first_sites[id][source as usize].min(site);
+                #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
+                self.source_reference.early(target, source, site);
 
                 let node = self.nodes.by_id_mut(id);
                 node.reason = Some(Reason::ScopeFunclet { owner });
@@ -2999,12 +3041,15 @@ impl<'a> Engine<'a, '_, '_> {
             {
                 self.first_sites[id][source as usize] =
                     self.first_sites[id][source as usize].min(site);
+                #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
+                self.source_reference.early(target, source, site);
                 let node = self.nodes.by_id_mut(id);
                 node.reason = Some(Reason::JumpThunkTarget {
                     target: destination,
                 });
                 node.rule = Some(Rule::R3);
                 #[cfg(test)]
+                #[cfg(rdex_x86_lab)]
                 if self.work.s2_sources {
                     return true;
                 }
@@ -3028,12 +3073,12 @@ impl<'a> Engine<'a, '_, '_> {
                 site,
                 source,
                 call_like,
-                guard: !call_like && self.has_cf,
+                guard: !call_like && self.guard_refuses(target),
                 owner_id,
                 target_id: id as u32,
                 status: 0,
             };
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             self.record_proposal(&proposal, target);
             self.proposals.push(proposal);
             self.r3[id]
@@ -3051,7 +3096,7 @@ impl<'a> Engine<'a, '_, '_> {
     /// C1d part 3: the shadow's record of a proposal about to be pushed, by
     /// address, and the check that its ids name those addresses: the owner
     /// the walk being made, the target the call's.
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     fn record_proposal(&mut self, proposal: &Proposal, target: u32) {
         let named = |id: u32| {
             let id = id as usize;
@@ -3074,7 +3119,7 @@ impl<'a> Engine<'a, '_, '_> {
     fn walk(&mut self, start: u32, known: &views::IdSet) {
         let mut body = bodies::Scalars::default();
         self.bodies.begin();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         {
             self.walking = start;
         }
@@ -3095,7 +3140,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         // C1c lever 5: the walk state is this walk's own, in the cache.
         self.decoded.begin_walk();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let mut expected_visited = BTreeMap::<u32, u16>::new();
         let mut local = 0u64;
         while let Some((mut at, mut tail, mut weak, mut after_call, mut strong)) = pending.pop() {
@@ -3153,7 +3198,7 @@ impl<'a> Engine<'a, '_, '_> {
                         cache::Visit::Dominated => None,
                         cache::Visit::Made(fresh, state) => Some((fresh, state)),
                     };
-                #[cfg(any(test, rdex_x86_validation))]
+                #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
                 if self.validation_enabled {
                     assert_eq!(
                         self.decoded.flags(visit_id) & cache::TABLE_ROOT != 0,
@@ -3321,6 +3366,7 @@ impl<'a> Engine<'a, '_, '_> {
                         if changed {
                             self.judgement.pending.push(target);
                             #[cfg(test)]
+                            #[cfg(rdex_x86_lab)]
                             {
                                 self.probes.funclet_judged += 1;
                             }
@@ -3328,13 +3374,15 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     pending.push((target, false, false, false, false));
                     #[cfg(test)]
+                    #[cfg(rdex_x86_lab)]
                     {
                         self.probes.funclet_walked += 1;
                     }
                 }
-                #[cfg(not(test))]
+                #[cfg(not(all(test, rdex_x86_lab)))]
                 let collect_immediates = true;
                 #[cfg(test)]
+                #[cfg(rdex_x86_lab)]
                 let collect_immediates = !self.work.s2_sources;
                 if collect_immediates
                     && offsets.immediate_size() == 4
@@ -3623,6 +3671,7 @@ impl<'a> Engine<'a, '_, '_> {
         geometry.clear();
         self.walk_geometry = geometry;
         #[cfg(test)]
+        #[cfg(rdex_x86_lab)]
         {
             self.probes.walk_pending_peak = self.probes.walk_pending_peak.max(pending.capacity());
         }
@@ -3658,6 +3707,7 @@ impl<'a> Engine<'a, '_, '_> {
     /// Bytes held by the per-jump dispatch cache and the reused walk stack.
     /// `Jump` is `Copy`, so the map's own table is all the jumps hold.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     fn retained_dispatch_bytes(&self) -> usize {
         self.jumps.capacity() * std::mem::size_of::<(u32, Option<Jump>)>()
             + self.walk_pending.capacity() * std::mem::size_of::<(u32, bool, bool, bool, bool)>()
@@ -3669,6 +3719,7 @@ impl<'a> Engine<'a, '_, '_> {
     /// dispatch caches, each from its own capacities. The hostile fixtures'
     /// memory figure.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     fn retained_bytes(&self) -> u64 {
         use std::mem::size_of;
         self.decoded.retained_bytes()
@@ -3680,9 +3731,9 @@ impl<'a> Engine<'a, '_, '_> {
             + self.retained_dispatch_bytes() as u64
     }
 
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     fn state(&mut self) -> Vec<(u32, Node)> {
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         let mut out = Vec::new();
         for (&at, node) in &self.nodes {
@@ -3691,7 +3742,7 @@ impl<'a> Engine<'a, '_, '_> {
             }
             out.push((at, node.clone()));
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::State, clock);
         out
     }
@@ -3700,7 +3751,7 @@ impl<'a> Engine<'a, '_, '_> {
     /// containment and support again. A returned address needs its first walk.
     fn judge(&mut self) -> Vec<u32> {
         let mut pc = self.profile.clock();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         // Review L6/M3: proposals are append-only, so the indexed prefix is
         // still there; broken, a local named cut.
@@ -3729,10 +3780,10 @@ impl<'a> Engine<'a, '_, '_> {
         {
             return Vec::new();
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Evidence, clock);
         self.profile.part("sync", &mut pc);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         // Each node's local judgement is independent of every other node's.
         // A node neither dirty nor edited since the last pass already holds
@@ -3854,24 +3905,24 @@ impl<'a> Engine<'a, '_, '_> {
         }
         // This pass's own edits are exactly the restored or recomputed state.
         self.nodes.clear(nodes::REASON);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Reason, clock);
         self.profile.part("reason", &mut pc);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         self.r4();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::R4, clock);
         self.profile.part("r4", &mut pc);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         self.nodes.set_viable(&mut self.stride);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Viable, clock);
         self.profile.part("viable", &mut pc);
         self.demote();
         let mut pc = self.profile.clock();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = self.round_profile.clock();
         // C1 finding 3: a refresh stopped part way (cancelled, or a named
         // cut) leaves the views half-refreshed: no walk is read from them.
@@ -3884,7 +3935,7 @@ impl<'a> Engine<'a, '_, '_> {
             return Vec::new();
         }
         let next = self.views.next.addresses(&self.nodes);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Next, phase_clock);
         self.profile.part("next", &mut pc);
         next
@@ -3898,12 +3949,12 @@ impl<'a> Engine<'a, '_, '_> {
         self.residue = 0;
         // `cycles` is assigned only from a complete selection below; a cut
         // round keeps the last complete value.
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::SupportGraph, clock);
         let mut pc = self.profile.clock();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         self.demotions[0] += self.support.apply(
             &mut self.nodes,
@@ -3911,10 +3962,16 @@ impl<'a> Engine<'a, '_, '_> {
             &mut self.stride,
         );
         self.refresh_owned_sources(1);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(test)]
+        #[cfg(rdex_x86_lab)]
+        if self.work.cut_after_source_phase1 == Some(self.rounds) {
+            self.work.cut.set(true);
+            return;
+        }
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Support1, clock);
         self.profile.part("support1", &mut pc);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = self.round_profile.clock();
         if !self.views.refresh(
             &mut self.nodes,
@@ -3926,7 +3983,7 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let mut live = std::mem::take(&mut self.views.live);
         let relation_changes = self.views.relation_changes(&self.nodes);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::LiveTables, phase_clock);
         self.profile.part("views", &mut pc);
         let clock = self.profile.clock();
@@ -3940,10 +3997,11 @@ impl<'a> Engine<'a, '_, '_> {
             &self.bodies,
             &relation_changes,
             &mut self.decoded,
+            self.profile.enabled,
         );
         let duration = elapsed(clock);
         self.profile.build += duration;
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.add(Phase::Relations, duration);
         self.peak_relation_entries = self
             .peak_relation_entries
@@ -3955,15 +4013,15 @@ impl<'a> Engine<'a, '_, '_> {
             return;
         }
         self.peak_relation_entries = self.peak_relation_entries.max(graph.entries());
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = self.round_profile.clock();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         if self.round_profile.clock().is_some() {
             self.round_profile.components = graph.component_diagnostic(&live);
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Diagnostics, phase_clock);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let graph = validation::CheckedGraph::new(graph, &self.nodes, &self.bodies, self.rounds);
         let clock = self.profile.clock();
         let selection = self.components.select(
@@ -3973,7 +4031,7 @@ impl<'a> Engine<'a, '_, '_> {
             &relation_changes,
             self.checkpoint,
         );
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         if let Some(object) = self.round_profile.components.as_object_mut() {
             object.insert("scc_used".into(), selection.scc_used.into());
             object.insert("scc_limit".into(), selection.scc_limit.into());
@@ -3981,15 +4039,15 @@ impl<'a> Engine<'a, '_, '_> {
 
         let duration = elapsed(clock);
         self.profile.select += duration;
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.add(Phase::Select, duration);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         {
             let proof_clock = self.round_profile.clock();
             graph.compare_selection(&selection, &live, &self.views.tables);
             self.round_profile.finish(Phase::Shadow, proof_clock);
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = self.round_profile.clock();
         // A locally cut or cancelled selection publishes nothing: not its
         // decisions, not its SCC accounting, not its cycle count. The
@@ -4022,18 +4080,18 @@ impl<'a> Engine<'a, '_, '_> {
                 }
             }
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile
             .finish(Phase::SelectMetadata, phase_clock);
         let mut pc = self.profile.clock();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = self.round_profile.clock();
         for at in demoted.keys() {
             live.remove(at);
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Survivors, phase_clock);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = self.round_profile.clock();
         for (&target, &owner) in &demoted {
             if self.stride.tick() {
@@ -4062,15 +4120,15 @@ impl<'a> Engine<'a, '_, '_> {
                 }
             }
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::BestCause, phase_clock);
         self.profile.part("best", &mut pc);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = self.round_profile.clock();
         self.views.live = live;
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Before, phase_clock);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         self.demotions[2] += self.support.apply(
             &mut self.nodes,
@@ -4078,10 +4136,10 @@ impl<'a> Engine<'a, '_, '_> {
             &mut self.stride,
         );
         self.refresh_owned_sources(2);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Support2, clock);
         self.profile.part("support2", &mut pc);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = self.round_profile.clock();
         // Exactly the owners accepted before support2 and demoted by it.
         // No enumeration of every graph key and no pre-pass full snapshot.
@@ -4098,7 +4156,7 @@ impl<'a> Engine<'a, '_, '_> {
                 self.residue += usize::from(!self.nodes.get(&target).is_some_and(|n| n.accepted));
             }
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Residue, phase_clock);
         self.profile.part("residue", &mut pc);
         if !self.work.cut.get() && !self.checkpoint.was_cancelled() {
@@ -4117,6 +4175,7 @@ impl<'a> Engine<'a, '_, '_> {
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 fn containment(
     live: &BTreeSet<u32>,
     graph: &BTreeMap<u32, BTreeSet<u32>>,
@@ -4162,6 +4221,7 @@ fn reason_rule(reason: Reason) -> Option<Rule> {
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 pub(super) fn discover(
     image: &PeImage,
     known: &BTreeSet<u32>,
@@ -4172,6 +4232,7 @@ pub(super) fn discover(
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 fn discover_ordered(
     image: &PeImage,
     known: &BTreeSet<u32>,
@@ -4191,6 +4252,7 @@ fn discover_ordered(
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 fn discover_with_work(
     image: &PeImage,
     known: &BTreeSet<u32>,
@@ -4257,11 +4319,12 @@ fn discover_with_metadata(
     has_cf: bool,
 ) -> Output {
     let total_clock = std::env::var_os("RDEX_X86_PROFILE").map(|_| Instant::now());
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     let s3_shadow_enabled = validation::shadow_enabled();
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     let s3_shadow_enabled = s3_shadow_enabled && work.s3_shadow;
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     let mut s3_shadow = s3_shadow_enabled.then(|| {
         validation::s3::Shadow::new(image, known, budget, metadata, initial_scope, reverse)
     });
@@ -4358,13 +4421,13 @@ fn discover_with_metadata(
     // admission is held to its own interval, not to the scan's.
     round_probe(&work);
     let mut e = Engine {
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         round_profile: validation::RoundProfile::new(),
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         validation_enabled: validation::shadow_enabled(),
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         proposal_rvas: Vec::new(),
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         walking: 0,
         relations: None,
         profile: Profile {
@@ -4383,11 +4446,12 @@ fn discover_with_metadata(
         judgement: Judgement::default(),
         entries: r4::Entries::default(),
         #[cfg(test)]
+        #[cfg(rdex_x86_lab)]
         probes: Probes::default(),
         walk_pending: Vec::new(),
         walk_geometry: Vec::new(),
         root_count: known.len(),
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         validation_residue: 0,
         bodies: Bodies::default(),
         proposals: Vec::new(),
@@ -4400,6 +4464,8 @@ fn discover_with_metadata(
         source_stamps: Vec::new(),
         source_ticks: [0; 4],
         source_clock: 0,
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
+        source_reference: validation::s3::SourceReference::default(),
         source_prefix: [0; 4],
         r3: Vec::new(),
         reloc,
@@ -4462,8 +4528,9 @@ fn discover_with_metadata(
     let facts_clock = e.profile.clock();
     e.facts();
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     let collect_sources = !e.work.s2_sources;
-    #[cfg(not(test))]
+    #[cfg(not(all(test, rdex_x86_lab)))]
     let collect_sources = true;
     if collect_sources {
         let mut clock = e.profile.clock();
@@ -4490,20 +4557,24 @@ fn discover_with_metadata(
     // the count in every build, the whole map in the tests.
     let eh4_targets = e.eh4.len();
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     let eh4_scanned = e.eh4.clone();
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     let mut proposals_seen: Vec<(u32, u32, bool)> = Vec::new();
     let mut converged = false;
     for round in 0..MAX_X86_PROMOTION_ROUNDS {
         // Review M3: checked in every build; broken, a local named cut. The
         // tests break it by corrupting the targets themselves.
         #[cfg(test)]
+        #[cfg(rdex_x86_lab)]
         if invariant_injected(Invariant::Eh4Fixed) {
             e.eh4.insert(u32::MAX, 0);
         }
         #[cfg(test)]
+        #[cfg(rdex_x86_lab)]
         let by_value = e.eh4 == eh4_scanned;
-        #[cfg(not(test))]
+        #[cfg(not(all(test, rdex_x86_lab)))]
         let by_value = true;
         let fixed = e.eh4.len() == eh4_targets && by_value;
         if !e.work.verdict(fixed, Invariant::Eh4Fixed) {
@@ -4512,6 +4583,7 @@ fn discover_with_metadata(
         // Review L6, in the tests: every proposal of an earlier round,
         // its cut flag included, is unchanged; new ones are appended.
         #[cfg(test)]
+        #[cfg(rdex_x86_lab)]
         {
             let now: Vec<_> = e
                 .proposals
@@ -4537,11 +4609,11 @@ fn discover_with_metadata(
             e.bodies.len(),
             e.proposals.len(),
         );
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         e.round_profile.reset();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let proposals_before = e.proposals.len();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = e.round_profile.clock();
         e.rounds = round + 1;
         if round != 0 {
@@ -4550,12 +4622,16 @@ fn discover_with_metadata(
             // entries across rounds, unlike that memo.
             e.decoded.next_round();
         }
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
+        if e.validation_enabled {
+            e.reference_round_entry();
+        }
         e.nodes.begin();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let before = e.state();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         e.round_profile.finish(Phase::RoundBegin, phase_clock);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = e.round_profile.clock();
         // C1 finding 3: a refresh stopped part way (cancelled, or a named
         // cut) leaves the boundaries half-refreshed: no walk reads them. A
@@ -4572,11 +4648,11 @@ fn discover_with_metadata(
             pending.clear();
         }
         let boundaries = std::mem::take(&mut e.views.boundaries);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         e.round_profile.finish(Phase::Boundaries, phase_clock);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = e.round_profile.clock();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         e.round_profile.finish(Phase::Settled, phase_clock);
         let had_walks = !pending.is_empty();
         if reverse {
@@ -4588,7 +4664,7 @@ fn discover_with_metadata(
             if e.stride.tick() {
                 break;
             }
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             {
                 e.round_profile.walks += 1;
             }
@@ -4604,15 +4680,16 @@ fn discover_with_metadata(
         e.views.boundaries = boundaries;
         let duration = elapsed(clock);
         e.profile.walk += duration;
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         e.round_profile.add(Phase::Walk, duration);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = e.round_profile.clock();
         let mut pc = e.profile.clock();
         // Slots only accumulate, and every new one is journaled for the next
         // judgement: without one, the published intervals are unchanged.
         if !e.judgement.data_slots.is_empty() {
             #[cfg(test)]
+            #[cfg(rdex_x86_lab)]
             let previous = e.data.clone();
             let mut marks = Vec::new();
             for &slot in &e.table_slots {
@@ -4627,12 +4704,13 @@ fn discover_with_metadata(
             // only grow (one pass over intervals just built).
             let bytes: u64 = e.data.iter().map(|&(lo, hi)| u64::from(hi - lo)).sum();
             #[cfg(test)]
+            #[cfg(rdex_x86_lab)]
             let superset = checkpoint.was_cancelled()
                 || previous.iter().all(|&(lo, hi)| {
                     let i = e.data.partition_point(|r| r.0 <= lo);
                     i > 0 && hi <= e.data[i - 1].1
                 });
-            #[cfg(not(test))]
+            #[cfg(not(all(test, rdex_x86_lab)))]
             let superset = true;
             let grew = (bytes >= e.data_bytes || checkpoint.was_cancelled()) && superset;
             // Review M3: broken, a local named cut (the judgement below is
@@ -4640,40 +4718,48 @@ fn discover_with_metadata(
             e.work.holds(grew, Invariant::DataMarksGrow);
             e.data_bytes = bytes;
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         e.round_profile.finish(Phase::Data, clock);
         e.profile.part("data", &mut pc);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = e.round_profile.clock();
         e.nodes.order();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         e.round_profile.finish(Phase::Order, phase_clock);
         e.profile.part("order", &mut pc);
 
+        let source_rollback = if !e.work.cut.get() {
+            source_rollback::SourceRollback::capture(&mut e)
+        } else {
+            None
+        };
         if !e.work.cut.get() {
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             let mut shadow_budget = e.budget.clone();
-            #[cfg(any(test, rdex_x86_validation))]
-            let mut shadow =
-                (e.validation_enabled && s3_shadow.is_none()).then(|| e.fork(&mut shadow_budget));
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
+            let mut shadow = e.validation_enabled.then(|| e.fork(&mut shadow_budget));
             let clock = e.profile.clock();
             pending = e.judge();
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             {
                 e.validation_residue += e.residue;
             }
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             if let Some(reference) = shadow.as_mut() {
-                #[cfg(any(test, rdex_x86_validation))]
+                #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
                 let phase_clock = e.round_profile.clock();
                 let expected_next = reference.judge_full();
                 validation::compare(&e, reference, &pending, &expected_next);
-                #[cfg(any(test, rdex_x86_validation))]
+                if !e.work.cut.get() && !reference.work.cut.get() {
+                    reference.remember_reference_decisions();
+                    e.source_reference = reference.source_reference.clone();
+                }
+                #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
                 e.round_profile.finish(Phase::Shadow, phase_clock);
             }
             e.profile.judge += elapsed(clock);
         } else {
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             if e.validation_enabled {
                 eprintln!(
                     "x86 shadow: round={} local cut; checking rollback contract",
@@ -4682,15 +4768,21 @@ fn discover_with_metadata(
             }
         }
         #[cfg(test)]
+        #[cfg(rdex_x86_lab)]
         validation::record(&e, &pending);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         if let Some(shadow) = s3_shadow.as_mut().filter(|_| !e.work.cut.get()) {
             shadow.check(e.rounds, &e.state(), &pending);
             #[cfg(test)]
+            #[cfg(rdex_x86_lab)]
             e.work.s3_shadow_rounds.set(shadow.checked());
         }
         if e.work.cut.get() {
-            #[cfg(any(test, rdex_x86_validation))]
+            if let Some(saved) = source_rollback {
+                saved.restore(&mut e);
+            }
+            e.work.hold(Held::SourceRollback, 0);
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             let cut_state = e
                 .validation_enabled
                 .then(|| validation::s3::CutState::new(&e, &round_walks));
@@ -4709,24 +4801,26 @@ fn discover_with_metadata(
                 })
                 .collect();
             e.nodes.rollback(&settled_bodies, &e.eh4, &mut e.stride);
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             if let Some(expected) = cut_state.filter(|_| !checkpoint.was_cancelled()) {
                 expected.check(&e);
             }
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             {
                 s3_shadow = None;
             }
             e.capped = true;
             break;
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        drop(source_rollback);
+        e.work.hold(Held::SourceRollback, 0);
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = e.round_profile.clock();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let after = e.state();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         e.round_profile.finish(Phase::After, phase_clock);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         if let Some(graph) = &e.relations
             && let Some(object) = e.round_profile.components.as_object_mut()
         {
@@ -4743,12 +4837,12 @@ fn discover_with_metadata(
             object.insert("engine_scc_peak_used".into(), e.scc_used.into());
         }
 
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = e.round_profile.clock();
         let changed = e.nodes.finish();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         e.round_profile.finish(Phase::Publish, phase_clock);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         e.round_profile.write(
             e.rounds,
             &before,
@@ -4796,7 +4890,14 @@ fn discover_with_metadata(
             n.rule = Some(Rule::R7);
         }
     }
-    e.refresh_owned_sources(3);
+    if !e.work.cut.get() {
+        e.refresh_owned_sources(3);
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
+        if e.validation_enabled {
+            e.reference_sources(3);
+            e.compare_source_sites();
+        }
+    }
     e.materialize_owned_sources();
     let mut out = Output {
         accepted: Vec::new(),
@@ -4843,7 +4944,7 @@ fn discover_with_metadata(
             if e.stride.tick() {
                 break;
             }
-            if e.root_refusal(p).is_none() || p.observed {
+            if p.observed {
                 evidence.push(p.evidence());
             }
         }
@@ -4881,7 +4982,7 @@ fn discover_with_metadata(
     // their peak.
     let scope_text = e.scope_text();
     let usage = &mut out.usage;
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     {
         usage.validation_call_viable = e
             .nodes
@@ -5014,8 +5115,8 @@ fn discover_with_metadata(
             e.profile.walk_work[3]
         );
         eprintln!(
-            "x86 immediate qualification: checks={} cached_negative={}",
-            e.profile.walk_work[4], e.profile.walk_work[5]
+            "x86 immediate qualification: checks={}",
+            e.profile.walk_work[4]
         );
         for (name, counts) in ["owned_all", "owned_eligible", "roots"]
             .iter()
@@ -5057,7 +5158,7 @@ fn discover_with_metadata(
         );
     }
     out.diagnostics = std::mem::take(&mut e.diagnostics);
-    #[cfg(any(test, rdex_x86_validation))]
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     if let Some(shadow) = s3_shadow
         .as_ref()
         .filter(|_| !e.work.cut.get() && !checkpoint.was_cancelled())
@@ -5215,7 +5316,7 @@ impl Engine<'_, '_, '_> {
             walk_bytes += body.bytes;
         }
         let work_note = format!(
-            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: unbacked entries {}/{}, cut={}, unbacked pages {}/{}, cut={}; decode cache holds {} entries, {} pages; MAX_X86_RETAINED_BYTES={}: peak {}, cut={}; at the peak by kind (decode, bodies, walk, proposals, relations, dispatch and EH caches, nodes, relocations, selection, component plans, root sources) {:?}; invariant check failed={}",
+            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: unbacked entries {}/{}, cut={}, unbacked pages {}/{}, cut={}; decode cache holds {} entries, {} pages; MAX_X86_RETAINED_BYTES={}: peak {}, cut={}; at the peak by kind (decode, bodies, walk, proposals, relations, dispatch and EH caches, nodes, relocations, selection, component plans, root sources, source rollback) {:?}; invariant check failed={}",
             self.work.instruction_limit,
             self.work.instructions.get(),
             self.work.relation_limit,
@@ -5346,7 +5447,7 @@ impl Engine<'_, '_, '_> {
                 "No usable HIGHLOW relocation directory; no discovered entry is promoted (NoRelocations). A dump needs the directory from capture or its matched file.", diagnostics::X86_DISCOVERY_NO_RELOCATIONS));
         }
         self.diagnostics.push(Refusal::note("x86 discovery", format!(
-            "{} rounds; witness={converged}; walk_bytes={walk_bytes}; {} proposals; {} starts promoted; candidates by reason {:?}; {} byte(s) decoded; {} unique jump tables, {} entry slots followed (maximum read {}), {} table cuts; ceilings: walk={}, image={}, candidates={}, scopes={}, rounds={}, local work={}; order independence is claimed only without cuts; {work_note}",
+            "{} rounds; witness={converged}; walk_bytes={walk_bytes}; {} proposals; {} starts promoted; candidates by reason {:?}; {} byte(s) decoded; {} unique jump tables, {} entry slots followed (maximum read {}), {} table cuts; ceilings: walk={}, image={}, candidates={}, scopes={}, rounds={}, local work={}; refusal reasons follow the first inadmissible proposal in walk order; cuts retain the last complete judgement; {work_note}",
             self.rounds, self.proposal_count(), out.accepted.len(), reasons, self.budget.decoded,
             self.tables_seen.len(), self.table_slots.len(), self.max_table, self.table_cuts.len(),
             self.budget.long_walks, self.budget.walks_not_made, self.budget.candidates_capped,
@@ -5354,7 +5455,7 @@ impl Engine<'_, '_, '_> {
     }
 }
 
-#[cfg(any(test, rdex_x86_validation))]
+#[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
 #[allow(
     dead_code,
     clippy::single_element_loop,
@@ -5365,4 +5466,5 @@ mod oracle {
     include!(concat!(env!("OUT_DIR"), "/x86_shadow_oracle.rs"));
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 mod tests;

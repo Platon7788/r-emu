@@ -346,6 +346,7 @@ pub(super) fn parts(bytes: &[u8], ip: u64) -> Option<Parts> {
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 mod tests {
     use super::super::cache::Facts;
     use super::*;

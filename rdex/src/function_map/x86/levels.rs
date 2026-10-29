@@ -118,6 +118,7 @@ impl<T: Copy> Pool<T> {
     }
     /// The blocks' own capacities, for the tests.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn capacities(&self) -> Vec<usize> {
         self.blocks.iter().map(Vec::capacity).collect()
     }
@@ -209,6 +210,7 @@ impl Chains {
     }
     /// The head blocks' own capacities, for the tests.
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub fn capacities(&self) -> Vec<usize> {
         self.heads.iter().map(Vec::capacity).collect()
     }
@@ -335,6 +337,7 @@ impl Spans {
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 mod tests {
     use super::*;
     /// Review finding 8: the chain arena's first chunk starts small and

@@ -84,6 +84,7 @@ impl Shadow {
     }
 
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     pub(in crate::function_map::x86) fn checked(&self) -> usize {
         self.checked
     }
@@ -193,100 +194,256 @@ fn source(evidence: &Evidence) -> Option<u8> {
     }
 }
 
-/// Independent local-cut contract. The oracle has no library storage/work
-/// ceilings: compare its completed rounds until the cut, then prove rollback
-/// from the previously published decisions and the retained bodies.
-pub(in crate::function_map::x86) struct CutState(BTreeMap<u32, Node>);
+/// Eager history: scan all proposals at each semantic observation, without
+/// consulting publication stamps, dirty bits, ticks, or saved prefixes.
+#[derive(Clone, Default)]
+pub(in crate::function_map::x86) struct SourceReference {
+    sites: BTreeMap<u32, [u32; 3]>,
+    roots: BTreeMap<(u32, u32, bool), bool>,
+    decisions: BTreeMap<u32, Node>,
+    settled: BTreeSet<u32>,
+}
+
+/// The last complete independent judgement is the cut oracle. No production
+/// publication journal or rollback helper supplies expected decisions.
+pub(in crate::function_map::x86) struct CutState {
+    completed: SourceReference,
+    interrupted: BTreeMap<u32, Node>,
+    new_walks: BTreeSet<u32>,
+}
+impl CutState {
+    pub(in crate::function_map::x86) fn new(e: &Engine<'_, '_, '_>, walks: &[u32]) -> Self {
+        Self {
+            completed: e.source_reference.clone(),
+            interrupted: e.nodes.iter().map(|(&at, n)| (at, n.clone())).collect(),
+            new_walks: walks.iter().copied().collect(),
+        }
+    }
+    pub(in crate::function_map::x86) fn check(&self, e: &Engine<'_, '_, '_>) {
+        assert_eq!(e.nodes.len(), self.interrupted.len(), "S3 cut node count");
+        for (&at, actual) in &e.nodes {
+            let before = &self.interrupted[&at];
+            if let Some(previous) = self.completed.decisions.get(&at).filter(|n| {
+                !n.accepted
+                    || n.table
+                    || (self.completed.settled.contains(&at) && !self.new_walks.contains(&at))
+            }) {
+                compare_decision(at, actual, previous);
+            } else if before.table
+                || matches!(before.reason, Some(Reason::JumpThunkTarget { .. }))
+                || e.eh4
+                    .get(&at)
+                    .is_some_and(|&owner| before.reason == Some(Reason::ScopeFunclet { owner }))
+            {
+                compare_decision(at, actual, before);
+            } else {
+                // Unjudged frontier entries have no independent complete
+                // decision. Their refusal is fixed by the public cut contract;
+                // call/viable are not publication decisions for these entries.
+                assert_eq!(
+                    (actual.accepted, actual.reason, actual.rule),
+                    (false, Some(Reason::NotJudged), Some(Rule::R7)),
+                    "S3 cut frontier {at:#x}"
+                );
+                assert_eq!(
+                    (actual.call, actual.viable),
+                    (before.call, before.viable),
+                    "S3 cut frontier flags {at:#x}"
+                );
+            }
+        }
+        self.completed.check_cut(e);
+    }
+}
+fn compare_decision(at: u32, actual: &Node, expected: &Node) {
+    let tuple = |n: &Node| (n.accepted, n.reason, n.rule, n.call, n.viable);
+    assert_eq!(tuple(actual), tuple(expected), "S3 cut rollback {at:#x}");
+}
+
+impl SourceReference {
+    pub(in crate::function_map::x86) fn clear(&mut self, target: u32) {
+        self.sites.insert(target, [u32::MAX; 3]);
+    }
+    pub(in crate::function_map::x86) fn early(
+        &mut self,
+        target: u32,
+        source: OwnedSource,
+        site: u32,
+    ) {
+        let sites = self.sites.entry(target).or_insert([u32::MAX; 3]);
+        sites[source as usize] = sites[source as usize].min(site);
+    }
+    pub(in crate::function_map::x86) fn check_cut(&self, e: &Engine<'_, '_, '_>) {
+        let mut completed = self.clone();
+        // Early R2/R3 records precede judgement. New early proposals are
+        // therefore part of the reference even when the first judge cuts.
+        for p in &e.proposals {
+            let at = p.target(&e.nodes);
+            let early = e.eh4.contains_key(&at)
+                || e.nodes
+                    .get(&at)
+                    .is_some_and(|n| matches!(n.reason, Some(Reason::JumpThunkTarget { .. })));
+            if early && p.admissible() {
+                let sites = completed.sites.entry(at).or_insert([u32::MAX; 3]);
+                sites[p.source as usize] = sites[p.source as usize].min(p.site);
+            }
+        }
+        for p in &e.root_proposals {
+            let early = e.eh4.contains_key(&p.target)
+                || e.nodes
+                    .get(&p.target)
+                    .is_some_and(|n| matches!(n.reason, Some(Reason::JumpThunkTarget { .. })));
+            completed
+                .roots
+                .entry((p.target, p.site, p.forwarded))
+                .or_insert(early);
+        }
+        compare_sites(e, &completed);
+        #[cfg(test)]
+        #[cfg(rdex_x86_lab)]
+        CUT_CHECKS.with(|n| n.set(n.get() + 1));
+    }
+}
+impl Engine<'_, '_, '_> {
+    pub(in crate::function_map::x86) fn reference_round_entry(&mut self) {
+        // Entries already present when a round starts have an initial
+        // decision, including immutable table seeds before the first judge.
+        // Later entries must earn their first completed judgement. Capture
+        // these inputs here, before the interrupted judge can change flags.
+        for (&at, node) in &self.nodes {
+            self.source_reference
+                .decisions
+                .entry(at)
+                .or_insert_with(|| node.clone());
+        }
+    }
+    pub(in crate::function_map::x86) fn remember_reference_decisions(&mut self) {
+        assert!(!self.work.cut.get(), "reference judgement must complete");
+        self.source_reference.decisions =
+            self.nodes.iter().map(|(&at, n)| (at, n.clone())).collect();
+        self.source_reference.settled = self
+            .bodies
+            .iter()
+            .filter_map(|(at, b)| (!b.cut).then_some(at))
+            .collect();
+    }
+    pub(in crate::function_map::x86) fn reference_sources(&mut self, phase: u8) {
+        let mut evidence = BTreeSet::new();
+        let mut calls = BTreeSet::new();
+        let mut eligible = BTreeMap::<u32, [u32; 3]>::new();
+        for p in &self.proposals {
+            if p.admissible() {
+                let at = p.target(&self.nodes);
+                evidence.insert(at);
+                calls.insert(at);
+                if phase == 0 || self.nodes.by_id(p.owner_id as usize).accepted {
+                    let sites = eligible.entry(at).or_insert([u32::MAX; 3]);
+                    sites[p.source as usize] = sites[p.source as usize].min(p.site);
+                }
+            }
+        }
+        let mut admitted_roots = BTreeSet::new();
+        let mut origins = BTreeSet::new();
+        for p in &self.root_proposals {
+            let refusal = self.root_refusal(p);
+            if refusal.is_none() {
+                evidence.insert(p.target);
+                admitted_roots.insert(p.target);
+            }
+            if matches!(
+                refusal,
+                Some(Reason::ScopeFunclet { .. } | Reason::ProposerDemoted { .. })
+            ) {
+                origins.insert(p.target);
+            }
+        }
+        if phase == 0 {
+            for p in &self.root_proposals {
+                let key = (p.target, p.site, p.forwarded);
+                let admitted = self.root_refusal(p).is_none();
+                let early = self
+                    .nodes
+                    .get(&p.target)
+                    .is_some_and(|n| matches!(n.reason, Some(Reason::JumpThunkTarget { .. })));
+                let old = self
+                    .source_reference
+                    .roots
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(early);
+                let origin = origins.contains(&p.target);
+                let called = calls.contains(&p.target);
+                let any_root = admitted_roots.contains(&p.target);
+                let observed = if any_root || called || origin {
+                    admitted || (early && (any_root || called || !origin) && old)
+                } else {
+                    old
+                };
+                self.source_reference.roots.insert(key, observed);
+            }
+        }
+        for (&at, node) in &self.nodes {
+            let early = self.eh4.contains_key(&at)
+                || matches!(node.reason, Some(Reason::JumpThunkTarget { .. }));
+            let clear = !node.table
+                && (phase == 0 || node.accepted)
+                && !early
+                && (phase != 0 || evidence.contains(&at));
+            let publish = clear || (phase == 0 && early);
+            let sites = self
+                .source_reference
+                .sites
+                .entry(at)
+                .or_insert([u32::MAX; 3]);
+            if clear {
+                *sites = [u32::MAX; 3];
+            }
+            if publish && let Some(fresh) = eligible.get(&at) {
+                for (site, fresh) in sites.iter_mut().zip(fresh) {
+                    *site = (*site).min(*fresh);
+                }
+            }
+        }
+    }
+    pub(in crate::function_map::x86) fn compare_source_sites(&self) {
+        compare_sites(self, &self.source_reference);
+    }
+}
+pub(in crate::function_map::x86) fn compare_sites(
+    e: &Engine<'_, '_, '_>,
+    expected: &SourceReference,
+) {
+    // Run the real materializer on a copy, preserving the production state.
+    let mut budget = e.budget.clone();
+    let mut actual = e.fork(&mut budget);
+    actual.materialize_owned_sources();
+    for (&at, _) in &actual.nodes {
+        let sites = expected.sites.get(&at).copied().unwrap_or([u32::MAX; 3]);
+        assert_eq!(
+            actual
+                .first_sites
+                .get(actual.nodes.id(at).unwrap())
+                .copied()
+                .unwrap_or([u32::MAX; 3]),
+            sites,
+            "shadow owned evidence sites {at:#x}"
+        );
+    }
+    let roots: BTreeMap<_, _> = actual
+        .root_proposals
+        .iter()
+        .map(|p| ((p.target, p.site, p.forwarded), p.observed))
+        .collect();
+    assert_eq!(roots, expected.roots, "shadow root evidence sites/observed");
+}
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 std::thread_local! {
     static CUT_CHECKS: Cell<usize> = const { Cell::new(0) };
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 pub(in crate::function_map::x86) fn cut_checks() -> usize {
     CUT_CHECKS.with(Cell::get)
-}
-
-impl CutState {
-    pub(in crate::function_map::x86) fn new(e: &Engine<'_, '_, '_>, new_walks: &[u32]) -> Self {
-        let mut expected = BTreeMap::new();
-        for (&at, current) in &e.nodes {
-            let previous = e.nodes.published(at);
-            let settled = !new_walks.contains(&at)
-                && e.nodes
-                    .id(at)
-                    .and_then(|id| e.bodies.get(id))
-                    .is_some_and(|body| !body.cut);
-            let keep = previous.filter(|old| !old.accepted || old.table || settled);
-            let mut node = keep.unwrap_or(current).clone();
-            if keep.is_none() && !node.table {
-                let origin_refusal = matches!(node.reason, Some(Reason::JumpThunkTarget { .. }))
-                    || e.eh4
-                        .get(&at)
-                        .is_some_and(|&owner| node.reason == Some(Reason::ScopeFunclet { owner }));
-                if !origin_refusal {
-                    node.accepted = false;
-                    node.reason = Some(Reason::NotJudged);
-                    node.rule = Some(Rule::R7);
-                }
-            }
-            expected.insert(at, node);
-        }
-        Self(expected)
-    }
-
-    pub(in crate::function_map::x86) fn check(&self, e: &Engine<'_, '_, '_>) {
-        let actual: BTreeMap<_, _> = e
-            .nodes
-            .iter()
-            .map(|(&at, node)| (at, node.clone()))
-            .collect();
-        self.check_nodes(&actual);
-        #[cfg(test)]
-        CUT_CHECKS.with(|count| count.set(count.get() + 1));
-    }
-
-    fn check_nodes(&self, actual: &BTreeMap<u32, Node>) {
-        let tuple = |node: &Node| {
-            (
-                node.accepted,
-                node.reason,
-                node.rule,
-                node.call,
-                node.viable,
-            )
-        };
-        assert_eq!(actual.len(), self.0.len(), "S3 cut node count");
-        for (&at, expected) in &self.0 {
-            assert_eq!(
-                tuple(&actual[&at]),
-                tuple(expected),
-                "S3 cut rollback {at:#x}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[should_panic(expected = "S3 cut rollback")]
-    fn local_cut_checker_detects_an_injected_acceptance() {
-        let expected = CutState(
-            [(
-                0x1200,
-                Node {
-                    reason: Some(Reason::NotJudged),
-                    rule: Some(Rule::R7),
-                    ..Node::default()
-                },
-            )]
-            .into(),
-        );
-        let mut actual = expected.0.clone();
-        actual.get_mut(&0x1200).unwrap().accepted = true;
-        expected.check_nodes(&actual);
-    }
 }

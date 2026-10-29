@@ -59,7 +59,7 @@ enum Kind {
 }
 
 #[derive(Default)]
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 pub(super) struct Entries {
     rows: Vec<Row>,
     members: u64,
@@ -72,26 +72,30 @@ pub(super) struct Entries {
 /// engine's stride across every R4 pass, and how many passes took the
 /// closed form. A test compares these with a run forced to the ordered pass.
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct Units {
     pub units: u64,
     pub closed: u64,
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 std::thread_local! {
     /// Test-only: take the RVA-ordered pass in every round.
     pub(super) static FORCE_ORDERED: Cell<bool> = const { Cell::new(false) };
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 fn force_ordered() -> bool {
     FORCE_ORDERED.with(Cell::get)
 }
-#[cfg(not(test))]
+#[cfg(not(all(test, rdex_x86_lab)))]
 fn force_ordered() -> bool {
     false
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 impl Entries {
     /// The bytes the rows hold, from their capacity (C1b part 2's per-kind
     /// test).
@@ -103,9 +107,11 @@ impl Entries {
 impl Engine<'_, '_, '_> {
     pub(super) fn r4(&mut self) {
         #[cfg(test)]
+        #[cfg(rdex_x86_lab)]
         let before = self.stride.units;
         self.r4_pass();
         #[cfg(test)]
+        #[cfg(rdex_x86_lab)]
         {
             self.probes.r4.units += self.stride.units - before;
         }
@@ -204,6 +210,7 @@ impl Engine<'_, '_, '_> {
         // The closed form polls the cancel stride exactly as often as the
         // ordered pass would have: the same units, taken at once.
         #[cfg(test)]
+        #[cfg(rdex_x86_lab)]
         {
             self.probes.r4.closed += 1;
         }

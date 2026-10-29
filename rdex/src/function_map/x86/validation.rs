@@ -15,6 +15,7 @@ pub(super) fn shadow_enabled() -> bool {
     cfg!(test) || std::env::var_os("RDEX_X86_SHADOW").is_some()
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 pub(super) fn frozen_selection(
     live: &BTreeSet<u32>,
     graph: &BTreeMap<u32, BTreeSet<u32>>,
@@ -24,6 +25,7 @@ pub(super) fn frozen_selection(
     frozen::select(live, graph, tables, checkpoint)
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 #[derive(Clone)]
 pub(super) struct RoundTrace {
     pub round: usize,
@@ -69,10 +71,12 @@ pub(super) struct RoundTrace {
     pub peak: u64,
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 std::thread_local! {
     static TRACE: std::cell::RefCell<Option<Vec<RoundTrace>>> = const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 pub(super) fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<RoundTrace>) {
     TRACE.with(|trace| {
         assert!(
@@ -98,6 +102,7 @@ pub(super) fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<RoundTrace>) {
 /// of its buckets are usable, each a slot and a control byte, and a control
 /// group.
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 fn table_bytes<V>(map: &AddressMap<V>) -> u64 {
     if map.capacity() == 0 {
         return 0;
@@ -106,6 +111,7 @@ fn table_bytes<V>(map: &AddressMap<V>) -> u64 {
     (buckets * (std::mem::size_of::<(u32, V)>() + 1) + 16) as u64
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
     // C1 part 2, at every round boundary of every test: what the ceiling
     // counts is what the structures counted by capacity hold, and the sum
@@ -419,11 +425,12 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             judgement: self.judgement.clone(),
             entries: self.entries.clone(),
             #[cfg(test)]
+            #[cfg(rdex_x86_lab)]
             probes: Probes::default(),
             walk_pending: Vec::new(),
             walk_geometry: Vec::new(),
             root_count: self.root_count,
-            #[cfg(any(test, rdex_x86_validation))]
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             validation_residue: self.validation_residue,
             bodies: self.bodies.clone(),
             proposals: self.proposals.clone(),
@@ -432,6 +439,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             cxx_slots: self.cxx_slots.clone(),
             has_cf: self.has_cf,
             first_sites: self.first_sites.clone(),
+            source_reference: self.source_reference.clone(),
             source_inputs: self.source_inputs.clone(),
             source_stamps: self.source_stamps.clone(),
             source_ticks: self.source_ticks,
@@ -489,11 +497,21 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
     }
 
     pub(super) fn judge_full(&mut self) -> Vec<u32> {
+        // A full recomputation needs more relation visits/storage than the
+        // incremental engine. Its job is the semantic judgement, including
+        // history, even when a production-only allowance is tight. Keep the
+        // instruction/shared budget unchanged; remove only representation
+        // limits from this test-only fork.
+        let work = Rc::get_mut(&mut self.work).expect("independent shadow work");
+        work.relation_limit = u64::MAX;
+        work.entry_limit = u64::MAX;
+        work.held_limit = u64::MAX;
         // The reference reads owned bodies by address, as it always did.
         let bodies = self.bodies.to_map();
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         let mut evidence = BTreeSet::new();
+        self.reference_sources(0);
         let mut rejected = BTreeMap::new();
         let mut invalid_targets = BTreeSet::new();
         let mut calls = BTreeSet::new();
@@ -545,9 +563,9 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 });
             }
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Evidence, clock);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         for (id, (&at, node)) in (&mut self.nodes).into_iter().enumerate() {
             if self.stride.tick() {
@@ -563,6 +581,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 node.rule = reason_rule(reason);
                 node.accepted = false;
                 node.viable = false;
+                self.source_reference.clear(at);
                 continue;
             }
             if let Some(Some(R3Row {
@@ -628,9 +647,9 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 node.call = calls.contains(&at);
             }
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Reason, clock);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         let mut entries = Vec::new();
         for (&at, node) in &self.nodes {
@@ -678,9 +697,9 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 };
             }
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::R4, clock);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         for node in self.nodes.values_mut() {
             if self.stride.tick() {
@@ -688,7 +707,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             }
             node.viable = node.accepted;
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Viable, clock);
         self.demote_full();
         let mut next = Vec::new();
@@ -798,7 +817,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         self.demoted_examples.clear();
         self.residue = 0;
         self.cycles = 0;
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         let mut support: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         for (p, &(owner, target)) in self.proposals.iter().zip(&self.proposal_rvas) {
@@ -809,12 +828,13 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 support.entry(owner).or_default().insert(target);
             }
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::SupportGraph, clock);
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         self.demotions[0] += self.support_full(&support);
-        #[cfg(any(test, rdex_x86_validation))]
+        self.reference_sources(1);
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Support1, clock);
         let mut live = BTreeSet::new();
         let mut tables = BTreeSet::new();
@@ -839,7 +859,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         );
         let duration = elapsed(clock);
         self.profile.build += duration;
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.add(Phase::Relations, duration);
         self.peak_relation_entries = self
             .peak_relation_entries
@@ -852,7 +872,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         let selection = frozen::select(&live, &graph, &tables, self.checkpoint);
         let duration = elapsed(clock);
         self.profile.select += duration;
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.add(Phase::Select, duration);
         if u128::from(selection.scc_used) * u128::from(self.scc_limit.max(1))
             >= u128::from(self.scc_used) * u128::from(selection.scc_limit.max(1))
@@ -940,10 +960,11 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 before.insert(at);
             }
         }
-        #[cfg(any(test, rdex_x86_validation))]
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         self.demotions[2] += self.support_full(&support);
-        #[cfg(any(test, rdex_x86_validation))]
+        self.reference_sources(2);
+        #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Support2, clock);
         for owner in frozen::Graph::keys(&graph) {
             if self.stride.tick() {
@@ -973,10 +994,14 @@ pub(super) fn compare(
         skip_round(round, "cancelled");
         return;
     }
-    if actual.work.cut.get() || expected.work.cut.get() {
+    if actual.work.cut.get() {
         // The independent cut contract is checked after production rollback.
         return;
     }
+    assert!(
+        !expected.work.cut.get(),
+        "independent judgement did not complete round {round}"
+    );
     // Instruction visits are semantic charge sites. The optimized relation
     // cache and the fresh frozen index intentionally have different local
     // visit/storage totals; verify both against their unchanged allowances.
@@ -1002,6 +1027,7 @@ pub(super) fn compare(
             "shadow node round {round} RVA {at:#x}"
         );
     }
+    s3::compare_sites(actual, &expected.source_reference);
     assert_eq!(next, expected_next, "shadow pending round {round}");
     assert_eq!(
         *actual.budget, *expected.budget,
@@ -1195,6 +1221,7 @@ mod frozen {
         }
     }
     #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
     impl Graph for BTreeMap<u32, BTreeSet<u32>> {
         fn keys(&self) -> Vec<u32> {
             self.keys().copied().collect()
@@ -2047,6 +2074,7 @@ mod frozen {
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 mod tests {
     use super::*;
     #[test]
@@ -2066,7 +2094,7 @@ mod tests {
         let bodies = Bodies::default();
         let work = Rc::new(Work::new());
         let mut actual = Relations::empty(work, &checkpoint);
-        actual.sync_changed(&nodes, &bodies, &[10], &mut Decoded::default());
+        actual.sync_changed(&nodes, &bodies, &[10], &mut Decoded::default(), false);
         let checked = CheckedGraph::new(actual, &nodes, &bodies, 1);
         let live = [10].into();
         let tables = [10].into();

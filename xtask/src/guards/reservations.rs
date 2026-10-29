@@ -216,6 +216,12 @@ fn is_compile_time_size(size: &str) -> bool {
 /// calls.
 const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
+        "function_map/x86/source_rollback.rs",
+        "n",
+        4,
+        "the input/stamp snapshot buffers and their non-growing resize use the actual admitted node count, never a PE-declared count; Held::SourceRollback admits both exact blocks before allocation, and each buffer has capacity n before resize",
+    ),
+    (
         "function_map/x86/sources.rs",
         "count",
         1,

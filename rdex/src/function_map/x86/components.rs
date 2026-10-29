@@ -261,6 +261,7 @@ fn plan<G: Graph>(
     }
 }
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 std::thread_local! {
     /// Under the tests, the selections this thread left to the full pass
     /// after the sparse attempt (C1d2): a test reads it to see that its
@@ -414,6 +415,7 @@ impl Components {
             .select_plans(live, g, tables, changes, checkpoint)
             .unwrap_or_else(|| {
                 #[cfg(test)]
+                #[cfg(rdex_x86_lab)]
                 FALLBACKS.with(|n| n.set(n.get() + 1));
                 relations::select(live, g, tables, checkpoint)
             });
@@ -594,6 +596,7 @@ impl Components {
 }
 
 #[cfg(test)]
+#[cfg(rdex_x86_lab)]
 mod tests {
     use super::*;
     fn same(
