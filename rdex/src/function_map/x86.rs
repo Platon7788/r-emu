@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 struct Profile {
     enabled: bool,
     walk: Duration,
+    walk_sources: Duration,
+    walk_r9: Duration,
+    walk_work: [u64; 4],
     judge: Duration,
     build: Duration,
     select: Duration,
@@ -2803,6 +2806,19 @@ impl<'a> Engine<'a, '_, '_> {
     fn propose_owned(
         &mut self,
         owner_id: u32,
+        target: u32,
+        site: u32,
+        source: OwnedSource,
+        call_like: bool,
+    ) -> bool {
+        let clock = self.profile.clock();
+        let result = self.propose_owned_inner(owner_id, target, site, source, call_like);
+        self.profile.walk_sources += elapsed(clock);
+        result
+    }
+    fn propose_owned_inner(
+        &mut self,
+        owner_id: u32,
         mut target: u32,
         site: u32,
         mut source: OwnedSource,
@@ -3434,7 +3450,19 @@ impl<'a> Engine<'a, '_, '_> {
         let mut pc = self.profile.clock();
         // Immutable bytes give one length per address. OR the path strength
         // flags exactly as the previous BTreeMap did, in the same RVA order.
+        if self.profile.enabled {
+            self.profile.walk_work[0] += 1;
+            self.profile.walk_work[1] += u64::from(!r9.events.is_empty());
+            self.profile.walk_work[2] += r9.events.len() as u64;
+            self.profile.walk_work[3] += r9
+                .events
+                .iter()
+                .filter(|e| matches!(e, R9Event::Violation { .. }))
+                .count() as u64;
+        }
+        let clock = self.profile.clock();
         body.cut |= !r9.finish(&mut self.proposals, &mut self.stride);
+        self.profile.walk_r9 += elapsed(clock);
         drop(r9);
         self.work.hold(
             Held::Walk,
@@ -4893,6 +4921,15 @@ fn discover_with_metadata(
     round_probe(&e.work);
     if let Some(total_clock) = total_clock {
         let p = &e.profile;
+        eprintln!(
+            "x86 walk additions: sources={:.6} r9_finish={:.6} walks={} allocated_journals={} events={} violations={}",
+            e.profile.walk_sources.as_secs_f64(),
+            e.profile.walk_r9.as_secs_f64(),
+            e.profile.walk_work[0],
+            e.profile.walk_work[1],
+            e.profile.walk_work[2],
+            e.profile.walk_work[3]
+        );
         for (name, counts) in ["owned_all", "owned_eligible", "roots"]
             .iter()
             .zip(p.refresh_work)
