@@ -130,7 +130,10 @@ pub fn peak_bound(file: &[u8], held: u64, bodies: u64) -> u64 {
 /// of `crt_helpers` (2026-10-23) found a 5,958-byte file holding 12,288
 /// bytes whose walk peaked at 26.6 MB (2,167 bytes per byte held): linear,
 /// with a constant a library name shared per descriptor would cut by about
-/// a thousand (ticket IMPORT-NAME-CLONES, task R22 S4 report).
+/// a thousand (ticket IMPORT-NAME-CLONES, task R22 S4 report). Since task
+/// IMPNAME one walk copies at most `MAX_IMPORT_NAME_BYTES` (64 MiB) of
+/// names: both bounds hold, and the smaller applies (this one for small
+/// inputs, the ceiling for large ones).
 pub const IMPORT_PEAK_PER_BYTE: u64 =
     2 * (2 * rdex::limits::MAX_IMPORT_NAME_LENGTH as u64 + 128) / 4;
 

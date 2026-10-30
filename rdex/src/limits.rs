@@ -632,6 +632,61 @@ pub const MAX_IMPORT_DESCRIPTORS: usize = 0x1_0000;
 /// ARCH-AUDIT-3c removed (it read past `SizeOfImage` and knew no
 /// unterminated string).
 pub const MAX_IMPORT_NAME_LENGTH: usize = 4096;
+
+/// The most name bytes one import or delay-load walk copies into what it
+/// answers: 64 MiB, 64 bytes for each of the [`MAX_IAT_SLOTS`] slots a
+/// directory may hold. Every import holds its own name and its library's name,
+/// and every note its library's, so the bytes are counted once per import
+/// or note that holds them. They are counted as read from the image: the
+/// strings made from them are at most three times as long (UTF-8 repair
+/// writes three bytes for a byte it replaces), so one walk's names hold at
+/// most 192 MiB.
+///
+/// The value: a directory whose imports average at most 64 bytes of name
+/// and library name, and that has no note, reaches [`MAX_IAT_SLOTS`]
+/// first, so this ceiling adds no refusal there; real imports average 45
+/// (`kernel32.dll`, below). What it refuses is the long name repeated: past
+/// 64 bytes an import, a directory of 4,096-byte names is refused after
+/// about 16,000 imports, and a delay-load directory of more than 16,384
+/// descriptors left out with 4,096-byte library names (65,536 may be
+/// read) is refused with no slot at all.
+///
+/// [`MAX_IAT_SLOTS`] and [`MAX_IMPORT_NAME_LENGTH`] alone let one walk copy
+/// 2^20 × 2 × 4,096 bytes: a 4,096-byte name shared by every slot of an
+/// 8 MiB file was 4.3 GB of import list, and `FunctionMap::of` peaked at
+/// 8.8 GB on it, 13.1 GB with the long string as the library name (task
+/// IMPNAME, from review P3-2 of task X86-RECALL C1e2; the `__imp_` name of
+/// each slot is the other copy). Above this the walk is refused naming the
+/// ceiling (`PeImportsError::NameBytesAboveCeiling`) before the next copy.
+///
+/// Measured 2026-10-30 over 7,244 images that load (System32, SysWOW64 and
+/// the FuncPEval Chromium builds): the most one import walk copied was
+/// 57,864 bytes (`kernel32.dll`, 1,273 imports), one delay-load walk
+/// 79,134 (`shell32.dll`, 1,819 imports), so the ceiling is about 850
+/// times the largest real walk
+/// (`fuzz_regressions::measure_the_import_name_bytes`).
+///
+/// Enforced by `pe_imports.rs`, in the one core every import reader shares
+/// (`read_pe_imports*`, `read_pe_delay_imports*`, their `_from_memory`
+/// twins, and the delay-load walk `pe_imports_rebuild.rs` borrows). The
+/// count-only walk keeps no name but charges the same lengths at the same
+/// points, so both walks give one verdict on every directory, refused with
+/// the same text (`pe_imports::tests::the_name_bytes_refusal_names_the_library_bounded_and_escaped`
+/// holds both doors to it at the ceiling, `loader_written`'s
+/// `count_only_equals_full_on_every_in_tree_pe` below it). So since task
+/// IMPNAME a directory above the ceiling fails `loader_written`'s walk as
+/// well, and x86 discovery loses what that walk gives it on such an image
+/// (the IAT, delay-load handle and load-config ranges, and with them the
+/// relocated-pointer source), as the function map had already lost the
+/// imports themselves.
+///
+/// Not covered: the names `pe_imports_rebuild.rs` resolves per IAT slot
+/// from export tables, which it copies itself; and the description of a
+/// read answered in part with zero fill (a truncated file read leniently),
+/// which names the import's library and is kept once per such read: at
+/// most one per import the ceiling admitted, so about as many bytes again
+/// as the ceiling, and once more where `PE0016` copies it.
+pub const MAX_IMPORT_NAME_BYTES: usize = MAX_IAT_SLOTS as usize * 64;
 // ---------------------------------------------------------------------------
 // Wave 6 task 6: type recovery (`rtti/`). The brief names the first four;
 // seat 1's critique (items 51–58) names the rest.
@@ -2863,6 +2918,7 @@ mod tests {
             "MAX_IAT_CANDIDATES",
             "MAX_IMPORT_DESCRIPTORS",
             "MAX_IMPORT_NAME_LENGTH",
+            "MAX_IMPORT_NAME_BYTES",
             // Wave 6 task 6 (review M9): the positive half of the ratchet
             // has to grow with the registry, or a constant deleted here
             // is only caught when its reader stops compiling.

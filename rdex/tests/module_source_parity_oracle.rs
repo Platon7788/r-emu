@@ -1361,6 +1361,7 @@ mod host {
             | PeImportsError::SlotOutsideIatDirectory { image, .. }
             | PeImportsError::TooManyDescriptors { image, .. }
             | PeImportsError::TooManySlots { image, .. }
+            | PeImportsError::NameBytesAboveCeiling { image, .. }
             | PeImportsError::DelayNotRvaBased { image, .. }
             | PeImportsError::DelayDescriptorIncomplete { image, .. } => image.clear(),
             other => panic!("an import refusal this oracle does not normalise: {other:?}"),

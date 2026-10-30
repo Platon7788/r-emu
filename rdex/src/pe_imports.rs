@@ -112,7 +112,9 @@ use object::pe;
 use remu64::memory::MemoryTrait;
 
 use crate::diagnostics::{self, Diagnostics, Refusal};
-use crate::limits::{MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS, MAX_IMPORT_NAME_LENGTH};
+use crate::limits::{
+    MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS, MAX_IMPORT_NAME_BYTES, MAX_IMPORT_NAME_LENGTH,
+};
 use crate::module_source::{MappedModule, ModuleSource, read_rva};
 use crate::pe_exports::{TaintedRead, ZeroFilledRead, tainted_by_truncation};
 use crate::pe_image::{ImageSource, PeImage};
@@ -842,6 +844,18 @@ impl Backing {
     }
 }
 
+/// The bytes of a library name a [`PeImportsError::NameBytesAboveCeiling`]
+/// shows.
+const REFUSAL_NAME_PREFIX: usize = 64;
+
+/// A library name as the name-bytes ceiling names it: where it is and how
+/// long, as read (task IMPNAME).
+#[derive(Clone, Copy)]
+struct Library {
+    rva: u32,
+    length: usize,
+}
+
 /// `sizeof(IMAGE_IMPORT_DESCRIPTOR)`.
 const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
 /// `sizeof(IMAGE_DELAYLOAD_DESCRIPTOR)`.
@@ -894,6 +908,10 @@ struct Reader<'a, S: ?Sized, const COUNT: bool = false> {
     /// reads (C1e2): a full walk keeps its page on the stack, and this
     /// stays empty.
     scratch: std::cell::RefCell<Vec<u8>>,
+    /// The name bytes the imports and notes of the walk hold, as read from
+    /// the image (the full walk keeps them, the count-only walk does not), held to
+    /// [`MAX_IMPORT_NAME_BYTES`] (task IMPNAME, [`Reader::charge`]).
+    copied: std::cell::Cell<usize>,
 }
 
 impl<'a, S: ModuleSource + ?Sized, const COUNT: bool> Reader<'a, S, COUNT> {
@@ -909,7 +927,57 @@ impl<'a, S: ModuleSource + ?Sized, const COUNT: bool> Reader<'a, S, COUNT> {
             } else {
                 Vec::new()
             }),
+            copied: std::cell::Cell::new(0),
         }
+    }
+
+    /// Count `bytes` more name bytes an import or a note of `library` holds
+    /// in what the `which` walk answers, refusing the import or note that
+    /// would take the walk past [`MAX_IMPORT_NAME_BYTES`] (task IMPNAME).
+    /// Called before the import or note is kept. The count-only walk counts
+    /// the same bytes at the same points, though it keeps no name, so that
+    /// both walks give one verdict on every directory, refused with the
+    /// same text.
+    ///
+    /// The refusal names the library by its RVA, its length and its first
+    /// [`REFUSAL_NAME_PREFIX`] bytes, escaped ([`Reader::escaped_prefix`]),
+    /// read again from the image: the same text from both walks, and never
+    /// a 4,096-byte name of undecodable bytes.
+    fn charge(&self, which: &str, library: Library, bytes: usize) -> Walk<()> {
+        let copied = self.copied.get().saturating_add(bytes);
+        if copied > MAX_IMPORT_NAME_BYTES {
+            return Err(PeImportsError::NameBytesAboveCeiling {
+                image: self.who.to_string(),
+                which: which.to_string(),
+                library: self.escaped_prefix(library),
+                library_rva: library.rva,
+                library_length: library.length,
+                cap: MAX_IMPORT_NAME_BYTES,
+            });
+        }
+        self.copied.set(copied);
+        Ok(())
+    }
+
+    /// The first [`REFUSAL_NAME_PREFIX`] bytes of `library`'s name, each
+    /// byte outside printable ASCII (and `\\`, `'`, `"`) escaped as
+    /// [`u8::escape_ascii`] does, and `…` after them when the name is
+    /// longer. Empty when the bytes cannot be read again.
+    fn escaped_prefix(&self, library: Library) -> String {
+        let mut bytes = [0u8; REFUSAL_NAME_PREFIX];
+        let shown = library.length.min(REFUSAL_NAME_PREFIX);
+        if library.rva == 0
+            || self
+                .read(&String::new, library.rva, &mut bytes[..shown])
+                .is_err()
+        {
+            return String::new();
+        }
+        let mut text = bytes[..shown].escape_ascii().to_string();
+        if library.length > shown {
+            text.push('…');
+        }
+        text
     }
 
     fn inside(&self, what: What<'_>, rva: u32, size: u32) -> Walk<()> {
@@ -1058,16 +1126,17 @@ impl<'a, S: ModuleSource + ?Sized, const COUNT: bool> Reader<'a, S, COUNT> {
     }
 }
 
-/// What one thunk names: an ordinal, or the name at a hint/name RVA.
+/// What one thunk names: an ordinal, or the name at a hint/name RVA; and
+/// the bytes of the name read (none for an ordinal).
 fn thunk_name<S: ModuleSource + ?Sized, const COUNT: bool>(
     reader: &Reader<'_, S, COUNT>,
     width: ThunkWidth,
     value: u64,
     library: &str,
     index: u32,
-) -> Walk<Option<ImportName>> {
+) -> Walk<(Option<ImportName>, usize)> {
     if value & width.ordinal_flag() != 0 {
-        return Ok((!COUNT).then_some(ImportName::Ordinal(value as u16)));
+        return Ok(((!COUNT).then_some(ImportName::Ordinal(value as u16)), 0));
     }
     let hint_name_rva = u32::try_from(value).map_err(|_| PeImportsError::ThunkNotAnRva {
         image: reader.who.to_string(),
@@ -1087,11 +1156,13 @@ fn thunk_name<S: ModuleSource + ?Sized, const COUNT: bool>(
             rva: hint_name_rva,
         });
     }
-    Ok((!COUNT).then(|| ImportName::Named(String::from_utf8_lossy(&name).into_owned())))
+    let name = (!COUNT).then(|| ImportName::Named(String::from_utf8_lossy(&name).into_owned()));
+    Ok((name, length))
 }
 
-/// The library a descriptor of the `which` chain names at `rva`, refused
-/// when the name RVA is zero (task ARCH-AUDIT-3c, E3).
+/// The library a descriptor of the `which` chain names at `rva`, and the
+/// bytes of it read; refused when the name RVA is zero (task
+/// ARCH-AUDIT-3c, E3).
 ///
 /// A name RVA of zero names no library. Read as one, it is the DOS header
 /// (`MZ…`) — what this walk answered — while the rebuild of the delay-load
@@ -1113,7 +1184,7 @@ fn library_name<S: ModuleSource + ?Sized, const COUNT: bool>(
     which: &str,
     descriptor: u32,
     rva: u32,
-) -> Walk<std::borrow::Cow<'static, str>> {
+) -> Walk<(std::borrow::Cow<'static, str>, usize)> {
     if rva == 0 {
         return Err(PeImportsError::NoLibraryName {
             image: reader.who.to_string(),
@@ -1121,15 +1192,16 @@ fn library_name<S: ModuleSource + ?Sized, const COUNT: bool>(
             descriptor,
         });
     }
-    let (name, _) = reader.c_string(
+    let (name, length) = reader.c_string(
         &|| format!("the library name of {which} descriptor {descriptor}"),
         rva,
     )?;
-    Ok(if COUNT {
+    let name = if COUNT {
         std::borrow::Cow::Borrowed("")
     } else {
         std::borrow::Cow::Owned(String::from_utf8_lossy(&name).into_owned())
-    })
+    };
+    Ok((name, length))
 }
 
 /// **The import core.** The descriptor chain at `directory_rva`, each
@@ -1179,10 +1251,16 @@ fn walk_imports<S: ModuleSource + ?Sized, const COUNT: bool>(
             // The loader's chain ends here (task R38.2, measured): it
             // tests both fields before it reads either, so neither is read
             // as a refusal. The name, when there is one, is said if it reads.
-            let library = (library_rva != 0)
+            let found = (library_rva != 0)
                 .then(|| library_name(&reader, "import", descriptor, library_rva).ok())
-                .flatten()
-                .map(std::borrow::Cow::into_owned);
+                .flatten();
+            let held = found.as_ref().map_or(0, |&(_, length)| length);
+            let library = found.map(|(name, _)| name.into_owned());
+            let named = Library {
+                rva: library_rva,
+                length: held,
+            };
+            reader.charge("import", named, held)?;
             if !COUNT {
                 notes.push(ImportNote::ChainEnded {
                     descriptor: descriptor as usize,
@@ -1193,7 +1271,11 @@ fn walk_imports<S: ModuleSource + ?Sized, const COUNT: bool>(
             }
             break;
         }
-        let library = library_name(&reader, "import", descriptor, library_rva)?;
+        let (library, library_length) = library_name(&reader, "import", descriptor, library_rva)?;
+        let named = Library {
+            rva: library_rva,
+            length: library_length,
+        };
 
         if original == 0 && backing == Backing::Memory {
             // The loader wrote over the only table the names were in.
@@ -1208,6 +1290,9 @@ fn walk_imports<S: ModuleSource + ?Sized, const COUNT: bool>(
                 count_slot(&reader, slots_read, "import", &library)?;
                 slots_read += 1;
                 slots += 1;
+            }
+            if slots != 0 {
+                reader.charge("import", named, library_length)?;
             }
             if slots != 0 && !COUNT {
                 notes.push(ImportNote::NoNameTable {
@@ -1241,7 +1326,7 @@ fn walk_imports<S: ModuleSource + ?Sized, const COUNT: bool>(
             }
             count_slot(&reader, slots_read, "import", &library)?;
             slots_read += 1;
-            let name = thunk_name(&reader, width, value, &library, index)?;
+            let (name, name_length) = thunk_name(&reader, width, value, &library, index)?;
 
             let iat_rva = first_thunk
                 .checked_add(index * stride)
@@ -1278,6 +1363,7 @@ fn walk_imports<S: ModuleSource + ?Sized, const COUNT: bool>(
                     });
                 }
             }
+            reader.charge("import", named, library_length + name_length)?;
             if COUNT {
                 slot(iat_rva);
             } else {
@@ -1352,10 +1438,16 @@ fn walk_delay_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
             // A VA-based descriptor's name field is a VA (review of fix
             // round 1, N8): not read as an RVA.
             let rva_based = attributes & pe::IMAGE_DELAYLOAD_RVA_BASED != 0;
-            let library = (name_rva != 0 && rva_based)
+            let found = (name_rva != 0 && rva_based)
                 .then(|| library_name(&reader, "delay-load", descriptor, name_rva).ok())
-                .flatten()
-                .map(std::borrow::Cow::into_owned);
+                .flatten();
+            let held = found.as_ref().map_or(0, |&(_, length)| length);
+            let library = found.map(|(name, _)| name.into_owned());
+            let named = Library {
+                rva: name_rva,
+                length: held,
+            };
+            reader.charge("delay-load", named, held)?;
             if !COUNT {
                 notes.push(ImportNote::DelayDescriptorSkipped {
                     descriptor: descriptor as usize,
@@ -1373,7 +1465,11 @@ fn walk_delay_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
                 attributes,
             });
         }
-        let library = library_name(&reader, "delay-load", descriptor, name_rva)?;
+        let (library, library_length) = library_name(&reader, "delay-load", descriptor, name_rva)?;
+        let named = Library {
+            rva: name_rva,
+            length: library_length,
+        };
         let name_thunks_rva = field(16);
         if name_thunks_rva == 0 {
             return Err(PeImportsError::DelayDescriptorIncomplete {
@@ -1393,7 +1489,7 @@ fn walk_delay_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
             }
             count_slot(&reader, slots_read, "delay-load", &library)?;
             slots_read += 1;
-            let name = thunk_name(&reader, width, value, &library, index)?;
+            let (name, name_length) = thunk_name(&reader, width, value, &library, index)?;
             let slot = iat_rva
                 .checked_add(index * stride)
                 .filter(|&rva| {
@@ -1408,6 +1504,7 @@ fn walk_delay_mode<S: ModuleSource + ?Sized, const COUNT: bool>(
                     width: stride,
                     size_of_image: reader.size_of_image,
                 })?;
+            reader.charge("delay-load", named, library_length + name_length)?;
             if COUNT {
                 visit(slot);
             } else {
@@ -1646,6 +1743,26 @@ pub enum PeImportsError {
         /// [`MAX_IAT_SLOTS`].
         cap: u32,
     },
+    /// More than [`MAX_IMPORT_NAME_BYTES`] bytes of names copied by one
+    /// walk, each import's own and its library's counted once per import
+    /// or note that holds them (task IMPNAME).
+    NameBytesAboveCeiling {
+        /// Which image.
+        image: String,
+        /// `import` or `delay-load`.
+        which: String,
+        /// The first 64 bytes of the library name of the import (or note)
+        /// that would have passed it, escaped as [`u8::escape_ascii`] does,
+        /// `…` after them when the name is longer; empty when they could
+        /// not be read again.
+        library: String,
+        /// Where that library name is.
+        library_rva: u32,
+        /// Its length in bytes, as read.
+        library_length: usize,
+        /// [`MAX_IMPORT_NAME_BYTES`].
+        cap: usize,
+    },
     /// A delay-load descriptor without `IMAGE_DELAYLOAD_RVA_BASED` that names
     /// a library and has an IAT. (One with no name or no IAT is left out
     /// first, whatever its attributes: [`ImportNote::DelayDescriptorSkipped`],
@@ -1828,6 +1945,17 @@ impl fmt::Display for PeImportsError {
             } => write!(
                 f,
                 "the {which} directory of {image} declares more than MAX_IAT_SLOTS ({cap}) import address table slots (the next is one of `{library}`); it is refused rather than read further"
+            ),
+            PeImportsError::NameBytesAboveCeiling {
+                image,
+                which,
+                library,
+                library_rva,
+                library_length,
+                cap,
+            } => write!(
+                f,
+                "the {which} directory of {image} names more than MAX_IMPORT_NAME_BYTES ({cap}) bytes of import and library names, each counted once per import or note that holds it (the next is one of the library named at RVA {library_rva:#x}, {library_length} bytes, `{library}`); it is refused rather than copied further"
             ),
             PeImportsError::DelayNotRvaBased { image, attributes } => write!(
                 f,
@@ -2273,5 +2401,107 @@ mod tests {
         }
         .to_string();
         assert!(named.contains("names `b.dll`"), "{named}");
+    }
+
+    /// Task IMPNAME: past `MAX_IMPORT_NAME_BYTES` the refusal names the
+    /// library by RVA, length and its first 64 bytes escaped, never the
+    /// 4,096 bytes themselves (an undecodable byte is shown as `\xcc`, not
+    /// as a replacement character); and the count-only walk refuses
+    /// at the same import with the same text.
+    #[test]
+    fn the_name_bytes_refusal_names_the_library_bounded_and_escaped() {
+        use crate::parsed_image::pe_fixture::*;
+        // Ordinals of one library whose name is 4,096 bytes, the first
+        // eight of them 0xCC: each import holds 4,096 bytes, so one past
+        // the ceiling's count of them.
+        let slots = (MAX_IMPORT_NAME_BYTES / MAX_IMPORT_NAME_LENGTH) as u32 + 1;
+        let (mut section, iat) = bulk_import_section(RDATA_RVA, 1, slots, 4, |_, _| 0);
+        let library_rva = RDATA_RVA + section.len() as u32;
+        section.extend([0xcc; 8]);
+        section.extend(std::iter::repeat_n(b'a', MAX_IMPORT_NAME_LENGTH - 8));
+        section.push(0);
+        write32(&mut section, 12, library_rva);
+        let end = (RDATA_RVA + section.len() as u32).next_multiple_of(0x1000);
+        let file = Fixture {
+            size_of_image: end,
+            ..Fixture::x86()
+        }
+        .section(Section::rdata(section))
+        .directory(DIRECTORY_IMPORT, RDATA_RVA, 40)
+        .directory(DIRECTORY_IAT, iat, (slots + 1) * 4)
+        .build();
+        let image = PeImage::load(&file).expect("the fixture loads");
+        let full = read_pe_imports_typed(&image).expect_err("one import past the ceiling");
+        let counted = visit_import_slots(&image, false, &mut |_| {})
+            .expect_err("the count-only walk refuses at the same import");
+        assert_eq!(full, counted);
+        let PeImportsError::NameBytesAboveCeiling {
+            library,
+            library_rva: rva,
+            library_length,
+            ..
+        } = &full
+        else {
+            panic!("not the name-bytes refusal: {full:?}");
+        };
+        assert_eq!(
+            (*rva, *library_length),
+            (library_rva, MAX_IMPORT_NAME_LENGTH)
+        );
+        assert_eq!(
+            *library,
+            format!("{}{}…", "\\xcc".repeat(8), "a".repeat(56))
+        );
+        let text = full.to_string();
+        assert_eq!(
+            text,
+            format!(
+                "the import directory of this image names more than MAX_IMPORT_NAME_BYTES ({MAX_IMPORT_NAME_BYTES}) bytes of import and library names, each counted once per import or note that holds it (the next is one of the library named at RVA {library_rva:#x}, 4096 bytes, `{library}`); it is refused rather than copied further"
+            )
+        );
+        assert!(!text.contains('\u{fffd}'), "{text}");
+        assert!(text.len() < 600, "{} bytes: {text}", text.len());
+    }
+
+    /// Task IMPNAME, the notes' half: delay-load descriptors left out (no
+    /// IAT) still hold their library's name in a note, so one past the
+    /// ceiling's count of 4,096-byte names is refused, with no slot read,
+    /// by both walks alike.
+    #[test]
+    fn the_name_bytes_ceiling_counts_the_notes_in_both_walks() {
+        use crate::parsed_image::pe_fixture::*;
+        let descriptors = MAX_IMPORT_NAME_BYTES / MAX_IMPORT_NAME_LENGTH + 1;
+        let name_rva = RDATA_RVA + 32 * (descriptors as u32 + 1);
+        let mut section = Vec::new();
+        for _ in 0..descriptors {
+            let mut descriptor = [0u8; 32];
+            descriptor[..4].copy_from_slice(&IMAGE_DELAYLOAD_RVA_BASED.to_le_bytes());
+            descriptor[4..8].copy_from_slice(&name_rva.to_le_bytes());
+            section.extend(descriptor);
+        }
+        section.extend([0u8; 32]);
+        section.extend(std::iter::repeat_n(b'd', MAX_IMPORT_NAME_LENGTH));
+        section.push(0);
+        let end = (RDATA_RVA + section.len() as u32).next_multiple_of(0x1000);
+        let file = Fixture {
+            size_of_image: end,
+            ..Fixture::x86()
+        }
+        .section(Section::rdata(section))
+        .directory(DIRECTORY_DELAY_IMPORT, RDATA_RVA, 32)
+        .build();
+        let image = PeImage::load(&file).expect("the fixture loads");
+        let full = read_pe_delay_imports_typed(&image).expect_err("one note past the ceiling");
+        let counted = visit_import_slots(&image, true, &mut |_| {})
+            .expect_err("the count-only walk refuses at the same note");
+        assert_eq!(full, counted);
+        assert!(
+            matches!(
+                &full,
+                PeImportsError::NameBytesAboveCeiling { which, library_rva, .. }
+                    if which == "delay-load" && *library_rva == name_rva
+            ),
+            "{full:?}"
+        );
     }
 }

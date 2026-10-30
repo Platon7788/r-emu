@@ -705,8 +705,12 @@ fn the_eh_caches_are_counted_on_many_anchors() {
     check_dominated("synthetic:eh-heavy", &many_anchors(), "dispatch");
 }
 
-/// A million references to one maximum-length name must retain intervals,
-/// not a million copies of the name. The probe starts after image loading.
+/// A million references to one long name must retain intervals, not a
+/// million copies of the name. The probe starts after image loading. The
+/// name is 56 bytes (task IMPNAME): with the library's 8 that is 64 a slot,
+/// exactly what `MAX_IMPORT_NAME_BYTES` allows each of `MAX_IAT_SLOTS`
+/// slots, so the count-only walk reads the directory as the full walk
+/// does; a name of 4,096 bytes, as this input had before, refuses both.
 #[test]
 fn a_million_long_named_imports_hold_only_intervals() {
     use pe_fixture::*;
@@ -715,7 +719,7 @@ fn a_million_long_named_imports_hold_only_intervals() {
     let (mut imports, iat) = bulk_import_section(RDATA_RVA, 1, SLOTS, 4, |_, _| 0);
     let hint = RDATA_RVA + imports.len() as u32;
     imports.extend([0, 0]);
-    imports.extend(std::iter::repeat_n(b'a', 4096));
+    imports.extend(std::iter::repeat_n(b'a', 56));
     imports.push(0);
     for index in 0..SLOTS {
         write32(&mut imports, 40 + index as usize * 4, hint);
@@ -748,10 +752,12 @@ fn a_million_long_named_imports_hold_only_intervals() {
     .directory(DIRECTORY_BASERELOC, end, 12)
     .build();
     // C1e2: the map's own import table is handed in empty. Read by the
-    // public import reader, it would hold a 4,096-byte name per slot and a
-    // `__imp_` data name per slot, about 9 GB of process peak, outside the
-    // probe's boundaries. x86 discovery reads the IAT from the image itself
-    // (R4, `loader_written`), so what is measured here is unchanged.
+    // public import reader, it would hold a name per slot and the map a
+    // `__imp_` data name per slot, outside the probe's boundaries (with
+    // 4,096-byte names, about 9 GB of process peak before task IMPNAME,
+    // `fuzz_regressions::a_million_imports_of_one_long_string_are_bounded_by_the_file`).
+    // x86 discovery reads the IAT from the image itself (R4,
+    // `loader_written`), so what is measured here is unchanged.
     check_built(
         "synthetic:long-named-iat",
         &bytes,

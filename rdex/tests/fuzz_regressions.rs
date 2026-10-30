@@ -1552,3 +1552,270 @@ fn every_x86_discovery_corpus_input_holds_to_its_oracle() {
         worst.0, worst.1
     );
 }
+
+/// Task IMPNAME: an x86 image whose one import descriptor lists `slots`
+/// imports, each a 4-byte lookup entry, and one string of
+/// `MAX_IMPORT_NAME_LENGTH` (4,096) bytes. With `long` = [`LongName::Import`]
+/// every lookup entry names that string as its hint/name entry; with
+/// [`LongName::Library`] the entries stay ordinals and the descriptor names
+/// the string as its library. Built here, never committed: 2^20 slots is an
+/// 8 MiB file.
+fn many_imports_of_one_long_string(slots: u32, long: LongName) -> Vec<u8> {
+    use fuzz_oracles::pe_fixture::*;
+    let (mut imports, iat) = bulk_import_section(RDATA_RVA, 1, slots, 4, |_, _| 0);
+    let hint = RDATA_RVA + imports.len() as u32;
+    imports.extend([0, 0]);
+    imports.extend(std::iter::repeat_n(
+        b'a',
+        rdex::limits::MAX_IMPORT_NAME_LENGTH,
+    ));
+    imports.push(0);
+    match long {
+        // The lookup table starts after the descriptor and the terminator.
+        LongName::Import => {
+            for index in 0..slots {
+                write32(&mut imports, 40 + index as usize * 4, hint);
+            }
+        }
+        LongName::Library => write32(&mut imports, 12, hint + 2),
+    }
+    let end = (RDATA_RVA + imports.len() as u32).next_multiple_of(0x1000);
+    let mut text = vec![0xcc; 0x1000];
+    text[0] = 0xc3;
+    Fixture {
+        entry_point: TEXT_RVA,
+        size_of_image: end,
+        ..Fixture::x86()
+    }
+    .section(Section::text(text))
+    .section(Section::rdata(imports))
+    .directory(DIRECTORY_IMPORT, RDATA_RVA, 40)
+    .directory(DIRECTORY_IAT, iat, (slots + 1) * 4)
+    .build()
+}
+
+/// Which name of [`many_imports_of_one_long_string`] is the long one.
+#[derive(Debug, Clone, Copy)]
+enum LongName {
+    Import,
+    Library,
+}
+
+/// Task IMPNAME (review P3-2 of task X86-RECALL C1e2): a million imports
+/// that each name one 4,096-byte string, the import's own name or its
+/// library's, from an 8 MiB file. Each import held its own copy of the
+/// string, and the function map an `__imp_` name per IAT slot made from it:
+/// `FunctionMap::of` held 8.8 GB on the first input (9.2 GB of process
+/// peak in the C1e2 measurement).
+///
+/// The bound: the map's peak heap is at most 16 bytes per byte of the file
+/// plus 64 MiB, and the import directory is refused naming
+/// `MAX_IMPORT_NAME_BYTES`. Measured 2026-10-30 in the debug test build, the
+/// counting allocator's peak of `FunctionMap::of`: before the ceiling
+/// 8,775,119,363 bytes (the long name) and 13,067,989,507 (the long library
+/// name, whose `__imp_LIBRARY#n` names grew to twice their length); with it
+/// 68,038,756 and 68,031,088 (the walk refused at its 16,353rd and its
+/// 16,385th import),
+/// the bound being 201,482,240.
+#[test]
+fn a_million_imports_of_one_long_string_are_bounded_by_the_file() {
+    const SLOTS: u32 = 1 << 20;
+    let _serial = serial();
+    fuzz_oracles::alloc::assert_installed("imports of one long string");
+    for long in [LongName::Import, LongName::Library] {
+        let file = many_imports_of_one_long_string(SLOTS, long);
+        let image = rdex::PeImage::load(&file).expect("the fixture loads");
+        let (read, walk) = fuzz_oracles::alloc::measure(|| {
+            rdex::pe_imports::read_pe_imports_with_diagnostics(&image)
+                .map(|(imports, _)| {
+                    let names: usize = imports
+                        .iter()
+                        .map(|import| match &import.name {
+                            rdex::pe_imports::ImportName::Named(name) => name.len(),
+                            rdex::pe_imports::ImportName::Ordinal(_) => 0,
+                        })
+                        .sum();
+                    let libraries: usize = imports.iter().map(|i| i.library.len()).sum();
+                    (imports.len(), names, libraries)
+                })
+                .map_err(|error| error.to_string())
+        });
+        let (data, map) = fuzz_oracles::alloc::measure(|| {
+            let map = rdex::function_map::FunctionMap::of(&image, None);
+            let names: usize = map.data().iter().map(|d| d.name.len()).sum();
+            let said: Vec<String> = map
+                .diagnostics()
+                .entries
+                .iter()
+                .map(ToString::to_string)
+                .filter(|entry| entry.contains("MAX_IMPORT_NAME_BYTES"))
+                .collect();
+            (map.data().len(), names, said)
+        });
+        eprintln!(
+            "{long:?}: {} file bytes; the import walk peaked at {} bytes, {} allocated, answering {} (imports, name bytes, library bytes; the first 300 characters); FunctionMap::of peaked at {} bytes, {} allocated, {} data symbols holding {} name bytes; the map's diagnostics naming the ceiling, by code: {:?}",
+            file.len(),
+            walk.peak,
+            walk.total,
+            format!("{read:?}").chars().take(300).collect::<String>(),
+            map.peak,
+            map.total,
+            data.0,
+            data.1,
+            data.2
+                .iter()
+                .map(|entry| entry.split(':').next().unwrap_or_default())
+                .collect::<Vec<_>>()
+        );
+        let bound = 16 * file.len() as u64 + (64 << 20);
+        assert!(
+            map.peak as u64 <= bound,
+            "{long:?}: FunctionMap::of held {} bytes at its peak over a {}-byte file of {SLOTS} imports of one 4,096-byte string, above the bound of {bound} (16 bytes per byte of the file, plus 64 MiB)",
+            map.peak,
+            file.len()
+        );
+        // Refused by name, not dropped: the reader says the ceiling, and the
+        // map says it was built without the import directory.
+        let refusal = read.expect_err("the walk is refused at MAX_IMPORT_NAME_BYTES");
+        assert!(
+            refusal.contains("MAX_IMPORT_NAME_BYTES"),
+            "{long:?}: the refusal does not name its ceiling: {refusal}"
+        );
+        let built_without = data
+            .2
+            .iter()
+            .filter(|entry| entry.contains("the import directory was refused by its reader"))
+            .count();
+        assert_eq!(
+            built_without, 1,
+            "{long:?}: the map does not say once that it was built without the import directory: {:?}",
+            data.2
+        );
+    }
+}
+
+/// Task IMPNAME, the ceiling's edge: imports by ordinal of one library
+/// whose name is 4,096 bytes copy 4,096 bytes each, so 16,384 of them copy
+/// exactly `MAX_IMPORT_NAME_BYTES` and are read, and 2,049 are refused
+/// naming it.
+#[test]
+fn the_import_name_bytes_ceiling_reads_its_edge_and_refuses_one_past() {
+    use rdex::limits::{MAX_IMPORT_NAME_BYTES, MAX_IMPORT_NAME_LENGTH};
+    use rdex::pe_imports::{PeImportsError, read_pe_imports_typed};
+    // The lock, though nothing here is measured: the walks allocate tens of
+    // megabytes, which a measurement running beside them would count.
+    let _serial = serial();
+    let at_edge = (MAX_IMPORT_NAME_BYTES / MAX_IMPORT_NAME_LENGTH) as u32;
+    let file = many_imports_of_one_long_string(at_edge, LongName::Library);
+    let image = rdex::PeImage::load(&file).expect("the fixture loads");
+    let imports = read_pe_imports_typed(&image).expect("the walk at the ceiling is read");
+    assert_eq!(imports.len(), at_edge as usize);
+    let file = many_imports_of_one_long_string(at_edge + 1, LongName::Library);
+    let image = rdex::PeImage::load(&file).expect("the fixture loads");
+    let refusal = read_pe_imports_typed(&image).expect_err("one past the ceiling is refused");
+    assert!(
+        matches!(
+            &refusal,
+            PeImportsError::NameBytesAboveCeiling { which, cap, .. }
+                if which == "import" && *cap == MAX_IMPORT_NAME_BYTES
+        ),
+        "{refusal:?}"
+    );
+}
+
+/// The name bytes real import walks copy, for task IMPNAME: for every DLL
+/// and EXE under System32 and SysWOW64 (and the files of
+/// `RDEX_IMPORT_NAME_BYTES_EXTRA`, a directory, when it is set) that loads,
+/// the bytes of the import list's names and library names, each counted
+/// once per import that holds it (the library names of notes left out),
+/// for the import and the delay-load walk;
+/// the largest, and the largest per byte of the file. A measurement only.
+/// Run by hand:
+/// `cargo test -p rdex --test fuzz_regressions measure_the_import_name_bytes -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement over the host's images; run by hand"]
+fn measure_the_import_name_bytes() {
+    use rdex::pe_imports::{ImportName, PeImport};
+    let _serial = serial();
+    let root = std::env::var("SystemRoot").expect("a Windows host names its SystemRoot");
+    let mut pending: Vec<PathBuf> = ["System32", "SysWOW64"]
+        .iter()
+        .map(|dir| Path::new(&root).join(dir))
+        .collect();
+    pending.extend(std::env::var_os("RDEX_IMPORT_NAME_BYTES_EXTRA").map(PathBuf::from));
+    let copied = |imports: &[PeImport]| -> u64 {
+        imports
+            .iter()
+            .map(|import| {
+                let name = match &import.name {
+                    ImportName::Named(name) => name.len(),
+                    ImportName::Ordinal(_) => 0,
+                };
+                (name + import.library.len()) as u64
+            })
+            .sum()
+    };
+    let (mut read, mut loaded) = (0usize, 0usize);
+    let mut most = [(0u64, 0usize, String::new()), (0u64, 0usize, String::new())];
+    let mut most_per_byte = (0f64, String::new());
+    let mut unread = host_files::HostFiles::new();
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !path
+                .extension()
+                .is_some_and(|e| ["dll", "exe"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+            {
+                continue;
+            }
+            let Some(file) = unread.read(&path) else {
+                continue;
+            };
+            read += 1;
+            let Ok(image) = rdex::PeImage::load(&file) else {
+                continue;
+            };
+            loaded += 1;
+            let walks = [
+                rdex::pe_imports::read_pe_imports_typed(&image).ok(),
+                rdex::pe_imports::read_pe_delay_imports_typed(&image).ok(),
+            ];
+            let mut total = 0;
+            for (k, imports) in walks.iter().enumerate() {
+                let Some(imports) = imports else { continue };
+                let bytes = copied(imports);
+                total += bytes;
+                if bytes > most[k].0 {
+                    most[k] = (bytes, imports.len(), path.display().to_string());
+                }
+            }
+            let per_byte = total as f64 / file.len().max(1) as f64;
+            if per_byte > most_per_byte.0 {
+                most_per_byte = (per_byte, path.display().to_string());
+            }
+        }
+    }
+    assert!(
+        loaded > 1000,
+        "only {loaded} images loaded; {}",
+        unread.report()
+    );
+    eprintln!(
+        "{read} images read, {loaded} loaded; the most name bytes one import walk copied: {} over {} imports ({}); one delay-load walk: {} over {} imports ({}); the most per byte of the file, both walks: {:.4} ({})",
+        most[0].0,
+        most[0].1,
+        most[0].2,
+        most[1].0,
+        most[1].1,
+        most[1].2,
+        most_per_byte.0,
+        most_per_byte.1
+    );
+}
