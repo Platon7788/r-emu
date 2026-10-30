@@ -103,6 +103,17 @@ mod x86_evidence_oracle {
 mod x86_recall_s3;
 #[path = "funcpeval/lab_s3.rs"]
 mod lab_s3;
+// X86-FINALLY: the laboratory revision (a new file beside the frozen one) and
+// its adapter.
+#[rustfmt::skip]
+#[allow(dead_code, reason = "the revision keeps the frozen file's unused reporting fields")]
+#[path = "funcpeval/x86_recall_fin.rs"]
+mod x86_recall_fin;
+#[path = "funcpeval/lab_fin.rs"]
+mod lab_fin;
+
+/// `--x86-fin <new.jsonl>`: the X86-FINALLY laboratory rows (see `lab_fin`).
+static FIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// How much of the ground truth must land inside an executable section before
 /// the derived load address is believed. Below it the sample is reported as a
@@ -474,9 +485,10 @@ fn measure(
     // only when asked; an ordinary run (and its timing) builds none.
     // `--without-x86-discovery` builds FACTS 29's x86 map. The S3 rows
     // read the trace's pre-discovery seeds.
-    let map = if library.is_some() || without_x86 || s3.is_some() {
+    let fin = FIN.get();
+    let map = if library.is_some() || without_x86 || s3.is_some() || fin.is_some() {
         let mut options = rdex::function_map::FunctionMapOptions::new();
-        if library.is_some() || s3.is_some() {
+        if library.is_some() || s3.is_some() || fin.is_some() {
             options = options.with_x86_discovery_trace();
         }
         if without_x86 {
@@ -645,6 +657,13 @@ fn measure(
         let seeds = library_compare::seed_map(&map).map_err(|e| format!("seed map: {e:#}"))?;
         lab::measure(path, sample, &image, &seeds, &truth, diagnostic)
             .map_err(|e| format!("S1: {e:#}"))?;
+    }
+    if let Some(path) = fin {
+        let seeds = library_compare::seed_map(&map).map_err(|e| format!("seed map: {e:#}"))?;
+        drop(map);
+        lab_fin::measure(path, sample, &image, &seeds, &truth)
+            .map_err(|e| format!("FIN: {e:#}"))?;
+        return Ok((m, note));
     }
     if let Some((path, only)) = s3 {
         let seeds = library_compare::seed_map(&map).map_err(|e| format!("seed map: {e:#}"))?;
@@ -875,6 +894,19 @@ fn main() {
                 let Some(value) = args.get(i) else { usage() };
                 library = Some((PathBuf::from(value), compare));
             }
+            "--x86-fin" => {
+                i += 1;
+                let Some(value) = args.get(i) else { usage() };
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(value)
+                    .unwrap_or_else(|e| {
+                        eprintln!("FIN output {value}: {e}");
+                        std::process::exit(2)
+                    });
+                FIN.set(PathBuf::from(value)).expect("one --x86-fin");
+            }
             "--x86-recall-s3" => {
                 i += 1;
                 let Some(value) = args.get(i) else { usage() };
@@ -1010,7 +1042,7 @@ fn main() {
                 println!("   {why}");
                 println!();
                 failures.push(why);
-                if s3.is_some() || mode_s3 {
+                if s3.is_some() || mode_s3 || FIN.get().is_some() {
                     std::process::exit(1);
                 }
             }
