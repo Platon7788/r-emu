@@ -54,6 +54,7 @@ pub(super) fn engine<'a, 'c, 'p>(
         root_proposals: Vec::new(),
         roots_dirty: true,
         cxx_slots: BTreeMap::new(),
+        tail_scans: Cell::new([(u32::MAX, 0, 0); 4]),
         has_cf: false,
         first_sites: Vec::new(),
         source_inputs: Vec::new(),
@@ -269,4 +270,276 @@ fn root_review_relocated_fill_mismatch_is_a_named_cut_and_releases_sources() {
     assert!(INVARIANT_FIRED.with(Cell::get));
     assert!(work.cut.get());
     assert_eq!(work.held[Held::Sources as usize].get(), e.root_bytes());
+}
+
+#[test]
+fn replay_review_geometry_replaces_a_cached_relation() {
+    let image = image();
+    let checkpoint = Checkpoint::never();
+    let mut budget = Budget::for_image(&image);
+    let work = Rc::new(Work::new());
+    let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
+    e.nodes.insert(0x1000, Node::default());
+    e.walk(0x1000, &views::IdSet::default());
+    e.relations = Some(Relations::empty(work, &checkpoint));
+    e.walk_inner(0x1000, &views::IdSet::default(), true);
+    assert!(
+        e.relations.is_none(),
+        "replacement geometry must discard cached owner rows"
+    );
+}
+
+/// Review Important 1: a replayed owner must not traverse every decode page.
+/// Clearing the strong marks there was one uncharged, unpolled pass over all
+/// pages per queued owner; with the index dropped, the next judgement's
+/// rebuild clears them once (`demote`). A mark left by the dropped index
+/// survives any number of replays, and each replay stays within its walk.
+#[test]
+fn replay_review_replays_leave_strong_marks_to_the_next_index_build() {
+    let image = image();
+    let checkpoint = Checkpoint::never();
+    let mut budget = Budget::for_image(&image);
+    let work = Rc::new(Work::new());
+    let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
+    e.nodes.insert(0x1000, Node::default());
+    e.walk(0x1000, &views::IdSet::default());
+    assert!(
+        e.decoded.mark_strong(0x1000).is_some(),
+        "the walk decoded 0x1000"
+    );
+    e.relations = Some(Relations::empty(work.clone(), &checkpoint));
+    for _ in 0..3 {
+        e.walk_inner(0x1000, &views::IdSet::default(), true);
+        assert!(e.relations.is_none());
+        assert_eq!(
+            e.decoded.strong_window(0x1000, 0x1001),
+            1,
+            "a replay traversed the decode pages to clear strong marks"
+        );
+    }
+    assert!(!work.cut.get());
+}
+
+#[test]
+fn replay_review_boundary_scan_obeys_work_and_cancel() {
+    for cancelled in [false, true] {
+        let image = image();
+        let probe: crate::cancel::CancelProbe = std::sync::Arc::new(move || cancelled);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mut budget = Budget::for_image(&image);
+        let work = Rc::new(Work {
+            relation_limit: 0,
+            ..Work::new()
+        });
+        let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
+        e.nodes.insert(
+            0x1000,
+            Node {
+                accepted: true,
+                ..Node::default()
+            },
+        );
+        e.nodes.order();
+        e.schedule_lost_tails(&mut Vec::new());
+        if cancelled {
+            assert!(checkpoint.was_cancelled(), "scan must poll cancellation");
+        } else {
+            assert!(work.relation_cut.get(), "scan must charge bounded work");
+        }
+    }
+}
+
+/// An image whose owner `0x1000` is one `jmp 0x1200`, with `0x1200` a
+/// relocated-pointer root at `0x3100`.
+fn tail_image() -> PeImage {
+    let mut code = vec![0xc3; 0x1000];
+    code[..5].copy_from_slice(&[0xe9, 0xfb, 0x01, 0, 0]);
+    PeImage::load(&test_image::build_file(
+        false,
+        &[(".text", 0x1000, test_image::CODE, code)],
+        &[],
+        0x1000,
+    ))
+    .unwrap()
+}
+
+/// `0x1000` walked with `0x1200` known: the walk stops there, and since
+/// `0x1200` has a root proposal the body is marked as holding a losable stop.
+/// The slot that refuses that root is recorded only after the walk, so the
+/// stop's boundary is lost.
+fn marked_owner(e: &mut Engine<'_, '_, '_>) {
+    e.nodes.insert(
+        0x1000,
+        Node {
+            accepted: true,
+            ..Node::default()
+        },
+    );
+    e.nodes.insert(
+        0x1200,
+        Node {
+            accepted: true,
+            ..Node::default()
+        },
+    );
+    assert!(
+        e.support
+            .sync(&[], &e.nodes, &mut e.stride, &BTreeSet::new())
+    );
+    e.root_proposals.push(Root {
+        target: 0x1200,
+        site: 0x3100,
+        forwarded: false,
+        observed: false,
+        admissible: false,
+    });
+    let known = views::IdSet::of(&[e.nodes.id(0x1200).unwrap()]);
+    e.walk(0x1000, &known);
+    assert!(
+        e.bodies.stops(0),
+        "the stop at a root-proposed start is marked"
+    );
+    e.cxx_slots.insert(0x3100, (0x3000, 0x1200));
+}
+
+#[test]
+fn replay_review_scheduled_replay_survives_returning_boundary_support() {
+    let image = tail_image();
+    let checkpoint = Checkpoint::never();
+    let mut budget = Budget::for_image(&image);
+    let work = Rc::new(Work::new());
+    let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
+    marked_owner(&mut e);
+    assert!(e.lost_tail_stop(0));
+    // A queued replay remains a replacement even if the stop's target has
+    // regained support before the queue is drained (no lost stop now).
+    e.cxx_slots.clear();
+    assert!(!e.lost_tail_stop(0));
+    e.walk_scheduled(0x1000, &views::IdSet::default());
+    assert!(!work.cut.get());
+    assert!(!e.bodies.get(0).unwrap().cut);
+}
+
+/// Review (final) Important 2: replacement is admitted only for a body
+/// marked with a losable stop. Any other walked owner queued again is a
+/// judgement defect, and `BodyOnce` still names it.
+#[test]
+#[should_panic(expected = "x86 discovery invariant")]
+fn replay_review_an_unmarked_walked_owner_queued_again_breaks_body_once() {
+    let image = image();
+    let checkpoint = Checkpoint::never();
+    let mut budget = Budget::for_image(&image);
+    let mut e = engine(&image, &mut budget, &checkpoint, Rc::new(Work::new()));
+    e.nodes.insert(0x1000, Node::default());
+    e.walk(0x1000, &views::IdSet::default());
+    assert!(!e.bodies.stops(0));
+    e.walk_scheduled(0x1000, &views::IdSet::default());
+}
+
+/// Review (final) Important 4: every unit of the rescan is charged, not only
+/// its entry. Over one marked body the scan costs exactly the entry, the one
+/// id in the marked range, the body's one row and the target's one root
+/// proposal; every smaller allowance cuts it, and a cancel at any poll stops
+/// it before the owner is queued.
+#[test]
+fn replay_review_rescan_charges_and_polls_every_unit() {
+    // Setup charges nothing that depends on the allowance: `base` is the
+    // count before the rescan, taken from an unlimited run.
+    let scan = |limit: Option<u64>, base: u64, cancel_after: Option<usize>| {
+        let image = tail_image();
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = polls.clone();
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = armed.clone();
+        let probe: crate::cancel::CancelProbe = std::sync::Arc::new(move || {
+            if !gate.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            cancel_after.is_some_and(|after| n >= after)
+        });
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mut budget = Budget::for_image(&image);
+        let work = Rc::new(Work {
+            relation_limit: limit.map_or(u64::MAX, |limit| base + limit),
+            ..Work::new()
+        });
+        let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
+        marked_owner(&mut e);
+        let mut queued = Vec::new();
+        let before = work.relations.get();
+        assert!(
+            limit.is_none() || before == base,
+            "setup charged {before}, not {base}"
+        );
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        e.schedule_lost_tails(&mut queued);
+        (
+            queued,
+            work.relations.get() - before,
+            before,
+            work.relation_cut.get(),
+            polls.load(std::sync::atomic::Ordering::SeqCst),
+            checkpoint.was_cancelled(),
+        )
+    };
+    let (queued, used, base, cut, polls, _) = scan(None, 0, None);
+    assert_eq!((queued, used, cut), (vec![0x1000], 4, false));
+    for limit in 0..4 {
+        let (queued, _, _, cut, _, _) = scan(Some(limit), base, None);
+        assert!(
+            cut && queued.is_empty(),
+            "allowance {limit} must cut the rescan"
+        );
+    }
+    assert!(
+        polls >= 4,
+        "the rescan polls cancellation per unit: {polls}"
+    );
+    for after in 0..4 {
+        let (queued, _, _, _, _, cancelled) = scan(None, 0, Some(after));
+        assert!(
+            cancelled && queued.is_empty(),
+            "a cancel at poll {after} must stop the rescan"
+        );
+    }
+}
+/// Review (final) Important 3: many stops at one refused start, in one round,
+/// scan the round's unindexed proposals once, not once per stop. A proposal
+/// made after the scans still restores the boundary.
+#[test]
+fn replay_review_many_stops_at_one_refused_start_scan_the_round_once() {
+    let image = tail_image();
+    let checkpoint = Checkpoint::never();
+    let mut budget = Budget::for_image(&image);
+    let work = Rc::new(Work::new());
+    let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
+    marked_owner(&mut e);
+    let owner = e.nodes.id(0x1000).unwrap() as u32;
+    let target = e.nodes.id(0x1200).unwrap() as u32;
+    for _ in 0..1000 {
+        e.proposals.push(Proposal {
+            owner_id: owner,
+            target_id: owner,
+            ..Proposal::default()
+        });
+    }
+    let before = work.relations.get();
+    for _ in 0..100 {
+        assert!(!e.unified_tail_boundary(0x1200));
+    }
+    let used = work.relations.get() - before;
+    assert!(
+        used <= 1000 + 2 * 100,
+        "100 stops cost {used} relation units over 1000 unindexed proposals"
+    );
+    e.proposals.push(Proposal {
+        owner_id: owner,
+        target_id: target,
+        ..Proposal::default()
+    });
+    assert!(
+        e.unified_tail_boundary(0x1200),
+        "a later admissible proposal restores it"
+    );
 }

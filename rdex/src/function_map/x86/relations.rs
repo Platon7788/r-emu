@@ -599,7 +599,7 @@ impl<'c, 'p> Relations<'c, 'p> {
                 if stride.tick() || !self.work.relation() {
                     return;
                 }
-                if !run.tail {
+                if !run.tail || s3p2_probe!("m3") {
                     owned.push((run.lo, run.hi));
                 }
                 if !run.weak {
@@ -650,7 +650,11 @@ impl<'c, 'p> Relations<'c, 'p> {
             }
             // Tail-owned bytes contain non-call discoveries too. Union the
             // strong-path and weak-entry exceptions before publishing spans.
-            for run in body.owners.iter().filter(|run| run.tail) {
+            for run in body
+                .owners
+                .iter()
+                .filter(|run| run.tail && !s3p2_probe!("m9a") && !s3p2_probe!("m9e"))
+            {
                 for &at in self.non_calls.range(run.lo..run.hi) {
                     if stride.tick() || !self.work.relation() {
                         return;
@@ -662,6 +666,9 @@ impl<'c, 'p> Relations<'c, 'p> {
                         inside.push((at, at.saturating_add(1)));
                     }
                 }
+            }
+            if s3p2_probe!("m2") {
+                inside.clear();
             }
             merge_in_place(&mut inside);
             // The rows this owner links: its strong instructions (a test

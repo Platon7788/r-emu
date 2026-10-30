@@ -222,7 +222,9 @@ fn plan<G: Graph>(
         for target in g.targets_among(owner, &remaining) {
             if target != owner && !tables.contains(&target) {
                 demoted.entry(target).or_insert(owner);
-                remove.push(target);
+                if !s3p2_probe!("m9f") {
+                    remove.push(target);
+                }
             }
         }
         remove.retain(|at| {

@@ -3,17 +3,25 @@
 use super::*;
 use crate::function_map::{FunctionMap, test_image};
 
+#[path = "s3p2.rs"]
+mod s3p2;
+
 struct Fixture {
     code: Vec<u8>,
     data: Vec<u8>,
     reloc: BTreeSet<u32>,
+    /// A writable `.data` section at `WDATA`, present only when non-empty.
+    wdata: Vec<u8>,
 }
+/// Where [`Fixture::wdata`] is mapped when it is used.
+const WDATA: u32 = 0x5000;
 impl Fixture {
     fn new() -> Self {
         let mut f = Self {
             code: vec![0xcc; 0x1000],
             data: vec![0; 0x1000],
             reloc: BTreeSet::new(),
+            wdata: Vec::new(),
         };
         f.ptr(0x3ff0, 0x3ff4); // Usable directory, with no code proposal.
         f
@@ -23,6 +31,14 @@ impl Fixture {
             .copy_from_slice(bytes);
     }
     fn word(&mut self, at: u32, value: u32) {
+        if at >= WDATA && at >= 0x3000 + self.data.len() as u32 {
+            let at = (at - WDATA) as usize;
+            if self.wdata.len() < at + 4 {
+                self.wdata.resize(0x1000, 0);
+            }
+            self.wdata[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            return;
+        }
         self.data[(at - 0x3000) as usize..(at - 0x3000) as usize + 4]
             .copy_from_slice(&value.to_le_bytes());
     }
@@ -80,16 +96,17 @@ impl Fixture {
         if self.data[0xd00..0xd04] != [0; 4] {
             directories.extend([(1, 0x3d00, 40), (12, 0x3da0, 8)]);
         }
-        test_image::build_file(
-            false,
-            &[
-                (".text", 0x1000, test_image::CODE, self.code.clone()),
-                (".rdata", 0x3000, characteristics, self.data.clone()),
-                (".reloc", reloc_rva, test_image::RDATA, rel.clone()),
-            ],
-            &directories,
-            0x1000,
-        )
+        let mut sections = vec![
+            (".text", 0x1000, test_image::CODE, self.code.clone()),
+            (".rdata", 0x3000, characteristics, self.data.clone()),
+            (".reloc", reloc_rva, test_image::RDATA, rel.clone()),
+        ];
+        if !self.wdata.is_empty() {
+            assert!(reloc_rva + (rel.len() as u32).max(1) <= WDATA);
+            // IMAGE_SCN_CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE.
+            sections.push((".data", WDATA, 0xc000_0040, self.wdata.clone()));
+        }
+        test_image::build_file(false, &sections, &directories, 0x1000)
     }
     fn run(&self, roots: &[u32]) -> Output {
         let image = self.image(true);

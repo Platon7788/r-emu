@@ -43,8 +43,13 @@ struct Record {
     bad_rule: Option<Rule>,
     self_bad: Option<u32>,
     cut: bool,
+    /// A tail stop at a start with a root proposal: only such a stop can
+    /// lose its boundary, so only these bodies are rescanned each round.
+    stops: bool,
     bytes: u64,
 }
+// The marker lives in the record's padding: no body costs more bytes.
+const _: () = assert!(std::mem::size_of::<Record>() == 56);
 
 /// A borrowed body: its owner runs, its instruction starts and flags in
 /// address order (flags: length in the low nibble, 0x10 strong, 0x20 weak),
@@ -91,6 +96,7 @@ pub(super) struct Scalars {
     pub bad_rule: Option<Rule>,
     pub self_bad: Option<u32>,
     pub cut: bool,
+    pub stops: bool,
     pub bytes: u64,
 }
 impl Scalars {
@@ -156,6 +162,9 @@ pub(super) struct Bodies {
     /// growth: every block and chunk by capacity with its slack, and the
     /// per-node index.
     held: u64,
+    /// The lowest and highest node id whose body is marked `stops`: a
+    /// round's rescan reads only this range (no heap, two scalars).
+    stopped: Option<(u32, u32)>,
 }
 impl Bodies {
     pub fn len(&self) -> usize {
@@ -331,8 +340,8 @@ impl Bodies {
     }
     /// Close the open body as node `node`'s, walked from `at`. Not stored,
     /// and the open body's rows dropped, when the node already has a body
-    /// (review L6: a body is walked once; M3: the caller cuts, it does not
-    /// panic), when an arena position would exceed `limit` (`u32::MAX` but
+    /// (review L6: a body is walked once, except a replacement through
+    /// `finish_again`; M3: the caller cuts, it does not panic), when an arena position would exceed `limit` (`u32::MAX` but
     /// in the tests; C1 finding 1: blocks, positions in a block and records
     /// are far below it, so no input reaches it), or when `hold` refuses the
     /// bytes its record would add (C1 part 2).
@@ -344,11 +353,36 @@ impl Bodies {
         limit: usize,
         hold: impl FnOnce(u64, u64) -> bool,
     ) -> Finish {
+        self.finish_inner(node, at, scalars, limit, false, hold)
+    }
+
+    /// Replace a walk explicitly rescheduled after a lost tail boundary.
+    /// Old arena slices remain charged; the existing record is reused.
+    pub fn finish_again(
+        &mut self,
+        node: usize,
+        at: u32,
+        scalars: Scalars,
+        limit: usize,
+        hold: impl FnOnce(u64, u64) -> bool,
+    ) -> Finish {
+        self.finish_inner(node, at, scalars, limit, true, hold)
+    }
+
+    fn finish_inner(
+        &mut self,
+        node: usize,
+        at: u32,
+        scalars: Scalars,
+        limit: usize,
+        replace: bool,
+        hold: impl FnOnce(u64, u64) -> bool,
+    ) -> Finish {
         // C1b part 3: a record index equal to `limit` would be stored as
         // `u32::MAX`, the "no body" sentinel, so it is refused too.
         let runs_at = self.runs.last().map_or(0, Vec::len);
         let code_at = self.starts.last().map_or(0, Vec::len);
-        if self.walked(node)
+        if (self.walked(node) && !replace)
             || self.count >= limit
             || self.runs.len() > limit
             || self.starts.len() > limit
@@ -371,7 +405,7 @@ impl Bodies {
         } else {
             self.by_node.capacity()
         };
-        if full || by_node != self.by_node.capacity() {
+        if (!replace && full) || by_node != self.by_node.capacity() {
             let old_chunk = if in_place {
                 self.records[0].capacity()
             } else {
@@ -419,8 +453,21 @@ impl Bodies {
             bad_rule: scalars.bad_rule,
             self_bad: scalars.self_bad,
             cut: scalars.cut,
+            stops: scalars.stops,
             bytes: scalars.bytes,
         };
+        if scalars.stops {
+            let id = node as u32;
+            self.stopped = Some(
+                self.stopped
+                    .map_or((id, id), |(lo, hi)| (lo.min(id), hi.max(id))),
+            );
+        }
+        if replace {
+            let index = self.by_node[node] as usize;
+            self.records[index / RECORD_CHUNK][index % RECORD_CHUNK] = record;
+            return Finish::Stored;
+        }
         if self.by_node.len() <= node {
             self.by_node.resize(node + 1, u32::MAX);
         }
@@ -461,6 +508,18 @@ impl Bodies {
     /// RECORD_CHUNK records, as every later one does.
     fn record(&self, index: usize) -> &Record {
         &self.records[index / RECORD_CHUNK][index % RECORD_CHUNK]
+    }
+    /// The node ids that can hold a marked body, in order.
+    pub fn stopped_ids(&self) -> std::ops::Range<usize> {
+        self.stopped
+            .map_or(0..0, |(lo, hi)| lo as usize..hi as usize + 1)
+    }
+    /// Whether node `node`'s body holds a tail stop that can lose its
+    /// boundary (one at a start with a root proposal).
+    pub fn stops(&self, node: usize) -> bool {
+        self.by_node
+            .get(node)
+            .is_some_and(|&index| index != u32::MAX && self.record(index as usize).stops)
     }
     /// Node `node`'s body, once walked.
     pub fn get(&self, node: usize) -> Option<BodyRef<'_>> {

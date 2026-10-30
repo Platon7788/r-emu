@@ -202,8 +202,9 @@ impl Support {
             self.proposer[target] = self.proposer[target].min(p.owner(nodes));
             self.outgoing[owner].push(p.target_id);
             // Readers only ask whether any owner is reached or accepted, so
-            // the list is unordered. One owner's proposals are contiguous (a
-            // body is walked once), so a repeated owner is the last one.
+            // the list is unordered. One walk's proposals are contiguous, so a
+            // repeated owner is the last one. A body replaced after a lost tail
+            // boundary can list its owner twice, which no reader can observe.
             let list = &mut self.incoming[target];
             if list.last() != Some(&p.owner_id) {
                 list.push(p.owner_id);

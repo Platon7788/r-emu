@@ -54,6 +54,15 @@ pub(super) struct IdSet {
     words: Vec<u64>,
 }
 impl IdSet {
+    /// A set of exactly `ids`, for fixtures that hand a walk its snapshot.
+    #[cfg(all(test, rdex_x86_lab))]
+    pub fn of(ids: &[usize]) -> Self {
+        let mut set = Self::default();
+        for &id in ids {
+            set.set(id, true);
+        }
+        set
+    }
     pub fn contains(&self, id: usize) -> bool {
         self.words
             .get(id / 64)

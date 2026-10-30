@@ -57,9 +57,12 @@ impl Iterator for RelocatedPointers<'_> {
                 .sections()
                 .iter()
                 .find(|s| s.rva <= site && site < s.end_rva());
-            if section.is_none_or(|s| s.characteristics & 0xa000_0000 != 0)
-                || data(self.loader, site)
-            {
+            let refused = if s3p2_probe!("m6") {
+                0x2000_0000
+            } else {
+                0xa000_0000
+            };
+            if section.is_none_or(|s| s.characteristics & refused != 0) || data(self.loader, site) {
                 continue;
             }
             let Some(target) = pointer(self.image, site)
@@ -121,6 +124,139 @@ impl Root {
 }
 
 impl Engine<'_, '_, '_> {
+    /// A remembered start loses its tail boundary when all of its source
+    /// proposals have become inadmissible through a newly discovered slot.
+    pub(super) fn unified_tail_boundary(&self, target: u32) -> bool {
+        if self.cxx_slots.is_empty() {
+            return true;
+        }
+        let mut refused = false;
+        let begin = self.root_proposals.partition_point(|p| p.target < target);
+        for p in self.root_proposals[begin..]
+            .iter()
+            .take_while(|p| p.target == target)
+        {
+            if self.checkpoint.poll() || !self.work.relation() {
+                return true;
+            }
+            if matches!(
+                self.root_refusal(p),
+                Some(Reason::ScopeFunclet { .. } | Reason::ProposerDemoted { .. })
+            ) {
+                refused = true;
+            } else if self.root_refusal(p).is_none() {
+                return true;
+            }
+        }
+        !refused
+            || self
+                .nodes
+                .id(target)
+                .is_some_and(|id| self.support.has_calls(id))
+            || self.unindexed_admissible(target)
+    }
+
+    /// Whether a proposal not yet indexed (made by this round's walks) is an
+    /// admissible one at `target`. The scan resumes where an earlier scan for
+    /// the same target, under the same indexed prefix, found nothing.
+    fn unindexed_admissible(&self, target: u32) -> bool {
+        let indexed = self.support.indexed();
+        let mut memo = self.tail_scans.get();
+        let slot = memo.iter().position(|&(at, prefix, to)| {
+            at == target && prefix as usize == indexed && to as usize <= self.proposals.len()
+        });
+        let mut from = slot.map_or(indexed, |k| memo[k].2 as usize);
+        for p in &self.proposals[from..] {
+            if self.checkpoint.poll() || !self.work.relation() {
+                return true;
+            }
+            if self.nodes.address(p.target_id as usize) == target && p.admissible() {
+                return true;
+            }
+            from += 1;
+        }
+        let k = slot.unwrap_or_else(|| {
+            memo.rotate_right(1);
+            0
+        });
+        memo[k] = (target, indexed as u32, from as u32);
+        self.tail_scans.set(memo);
+        false
+    }
+
+    /// Read remembered stops from a spare bit in the retained instruction
+    /// rows. Missing target geometry alone could also mean an invalid decode.
+    pub(super) fn lost_tail_stop(&self, id: usize) -> bool {
+        let Some(body) = self.bodies.get(id) else {
+            return false;
+        };
+        for (&at, &flags) in body.starts.iter().zip(body.flags) {
+            if self.checkpoint.poll() || !self.work.relation() {
+                return false;
+            }
+            if flags & STOPPED_TAIL == 0 {
+                continue;
+            }
+            // The walk stopped at a five-byte `jmp` with a near target, which
+            // includes a prefixed short form (`3E 3E 3E EB rel8`): decode the
+            // row again, under the walk's own facts, not as a bare `E9`.
+            let end = (at as usize)
+                .saturating_add(15)
+                .min(self.image.image().len());
+            let Some(bytes) = self.image.image().get(at as usize..end) else {
+                continue;
+            };
+            let base = self.image.base();
+            let mut decoder = Decoder::with_ip(
+                32,
+                &bytes,
+                base.saturating_add(u64::from(at)),
+                DecoderOptions::NONE,
+            );
+            let i = decoder.decode();
+            let facts = Facts::from_raw(i, decoder.get_constant_offsets(&i), base);
+            let Some(target) = (facts.mnemonic() == Mnemonic::Jmp && facts.len() == 5)
+                .then(|| facts.near())
+                .flatten()
+            else {
+                continue;
+            };
+            if !self.unified_tail_boundary(target) {
+                return true;
+            }
+        }
+        false
+    }
+    /// Whether `target` has a root proposal. Root proposals are complete
+    /// before the first walk, and a start without one never loses its tail
+    /// boundary (`unified_tail_boundary`).
+    pub(super) fn has_root_proposal(&self, target: u32) -> bool {
+        let begin = self.root_proposals.partition_point(|p| p.target < target);
+        self.root_proposals
+            .get(begin)
+            .is_some_and(|p| p.target == target)
+    }
+
+    /// Queue every accepted owner holding a remembered stop whose boundary is
+    /// now lost. Only bodies marked at their walk (`Bodies::stops`) can hold
+    /// one, and only the node ids between the lowest and highest marked are
+    /// read: a round costs one unit, one per id in that range and the marked
+    /// bodies' rows, not one per node (chrome.dll x86 marks one body).
+    pub(super) fn schedule_lost_tails(&self, pending: &mut Vec<u32>) {
+        if self.checkpoint.poll() || !self.work.relation() {
+            return;
+        }
+        for id in self.bodies.stopped_ids() {
+            if self.checkpoint.poll() || !self.work.relation() {
+                return;
+            }
+            if self.bodies.stops(id) && self.nodes.by_id(id).accepted && self.lost_tail_stop(id) {
+                pending.push(self.nodes.address(id));
+            }
+        }
+        pending.sort_unstable();
+        pending.dedup();
+    }
     fn root_bytes(&self) -> u64 {
         exact_block(self.root_proposals.capacity(), std::mem::size_of::<Root>())
             + self.root_proposals.len() as u64 * root_output_bytes()

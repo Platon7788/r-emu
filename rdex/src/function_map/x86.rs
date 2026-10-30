@@ -11,6 +11,21 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+// Mutation probes exist only in the lab's unit-test build. Cargo records
+// option_env in dep-info, so selecting another probe rebuilds the tests.
+macro_rules! s3p2_probe {
+    ($name:literal) => {{
+        #[cfg(all(test, rdex_x86_lab))]
+        {
+            option_env!("RDEX_S3P2_PROBE") == Some($name)
+        }
+        #[cfg(not(all(test, rdex_x86_lab)))]
+        {
+            false
+        }
+    }};
+}
+
 /// Opt-in diagnostic clock; no instruction-level clock reads.
 #[derive(Default)]
 struct Profile {
@@ -359,6 +374,9 @@ struct Run {
     tail: bool,
     weak: bool,
 }
+
+// Retained in an instruction row's spare flag bit; it changes no geometry.
+const STOPPED_TAIL: u8 = 0x40;
 
 /// Sorted instruction starts and flags. Parallel vectors use five bytes per
 /// instruction; overlapping instruction runs cannot invalidate a binary search.
@@ -882,6 +900,8 @@ struct Work {
     #[cfg(test)]
     #[cfg(rdex_x86_lab)]
     s3_shadow: bool,
+    #[cfg(all(test, rdex_x86_lab))]
+    cxx_scan_skip: Option<u32>,
     #[cfg(test)]
     #[cfg(rdex_x86_lab)]
     cut_after_source_phase1: Option<usize>,
@@ -928,6 +948,8 @@ impl Work {
             #[cfg(test)]
             #[cfg(rdex_x86_lab)]
             s3_shadow: false,
+            #[cfg(all(test, rdex_x86_lab))]
+            cxx_scan_skip: None,
             #[cfg(test)]
             #[cfg(rdex_x86_lab)]
             cut_after_source_phase1: None,
@@ -1921,6 +1943,11 @@ struct Engine<'a, 'c, 'p> {
     /// Root eligibility changes only with consumed slots or C++ slot facts.
     roots_dirty: bool,
     cxx_slots: BTreeMap<u32, (u32, u32)>,
+    /// Negative progress of the last tail-boundary scans over the proposals
+    /// not yet indexed: `(target, indexed prefix, scanned to)`. Statuses only
+    /// gain refusal bits, so a scanned proposal that was inadmissible stays
+    /// so; many stops at one start then cost one scan, not one each.
+    tail_scans: Cell<[(u32, u32, u32); 4]>,
     has_cf: bool,
     /// Lowest observed site for each owned source per node (`u32::MAX`: none);
     /// 12 bytes per node, bounded by the candidate cap.
@@ -2356,9 +2383,14 @@ impl<'a> Engine<'a, '_, '_> {
                 break;
             };
             entries += 1;
-            if self.table_slots.insert(slot) {
+            if !s3p2_probe!("m9c") && self.table_slots.insert(slot) {
                 self.roots_dirty = true;
                 self.judgement.data_slots.push(slot);
+                if s3p2_probe!("m7b") {
+                    self.data.push((slot, slot.saturating_add(4)));
+                    self.data.sort_unstable();
+                    self.data_generation += 1;
+                }
             }
             push(target);
         }
@@ -2535,6 +2567,10 @@ impl<'a> Engine<'a, '_, '_> {
         for table in referenced {
             if self.stride.tick() {
                 return;
+            }
+            #[cfg(all(test, rdex_x86_lab))]
+            if self.work.cxx_scan_skip == Some(table) {
+                continue;
             }
             let before = self.scope_visits;
             self.cxx_records(table);
@@ -3037,6 +3073,7 @@ impl<'a> Engine<'a, '_, '_> {
             if let Some((i, _)) = decoded
                 && i.mnemonic() == Mnemonic::Jmp
                 && i.len() == 5
+                && !s3p2_probe!("m4-forward")
                 && let Some(destination) = i.near()
             {
                 self.first_sites[id][source as usize] =
@@ -3076,7 +3113,11 @@ impl<'a> Engine<'a, '_, '_> {
                 guard: !call_like && self.guard_refuses(target),
                 owner_id,
                 target_id: id as u32,
-                status: 0,
+                status: if s3p2_probe!("m9i") && source == OwnedSource::JumpThunkTarget {
+                    PROPOSAL_INVALID
+                } else {
+                    0
+                },
             };
             #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             self.record_proposal(&proposal, target);
@@ -3117,6 +3158,38 @@ impl<'a> Engine<'a, '_, '_> {
 
     /// Walk the body of `start` straight into the body arena.
     fn walk(&mut self, start: u32, known: &views::IdSet) {
+        self.walk_inner(start, known, false);
+    }
+
+    fn walk_scheduled(&mut self, start: u32, known: &views::IdSet) {
+        // Admission to the queue authorizes replacement. Support may have
+        // returned since scheduling, but the stored body still needs a replay.
+        // Only a body marked with a losable stop is ever queued again
+        // (`schedule_lost_tails`); any other walked owner in the queue is a
+        // judgement defect, and `BodyOnce` still names it.
+        let revisit = self
+            .nodes
+            .id(start)
+            .is_some_and(|id| self.bodies.walked(id) && self.bodies.stops(id));
+        if revisit {
+            self.walk_inner(start, known, true);
+        } else {
+            self.walk(start, known);
+        }
+    }
+
+    fn walk_inner(&mut self, start: u32, known: &views::IdSet, revisit: bool) {
+        if revisit {
+            // The strong marks stay: with no index, the next judgement's
+            // rebuild clears them once (`demote`), however many owners this
+            // round replays. A clear here would be one uncharged traversal
+            // of every decode page per replayed owner.
+            if let Some(graph) = self.relations.take() {
+                graph.release();
+            }
+            self.components = Components::default();
+            self.work.hold(Held::Components, 0);
+        }
         let mut body = bodies::Scalars::default();
         self.bodies.begin();
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
@@ -3261,7 +3334,7 @@ impl<'a> Engine<'a, '_, '_> {
                     body.bad(at, Rule::R6a);
                     break;
                 };
-                if self.r9_bad(visit_id, at, next, offsets) {
+                if self.r9_bad(visit_id, at, next, offsets) && !s3p2_probe!("m9b") {
                     if segment < self.proposals.len()
                         && !r9.push(
                             R9Event::Violation {
@@ -3277,7 +3350,7 @@ impl<'a> Engine<'a, '_, '_> {
                         body.cut = true;
                         break;
                     }
-                    if !after_call {
+                    if !after_call || s3p2_probe!("m9g") {
                         body.bad(at, Rule::R9);
                     }
                     break;
@@ -3318,6 +3391,8 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 let (funclets, cxx) = if self.anchor(visit_id, at, &i, offsets) {
                     self.anchored(at, &i, &offsets)
+                } else if at == start && s3p2_probe!("m8") {
+                    (self.eh4.keys().copied().collect(), false)
                 } else {
                     (Vec::new(), false)
                 };
@@ -3430,7 +3505,9 @@ impl<'a> Engine<'a, '_, '_> {
                         at = next;
                     }
                     FlowControl::ConditionalBranch => {
-                        if let Some(target) = i.near() {
+                        if !s3p2_probe!("m1")
+                            && let Some(target) = i.near()
+                        {
                             if !r9.push(
                                 R9Event::Target(target),
                                 &self.work,
@@ -3469,10 +3546,21 @@ impl<'a> Engine<'a, '_, '_> {
                             break;
                         }
                         if i.len() == 5 {
-                            if self.nodes.id(target).is_some_and(|id| known.contains(id)) {
+                            if self.nodes.id(target).is_some_and(|id| known.contains(id))
+                                && self.unified_tail_boundary(target)
+                                // S3's frozen baseline already stops at any
+                                // known start. M9(h) restores the older P-1
+                                // table/DirectCall-only rule in tests.
+                                && (!s3p2_probe!("m9h")
+                                    || self.nodes.get(&target).is_some_and(|n| n.table || n.call))
+                                && !s3p2_probe!("m10")
+                            {
+                                let row = self.decoded.geometry_of(state) as usize;
+                                geometry[row].1 |= STOPPED_TAIL;
+                                body.stops |= self.has_root_proposal(target);
                                 break;
                             }
-                            tail = true;
+                            tail = !s3p2_probe!("m3");
                         }
                         if !walk_room(&self.work, &mut pending, geometry.capacity(), 1, r9.bytes())
                         {
@@ -3655,7 +3743,7 @@ impl<'a> Engine<'a, '_, '_> {
         // proposals could be published, so they are cut as a cut walk's are.
         let first = node.is_some_and(|id| {
             self.work
-                .holds(!self.bodies.walked(id), Invariant::BodyOnce)
+                .holds(!self.bodies.walked(id) || revisit, Invariant::BodyOnce)
         });
         if !first {
             body.cut = true;
@@ -3693,9 +3781,12 @@ impl<'a> Engine<'a, '_, '_> {
                     u32::MAX as usize
                 };
                 let work = &self.work;
-                let finished = self.bodies.finish(id, start, body, limit, |during, bytes| {
-                    work.grow(Held::Bodies, during, bytes)
-                });
+                let hold = |during, bytes| work.grow(Held::Bodies, during, bytes);
+                let finished = if revisit {
+                    self.bodies.finish_again(id, start, body, limit, hold)
+                } else {
+                    self.bodies.finish(id, start, body, limit, hold)
+                };
                 self.work
                     .verdict(finished != bodies::Finish::Overflow, Invariant::ArenaIndex);
             }
@@ -3823,11 +3914,17 @@ impl<'a> Engine<'a, '_, '_> {
                 })) = self.r3.get(id)
                     && facts.mnemonic() == Mnemonic::Jmp
                     && facts.len() == 5
+                    && !(s3p2_probe!("m4-forward") && self.support.has_calls(id))
                     && let Some(target) = facts.near()
                 {
                     node.reason = Some(Reason::JumpThunkTarget { target });
                     node.rule = Some(Rule::R3);
                     node.accepted = false;
+                    // Publish and settle the R3 decision as every other
+                    // early return here does, so a later judgement reads it
+                    // from the journal rather than recomputing a stale node.
+                    self.judgement.local[id] = Some(node.clone());
+                    self.support.dirty[id] = false;
                     return;
                 }
                 if matches!(node.reason, Some(Reason::JumpThunkTarget { .. })) {
@@ -3944,6 +4041,9 @@ impl<'a> Engine<'a, '_, '_> {
     /// Three ordered passes: rooted support, implicit containment/SCC selection,
     /// then support recheck. Complete decisions are frozen on a local work cut.
     fn demote(&mut self) {
+        if s3p2_probe!("m9d") {
+            return;
+        }
         self.demotions = [0; 3];
         self.demoted_examples.clear();
         self.residue = 0;
@@ -3982,7 +4082,13 @@ impl<'a> Engine<'a, '_, '_> {
             return;
         }
         let mut live = std::mem::take(&mut self.views.live);
-        let relation_changes = self.views.relation_changes(&self.nodes);
+        let mut relation_changes = self.views.relation_changes(&self.nodes);
+        if self.relations.is_none() {
+            // A replacement discarded the complete geometry index. Rebuild
+            // all owners even when their accepted/call/table inputs are equal.
+            relation_changes.clear();
+            relation_changes.extend((&self.nodes).into_iter().map(|(&at, _)| at));
+        }
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::LiveTables, phase_clock);
         self.profile.part("views", &mut pc);
@@ -4130,11 +4236,15 @@ impl<'a> Engine<'a, '_, '_> {
         self.round_profile.finish(Phase::Before, phase_clock);
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
-        self.demotions[2] += self.support.apply(
-            &mut self.nodes,
-            &mut self.demoted_examples,
-            &mut self.stride,
-        );
+        self.demotions[2] += if s3p2_probe!("m9j") {
+            0
+        } else {
+            self.support.apply(
+                &mut self.nodes,
+                &mut self.demoted_examples,
+                &mut self.stride,
+            )
+        };
         self.refresh_owned_sources(2);
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Support2, clock);
@@ -4458,6 +4568,7 @@ fn discover_with_metadata(
         root_proposals: Vec::new(),
         roots_dirty: true,
         cxx_slots: BTreeMap::new(),
+        tail_scans: Cell::new([(u32::MAX, 0, 0); 4]),
         has_cf,
         first_sites: Vec::new(),
         source_inputs: Vec::new(),
@@ -4668,10 +4779,14 @@ fn discover_with_metadata(
             {
                 e.round_profile.walks += 1;
             }
-            e.walk(at, &boundaries);
+            e.walk_scheduled(at, &boundaries);
             let mut pc = e.profile.clock();
             e.views.body_added(&mut e.nodes, at);
             e.judgement.pending.push(at);
+            if s3p2_probe!("m7a") {
+                e.nodes.order();
+                let _ = e.judge();
+            }
             e.profile.part("w_store", &mut pc);
             if e.work.cut.get() {
                 break;
@@ -4740,6 +4855,13 @@ fn discover_with_metadata(
             let mut shadow = e.validation_enabled.then(|| e.fork(&mut shadow_budget));
             let clock = e.profile.clock();
             pending = e.judge();
+            // As the frozen lab does, every judgement re-examines the accepted
+            // owners' remembered stops, not only one that found a new slot: an
+            // owner refused when its stop's boundary was lost and accepted in a
+            // later round still owes its replay. With no slot, none is lost.
+            if !e.cxx_slots.is_empty() {
+                e.schedule_lost_tails(&mut pending);
+            }
             #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             {
                 e.validation_residue += e.residue;
@@ -4748,7 +4870,10 @@ fn discover_with_metadata(
             if let Some(reference) = shadow.as_mut() {
                 #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
                 let phase_clock = e.round_profile.clock();
-                let expected_next = reference.judge_full();
+                let mut expected_next = reference.judge_full();
+                if !reference.cxx_slots.is_empty() {
+                    reference.schedule_lost_tails(&mut expected_next);
+                }
                 validation::compare(&e, reference, &pending, &expected_next);
                 if !e.work.cut.get() && !reference.work.cut.get() {
                     reference.remember_reference_decisions();

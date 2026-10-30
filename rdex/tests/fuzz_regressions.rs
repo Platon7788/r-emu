@@ -294,6 +294,59 @@ fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
     eprintln!("pe_image: {regressions} regression(s) and {seeds} seed(s) replayed");
 }
 
+#[test]
+fn every_x86_discovery_finding_and_seed_holds_to_its_oracle() {
+    let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/x86_discovery");
+    for name in [
+        "self-referencing-jump-table",
+        "cyclic-enclosing-levels",
+        "scope-off-section",
+        "anchor-table-in-code",
+        "e8-stream-one-mib",
+        "call-to-self-chain",
+    ] {
+        assert!(home.join(name).is_file(), "missing hostile seed: {name}");
+    }
+    let (regressions, seeds) = replay("x86_discovery", |bytes| {
+        fuzz_oracles::x86_discovery::check(bytes).map(|c| format!("{c:?}"))
+    });
+    assert!(
+        seeds >= 10,
+        "x86 discovery must replay its source, late-slot chain and six hostile seeds"
+    );
+    let _serial = serial();
+    for seed in inputs_in(&home) {
+        let bytes = std::fs::read(&seed).unwrap();
+        let checked = fuzz_oracles::x86_discovery::check(&bytes).unwrap();
+        assert!(
+            !checked.skipped && checked.allowance > 0,
+            "seed did not reach PE32 discovery: {}",
+            seed.display()
+        );
+        eprintln!(
+            "x86_discovery seed {}: {} bytes, decoded {} of {}, peak {}, allocated {}, cpu {:?}",
+            seed.file_name().unwrap().to_string_lossy(),
+            bytes.len(),
+            checked.decoded,
+            checked.allowance,
+            checked.peak,
+            checked.allocated,
+            checked.cpu
+        );
+    }
+    eprintln!("x86_discovery: {regressions} regressions and {seeds} seeds");
+}
+
+#[test]
+fn x86_discovery_oracle_accepts_refused_and_relocation_free_inputs() {
+    let _serial = serial();
+    fuzz_oracles::x86_discovery::check(&[]).unwrap();
+    let mut fixture = fuzz_oracles::pe_fixture::Fixture::x86()
+        .section(fuzz_oracles::pe_fixture::Section::text(vec![0xc3]));
+    fixture.entry_point = 0x1000;
+    fuzz_oracles::x86_discovery::check(&fixture.build()).unwrap();
+}
+
 /// Task K3h: the `data_map` target's findings and seeds — the images the
 /// data map's own hostile and per-code tests lay
 /// (`data_map::tests::seeds`) — each through `fuzz_oracles::data_map`: the
@@ -1468,4 +1521,34 @@ fn a_delay_directory_of_many_descriptors_over_one_table_is_bounded_per_directory
         },
     )
     .unwrap_or_else(|finding| panic!("{finding}"));
+}
+
+/// A saved `x86_discovery` corpus (`RDEX_X86_DISCOVERY_CORPUS=<dir>`), every
+/// input through the oracle, with the largest allocation volume per input
+/// byte printed: the measurement the oracle's volume slope is set from.
+#[test]
+fn every_x86_discovery_corpus_input_holds_to_its_oracle() {
+    let Some(dir) = std::env::var_os("RDEX_X86_DISCOVERY_CORPUS") else {
+        return;
+    };
+    let _serial = serial();
+    let (mut inputs, mut reached, mut most) = (0usize, 0usize, 0usize);
+    let mut worst = (0f64, String::new());
+    for input in inputs_in(Path::new(&dir)) {
+        let bytes = std::fs::read(&input).unwrap();
+        let checked = fuzz_oracles::x86_discovery::check(&bytes)
+            .unwrap_or_else(|finding| panic!("{}: {finding}", input.display()));
+        inputs += 1;
+        reached += usize::from(!checked.skipped);
+        most = most.max(checked.allocated);
+        // Per byte over inputs of 4 KiB and more, where the base is not most of it.
+        let per_byte = checked.allocated as f64 / bytes.len().max(1) as f64;
+        if bytes.len() >= 4096 && per_byte > worst.0 {
+            worst = (per_byte, input.display().to_string());
+        }
+    }
+    eprintln!(
+        "x86_discovery corpus: {inputs} inputs, {reached} reached discovery, largest volume {most} bytes, largest {:.1} bytes per input byte at 4 KiB and more ({})",
+        worst.0, worst.1
+    );
 }

@@ -131,3 +131,10 @@ path = "fuzz_targets/crt_helpers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "x86_discovery"
+path = "fuzz_targets/x86_discovery.rs"
+test = false
+doc = false
+bench = false

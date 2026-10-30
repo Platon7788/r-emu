@@ -437,6 +437,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             root_proposals: self.root_proposals.clone(),
             roots_dirty: self.roots_dirty,
             cxx_slots: self.cxx_slots.clone(),
+            tail_scans: Cell::new([(u32::MAX, 0, 0); 4]),
             has_cf: self.has_cf,
             first_sites: self.first_sites.clone(),
             source_reference: self.source_reference.clone(),

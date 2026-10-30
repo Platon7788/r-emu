@@ -28,8 +28,9 @@ const FUZZ_DEFAULT_JOBS: u32 = 4;
 /// The per-input time limit, in seconds, past which libFuzzer names an
 /// input a `timeout-*` artifact, per target: 2 s for the readers that take
 /// microseconds to milliseconds an input in the fuzz build, 10 s for
-/// `pointer_tables` and `data_map` (task K3h) and `crt_helpers` (task R22
-/// S4), whose input is a whole image through every door. Task
+/// `pointer_tables` and `data_map` (task K3h), `crt_helpers` (task R22
+/// S4) and `x86_discovery` (task X86-RECALL), whose input is a whole image
+/// through every door. Task
 /// FUZZ fix round 1 (review M5) replaced one 20 s limit, which let a
 /// 0.2 ms `clr_metadata` input grow 100,000 times before anything named it;
 /// each oracle also holds its own CPU time to a bound linear in the input
@@ -47,10 +48,14 @@ fn fuzz_slow_unit(target: &str) -> u32 {
 }
 
 /// The targets whose input is a whole image through every door, each run
-/// a few dozen a second: `pointer_tables` and `data_map` (task K3h), and
-/// `crt_helpers` (task R22 S4, the certificates of every proposed body).
+/// a few dozen a second: `pointer_tables` and `data_map` (task K3h),
+/// `crt_helpers` (task R22 S4, the certificates of every proposed body) and
+/// `x86_discovery` (task X86-RECALL, PE32 discovery through the file door).
 fn is_whole_image_target(target: &str) -> bool {
-    matches!(target, "pointer_tables" | "data_map" | "crt_helpers")
+    matches!(
+        target,
+        "pointer_tables" | "data_map" | "crt_helpers" | "x86_discovery"
+    )
 }
 
 /// One `cargo xtask fuzz` run, parsed.
@@ -720,7 +725,8 @@ mod tests {
                 "pe_resources",
                 "frame_facts",
                 "mapped_sections",
-                "crt_helpers"
+                "crt_helpers",
+                "x86_discovery"
             ]
         );
         for target in &targets {
