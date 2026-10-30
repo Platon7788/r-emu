@@ -12,8 +12,8 @@
 //! | `CookieSlot` | both | the prologue reads the load config's `SecurityCookie` global, `xor`s it with the stack or frame pointer and stores it to slot S; an epilogue loads S, applies the same `xor`, then `call X` |
 //!
 //! The x86 **prologue window** is the 32 bytes from a function's entry (a
-//! start the function map holds: its functions and its candidates, which
-//! on x86 are the call targets), or the 32 bytes after a `push ebp; mov
+//! start the function map holds: its functions and the candidates its x86
+//! discovery did not refuse, [`opens_a_run`]), or the 32 bytes after a `push ebp; mov
 //! ebp, esp` pair or its `push ebp; lea ebp, [esp + d]` spelling (MSVC's
 //! `/O2` EH frame, measured on the S0c fixtures). The window from an entry
 //! takes in the constant-size `_alloca` right after `__SEH_prolog4`
@@ -39,8 +39,8 @@
 //! `SecurityCookie` (a forged load config moves both together).
 //!
 //! The code is read once, by a linear decode of each run between two
-//! starts (every executable section's first byte, every function and
-//! candidate start of the map), under [`MAX_CODE_SCAN_BYTES_PER_IMAGE`]; the
+//! starts (every executable section's first byte, every function start of
+//! the map and every candidate start that [`opens_a_run`]), under [`MAX_CODE_SCAN_BYTES_PER_IMAGE`]; the
 //! x64 prologues are read from `.pdata`.
 //!
 //! **The x86 prefilter (task R22 S4b, falsifier 3).** On x86 each run is
@@ -69,7 +69,7 @@ use object::pe;
 
 use super::AnchorShape;
 use crate::cancel::{Cancelled, Checkpoint, PER_DECODED_KIB};
-use crate::function_map::FunctionMap;
+use crate::function_map::{Candidate, CandidateReason, FunctionMap};
 use crate::limits::MAX_CODE_SCAN_BYTES_PER_IMAGE;
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::{
@@ -280,7 +280,12 @@ pub(super) fn scan(
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Scan, Cancelled> {
     let mut known: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
-    known.extend(map.candidates().iter().map(|c| c.start));
+    known.extend(
+        map.candidates()
+            .iter()
+            .filter(|c| opens_a_run(c, map.is_64_bit()))
+            .map(|c| c.start),
+    );
     scan_from(
         parsed,
         &known,
@@ -290,6 +295,43 @@ pub(super) fn scan(
         Sweep::Prefiltered,
         checkpoint,
     )
+}
+
+/// Whether a candidate start opens a run of the linear pass (`wide`: the
+/// map is a PE32+ image's).
+///
+/// On x64 every candidate does, as in FACTS 29: there is no x86 discovery,
+/// and `NotInGuardTable` is a relocated pointer left unproven. On x86 only
+/// a candidate the discovery did not judge does (FACTS 29's unproven call
+/// targets, and the targets of a discovery that was capped or did not
+/// run). A candidate it judged and refused names code it found not to be an
+/// entry (a scope funclet, an address inside another body, a continuation
+/// no Guard CF table names); opening a run there would split the function
+/// around it, and a cookie check's prologue from its epilogue (task
+/// X86-SUITE: the catch funclet and its continuation of MSVC's
+/// `crt_helpers.cpp` x86 `/O2` builds cost the blind pass both GS roles).
+/// The cost: a real entry the discovery refused opens no prologue window,
+/// and the linear decode does not resynchronise there; the L1 and L2
+/// oracles measured no loss.
+fn opens_a_run(candidate: &Candidate, wide: bool) -> bool {
+    if wide {
+        return true;
+    }
+    match candidate.reason {
+        CandidateReason::Unproven
+        | CandidateReason::NotJudged
+        | CandidateReason::NoRelocations
+        | CandidateReason::MachineNotI386 => true,
+        CandidateReason::InsideBody { .. }
+        | CandidateReason::ProposerDemoted { .. }
+        | CandidateReason::ScopeFunclet { .. }
+        | CandidateReason::JumpThunkTarget { .. }
+        | CandidateReason::ImportThunk { .. }
+        | CandidateReason::Overlap { .. }
+        | CandidateReason::BodyInconsistent { .. }
+        | CandidateReason::NotInGuardTable
+        | CandidateReason::Data => false,
+    }
 }
 
 /// Which runs the linear pass decodes.
@@ -304,8 +346,8 @@ enum Sweep {
     Prefiltered,
 }
 
-/// [`scan`] over the function starts `known` (the map's functions and
-/// candidates), the linear pass decoding at most `max_bytes`: the door the
+/// [`scan`] over the function starts `known` (the map's functions and the
+/// candidates that [`opens_a_run`]), the linear pass decoding at most `max_bytes`: the door the
 /// unit tests use.
 fn scan_from(
     parsed: &ParsedImage<'_>,

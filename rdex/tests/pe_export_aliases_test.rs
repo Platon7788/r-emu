@@ -158,13 +158,18 @@ fn a_lookup_by_an_alias_finds_the_slot() {
 fn notes_the_walk_takes() -> Vec<(String, String)> {
     let root = env!("CARGO_MANIFEST_DIR");
     let exports = std::fs::read_to_string(format!("{root}/src/pe_exports.rs")).unwrap();
-    let walk = exports
-        .split("pub(crate) fn walk_exports")
-        .nth(1)
-        .expect("the walk")
-        .split("\n}\n")
-        .next()
-        .unwrap();
+    // The walk is `walk_exports` and, since task X86-RECALL (`0b2530b3`), the
+    // body it delegates to, `walk_exports_mode`, which the count-only door
+    // shares: every function named `walk_exports*`, each to its end.
+    let walk: String = exports
+        .split("fn walk_exports")
+        .skip(1)
+        .map(|piece| piece.split("\n}\n").next().unwrap())
+        .collect();
+    assert!(
+        walk.contains("walk_exports_mode") && walk.contains("COUNT"),
+        "the walk and the body it delegates to"
+    );
     let notes = std::fs::read_to_string(format!("{root}/src/pe_load_note.rs")).unwrap();
     let mut found: Vec<(String, String)> = Vec::new();
     for piece in walk.split("LoadNote::").skip(1) {

@@ -3152,6 +3152,8 @@ const CHECKPOINT_SOURCES: &[&str] = &[
     "src/function_map/x86/nodes.rs",
     "src/function_map/x86/r4.rs",
     "src/function_map/x86/relations.rs",
+    // Task X86-SUITE: the owned-source walks tick since `6821451e`.
+    "src/function_map/x86/sources.rs",
     "src/function_map/x86/support.rs",
     "src/function_map/x86/validation.rs",
     "src/function_map/x86/views.rs",

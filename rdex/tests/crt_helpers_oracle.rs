@@ -2961,8 +2961,8 @@ const BLIND_HANDLER_SHAPE_GAPS: &[(Leg, &str)] = &[
 /// body answered on the blind pass is red, and so is a pin no body needs.
 /// Every anchor these probes have is a constant-size `_alloca` in the
 /// middle of a function (after a join, or more than 32 bytes into a
-/// `__SEH_prolog4` frame), or in a function the map holds no start for
-/// (SysWOW64 ntdll `0x10bef7`, after `int3` padding): the old window
+/// `__SEH_prolog4` frame), or (until task X86-SUITE) in a function the map
+/// held no start for (SysWOW64 ntdll `0x10bef7`, after `int3` padding): the old window
 /// opened after every `jmp`, `ret`, `int3` and `nop`, which the review
 /// judged a hole. The named pass answers them by name.
 ///
@@ -2971,21 +2971,20 @@ const BLIND_HANDLER_SHAPE_GAPS: &[(Leg, &str)] = &[
 /// pin judges nothing and is listed instead (the body excused when not
 /// answered, a note when answered, and an unused pin a note), so a Windows
 /// update alone is not red.
+///
+/// Task X86-SUITE (2026-10-30): SysWOW64 ntdll's pin is gone. X86-RECALL's
+/// discovery makes `0x10bef7` a start (a direct call's target, the PDB's
+/// `_EtwpCheckForEnoughStackSpace@4`), so the `_alloca` there is in an
+/// entry window and anchors `__alloca_probe_16` at `0x7ce00`, which the
+/// blind pass now answers and observes: a new `answered` row, 1, 1, in
+/// `crt_helpers_l1.recorded` by `RDEX_CRT_HELPERS_BLESS=1`.
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
-const BLIND_ANCHOR_WINDOW_GAPS: &[WindowGap] = &[
-    WindowGap {
-        leg: Leg::L1,
-        label: "SysWOW64\\ntdll.dll",
-        key: "AB913EB299DA20C88774FA999509732A1",
-        role: Role::AllocaProbe16,
-    },
-    WindowGap {
-        leg: Leg::L1,
-        label: "SysWOW64\\combase.dll",
-        key: "2C29122008AF470ACB01C6575DE3623D1",
-        role: Role::AllocaProbe16,
-    },
-];
+const BLIND_ANCHOR_WINDOW_GAPS: &[WindowGap] = &[WindowGap {
+    leg: Leg::L1,
+    label: "SysWOW64\\combase.dll",
+    key: "2C29122008AF470ACB01C6575DE3623D1",
+    role: Role::AllocaProbe16,
+}];
 
 /// One [`BLIND_ANCHOR_WINDOW_GAPS`] pin.
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]

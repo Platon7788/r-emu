@@ -1227,3 +1227,51 @@ fn the_prefilter_is_used_only_where_its_bytes_are_the_decoders() {
     }
     assert!(SiteFilter::for_x86(false, Some(0x1_0000)).is_some());
 }
+
+/// Task X86-SUITE: a candidate x86 discovery judged and refused (a scope
+/// funclet, an address inside another body, a continuation no Guard CF
+/// table names, ...) opens no run, so it cannot split a cookie check's
+/// prologue from its epilogue; a candidate it did not judge (FACTS 29's
+/// unproven call targets, a capped or a skipped discovery) still does. On
+/// MSVC 14.44, 14.51 and 14.52's `crt_helpers.cpp` x86 `/O2` builds a catch
+/// funclet and its continuation split both GS frames, and the blind pass
+/// lost `__security_check_cookie` and `__report_gsfailure` there. On x64
+/// every candidate opens a run, as before.
+#[test]
+fn a_candidate_discovery_refused_opens_no_run_and_an_unjudged_one_does() {
+    use crate::function_map::CandidateReason as R;
+    let opens_on = |reason, wide| {
+        opens_a_run(
+            &Candidate {
+                start: 0x1000,
+                evidence: Vec::new(),
+                reason,
+            },
+            wide,
+        )
+    };
+    let opens = |reason| opens_on(reason, false);
+    for reason in [
+        R::Unproven,
+        R::NotJudged,
+        R::NoRelocations,
+        R::MachineNotI386,
+    ] {
+        assert!(opens(reason), "{reason:?}");
+    }
+    for reason in [
+        R::InsideBody { owner: 1 },
+        R::ProposerDemoted { proposer: 1 },
+        R::ScopeFunclet { owner: 1 },
+        R::JumpThunkTarget { target: 1 },
+        R::ImportThunk { iat_rva: 1 },
+        R::Overlap { instruction: 1 },
+        R::BodyInconsistent { at: 1 },
+        R::NotInGuardTable,
+        R::Data,
+    ] {
+        assert!(!opens(reason), "{reason:?}");
+        // x64 has no x86 discovery: every candidate is FACTS 29's.
+        assert!(opens_on(reason, true), "x64 {reason:?}");
+    }
+}

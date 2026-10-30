@@ -12,6 +12,7 @@ use super::*;
     reason = "The frozen S3 lab and its tests, included unchanged as the decision oracle; the instrumented copy (`oracle`) loads the same lab modules"
 )]
 #[cfg(not(feature = "serde"))]
+#[rustfmt::skip]
 mod frozen_s3;
 
 fn generated(mut case: impl FnMut(u32) -> (Fixture, bool)) {

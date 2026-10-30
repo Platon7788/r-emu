@@ -1,4 +1,7 @@
 //! S3 trace driver for a target and its first proposer.
+// The frozen laboratory plus its instrumentation patch, kept in the frozen
+// file's layout (rustfmt would move the patch's markers), as funcpeval.rs does.
+#[rustfmt::skip]
 #[path = "funcpeval/x86_recall_s3.rs"]
 #[allow(dead_code)]
 mod x86_recall_s3;
