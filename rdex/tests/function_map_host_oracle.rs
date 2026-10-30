@@ -59,7 +59,9 @@
 //! strict variable since task HOS: `X86_MIN_COMPARED`) measures coverage
 //! only: a PE32 image has no `.pdata`, and the leg asserts that **every**
 //! extent is `None` — Step 3's "absent, never guessed" pinned on a real
-//! 32-bit sample.
+//! 32-bit sample. Since X86-FINALLY it also judges x86 discovery's starts
+//! (decision 2a-2c): `X86_START_PR_FLOORS`, `X86_MATH_LABEL_CAPS` and
+//! `X86_DISCOVERY_FALSE_START_CAP`, with FACTS 29's map printed beside.
 //!
 //! The data-symbol leg (Step 5c) holds every `??_7` vtable the map names to
 //! the PDB's public of the same name at the same address.
@@ -262,45 +264,75 @@ const X86_COVERAGE_RATCHETS: &[(&str, usize)] = &[
     ("user32.dll", 282),
 ];
 
-/// Wave 6 task 11b: the x86 candidate tier's ratchet, per module where the
-/// store has the PDB — `(module, floor on candidates the PDB calls
-/// functions, cap on candidates it does not)`. A candidate is never a start;
-/// these hold the tier's precision where it was measured, and a change to
-/// the descent that makes it worse goes red. Task HOS added the other five
-/// SysWOW64 modules at their first measurement on the gate's store; the
-/// precision they print is 97.5% (kernelbase), 93.9% (kernel32), 99.8%
-/// (combase), 65.4% (ucrtbase) and 97.8% (user32).
+/// The x86 candidate tier's ratchet, per SysWOW64 module where the store
+/// has the PDB: `(module, cap on candidates the PDB calls functions, cap on
+/// candidates it does not)`. A candidate is never a start.
 ///
-/// ucrtbase's 493 false candidates — a **one-off look, 2026-09-24, not a
-/// gated measurement**. Method: a temporary print in this leg (not kept)
-/// placed each false candidate against the PDB's functions (inside one's
-/// extent, after one with no end, or neither) with its first eight bytes;
-/// the shapes were tallied by hand, one was read in context, and the file
-/// was searched for each address as a little-endian pointer. What it
-/// found: 487 lie **inside** a PDB function and are the
-/// normal-path `call` MSVC x86 makes into a `__finally` block of that same
-/// function — the termination handler run as a local subroutine. 390 of
-/// them are the eight bytes `mov cl, bl; call <unlock>; ret`, 375 of those
-/// in the CRT's `__crt_seh_guarded_call` and `wrapped_invoke` lock guards;
-/// the block's own entry, where it reloads its locals from the frame, is a
-/// few bytes earlier, which is why the call target is named by no table
-/// (checked: 9 of the 493 addresses appear anywhere in the file as a
-/// pointer).
-/// The other 6 follow a PDB function with no end (`__rtfortnhinf` 3,
-/// `__rtforexpinf`, `__fFATN2`, `__ctrandisp2`: the x87 math helpers), so
-/// the reference cannot place them. A code-shape rule could drop the
-/// first class; none is written, and the cap holds it where it is.
+/// **Re-blessed by X86-FINALLY-PORT (2026-10-30), with a new meaning.**
+/// Wave 6 task 11b set `(module, floor on true candidates, cap on false
+/// ones)` when a candidate was a call target waiting for proof: more true
+/// candidates was more recall within reach. Since X86-RECALL the decision
+/// rules promote such a target to a start, and a candidate is a refusal
+/// record (`InsideBody`, `ScopeFunclet`, `JumpThunkTarget`, ...). A true
+/// candidate is now a PDB function the rules refused, recall lost, so both
+/// numbers are caps: refusals of real functions must not grow, and nor may
+/// the refusals a consumer is handed. The values are the port's, which
+/// equals the laboratory revision's fin-tail on these images; the old
+/// floors (774, 1501, 367, 3321, 931, 722) and caps (72, 39, 24, 8, 493,
+/// 16) described the superseded tier.
 ///
-/// measured: SysWOW64 ntdll.dll on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
-/// measured: the other five on 2026-09-24 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle -- --nocapture (ntdll unchanged, 774 and 72)
+/// measured: 2026-10-30 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle the_x86_map -- --nocapture (X86-FINALLY-PORT)
 #[allow(dead_code)]
 const X86_CANDIDATE_RATCHETS: &[(&str, usize, usize)] = &[
-    ("ntdll.dll", 774, 72),
-    ("kernelbase.dll", 1501, 39),
-    ("kernel32.dll", 367, 24),
-    ("combase.dll", 3321, 8),
-    ("ucrtbase.dll", 931, 493),
-    ("user32.dll", 722, 16),
+    ("ntdll.dll", 2, 1554),
+    ("kernelbase.dll", 37, 3948),
+    ("kernel32.dll", 38, 281),
+    ("combase.dll", 86, 4835),
+    ("ucrtbase.dll", 5, 1564),
+    ("user32.dll", 11, 561),
+];
+
+/// X86-FINALLY decision 2b: per SysWOW64 image, the cap on x86 discovery's
+/// starts in the named class "x87/SSE2 math dispatch internal label reached
+/// by call" (`oracle::math_label`: inside a PDB function of the family
+/// `_CI*`, `*_default`, `*_pentium4`, `__ctrandisp*`, or after one with no
+/// stated end; or a shared body they enter, every call of it from the family
+/// or the `__fF*` x87 helpers: ucrtbase's three after `__rtfortnhinf`). A call
+/// into the shared body after such a dispatch call is
+/// taken for a function because nothing yet says the call returns there
+/// (follow-up X86-MATH-LABELS, after X86-NORETURN-BEHAVIOUR). The caps are
+/// the counts at the ruling and may only go down; an image not listed has 0.
+///
+/// measured: ntdll 7, ucrtbase 23 on 2026-10-30 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle the_x86_map -- --nocapture (X86-FINALLY-PORT; the laboratory revision's fin-tail gives the same)
+#[allow(dead_code)]
+const X86_MATH_LABEL_CAPS: &[(&str, usize)] = &[("ntdll.dll", 7), ("ucrtbase.dll", 23)];
+
+/// X86-FINALLY decision 2b: every other x86 discovery start that is no
+/// function of decision 2a's reference (`oracle::x86_reference`).
+#[allow(dead_code)]
+const X86_DISCOVERY_FALSE_START_CAP: usize = 0;
+
+/// X86-FINALLY decision 2c: per SysWOW64 image, `(module, precision floor,
+/// recall floor)` at start, in parts per million (rounded down). Precision
+/// counts a start true when decision 2a's reference holds it (a PDB
+/// function, or a PDB public at the exact start, flagged or not); recall is
+/// of the PDB functions. Both maps are measured alike, and the leg prints
+/// FACTS 29's map (no x86 discovery) beside this one. The floors are the
+/// port's values, which equal the laboratory revision's fin-tail. Precision
+/// is below FACTS 29's on two images, by the math labels of
+/// [`X86_MATH_LABEL_CAPS`] (declared in CLAIMS): ntdll 998,393 against
+/// 1,000,000, ucrtbase 990,353 against 991,412. Recall rose on every image
+/// (ntdll 512,837 to 986,821; user32 282,174 to 560,606).
+///
+/// measured: 2026-10-30 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle the_x86_map -- --nocapture (X86-FINALLY-PORT)
+#[allow(dead_code)]
+const X86_START_PR_FLOORS: &[(&str, u64, u64)] = &[
+    ("ntdll.dll", 998_393, 986_821),
+    ("kernelbase.dll", 1_000_000, 952_302),
+    ("kernel32.dll", 1_000_000, 967_765),
+    ("combase.dll", 999_321, 975_956),
+    ("ucrtbase.dll", 990_353, 957_831),
+    ("user32.dll", 1_000_000, 560_606),
 ];
 
 /// `??_7` vtables held to the PDB's public of the same name at the same
@@ -1013,6 +1045,9 @@ mod oracle {
         pub name_classes: BTreeMap<&'static str, (usize, Vec<String>)>,
         pub false_starts: BTreeMap<&'static str, (usize, Vec<String>)>,
         pub unexplained: Vec<String>,
+        /// The start of each [`unexplained`](Self::unexplained) entry, in
+        /// its order (X86-FINALLY: the x86 leg judges discovery's own).
+        pub unexplained_at: Vec<u32>,
         pub map_functions: usize,
         pub with_extent: usize,
         /// Every alias the map keeps (fix round 2).
@@ -1025,6 +1060,9 @@ mod oracle {
         pub discovered_true: BTreeMap<&'static str, usize>,
         /// The same, that the PDB does not call functions.
         pub discovered_false: BTreeMap<&'static str, Vec<String>>,
+        /// The start of each [`discovered_false`](Self::discovered_false)
+        /// entry, per source, in its order.
+        pub discovered_false_at: BTreeMap<&'static str, Vec<u32>>,
         /// The same, in code a full PDB cannot judge ([`Pdb::cannot_judge`]).
         pub discovered_unjudged: BTreeMap<&'static str, usize>,
         /// PDB functions a relocated pointer outside code names (read here
@@ -1176,6 +1214,10 @@ mod oracle {
                     "{label} {:#x} ({:?})",
                     function.start, function.evidence
                 ));
+                m.discovered_false_at
+                    .entry(source)
+                    .or_default()
+                    .push(function.start);
             }
         }
         // Every PDB function a DIR64 pointer outside code names — read here
@@ -1529,7 +1571,10 @@ mod oracle {
             };
             match class {
                 Some(class) => tally(&mut m.false_starts, class, example),
-                None => m.unexplained.push(example),
+                None => {
+                    m.unexplained.push(example);
+                    m.unexplained_at.push(start);
+                }
             }
         }
         m
@@ -1799,6 +1844,254 @@ mod oracle {
         for e in m.relocated_missed.iter().take(10) {
             eprintln!("  RELOCATED MISSED {e}");
         }
+    }
+
+    /// X86-FINALLY decision 2a: the reference the x86 leg measures both
+    /// maps against. A PDB function (a procedure, or a public flagged code
+    /// or function), and also a PDB public at the exact start that carries
+    /// no flag: kernelbase's `__ResourceCallEnum{Lang,Name,Type}Routine@N`
+    /// are real stdcall assembly functions whose publics are unflagged, and
+    /// ntdll's `_LdrxCallInitRoutine@16`, `__ffexpm1` and `__rtpiby2` too.
+    pub(super) fn x86_reference(pdb: &Pdb, image: &PeImage) -> BTreeSet<u32> {
+        let mut out: BTreeSet<u32> = pdb.functions(image).into_keys().collect();
+        out.extend(
+            pdb.publics
+                .keys()
+                .copied()
+                .filter(|&rva| image.is_code_rva(rva)),
+        );
+        out
+    }
+
+    /// Decision 2b's family: the x87/SSE2 math dispatch helpers of the CRT
+    /// (`_CI*`, `*_default`, `*_pentium4`, `__ctrandisp*`), by their PDB
+    /// names, with the x86 C decoration's leading underscore or not.
+    fn math_family(name: &str) -> bool {
+        name.starts_with("_CI")
+            || name.starts_with("__CI")
+            || name.ends_with("_default")
+            || name.ends_with("_pentium4")
+            || name.starts_with("__ctrandisp")
+            || name.starts_with("_ctrandisp")
+    }
+
+    /// The x87 transcendental helpers the dispatch family enters (`__fF*`:
+    /// ntdll's `__fFATN2`, ucrtbase's `__fFSINH`, `__fFTANH`). Read only for
+    /// the shared bodies of decision 2b ("and the shared bodies they
+    /// enter"): a label every call of which comes from one of them.
+    fn math_helper(name: &str) -> bool {
+        name.starts_with("__fF")
+    }
+
+    /// Decision 2b's named class, "an x87/SSE2 math dispatch internal label
+    /// reached by call": the PDB function `rva` lies inside, or follows
+    /// with no stated end, is of [`math_family`]. The label is that
+    /// function's name and the offset, for the print.
+    pub(super) fn math_label(
+        pdb: &Pdb,
+        functions: &BTreeMap<u32, Option<u32>>,
+        rva: u32,
+    ) -> Option<String> {
+        let (&start, &end) = functions.range(..rva).next_back()?;
+        if end.is_some_and(|end| rva >= end) {
+            return None;
+        }
+        pdb.names_at(start)
+            .into_iter()
+            .find(|name| math_family(name))
+            .map(|name| format!("{name}+{:#x}", rva - start))
+    }
+
+    /// Whether only x86 discovery's sources stand behind `function`: a call
+    /// target, a relocated pointer, a code immediate or a jump thunk's
+    /// target, no table.
+    fn discovered_only(function: &rdex::function_map::Function) -> bool {
+        function.evidence.iter().all(|e| {
+            matches!(
+                e,
+                Evidence::DirectCall { .. }
+                    | Evidence::RelocatedPointer { .. }
+                    | Evidence::CodeImmediate { .. }
+                    | Evidence::JumpThunkTarget { .. }
+            )
+        })
+    }
+
+    /// Precision and recall at start, in parts per million, rounded down,
+    /// with the counts behind them: a start is true when `reference`
+    /// (decision 2a) holds it, and recall is of the PDB `functions` (an
+    /// unflagged public counts when a map starts there, and is not a
+    /// function a map must find). `(precision, recall, true starts,
+    /// starts, functions found, functions)`.
+    fn start_pr(
+        starts: &BTreeSet<u32>,
+        reference: &BTreeSet<u32>,
+        functions: &BTreeMap<u32, Option<u32>>,
+    ) -> (u64, u64, usize, usize, usize, usize) {
+        let tp = starts.intersection(reference).count();
+        let found = starts.iter().filter(|s| functions.contains_key(s)).count();
+        (
+            1_000_000 * tp as u64 / starts.len().max(1) as u64,
+            1_000_000 * found as u64 / functions.len().max(1) as u64,
+            tp,
+            starts.len(),
+            found,
+            functions.len(),
+        )
+    }
+
+    /// X86-FINALLY decision 2a-2c on one SysWOW64 image, `map` beside `main`
+    /// (the same build without x86 discovery: FACTS 29's map). Discovery's
+    /// starts that are no PDB function are judged here and taken out of
+    /// `m`'s unexplained and discovered-false lists: those decision 2a counts
+    /// as functions pass, the math labels count against the image's
+    /// [`X86_MATH_LABEL_CAPS`], any other against
+    /// [`X86_DISCOVERY_FALSE_START_CAP`]. Then the per-image precision and
+    /// recall floors of [`X86_START_PR_FLOORS`]. A start with a table's
+    /// evidence keeps the table classes of [`measure`].
+    pub(super) fn x86_discovery_red(
+        label: &str,
+        image: &PeImage,
+        map: &FunctionMap,
+        main: &FunctionMap,
+        pdb: &Pdb,
+        m: &mut Measure,
+    ) -> Vec<String> {
+        let mut red = Vec::new();
+        let reference = x86_reference(pdb, image);
+        let functions = pdb.functions(image);
+        let mut judged: BTreeSet<u32> = BTreeSet::new();
+        let mut math: Vec<String> = Vec::new();
+        let mut other: Vec<String> = Vec::new();
+        for function in map.functions().iter().filter(|f| discovered_only(f)) {
+            if functions.contains_key(&function.start) {
+                continue;
+            }
+            judged.insert(function.start);
+            if reference.contains(&function.start) {
+                continue;
+            }
+            let example = format!(
+                "{label} {:#x} {:?}",
+                function.start,
+                function
+                    .evidence
+                    .iter()
+                    .map(|e| format!("{e:?}"))
+                    .collect::<Vec<_>>()
+            );
+            // The class also holds the shared bodies the family enters: a
+            // label whose recorded calls all come from a family function or
+            // from one of the x87 helpers the family dispatches to
+            // ([`math_helper`]: ucrtbase's `__fFSINH` and `__fFTANH` call
+            // three labels in the shared body after `__rtfortnhinf`). The map
+            // records the first call site per source, so this reads that site;
+            // a label also called from elsewhere is classed by its first call.
+            let entered = || -> Option<String> {
+                let mut from = None;
+                for e in &function.evidence {
+                    let Evidence::DirectCall { site } = e else {
+                        return None;
+                    };
+                    let (&caller, &end) = functions.range(..=*site).next_back()?;
+                    if end.is_some_and(|end| *site >= end) {
+                        return None;
+                    }
+                    from = Some(
+                        pdb.names_at(caller)
+                            .into_iter()
+                            .find(|name| math_family(name) || math_helper(name))?
+                            .to_string(),
+                    );
+                }
+                from.map(|caller| format!("a shared body entered from {caller}"))
+            };
+            match math_label(pdb, &functions, function.start).or_else(entered) {
+                Some(name) => math.push(format!("{example} in {name}")),
+                None => {
+                    let place = |at: u32| {
+                        functions
+                            .range(..=at)
+                            .next_back()
+                            .map(|(&s, &e)| (s, e, pdb.names_at(s)))
+                    };
+                    let callers: Vec<_> = function
+                        .evidence
+                        .iter()
+                        .filter_map(|e| match e {
+                            Evidence::DirectCall { site } => Some((*site, place(*site))),
+                            _ => None,
+                        })
+                        .collect();
+                    other.push(format!(
+                        "{example} after {:?}, called from {callers:?}",
+                        place(function.start)
+                    ));
+                }
+            }
+        }
+        // What this judgement holds leaves the table classes' lists.
+        let mut keep = m.unexplained_at.iter().map(|at| !judged.contains(at));
+        m.unexplained.retain(|_| keep.next().unwrap_or(true));
+        m.unexplained_at.retain(|at| !judged.contains(at));
+        for (source, list) in &mut m.discovered_false {
+            if let Some(at) = m.discovered_false_at.get_mut(source) {
+                let mut keep = at.iter().map(|at| !judged.contains(at));
+                list.retain(|_| keep.next().unwrap_or(true));
+                at.retain(|at| !judged.contains(at));
+            }
+        }
+        m.discovered_false.retain(|_, list| !list.is_empty());
+        let math_cap = X86_MATH_LABEL_CAPS
+            .iter()
+            .find(|(module, _)| *module == label)
+            .map_or(0, |(_, cap)| *cap);
+        eprintln!(
+            "wow64 {label}: x86 discovery starts no PDB function names: {} decision 2a counts as functions, {} x87/SSE2 math dispatch label(s) (cap {math_cap}), {} other (cap {X86_DISCOVERY_FALSE_START_CAP})",
+            judged.len() - math.len() - other.len(),
+            math.len(),
+            other.len()
+        );
+        for line in math.iter().chain(&other) {
+            eprintln!("  {line}");
+        }
+        if math.len() > math_cap {
+            red.push(format!(
+                "wow64 {label}: {} x87/SSE2 math dispatch labels are starts, above X86_MATH_LABEL_CAPS {math_cap}: {math:?}",
+                math.len()
+            ));
+        }
+        if other.len() > X86_DISCOVERY_FALSE_START_CAP {
+            red.push(format!(
+                "wow64 {label}: {} x86 discovery starts are neither a function of decision 2a's reference nor a math label (X86_DISCOVERY_FALSE_START_CAP {X86_DISCOVERY_FALSE_START_CAP}): {:?}",
+                other.len(),
+                &other[..other.len().min(8)]
+            ));
+        }
+        let starts: BTreeSet<u32> = map.functions().iter().map(|f| f.start).collect();
+        let main_starts: BTreeSet<u32> = main.functions().iter().map(|f| f.start).collect();
+        let (p, r, tp, n, found, all) = start_pr(&starts, &reference, &functions);
+        let (main_p, main_r, main_tp, main_n, main_found, _) =
+            start_pr(&main_starts, &reference, &functions);
+        eprintln!(
+            "wow64 {label}: at start against decision 2a: this map P {p} R {r} per million ({tp} of {n} starts true, {found} of {all} PDB functions); FACTS 29's map without x86 discovery P {main_p} R {main_r} ({main_tp} of {main_n}, {main_found} of {all})"
+        );
+        match X86_START_PR_FLOORS
+            .iter()
+            .find(|(module, _, _)| *module == label)
+        {
+            Some(&(_, p_floor, r_floor)) => {
+                if p < p_floor || r < r_floor {
+                    red.push(format!(
+                        "wow64 {label}: precision {p} and recall {r} per million at start, below the floors {p_floor} and {r_floor} (X86_START_PR_FLOORS; FACTS 29's map: {main_p} and {main_r})"
+                    ));
+                }
+            }
+            None => red.push(format!(
+                "wow64 {label}: no X86_START_PR_FLOORS row (precision {p}, recall {r} per million)"
+            )),
+        }
+        red
     }
 
     /// The discovery caps, over a measurement: no start only discovery
@@ -2190,15 +2483,11 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
             "{path}: a PE32 image has no .pdata, and the map states an extent for {:?}",
             map.functions().iter().find(|f| f.extent.is_some())
         );
-        // Wave 6 task 11b: the descent's call targets are candidates, never
-        // starts — no function carries a call as its evidence on x86.
-        assert!(
-            map.functions().iter().all(|f| !f
-                .evidence
-                .iter()
-                .any(|e| matches!(e, rdex::function_map::Evidence::DirectCall { .. }))),
-            "{path}: an x86 call target became a start"
-        );
+        // Wave 6 task 11b pinned "no x86 start carries a call as its
+        // evidence". X86-RECALL superseded it (a call target the decision
+        // rules accept is a start, `Evidence::DirectCall`), and X86-FINALLY
+        // replaces it with what the PDB says of each such start: decision
+        // 2a-2c, held below by `x86_discovery_red`.
         let pdb_path = match store_pdb(&image) {
             Ok(pdb) => pdb,
             Err(why) => {
@@ -2221,7 +2510,16 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
         };
         let pdb = read_pdb(&pdb_path);
         let label = path.rsplit('\\').next().unwrap_or(path);
-        let m = measure(&format!("wow64 {label}"), &image, &map, &pdb);
+        let mut m = measure(&format!("wow64 {label}"), &image, &map, &pdb);
+        // X86-FINALLY: discovery's own starts are judged by decision 2a-2c
+        // (per-image precision and recall, the math-label class and its cap,
+        // every other false start capped at 0), not by the table classes.
+        let main = rdex::function_map::FunctionMap::of_with_type_recovery_with(
+            &image,
+            &rdex::function_map::FunctionMapOptions::new().without_x86_discovery(),
+        )
+        .expect("an uncancelled build");
+        candidate_red.extend(x86_discovery_red(label, &image, &map, &main, &pdb, &mut m));
         // The candidate tier's precision against the PDB.
         let reference = pdb.functions(&image);
         let (true_candidates, false_candidates) = map
@@ -2229,7 +2527,7 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
             .iter()
             .partition::<Vec<_>, _>(|c| reference.contains_key(&c.start));
         eprintln!(
-            "wow64 {label}: {} unproven call-target candidates: {} PDB functions, {} not ({:.1}% precision); they would raise the start coverage from {} to {} of {}",
+            "wow64 {label}: {} candidates (refusal records since X86-RECALL): {} PDB functions, {} not ({:.1}% are functions); were the functions starts, the start coverage would rise from {} to {} of {}",
             map.candidates().len(),
             true_candidates.len(),
             false_candidates.len(),
@@ -2241,10 +2539,12 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
         for c in false_candidates.iter().take(8) {
             eprintln!("  false candidate {:#x} {:?}", c.start, c.evidence);
         }
-        if let Some((_, floor, cap)) = X86_CANDIDATE_RATCHETS.iter().find(|(m, _, _)| *m == label) {
-            if true_candidates.len() < *floor {
+        if let Some((_, true_cap, cap)) =
+            X86_CANDIDATE_RATCHETS.iter().find(|(m, _, _)| *m == label)
+        {
+            if true_candidates.len() > *true_cap {
                 candidate_red.push(format!(
-                    "wow64 {label}: {} true candidates, below the floor {floor}",
+                    "wow64 {label}: {} candidates the PDB calls functions (refusals of real functions), above the cap {true_cap}",
                     true_candidates.len()
                 ));
             }

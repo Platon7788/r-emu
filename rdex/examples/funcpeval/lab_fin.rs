@@ -110,3 +110,28 @@ pub(super) fn measure(
     file.flush()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    /// X86-FINALLY-PORT: the revision is the decision oracle and frozen from
+    /// here on (as `x86_recall.rs` is), at the text c6971d02 committed: the
+    /// SHA-256 of its text with CRLF read as LF.
+    #[test]
+    fn the_decision_revision_is_byte_identical() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/funcpeval/x86_recall_fin.rs");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            .replace("\r\n", "\n");
+        let digest: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            digest, "1de22cab7501caac068dd4277b3f24719d03c613fbb55e99629f6cce3efec0e5",
+            "x86_recall_fin.rs moved"
+        );
+    }
+}

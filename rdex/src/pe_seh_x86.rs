@@ -56,6 +56,10 @@ pub(crate) struct ScopeRead {
     pub refused: bool,
     pub cut: bool,
     pub failure: Option<&'static str>,
+    /// Whether the section the records were read from is executable;
+    /// `None` when no record was read (no section admits the table, or
+    /// its header does not fit).
+    pub executable: Option<bool>,
 }
 
 /// EH4 has a sixteen-byte cookie header followed by twelve-byte records.
@@ -69,16 +73,20 @@ pub(crate) fn eh4(
     checkpoint: &Checkpoint<'_>,
 ) -> ScopeRead {
     let mut out = ScopeRead::default();
-    // Review P6: as the frozen discovery reads EH4 records, the section must
-    // be neither executable nor writable; IMAGE_SCN_MEM_READ is not required.
-    // (A C++ FuncInfo does require it, as the frozen C++ reader does.)
+    // Review P6: as the decision laboratory reads EH4 records, the section
+    // must not be writable; IMAGE_SCN_MEM_READ is not required. (A C++
+    // FuncInfo does require it, and a non-executable section, as the frozen
+    // C++ reader does.) X86-FINALLY: an executable section is admitted, as
+    // the laboratory revision's fin-tail admits it, because Windows system
+    // DLLs keep their scope tables in `.text` (characteristics `0x60000020`
+    // on SysWOW64 ntdll, kernelbase, combase, ucrtbase and user32).
     let Some(section) = image
         .sections()
         .iter()
-        .find(|s| s.rva <= table && table < s.end_rva() && s.characteristics & 0xa000_0000 == 0)
+        .find(|s| s.rva <= table && table < s.end_rva() && s.characteristics & 0x8000_0000 == 0)
     else {
         out.refused = true;
-        out.failure = Some("table is outside a non-executable, non-writable section");
+        out.failure = Some("table is outside a non-writable section");
         return out;
     };
     if table
@@ -90,6 +98,7 @@ pub(crate) fn eh4(
         out.failure = Some("sixteen-byte EH4 header is outside readable section bytes");
         return out;
     }
+    out.executable = Some(section.characteristics & 0x2000_0000 != 0);
     let mut stride = checkpoint.stride(cancel::PER_READ);
     for n in 0..MAX_X86_SCOPE_RECORDS {
         if stride.tick() || *visits >= MAX_SCOPE_RECORDS_PER_IMAGE {

@@ -1,4 +1,5 @@
-//! Full discovery recomputed by the frozen S3 ehu engine, never by the
+//! Full discovery recomputed by the decision laboratory (X86-FINALLY: the
+//! revision `x86_recall_fin.rs`, variant `fin-tail`), never by the
 //! production proposal, support, memo or containment implementation.
 use super::*;
 use crate::function_map::x86::oracle;
@@ -62,8 +63,8 @@ impl Shadow {
         };
         let mut variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "R-inh-sb-ehu")
-            .expect("frozen S3 ehu");
+            .find(|v| v.name == "fin-tail")
+            .expect("the decision laboratory's fin-tail");
         variant.bytes = Some(budget.left);
         variant.cxx_scope_start = scope;
         variant.reverse = reverse;

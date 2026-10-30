@@ -772,13 +772,19 @@ const fn phase_bytes(phases: &[(&str, u64)]) -> u64 {
 /// block, and its largest phase's.
 const NODE_BYTES: u64 = NODE_KEPT + NODE_GROWTH + phase_bytes(&NODE_PHASES);
 
+/// One path on a walk's stack: where it resumes; whether it is tail-owned,
+/// weak (after a call), after a call, and strong at its entry; and
+/// (X86-FINALLY) whether it was reached from an anchored SEH scope funclet,
+/// on which a five-byte jump is not a tail call. The last flag is never part
+/// of the visit state, as in the laboratory revision.
+type PendingPath = (u32, bool, bool, bool, bool, bool);
+
 /// What the walk stack, of `pending` entries' capacity, and the geometry
 /// buffer, of `geometry` rows', hold (`Held::Walk`).
 fn walk_bytes(pending: usize, geometry: usize) -> u64 {
     use std::mem::size_of;
     let buffers = u64::from(pending != 0) + u64::from(geometry != 0);
-    (pending * size_of::<(u32, bool, bool, bool, bool)>() + geometry * size_of::<(u32, u8)>())
-        as u64
+    (pending * size_of::<PendingPath>() + geometry * size_of::<(u32, u8)>()) as u64
         + buffers * LARGE_BLOCK_SLACK
 }
 /// What the proposals hold (`Held::Proposals`): the list by capacity with
@@ -793,7 +799,7 @@ fn proposal_bytes(capacity: usize, proposals: usize) -> u64 {
 /// and the geometry buffer, of `geometry` rows' capacity, would then hold.
 fn walk_room(
     work: &Work,
-    pending: &mut Vec<(u32, bool, bool, bool, bool)>,
+    pending: &mut Vec<PendingPath>,
     geometry: usize,
     n: usize,
     r9_bytes: u64,
@@ -803,7 +809,7 @@ fn walk_room(
     }
     let capacity = (pending.capacity() * 2).max(pending.len() + n).max(16);
     let bytes = walk_bytes(capacity, geometry) + r9_bytes;
-    let old = pending.capacity() * std::mem::size_of::<(u32, bool, bool, bool, bool)>();
+    let old = pending.capacity() * std::mem::size_of::<PendingPath>();
     if !work.grow(Held::Walk, bytes + old as u64, bytes) {
         return false;
     }
@@ -1935,7 +1941,7 @@ struct Engine<'a, 'c, 'p> {
     probes: Probes,
     /// Reused walk stack: (address, tail, weak, after-call, strong). Its
     /// capacity kept between walks is at most `WALK_PENDING_RETAINED`.
-    walk_pending: Vec<(u32, bool, bool, bool, bool)>,
+    walk_pending: Vec<PendingPath>,
     /// Reused dense instruction geometry; duplicate path flags merge at publication.
     walk_geometry: Vec<(u32, u8)>,
     /// Independently proved seed rows, retained before proposal admission.
@@ -2513,6 +2519,23 @@ impl<'a> Engine<'a, '_, '_> {
             );
             self.scope_cut |= read.cut;
             self.peak_scope_table = self.peak_scope_table.max(read.records);
+            // X86-FINALLY: the laboratory keeps no read that found no
+            // target in an executable section, nor any read refused before
+            // its records (no admitting section, or no room for the
+            // header). Neither is kept here when the table is in code: the
+            // next anchor reads it again, as the laboratory does, and a C++
+            // EH thunk the anchored walk meets at that address is never
+            // shadowed by it. A refused read of a table outside code is
+            // kept, as before, for PE0372: a re-read would answer the same
+            // (no target, no record visited), and the C++ route, which
+            // reads this cache's keys as answers, needs a code address.
+            let kept = !read.targets.is_empty()
+                || read
+                    .executable
+                    .map_or(!self.image.is_code_rva(table), |executable| !executable);
+            if !kept {
+                return read.targets;
+            }
             // C1c part 3: what is kept, the table's entry and its targets,
             // within what was admitted for the read (a release).
             let targets = exact_block(read.targets.capacity(), 4);
@@ -2544,9 +2567,19 @@ impl<'a> Engine<'a, '_, '_> {
             let Some(table) = pointer(self.image, site) else {
                 continue;
             };
+            // X86-FINALLY: a table may lie in an executable section, as
+            // long as no section admitting it is writable; such a table is
+            // read for EH4 records only (below), and a C++ EH thunk there
+            // is no table at all.
             if !self.image.sections().iter().any(|s| {
-                s.rva <= table && table < s.end_rva() && s.characteristics & 0xa000_0000 == 0
+                s.rva <= table && table < s.end_rva() && s.characteristics & 0x8000_0000 == 0
             }) {
+                continue;
+            }
+            if self.code_table(table)
+                && crate::pe_cxx_eh::x86_eh_thunk(&self.image.as_memory(), self.image.base(), table)
+                    .is_some()
+            {
                 continue;
             }
             for delta in 1..=11 {
@@ -2580,15 +2613,19 @@ impl<'a> Engine<'a, '_, '_> {
             if self.work.cxx_scan_skip == Some(table) {
                 continue;
             }
-            let before = self.scope_visits;
-            self.cxx_records(table);
-            self.scan_scope[0] += self.scope_visits - before;
-            let category = if self.cxx.get(&table).is_some_and(Option::is_some) {
-                "cpp_valid"
-            } else {
-                "cpp_refused"
-            };
-            *self.scan_spending.entry(category).or_default() += self.scope_visits - before;
+            // X86-FINALLY: a table in an executable section is read for its
+            // EH4 records only, never as a C++ FuncInfo.
+            if !self.code_table(table) {
+                let before = self.scope_visits;
+                self.cxx_records(table);
+                self.scan_scope[0] += self.scope_visits - before;
+                let category = if self.cxx.get(&table).is_some_and(Option::is_some) {
+                    "cpp_valid"
+                } else {
+                    "cpp_refused"
+                };
+                *self.scan_spending.entry(category).or_default() += self.scope_visits - before;
+            }
             let before = self.scope_visits;
             let targets = self.scope_records(table);
             self.scan_scope[1] += self.scope_visits - before;
@@ -2615,6 +2652,17 @@ impl<'a> Engine<'a, '_, '_> {
                 self.forget_tail_roots();
             }
         }
+    }
+    /// X86-FINALLY: whether no section that holds `table` is both
+    /// non-executable and non-writable, which is how the laboratory
+    /// revision tells a scope table kept in code (read for EH4 records only)
+    /// from one in read-only data.
+    fn code_table(&self, table: u32) -> bool {
+        !self
+            .image
+            .sections()
+            .iter()
+            .any(|s| s.rva <= table && table < s.end_rva() && s.characteristics & 0xa000_0000 == 0)
     }
     fn touches_fs(&mut self, start: u32) -> bool {
         if let Some(&yes) = self.fs.get(&start) {
@@ -2698,9 +2746,15 @@ impl<'a> Engine<'a, '_, '_> {
         if self.image.is_code_rva(target) && self.touches_fs(next) {
             // Review L-a: the lab consults its one scope cache here, before
             // thunk detection, so an EH4 key met here is a collision whether
-            // or not a thunk follows.
-            if self.scope.contains_key(&target) && !self.collide(target) {
-                return (Vec::new(), false);
+            // or not a thunk follows. X86-FINALLY: such a key is an EH4
+            // table the scan read in a code section (ucrtbase restores
+            // FS:[0] in straight-line code after its `push table`), and the
+            // laboratory answers with its records, as SEH funclets.
+            if self.scope.contains_key(&target) {
+                if !self.collide(target) {
+                    return (Vec::new(), false);
+                }
+                return (self.scope_records(target), false);
             }
             if let Some(targets) = self.anchors.get(&target) {
                 return (targets.clone(), true);
@@ -2734,9 +2788,16 @@ impl<'a> Engine<'a, '_, '_> {
             self.anchors.insert(target, targets.clone());
             return (targets, true);
         }
-        if !self.image.sections().iter().any(|s| {
-            s.rva <= target && target < s.end_rva() && s.characteristics & 0xa000_0000 == 0
-        }) {
+        // X86-FINALLY: the laboratory reads the section the pushed address
+        // lies in (the first that holds it), which may be executable but
+        // not writable.
+        if self
+            .image
+            .sections()
+            .iter()
+            .find(|s| s.rva <= target && target < s.end_rva())
+            .is_none_or(|s| s.characteristics & 0x8000_0000 != 0)
+        {
             return (Vec::new(), false);
         }
         let Some((following, offsets)) = self.auxiliary(next, Stage::Following) else {
@@ -2758,10 +2819,18 @@ impl<'a> Engine<'a, '_, '_> {
             None
         };
         if callee.is_some_and(|c| self.touches_fs(c)) {
-            if !self.record_anchor(target, at)
-                || (self.anchors.contains_key(&target) && !self.collide(target))
-            {
+            if !self.record_anchor(target, at) {
                 return (Vec::new(), false);
+            }
+            // X86-FINALLY: with tables admitted in code, a thunk the
+            // anchored walk already read is the laboratory's one cache
+            // entry for this address, and it answers with the thunk's C++
+            // funclets.
+            if let Some(targets) = self.anchors.get(&target).cloned() {
+                if !self.collide(target) {
+                    return (Vec::new(), false);
+                }
+                return (targets, true);
             }
             (self.scope_records(target), false)
         } else {
@@ -3208,7 +3277,8 @@ impl<'a> Engine<'a, '_, '_> {
         let first_proposal = self.proposals.len();
         // Every walked start is a node: a table root or an accepted candidate.
         let start_id = self.nodes.id(start).map_or(u32::MAX, |id| id as u32);
-        // tail-owned, after-call ownership, call-fall history, entry strength.
+        // tail-owned, after-call ownership, call-fall history, entry strength,
+        // reached from an SEH scope funclet (X86-FINALLY, `PendingPath`).
         // The stack's storage is reused across walks.
         let mut pending = std::mem::take(&mut self.walk_pending);
         pending.clear();
@@ -3216,7 +3286,7 @@ impl<'a> Engine<'a, '_, '_> {
         geometry.clear();
         let mut r9 = R9Events::default();
         if walk_room(&self.work, &mut pending, geometry.capacity(), 1, r9.bytes()) {
-            pending.push((start, false, false, false, true));
+            pending.push((start, false, false, false, true, false));
         } else {
             body.cut = true;
         }
@@ -3225,7 +3295,9 @@ impl<'a> Engine<'a, '_, '_> {
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let mut expected_visited = BTreeMap::<u32, u16>::new();
         let mut local = 0u64;
-        while let Some((mut at, mut tail, mut weak, mut after_call, mut strong)) = pending.pop() {
+        while let Some((mut at, mut tail, mut weak, mut after_call, mut strong, funclet)) =
+            pending.pop()
+        {
             let mut segment = self.proposals.len();
             loop {
                 if self.stride.tick() {
@@ -3456,7 +3528,10 @@ impl<'a> Engine<'a, '_, '_> {
                             }
                         }
                     }
-                    pending.push((target, false, false, false, false));
+                    // X86-FINALLY: an SEH funclet (EH4 filter, handler or
+                    // `__finally`) owns what its five-byte jumps reach; a C++
+                    // funclet does not.
+                    pending.push((target, false, false, false, false, !cxx));
                     #[cfg(test)]
                     #[cfg(rdex_x86_lab)]
                     {
@@ -3536,7 +3611,7 @@ impl<'a> Engine<'a, '_, '_> {
                                 body.cut = true;
                                 break;
                             }
-                            pending.push((target, tail, weak, after_call, false));
+                            pending.push((target, tail, weak, after_call, false, funclet));
                         }
                         strong = false;
                         at = next;
@@ -3574,14 +3649,17 @@ impl<'a> Engine<'a, '_, '_> {
                                 }
                                 break;
                             }
-                            tail = !s3p2_probe!("m3");
+                            // X86-FINALLY: not on a path an SEH scope funclet
+                            // reached: there it enters the shared `__finally`
+                            // body its function owns.
+                            tail = !s3p2_probe!("m3") && !funclet;
                         }
                         if !walk_room(&self.work, &mut pending, geometry.capacity(), 1, r9.bytes())
                         {
                             body.cut = true;
                             break;
                         }
-                        pending.push((target, tail, weak, after_call, false));
+                        pending.push((target, tail, weak, after_call, false, funclet));
                         break;
                     }
                     FlowControl::IndirectBranch => {
@@ -3641,7 +3719,7 @@ impl<'a> Engine<'a, '_, '_> {
                                     pending_capacity,
                                     geometry_capacity,
                                 ) {
-                                    pending.push((target, false, weak, after_call, false));
+                                    pending.push((target, false, weak, after_call, false, funclet));
                                 } else {
                                     r9_cut = true;
                                 }
@@ -3827,7 +3905,7 @@ impl<'a> Engine<'a, '_, '_> {
     #[cfg(rdex_x86_lab)]
     fn retained_dispatch_bytes(&self) -> usize {
         self.jumps.capacity() * std::mem::size_of::<(u32, Option<Jump>)>()
-            + self.walk_pending.capacity() * std::mem::size_of::<(u32, bool, bool, bool, bool)>()
+            + self.walk_pending.capacity() * std::mem::size_of::<PendingPath>()
     }
 
     /// The bytes held by the structures whose counts follow instruction
@@ -5611,7 +5689,8 @@ impl Engine<'_, '_, '_> {
     dead_code,
     clippy::single_element_loop,
     clippy::useless_vec,
-    reason = "The frozen test-only oracle includes unused reporting fields and historical fixture style; its source remains unchanged"
+    clippy::type_complexity,
+    reason = "The test-only decision oracle (the frozen file, or its X86-FINALLY revision) includes unused reporting fields and historical fixture style; its source remains unchanged"
 )]
 mod oracle {
     include!(concat!(env!("OUT_DIR"), "/x86_shadow_oracle.rs"));

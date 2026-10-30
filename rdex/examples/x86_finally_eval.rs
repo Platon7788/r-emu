@@ -10,7 +10,7 @@
 mod x86_recall;
 #[cfg(all(feature = "pdb-symbols", feature = "serde"))]
 #[rustfmt::skip]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::type_complexity)]
 #[path = "funcpeval/x86_recall_fin.rs"]
 mod x86_recall_fin;
 
@@ -260,7 +260,19 @@ mod eval {
                 "library_off":Pr::of(&off_starts,&gt).json(),
                 "frozen_lab":Pr::of(&frozen_starts,&gt).json(),
                 "library_equals_frozen_lab": starts == frozen_starts,
-                "off_subset_of_library": off_starts.is_subset(&starts)});
+                "off_subset_of_library": off_starts.is_subset(&starts),
+                "x86_summary": map.diagnostics().by_code("PE0370").iter().map(|d| d.message.clone()).collect::<Vec<_>>()});
+            // `FIN_DUMP_STARTS=<dir>`: the library's and the frozen laboratory's
+            // start lists, one hex RVA per line, for a population comparison.
+            if let Some(dir) = std::env::var_os("FIN_DUMP_STARTS") {
+                for (kind, set) in [("library", &starts), ("frozen", &frozen_starts)] {
+                    let text: String = set.iter().map(|s| format!("{s:x}\n")).collect();
+                    std::fs::write(
+                        std::path::Path::new(&dir).join(format!("{label}.{kind}.txt")),
+                        text,
+                    )?;
+                }
+            }
             for name in &variant_names {
                 let v = x86_recall_fin::variants()
                     .into_iter()
@@ -285,6 +297,9 @@ mod eval {
                     }
                 }
                 row[format!("lab {name}")] = json!({"pr":Pr::of(&s,&gt).json(),"seconds":secs,
+                    "library_equals_lab": starts == s,
+                    "library_only": starts.difference(&s).take(16).collect::<Vec<_>>(),
+                    "lab_only": s.difference(&starts).take(16).collect::<Vec<_>>(),
                     "refused_true_false_by_reason":by_reason,
                     "lost_vs_frozen_true": frozen_starts.difference(&s).filter(|a|gt.contains_key(a)).count(),
                     "lost_vs_frozen_false": frozen_starts.difference(&s).filter(|a|!gt.contains_key(a)).count(),

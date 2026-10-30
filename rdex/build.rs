@@ -38,8 +38,42 @@ fn generate_oracles(manifest: &std::path::Path, out: &std::path::Path) {
     println!("cargo:rerun-if-changed={}", lab_dir.display());
     if lab.exists() {
         println!("cargo:rustc-cfg=rdex_x86_lab");
+        let source = instrumented(&lab);
+        let destination = out.join("x86_evidence_oracle.rs");
+        std::fs::write(destination, &source).expect("write instrumented oracle");
+        // X86-FINALLY-PORT: the decision oracle is the laboratory revision
+        // `x86_recall_fin.rs` (its `fin-tail`); the frozen file stays the
+        // `--mode s3` reference. The revision's instrumented copy serves
+        // `--mode fin` and the library's shadow. A tree with the frozen
+        // file alone shadows against it, as before the revision.
+        let revision = lab_dir.join("x86_recall_fin.rs");
+        let decision = if revision.exists() {
+            let fin = instrumented(&revision);
+            std::fs::write(out.join("x86_fin_evidence_oracle.rs"), &fin)
+                .expect("write instrumented revision");
+            fin
+        } else {
+            source
+        };
+        // The shared library oracle also owns the historical frozen tests.
+        // Example adapters suppress those tests because they already include
+        // the original oracle in the same crate.
+        let disabled = "#[cfg(any())]\n";
+        assert_eq!(decision.matches(disabled).count(), 1);
+        let shadow_source = decision.replace(disabled, "#[cfg(test)]\n");
+        let destination = out.join("x86_shadow_oracle.rs");
+        std::fs::write(destination, shadow_source).expect("write shared shadow oracle");
+    }
+}
+
+/// The laboratory file `lab` with what the comparison runners read added:
+/// its initial states, its final source sets and its round journal's
+/// pending queues. Every replacement asserts its one anchor.
+fn instrumented(lab: &std::path::Path) -> String {
+    let lab_dir = lab.parent().expect("a laboratory file has a folder");
+    {
         println!("cargo:rerun-if-changed={}", lab.display());
-        let mut source = std::fs::read_to_string(&lab)
+        let mut source = std::fs::read_to_string(lab)
             .expect("read frozen oracle")
             .replace("\r\n", "\n");
         source = source.replace("//!", "//");
@@ -70,20 +104,10 @@ fn generate_oracles(manifest: &std::path::Path, out: &std::path::Path) {
         // last cut round where no following new_walks row exists.
         let journal = "\"round\":rounds,\"accepted_added\":added";
         assert_eq!(source.matches(journal).count(), 1);
-        source = source.replace(
+        source.replace(
             journal,
             "\"round\":rounds,\"pending\":pending,\"accepted_added\":added",
-        );
-        let destination = out.join("x86_evidence_oracle.rs");
-        std::fs::write(destination, &source).expect("write instrumented oracle");
-        // The shared library oracle also owns the historical frozen tests.
-        // Example adapters suppress those tests because they already include
-        // the original oracle in the same crate.
-        let disabled = "#[cfg(any())]\n";
-        assert_eq!(source.matches(disabled).count(), 1);
-        let shadow_source = source.replace(disabled, "#[cfg(test)]\n");
-        let destination = out.join("x86_shadow_oracle.rs");
-        std::fs::write(destination, shadow_source).expect("write shared shadow oracle");
+        )
     }
 }
 
@@ -204,6 +228,31 @@ mod tests {
         .unwrap();
         tree.run();
         assert!(tree.0.join("out/x86_shadow_oracle.rs").is_file());
+        assert!(!tree.0.join("out/x86_fin_evidence_oracle.rs").exists());
+    }
+    /// X86-FINALLY-PORT: with the revision beside the frozen file, the
+    /// shadow is the revision's (it alone has `fin-tail`), and the frozen
+    /// file still gives the `--mode s3` evidence oracle.
+    #[test]
+    fn the_revision_is_the_shadow_when_it_is_present() {
+        let tree = Scratch::new();
+        for (name, text) in [
+            (
+                "x86_recall.rs",
+                include_str!("examples/funcpeval/x86_recall.rs"),
+            ),
+            (
+                "x86_recall_fin.rs",
+                include_str!("examples/funcpeval/x86_recall_fin.rs"),
+            ),
+        ] {
+            std::fs::write(tree.0.join("examples/funcpeval").join(name), text).unwrap();
+        }
+        tree.run();
+        let read = |name: &str| std::fs::read_to_string(tree.0.join("out").join(name)).unwrap();
+        assert!(read("x86_shadow_oracle.rs").contains("name: \"fin-tail\""));
+        assert!(read("x86_fin_evidence_oracle.rs").contains("name: \"fin-tail\""));
+        assert!(!read("x86_evidence_oracle.rs").contains("fin-tail"));
     }
     #[test]
     fn validation_normalizes_crlf_before_instrumentation() {

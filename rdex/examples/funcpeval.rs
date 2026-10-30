@@ -68,6 +68,10 @@
 //! `--x86-recall-s3 <new.jsonl>` measures X86-RECALL S3-L: the frozen
 //! references, instrumentation guard and anchored-only route;
 //! `--x86-s3-only <label>` runs one of them alone, or `none`, for a peak.
+//! `--x86-library-equality <new.jsonl>` holds the library's x86 discovery to
+//! a laboratory, address by address: S2's `S2-eh` by default, the frozen
+//! `R-inh-sb-ehu` with `--mode s3`, and the X86-FINALLY revision's
+//! `fin-tail`, the decision oracle since X86-FINALLY, with `--mode fin`.
 //!
 //! This is an off-line measurement like `cargo xtask coverage`, **not** a gate
 //! step: it needs a corpus that is not in this repository and never will be.
@@ -94,6 +98,12 @@ mod x86_recall;
 mod x86_evidence_oracle {
     include!(concat!(env!("OUT_DIR"), "/x86_evidence_oracle.rs"));
 }
+// X86-FINALLY-PORT: the revision's instrumented copy, for `--mode fin`.
+#[cfg(rdex_x86_validation)]
+#[allow(dead_code, clippy::type_complexity)]
+mod x86_fin_evidence_oracle {
+    include!(concat!(env!("OUT_DIR"), "/x86_fin_evidence_oracle.rs"));
+}
 // X86-RECALL S3-L: the frozen laboratory plus an instrumentation patch, kept in
 // the frozen file's layout (rustfmt would move the patch's markers), and
 // its adapter.
@@ -106,7 +116,11 @@ mod lab_s3;
 // X86-FINALLY: the laboratory revision (a new file beside the frozen one) and
 // its adapter.
 #[rustfmt::skip]
-#[allow(dead_code, reason = "the revision keeps the frozen file's unused reporting fields")]
+#[allow(
+    dead_code,
+    clippy::type_complexity,
+    reason = "the revision keeps the frozen file's unused reporting fields and its fin: tuples"
+)]
 #[path = "funcpeval/x86_recall_fin.rs"]
 mod x86_recall_fin;
 #[path = "funcpeval/lab_fin.rs"]
@@ -473,7 +487,7 @@ fn measure(
     crt: bool,
     s1: Option<&Path>,
     diagnostic: bool,
-    library: Option<(&Path, bool, bool)>,
+    library: Option<(&Path, bool, library_compare::Mode)>,
     without_x86: bool,
     s3: Option<(&Path, Option<&str>)>,
 ) -> Result<(Measured, String), String> {
@@ -672,8 +686,8 @@ fn measure(
             .map_err(|e| format!("S3: {e:#}"))?;
         return Ok((m, note));
     }
-    if let Some((path, compare, s3_mode)) = library {
-        library_compare::measure(path, compare, s3_mode, sample, &image, &map, &truth)
+    if let Some((path, compare, mode)) = library {
+        library_compare::measure(path, compare, mode, sample, &image, &map, &truth)
             .map_err(|e| format!("library: {e:#}"))?;
     }
     Ok((m, note))
@@ -838,7 +852,7 @@ fn samples_of(dataset: &Path) -> Vec<Sample> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>] [--x86-recall-diagnostic] [--x86-library-equality <new.jsonl> [--mode s3] | --library-jsonl <new.jsonl>] [--without-x86-discovery] [--x86-recall-s3 <new.jsonl> [--x86-s3-only <label>]]"
+        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>] [--x86-recall-diagnostic] [--x86-library-equality <new.jsonl> [--mode s3|fin] | --library-jsonl <new.jsonl>] [--without-x86-discovery] [--x86-recall-s3 <new.jsonl> [--x86-s3-only <label>]]"
     );
     eprintln!();
     eprintln!("Each <dir> is searched for datasets shaped");
@@ -859,7 +873,7 @@ fn main() {
     let mut s1 = None;
     let mut diagnostic = false;
     let mut library: Option<(PathBuf, bool)> = None;
-    let mut mode_s3 = false;
+    let mut mode = library_compare::Mode::S2;
     let mut without_x86 = false;
     let mut s3: Option<PathBuf> = None;
     let mut s3_only: Option<String> = None;
@@ -879,10 +893,11 @@ fn main() {
             "--mode" => {
                 i += 1;
                 let Some(value) = args.get(i) else { usage() };
-                if value != "s3" {
-                    usage()
-                }
-                mode_s3 = true;
+                mode = match value.as_str() {
+                    "s3" => library_compare::Mode::S3,
+                    "fin" => library_compare::Mode::Fin,
+                    _ => usage(),
+                };
             }
             "--quiet" => quiet = true,
             "--crt-helpers" => crt = true,
@@ -930,7 +945,7 @@ fn main() {
         }
         i += 1;
     }
-    if mode_s3 && !library.as_ref().is_some_and(|(_, compare)| *compare) {
+    if mode != library_compare::Mode::S2 && !library.as_ref().is_some_and(|(_, compare)| *compare) {
         usage();
     }
     if roots.is_empty() {
@@ -1023,7 +1038,7 @@ fn main() {
             diagnostic,
             library
                 .as_ref()
-                .map(|(path, compare)| (path.as_path(), *compare, mode_s3)),
+                .map(|(path, compare)| (path.as_path(), *compare, mode)),
             without_x86,
             s3.as_deref().map(|path| (path, s3_only.as_deref())),
         ) {
@@ -1042,7 +1057,7 @@ fn main() {
                 println!("   {why}");
                 println!();
                 failures.push(why);
-                if s3.is_some() || mode_s3 || FIN.get().is_some() {
+                if s3.is_some() || mode != library_compare::Mode::S2 || FIN.get().is_some() {
                     std::process::exit(1);
                 }
             }

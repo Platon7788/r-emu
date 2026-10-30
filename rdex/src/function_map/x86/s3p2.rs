@@ -1,7 +1,20 @@
 //! S3-P2 generated reach witnesses. Every case varies live RVAs, not padding.
-#[cfg(not(feature = "serde"))]
-use super::oracle as x86_recall;
 use super::*;
+// The frozen laboratory the frozen S3 lab's tests compare with: since
+// X86-FINALLY the shadow (`oracle`) is the revision `x86_recall_fin.rs`, so
+// the frozen file is included here unchanged, with its historical tests.
+#[path = "../../../examples/funcpeval/x86_recall.rs"]
+#[allow(
+    dead_code,
+    clippy::single_element_loop,
+    clippy::useless_vec,
+    clippy::int_plus_one,
+    clippy::duplicate_mod,
+    reason = "The frozen laboratory and its tests, included unchanged for the frozen S3 lab's tests"
+)]
+#[cfg(not(feature = "serde"))]
+#[rustfmt::skip]
+mod x86_recall;
 #[path = "../../../examples/funcpeval/x86_recall_s3.rs"]
 #[allow(
     dead_code,
@@ -217,7 +230,7 @@ fn invalid_tail_target_does_not_invent_a_remembered_stop() {
     let image = f.image(true);
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     variant.cxx_scan_skip = Some(0x3000);
     let expected = oracle::run(&image, &seeds(&image, roots), variant, &mut || false).unwrap();
@@ -289,7 +302,7 @@ fn generated_tail_boundary_loss_reaches() {
         let image = f.image(true);
         let mut variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "R-inh-sb-ehu")
+            .find(|v| v.name == "fin-tail")
             .unwrap();
         variant.cxx_scan_skip = Some(0x3000);
         let expected =
@@ -410,7 +423,7 @@ fn late_slot_decisions_equal_the_instrumented_and_frozen_s3_oracles() {
     let image = f.image(true);
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     variant.cxx_scan_skip = Some(0x3000);
     let r = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -486,7 +499,7 @@ fn m5_case(f: &Fixture, action: u32) -> (bool, Option<Reason>) {
     let image = f.image(true);
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     variant.cxx_scan_skip = Some(0x3000);
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -809,7 +822,7 @@ fn m9h_late_owner_continues_through_a_known_pointer_label() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     let actual = f.run(&[0x1000]);
@@ -914,7 +927,7 @@ fn generated_owner_accepted_after_its_lost_boundary_is_replayed() {
         let image = f.image(true);
         let mut variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "R-inh-sb-ehu")
+            .find(|v| v.name == "fin-tail")
             .unwrap();
         variant.cxx_scan_skip = Some(0x3000);
         let expected =
@@ -999,9 +1012,14 @@ fn hostile_x86_discovery_seeds_reach_their_shapes() {
             );
         }
         if name == "anchor-table-in-code" {
-            // Neither table in `.text` is read as scope metadata.
+            // X86-FINALLY: the EH4 table in `.text` is read (Windows system
+            // DLLs keep theirs there), and it is the only table read: the
+            // C++ FuncInfo in `.text` still is not (the C++ reader requires
+            // read-only data), and the scan never reads it as EH4 records
+            // its first record would not pass.
             assert!(
-                messages.iter().all(|&(c, _)| c != "PE0371"),
+                messages.iter().any(|&(c, m)| c == "PE0371"
+                    && m.starts_with("1 anchored EH4 table(s), 1 record(s);")),
                 "seed {name}: {messages:?}"
             );
         }
@@ -1035,7 +1053,7 @@ fn generated_prefixed_short_jump_stop_is_replayed() {
         let image = f.image(true);
         let mut variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "R-inh-sb-ehu")
+            .find(|v| v.name == "fin-tail")
             .unwrap();
         variant.cxx_scan_skip = Some(0x3000);
         let expected =

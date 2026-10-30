@@ -1,6 +1,6 @@
 //! S2 library/oracle comparison. The frozen laboratory is run on a map
 //! containing only the pre-discovery seeds; it never calls library discovery.
-use super::{Sample, Truth, x86_recall};
+use super::{Sample, Truth, x86_recall, x86_recall_fin};
 use rdex::function_map::{
     Candidate, CandidateReason, Evidence, Function, FunctionMap, X86DiscoveryTrace,
 };
@@ -47,26 +47,151 @@ pub(super) fn seed_map(map: &FunctionMap) -> anyhow::Result<FunctionMap> {
     anyhow::bail!("frozen comparison requires --features serde")
 }
 
-fn oracle_variant(s3: bool) -> x86_recall::Variant {
-    let name = if s3 { "R-inh-sb-ehu" } else { "S2-eh" };
-    x86_recall::variants()
-        .into_iter()
-        .find(|v| v.name == name)
-        .expect("frozen laboratory variant")
+/// Which laboratory the library is compared with: S2's frozen `S2-eh`, the
+/// frozen `R-inh-sb-ehu` (`--mode s3`), or the X86-FINALLY revision's
+/// `fin-tail` (`--mode fin`), the decision oracle since X86-FINALLY. The
+/// last two compare refusal evidence and leave the shared accounting out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Mode {
+    S2,
+    S3,
+    Fin,
+}
+
+impl Mode {
+    pub(super) fn variant(self) -> &'static str {
+        match self {
+            Mode::S2 => "S2-eh",
+            Mode::S3 => "R-inh-sb-ehu",
+            Mode::Fin => "fin-tail",
+        }
+    }
+    fn s3_like(self) -> bool {
+        self != Mode::S2
+    }
+}
+
+/// One laboratory run's decisions and accounting, in the frozen file's
+/// types whichever file ran (the revision's enums are the frozen ones,
+/// variant for variant).
+struct Decisions {
+    accepted: BTreeMap<u32, BTreeSet<x86_recall::Source>>,
+    refused: BTreeMap<u32, x86_recall::Reason>,
+    rule: BTreeMap<u32, &'static str>,
+    cancelled: bool,
+    decoded: u64,
+    budget: u64,
+    scope_records_read: u64,
+    rounds: usize,
+    cut_walks: usize,
+    max_table: usize,
+    ceilings: BTreeSet<&'static str>,
+    #[cfg_attr(not(rdex_x86_validation), allow(dead_code))]
+    containment_cycles: usize,
+    #[cfg_attr(not(rdex_x86_validation), allow(dead_code))]
+    support_residue: usize,
+    #[cfg_attr(not(rdex_x86_validation), allow(dead_code))]
+    round_state: Vec<Value>,
+}
+
+macro_rules! decisions {
+    ($r:expr, $source:expr, $reason:expr) => {{
+        let r = $r;
+        Decisions {
+            accepted: r
+                .accepted
+                .iter()
+                .map(|(&at, s)| (at, s.iter().map($source).collect()))
+                .collect(),
+            refused: r
+                .refused
+                .iter()
+                .map(|(&at, why)| (at, $reason(why)))
+                .collect(),
+            rule: r.rule,
+            cancelled: r.cancelled,
+            decoded: r.decoded,
+            budget: r.budget,
+            scope_records_read: r.scope_records_read,
+            rounds: r.rounds,
+            cut_walks: r.cut_walks,
+            max_table: r.max_table,
+            ceilings: r.ceilings,
+            containment_cycles: r.containment_cycles,
+            support_residue: r.support_residue,
+            round_state: r.round_state,
+        }
+    }};
+}
+
+fn fin_source(source: &x86_recall_fin::Source) -> x86_recall::Source {
+    use x86_recall::Source as S;
+    use x86_recall_fin::Source as F;
+    match source {
+        F::DirectCall => S::DirectCall,
+        F::RelocatedPointer => S::RelocatedPointer,
+        F::CodeImmediate => S::CodeImmediate,
+        F::JumpThunkTarget => S::JumpThunkTarget,
+    }
+}
+
+fn fin_reason(reason: &x86_recall_fin::Reason) -> x86_recall::Reason {
+    use x86_recall::Reason as R;
+    use x86_recall_fin::Reason as F;
+    match *reason {
+        F::InsideBody(at) => R::InsideBody(at),
+        F::ScopeFunclet(at) => R::ScopeFunclet(at),
+        F::JumpThunkTarget(at) => R::JumpThunkTarget(at),
+        F::ImportThunk(at) => R::ImportThunk(at),
+        F::Overlap(at) => R::Overlap(at),
+        F::BodyInconsistent(at) => R::BodyInconsistent(at),
+        F::NotJudged => R::NotJudged,
+        F::NotInGuardTable => R::NotInGuardTable,
+        F::NoRelocations => R::NoRelocations,
+        F::MachineNotI386 => R::MachineNotI386,
+        F::ProposerDemoted(at) => R::ProposerDemoted(at),
+        F::Data => R::Data,
+    }
+}
+
+/// The laboratory `mode` names, run on `seeds`.
+fn run_lab(image: &PeImage, seeds: &FunctionMap, mode: Mode) -> anyhow::Result<Decisions> {
+    Ok(if mode == Mode::Fin {
+        let variant = x86_recall_fin::variants()
+            .into_iter()
+            .find(|v| v.name == mode.variant())
+            .expect("revision variant");
+        decisions!(
+            x86_recall_fin::run(image, seeds, variant, &mut || false)?,
+            fin_source,
+            fin_reason
+        )
+    } else {
+        let variant = x86_recall::variants()
+            .into_iter()
+            .find(|v| v.name == mode.variant())
+            .expect("frozen laboratory variant");
+        decisions!(
+            x86_recall::run(image, seeds, variant, &mut || false)?,
+            |s: &x86_recall::Source| *s,
+            |r: &x86_recall::Reason| r.clone()
+        )
+    })
 }
 
 fn kinds(evidence: &[Evidence]) -> BTreeSet<String> {
     evidence.iter().map(super::kind_of).collect()
 }
 
+/// A laboratory source by its variant name (both files spell them alike).
 #[cfg(rdex_x86_validation)]
-fn source_name(source: super::x86_evidence_oracle::Source) -> &'static str {
-    use super::x86_evidence_oracle::Source;
+fn source_name(source: &str) -> &'static str {
     match source {
-        Source::DirectCall => "direct call",
-        Source::RelocatedPointer => "relocated pointer",
-        Source::CodeImmediate => "code immediate",
-        Source::JumpThunkTarget => "jump thunk target",
+        "DirectCall" => "direct call",
+        "RelocatedPointer" => "relocated pointer",
+        "CodeImmediate" => "code immediate",
+        "JumpThunkTarget" => "jump thunk target",
+        other => panic!("unknown laboratory source {other}"),
     }
 }
 
@@ -76,42 +201,65 @@ struct OracleObservation {
     flags: BTreeMap<u32, (bool, bool)>,
 }
 
+/// The instrumented copy of the laboratory `$lab` (generated by
+/// `build.rs`) run again, held to the same decisions, for what the
+/// original does not report: refusal source sets and initial flags.
+#[cfg(rdex_x86_validation)]
+macro_rules! observe {
+    ($lab:ident, $image:expr, $seeds:expr, $oracle:expr, $name:expr) => {{
+        let variant = super::$lab::variants()
+            .into_iter()
+            .find(|v| v.name == $name)
+            .expect("laboratory variant");
+        let observed = super::$lab::run($image, $seeds, variant, &mut || false)?;
+        anyhow::ensure!(
+            format!("{:?}", observed.accepted) == format!("{:?}", $oracle.accepted)
+                && format!("{:?}", observed.refused) == format!("{:?}", $oracle.refused)
+                && observed.rule == $oracle.rule
+                && !observed.cancelled,
+            "instrumented oracle decisions differ from the laboratory's"
+        );
+        let sources = $oracle
+            .refused
+            .keys()
+            .map(|&at| {
+                let sources = observed
+                    .node_sources
+                    .get(&at)
+                    .ok_or_else(|| anyhow::anyhow!("missing lab source set for {at:#x}"))?;
+                Ok((
+                    at,
+                    sources
+                        .iter()
+                        .map(|s| source_name(&format!("{s:?}")).to_owned())
+                        .collect(),
+                ))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        OracleObservation {
+            sources,
+            flags: replay_flags(&observed.initial_state, &$oracle.round_state)?,
+        }
+    }};
+}
+
 #[cfg(rdex_x86_validation)]
 fn oracle_observation(
     image: &PeImage,
     seeds: &FunctionMap,
-    oracle: &x86_recall::ResultSet,
-    s3: bool,
+    oracle: &Decisions,
+    mode: Mode,
 ) -> anyhow::Result<OracleObservation> {
-    let variant = super::x86_evidence_oracle::variants()
-        .into_iter()
-        .find(|v| v.name == oracle_variant(s3).name)
-        .expect("frozen variant");
-    let observed = super::x86_evidence_oracle::run(image, seeds, variant, &mut || false)?;
-    anyhow::ensure!(
-        format!("{:?}", observed.accepted) == format!("{:?}", oracle.accepted)
-            && format!("{:?}", observed.refused) == format!("{:?}", oracle.refused)
-            && observed.rule == oracle.rule
-            && !observed.cancelled,
-        "instrumented oracle decisions differ from frozen oracle"
-    );
-    let sources = oracle
-        .refused
-        .keys()
-        .map(|&at| {
-            let sources = observed
-                .node_sources
-                .get(&at)
-                .ok_or_else(|| anyhow::anyhow!("missing lab source set for {at:#x}"))?;
-            Ok((
-                at,
-                sources.iter().map(|&s| source_name(s).to_owned()).collect(),
-            ))
-        })
-        .collect::<anyhow::Result<_>>()?;
-    Ok(OracleObservation {
-        sources,
-        flags: replay_flags(&observed.initial_state, &oracle.round_state)?,
+    Ok(if mode == Mode::Fin {
+        observe!(
+            x86_fin_evidence_oracle,
+            image,
+            seeds,
+            oracle,
+            mode.variant()
+        )
+    } else {
+        observe!(x86_evidence_oracle, image, seeds, oracle, mode.variant())
     })
 }
 
@@ -119,8 +267,8 @@ fn oracle_observation(
 fn oracle_observation(
     _image: &PeImage,
     _seeds: &FunctionMap,
-    _oracle: &x86_recall::ResultSet,
-    _s3: bool,
+    _oracle: &Decisions,
+    _mode: Mode,
 ) -> anyhow::Result<OracleObservation> {
     anyhow::bail!("S3 evidence comparison requires --cfg rdex_x86_validation")
 }
@@ -349,7 +497,7 @@ fn row(map: &FunctionMap, sample: &Sample, truth: &Truth) -> Value {
 pub(super) fn measure(
     path: &Path,
     compare: bool,
-    s3: bool,
+    mode: Mode,
     sample: &Sample,
     image: &PeImage,
     map: &FunctionMap,
@@ -359,13 +507,14 @@ pub(super) fn measure(
     let mut differences = Vec::new();
     if compare && !image.is_64_bit() {
         let seeds = seed_map(map)?;
-        let variant = oracle_variant(s3);
+        let s3 = mode.s3_like();
         let clock = std::time::Instant::now();
-        let oracle = x86_recall::run(image, &seeds, variant, &mut || false)?;
+        let oracle = run_lab(image, &seeds, mode)?;
         result["oracle_seconds"] = json!(clock.elapsed().as_secs_f64());
+        result["oracle_variant"] = json!(mode.variant());
         eprintln!(
             "{} laboratory {}: {:.6}s",
-            variant.name,
+            mode.variant(),
             sample.label(),
             clock.elapsed().as_secs_f64()
         );
@@ -374,7 +523,7 @@ pub(super) fn measure(
             .x86_discovery_trace()
             .ok_or_else(|| anyhow::anyhow!("library build trace missing"))?;
         let observed = if s3 || cfg!(rdex_x86_validation) {
-            Some(oracle_observation(image, &seeds, &oracle, s3)?)
+            Some(oracle_observation(image, &seeds, &oracle, mode)?)
         } else {
             None
         };
@@ -507,9 +656,56 @@ pub(super) fn measure(
 mod tests {
     use super::*;
     #[test]
-    fn s3_mode_selects_the_frozen_ehu_variant() {
-        assert_eq!(oracle_variant(true).name, "R-inh-sb-ehu");
-        assert_eq!(oracle_variant(false).name, "S2-eh");
+    fn each_mode_selects_its_laboratory_variant() {
+        for (mode, name) in [
+            (Mode::S2, "S2-eh"),
+            (Mode::S3, "R-inh-sb-ehu"),
+            (Mode::Fin, "fin-tail"),
+        ] {
+            assert_eq!(mode.variant(), name);
+        }
+        assert!(
+            x86_recall::variants()
+                .iter()
+                .any(|v| v.name == Mode::S3.variant())
+        );
+        assert!(
+            x86_recall_fin::variants()
+                .iter()
+                .any(|v| v.name == Mode::Fin.variant())
+        );
+        assert!(!Mode::S2.s3_like() && Mode::S3.s3_like() && Mode::Fin.s3_like());
+    }
+    /// The revision's refusals convert variant for variant into the frozen
+    /// file's, so the views compare like with like.
+    #[test]
+    fn the_revision_reasons_and_sources_convert_by_name() {
+        use x86_recall_fin::{Reason as F, Source as S};
+        for (fin, frozen) in [
+            (F::InsideBody(1), "InsideBody(1)"),
+            (F::ScopeFunclet(2), "ScopeFunclet(2)"),
+            (F::JumpThunkTarget(3), "JumpThunkTarget(3)"),
+            (F::ImportThunk(4), "ImportThunk(4)"),
+            (F::Overlap(5), "Overlap(5)"),
+            (F::BodyInconsistent(6), "BodyInconsistent(6)"),
+            (F::NotJudged, "NotJudged"),
+            (F::NotInGuardTable, "NotInGuardTable"),
+            (F::NoRelocations, "NoRelocations"),
+            (F::MachineNotI386, "MachineNotI386"),
+            (F::ProposerDemoted(7), "ProposerDemoted(7)"),
+            (F::Data, "Data"),
+        ] {
+            assert_eq!(format!("{:?}", fin_reason(&fin)), frozen);
+            assert_eq!(format!("{fin:?}"), frozen);
+        }
+        for s in [
+            S::DirectCall,
+            S::RelocatedPointer,
+            S::CodeImmediate,
+            S::JumpThunkTarget,
+        ] {
+            assert_eq!(format!("{:?}", fin_source(&s)), format!("{s:?}"));
+        }
     }
     #[test]
     fn flags_include_initial_nodes_that_never_flip() {

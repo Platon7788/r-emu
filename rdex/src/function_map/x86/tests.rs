@@ -284,7 +284,7 @@ fn s3_oracle_accepts_a_relocated_pointer_root() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -302,7 +302,7 @@ fn s3_oracle_accepts_a_relocated_code_immediate() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -428,7 +428,7 @@ fn s3_oracle_forwards_a_call_through_a_jump_thunk() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -615,6 +615,105 @@ fn anchored_finally_owns_the_interior() {
     f.ptr(0x3018, 0x1400);
     assert_eq!(
         reason(&f.run(&[0x1000]), 0x1402),
+        Some(Reason::InsideBody { owner: 0x1200 })
+    );
+}
+
+/// One EH4 record (`__finally` at `handler`) at `table + 16` in `.text`,
+/// after a sixteen-byte header, as Windows system DLLs keep their scope
+/// tables (X86-FINALLY: section characteristics `0x60000020`).
+fn code_scope_table(f: &mut Fixture, table: u32, handler: u32) {
+    f.put(table, &[0; 16]);
+    f.put(table + 16, &0xffff_fffeu32.to_le_bytes());
+    f.put(table + 20, &[0; 4]);
+    f.ptr(table + 24, handler);
+}
+
+/// X86-FINALLY change 1 (lab `fin_exec_anchor`): an anchored EH4 scope
+/// table in an executable, non-writable section is read, so its funclet
+/// owns the `__finally` body a normal-path call enters. A writable section
+/// still refuses the table.
+#[test]
+fn fin_anchored_scope_table_in_a_code_section_owns_its_funclet() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.push(0x1200, 0x1800);
+    f.branch(0x1205, 0xe8, 0x1700);
+    f.branch(0x120a, 0xe8, 0x1402);
+    f.put(0x120f, &[0xc3]);
+    f.put(0x1400, &[0x90, 0x90, 0xc3]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    code_scope_table(&mut f, 0x1800, 0x1400);
+    let image = f.image(true);
+    let read = seh::eh4(&image, &f.reloc, 0x1800, &mut 0, &Checkpoint::never());
+    assert_eq!((read.targets.clone(), read.records), (vec![0x1400], 1));
+    assert_eq!(
+        reason(&f.run(&[0x1000]), 0x1402),
+        Some(Reason::InsideBody { owner: 0x1200 })
+    );
+    let mut w = Fixture::new();
+    w.word(WDATA + 16, 0xffff_fffe);
+    w.ptr(WDATA + 24, 0x1400);
+    let image = w.image(true);
+    assert!(seh::eh4(&image, &w.reloc, WDATA, &mut 0, &Checkpoint::never()).refused);
+}
+
+/// X86-FINALLY change 2 (lab `fin_exec_scan`): the code-immediate scan reads
+/// a scope table in a code section for its EH4 records, so a call target
+/// that table names is its funclet, not a start.
+#[test]
+fn fin_scan_reads_eh4_records_from_a_code_section_table() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1400);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1400, &[0xc3]);
+    code_scope_table(&mut f, 0x1800, 0x1400);
+    assert!(accepted(&f.run(&[0x1000])).contains(&0x1400));
+    f.put(0x1200, &[0xb8]);
+    f.ptr(0x1201, 0x1800);
+    assert_eq!(
+        reason(&f.run(&[0x1000]), 0x1400),
+        Some(Reason::ScopeFunclet { owner: 0x1800 })
+    );
+}
+
+/// X86-FINALLY change 2, its guard (chrome.dll x86 lost two true starts
+/// without it): a C++ EH thunk the scan meets as an immediate in a code
+/// section is no scope table, and no empty read is kept under its address,
+/// so the anchored walk still reaches the FuncInfo behind it and walks its
+/// funclet's call.
+#[test]
+fn fin_scan_never_reads_a_cxx_thunk_as_a_scope_table() {
+    let mut f = Fixture::cxx();
+    f.branch(0x1400, 0xe8, 0x1600);
+    f.put(0x1405, &[0xc3]);
+    f.put(0x1600, &[0xc3]);
+    let out = f.run(&[0x1000, 0x1100]);
+    assert!(accepted(&out).contains(&0x1600), "{:?}", out.candidates);
+}
+
+/// X86-FINALLY change 3 (lab `fin_funclet_tail`): on a path reached from an
+/// anchored SEH scope funclet, a five-byte jump is not a tail call. The
+/// funclet owns the shared `__finally` body it jumps to, so the function's
+/// normal-path call into that body is inside it (ntdll's
+/// `lea eax,[esi+8]; push eax; call RtlLeaveCriticalSection; ret` shape).
+#[test]
+fn fin_scope_funclet_jump_into_the_finally_body_is_not_a_tail() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.push(0x1200, 0x3000);
+    f.branch(0x1205, 0xe8, 0x1700);
+    f.branch(0x120a, 0xe8, 0x1500);
+    f.put(0x120f, &[0xc3]);
+    f.branch(0x1400, 0xe9, 0x1500);
+    f.put(0x1500, &[0x90, 0xc3]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.word(0x3010, 0xffff_fffe);
+    f.ptr(0x3018, 0x1400);
+    assert_eq!(
+        reason(&f.run(&[0x1000]), 0x1500),
         Some(Reason::InsideBody { owner: 0x1200 })
     );
 }
@@ -1605,6 +1704,13 @@ fn lab(image: &PeImage, roots: &[u32], bytes: Option<u64>, scope: u64) -> oracle
         .into_iter()
         .find(|v| v.name == "S2-eh")
         .unwrap();
+    // X86-FINALLY: the S2 domain under the decision rules (the revision's
+    // fin-tail switches): scope tables in code sections, read by the
+    // anchored walk and by the immediate scan, and an SEH funclet's jump is
+    // not a tail. The library runs those rules in every domain.
+    variant.fin_exec_anchor = true;
+    variant.fin_exec_scan = true;
+    variant.fin_funclet_tail = true;
     variant.bytes = bytes;
     variant.cxx_scope_start = scope;
     oracle::run(image, &seeds(image, roots), variant, &mut || false).unwrap()
@@ -2256,8 +2362,15 @@ fn weak_eh4_anchor_still_walks_its_funclet_strong() {
         Some(Reason::BodyInconsistent { .. })
     ));
 }
+/// X86-FINALLY: an EH4 key the scan kept, met on the C++ registration
+/// route, answers with its EH4 records, as the laboratory's one scope cache
+/// does. That is ucrtbase's route since the revision (a scope table in
+/// `.text` pushed before straight-line FS:[0] code), and its records are SEH
+/// funclets. Until the revision the library kept the two keys apart here and
+/// reached 0x1600 through the thunk's FuncInfo, which no laboratory did; the
+/// collision is still counted.
 #[test]
-fn shared_last_text_page_keeps_cxx_and_eh4_cache_keys_separate() {
+fn a_kept_eh4_key_answers_the_cxx_route_as_the_laboratory_does() {
     let image = shared_text_page(true);
     let out = discover(
         &image,
@@ -2265,11 +2378,19 @@ fn shared_last_text_page_keeps_cxx_and_eh4_cache_keys_separate() {
         &mut Budget::for_image(&image),
         &Checkpoint::never(),
     );
-    let frozen = lab(&image, &[0x1000], None, 0);
+    let mut variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "fin-tail")
+        .unwrap();
+    variant.cxx_scope_start = 0;
+    let decision = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(out.usage.l1_collisions, 1);
-    assert!(accepted(&out).contains(&0x1600));
+    assert!(!accepted(&out).contains(&0x1600));
+    assert_eq!(decisions(&out), lab_decisions(&decision));
     assert!(
-        !frozen.accepted.contains_key(&0x1600),
+        !lab(&image, &[0x1000], None, 0)
+            .accepted
+            .contains_key(&0x1600),
         "the frozen mixed cache returned EH4 records as C++ targets"
     );
 }
@@ -5321,7 +5442,7 @@ fn s3_a_tail_owned_non_call_root_is_contained() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -5389,7 +5510,7 @@ fn s3_a_later_dispatch_withdraws_an_already_reached_root() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     let frozen = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     let last = frozen
@@ -5488,7 +5609,7 @@ fn s3_a_non_code_cf_entry_still_restricts_pointer_roots() {
     assert_eq!(cf.len(), 1);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     let frozen = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -5535,7 +5656,7 @@ fn s3_review_r9_invalidates_immediates_and_their_forwarded_destinations() {
         let image = f.image(true);
         let variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "R-inh-sb-ehu")
+            .find(|v| v.name == "fin-tail")
             .unwrap();
         let expected =
             oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -5566,7 +5687,7 @@ fn s3_review_guard_refusal_tracks_a_demoted_owner() {
     let image = s3_guard_image(&mut f);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -5696,7 +5817,7 @@ fn s3_review_late_branch_boundary_preserves_an_earlier_immediate() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "R-inh-sb-ehu")
+        .find(|v| v.name == "fin-tail")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert!(expected.accepted.contains_key(&0x1300));
@@ -6088,5 +6209,25 @@ fn s3_cut_inside_judge_after_phase1_keeps_completed_evidence_sites() {
     assert_eq!(
         candidate.evidence,
         vec![Evidence::CodeImmediate { site: 0x1901 }]
+    );
+}
+
+/// X86-FINALLY-PORT: the library's shadow and every comparison here are
+/// generated from the laboratory revision `x86_recall_fin.rs`, frozen at the
+/// text c6971d02 committed, so an edit to it would move the reference these
+/// tests hold production to. Pinned here because the gate runs the lib
+/// tests (the same pin in `examples/funcpeval/lab_fin.rs` runs only with the
+/// examples): SHA-256 of its text with CRLF read as LF.
+#[test]
+fn the_decision_revision_is_byte_identical() {
+    use sha2::{Digest, Sha256};
+    let text = include_str!("../../../examples/funcpeval/x86_recall_fin.rs").replace("\r\n", "\n");
+    let digest: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        digest, "1de22cab7501caac068dd4277b3f24719d03c613fbb55e99629f6cce3efec0e5",
+        "x86_recall_fin.rs moved"
     );
 }
