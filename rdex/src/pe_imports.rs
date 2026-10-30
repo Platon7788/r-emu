@@ -1743,26 +1743,6 @@ pub enum PeImportsError {
         /// [`MAX_IAT_SLOTS`].
         cap: u32,
     },
-    /// More than [`MAX_IMPORT_NAME_BYTES`] bytes of names copied by one
-    /// walk, each import's own and its library's counted once per import
-    /// or note that holds them (task IMPNAME).
-    NameBytesAboveCeiling {
-        /// Which image.
-        image: String,
-        /// `import` or `delay-load`.
-        which: String,
-        /// The first 64 bytes of the library name of the import (or note)
-        /// that would have passed it, escaped as [`u8::escape_ascii`] does,
-        /// `…` after them when the name is longer; empty when they could
-        /// not be read again.
-        library: String,
-        /// Where that library name is.
-        library_rva: u32,
-        /// Its length in bytes, as read.
-        library_length: usize,
-        /// [`MAX_IMPORT_NAME_BYTES`].
-        cap: usize,
-    },
     /// A delay-load descriptor without `IMAGE_DELAYLOAD_RVA_BASED` that names
     /// a library and has an IAT. (One with no name or no IAT is left out
     /// first, whatever its attributes: [`ImportNote::DelayDescriptorSkipped`],
@@ -1800,6 +1780,27 @@ pub enum PeImportsError {
         which: String,
         /// The descriptor's index in the chain.
         descriptor: u32,
+    },
+    /// More than [`MAX_IMPORT_NAME_BYTES`] bytes of names copied by one
+    /// walk, each import's own and its library's counted once per import
+    /// or note that holds them (task IMPNAME). Declared after every
+    /// earlier variant, so no variant before it changed its place.
+    NameBytesAboveCeiling {
+        /// Which image.
+        image: String,
+        /// `import` or `delay-load`.
+        which: String,
+        /// The first 64 bytes of the library name of the import (or note)
+        /// that would have passed it, escaped as [`u8::escape_ascii`] does,
+        /// `…` after them when the name is longer; empty when they could
+        /// not be read again.
+        library: String,
+        /// Where that library name is.
+        library_rva: u32,
+        /// Its length in bytes, as read.
+        library_length: usize,
+        /// [`MAX_IMPORT_NAME_BYTES`].
+        cap: usize,
     },
 }
 

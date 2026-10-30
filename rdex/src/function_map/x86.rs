@@ -776,8 +776,45 @@ const NODE_BYTES: u64 = NODE_KEPT + NODE_GROWTH + phase_bytes(&NODE_PHASES);
 /// weak (after a call), after a call, and strong at its entry; and
 /// (X86-FINALLY) whether it was reached from an anchored SEH scope funclet,
 /// on which a five-byte jump is not a tail call. The last flag is never part
-/// of the visit state, as in the laboratory revision.
-type PendingPath = (u32, bool, bool, bool, bool, bool);
+/// of the visit state, as in the laboratory revision. X86-FINISH: the five
+/// flags share one byte, so an entry is 8 bytes, as it was before the
+/// funclet flag (the address and five `bool`s as a tuple are 12).
+#[derive(Clone, Copy)]
+struct PendingPath {
+    at: u32,
+    flags: u8,
+}
+const _: () = assert!(std::mem::size_of::<PendingPath>() == 8);
+impl PendingPath {
+    const TAIL: u8 = 1;
+    const WEAK: u8 = 2;
+    const AFTER_CALL: u8 = 4;
+    const STRONG: u8 = 8;
+    const FUNCLET: u8 = 16;
+    fn new(at: u32, tail: bool, weak: bool, after_call: bool, strong: bool, funclet: bool) -> Self {
+        let flag = |on: bool, bit: u8| if on { bit } else { 0 };
+        Self {
+            at,
+            flags: flag(tail, Self::TAIL)
+                | flag(weak, Self::WEAK)
+                | flag(after_call, Self::AFTER_CALL)
+                | flag(strong, Self::STRONG)
+                | flag(funclet, Self::FUNCLET),
+        }
+    }
+    /// (address, tail, weak, after-call, strong, funclet).
+    fn parts(self) -> (u32, bool, bool, bool, bool, bool) {
+        let on = |bit: u8| self.flags & bit != 0;
+        (
+            self.at,
+            on(Self::TAIL),
+            on(Self::WEAK),
+            on(Self::AFTER_CALL),
+            on(Self::STRONG),
+            on(Self::FUNCLET),
+        )
+    }
+}
 
 /// What the walk stack, of `pending` entries' capacity, and the geometry
 /// buffer, of `geometry` rows', hold (`Held::Walk`).
@@ -3286,7 +3323,7 @@ impl<'a> Engine<'a, '_, '_> {
         geometry.clear();
         let mut r9 = R9Events::default();
         if walk_room(&self.work, &mut pending, geometry.capacity(), 1, r9.bytes()) {
-            pending.push((start, false, false, false, true, false));
+            pending.push(PendingPath::new(start, false, false, false, true, false));
         } else {
             body.cut = true;
         }
@@ -3295,9 +3332,8 @@ impl<'a> Engine<'a, '_, '_> {
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let mut expected_visited = BTreeMap::<u32, u16>::new();
         let mut local = 0u64;
-        while let Some((mut at, mut tail, mut weak, mut after_call, mut strong, funclet)) =
-            pending.pop()
-        {
+        while let Some(path) = pending.pop() {
+            let (mut at, mut tail, mut weak, mut after_call, mut strong, funclet) = path.parts();
             let mut segment = self.proposals.len();
             loop {
                 if self.stride.tick() {
@@ -3531,7 +3567,7 @@ impl<'a> Engine<'a, '_, '_> {
                     // X86-FINALLY: an SEH funclet (EH4 filter, handler or
                     // `__finally`) owns what its five-byte jumps reach; a C++
                     // funclet does not.
-                    pending.push((target, false, false, false, false, !cxx));
+                    pending.push(PendingPath::new(target, false, false, false, false, !cxx));
                     #[cfg(test)]
                     #[cfg(rdex_x86_lab)]
                     {
@@ -3611,7 +3647,9 @@ impl<'a> Engine<'a, '_, '_> {
                                 body.cut = true;
                                 break;
                             }
-                            pending.push((target, tail, weak, after_call, false, funclet));
+                            pending.push(PendingPath::new(
+                                target, tail, weak, after_call, false, funclet,
+                            ));
                         }
                         strong = false;
                         at = next;
@@ -3659,7 +3697,9 @@ impl<'a> Engine<'a, '_, '_> {
                             body.cut = true;
                             break;
                         }
-                        pending.push((target, tail, weak, after_call, false, funclet));
+                        pending.push(PendingPath::new(
+                            target, tail, weak, after_call, false, funclet,
+                        ));
                         break;
                     }
                     FlowControl::IndirectBranch => {
@@ -3719,7 +3759,9 @@ impl<'a> Engine<'a, '_, '_> {
                                     pending_capacity,
                                     geometry_capacity,
                                 ) {
-                                    pending.push((target, false, weak, after_call, false, funclet));
+                                    pending.push(PendingPath::new(
+                                        target, false, weak, after_call, false, funclet,
+                                    ));
                                 } else {
                                     r9_cut = true;
                                 }
@@ -5119,6 +5161,23 @@ fn discover_with_metadata(
             n.rule = Some(Rule::R7);
         }
     }
+    // X86-FINISH: nothing after the last round reads the decode cache or
+    // the containment index (the output reads the nodes, their sources and
+    // the proposals; the notes and the profile read the counts kept here),
+    // so both are freed before the output is made, not after it: the
+    // output's rows no longer sit on top of them at the build's peak. What
+    // they held stays counted as before (the containment index's count ends
+    // where it used to, below; the decode cache's never did), so the
+    // retained-bytes ceiling, PE0372's admission and PE0370 answer exactly
+    // as they did: the count stays an upper bound on what is live.
+    let decoded_counts = (e.decoded.entries(), e.decoded.pages());
+    let decoded_stats = total_clock.map(|_| e.decoded.stats()).unwrap_or_default();
+    let rebuilds = e.relations.as_ref().map_or(0, Relations::rebuilds);
+    let had_relations = e.relations.is_some();
+    if let Some(graph) = e.relations.take() {
+        graph.free_counted();
+    }
+    checkpoint.release(std::mem::take(&mut e.decoded));
     if !e.work.cut.get() {
         e.refresh_owned_sources(3);
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
@@ -5327,9 +5386,9 @@ fn discover_with_metadata(
     usage.auxiliary_visits = by_stage(&e.auxiliary_visits, &e.auxiliary_visits);
     usage.scan_spending = e.scan_spending.clone();
     usage.table_slot_reads = e.table_slot_reads;
-    e.notes(&out, reasons, converged, scope_text);
+    e.notes(&out, reasons, converged, scope_text, decoded_counts);
     // C1d part 3 (Codex P2-5): a probe boundary once the output is made,
-    // while every structure is still held (the node weight's `output`
+    // while every structure it reads is still held (the node weight's `output`
     // phase).
     round_probe(&e.work);
     if let Some(total_clock) = total_clock {
@@ -5380,8 +5439,8 @@ fn discover_with_metadata(
         eprintln!(
             "x86 parts: {} non_call_rebuilds={} {} walks={} proposals={}",
             parts.join(" "),
-            e.relations.as_ref().map_or(0, Relations::rebuilds),
-            e.decoded.stats(),
+            rebuilds,
+            decoded_stats,
             e.bodies.len(),
             e.proposal_count()
         );
@@ -5394,8 +5453,10 @@ fn discover_with_metadata(
     {
         shadow.finish(&out);
     }
-    if let Some(graph) = e.relations.take() {
-        graph.release();
+    // X86-FINISH: the containment index was freed before the output; its
+    // count ends here, as its release did.
+    if had_relations {
+        e.work.hold(Held::Relations, 0);
     }
     // Engine borrows image and budget; release its owned, large collections
     // through the checkpoint rather than retaining borrowed state there.
@@ -5523,6 +5584,8 @@ impl Engine<'_, '_, '_> {
         reasons: BTreeMap<&'static str, usize>,
         converged: bool,
         scope_text: Option<ScopeText>,
+        // The decode cache's entries and pages, read before it was freed.
+        (decoded_entries, decoded_pages): (usize, usize),
     ) {
         if self.budget.long_walks > 0
             || self.budget.walks_not_made > 0
@@ -5575,8 +5638,8 @@ impl Engine<'_, '_, '_> {
             self.work.unbacked_pages.get(),
             self.work.cache_page_limit,
             self.work.cache_page_cut.get(),
-            self.decoded.entries(),
-            self.decoded.pages(),
+            decoded_entries,
+            decoded_pages,
             self.work.held_limit,
             self.work.held_peak.get(),
             self.work.held_cut.get(),

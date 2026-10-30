@@ -250,7 +250,15 @@ mod measurement {
             }
         } else {
             let pops = ret_pops(image, start, next);
-            if pops.len() == 1 {
+            if let Some((at, delta)) = ret_off_entry_stack(image, start, next) {
+                c.pop_unjudged += 1;
+                c.details.insert(format!(
+                    "{:x}: the ret at {:x} is reached {} bytes from the entry's stack, so it returns into the caller's frame and pops no caller's return address; not judged",
+                    start,
+                    at - image.base(),
+                    delta
+                ));
+            } else if pops.len() == 1 {
                 c.pop_checked += 1;
                 if r.callee_pop() != pops.first().copied().map(i64::from) {
                     c.pop_mismatch += 1;
@@ -269,6 +277,99 @@ mod measurement {
                 ));
             }
         }
+    }
+    /// X86-FINISH: a `ret` this function's own code reaches with the stack
+    /// pointer provably not where it was at entry, and how far from it
+    /// (negative: below). Such a function returns through a word it pushed
+    /// itself, not its caller's return address, so the bytes its run moved
+    /// the stack by are not its `ret` immediate: a frame-setup helper such
+    /// as MSVC's `__EH_prolog` (`push -1; push eax; push fs:[0]; ...;
+    /// push eax; ret`) returns 16 bytes below. The delta is followed only
+    /// through what states its own stack effect (pushes and pops, `add` or
+    /// `sub` of an immediate to `esp`); a call (whose callee may pop its
+    /// arguments) or any other write of `esp` (`mov`, `lea`, `leave`, ...)
+    /// makes it unknown on that path, and an unknown delta judges nothing.
+    fn ret_off_entry_stack(image: &PeImage, start: u32, end: u32) -> Option<(u64, i64)> {
+        use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![(image.base() + u64::from(start), Some(0i64))];
+        let lo = image.base() + u64::from(start);
+        let hi = image.base() + u64::from(end);
+        while let Some((mut at, mut delta)) = pending.pop() {
+            while at >= lo && at < hi && seen.len() < 16384 && seen.insert(at) {
+                let mut bytes = [0; 15];
+                if image.as_memory().read(at, &mut bytes).is_err() {
+                    break;
+                }
+                let ins = Decoder::with_ip(32, &bytes, at, DecoderOptions::NONE).decode();
+                if ins.is_invalid() {
+                    break;
+                }
+                let flow = ins.flow_control();
+                if flow == FlowControl::Return {
+                    match delta {
+                        Some(d) if d != 0 => return Some((at, d)),
+                        _ => break,
+                    }
+                }
+                // `esp` as the destination, or as either operand of an
+                // exchange; reading it (`mov fs:[0], esp`) changes nothing.
+                let is_esp = |n: u32| {
+                    ins.op_kind(n) == OpKind::Register
+                        && ins.op_register(n).full_register32() == Register::ESP
+                };
+                let names_esp = (ins.op_count() > 0 && is_esp(0))
+                    || (matches!(
+                        ins.mnemonic(),
+                        Mnemonic::Xchg | Mnemonic::Xadd | Mnemonic::Cmpxchg
+                    ) && (0..ins.op_count()).any(is_esp));
+                delta = match (flow, ins.mnemonic()) {
+                    (FlowControl::Call | FlowControl::IndirectCall, _) => None,
+                    (
+                        _,
+                        Mnemonic::Push
+                        | Mnemonic::Pop
+                        | Mnemonic::Pushad
+                        | Mnemonic::Popad
+                        | Mnemonic::Pushfd
+                        | Mnemonic::Popfd,
+                    ) if !names_esp => delta.map(|d| d + i64::from(ins.stack_pointer_increment())),
+                    (_, Mnemonic::Add | Mnemonic::Sub)
+                        if ins.op_count() == 2
+                            && ins.op0_kind() == OpKind::Register
+                            && ins.op0_register() == Register::ESP
+                            && ins.op1_kind() != OpKind::Register
+                            && ins.op1_kind() != OpKind::Memory =>
+                    {
+                        let n = ins.immediate(1) as i32 as i64;
+                        delta.map(|d| {
+                            if ins.mnemonic() == Mnemonic::Add {
+                                d + n
+                            } else {
+                                d - n
+                            }
+                        })
+                    }
+                    (_, Mnemonic::Leave | Mnemonic::Enter) => None,
+                    _ if names_esp || ins.stack_pointer_increment() != 0 => None,
+                    _ => delta,
+                };
+                match flow {
+                    FlowControl::IndirectBranch
+                    | FlowControl::Interrupt
+                    | FlowControl::Exception => {
+                        break;
+                    }
+                    FlowControl::UnconditionalBranch => at = ins.near_branch_target(),
+                    FlowControl::ConditionalBranch => {
+                        pending.push((ins.near_branch_target(), delta));
+                        at = ins.next_ip();
+                    }
+                    _ => at = ins.next_ip(),
+                }
+            }
+        }
+        None
     }
     // Follow only this function's reachable instructions, never CALL targets.
     // Indirect tail transfers and functions with no decoded RET are listed.
@@ -412,8 +513,18 @@ mod measurement {
         }
     }
     fn image_ratchets(old: &Value, images: &[Value]) -> Vec<String> {
+        image_ratchets_resetting(old, images, &[])
+    }
+    /// [`image_ratchets`], except that an image `resets` names is not held
+    /// to its recorded baseline's three points (X86-FINISH): only a blessing
+    /// that states a reason for each reset passes one (`baseline_resets`).
+    /// Its runs, a zero-return row and a missing image are still violations.
+    fn image_ratchets_resetting(old: &Value, images: &[Value], resets: &[String]) -> Vec<String> {
         let mut errors = vec![];
         for image in images.iter().filter(|i| i["bucket"] == "system") {
+            let reset = image["label"]
+                .as_str()
+                .is_some_and(|label| resets.iter().any(|r| r.eq_ignore_ascii_case(label)));
             let Some(previous) = old["images"].as_array().and_then(|rows| {
                 rows.iter()
                     .find(|r| r["key"] == image["key"] && r["label"] == image["label"])
@@ -428,7 +539,9 @@ mod measurement {
             if c["runs"] != image["selected"]
                 || before.is_none()
                 || (before.is_some_and(|n| n > 0.0) && c["returned"].as_u64().unwrap_or(0) == 0)
-                || c["reach_percent"].as_f64().unwrap_or(0.0) + 1e-9 < before.unwrap_or(100.0) - 3.0
+                || (!reset
+                    && c["reach_percent"].as_f64().unwrap_or(0.0) + 1e-9
+                        < before.unwrap_or(100.0) - 3.0)
             {
                 errors.push(format!(
                     "per-image ratchet: {} {}: runs {}, selected {}, reach {}%, recorded {:?}%",
@@ -521,15 +634,63 @@ mod measurement {
             Ok(())
         }
     }
+    /// The images whose per-image baseline a blessing resets to what it
+    /// measures (`RDEX_PROBE_REACH_RESET_IMAGE_BASELINE`, labels separated
+    /// by commas) and why (`RDEX_PROBE_REACH_RESET_REASON`, required with
+    /// any reset). X86-FINISH: before this the reset was read only once the
+    /// measurement had no violation, and a dropped image is one, so it could
+    /// never be used.
+    fn reset_request(labels: Option<&str>, reason: Option<&str>) -> Result<Resets, String> {
+        let labels: Vec<String> = labels
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+        let reason = reason.map(str::trim).unwrap_or_default().to_owned();
+        if !labels.is_empty() && reason.is_empty() {
+            return Err(
+                "a per-image baseline reset needs a reason: RDEX_PROBE_REACH_RESET_REASON".into(),
+            );
+        }
+        Ok(Resets { labels, reason })
+    }
+    #[derive(Default)]
+    struct Resets {
+        labels: Vec<String>,
+        reason: String,
+    }
     fn blessed_system(
         mut full: Value,
         previous: Option<&Value>,
         create: bool,
-        reset_image: Option<&str>,
+        resets: &Resets,
     ) -> Result<Value, String> {
         if full["violation_count"].as_u64().unwrap_or(0) != 0 {
             return Err("refusing bless: measurement has violations".into());
         }
+        if !resets.labels.is_empty() && resets.reason.trim().is_empty() {
+            return Err("refusing bless: a baseline reset without a reason".into());
+        }
+        for label in &resets.labels {
+            let measured = full["images"].as_array().is_some_and(|rows| {
+                rows.iter().any(|i| {
+                    i["bucket"] == "system"
+                        && i["label"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(label))
+                })
+            });
+            if !measured {
+                return Err(format!(
+                    "refusing bless: the reset names {label}, which this measurement has no system row for"
+                ));
+            }
+        }
+        let mut reset_rows = previous
+            .and_then(|old| old["baseline_resets"].as_array().cloned())
+            .unwrap_or_default();
         if previous.is_none() && !create {
             return Err(
                 "tracked record absent: creation requires RDEX_PROBE_REACH_CREATE_RECORD=1".into(),
@@ -583,11 +744,15 @@ mod measurement {
                         image["columns"]["L-scratch +R22"]["reach_percent"]
                     );
                 }
-                if reset_image.is_some_and(|label| {
+                if resets.labels.iter().any(|label| {
                     image["label"]
                         .as_str()
                         .is_some_and(|n| n.eq_ignore_ascii_case(label))
-                }) {
+                }) && image["columns"]["L-scratch +R22"]["reach_percent"]
+                    .as_f64()
+                    .is_some_and(|measured| measured < baseline)
+                {
+                    reset_rows.push(json!({"label":image["label"],"key":image["key"],"from":baseline,"to":image["columns"]["L-scratch +R22"]["reach_percent"],"reason":resets.reason,"dated":date}));
                     0.0
                 } else {
                     baseline
@@ -652,7 +817,7 @@ mod measurement {
             content
         };
         Ok(
-            json!({"schema":2,"full":full,"gate":gate,"gate_cost":old.get("gate_cost").cloned().unwrap_or_else(||json!({"dated":date,"status":"not measured"})),"nested_review":old.get("nested_review").cloned().unwrap_or(Value::Null),"registration_audit":old.get("registration_audit").cloned().unwrap_or_else(||json!({"unaudited":0})),"population":dated("population",json!({"source":"FunctionMap; x64 primary pdata, x86 all starts; deterministic stride","per_image":400})),"cross_check_caps":dated("cross_check_caps",json!({"x86_unjudged_percent":X86_UNJUDGED_CAP_PERCENT,"x64_unjudged_percent":X64_UNJUDGED_CAP_PERCENT}))}),
+            json!({"schema":2,"full":full,"gate":gate,"gate_cost":old.get("gate_cost").cloned().unwrap_or_else(||json!({"dated":date,"status":"not measured"})),"nested_review":old.get("nested_review").cloned().unwrap_or(Value::Null),"registration_audit":old.get("registration_audit").cloned().unwrap_or_else(||json!({"unaudited":0})),"baseline_resets":reset_rows,"population":dated("population",json!({"source":"FunctionMap; x64 primary pdata, x86 all starts; deterministic stride","per_image":400})),"cross_check_caps":dated("cross_check_caps",json!({"x86_unjudged_percent":X86_UNJUDGED_CAP_PERCENT,"x64_unjudged_percent":X64_UNJUDGED_CAP_PERCENT}))}),
         )
     }
     struct Starts {
@@ -984,6 +1149,46 @@ mod measurement {
                     Some(false)
                 );
             }
+        }
+    }
+    /// X86-FINISH: the pop cross-check judges no function whose `ret` is
+    /// reached off the entry's stack (SysWOW64 ucrtbase's `__EH_prolog`,
+    /// whose run moves the stack 16 bytes down behind a `ret` of 0), and
+    /// still judges one whose stack effect it cannot follow or that is
+    /// balanced.
+    #[test]
+    fn a_ret_reached_off_the_entry_stack_is_not_judged_and_balanced_code_is() {
+        use super::pe_fixture::*;
+        let eh_prolog = [
+            0x6a, 0xff, 0x50, 0x64, 0xa1, 0, 0, 0, 0, 0x50, 0x8b, 0x44, 0x24, 0x0c, 0x64, 0x89,
+            0x25, 0, 0, 0, 0, 0x89, 0x6c, 0x24, 0x0c, 0x8d, 0x6c, 0x24, 0x0c, 0x50, 0xc3,
+        ];
+        type Case<'a> = (&'a [u8], Option<(u64, i64)>);
+        let cases: [Case; 6] = [
+            (&eh_prolog, Some((0x1e, -16))),
+            // sub esp, 8; ret
+            (&[0x83, 0xec, 0x08, 0xc3], Some((3, -8))),
+            // push ebx; push esi; pop esi; pop ebx; ret 8
+            (&[0x53, 0x56, 0x5e, 0x5b, 0xc2, 0x08, 0x00], None),
+            // sub esp, 8; add esp, 8; ret
+            (&[0x83, 0xec, 0x08, 0x83, 0xc4, 0x08, 0xc3], None),
+            // push 1; call $+5; ret: the callee may pop its argument
+            (&[0x6a, 0x01, 0xe8, 0, 0, 0, 0, 0xc3], None),
+            // push ebp; mov ebp, esp; sub esp, 8; mov esp, ebp; pop ebp; ret
+            (
+                &[0x55, 0x8b, 0xec, 0x83, 0xec, 0x08, 0x8b, 0xe5, 0x5d, 0xc3],
+                None,
+            ),
+        ];
+        for (code, expected) in cases {
+            let fixture = Fixture::x86().section(Section::text(code.to_vec()));
+            let p = PeProcess::from_bytes("ret-stack.dll", &fixture.build()).unwrap();
+            let base = p.image().base() + u64::from(TEXT_RVA);
+            assert_eq!(
+                ret_off_entry_stack(p.image(), TEXT_RVA, TEXT_RVA + code.len() as u32),
+                expected.map(|(at, delta)| (base + at, delta)),
+                "{code:02x?}"
+            );
         }
     }
     fn file_scope_table(image: &PeImage, control_pc: u64) -> Option<u64> {
@@ -1404,7 +1609,7 @@ mod measurement {
         assert!(!bless_enabled(true, true));
         assert!(bless_enabled(false, true));
         let full = json!({"floor_percent":34.0,"images":[image],"totals":{},"seconds":123});
-        let blessed = blessed_system(full, Some(&old), false, None).unwrap();
+        let blessed = blessed_system(full, Some(&old), false, &Resets::default()).unwrap();
         assert_eq!(blessed["gate"]["floor_percent"], 34.0);
         assert_eq!(blessed["full"]["floor_percent"], 34.0);
         assert!(blessed.get("selection").is_none());
@@ -1423,6 +1628,51 @@ mod measurement {
                 .is_ok()
         );
     }
+    /// X86-FINISH: a per-image drop is waived only for the images a
+    /// blessing names with a reason, the new baseline is what was measured,
+    /// and the record keeps the reset (from, to, reason); a reset without a
+    /// reason or naming an image the measurement has no row for is refused.
+    #[test]
+    fn a_baseline_reset_needs_a_reason_waives_only_its_image_and_is_recorded() {
+        let mut old = json!({"schema":2,"gate":{"floor_percent":33.8,"baseline_reach_percent":36.8,"images":[{"label":"a","key":"k","bucket":"system","baseline_reach_percent":50.0},{"label":"b","key":"k","bucket":"system","baseline_reach_percent":50.0}]}});
+        old["full"] = old["gate"].clone();
+        let row = |label: &str, reach: f64| json!({"label":label,"key":"k","bucket":"system","selected":400,"columns":{"L-scratch +R22":{"runs":400,"returned":(reach * 4.0) as u64,"reach_percent":reach}}});
+        let images = [row("a", 40.0), row("b", 40.0)];
+        assert_eq!(image_ratchets(&old["gate"], &images).len(), 2);
+        let only_a = vec!["A".to_owned()];
+        let left = image_ratchets_resetting(&old["gate"], &images, &only_a);
+        assert_eq!(left.len(), 1);
+        assert!(left[0].contains("\"b\""), "{left:?}");
+        // A reset waives the three points, not a row that returned nothing.
+        let mut silent = row("a", 0.0);
+        silent["columns"]["L-scratch +R22"]["returned"] = json!(0);
+        let silent_errors =
+            image_ratchets_resetting(&old["gate"], &[silent, row("b", 49.0)], &only_a);
+        assert_eq!(silent_errors.len(), 1, "{silent_errors:?}");
+        assert!(silent_errors[0].contains(r#""a""#), "{silent_errors:?}");
+        assert!(reset_request(Some("a"), None).is_err());
+        assert!(reset_request(Some("a"), Some("  ")).is_err());
+        assert!(reset_request(None, None).unwrap().labels.is_empty());
+        let resets = reset_request(Some(" a , "), Some("population doubled")).unwrap();
+        assert_eq!(resets.labels, ["a"]);
+        let full = json!({"floor_percent":34.0,"images":[row("a", 40.0), row("b", 49.0)],"totals":{},"skipped":[]});
+        let blessed = blessed_system(full.clone(), Some(&old), false, &resets).unwrap();
+        assert_eq!(blessed["gate"]["images"][0]["baseline_reach_percent"], 40.0);
+        assert_eq!(blessed["gate"]["images"][1]["baseline_reach_percent"], 50.0);
+        let recorded = blessed["baseline_resets"].as_array().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0]["label"], "a");
+        assert_eq!(recorded[0]["from"], 50.0);
+        assert_eq!(recorded[0]["to"], 40.0);
+        assert_eq!(recorded[0]["reason"], "population doubled");
+        let unreasoned = Resets {
+            labels: vec!["a".into()],
+            reason: String::new(),
+        };
+        assert!(blessed_system(full.clone(), Some(&old), false, &unreasoned).is_err());
+        let unknown = reset_request(Some("c"), Some("why")).unwrap();
+        assert!(blessed_system(full, Some(&old), false, &unknown).is_err());
+    }
     #[test]
     fn missing_baselines_creation_rotation_skips_and_nested_review_fail_closed() {
         let mut old = json!({"schema":2,"gate":{"floor_percent":33.8,"baseline_reach_percent":36.8,"images":[{"label":"a","key":"old","bucket":"system","baseline_reach_percent":50.0}]},"gate_cost":{"median_seconds":7.5}});
@@ -1431,9 +1681,9 @@ mod measurement {
         old["population"] = json!({"dated":"2001-01-01","source":"FunctionMap; x64 primary pdata, x86 all starts; deterministic stride","per_image":400});
         old["cross_check_caps"] =
             json!({"dated":"2001-01-01","x86_unjudged_percent":15,"x64_unjudged_percent":1});
-        assert!(blessed_system(full.clone(), None, false, None).is_err());
-        assert!(blessed_system(full.clone(), None, true, None).is_ok());
-        let blessed = blessed_system(full.clone(), Some(&old), false, None).unwrap();
+        assert!(blessed_system(full.clone(), None, false, &Resets::default()).is_err());
+        assert!(blessed_system(full.clone(), None, true, &Resets::default()).is_ok());
+        let blessed = blessed_system(full.clone(), Some(&old), false, &Resets::default()).unwrap();
         assert_eq!(blessed["gate"]["images"][0]["baseline_reach_percent"], 50.0);
         assert_eq!(blessed["gate_cost"], old["gate_cost"]);
         assert_eq!(blessed["population"]["dated"], "2001-01-01");
@@ -1448,7 +1698,7 @@ mod measurement {
             let mut invalid = full.clone();
             invalid["violation_count"] = json!(1);
             assert!(
-                blessed_system(invalid, Some(&old), false, None).is_err(),
+                blessed_system(invalid, Some(&old), false, &Resets::default()).is_err(),
                 "bless must reject {kind}"
             );
         }
@@ -1465,15 +1715,16 @@ mod measurement {
         );
         let mut higher = old.clone();
         higher["gate"]["baseline_reach_percent"] = json!(40.0);
-        let retained = blessed_system(full.clone(), Some(&higher), false, None).unwrap();
+        let retained =
+            blessed_system(full.clone(), Some(&higher), false, &Resets::default()).unwrap();
         assert_eq!(retained["gate"]["baseline_reach_percent"], 40.0);
         assert_eq!(retained["full"]["baseline_reach_percent"], 40.0);
         let mut broken = full.clone();
         broken["skipped"] = json!([{"label":"a"}]);
-        assert!(blessed_system(broken, Some(&old), false, None).is_err());
+        assert!(blessed_system(broken, Some(&old), false, &Resets::default()).is_err());
         let mut broken = full.clone();
         broken["images"][0]["columns"]["L-scratch +R22"]["runs"] = json!(99);
-        assert!(blessed_system(broken, Some(&old), false, None).is_err());
+        assert!(blessed_system(broken, Some(&old), false, &Resets::default()).is_err());
         let mut zero = image.clone();
         zero["columns"]["L-scratch +R22"]["returned"] = json!(0);
         assert!(!image_ratchets(&old["gate"], &[zero]).is_empty());
@@ -1650,6 +1901,19 @@ mod measurement {
             std::env::var("RDEX_PROBE_REACH_BLESS").as_deref() == Ok("1"),
         );
         let create_record = std::env::var("RDEX_PROBE_REACH_CREATE_RECORD").as_deref() == Ok("1");
+        let resets = if bless {
+            reset_request(
+                std::env::var("RDEX_PROBE_REACH_RESET_IMAGE_BASELINE")
+                    .ok()
+                    .as_deref(),
+                std::env::var("RDEX_PROBE_REACH_RESET_REASON")
+                    .ok()
+                    .as_deref(),
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+        } else {
+            Resets::default()
+        };
         let optional_record = corpus.is_some() || (bless && create_record);
         if let Some(dir) = &corpus {
             validate_record_destination(&record_file, dir).expect("record must be outside corpus");
@@ -1968,7 +2232,11 @@ mod measurement {
             }
             let ratchet = record_floor(previous_record.as_ref(), mode)
                 .expect("existing reach record must contain floor_percent");
-            violations.extend(image_ratchets(&old[mode], &images));
+            violations.extend(image_ratchets_resetting(
+                &old[mode],
+                &images,
+                &resets.labels,
+            ));
             violations.extend(denominator_violations(&images));
             for row in &skipped {
                 violations.push(format!(
@@ -2063,15 +2331,8 @@ mod measurement {
                     );
                     write_record(
                         &record_file,
-                        &blessed_system(
-                            value,
-                            previous_record.as_ref(),
-                            create_record,
-                            std::env::var("RDEX_PROBE_REACH_RESET_IMAGE_BASELINE")
-                                .ok()
-                                .as_deref(),
-                        )
-                        .expect("safe tracked blessing"),
+                        &blessed_system(value, previous_record.as_ref(), create_record, &resets)
+                            .expect("safe tracked blessing"),
                     );
                 }
             });

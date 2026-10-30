@@ -377,6 +377,64 @@ fn a_record_on_an_unmapped_stack_page_is_refused_naming_it() {
     }
 }
 
+/// A well-formed record whose `Handler` is in no executable memory —
+/// nothing mapped there, or a page mapped without execute permission — is
+/// refused by name before any call: the host never calls such a handler
+/// (its `RtlIsValidHandler` finds no image and no executable page there),
+/// and calling it would only fault at its first fetch, dispatch that fault
+/// to the same handler, and recurse to the depth limit. Task X86-FINISH:
+/// SysWOW64 ntdll's `ExecuteHandler2@20`, probed with a sentinel `edx`,
+/// registers exactly such a handler (a scratch sentinel page, mapped for
+/// reading and writing).
+#[test]
+fn a_handler_in_no_executable_memory_is_refused_by_name_before_any_call() {
+    use iced_x86::code_asm::*;
+    use remu64::Permission;
+    use remu64::memory::MemoryTrait as _;
+    let handler = 0x5EED_0200u32;
+    for (mapped, place) in [
+        (None, "is not mapped"),
+        (
+            Some(Permission::READ | Permission::WRITE),
+            "is mapped without execute permission",
+        ),
+    ] {
+        let mut executor = bare::executor();
+        let bytes = bare::assemble(bare::CODE, |a| {
+            a.push(handler as i32)?;
+            a.push(dword_ptr(0u32).fs())?;
+            a.mov(dword_ptr(0u32).fs(), esp)?;
+            a.xor(eax, eax)?;
+            a.mov(dword_ptr(eax), eax)?;
+            a.ret()
+        });
+        let memory = &mut executor.vm_context.engine.memory;
+        memory.write(bare::CODE, &bytes).unwrap();
+        if let Some(permissions) = mapped {
+            memory
+                .map(u64::from(handler) & !0xfff, 0x1000, permissions)
+                .unwrap();
+        }
+        let error = bare::run(&mut executor)
+            .expect_err("a handler in no executable memory must end the run by name")
+            .to_string();
+        for needle in [
+            "the handler at 0x5eed0200 of the EXCEPTION_REGISTRATION_RECORD at",
+            &format!("(record 0 of the FS:[0] chain) {place}"),
+            "STATUS_ACCESS_VIOLATION",
+        ] {
+            assert!(
+                error.contains(needle),
+                "the refusal must say `{needle}`; it says: {error}"
+            );
+        }
+        assert!(
+            !error.contains("guest-call depth"),
+            "the handler must not be called; it says: {error}"
+        );
+    }
+}
+
 /// The x86 `RtlUnwind` walks whatever record it is handed: `STATUS_LONGJUMP`
 /// and `STATUS_UNWIND_CONSOLIDATE` are what the x64 `RtlUnwindEx` and
 /// `RtlRestoreContext` act on, and the x86 shim has no such rule — a

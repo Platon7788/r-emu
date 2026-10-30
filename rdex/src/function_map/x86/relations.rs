@@ -963,8 +963,15 @@ impl<'c, 'p> Relations<'c, 'p> {
     /// Release the index; what it held is no longer counted. Nothing grows
     /// after a release (the build is over, or cut), so the reaper may free
     /// it while the term reads zero.
-    pub(super) fn release(mut self) {
+    pub(super) fn release(self) {
         self.work.hold(Held::Relations, 0);
+        self.free_counted();
+    }
+    /// Free the index's memory but leave what it held counted (X86-FINISH):
+    /// the owner zeroes `Held::Relations` itself where the count used to
+    /// end, so every count, peak and ceiling answer reads as before while
+    /// the bytes are already gone.
+    pub(super) fn free_counted(mut self) {
         self.checkpoint.release((
             self.owners,
             self.chains.take(),

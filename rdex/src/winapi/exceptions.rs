@@ -2357,6 +2357,29 @@ impl WindowsEnvironment {
                 disposition: None,
                 registration: Some(frame),
             };
+            // X86-FINISH: a handler in no executable memory is never called.
+            // The host's `RtlIsValidHandler` finds no image and no
+            // executable page there and the fault goes second-chance
+            // (inferred from ntdll, not measured). A call here would fault
+            // at its first fetch (the engine refuses to execute a page
+            // without execute permission, as the host's DEP does), be
+            // dispatched to the same handler, and recurse to the depth limit.
+            // The memory is judged as it stands: a caller's fault hook that
+            // would map the page or grant it execute permission at the
+            // fetch is not asked (none of this crate's hooks does either).
+            // Any other error of the backing is the backing's, passed on.
+            let place = match engine.memory.permissions(handler) {
+                Ok(permissions) if permissions.contains(remu64::Permission::EXEC) => None,
+                Ok(_) => Some("is mapped without execute permission"),
+                Err(EmulatorError::UnmappedMemory { .. }) => Some("is not mapped"),
+                Err(error) => return Err(error),
+            };
+            if let Some(place) = place {
+                return Err(EmulatorError::HookError(format!(
+                    "dispatching {record}: the handler at {handler:#x} of the EXCEPTION_REGISTRATION_RECORD at {frame:#x} (record {} of the FS:[0] chain) {place}; the host's dispatcher does not call a handler outside every image and every executable page (RtlIsValidHandler) and lets the fault go second-chance (inferred from ntdll, not measured)",
+                    walk.walked - 1
+                )));
+            }
             engine
                 .memory
                 .write_u32(structures.dispatcher_at, frame as u32)?;
