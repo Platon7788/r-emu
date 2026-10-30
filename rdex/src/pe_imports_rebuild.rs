@@ -59,7 +59,10 @@
 //! per descriptor: task ARCH-AUDIT-3c), [`MAX_IAT_CANDIDATES`] on the runs
 //! reported, [`MAX_IMPORT_DESCRIPTORS`] on the delay-load chain and the
 //! builder's descriptors, `MAX_IMPORT_NAME_LENGTH` on every string the walk
-//! reads; every RVA held to `SizeOfImage`, and every byte read through the
+//! reads, and [`MAX_IMPORT_NAME_BYTES`] on the names a rebuild copies out
+//! of the export tables (each resolving slot's library name, export name
+//! and aliases, task IMPNAME2); every RVA held to `SizeOfImage`, and every
+//! byte read through the
 //! module source, so a byte the memory does not hold is refused, never read
 //! as zero;
 //! every address is `checked_add`ed and an overflow is refused naming the
@@ -86,7 +89,9 @@ use remu64::memory::MemoryTrait;
 use crate::byte_source::{Chunk, Chunks};
 use crate::cancel::{self, Checkpoint, ReadOptions};
 use crate::diagnostics::{self, Diagnostics, Refusal};
-use crate::limits::{MAX_IAT_CANDIDATES, MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS};
+use crate::limits::{
+    MAX_IAT_CANDIDATES, MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS, MAX_IMPORT_NAME_BYTES,
+};
 use crate::module_source::{MappedModule, ModuleSource, read_rva};
 use crate::pe_exports::{PeExport, PeExportTarget};
 use crate::pe_imports::{ImportName, PeImport, PeImportsError, ThunkWidth, walk_delay_imports};
@@ -240,6 +245,20 @@ pub enum PeImportsRebuildError {
     /// this way; `TooManySlots`, `Unreadable` and `AddressOverflow` stay for
     /// what the rebuild reads itself (an IAT range, a delay-load IAT slot).
     DelayDirectory(PeImportsError),
+    /// The resolved slots would copy more than [`MAX_IMPORT_NAME_BYTES`]
+    /// bytes of names out of the export tables (task IMPNAME2): per slot in
+    /// a loaded module, that module's file name, and, when an export lies at
+    /// the slot's address, every name there (the import's and its aliases).
+    /// Refused before the copies are made; the message carries no name, so
+    /// it is bounded whatever the tables hold.
+    NameBytesAboveCeiling {
+        /// The module base.
+        base: u64,
+        /// The bytes the slots would copy, over every module they lie in.
+        bytes: u64,
+        /// The ceiling, [`MAX_IMPORT_NAME_BYTES`].
+        cap: usize,
+    },
 }
 
 impl fmt::Display for PeImportsRebuildError {
@@ -313,6 +332,10 @@ impl fmt::Display for PeImportsRebuildError {
                 "the IAT candidate scan or the import rebuild was cancelled: the caller's probe answered true, and nothing it had read is returned",
             ),
             E::DelayDirectory(error) => write!(f, "{error}"),
+            E::NameBytesAboveCeiling { base, bytes, cap } => write!(
+                f,
+                "the import address table (or delay-load IAT) slots of the module mapped at {base:#x} resolve to {bytes} bytes of names (each slot's library name and every export name at its address, counted once per slot), above MAX_IMPORT_NAME_BYTES ({cap}); the rebuild is refused rather than copied"
+            ),
         }
     }
 }
@@ -374,20 +397,29 @@ impl RebuiltImports {
 // The export index: address → export, per module
 // ===========================================================================
 
+/// The names at one export address: `(ordinal, name)` sorted by ordinal,
+/// and the bytes of every name (task IMPNAME2).
+type NamesAt = (Vec<(u16, Option<String>)>, u64);
+
 /// One module's exports keyed by RVA — what a slot value is looked up in.
 struct AddressIndex {
-    /// `(ordinal, name)` per RVA, sorted by ordinal.
-    by_rva: BTreeMap<u32, Vec<(u16, Option<String>)>>,
+    /// `(ordinal, name)` per RVA, sorted by ordinal, and the bytes of every
+    /// name there: what [`name_at`](Self::name_at) copies for one slot
+    /// (task IMPNAME2).
+    by_rva: BTreeMap<u32, NamesAt>,
 }
 
 impl AddressIndex {
     fn build(exports: Vec<PeExport>) -> Self {
-        let mut by_rva: BTreeMap<u32, Vec<(u16, Option<String>)>> = BTreeMap::new();
+        let mut by_rva: BTreeMap<u32, NamesAt> = BTreeMap::new();
         for export in exports {
             if let PeExportTarget::Address { rva } = export.target
                 && rva != 0
             {
-                let entries = by_rva.entry(rva).or_default();
+                let (entries, bytes) = by_rva.entry(rva).or_default();
+                *bytes = export
+                    .names()
+                    .fold(*bytes, |sum, name| sum.saturating_add(name.len() as u64));
                 // The slot's primary name, then its aliases in table order
                 // (task R25.3): every one is a name at this RVA.
                 entries.push((export.ordinal, export.name));
@@ -399,7 +431,7 @@ impl AddressIndex {
                 );
             }
         }
-        for names in by_rva.values_mut() {
+        for (names, _) in by_rva.values_mut() {
             // By ordinal; stable, so a slot keeps its primary before its
             // aliases.
             names.sort_by_key(|(ordinal, _)| *ordinal);
@@ -407,9 +439,15 @@ impl AddressIndex {
         AddressIndex { by_rva }
     }
 
+    /// The bytes [`name_at`](Self::name_at) copies for `rva`: every name
+    /// there. `None` where no export lies.
+    fn name_bytes_at(&self, rva: u32) -> Option<u64> {
+        self.by_rva.get(&rva).map(|(_, bytes)| *bytes)
+    }
+
     /// The import name for the export at `rva`, and every other name there.
     fn name_at(&self, rva: u32) -> Option<(ImportName, Vec<String>)> {
-        let entries = self.by_rva.get(&rva)?;
+        let (entries, _) = self.by_rva.get(&rva)?;
         let named: Vec<&str> = entries
             .iter()
             .filter_map(|(_, name)| name.as_deref())
@@ -476,6 +514,20 @@ enum Outcome {
     Import(PeImport, Vec<String>),
     NoExportThere(String),
     NoModule,
+    /// [`Keep::Verdict`]'s answer: whether an export lies at the slot's
+    /// address, no name copied.
+    Resolves(bool),
+}
+
+/// What [`resolve_slots`] makes of a slot (task IMPNAME2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// The import, its aliases and an unresolved slot's module name, every
+    /// name charged against [`MAX_IMPORT_NAME_BYTES`] before it is copied.
+    Names,
+    /// Only whether the slot resolves: the candidate scan keeps the slot's
+    /// RVA and no name, so it copies none.
+    Verdict,
 }
 
 /// Resolve `slots` (`(iat_rva, value)`, every value non-zero) through the
@@ -485,12 +537,28 @@ enum Outcome {
 /// `exports_of` — one export walk per module, the fan-out's unit of work; a
 /// cancelled module resolves nothing, and the door settles the call as
 /// `Cancelled` (task FACADE4).
+///
+/// Under [`Keep::Names`] each module's slots are charged before any of
+/// their names is copied: per slot, the module's file name and the bytes of
+/// every export name at the slot's address. The charges are added to one
+/// count shared by the fan-out; a module whose charge takes the count past
+/// [`MAX_IMPORT_NAME_BYTES`] copies nothing, so at most that many bytes of
+/// names are ever made, and the call is refused
+/// ([`PeImportsRebuildError::NameBytesAboveCeiling`]) when the count over
+/// every module is past it. The count is a sum, so the verdict and the
+/// bytes it names do not depend on the order the modules ran in (task
+/// IMPNAME2: 16,384 slots naming one export with sixteen 4,096-byte names
+/// were a gigabyte of copies, `fuzz_regressions`'
+/// `many_slots_of_one_long_named_export_are_bounded`).
 fn resolve_slots(
     slots: Vec<(u32, u64)>,
     modules: &ModuleTable<'_>,
     exports_of: &ExportsOf<'_>,
     checkpoint: &Checkpoint<'_>,
-) -> Vec<Resolved> {
+    keep: Keep,
+    base: u64,
+) -> RebuildResult<Vec<Resolved>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
     // Group by owning module on this thread; the fan-out below reads no
     // guest memory.
     let mut per_module: BTreeMap<usize, Vec<(u32, u64)>> = BTreeMap::new();
@@ -506,20 +574,64 @@ fn resolve_slots(
         }
     }
     let work: Vec<(usize, Vec<(u32, u64)>)> = per_module.into_iter().collect();
+    let held = AtomicU64::new(0);
+    let cap = MAX_IMPORT_NAME_BYTES as u64;
     let resolve_one = |(index, slots): &(usize, Vec<(u32, u64)>)| -> Vec<Resolved> {
         if checkpoint.poll() {
             return Vec::new();
         }
         let module = modules.get(*index);
-        let library = bare_name(module);
         let index = exports_of(module.base_address).map(AddressIndex::build);
+        let rva_of = |value: u64| u32::try_from(value - module.base_address).ok();
+        if keep == Keep::Verdict {
+            return slots
+                .iter()
+                .map(|&(iat_rva, value)| {
+                    let found = index
+                        .as_ref()
+                        .zip(rva_of(value))
+                        .and_then(|(index, rva)| index.name_bytes_at(rva))
+                        .is_some();
+                    Resolved {
+                        iat_rva,
+                        value,
+                        outcome: Outcome::Resolves(found),
+                    }
+                })
+                .collect();
+        }
+        // The charge first, from lengths alone: nothing is copied for a
+        // module that would take the count past the ceiling.
+        let library = bare_name(module);
+        let charge = slots.iter().fold(0u64, |sum, &(_, value)| {
+            let names = index
+                .as_ref()
+                .zip(rva_of(value))
+                .and_then(|(index, rva)| index.name_bytes_at(rva))
+                .unwrap_or(0);
+            sum.saturating_add(library.len() as u64)
+                .saturating_add(names)
+        });
+        // Saturating, so a total past `u64::MAX` still reads as past the
+        // ceiling whatever the order.
+        let mut before = held.load(Ordering::Relaxed);
+        while let Err(now) = held.compare_exchange_weak(
+            before,
+            before.saturating_add(charge),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            before = now;
+        }
+        if before.saturating_add(charge) > cap {
+            return Vec::new();
+        }
         slots
             .iter()
             .map(|&(iat_rva, value)| {
-                let rva = u32::try_from(value - module.base_address).ok();
                 let found = index
                     .as_ref()
-                    .zip(rva)
+                    .zip(rva_of(value))
                     .and_then(|(index, rva)| index.name_at(rva));
                 let outcome = match found {
                     Some((name, aliases)) => Outcome::Import(
@@ -541,9 +653,17 @@ fn resolve_slots(
             .collect()
     };
     let mut resolved: Vec<Resolved> = fan_out(&work, resolve_one).into_iter().flatten().collect();
+    let bytes = held.into_inner();
+    if bytes > cap {
+        return Err(PeImportsRebuildError::NameBytesAboveCeiling {
+            base,
+            bytes,
+            cap: MAX_IMPORT_NAME_BYTES,
+        });
+    }
     resolved.extend(homeless);
     resolved.sort_by_key(|slot| slot.iat_rva);
-    resolved
+    Ok(resolved)
 }
 
 /// `work.iter().map(f)` — in parallel under the `parallel` feature. The
@@ -580,6 +700,10 @@ fn fold(resolved: Vec<Resolved>) -> RebuiltImports {
                 value: slot.value,
                 module: None,
             }),
+            // Only the candidate scan asks for verdicts, and it folds none.
+            Outcome::Resolves(_) => {
+                unreachable!("a verdict is never folded into a rebuild")
+            }
         }
     }
     out
@@ -733,7 +857,14 @@ fn rebuild_under(
     checkpoint.check()?;
     let slots = read_iat_slots(&module, iat, checkpoint)?;
     let table = ModuleTable::new(modules);
-    Ok(fold(resolve_slots(slots, &table, exports_of, checkpoint)))
+    Ok(fold(resolve_slots(
+        slots,
+        &table,
+        exports_of,
+        checkpoint,
+        Keep::Names,
+        base,
+    )?))
 }
 
 /// [`rebuild_imports_from_memory`] with every unresolved slot as a
@@ -1062,11 +1193,12 @@ fn candidates_in<S: ModuleSource + ?Sized>(
     // module).
     let slots: Vec<(u32, u64)> = hits.into_iter().collect();
     checkpoint.check()?;
-    let resolving: Vec<u32> = resolve_slots(slots, &table, exports_of, checkpoint)
-        .into_iter()
-        .filter(|slot| matches!(slot.outcome, Outcome::Import(..)))
-        .map(|slot| slot.iat_rva)
-        .collect();
+    let resolving: Vec<u32> =
+        resolve_slots(slots, &table, exports_of, checkpoint, Keep::Verdict, base)?
+            .into_iter()
+            .filter(|slot| matches!(slot.outcome, Outcome::Resolves(true)))
+            .map(|slot| slot.iat_rva)
+            .collect();
     checkpoint.check()?;
 
     // Pass 3: runs. One zero slot joins; anything else ends the run — a
@@ -1240,7 +1372,7 @@ fn rebuild_delay_imports<S: ModuleSource + ?Sized>(
     // Snapped slots by address; anything that does not resolve by address
     // falls back to the descriptor's table when it has an entry there.
     let table = ModuleTable::new(modules);
-    let mut resolved = resolve_slots(slots, &table, exports_of, checkpoint);
+    let mut resolved = resolve_slots(slots, &table, exports_of, checkpoint, Keep::Names, base)?;
     for slot in &mut resolved {
         if !matches!(slot.outcome, Outcome::Import(..))
             && let Some(from_table) = fallback.remove(&slot.iat_rva)
@@ -1612,6 +1744,123 @@ mod tests {
         );
         assert_eq!(index.name_at(0x20), Some((ImportName::Ordinal(6), vec![])));
         assert_eq!(index.name_at(0x30), None);
+        // What `name_at` copies, counted without copying (task IMPNAME2).
+        assert_eq!(index.name_bytes_at(0x10), Some(9));
+        assert_eq!(index.name_bytes_at(0x20), Some(0));
+        assert_eq!(index.name_bytes_at(0x30), None);
+    }
+
+    /// Task IMPNAME2: the names a rebuild copies are charged before they are
+    /// made, per slot the module's file name and every name at the address.
+    /// At `MAX_IMPORT_NAME_BYTES` exactly the slots, spread over two
+    /// modules, are answered; one byte past (a slot in a third module, `c`,
+    /// at an address it does not export: its 1-byte file name) the rebuild
+    /// is refused naming the bytes and the ceiling and no name, while the
+    /// candidate scan's verdicts copy nothing and are not refused. Every
+    /// module adds its charge before the ceiling is checked, so the total
+    /// does not depend on the order the fan-out runs them in.
+    #[test]
+    fn the_rebuild_charges_its_name_copies_and_refuses_one_byte_past_the_ceiling() {
+        const PER_SLOT: usize = 4096;
+        let modules = vec![
+            ModuleInfo {
+                name: r"C:\x\a.dll".into(),
+                base_address: 0x10_0000,
+                size: 0x1000,
+                path: None,
+            },
+            ModuleInfo {
+                name: "b.dll".into(),
+                base_address: 0x20_0000,
+                size: 0x1000,
+                path: None,
+            },
+            ModuleInfo {
+                name: "c".into(),
+                base_address: 0x30_0000,
+                size: 0x1000,
+                path: None,
+            },
+        ];
+        let table = ModuleTable::new(&modules);
+        // `a.dll` and `b.dll` are 5 bytes: one name of 4,091 at 0x10 makes a
+        // slot 4,096 bytes; a second export at 0x20 has a 1-byte name.
+        let exports_of = |base: u64| {
+            (base != 0x30_0000).then(|| {
+                vec![
+                    PeExport {
+                        ordinal: 1,
+                        name: Some("n".repeat(PER_SLOT - 5)),
+                        aliases: Vec::new(),
+                        target: PeExportTarget::Address { rva: 0x10 },
+                    },
+                    PeExport {
+                        ordinal: 2,
+                        name: Some("z".into()),
+                        aliases: Vec::new(),
+                        target: PeExportTarget::Address { rva: 0x20 },
+                    },
+                ]
+            })
+        };
+        let at_edge = MAX_IMPORT_NAME_BYTES / PER_SLOT;
+        // Half the slots in each module.
+        let slots = |count: usize| -> Vec<(u32, u64)> {
+            (0..count)
+                .map(|i| {
+                    let base = if i % 2 == 0 { 0x10_0000 } else { 0x20_0000 };
+                    (0x1000 + 8 * i as u32, base + 0x10)
+                })
+                .collect()
+        };
+        let never = Checkpoint::never();
+        let answered = resolve_slots(
+            slots(at_edge),
+            &table,
+            &exports_of,
+            &never,
+            Keep::Names,
+            0x40_0000,
+        )
+        .expect("at the ceiling the slots are answered");
+        assert_eq!(fold(answered).imports.len(), at_edge);
+        // One byte past: a slot in `c`, which exports nothing there, holds
+        // its 1-byte file name (an unresolved slot's module is a copy too).
+        let mut past = slots(at_edge);
+        past.push((0x9000, 0x30_0000 + 0x30));
+        let past_bytes = (MAX_IMPORT_NAME_BYTES + 1) as u64;
+        let refusal = resolve_slots(
+            past.clone(),
+            &table,
+            &exports_of,
+            &never,
+            Keep::Names,
+            0x40_0000,
+        )
+        .err()
+        .expect("one byte past the ceiling is refused");
+        assert_eq!(
+            refusal,
+            PeImportsRebuildError::NameBytesAboveCeiling {
+                base: 0x40_0000,
+                bytes: past_bytes,
+                cap: MAX_IMPORT_NAME_BYTES,
+            }
+        );
+        let text = refusal.to_string();
+        assert!(
+            text.contains("MAX_IMPORT_NAME_BYTES") && !text.contains("nnnn") && text.len() < 400,
+            "{text}"
+        );
+        let verdicts = resolve_slots(past, &table, &exports_of, &never, Keep::Verdict, 0x40_0000)
+            .expect("verdicts copy no name and are not charged");
+        assert_eq!(
+            verdicts
+                .iter()
+                .filter(|slot| matches!(slot.outcome, Outcome::Resolves(true)))
+                .count(),
+            at_edge
+        );
     }
 
     #[test]

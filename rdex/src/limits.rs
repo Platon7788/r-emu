@@ -680,8 +680,22 @@ pub const MAX_IMPORT_NAME_LENGTH: usize = 4096;
 /// relocated-pointer source), as the function map had already lost the
 /// imports themselves.
 ///
-/// Not covered: the names `pe_imports_rebuild.rs` resolves per IAT slot
-/// from export tables, which it copies itself; and the description of a
+/// The same ceiling holds the names `pe_imports_rebuild.rs` copies per IAT
+/// slot out of the export tables (task IMPNAME2): per slot in a loaded
+/// module, its file name and every export name at the slot's address,
+/// charged before the copies are made and refused past it
+/// (`PeImportsRebuildError::NameBytesAboveCeiling`); its candidate scan
+/// copies no name. A delay-load rebuild holds the walk's names and its own,
+/// so at most twice the ceiling. Sixteen 4,096-byte names at one address
+/// and 16,384 slots naming it were 1,083,362,584 bytes of rebuild before
+/// (`fuzz_regressions::many_slots_of_one_long_named_export_are_bounded`).
+/// Real exporters, measured 2026-10-30 over 6,273 System32 and SysWOW64
+/// DLLs: the most names at one address is 14,692 bytes (146 names,
+/// `migcore.dll`), so the ceiling admits at least 4,567 slots even were
+/// every slot at that address; real import walks hold at most 1,819
+/// imports (`fuzz_regressions::measure_the_rebuild_name_bytes_per_slot`).
+///
+/// Not covered: the description of a
 /// read answered in part with zero fill (a truncated file read leniently),
 /// which names the import's library and is kept once per such read: at
 /// most one per import the ceiling admitted, so about as many bytes again

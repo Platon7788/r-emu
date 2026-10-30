@@ -6231,3 +6231,71 @@ fn the_decision_revision_is_byte_identical() {
         "x86_recall_fin.rs moved"
     );
 }
+
+/// Audit register L1 (X86-C2), first fixture: x86 discovery on a module read
+/// back out of memory, the dump path, decides as it does on the file. A
+/// direct call's target is published with the same evidence by
+/// `FunctionMap::of` over the file and `of_mapped_memory` over the module
+/// mapped at its base.
+#[test]
+fn l1_a_module_read_out_of_memory_discovers_as_its_file_does() {
+    use remu64::memory::OwnedMemory;
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    let image = f.image(true);
+    let from_file = FunctionMap::of(&image, None);
+    let mut memory = OwnedMemory::<{ remu64::DEFAULT_PAGE_SIZE }>::new();
+    image.map_into(&mut memory).expect("maps");
+    let from_memory =
+        FunctionMap::of_mapped_memory(&memory, image.base(), None).expect("the module reads");
+    let starts = |map: &FunctionMap| -> Vec<(u32, Vec<Evidence>)> {
+        map.functions()
+            .iter()
+            .map(|f| (f.start, f.evidence.clone()))
+            .collect()
+    };
+    assert_eq!(starts(&from_memory), starts(&from_file));
+    assert!(
+        from_memory
+            .function_starting_at(0x1200)
+            .is_some_and(|f| f.evidence.contains(&Evidence::DirectCall { site: 0x1000 })),
+        "{:?}",
+        starts(&from_memory)
+    );
+    assert!(from_memory.diagnostics().by_code("PE0376").is_empty());
+}
+
+/// Audit register L1 (X86-C2), second fixture: a dump that did not capture
+/// the module's relocation page. The directory is declared but its bytes are
+/// not held, so the relocation read gives no site; discovery is refused for
+/// the whole image as it is for an image without relocations (`PE0376`,
+/// `NoRelocations`): the call target stays a candidate and nothing is
+/// published from discovery. Pins today's answer: a partly captured `.reloc`
+/// costs every x86 start (adversarial F7, P-4).
+#[test]
+fn l1_b_a_dump_without_its_relocation_page_discovers_nothing() {
+    use remu64::memory::{MemoryTrait as _, OwnedMemory};
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    let image = f.image(true);
+    let (reloc_rva, _) = image.data_directory(5).expect("a relocation directory");
+    let mut memory = OwnedMemory::<{ remu64::DEFAULT_PAGE_SIZE }>::new();
+    image.map_into(&mut memory).expect("maps");
+    memory
+        .unmap(image.base() + u64::from(reloc_rva & !0xfff), 0x1000)
+        .expect("unmaps the relocation page");
+    let map = FunctionMap::of_mapped_memory(&memory, image.base(), None).expect("the dump reads");
+    assert!(map.function_starting_at(0x1200).is_none());
+    assert!(
+        map.candidates()
+            .iter()
+            .any(|c| c.start == 0x1200 && c.reason == Reason::NoRelocations),
+        "{:?}",
+        map.candidates()
+    );
+    assert_eq!(map.diagnostics().by_code("PE0376").len(), 1);
+}

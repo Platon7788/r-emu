@@ -1819,3 +1819,229 @@ fn measure_the_import_name_bytes() {
         most_per_byte.1
     );
 }
+
+/// Task IMPNAME2: an exporter whose one address carries `names` export
+/// names of `MAX_EXPORT_NAME_LENGTH` (4,096) bytes each, and an importer
+/// whose data section holds `slots` 64-bit slots, every one that address,
+/// both mapped into one memory with the module list a dump would give the
+/// rebuild. Built here, never committed.
+struct ManySlotsOfOneLongNamedExport {
+    memory: remu64::memory::OwnedMemory<{ remu64::DEFAULT_PAGE_SIZE }>,
+    modules: Vec<rdex::process_trait::ModuleInfo>,
+}
+
+const IMPNAME2_EXPORTER: u64 = 0x0002_0000_0000;
+const IMPNAME2_IMPORTER: u64 = 0x0003_0000_0000;
+
+fn many_slots_of_one_long_named_export(slots: u32, names: usize) -> ManySlotsOfOneLongNamedExport {
+    use fuzz_oracles::pe_fixture::*;
+    let length = rdex::limits::MAX_EXPORT_NAME_LENGTH;
+    let entries: Vec<(Option<&'static str>, Exported)> = (0..names)
+        .map(|index| {
+            // Sorted, as a name table is: a common prefix, then the index.
+            let name = format!("{}{index:04}", "a".repeat(length - 4));
+            let name: &'static str = Box::leak(name.into_boxed_str());
+            (Some(name), Exported::Rva(0x1000))
+        })
+        .collect();
+    let blob = build_export_blob(DATA_RVA, "exporter.dll", 1, &entries);
+    let end = (DATA_RVA + blob.bytes.len() as u32).next_multiple_of(0x1000);
+    let exporter = Fixture {
+        size_of_image: end,
+        ..Fixture::x64()
+    }
+    .image_base(IMPNAME2_EXPORTER)
+    .section(Section::text(vec![0xc3; 0x40]))
+    .exports(&blob)
+    .build();
+    let value = (IMPNAME2_EXPORTER + 0x1000).to_le_bytes();
+    let data: Vec<u8> = (0..slots).flat_map(|_| value).collect();
+    let end = (DATA_RVA + data.len() as u32).next_multiple_of(0x1000);
+    let importer = Fixture {
+        size_of_image: end,
+        ..Fixture::x64()
+    }
+    .image_base(IMPNAME2_IMPORTER)
+    .section(Section::text(vec![0xc3; 0x40]))
+    .section(Section::data(data))
+    .directory(DIRECTORY_IAT, DATA_RVA, 0)
+    .build();
+    let mut memory = remu64::memory::OwnedMemory::new();
+    let mut modules = Vec::new();
+    for (file, base, name) in [
+        (exporter, IMPNAME2_EXPORTER, "EXPORTER.dll"),
+        (importer, IMPNAME2_IMPORTER, "importer.dll"),
+    ] {
+        let image = rdex::PeImage::load_at(&file, base).expect("the fixture loads");
+        image.map_into(&mut memory).expect("the fixture maps");
+        modules.push(rdex::process_trait::ModuleInfo {
+            name: name.to_string(),
+            base_address: image.base(),
+            size: image.size_of_image(),
+            path: None,
+        });
+    }
+    ManySlotsOfOneLongNamedExport { memory, modules }
+}
+
+/// Task IMPNAME2 (IMPNAME's follow-up): `pe_imports_rebuild` resolves each
+/// IAT slot through the exporter's table and copied, per slot, the library
+/// name, the export's name and every alias at its address. Sixteen
+/// 4,096-byte names at one address and 16,384 slots naming it (a 128 KiB
+/// IAT) were a gigabyte of copies, and `find_iat_candidates` made the same
+/// copies only to keep each slot's RVA.
+///
+/// The bound: the rebuild holds at most `MAX_IMPORT_NAME_BYTES` of names
+/// (refused past it by name; the one module here is past it alone, so
+/// it copies nothing) and peaks under `MAX_IMPORT_NAME_BYTES` + 16 MiB;
+/// the candidate scan copies no name and peaks under 16 MiB. Measured
+/// 2026-10-30: 524,672 and 3,474,168 bytes. Not run at `MAX_IAT_SLOTS`:
+/// before the bound that size held 64 GiB.
+#[test]
+fn many_slots_of_one_long_named_export_are_bounded() {
+    use rdex::limits::MAX_IMPORT_NAME_BYTES;
+    use rdex::pe_imports_rebuild::{
+        PeImportsRebuildError, find_iat_candidates_typed, rebuild_imports_from_memory_typed,
+    };
+    const SLOTS: u32 = 1 << 14;
+    const NAMES: usize = 16;
+    let _serial = serial();
+    fuzz_oracles::alloc::assert_installed("imports rebuild of one long-named export");
+    let fixture = many_slots_of_one_long_named_export(SLOTS, NAMES);
+    let memory = &fixture.memory;
+    let exports_of = |base: u64| rdex::read_pe_exports_from_memory(memory, base).ok();
+    let iat = (fuzz_oracles::pe_fixture::DATA_RVA, SLOTS * 8);
+    let (rebuilt, rebuild) = fuzz_oracles::alloc::measure(|| {
+        rebuild_imports_from_memory_typed(
+            memory,
+            IMPNAME2_IMPORTER,
+            iat,
+            &fixture.modules,
+            &exports_of,
+        )
+        .map(|rebuilt| (rebuilt.imports.len(), rebuilt.aliases.len()))
+    });
+    let (found, scan) = fuzz_oracles::alloc::measure(|| {
+        find_iat_candidates_typed(memory, IMPNAME2_IMPORTER, &fixture.modules, &exports_of)
+            .map_err(|error| error.to_string())
+    });
+    eprintln!(
+        "{SLOTS} slots of one export with {NAMES} names of 4,096 bytes: the rebuild peaked at {} bytes, {} allocated, answering {:?}; the candidate scan peaked at {} bytes, {} allocated, answering {:?}",
+        rebuild.peak,
+        rebuild.total,
+        rebuilt
+            .as_ref()
+            .map_err(|e| e.to_string().chars().take(400).collect::<String>()),
+        scan.peak,
+        scan.total,
+        found
+    );
+    let bound = MAX_IMPORT_NAME_BYTES + (16 << 20);
+    assert!(
+        rebuild.peak <= bound,
+        "the rebuild held {} bytes at its peak, above the bound of {bound}",
+        rebuild.peak
+    );
+    let scan_bound = 16 << 20;
+    assert!(
+        scan.peak <= scan_bound,
+        "the candidate scan held {} bytes at its peak, above the bound of {scan_bound}",
+        scan.peak
+    );
+    // Every slot: the library's file name and the sixteen names.
+    let expected = u64::from(SLOTS) * ("EXPORTER.dll".len() + NAMES * 4096) as u64;
+    let refusal = rebuilt.expect_err("past the ceiling the rebuild is refused");
+    assert!(
+        matches!(
+            refusal,
+            PeImportsRebuildError::NameBytesAboveCeiling { base, bytes, cap }
+                if base == IMPNAME2_IMPORTER && bytes == expected && cap == MAX_IMPORT_NAME_BYTES
+        ),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        found.expect("the scan answers"),
+        vec![(
+            IMPNAME2_IMPORTER + u64::from(fuzz_oracles::pe_fixture::DATA_RVA),
+            SLOTS
+        )]
+    );
+}
+
+/// The name bytes a rebuild copies per slot on real exporters, for task
+/// IMPNAME2: over every DLL under System32 and SysWOW64 that loads, the
+/// most bytes of export names at one address (what a slot resolving there
+/// copies besides the library's file name). A measurement only.
+/// Run by hand:
+/// `cargo test -p rdex --test fuzz_regressions measure_the_rebuild_name_bytes_per_slot -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement over the host's images; run by hand"]
+fn measure_the_rebuild_name_bytes_per_slot() {
+    use std::collections::BTreeMap;
+    let _serial = serial();
+    let root = std::env::var("SystemRoot").expect("a Windows host names its SystemRoot");
+    let mut pending: Vec<PathBuf> = ["System32", "SysWOW64"]
+        .iter()
+        .map(|dir| Path::new(&root).join(dir))
+        .collect();
+    let (mut read, mut loaded, mut exporters) = (0usize, 0usize, 0usize);
+    let mut most_at_one = (0u64, 0usize, String::new());
+    let mut unread = host_files::HostFiles::new();
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            {
+                continue;
+            }
+            let Some(file) = unread.read(&path) else {
+                continue;
+            };
+            read += 1;
+            let Ok(image) = rdex::PeImage::load(&file) else {
+                continue;
+            };
+            loaded += 1;
+            let Ok(exports) = rdex::read_pe_exports(&image) else {
+                continue;
+            };
+            if exports.is_empty() {
+                continue;
+            }
+            exporters += 1;
+            let mut at: BTreeMap<u32, (u64, usize)> = BTreeMap::new();
+            for export in &exports {
+                if let rdex::pe_exports::PeExportTarget::Address { rva } = export.target {
+                    let entry = at.entry(rva).or_default();
+                    for name in export.names() {
+                        entry.0 += name.len() as u64;
+                        entry.1 += 1;
+                    }
+                }
+            }
+            if let Some(&(bytes, names)) = at.values().max()
+                && bytes > most_at_one.0
+            {
+                most_at_one = (bytes, names, path.display().to_string());
+            }
+        }
+    }
+    assert!(
+        loaded > 1000,
+        "only {loaded} images loaded; {}",
+        unread.report()
+    );
+    eprintln!(
+        "{read} DLLs read, {loaded} loaded, {exporters} export something; the most export-name bytes at one address: {} over {} names ({})",
+        most_at_one.0, most_at_one.1, most_at_one.2
+    );
+}
