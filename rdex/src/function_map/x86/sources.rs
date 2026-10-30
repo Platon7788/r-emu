@@ -114,12 +114,77 @@ pub(super) struct Root {
 }
 const _: () = assert!(std::mem::size_of::<Root>() == 12);
 impl Root {
+    /// A plain relocated-pointer root, for the fixture-image tests.
+    #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
+    pub fn review(target: u32, site: u32) -> Self {
+        Self {
+            target,
+            site,
+            forwarded: false,
+            observed: false,
+            admissible: false,
+        }
+    }
     pub fn evidence(self) -> Evidence {
         if self.forwarded {
             Evidence::JumpThunkTarget { site: self.site }
         } else {
             Evidence::RelocatedPointer { site: self.site }
         }
+    }
+}
+
+/// A start's root verdict is remembered once its scan has read this many
+/// roots: a shorter scan costs no more than a memo lookup (review I1).
+const TAIL_MEMO_ROOTS: usize = 4;
+
+/// What the walk-time boundary check remembers (review I1), so that many
+/// stops cost linear relation work, not stops times proposals or roots, and
+/// no check costs more than the scan it replaces. Both maps are empty unless
+/// a check meets refused roots; their bytes are part of `Held::Sources`
+/// (`root_bytes`).
+#[derive(Clone, Default)]
+pub(super) struct TailMemo {
+    /// Per start whose scan read at least `TAIL_MEMO_ROOTS` roots: whether
+    /// every root is inadmissible and one is refused by a C++ slot. Root
+    /// admissibility reads the C++ slots, the consumed table slots and the
+    /// EH4 keys, so any change to them empties the map
+    /// (`forget_tail_roots`); emptying is paid by the scans that filled it.
+    /// Otherwise a verdict stays valid across rounds.
+    roots: BTreeMap<u32, bool>,
+    /// Admissible proposals in `proposals[prefix..scanned]`, per target
+    /// that has a root proposal (no other target can lose its boundary).
+    /// `prefix` is the indexed prefix they were counted under: a sync that
+    /// indexes them starts the count again. A counted proposal that gains a
+    /// refusal bit at its walk's end (R9, a cut) is taken off (`lost`).
+    pending: BTreeMap<u32, u32>,
+    prefix: usize,
+    scanned: usize,
+}
+impl TailMemo {
+    /// Proposal `index`, about to gain a refusal bit, no longer counts.
+    pub fn lost(&mut self, index: usize, p: &Proposal, nodes: &Nodes) {
+        if !p.admissible() || index < self.prefix || index >= self.scanned {
+            return;
+        }
+        let at = nodes.address(p.target_id as usize);
+        if let Some(count) = self.pending.get_mut(&at) {
+            *count -= 1;
+            if *count == 0 {
+                self.pending.remove(&at);
+            }
+        }
+    }
+    pub fn bytes(&self) -> u64 {
+        let tree = |n: usize, value: usize| {
+            if n == 0 {
+                0
+            } else {
+                btree_first(4, value) + (n as u64 - 1) * btree_more(4, value)
+            }
+        };
+        tree(self.roots.len(), 1) + tree(self.pending.len(), 4)
     }
 }
 
@@ -130,24 +195,43 @@ impl Engine<'_, '_, '_> {
         if self.cxx_slots.is_empty() {
             return true;
         }
-        let mut refused = false;
-        let begin = self.root_proposals.partition_point(|p| p.target < target);
-        for p in self.root_proposals[begin..]
-            .iter()
-            .take_while(|p| p.target == target)
-        {
+        let remembered = self.tail_memo.borrow().roots.get(&target).copied();
+        let refused = if let Some(refused) = remembered {
             if self.checkpoint.poll() || !self.work.relation() {
                 return true;
             }
-            if matches!(
-                self.root_refusal(p),
-                Some(Reason::ScopeFunclet { .. } | Reason::ProposerDemoted { .. })
-            ) {
-                refused = true;
-            } else if self.root_refusal(p).is_none() {
-                return true;
+            refused
+        } else {
+            let mut refused = false;
+            let mut read = 0;
+            let begin = self.root_proposals.partition_point(|p| p.target < target);
+            for p in self.root_proposals[begin..]
+                .iter()
+                .take_while(|p| p.target == target)
+            {
+                if self.checkpoint.poll() || !self.work.relation() {
+                    return true;
+                }
+                read += 1;
+                match self.root_refusal(p) {
+                    None => {
+                        refused = false;
+                        break;
+                    }
+                    Some(Reason::ScopeFunclet { .. } | Reason::ProposerDemoted { .. }) => {
+                        refused = true;
+                    }
+                    Some(_) => {}
+                }
             }
-        }
+            if read >= TAIL_MEMO_ROOTS {
+                self.tail_memo.borrow_mut().roots.insert(target, refused);
+                if !self.hold_tail_memo() {
+                    return true;
+                }
+            }
+            refused
+        };
         !refused
             || self
                 .nodes
@@ -157,31 +241,75 @@ impl Engine<'_, '_, '_> {
     }
 
     /// Whether a proposal not yet indexed (made by this round's walks) is an
-    /// admissible one at `target`. The scan resumes where an earlier scan for
-    /// the same target, under the same indexed prefix, found nothing.
+    /// admissible one at `target`. A counted one answers at once; otherwise
+    /// the scan resumes where any earlier one stopped and stops at the first
+    /// admissible proposal at `target`, so each unindexed proposal is read
+    /// once per indexed prefix, and a check reads no more than the scan from
+    /// the prefix that it replaces.
     fn unindexed_admissible(&self, target: u32) -> bool {
         let indexed = self.support.indexed();
-        let mut memo = self.tail_scans.get();
-        let slot = memo.iter().position(|&(at, prefix, to)| {
-            at == target && prefix as usize == indexed && to as usize <= self.proposals.len()
-        });
-        let mut from = slot.map_or(indexed, |k| memo[k].2 as usize);
-        for p in &self.proposals[from..] {
-            if self.checkpoint.poll() || !self.work.relation() {
+        let mut changed = false;
+        let mut found = false;
+        let mut stopped = false;
+        {
+            let mut memo = self.tail_memo.borrow_mut();
+            if memo.prefix != indexed {
+                changed |= !memo.pending.is_empty();
+                memo.pending = BTreeMap::new();
+                memo.prefix = indexed;
+                memo.scanned = indexed;
+            }
+            if memo.pending.get(&target).is_some_and(|&count| count != 0) {
                 return true;
             }
-            if self.nodes.address(p.target_id as usize) == target && p.admissible() {
-                return true;
+            while memo.scanned < self.proposals.len() {
+                if self.checkpoint.poll() || !self.work.relation() {
+                    stopped = true;
+                    break;
+                }
+                let p = &self.proposals[memo.scanned];
+                memo.scanned += 1;
+                let at = self.nodes.address(p.target_id as usize);
+                if p.admissible() && self.has_root_proposal(at) {
+                    let count = memo.pending.entry(at).or_default();
+                    changed |= *count == 0;
+                    *count += 1;
+                    if at == target {
+                        found = true;
+                        break;
+                    }
+                }
             }
-            from += 1;
         }
-        let k = slot.unwrap_or_else(|| {
-            memo.rotate_right(1);
-            0
-        });
-        memo[k] = (target, indexed as u32, from as u32);
-        self.tail_scans.set(memo);
+        if (changed && !self.hold_tail_memo()) || stopped {
+            return true;
+        }
+        found
+    }
+
+    /// Charge the memo's bytes with the roots (`Held::Sources`). Refused,
+    /// the memo is dropped, its release recorded, and the cut stands.
+    fn hold_tail_memo(&self) -> bool {
+        if self.work.hold(Held::Sources, self.root_bytes()) {
+            return true;
+        }
+        *self.tail_memo.borrow_mut() = TailMemo::default();
+        self.work.hold(Held::Sources, self.root_bytes());
         false
+    }
+
+    /// A root's admissibility input changed: no remembered verdict holds.
+    pub(super) fn forget_tail_roots(&mut self) {
+        let memo = self.tail_memo.get_mut();
+        if !memo.roots.is_empty() {
+            memo.roots = BTreeMap::new();
+            self.work.hold(Held::Sources, self.root_bytes());
+        }
+    }
+
+    /// Record the memo's bytes after its counts shrank (a release).
+    pub(super) fn release_tail_memo(&self) {
+        self.work.hold(Held::Sources, self.root_bytes());
     }
 
     /// Read remembered stops from a spare bit in the retained instruction
@@ -260,6 +388,7 @@ impl Engine<'_, '_, '_> {
     fn root_bytes(&self) -> u64 {
         exact_block(self.root_proposals.capacity(), std::mem::size_of::<Root>())
             + self.root_proposals.len() as u64 * root_output_bytes()
+            + self.tail_memo.borrow().bytes()
     }
 
     pub(super) fn relocated(&mut self, metadata: &[super::super::DataSymbol]) {
@@ -687,3 +816,7 @@ mod publication_tests {
 #[cfg(rdex_x86_lab)]
 #[path = "root_review_tests.rs"]
 mod root_review_tests;
+/// The reviews' engine constructor, for the fixture-image tests (review I1).
+#[cfg(test)]
+#[cfg(rdex_x86_lab)]
+pub(super) use root_review_tests::engine as review_engine;

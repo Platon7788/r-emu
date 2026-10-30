@@ -4,7 +4,7 @@
 //! proposals. Owner intervals and compressed instruction runs replace the
 //! laboratory's diagnostic per-byte maps. No file count reserves memory.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -324,7 +324,13 @@ impl R9Events {
         }
         true
     }
-    fn finish(&mut self, proposals: &mut [Proposal], stride: &mut Stride<'_, '_>) -> bool {
+    fn finish(
+        &mut self,
+        proposals: &mut [Proposal],
+        stride: &mut Stride<'_, '_>,
+        memo: &mut sources::TailMemo,
+        nodes: &Nodes,
+    ) -> bool {
         // No boundary lookup is consumed without a violation. Keep the same
         // cancellation work even when no sorting or proposal edits are needed.
         if self.violations.is_empty() {
@@ -349,11 +355,12 @@ impl R9Events {
             if stride.tick() {
                 return false;
             }
-            for p in &mut proposals[begin..end] {
+            for (offset, p) in proposals[begin..end].iter_mut().enumerate() {
                 if stride.tick() {
                     return false;
                 }
                 if p.site >= boundary {
+                    memo.lost(begin + offset, p, nodes);
                     p.status |= PROPOSAL_INVALID;
                 }
             }
@@ -1943,11 +1950,10 @@ struct Engine<'a, 'c, 'p> {
     /// Root eligibility changes only with consumed slots or C++ slot facts.
     roots_dirty: bool,
     cxx_slots: BTreeMap<u32, (u32, u32)>,
-    /// Negative progress of the last tail-boundary scans over the proposals
-    /// not yet indexed: `(target, indexed prefix, scanned to)`. Statuses only
-    /// gain refusal bits, so a scanned proposal that was inadmissible stays
-    /// so; many stops at one start then cost one scan, not one each.
-    tail_scans: Cell<[(u32, u32, u32); 4]>,
+    /// What the walk-time tail-boundary check remembers within a round
+    /// (review I1): root verdicts and per-target counts of the admissible
+    /// proposals not yet indexed, so that stops cost linear relation work.
+    tail_memo: RefCell<sources::TailMemo>,
     has_cf: bool,
     /// Lowest observed site for each owned source per node (`u32::MAX`: none);
     /// 12 bytes per node, bounded by the candidate cap.
@@ -2385,6 +2391,7 @@ impl<'a> Engine<'a, '_, '_> {
             entries += 1;
             if !s3p2_probe!("m9c") && self.table_slots.insert(slot) {
                 self.roots_dirty = true;
+                self.forget_tail_roots();
                 self.judgement.data_slots.push(slot);
                 if s3p2_probe!("m7b") {
                     self.data.push((slot, slot.saturating_add(4)));
@@ -2458,6 +2465,7 @@ impl<'a> Engine<'a, '_, '_> {
                         break;
                     }
                     self.roots_dirty = true;
+                    self.forget_tail_roots();
                     let chosen = self.cxx_slots.entry(site).or_insert((table, target));
                     *chosen = (*chosen).min((table, target));
                 }
@@ -2604,6 +2612,7 @@ impl<'a> Engine<'a, '_, '_> {
                     return;
                 }
                 self.eh4.entry(target).or_insert(table);
+                self.forget_tail_roots();
             }
         }
     }
@@ -3556,8 +3565,13 @@ impl<'a> Engine<'a, '_, '_> {
                                 && !s3p2_probe!("m10")
                             {
                                 let row = self.decoded.geometry_of(state) as usize;
-                                geometry[row].1 |= STOPPED_TAIL;
-                                body.stops |= self.has_root_proposal(target);
+                                // Review M2: only a stop at a root-proposed
+                                // start can lose its boundary, so only its
+                                // row is read again (`lost_tail_stop`).
+                                if self.has_root_proposal(target) {
+                                    geometry[row].1 |= STOPPED_TAIL;
+                                    body.stops = true;
+                                }
                                 break;
                             }
                             tail = !s3p2_probe!("m3");
@@ -3661,7 +3675,15 @@ impl<'a> Engine<'a, '_, '_> {
             self.profile.walk_work[3] += r9.violations.len() as u64;
         }
         let clock = self.profile.clock();
-        body.cut |= !r9.finish(&mut self.proposals, &mut self.stride);
+        // R9 can mark proposals this walk made, which a check during the walk
+        // may have counted: each is taken off the count first (review I1).
+        body.cut |= !r9.finish(
+            &mut self.proposals,
+            &mut self.stride,
+            self.tail_memo.get_mut(),
+            &self.nodes,
+        );
+        self.release_tail_memo();
         self.profile.walk_r9 += elapsed(clock);
         drop(r9);
         self.work.hold(
@@ -3749,12 +3771,16 @@ impl<'a> Engine<'a, '_, '_> {
             body.cut = true;
         }
         if body.cut {
-            for proposal in &mut self.proposals[first_proposal.max(indexed)..] {
+            let from = first_proposal.max(indexed);
+            let memo = self.tail_memo.get_mut();
+            for (index, proposal) in self.proposals[from..].iter_mut().enumerate() {
                 if self.stride.tick() {
                     break;
                 }
+                memo.lost(from + index, proposal, &self.nodes);
                 proposal.status |= PROPOSAL_CUT;
             }
+            self.release_tail_memo();
         }
         geometry.clear();
         self.walk_geometry = geometry;
@@ -4568,7 +4594,7 @@ fn discover_with_metadata(
         root_proposals: Vec::new(),
         roots_dirty: true,
         cxx_slots: BTreeMap::new(),
-        tail_scans: Cell::new([(u32::MAX, 0, 0); 4]),
+        tail_memo: RefCell::new(sources::TailMemo::default()),
         has_cf,
         first_sites: Vec::new(),
         source_inputs: Vec::new(),

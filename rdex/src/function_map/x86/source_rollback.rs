@@ -39,6 +39,8 @@ impl SourceRollback {
         e.source_inputs = self.inputs;
         e.source_stamps = self.stamps;
         e.root_proposals = self.roots;
+        e.forget_tail_roots();
+        e.release_tail_memo();
         e.source_ticks = self.ticks;
         e.source_prefix = self.prefix;
     }

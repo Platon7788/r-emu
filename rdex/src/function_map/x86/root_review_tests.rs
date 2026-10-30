@@ -9,7 +9,7 @@ pub(super) fn image() -> PeImage {
     ))
     .unwrap()
 }
-pub(super) fn engine<'a, 'c, 'p>(
+pub(in crate::function_map::x86) fn engine<'a, 'c, 'p>(
     image: &'a PeImage,
     budget: &'a mut Budget,
     checkpoint: &'c Checkpoint<'p>,
@@ -54,7 +54,7 @@ pub(super) fn engine<'a, 'c, 'p>(
         root_proposals: Vec::new(),
         roots_dirty: true,
         cxx_slots: BTreeMap::new(),
-        tail_scans: Cell::new([(u32::MAX, 0, 0); 4]),
+        tail_memo: RefCell::new(TailMemo::default()),
         has_cf: false,
         first_sites: Vec::new(),
         source_inputs: Vec::new(),
@@ -320,31 +320,50 @@ fn replay_review_replays_leave_strong_marks_to_the_next_index_build() {
     assert!(!work.cut.get());
 }
 
+/// Review (final) M3: the scan's inner loops (the marked ids, the marked
+/// body's rows, the stop target's roots) each poll and charge, not only the
+/// scan's entry. Over one marked body (`marked_owner`), a cancel at the
+/// first, second or third poll after the entry, or an allowance of one, two
+/// or three units past it, stops the scan inside that loop before the owner
+/// is queued. Without any one inner poll, a cancel at it would be missed
+/// and the owner queued.
 #[test]
 fn replay_review_boundary_scan_obeys_work_and_cancel() {
     for cancelled in [false, true] {
-        let image = image();
-        let probe: crate::cancel::CancelProbe = std::sync::Arc::new(move || cancelled);
-        let checkpoint = Checkpoint::new(Some(&probe));
-        let mut budget = Budget::for_image(&image);
-        let work = Rc::new(Work {
-            relation_limit: 0,
-            ..Work::new()
-        });
-        let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
-        e.nodes.insert(
-            0x1000,
-            Node {
-                accepted: true,
-                ..Node::default()
-            },
-        );
-        e.nodes.order();
-        e.schedule_lost_tails(&mut Vec::new());
-        if cancelled {
-            assert!(checkpoint.was_cancelled(), "scan must poll cancellation");
-        } else {
-            assert!(work.relation_cut.get(), "scan must charge bounded work");
+        for inner in 1..4u64 {
+            let image = tail_image();
+            let polls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let seen = polls.clone();
+            let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let gate = armed.clone();
+            let probe: crate::cancel::CancelProbe = std::sync::Arc::new(move || {
+                gate.load(std::sync::atomic::Ordering::SeqCst)
+                    && cancelled
+                    && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= inner
+            });
+            let checkpoint = Checkpoint::new(Some(&probe));
+            let mut budget = Budget::for_image(&image);
+            let work = Rc::new(Work::new());
+            let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
+            marked_owner(&mut e);
+            let base = work.relations.get();
+            let work = Rc::new(Work {
+                relation_limit: if cancelled { u64::MAX } else { inner },
+                ..Work::new()
+            });
+            e.work = work.clone();
+            let mut queued = Vec::new();
+            armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            e.schedule_lost_tails(&mut queued);
+            assert!(
+                queued.is_empty(),
+                "stopped at inner unit {inner} (cancel {cancelled}, setup {base})"
+            );
+            if cancelled {
+                assert!(checkpoint.was_cancelled(), "inner poll {inner} was asked");
+            } else {
+                assert!(work.relation_cut.get(), "inner unit {inner} was charged");
+            }
         }
     }
 }
@@ -541,5 +560,328 @@ fn replay_review_many_stops_at_one_refused_start_scan_the_round_once() {
     assert!(
         e.unified_tail_boundary(0x1200),
         "a later admissible proposal restores it"
+    );
+}
+
+/// Review (final, review3) I1: walk-time boundary checks are linear in a
+/// round, not quadratic. One owner makes `CALLS` admissible proposals that
+/// target none of the eight starts, then holds `STOPS` five-byte `jmp`s to
+/// them in rotation. Every start's only boundary-holding root is refused by
+/// a C++ slot, and the first one also has `ROOTS` roots refused as data, so
+/// every stop must find its boundary lost. Before the fix each stop rescanned
+/// the round's unindexed proposals (a four-entry memo, thrashed by eight
+/// starts) and the first start's roots: about `STOPS * (CALLS + ROOTS / 8)`
+/// relation visits. The decision (the walk continues through every start) is
+/// the same either way.
+#[test]
+fn replay_review_many_stops_at_many_refused_starts_cost_linear_work() {
+    const TARGETS: u32 = 8;
+    const ROOTS: u32 = 1500;
+    const CALLS: u32 = 1500;
+    const STOPS: u32 = 1500;
+    let callee = 0x9000u32;
+    let target = |k: u32| 0x8000 + (k % TARGETS) * 0x10;
+    let mut code = vec![0xc3u8; 0x9000];
+    let mut at = 0x1000u32;
+    let mut put = |at: &mut u32, bytes: &[u8]| {
+        let from = (*at - 0x1000) as usize;
+        code[from..from + bytes.len()].copy_from_slice(bytes);
+        *at += bytes.len() as u32;
+    };
+    for _ in 0..CALLS {
+        let rel = callee.wrapping_sub(at + 5).to_le_bytes();
+        put(&mut at, &[0xe8, rel[0], rel[1], rel[2], rel[3]]);
+    }
+    for k in 0..STOPS {
+        put(&mut at, &[0x74, 0x05]);
+        let rel = target(k).wrapping_sub(at + 5).to_le_bytes();
+        put(&mut at, &[0xe9, rel[0], rel[1], rel[2], rel[3]]);
+    }
+    assert!(at < 0x8000);
+    let image = PeImage::load(&test_image::build_file(
+        false,
+        &[(".text", 0x1000, test_image::CODE, code)],
+        &[],
+        0x1000,
+    ))
+    .unwrap();
+    let checkpoint = Checkpoint::never();
+    let mut budget = Budget::for_image(&image);
+    let work = Rc::new(Work::new());
+    let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
+    e.nodes.insert(
+        0x1000,
+        Node {
+            accepted: true,
+            ..Node::default()
+        },
+    );
+    let mut known = Vec::new();
+    for k in 0..TARGETS {
+        e.nodes.insert(
+            target(k),
+            Node {
+                accepted: true,
+                ..Node::default()
+            },
+        );
+        known.push(e.nodes.id(target(k)).unwrap());
+    }
+    assert!(
+        e.support
+            .sync(&[], &e.nodes, &mut e.stride, &BTreeSet::new())
+    );
+    for k in 0..TARGETS {
+        if k == 0 {
+            for n in 0..ROOTS {
+                let site = 0x10_0000 + n * 4;
+                e.table_slots.insert(site);
+                e.root_proposals.push(Root {
+                    target: target(k),
+                    site,
+                    forwarded: false,
+                    observed: false,
+                    admissible: false,
+                });
+            }
+        }
+        let site = 0x20_0000 + k * 4;
+        e.cxx_slots.insert(site, (0x3000, target(k)));
+        e.root_proposals.push(Root {
+            target: target(k),
+            site,
+            forwarded: false,
+            observed: false,
+            admissible: false,
+        });
+    }
+    e.root_proposals
+        .sort_unstable_by_key(|p| (p.target, p.site, p.forwarded));
+    let before = work.relations.get();
+    e.walk(0x1000, &views::IdSet::of(&known));
+    let used = work.relations.get() - before;
+    assert!(!work.cut.get());
+    assert!(
+        !e.bodies.stops(0),
+        "every start lost its boundary, so no stop is remembered"
+    );
+    eprintln!("{STOPS} stops over {CALLS} proposals and {ROOTS} roots: {used} relation visits");
+    assert!(
+        used <= 4 * u64::from(STOPS + ROOTS + CALLS),
+        "{STOPS} stops cost {used} relation visits over {CALLS} unindexed proposals and {ROOTS} refused roots"
+    );
+}
+
+/// Review3 I-B: R9 can mark a proposal invalid at its walk's end after a
+/// check during the walk counted it; the mark takes it off the count, so a
+/// later check at the same start finds the boundary lost, as a scan of the
+/// statuses would.
+#[test]
+fn review3_an_r9_invalid_mark_takes_a_counted_proposal_off() {
+    let image = image();
+    let checkpoint = Checkpoint::never();
+    let mut budget = Budget::for_image(&image);
+    let mut e = engine(&image, &mut budget, &checkpoint, Rc::new(Work::new()));
+    for at in [0x1000, 0x1200] {
+        e.nodes.insert(
+            at,
+            Node {
+                accepted: true,
+                ..Node::default()
+            },
+        );
+    }
+    assert!(
+        e.support
+            .sync(&[], &e.nodes, &mut e.stride, &BTreeSet::new())
+    );
+    e.cxx_slots.insert(0x3100, (0x3000, 0x1200));
+    e.root_proposals.push(Root::review(0x1200, 0x3100));
+    e.proposals.push(Proposal {
+        owner_id: e.nodes.id(0x1000).unwrap() as u32,
+        target_id: e.nodes.id(0x1200).unwrap() as u32,
+        site: 0x1005,
+        ..Proposal::default()
+    });
+    assert!(e.unified_tail_boundary(0x1200), "counted while admissible");
+    let mut r9 = R9Events::default();
+    r9.violations.push((0x1010, 0, 1));
+    assert!(r9.finish(
+        &mut e.proposals,
+        &mut e.stride,
+        e.tail_memo.get_mut(),
+        &e.nodes
+    ));
+    assert!(e.proposals[0].invalid());
+    assert!(
+        !e.unified_tail_boundary(0x1200),
+        "an invalid proposal holds no boundary"
+    );
+}
+
+/// Review3 I-B: a cut walk's proposals are marked cut at its end; one that a
+/// check during that walk counted is taken off the count. Owner `0x1000` is
+/// `call 0x1200; jmp 0x1300`: the stop check at `0x1300` reads the call's
+/// proposal and counts it at `0x1200`. Cut at its end (an injected
+/// `ProposalsAfterWalk`), the walk leaves no count; uncut, it leaves one. A
+/// cut makes every later check answer true, so the count is read directly.
+#[test]
+fn review3_a_cut_walk_takes_its_counted_proposals_off() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INJECT_INVARIANT.with(|slot| slot.set(None));
+            INVARIANT_FIRED.with(|slot| slot.set(false));
+        }
+    }
+    let mut code = vec![0xc3; 0x1000];
+    code[..5].copy_from_slice(&[0xe8, 0xfb, 0x01, 0, 0]);
+    code[5..10].copy_from_slice(&[0xe9, 0xf6, 0x02, 0, 0]);
+    let image = PeImage::load(&test_image::build_file(
+        false,
+        &[(".text", 0x1000, test_image::CODE, code)],
+        &[],
+        0x1000,
+    ))
+    .unwrap();
+    for cut in [false, true] {
+        let checkpoint = Checkpoint::never();
+        let mut budget = Budget::for_image(&image);
+        let mut e = engine(&image, &mut budget, &checkpoint, Rc::new(Work::new()));
+        for at in [0x1000, 0x1200, 0x1300] {
+            e.nodes.insert(
+                at,
+                Node {
+                    accepted: true,
+                    ..Node::default()
+                },
+            );
+        }
+        assert!(
+            e.support
+                .sync(&[], &e.nodes, &mut e.stride, &BTreeSet::new())
+        );
+        for (target, site) in [(0x1200, 0x3100), (0x1300, 0x3104)] {
+            e.cxx_slots.insert(site, (0x3000, target));
+            e.root_proposals.push(Root::review(target, site));
+        }
+        let known = views::IdSet::of(&[e.nodes.id(0x1200).unwrap(), e.nodes.id(0x1300).unwrap()]);
+        let _reset = Reset;
+        if cut {
+            INJECT_INVARIANT.with(|slot| slot.set(Some((Invariant::ProposalsAfterWalk, 0))));
+        }
+        e.walk(0x1000, &known);
+        assert_eq!(e.proposals.len(), 1);
+        assert_eq!(e.work.cut.get(), cut);
+        assert_eq!(e.proposals[0].cut(), cut);
+        let count = e.tail_memo.borrow().pending.get(&0x1200).copied();
+        assert_eq!(
+            count,
+            (!cut).then_some(1),
+            "the call counts only while its walk stands (cut: {cut})"
+        );
+    }
+}
+
+/// Review3 m2: the scan of the unindexed proposals and a remembered verdict
+/// each poll and charge, as the root scan does: a cancel or a spent
+/// allowance there answers that the boundary holds.
+#[test]
+fn review3_the_unindexed_scan_and_a_remembered_verdict_poll_and_charge() {
+    // (roots, proposals, allowance, cancel at poll, checks).
+    type Case = (u32, u32, Option<u64>, Option<u64>, usize);
+    let cases: [Case; 3] = [
+        (1, 3, None, Some(1), 1),
+        (1, 3, Some(1), None, 1),
+        (4, 0, None, Some(0), 2),
+    ];
+    for (roots, proposals, limit, cancel, checks) in cases {
+        let image = image();
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = polls.clone();
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = armed.clone();
+        let probe: crate::cancel::CancelProbe = std::sync::Arc::new(move || {
+            gate.load(std::sync::atomic::Ordering::SeqCst)
+                && cancel
+                    .is_some_and(|at| seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= at)
+        });
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mut budget = Budget::for_image(&image);
+        let mut e = engine(&image, &mut budget, &checkpoint, Rc::new(Work::new()));
+        for at in [0x1000, 0x1200] {
+            e.nodes.insert(at, Node::default());
+        }
+        assert!(
+            e.support
+                .sync(&[], &e.nodes, &mut e.stride, &BTreeSet::new())
+        );
+        for n in 0..roots {
+            e.cxx_slots.insert(0x3100 + 4 * n, (0x3000, 0x1200));
+            e.root_proposals.push(Root::review(0x1200, 0x3100 + 4 * n));
+        }
+        let owner = e.nodes.id(0x1000).unwrap() as u32;
+        for _ in 0..proposals {
+            e.proposals.push(Proposal {
+                owner_id: owner,
+                target_id: owner,
+                ..Proposal::default()
+            });
+        }
+        for _ in 1..checks {
+            assert!(!e.unified_tail_boundary(0x1200), "lost, and remembered");
+        }
+        let work = Rc::new(Work {
+            relation_limit: limit.unwrap_or(u64::MAX),
+            ..Work::new()
+        });
+        e.work = work.clone();
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            e.unified_tail_boundary(0x1200),
+            "a stop inside the scan answers that the boundary holds ({roots} roots, {proposals} proposals)"
+        );
+        if cancel.is_some() {
+            assert!(checkpoint.was_cancelled());
+        } else {
+            assert!(work.relation_cut.get());
+        }
+    }
+}
+
+/// Review3 I-A: no check reads more than the scan it replaces. With the
+/// round's first unindexed proposal admissible at the refused start, one
+/// check costs its root and that proposal, not the round's other proposals.
+#[test]
+fn review3_a_check_stops_at_the_first_admissible_proposal_at_its_start() {
+    let image = image();
+    let checkpoint = Checkpoint::never();
+    let mut budget = Budget::for_image(&image);
+    let work = Rc::new(Work::new());
+    let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
+    for at in [0x1000, 0x1200] {
+        e.nodes.insert(at, Node::default());
+    }
+    assert!(
+        e.support
+            .sync(&[], &e.nodes, &mut e.stride, &BTreeSet::new())
+    );
+    e.cxx_slots.insert(0x3100, (0x3000, 0x1200));
+    e.root_proposals.push(Root::review(0x1200, 0x3100));
+    let owner = e.nodes.id(0x1000).unwrap() as u32;
+    let target = e.nodes.id(0x1200).unwrap() as u32;
+    for n in 0..2000 {
+        e.proposals.push(Proposal {
+            owner_id: owner,
+            target_id: if n == 0 { target } else { owner },
+            ..Proposal::default()
+        });
+    }
+    let before = work.relations.get();
+    assert!(e.unified_tail_boundary(0x1200));
+    assert_eq!(
+        work.relations.get() - before,
+        2,
+        "one root and one proposal"
     );
 }

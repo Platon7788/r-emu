@@ -3,7 +3,14 @@
 use super::oracle as x86_recall;
 use super::*;
 #[path = "../../../examples/funcpeval/x86_recall_s3.rs"]
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    clippy::single_element_loop,
+    clippy::useless_vec,
+    clippy::int_plus_one,
+    clippy::duplicate_mod,
+    reason = "The frozen S3 lab and its tests, included unchanged as the decision oracle; the instrumented copy (`oracle`) loads the same lab modules"
+)]
 #[cfg(not(feature = "serde"))]
 mod frozen_s3;
 
@@ -45,7 +52,9 @@ fn generated_code_immediate_reaches() {
         let mut f = Fixture::new();
         let target = 0x1200 + n * 4;
         let at = 0x1000 + n;
-        f.put(0x1000, &vec![0x90; n as usize]);
+        for nop in 0x1000..at {
+            f.put(nop, &[0x90]);
+        }
         f.push(at, target);
         f.put(at + 5, &[0xc3]);
         f.put(target, &[0xc3]);
@@ -391,8 +400,11 @@ fn generated_f4_adjacent_pointer_overread_reaches() {
     });
 }
 
+/// Review (final) M4: `oracle` is the build.rs copy of the lab with its
+/// `// s3:` instrumentation; the frozen file itself is compared where it
+/// compiles (without `serde`, as in the gate's test step).
 #[test]
-fn late_slot_decisions_equal_the_frozen_s3_oracle() {
+fn late_slot_decisions_equal_the_instrumented_and_frozen_s3_oracles() {
     let f = late_cxx(0x1400);
     let image = f.image(true);
     let mut variant = oracle::variants()
@@ -401,7 +413,141 @@ fn late_slot_decisions_equal_the_frozen_s3_oracle() {
         .unwrap();
     variant.cxx_scan_skip = Some(0x3000);
     let r = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
-    assert_eq!(decisions(&run_late(&f)), lab_decisions(&r));
+    let (out, rounds) = validation::capture(|| run_late(&f));
+    assert_eq!(decisions(&out), lab_decisions(&r));
+    #[cfg(not(feature = "serde"))]
+    {
+        let mut variant = frozen_s3::variants()
+            .into_iter()
+            .find(|v| v.name == "R-inh-sb-ehu")
+            .unwrap();
+        variant.cxx_scan_skip = Some(0x3000);
+        let frozen =
+            frozen_s3::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+        assert_eq!(accepted(&out), frozen.accepted.keys().copied().collect());
+        assert_frozen_rounds(&rounds, &frozen);
+    }
+    #[cfg(feature = "serde")]
+    let _ = rounds;
+}
+
+/// Review (final) M5: a start that is both an EH4 handler and the target of
+/// relocated roots, one of them in a C++ action slot that is recorded late.
+/// The literal M5 order (an EH4 key learned after its root) cannot occur in
+/// either engine: both read every EH4 table before any root (production's
+/// `facts` and the lab's `eh4_tables` run before `relocated`; production
+/// checks `Invariant::Eh4Fixed` every round). Nor can the EH4 branch of
+/// `root_refusal` decide a walk-time stop: an EH4 key is a funclet, never a
+/// known start, so the owner's `jmp` to it is walked through, with or
+/// without the table. Both cases equal both lab copies.
+#[test]
+fn m5_an_eh4_handler_with_a_late_slot_refused_root_equals_the_frozen_lab() {
+    let action = 0x1400;
+    let body = 0x1600;
+    let callee = 0x1c00;
+    let mut stops = Vec::new();
+    for eh4 in [false, true] {
+        let mut f = late_cxx(action);
+        f.branch(0x1000, 0xe8, 0x1800);
+        f.push(0x1800, 0x1700);
+        f.put(0x1805, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+        f.branch(0x1705, 0xe9, 0x1f00);
+        f.put(0x1f00, &[0xc3]);
+        f.branch(0x1005, 0xe8, 0x1200);
+        f.put(0x100a, &[0xc3]);
+        f.put(0x1200, &[0x90]);
+        f.branch(0x1201, 0xe9, action);
+        f.branch(action, 0xe9, body);
+        f.branch(body, 0xe8, callee);
+        f.put(body + 5, &[0xc3]);
+        f.put(callee, &[0xc3]);
+        if eh4 {
+            // An EH4 scope table at 0x3200 whose one record's handler is
+            // `action`, referenced by a code immediate no walk reaches.
+            f.push(0x1e00, 0x3200);
+            f.word(0x3210, 0xffff_fffe);
+            f.ptr(0x3218, action);
+        }
+        stops.push(m5_case(&f, action));
+    }
+    eprintln!("m5: (stop at {action:#x}, reason) without EH4, with EH4: {stops:?}");
+    assert_eq!(
+        stops,
+        [
+            (false, Some(Reason::ScopeFunclet { owner: 0x3000 })),
+            (false, Some(Reason::ScopeFunclet { owner: 0x3200 }))
+        ]
+    );
+}
+
+fn m5_case(f: &Fixture, action: u32) -> (bool, Option<Reason>) {
+    let (out, rounds) = validation::capture(|| run_late(f));
+    let image = f.image(true);
+    let mut variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "R-inh-sb-ehu")
+        .unwrap();
+    variant.cxx_scan_skip = Some(0x3000);
+    let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    assert_eq!(decisions(&out), lab_decisions(&expected));
+    assert_oracle_rounds(&rounds, &expected);
+    #[cfg(not(feature = "serde"))]
+    {
+        let mut variant = frozen_s3::variants()
+            .into_iter()
+            .find(|v| v.name == "R-inh-sb-ehu")
+            .unwrap();
+        variant.cxx_scan_skip = Some(0x3000);
+        let frozen =
+            frozen_s3::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+        // `assert_frozen_rounds` learns a node's state only from the frozen
+        // flips, and `action` never flips: its EH4 reason is set before round
+        // one. The instrumented copy above compares every state; here the
+        // frozen file's accepted set and each round's queued walks.
+        assert_eq!(accepted(&out), frozen.accepted.keys().copied().collect());
+        assert_eq!(rounds.len(), frozen.round_state.len());
+        for actual in &rounds {
+            let pending = frozen
+                .round_state
+                .get(actual.round)
+                .map(|r| r["new_walks"].clone())
+                .unwrap_or_else(|| serde_json::json!([]));
+            assert_eq!(
+                serde_json::json!(actual.pending),
+                pending,
+                "frozen pending round {}",
+                actual.round
+            );
+        }
+    }
+    // The owner's `jmp action` is its row at 0x1201: a stop there is marked.
+    let stop = rounds.iter().any(|r| {
+        r.rows.get(&0x1200).is_some_and(|rows| {
+            rows.iter()
+                .any(|&(at, flags)| at == 0x1201 && flags & STOPPED_TAIL != 0)
+        })
+    });
+    let walked = rounds.iter().any(|r| {
+        r.rows
+            .get(&0x1200)
+            .is_some_and(|rows| rows.iter().any(|&(at, _)| at == action))
+    });
+    assert!(walked, "the owner walks through {action:#x}");
+    (stop, reason(&out, action))
+}
+
+/// Review (final) M7: a mutation probe is a compile-time switch, so a shell
+/// that still has `RDEX_S3P2_PROBE` set builds mutated lab tests. Every
+/// ordinary run (the gate's test step included) runs this test and goes red
+/// by name; the probe matrix runs single tests with `--exact`, which never
+/// select it.
+#[test]
+fn no_s3p2_mutation_probe_is_compiled_into_this_test_build() {
+    assert_eq!(
+        option_env!("RDEX_S3P2_PROBE"),
+        None,
+        "RDEX_S3P2_PROBE was set when these tests were compiled: unset it and rebuild; only the probe matrix sets it"
+    );
 }
 
 #[test]
@@ -578,7 +724,7 @@ fn x86_discovery_fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
     code.ptr(0x1944, 0x1400);
     code.put(0x1400, &[0xc3]);
     // One MiB of `call $+5`: every call proposes the next instruction.
-    let mut stream = Vec::with_capacity(1 << 20);
+    let mut stream = Vec::new();
     while stream.len() < 1 << 20 {
         stream.push(0xe8);
         stream.extend([0; 4]);
@@ -986,4 +1132,125 @@ fn a_cut_in_a_replay_round_rolls_the_replayed_owner_back_to_not_judged() {
         assert_eq!(reason(&out, first), Some(Reason::NotJudged));
     }
     assert_eq!(accepted(&out), BTreeSet::from([0x1800]));
+}
+
+/// Review3 I-B: the root verdicts the boundary check remembers (a start's
+/// scan read four roots) are dropped whenever an input of root admissibility
+/// changes. Each case remembers a verdict for `0x1400`, then lets the
+/// production recorder change one input, and the next check must read the
+/// new verdict: a C++ action slot (`cxx_records`), a jump-table slot
+/// consumed by a walk (`dispatch`), an EH4 handler key (`facts`). Without
+/// the matching `forget_tail_roots` call, the stale verdict answers.
+fn remembered_root_case(
+    f: &Fixture,
+    roots: &[(u32, bool)],
+    data: &[u32],
+    before: bool,
+    change: impl FnOnce(&mut Engine<'_, '_, '_>),
+    after: bool,
+) {
+    let target = 0x1400;
+    let image = f.image(true);
+    let checkpoint = Checkpoint::never();
+    let mut budget = Budget::for_image(&image);
+    let work = Rc::new(Work::new());
+    let mut e = sources::review_engine(&image, &mut budget, &checkpoint, work.clone());
+    e.reloc = Sites::over(&image, &checkpoint);
+    let (blocks, _) = relocation_blocks(&image).expect("blocks");
+    e.reloc
+        .fill(blocks, &mut checkpoint.stride(cancel::PER_ITEM));
+    e.bits = Bits::new(Bits::chunks(&image, &checkpoint));
+    let mut at = 0;
+    while let Some(site) = e.reloc.next_from(at) {
+        e.bits.set(site);
+        at = site + 1;
+    }
+    e.has_reloc = true;
+    // An unrelated slot, so that the check runs at all.
+    e.cxx_slots.insert(0x20, (0x5000, 0x7777));
+    for &(site, slot) in roots {
+        if slot {
+            e.cxx_slots.insert(site, (0x5000, target));
+        }
+        e.root_proposals.push(sources::Root::review(target, site));
+    }
+    for &site in data {
+        e.table_slots.insert(site);
+    }
+    e.root_proposals
+        .sort_unstable_by_key(|p| (p.target, p.site, p.forwarded));
+    assert_eq!(e.unified_tail_boundary(target), before, "before the change");
+    assert_eq!(
+        e.unified_tail_boundary(target),
+        before,
+        "the remembered verdict"
+    );
+    change(&mut e);
+    assert!(!work.cut.get());
+    assert_eq!(e.unified_tail_boundary(target), after, "after the change");
+}
+
+#[test]
+fn review3_a_late_cxx_slot_drops_a_remembered_root_verdict() {
+    // Three data roots, then the action slot's root: admissible until the
+    // FuncInfo at 0x3000 is read, so the boundary holds, then is lost.
+    let f = Fixture::cxx();
+    remembered_root_case(
+        &f,
+        &[(0x10, true), (0x14, false), (0x18, false), (0x3034, false)],
+        &[0x14, 0x18],
+        true,
+        |e| {
+            e.cxx_records(0x3000);
+            assert!(e.cxx_slots.contains_key(&0x3034));
+        },
+        false,
+    );
+}
+
+#[test]
+fn review3_a_consumed_table_slot_drops_a_remembered_root_verdict() {
+    // `cmp eax, 2; ja; jmp [0x3100 + eax * 4]`: the walk reads three slots.
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0x83, 0xf8, 2, 0x77, 7, 0xff, 0x24, 0x85]);
+    f.ptr(0x1008, 0x3100);
+    f.put(0x100c, &[0xc3]);
+    for slot in [0x3100, 0x3104, 0x3108] {
+        f.ptr(slot, 0x1400);
+    }
+    f.put(0x1400, &[0xc3]);
+    remembered_root_case(
+        &f,
+        &[(0x10, true), (0x14, false), (0x18, false), (0x3100, false)],
+        &[0x14, 0x18],
+        true,
+        |e| {
+            e.nodes.insert(0x1000, Node::default());
+            e.walk(0x1000, &views::IdSet::default());
+            assert!(e.table_slots.contains(&0x3100));
+        },
+        false,
+    );
+}
+
+#[test]
+fn review3_an_eh4_key_drops_a_remembered_root_verdict() {
+    // Every root refused, one by a slot: lost, until the EH4 scope table at
+    // 0x3000 (named by a code immediate) makes `0x1400` an EH4 key.
+    let mut f = Fixture::new();
+    f.push(0x1200, 0x3000);
+    f.word(0x3010, 0xffff_fffe);
+    f.ptr(0x3018, 0x1400);
+    f.put(0x1400, &[0xc3]);
+    remembered_root_case(
+        &f,
+        &[(0x10, true), (0x14, false), (0x18, false), (0x1c, false)],
+        &[0x14, 0x18, 0x1c],
+        false,
+        |e| {
+            e.facts();
+            assert!(e.eh4.contains_key(&0x1400));
+        },
+        true,
+    );
 }
