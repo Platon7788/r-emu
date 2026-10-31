@@ -312,18 +312,19 @@ impl Engine<'_, '_, '_> {
         self.work.hold(Held::Sources, self.root_bytes());
     }
 
-    /// Read remembered stops from a spare bit in the retained instruction
-    /// rows. Missing target geometry alone could also mean an invalid decode.
+    /// Read remembered stops: the rows a spare bit of the retained
+    /// instruction rows marks, kept by address since X86-H9. Missing target
+    /// geometry alone could also mean an invalid decode.
     pub(super) fn lost_tail_stop(&self, id: usize) -> bool {
-        let Some(body) = self.bodies.get(id) else {
+        if self.bodies.get(id).is_none() {
             return false;
-        };
-        for (&at, &flags) in body.starts.iter().zip(body.flags) {
+        }
+        // X86-H9: only the rows marked as tail stops, kept by address at the
+        // walk, in the order a scan of the rows would meet them; a round's
+        // rescan costs a unit per stop, not per row of the body.
+        for &at in self.bodies.stop_rows(id) {
             if self.checkpoint.poll() || !self.work.relation() {
                 return false;
-            }
-            if flags & STOPPED_TAIL == 0 {
-                continue;
             }
             // The walk stopped at a five-byte `jmp` with a near target, which
             // includes a prefixed short form (`3E 3E 3E EB rel8`): decode the
@@ -369,7 +370,7 @@ impl Engine<'_, '_, '_> {
     /// now lost. Only bodies marked at their walk (`Bodies::stops`) can hold
     /// one, and only the node ids between the lowest and highest marked are
     /// read: a round costs one unit, one per id in that range and the marked
-    /// bodies' rows, not one per node (chrome.dll x86 marks one body).
+    /// bodies' stop rows, not one per node (chrome.dll x86 marks one body).
     pub(super) fn schedule_lost_tails(&self, pending: &mut Vec<u32>) {
         if self.checkpoint.poll() || !self.work.relation() {
             return;
@@ -619,7 +620,15 @@ impl Engine<'_, '_, '_> {
             return Some(Reason::Data);
         }
         if self.guard_refuses(p.target) {
-            return Some(Reason::NotInGuardTable);
+            // X86-H9: a forwarded root stays admissible at a consumed slot
+            // (only a relocated pointer is refused there), but refused by the
+            // guard it takes the laboratory's first reason that applies:
+            // `Data` for a consumed slot comes before `NotInGuardTable`.
+            return Some(if p.forwarded && self.table_slots.contains(&p.site) {
+                Reason::Data
+            } else {
+                Reason::NotInGuardTable
+            });
         }
         None
     }

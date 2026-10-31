@@ -1,6 +1,6 @@
 //! S2 library/oracle comparison. The frozen laboratory is run on a map
 //! containing only the pre-discovery seeds; it never calls library discovery.
-use super::{Sample, Truth, x86_recall, x86_recall_fin};
+use super::{Sample, Truth, x86_recall, x86_recall_fin, x86_recall_h9};
 use rdex::function_map::{
     Candidate, CandidateReason, Evidence, Function, FunctionMap, X86DiscoveryTrace,
 };
@@ -56,6 +56,8 @@ pub(super) enum Mode {
     S2,
     S3,
     Fin,
+    /// X86-H9: `h9-pre`, the decision oracle since X86-H9.
+    H9,
 }
 
 impl Mode {
@@ -64,6 +66,7 @@ impl Mode {
             Mode::S2 => "S2-eh",
             Mode::S3 => "R-inh-sb-ehu",
             Mode::Fin => "fin-tail",
+            Mode::H9 => "h9-pre",
         }
     }
     fn s3_like(self) -> bool {
@@ -154,8 +157,49 @@ fn fin_reason(reason: &x86_recall_fin::Reason) -> x86_recall::Reason {
     }
 }
 
+fn h9_source(source: &x86_recall_h9::Source) -> x86_recall::Source {
+    use x86_recall::Source as S;
+    use x86_recall_h9::Source as F;
+    match source {
+        F::DirectCall => S::DirectCall,
+        F::RelocatedPointer => S::RelocatedPointer,
+        F::CodeImmediate => S::CodeImmediate,
+        F::JumpThunkTarget => S::JumpThunkTarget,
+    }
+}
+
+fn h9_reason(reason: &x86_recall_h9::Reason) -> x86_recall::Reason {
+    use x86_recall::Reason as R;
+    use x86_recall_h9::Reason as F;
+    match *reason {
+        F::InsideBody(at) => R::InsideBody(at),
+        F::ScopeFunclet(at) => R::ScopeFunclet(at),
+        F::JumpThunkTarget(at) => R::JumpThunkTarget(at),
+        F::ImportThunk(at) => R::ImportThunk(at),
+        F::Overlap(at) => R::Overlap(at),
+        F::BodyInconsistent(at) => R::BodyInconsistent(at),
+        F::NotJudged => R::NotJudged,
+        F::NotInGuardTable => R::NotInGuardTable,
+        F::NoRelocations => R::NoRelocations,
+        F::MachineNotI386 => R::MachineNotI386,
+        F::ProposerDemoted(at) => R::ProposerDemoted(at),
+        F::Data => R::Data,
+    }
+}
+
 /// The laboratory `mode` names, run on `seeds`.
 fn run_lab(image: &PeImage, seeds: &FunctionMap, mode: Mode) -> anyhow::Result<Decisions> {
+    if mode == Mode::H9 {
+        let variant = x86_recall_h9::variants()
+            .into_iter()
+            .find(|v| v.name == mode.variant())
+            .expect("h9 revision variant");
+        return Ok(decisions!(
+            x86_recall_h9::run(image, seeds, variant, &mut || false)?,
+            h9_source,
+            h9_reason
+        ));
+    }
     Ok(if mode == Mode::Fin {
         let variant = x86_recall_fin::variants()
             .into_iter()
@@ -250,6 +294,15 @@ fn oracle_observation(
     oracle: &Decisions,
     mode: Mode,
 ) -> anyhow::Result<OracleObservation> {
+    if mode == Mode::H9 {
+        return Ok(observe!(
+            x86_h9_evidence_oracle,
+            image,
+            seeds,
+            oracle,
+            mode.variant()
+        ));
+    }
     Ok(if mode == Mode::Fin {
         observe!(
             x86_fin_evidence_oracle,
@@ -661,6 +714,7 @@ mod tests {
             (Mode::S2, "S2-eh"),
             (Mode::S3, "R-inh-sb-ehu"),
             (Mode::Fin, "fin-tail"),
+            (Mode::H9, "h9-pre"),
         ] {
             assert_eq!(mode.variant(), name);
         }
@@ -674,7 +728,14 @@ mod tests {
                 .iter()
                 .any(|v| v.name == Mode::Fin.variant())
         );
-        assert!(!Mode::S2.s3_like() && Mode::S3.s3_like() && Mode::Fin.s3_like());
+        assert!(
+            x86_recall_h9::variants()
+                .iter()
+                .any(|v| v.name == Mode::H9.variant())
+        );
+        assert!(
+            !Mode::S2.s3_like() && Mode::S3.s3_like() && Mode::Fin.s3_like() && Mode::H9.s3_like()
+        );
     }
     /// The revision's refusals convert variant for variant into the frozen
     /// file's, so the views compare like with like.

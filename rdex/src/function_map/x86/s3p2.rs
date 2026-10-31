@@ -230,7 +230,7 @@ fn invalid_tail_target_does_not_invent_a_remembered_stop() {
     let image = f.image(true);
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     variant.cxx_scan_skip = Some(0x3000);
     let expected = oracle::run(&image, &seeds(&image, roots), variant, &mut || false).unwrap();
@@ -302,7 +302,7 @@ fn generated_tail_boundary_loss_reaches() {
         let image = f.image(true);
         let mut variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "fin-tail")
+            .find(|v| v.name == "h9-pre")
             .unwrap();
         variant.cxx_scan_skip = Some(0x3000);
         let expected =
@@ -423,7 +423,7 @@ fn late_slot_decisions_equal_the_instrumented_and_frozen_s3_oracles() {
     let image = f.image(true);
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     variant.cxx_scan_skip = Some(0x3000);
     let r = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -499,7 +499,7 @@ fn m5_case(f: &Fixture, action: u32) -> (bool, Option<Reason>) {
     let image = f.image(true);
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     variant.cxx_scan_skip = Some(0x3000);
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -822,7 +822,7 @@ fn m9h_late_owner_continues_through_a_known_pointer_label() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     let actual = f.run(&[0x1000]);
@@ -927,7 +927,7 @@ fn generated_owner_accepted_after_its_lost_boundary_is_replayed() {
         let image = f.image(true);
         let mut variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "fin-tail")
+            .find(|v| v.name == "h9-pre")
             .unwrap();
         variant.cxx_scan_skip = Some(0x3000);
         let expected =
@@ -1053,7 +1053,7 @@ fn generated_prefixed_short_jump_stop_is_replayed() {
         let image = f.image(true);
         let mut variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "fin-tail")
+            .find(|v| v.name == "h9-pre")
             .unwrap();
         variant.cxx_scan_skip = Some(0x3000);
         let expected =

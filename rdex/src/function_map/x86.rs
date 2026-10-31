@@ -2359,6 +2359,107 @@ impl<'a> Engine<'a, '_, '_> {
         );
         yes
     }
+    /// X86-H9 (the laboratory revision `x86_recall_h9.rs`, `h9-pre`): before
+    /// the first round, every relocation site that is the displacement of a
+    /// `jmp dword [disp32 + index*4]` (FF 24 with a SIB of scale 4, no base
+    /// and an index) whose first byte, three bytes before the site, lies in
+    /// an executable section names a dispatch table, read as
+    /// a walk's first read of it reads one ([`dispatch`](Self::dispatch)):
+    /// its relocated slots naming code, at most `MAX_X86_JUMP_TABLE_ENTRIES`.
+    /// Its slots are table slots from the first judgement, so a case label a
+    /// relocated pointer proposes is refused as `Data` before any walk. On an
+    /// image with no CF table nothing else refuses those roots, and each
+    /// label's walk is as large as the switch's reach (X86-H9 attribution:
+    /// 1,518 such walks, 6.96 MB walked, on a clang-cl SQLite build). Each
+    /// slot read is held within the dispatch-slot bound and the
+    /// retained-bytes ceiling, as the walk's read is: a refusal is the named
+    /// local cut (PE0370), and no round runs after it. The walk's own reads
+    /// of these tables later find every slot cached and published.
+    fn read_dispatch_tables(&mut self) {
+        let mut from = 0u32;
+        loop {
+            let stride = &mut self.stride;
+            let Some(site) = self.reloc.next_from_checked(from, &mut || stride.tick()) else {
+                break;
+            };
+            if self.stride.tick() || self.work.cut.get() {
+                break;
+            }
+            let Some(jmp) = site.checked_sub(3) else {
+                match site.checked_add(1) {
+                    Some(next) => {
+                        from = next;
+                        continue;
+                    }
+                    None => break,
+                }
+            };
+            if self.image.is_code_rva(jmp)
+                && let Some(op) = self.image.image().read_array::<3>(jmp as usize)
+                && op[0] == 0xff
+                && op[1] == 0x24
+                && op[2] >> 6 == 2
+                && op[2] & 7 == 5
+                && (op[2] >> 3) & 7 != 4
+                && let Some(table) = pointer(self.image, site)
+                && !self.read_table_early(table)
+            {
+                break;
+            }
+            let Some(next) = site.checked_add(1) else {
+                break;
+            };
+            from = next;
+        }
+    }
+    /// One table of [`read_dispatch_tables`](Self::read_dispatch_tables):
+    /// false when a bound or a cancel stopped it.
+    fn read_table_early(&mut self, table: u32) -> bool {
+        for n in 0..MAX_X86_JUMP_TABLE_ENTRIES {
+            if self.stride.tick() {
+                return false;
+            }
+            let Some(slot) = table.checked_add(4 * n as u32) else {
+                break;
+            };
+            let target = match self.tables.get(&slot) {
+                Some(&target) => target,
+                None => {
+                    if !self.work.admit(
+                        self.table_slot_reads,
+                        self.work.slot_limit,
+                        &self.work.slot_cut,
+                    ) || !self.hold_dispatch(1, 0)
+                    {
+                        return false;
+                    }
+                    self.table_slot_reads += 1;
+                    let target = self
+                        .reloc
+                        .contains(&slot)
+                        .then(|| pointer(self.image, slot).filter(|&at| self.image.is_code_rva(at)))
+                        .flatten();
+                    self.tables.insert(slot, target);
+                    target
+                }
+            };
+            if target.is_none() {
+                break;
+            }
+            // As the walk's first read publishes a slot (`dispatch`).
+            if !s3p2_probe!("m9c") && self.table_slots.insert(slot) {
+                self.roots_dirty = true;
+                self.forget_tail_roots();
+                self.judgement.data_slots.push(slot);
+                if s3p2_probe!("m7b") {
+                    self.data.push((slot, slot.saturating_add(4)));
+                    self.data.sort_unstable();
+                    self.data_generation += 1;
+                }
+            }
+        }
+        true
+    }
     /// Follow one dispatch table: one stride tick and one relation unit per
     /// slot iteration, the terminating read included, exactly as the first
     /// read. A complete prefix is replayed without reading slots again; its
@@ -3854,6 +3955,11 @@ impl<'a> Engine<'a, '_, '_> {
                     body.cut = true;
                     break;
                 }
+                // X86-H9: a stop row is found again by its address, not by
+                // a scan of every row (`lost_tail_stop`).
+                if flags & STOPPED_TAIL != 0 {
+                    body.stop_rows.push(at);
+                }
                 let end = at.saturating_add(u32::from(flags & 15));
                 if flags & 0x10 != 0 && body.self_bad.is_none() {
                     if previous_end.is_some_and(|old| old > at) {
@@ -4792,6 +4898,10 @@ fn discover_with_metadata(
     if collect_sources {
         let mut clock = e.profile.clock();
         e.relocated(metadata);
+        // X86-H9 (`x86_recall_h9.rs`, `h9-pre`): every dispatch table a
+        // relocated `jmp [disp32 + index*4]` names is read before the first
+        // round.
+        e.read_dispatch_tables();
         e.profile.part("source_init", &mut clock);
     }
     // C1d part 3: the scan's interval ends here for the probe.

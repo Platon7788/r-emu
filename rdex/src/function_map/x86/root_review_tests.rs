@@ -672,6 +672,74 @@ fn replay_review_many_stops_at_many_refused_starts_cost_linear_work() {
     );
 }
 
+/// X86-H9: a round's rescan of a body that holds a tail stop reads its stop
+/// rows, not every row: one owner of `ROWS` instructions ends in one
+/// five-byte `jmp` to a known start with an admissible root proposal (the
+/// boundary holds, so the stop is remembered), and `ROUNDS` rescans cost a
+/// few units each. Before the fix each rescan read every row of the body.
+#[test]
+fn x86_h9_rescanning_a_stopped_body_costs_its_stops_not_its_rows() {
+    const ROWS: u32 = 4000;
+    const ROUNDS: u64 = 50;
+    let target = 0x9000u32;
+    let mut code = vec![0xc3u8; 0x9000];
+    code[..ROWS as usize].fill(0x90);
+    let at = 0x1000 + ROWS;
+    let rel = target.wrapping_sub(at + 5).to_le_bytes();
+    code[ROWS as usize..ROWS as usize + 5].copy_from_slice(&[0xe9, rel[0], rel[1], rel[2], rel[3]]);
+    let image = PeImage::load(&test_image::build_file(
+        false,
+        &[(".text", 0x1000, test_image::CODE, code)],
+        &[],
+        0x1000,
+    ))
+    .unwrap();
+    let checkpoint = Checkpoint::never();
+    let mut budget = Budget::for_image(&image);
+    let work = Rc::new(Work::new());
+    let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
+    for start in [0x1000, target] {
+        e.nodes.insert(
+            start,
+            Node {
+                accepted: true,
+                ..Node::default()
+            },
+        );
+    }
+    e.root_proposals.push(Root {
+        target,
+        site: 0x20_0000,
+        forwarded: false,
+        observed: false,
+        admissible: true,
+    });
+    assert!(
+        e.support
+            .sync(&[], &e.nodes, &mut e.stride, &BTreeSet::new())
+    );
+    let known = [e.nodes.id(target).unwrap()];
+    e.walk(0x1000, &views::IdSet::of(&known));
+    let owner = e.nodes.id(0x1000).unwrap();
+    assert!(
+        e.bodies.stops(owner),
+        "the stop at a root-proposed start is remembered"
+    );
+    let before = work.relations.get();
+    for _ in 0..ROUNDS {
+        let mut pending = Vec::new();
+        e.schedule_lost_tails(&mut pending);
+        assert!(pending.is_empty(), "the boundary holds");
+    }
+    let used = work.relations.get() - before;
+    assert!(!work.cut.get());
+    eprintln!("{ROUNDS} rescans of a body of {ROWS} rows: {used} relation visits");
+    assert!(
+        used <= 8 * ROUNDS,
+        "{ROUNDS} rescans of one stop in a body of {ROWS} rows cost {used} relation visits"
+    );
+}
+
 /// Review3 I-B: R9 can mark a proposal invalid at its walk's end after a
 /// check during the walk counted it; the mark takes it off the count, so a
 /// later check at the same start finds the boundary lost, as a scan of the

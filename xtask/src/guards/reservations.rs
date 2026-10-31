@@ -378,6 +378,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "the record index grown to a walked node's id, bounded by the candidate allowance, after the ceiling admitted it (C1 part 2)",
     ),
     (
+        "function_map/x86/bodies.rs",
+        "capacity - self.stop_rows.len()",
+        1,
+        "X86-H9: the stop-row list grown to fit one walked body's stop rows, each a row of that body (at most one per fresh instruction), doubled from its own capacity, after the retained-bytes ceiling admitted the old and new blocks; no PE-declared count",
+    ),
+    (
         "function_map/x86/cache.rs",
         "capacity - self.pages.len()",
         1,

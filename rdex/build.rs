@@ -55,6 +55,19 @@ fn generate_oracles(manifest: &std::path::Path, out: &std::path::Path) {
         } else {
             source
         };
+        // X86-H9: the revision `x86_recall_h9.rs` (its `h9-pre`) is the
+        // decision oracle when present; `x86_recall_fin.rs` stays the
+        // `--mode fin` reference. Its instrumented copy serves `--mode h9`
+        // and the library's shadow.
+        let h9 = lab_dir.join("x86_recall_h9.rs");
+        let decision = if h9.exists() {
+            let h9 = instrumented(&h9);
+            std::fs::write(out.join("x86_h9_evidence_oracle.rs"), &h9)
+                .expect("write instrumented h9 revision");
+            h9
+        } else {
+            decision
+        };
         // The shared library oracle also owns the historical frozen tests.
         // Example adapters suppress those tests because they already include
         // the original oracle in the same crate.

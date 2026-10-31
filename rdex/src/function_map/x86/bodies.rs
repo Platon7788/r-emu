@@ -98,6 +98,9 @@ pub(super) struct Scalars {
     pub cut: bool,
     pub stops: bool,
     pub bytes: u64,
+    /// X86-H9: the addresses of the body's rows marked as tail stops, in
+    /// address order, so a round's rescan reads them and not every row.
+    pub stop_rows: Vec<u32>,
 }
 impl Scalars {
     pub fn bad(&mut self, at: u32, rule: Rule) {
@@ -125,6 +128,16 @@ fn block<T>(capacity: usize) -> u64 {
         0
     } else {
         (capacity * std::mem::size_of::<T>()) as u64 + LARGE_BLOCK_SLACK
+    }
+}
+
+/// What the stop index holds with `n` elements (X86-H9): a B-tree of
+/// node ids to a slice of the stop rows.
+fn stop_index_bytes(n: usize) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        super::btree_first(4, 8) + (n as u64 - 1) * super::btree_more(4, 8)
     }
 }
 
@@ -165,6 +178,11 @@ pub(super) struct Bodies {
     /// The lowest and highest node id whose body is marked `stops`: a
     /// round's rescan reads only this range (no heap, two scalars).
     stopped: Option<(u32, u32)>,
+    /// X86-H9: each marked body's stop rows (addresses), one slice per body
+    /// in `stop_rows`, found by node id. A replaced body's old slice stays
+    /// in the list, counted. Both are counted in `held`.
+    stop_rows: Vec<u32>,
+    stop_index: BTreeMap<u32, (u32, u32)>,
 }
 impl Bodies {
     pub fn len(&self) -> usize {
@@ -184,6 +202,8 @@ impl Bodies {
             + items(self.runs.iter().map(Vec::capacity).sum(), size_of::<Run>())
             + items(self.starts.iter().map(Vec::capacity).sum(), 4)
             + items(self.flags.iter().map(Vec::capacity).sum(), 1)
+            + items(self.stop_rows.capacity(), 4)
+            + self.stop_index.len() as u64 * 12
     }
     /// The bytes the arena holds (C1 part 2's `Held::Bodies`), read from
     /// the blocks themselves, independently of the count it keeps: every
@@ -200,6 +220,8 @@ impl Bodies {
             + blocks(&self.runs)
             + blocks(&self.starts)
             + blocks(&self.flags)
+            + block::<u32>(self.stop_rows.capacity())
+            + stop_index_bytes(self.stop_index.len())
     }
     /// The count the arena keeps (`Held::Bodies`).
     #[cfg(test)]
@@ -351,7 +373,7 @@ impl Bodies {
         at: u32,
         scalars: Scalars,
         limit: usize,
-        hold: impl FnOnce(u64, u64) -> bool,
+        hold: impl FnMut(u64, u64) -> bool,
     ) -> Finish {
         self.finish_inner(node, at, scalars, limit, false, hold)
     }
@@ -364,7 +386,7 @@ impl Bodies {
         at: u32,
         scalars: Scalars,
         limit: usize,
-        hold: impl FnOnce(u64, u64) -> bool,
+        hold: impl FnMut(u64, u64) -> bool,
     ) -> Finish {
         self.finish_inner(node, at, scalars, limit, true, hold)
     }
@@ -376,7 +398,7 @@ impl Bodies {
         scalars: Scalars,
         limit: usize,
         replace: bool,
-        hold: impl FnOnce(u64, u64) -> bool,
+        mut hold: impl FnMut(u64, u64) -> bool,
     ) -> Finish {
         // C1b part 3: a record index equal to `limit` would be stored as
         // `u32::MAX`, the "no body" sentinel, so it is refused too.
@@ -391,6 +413,48 @@ impl Bodies {
         {
             self.discard();
             return Finish::Overflow;
+        }
+        // X86-H9: a marked body's stop rows, admitted before anything of
+        // the record is made: the list's growth (old and new blocks while it
+        // is copied) and one more index element, or none for a replacement.
+        // Should the record's own growth then be refused, the entry stays
+        // for a node with no body: counted, never read (`lost_tail_stop`
+        // asks for the body first), and the refusal is a cut.
+        let stop_rows = scalars.stop_rows.len();
+        if stop_rows != 0 {
+            let old = self.stop_rows.capacity();
+            let capacity = if self.stop_rows.len() + stop_rows <= old {
+                old
+            } else {
+                (old * 2).max(self.stop_rows.len() + stop_rows).max(16)
+            };
+            let entries =
+                self.stop_index.len() + usize::from(!self.stop_index.contains_key(&(node as u32)));
+            let after = self.held - block::<u32>(old) + block::<u32>(capacity)
+                - stop_index_bytes(self.stop_index.len())
+                + stop_index_bytes(entries);
+            let copied = if capacity == old {
+                0
+            } else {
+                block::<u32>(old)
+            };
+            if !hold(after + copied, after) {
+                self.discard();
+                return Finish::Refused;
+            }
+            self.held = after;
+            self.stop_rows
+                .reserve_exact(capacity - self.stop_rows.len());
+            let lo = self.stop_rows.len() as u32;
+            self.stop_rows.extend_from_slice(&scalars.stop_rows);
+            self.stop_index
+                .insert(node as u32, (lo, self.stop_rows.len() as u32));
+        } else if replace && self.stop_index.remove(&(node as u32)).is_some() {
+            // A release: the replacement holds no stop row.
+            let after = self.held - stop_index_bytes(self.stop_index.len() + 1)
+                + stop_index_bytes(self.stop_index.len());
+            hold(after, after);
+            self.held = after;
         }
         // A new record chunk when the last is full: the first doubles in
         // place up to RECORD_CHUNK; and the per-node index doubles.
@@ -513,6 +577,13 @@ impl Bodies {
     pub fn stopped_ids(&self) -> std::ops::Range<usize> {
         self.stopped
             .map_or(0..0, |(lo, hi)| lo as usize..hi as usize + 1)
+    }
+    /// X86-H9: the addresses of node `node`'s stop rows, in address order:
+    /// the rows of its body whose flags hold the tail-stop mark.
+    pub fn stop_rows(&self, node: usize) -> &[u32] {
+        self.stop_index
+            .get(&(node as u32))
+            .map_or(&[], |&(lo, hi)| &self.stop_rows[lo as usize..hi as usize])
     }
     /// Whether node `node`'s body holds a tail stop that can lose its
     /// boundary (one at a start with a root proposal).
@@ -640,6 +711,45 @@ mod tests {
         }
         assert_eq!(bodies.iter().count(), 20_000);
         assert!(bodies.held() >= bodies.retained_bytes());
+    }
+    /// X86-H9: a marked body's stop rows are kept by address and counted:
+    /// the count equals the blocks after a first body, a second, and a
+    /// replacement with stops and one without (a release).
+    #[test]
+    fn stop_rows_are_counted_and_replaced() {
+        let mut bodies = Bodies::default();
+        let free = |during: u64, after: u64| during >= after;
+        let walk = |bodies: &mut Bodies, node: usize, base: u32, stops: Vec<u32>, again: bool| {
+            bodies.begin();
+            assert!(bodies.cover(base, base + 8, false, false, free));
+            assert!(bodies.room(4, free));
+            for i in 0..4 {
+                bodies.push_reserved(base + 2 * i, 0x12);
+            }
+            let scalars = Scalars {
+                stops: !stops.is_empty(),
+                stop_rows: stops,
+                ..Scalars::default()
+            };
+            let finished = if again {
+                bodies.finish_again(node, base, scalars, u32::MAX as usize, free)
+            } else {
+                bodies.finish(node, base, scalars, u32::MAX as usize, free)
+            };
+            assert_eq!(finished, Finish::Stored);
+            assert_eq!(bodies.held(), bodies.held_count());
+        };
+        walk(&mut bodies, 0, 0x1000, vec![0x1002], false);
+        walk(&mut bodies, 1, 0x2000, vec![0x2000, 0x2006], false);
+        assert_eq!(bodies.stop_rows(0), &[0x1002]);
+        assert_eq!(bodies.stop_rows(1), &[0x2000, 0x2006]);
+        walk(&mut bodies, 0, 0x1000, vec![0x1004], true);
+        assert_eq!(bodies.stop_rows(0), &[0x1004]);
+        let before = bodies.held_count();
+        walk(&mut bodies, 1, 0x2000, Vec::new(), true);
+        assert!(bodies.stop_rows(1).is_empty());
+        assert!(bodies.held_count() < before, "the index entry is released");
+        assert_eq!(bodies.stop_rows(0), &[0x1004]);
     }
     /// C1c lever 3: a discarded body leaves no rows, even after its runs
     /// moved to a new block.

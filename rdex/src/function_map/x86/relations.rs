@@ -7,8 +7,6 @@ use super::*;
 /// Where the index reads walked bodies from, by start address.
 pub(super) trait BodySource {
     fn body(&self, at: u32) -> Option<BodyRef<'_>>;
-    /// Every walked start.
-    fn starts(&self) -> Vec<u32>;
 }
 /// Discovery's bodies: the arena, keyed through the node ids.
 struct Walked<'a> {
@@ -19,18 +17,12 @@ impl BodySource for Walked<'_> {
     fn body(&self, at: u32) -> Option<BodyRef<'_>> {
         self.nodes.id(at).and_then(|id| self.bodies.get(id))
     }
-    fn starts(&self) -> Vec<u32> {
-        self.bodies.iter().map(|(at, _)| at).collect()
-    }
 }
 #[cfg(test)]
 #[cfg(rdex_x86_lab)]
 impl BodySource for BTreeMap<u32, Body> {
     fn body(&self, at: u32) -> Option<BodyRef<'_>> {
         self.get(&at).map(Body::view)
-    }
-    fn starts(&self) -> Vec<u32> {
-        self.keys().copied().collect()
     }
 }
 
@@ -299,9 +291,12 @@ pub(super) struct Relations<'c, 'p> {
     spans: Spans,
     stored_entries: usize,
     /// What the ceiling counts for this index (C1 part 2): the current
-    /// index's, zeroed by a rebuild once the old index is freed.
+    /// index's, with (since X86-H9) the owner-run index and every span a
+    /// refresh left behind, which stay stored until the index is released.
     charge: Charge,
-    /// Full geometry rebuilds forced by a changed non-call node, cumulative.
+    /// Syncs in which a non-call node changed, cumulative: until X86-H9 each
+    /// rebuilt every owner's geometry, now each refreshes the owners whose
+    /// runs hold a changed node.
     rebuilds: usize,
     /// Reused per-owner run buffers (owned runs; strong runs, then spans;
     /// inside runs), counted in `Charge::scratch` (C1c part 3).
@@ -315,6 +310,20 @@ pub(super) struct Relations<'c, 'p> {
     nodes: BTreeSet<u32>,
     active: BTreeSet<u32>,
     non_calls: BTreeSet<u32>,
+    /// X86-H9: every indexed owner's body runs, `(lo, hi, owner)`, made at
+    /// the first non-call change (an image without one never holds it) and
+    /// kept with each owner indexed after: it names the owners a changed
+    /// non-call discovery lies in, whose inside runs alone can change.
+    owner_runs: Option<Spans>,
+    /// X86-H9: owners whose geometry a non-call change refreshed. `spans`
+    /// still holds their old ranges, so a containment lookup reads such an
+    /// owner's current ranges before it answers. What a refresh leaves
+    /// behind (the old spans, the old pool slices) is not compacted: it is
+    /// counted in the relation entries and the retained bytes, so it grows
+    /// at most by the refreshed owners' geometry per round and is held to
+    /// both ceilings (a refusal is the named local cut), not to the live
+    /// index's size, as the full rebuild was.
+    refreshed: BTreeSet<u32>,
     work: Rc<Work>,
     checkpoint: &'c Checkpoint<'p>,
 }
@@ -402,6 +411,8 @@ impl<'c, 'p> Relations<'c, 'p> {
             nodes: BTreeSet::new(),
             active: BTreeSet::new(),
             non_calls: BTreeSet::new(),
+            owner_runs: None,
+            refreshed: BTreeSet::new(),
             work,
             checkpoint,
         }
@@ -497,7 +508,7 @@ impl<'c, 'p> Relations<'c, 'p> {
         }
         let input_clock = profiling.then(Instant::now);
         let mut refused = 0u64;
-        let mut non_calls_changed = false;
+        let mut changed_non_calls = Vec::new();
         let mut candidates = Vec::new();
         for &at in changes {
             if stride.tick() || !self.work.relation() {
@@ -517,11 +528,17 @@ impl<'c, 'p> Relations<'c, 'p> {
                     set.remove(&at);
                 }
             }
-            non_calls_changed |= if non_call {
+            let changed = if non_call {
                 self.non_calls.insert(at)
             } else {
                 self.non_calls.remove(&at)
             };
+            if changed {
+                if !self.charge.stage(&self.work, &mut changed_non_calls) {
+                    return;
+                }
+                changed_non_calls.push(at);
+            }
             if accepted && !self.owners.contains_key(&at) && bodies.body(at).is_some() {
                 candidates.push(at);
             }
@@ -533,30 +550,27 @@ impl<'c, 'p> Relations<'c, 'p> {
                 clock.elapsed().as_secs_f64()
             );
         }
-        // Non-call weak-entry exceptions are outside S2's DirectCall sources.
-        // Until their geometry is stable they must invalidate cached geometry.
-        if non_calls_changed {
-            // C1b part 2: the old index is freed here, before the new one
-            // grows, and stays counted until it is.
-            if !self.free_index(&mut stride) {
-                return;
-            }
-            ids.clear_strong();
-            self.stored_entries = 0;
-            // C1 part 2: the relation term is the rebuilt index's alone, and
-            // the reused buffers, which the rebuild keeps (C1c part 3).
-            let kept = Charge {
-                scratch: self.charge.scratch,
-                ..Charge::default()
-            };
-            self.charge.set(&self.work, kept);
-            self.rebuilds += 1;
-            candidates = bodies.starts();
-            candidates.retain(|at| self.active.contains(at));
-        }
         let mut new_rows = Vec::new();
         let mut new_starts = Vec::new();
         let mut added_ranges = Vec::new();
+        let mut added_runs = Vec::new();
+        // Non-call weak-entry exceptions are outside S2's DirectCall sources:
+        // an owner's inside runs read the non-call discoveries its runs hold,
+        // and nothing else of the index does. Until X86-H9 a change rebuilt
+        // every owner (a linear rebuild per round on an image whose relocated
+        // pointers keep publishing, 13 rounds of 19 on an MSVC SQLite build);
+        // now only the owners whose runs hold a changed one are refreshed.
+        if !changed_non_calls.is_empty() {
+            self.rebuilds += 1;
+            if !self.refresh_non_call_owners(
+                bodies,
+                &changed_non_calls,
+                &mut stride,
+                &mut added_ranges,
+            ) {
+                return;
+            }
+        }
         candidates.sort_unstable();
         candidates.dedup();
         // C1c part 1: a head for every decode entry, made once per sync
@@ -583,94 +597,9 @@ impl<'c, 'p> Relations<'c, 'p> {
                 body.self_bad.is_none() || node(owner).is_some_and(|n| n.table),
                 "an indexed discovery with a self conflict at {owner:#x}"
             );
-            // Reused scratch runs: no temporary allocation per owner, and
-            // each grown only within the ceiling (C1c part 3).
-            let [mut owned, mut strong, mut inside] = std::mem::take(&mut self.scratch);
-            owned.clear();
-            strong.clear();
-            inside.clear();
-            let runs = body.owners.len();
-            if !self.charge.scratch_room(&self.work, &mut owned, runs)
-                || !self.charge.scratch_room(&self.work, &mut strong, runs)
-            {
+            let Some([owned, strong, inside]) = self.inside_runs(&body, &mut stride) else {
                 return;
-            }
-            for run in body.owners {
-                if stride.tick() || !self.work.relation() {
-                    return;
-                }
-                if !run.tail || s3p2_probe!("m3") {
-                    owned.push((run.lo, run.hi));
-                }
-                if !run.weak {
-                    strong.push((run.lo, run.hi));
-                }
-            }
-            merge_in_place(&mut owned);
-            merge_in_place(&mut strong);
-            // The intersection has at most a run per run of either side.
-            if !self
-                .charge
-                .scratch_room(&self.work, &mut inside, owned.len() + strong.len())
-            {
-                return;
-            }
-            let (mut a, mut b) = (0, 0);
-            while a < owned.len() && b < strong.len() {
-                if stride.tick() || !self.work.relation() {
-                    return;
-                }
-                let lo = owned[a].0.max(strong[b].0);
-                let hi = owned[a].1.min(strong[b].1);
-                if lo < hi {
-                    inside.push((lo, hi));
-                }
-                if owned[a].1 < strong[b].1 {
-                    a += 1;
-                } else {
-                    b += 1;
-                }
-            }
-            // S2's accepted discoveries are DirectCall targets. Keep the exact
-            // weak instruction exception for a non-call node as well: only a
-            // non-call node inside an owned run can qualify, so each run asks
-            // the ordered set for its range instead of scanning every node.
-            for &(lo, hi) in &owned {
-                for &at in self.non_calls.range(lo..hi) {
-                    if stride.tick() || !self.work.relation() {
-                        return;
-                    }
-                    if body.entry(at, 0x20) {
-                        if !self.charge.scratch_room(&self.work, &mut inside, 1) {
-                            return;
-                        }
-                        inside.push((at, at.saturating_add(1)));
-                    }
-                }
-            }
-            // Tail-owned bytes contain non-call discoveries too. Union the
-            // strong-path and weak-entry exceptions before publishing spans.
-            for run in body
-                .owners
-                .iter()
-                .filter(|run| run.tail && !s3p2_probe!("m9a") && !s3p2_probe!("m9e"))
-            {
-                for &at in self.non_calls.range(run.lo..run.hi) {
-                    if stride.tick() || !self.work.relation() {
-                        return;
-                    }
-                    if !run.weak || body.entry(at, 0x20) {
-                        if !self.charge.scratch_room(&self.work, &mut inside, 1) {
-                            return;
-                        }
-                        inside.push((at, at.saturating_add(1)));
-                    }
-                }
-            }
-            if s3p2_probe!("m2") {
-                inside.clear();
-            }
-            merge_in_place(&mut inside);
+            };
             // The rows this owner links: its strong instructions (a test
             // fixture's own strong subset may hold a weak one).
             let linked = body
@@ -766,6 +695,20 @@ impl<'c, 'p> Relations<'c, 'p> {
             }
             let ranges = self.runs.push(&spans);
             self.scratch = [owned, spans, inside];
+            if self.owner_runs.is_some() {
+                let n = body.owners.len();
+                if n != 0
+                    && (!self.work.entry(self.stored_entries + n - 1)
+                        || !self.charge.rows(&self.work, n as u64 * SPAN_BYTES)
+                        || !self.charge.stage_room(&self.work, &mut added_runs, n))
+                {
+                    return;
+                }
+                for run in body.owners {
+                    added_runs.push((run.lo, run.hi, owner));
+                    self.stored_entries += 1;
+                }
+            }
             self.owners.insert(
                 owner,
                 Owner {
@@ -897,6 +840,247 @@ impl<'c, 'p> Relations<'c, 'p> {
         }
         added_ranges.sort_unstable();
         self.spans.add(&added_ranges);
+        if let Some(runs) = self.owner_runs.as_mut() {
+            added_runs.sort_unstable();
+            runs.add(&added_runs);
+        }
+    }
+    /// X86-H9: after the non-call set changed at `changed`, recompute the
+    /// inside runs and ranges of every indexed owner whose body runs hold one
+    /// of them (tombstones too, so a reactivated owner answers as a fresh
+    /// one would); no other owner's geometry reads the set. The run index is
+    /// made at the first call. A refreshed owner's new ranges go to `added`
+    /// for `spans`, where its old ones stay, counted, and are filtered by
+    /// `incoming`. False on a named local cut or a cancel.
+    fn refresh_non_call_owners(
+        &mut self,
+        bodies: &impl BodySource,
+        changed: &[u32],
+        stride: &mut Stride<'_, '_>,
+        added: &mut Vec<(u32, u32, u32)>,
+    ) -> bool {
+        if self.owner_runs.is_none() {
+            let mut rows = Vec::new();
+            let owners: Vec<u32> = self.owners.keys().copied().collect();
+            for owner in owners {
+                let Some(body) = self.work.found(bodies.body(owner), Invariant::OwnerHasBody)
+                else {
+                    return false;
+                };
+                let n = body.owners.len();
+                if n == 0 {
+                    continue;
+                }
+                if stride.tick()
+                    || !self.work.relation()
+                    || !self.work.entry(self.stored_entries + n - 1)
+                    || !self.charge.rows(&self.work, n as u64 * SPAN_BYTES)
+                    || !self.charge.stage_room(&self.work, &mut rows, n)
+                {
+                    return false;
+                }
+                for run in body.owners {
+                    rows.push((run.lo, run.hi, owner));
+                    self.stored_entries += 1;
+                }
+            }
+            rows.sort_unstable();
+            let mut runs = Spans::default();
+            runs.add(&rows);
+            self.owner_runs = Some(runs);
+        }
+        let mut affected = BTreeSet::new();
+        if let Some(runs) = self.owner_runs.as_ref() {
+            let work = &self.work;
+            for &at in changed {
+                if stride.tick() || !work.relation() {
+                    return false;
+                }
+                let mut complete = true;
+                runs.covering(at, |owner, hi| {
+                    if !work.relation() {
+                        complete = false;
+                        return false;
+                    }
+                    if at < hi {
+                        affected.insert(owner);
+                    }
+                    true
+                });
+                if !complete {
+                    return false;
+                }
+            }
+        }
+        for owner in affected {
+            let Some(body) = self.work.found(bodies.body(owner), Invariant::OwnerHasBody) else {
+                return false;
+            };
+            if stride.tick() || !self.work.relation() {
+                return false;
+            }
+            let Some([owned, mut spans, inside]) = self.inside_runs(&body, stride) else {
+                return false;
+            };
+            spans.clear();
+            let linked = body
+                .strong()
+                .filter(|&(_, flags)| flags & 0x10 != 0)
+                .count();
+            if !self
+                .charge
+                .scratch_room(&self.work, &mut spans, inside.len() + linked)
+            {
+                return false;
+            }
+            spans.extend_from_slice(&inside);
+            for (at, flags) in body.strong() {
+                if stride.tick() || !self.work.relation() {
+                    return false;
+                }
+                let len = flags & 15;
+                if flags & 0x10 != 0 && len > 1 {
+                    spans.push((at + 1, at.saturating_add(u32::from(len))));
+                }
+            }
+            merge_in_place(&mut spans);
+            let n = spans.len();
+            let mark = if self.refreshed.contains(&owner) {
+                0
+            } else if self.refreshed.is_empty() {
+                BACK_KEY_FIRST
+            } else {
+                BACK_OWNER_MORE
+            };
+            if (n != 0
+                && (!self.work.entry(self.stored_entries + n - 1)
+                    || !self.charge.rows(&self.work, n as u64 * SPAN_BYTES + mark)
+                    || !self.charge.stage_room(&self.work, added, n)))
+                || (n == 0 && !self.charge.rows(&self.work, mark))
+                || !self
+                    .charge
+                    .pool_room(&self.work, &mut self.runs, inside.len() + n)
+            {
+                return false;
+            }
+            let inside_slice = self.runs.push(&inside);
+            let ranges = self.runs.push(&spans);
+            for &(lo, hi) in &spans {
+                added.push((lo, hi, owner));
+                self.stored_entries += 1;
+            }
+            self.scratch = [owned, spans, inside];
+            let Some(geometry) = self
+                .work
+                .found(self.owners.get_mut(&owner), Invariant::IndexedOwner)
+            else {
+                return false;
+            };
+            geometry.inside = inside_slice;
+            geometry.ranges = ranges;
+            self.refreshed.insert(owner);
+        }
+        true
+    }
+    /// An owner's inside runs (X86-H9: shared by its indexing and by a
+    /// refresh after a non-call change): its owned runs within its strong
+    /// runs, and the weak-entry and tail exceptions of the non-call
+    /// discoveries its runs hold, merged. The three reused scratch buffers
+    /// come back as `[owned, strong, inside]`; `None` is a named local cut.
+    fn inside_runs(
+        &mut self,
+        body: &BodyRef<'_>,
+        stride: &mut Stride<'_, '_>,
+    ) -> Option<[Vec<(u32, u32)>; 3]> {
+        // Reused scratch runs: no temporary allocation per owner, and
+        // each grown only within the ceiling (C1c part 3).
+        let [mut owned, mut strong, mut inside] = std::mem::take(&mut self.scratch);
+        owned.clear();
+        strong.clear();
+        inside.clear();
+        let runs = body.owners.len();
+        if !self.charge.scratch_room(&self.work, &mut owned, runs)
+            || !self.charge.scratch_room(&self.work, &mut strong, runs)
+        {
+            return None;
+        }
+        for run in body.owners {
+            if stride.tick() || !self.work.relation() {
+                return None;
+            }
+            if !run.tail || s3p2_probe!("m3") {
+                owned.push((run.lo, run.hi));
+            }
+            if !run.weak {
+                strong.push((run.lo, run.hi));
+            }
+        }
+        merge_in_place(&mut owned);
+        merge_in_place(&mut strong);
+        // The intersection has at most a run per run of either side.
+        if !self
+            .charge
+            .scratch_room(&self.work, &mut inside, owned.len() + strong.len())
+        {
+            return None;
+        }
+        let (mut a, mut b) = (0, 0);
+        while a < owned.len() && b < strong.len() {
+            if stride.tick() || !self.work.relation() {
+                return None;
+            }
+            let lo = owned[a].0.max(strong[b].0);
+            let hi = owned[a].1.min(strong[b].1);
+            if lo < hi {
+                inside.push((lo, hi));
+            }
+            if owned[a].1 < strong[b].1 {
+                a += 1;
+            } else {
+                b += 1;
+            }
+        }
+        // S2's accepted discoveries are DirectCall targets. Keep the exact
+        // weak instruction exception for a non-call node as well: only a
+        // non-call node inside an owned run can qualify, so each run asks
+        // the ordered set for its range instead of scanning every node.
+        for &(lo, hi) in &owned {
+            for &at in self.non_calls.range(lo..hi) {
+                if stride.tick() || !self.work.relation() {
+                    return None;
+                }
+                if body.entry(at, 0x20) {
+                    if !self.charge.scratch_room(&self.work, &mut inside, 1) {
+                        return None;
+                    }
+                    inside.push((at, at.saturating_add(1)));
+                }
+            }
+        }
+        // Tail-owned bytes contain non-call discoveries too. Union the
+        // strong-path and weak-entry exceptions before publishing spans.
+        for run in body
+            .owners
+            .iter()
+            .filter(|run| run.tail && !s3p2_probe!("m9a") && !s3p2_probe!("m9e"))
+        {
+            for &at in self.non_calls.range(run.lo..run.hi) {
+                if stride.tick() || !self.work.relation() {
+                    return None;
+                }
+                if !run.weak || body.entry(at, 0x20) {
+                    if !self.charge.scratch_room(&self.work, &mut inside, 1) {
+                        return None;
+                    }
+                    inside.push((at, at.saturating_add(1)));
+                }
+            }
+        }
+        if s3p2_probe!("m2") {
+            inside.clear();
+        }
+        merge_in_place(&mut inside);
+        Some([owned, strong, inside])
     }
     /// Make a chain head for every decode entry below `bound` (C1c part 1),
     /// within the ceiling: while the first head chunk grows, its old block
@@ -926,40 +1110,6 @@ impl<'c, 'p> Relations<'c, 'p> {
             },
         )
     }
-    /// Free the index's geometry on this thread, an owner and a conflict
-    /// key per tick (C1b part 2: a rebuild's old index stays counted until
-    /// it is freed, not handed to the reaper while the new one grows).
-    /// False when cancelled: the rest goes to the reaper, as a cancelled
-    /// call's work does, and the sync stops.
-    fn free_index(&mut self, stride: &mut Stride<'_, '_>) -> bool {
-        // The pools are a few large blocks: freed at once (C1c lever 3).
-        drop(std::mem::take(&mut self.runs));
-        drop(std::mem::take(&mut self.starts));
-        drop(std::mem::take(&mut self.lens));
-        let mut owners = std::mem::take(&mut self.owners).into_iter();
-        for _ in owners.by_ref() {
-            if stride.tick() {
-                self.checkpoint.release((
-                    owners,
-                    self.chains.take(),
-                    std::mem::take(&mut self.back),
-                    self.spans.take(),
-                ));
-                return false;
-            }
-        }
-        let mut back = std::mem::take(&mut self.back).into_iter();
-        for _ in back.by_ref() {
-            if stride.tick() {
-                self.checkpoint
-                    .release((back, self.chains.take(), self.spans.take()));
-                return false;
-            }
-        }
-        drop(self.chains.take());
-        drop(self.spans.take());
-        true
-    }
     /// Release the index; what it held is no longer counted. Nothing grows
     /// after a release (the build is over, or cut), so the reaper may free
     /// it while the term reads zero.
@@ -980,12 +1130,14 @@ impl<'c, 'p> Relations<'c, 'p> {
             self.nodes,
             self.active,
             self.non_calls,
+            (self.owner_runs.take(), self.refreshed),
         ));
     }
     pub(super) fn entries(&self) -> usize {
         self.stored_entries
     }
-    /// Full geometry rebuilds forced by a changed non-call node so far.
+    /// Syncs with a changed non-call node so far (each a geometry refresh
+    /// since X86-H9, a full rebuild before).
     pub(super) fn rebuilds(&self) -> usize {
         self.rebuilds
     }
@@ -1135,7 +1287,17 @@ impl Graph for Relations<'_, '_> {
             if stride.tick() || !self.work.relation() {
                 return false;
             }
-            if owner != target && target < hi && self.active.contains(&owner) {
+            // X86-H9: a refreshed owner's old spans stay in the levels; its
+            // current ranges decide.
+            if owner != target
+                && target < hi
+                && self.active.contains(&owner)
+                && (!self.refreshed.contains(&owner)
+                    || self
+                        .owners
+                        .get(&owner)
+                        .is_some_and(|g| data(self.runs.get(g.ranges), target)))
+            {
                 result.insert(owner);
             }
             true

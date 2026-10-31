@@ -284,7 +284,7 @@ fn s3_oracle_accepts_a_relocated_pointer_root() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -302,7 +302,7 @@ fn s3_oracle_accepts_a_relocated_code_immediate() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -428,7 +428,7 @@ fn s3_oracle_forwards_a_call_through_a_jump_thunk() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -2380,7 +2380,7 @@ fn a_kept_eh4_key_answers_the_cxx_route_as_the_laboratory_does() {
     );
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     variant.cxx_scope_start = 0;
     let decision = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -4925,10 +4925,13 @@ fn the_retained_bytes_ceiling_is_a_local_named_cut() {
     assert!(validation::s3::cut_checks() > cut_checks);
 }
 
-/// C1 part 2: the containment index's term is its current value. A rebuild
-/// (forced here by a newly accepted non-call node) replaces it with the
-/// rebuilt index's, the same geometry's same bytes, never adds to it; a
-/// released index counts nothing.
+/// C1 part 2: the containment index's term is its current value. A newly
+/// accepted non-call node (here in no owner's runs) refreshes no owner's
+/// geometry: the term grows only by the owner-run index it makes once
+/// (X86-H9; before, a full rebuild replaced the term with the same
+/// geometry's same bytes). An unchanged sync adds nothing; a refresh that
+/// does touch an owner adds its new geometry and keeps the old counted
+/// (`Relations::refreshed`); a released index counts nothing.
 #[test]
 fn the_relation_term_is_the_current_index_not_a_running_total() {
     let checkpoint = Checkpoint::never();
@@ -4968,7 +4971,17 @@ fn the_relation_term_is_the_current_index_not_a_running_total() {
     );
     graph.sync(&nodes, &bodies);
     assert_eq!(graph.rebuilds(), 1);
-    assert_eq!(relations(&work), first, "a rebuild replaces the term");
+    assert_eq!(
+        relations(&work),
+        first + 4 * SPAN_BYTES,
+        "the owner-run index, one row per body run, and nothing else"
+    );
+    graph.sync(&nodes, &bodies);
+    assert_eq!(
+        relations(&work),
+        first + 4 * SPAN_BYTES,
+        "an unchanged sync adds nothing"
+    );
     assert_eq!(
         work.held_total.get(),
         work.held.iter().map(Cell::get).sum::<u64>()
@@ -5442,7 +5455,7 @@ fn s3_a_tail_owned_non_call_root_is_contained() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -5498,8 +5511,15 @@ fn s3_withdrawing_the_last_root_retracts_a_supported_cycle() {
     assert!(!nodes.by_id(0).accepted && !nodes.by_id(1).accepted);
 }
 
+/// Until X86-H9 a root reached before its table's dispatch was accepted in
+/// the first round and withdrawn as `Data` when a later walk read the table
+/// (the frozen laboratory and `fin-tail`: the flip kept its source,
+/// `sources_mask` 2). Since X86-H9 (`h9-pre`) the table is read before the
+/// first round: the label is `Data` from the first judgement, is never
+/// accepted, and no walk is spent on it; the shadow holds every round to the
+/// revision.
 #[test]
-fn s3_a_later_dispatch_withdraws_an_already_reached_root() {
+fn s3_a_dispatch_table_refuses_its_label_before_any_round_accepts_it() {
     let mut f = Fixture::new();
     f.branch(0x1000, 0xe8, 0x1100);
     f.put(0x1005, &[0xc3]);
@@ -5510,10 +5530,46 @@ fn s3_a_later_dispatch_withdraws_an_already_reached_root() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
-    let frozen = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
-    let last = frozen
+    let lab = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    let flips: Vec<_> = lab
+        .round_state
+        .iter()
+        .flat_map(|r| r["flips"].as_array().unwrap())
+        .filter(|n| n["rva"] == 0x1200)
+        .collect();
+    assert!(!flips.is_empty());
+    assert!(flips.iter().all(|n| n["new"]["accepted"] == false));
+    assert_eq!(flips.last().unwrap()["new"]["reason"], "Data");
+    let (out, rounds) = validation::capture(|| f.run(&[0x1000]));
+    assert!(rounds.iter().all(|r| !r.nodes[&0x1200].accepted));
+    assert_eq!(reason(&out, 0x1200), Some(Reason::Data));
+    assert!(!accepted(&out).contains(&0x1200));
+}
+
+/// X86-H9 review: a dispatch the pre-read's `FF 24` pattern does not name
+/// is still read by the walk that reaches it (here `jmp far [disp32 +
+/// index*4]`, `FF 2C`, which the walk's indirect-branch arm takes as the
+/// laboratory's does): its label, a relocated-pointer root, is accepted in
+/// the first round and withdrawn as `Data` once the table is read, keeping
+/// its last observed source, as before X86-H9.
+#[test]
+fn s3_a_later_dispatch_the_pre_read_misses_withdraws_an_already_reached_root() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1100, &[0xff, 0x2c, 0x85]);
+    f.ptr(0x1103, 0x3100);
+    f.ptr(0x3100, 0x1200);
+    f.put(0x1200, &[0xc3]);
+    let image = f.image(true);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "h9-pre")
+        .unwrap();
+    let lab = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    let last = lab
         .round_state
         .iter()
         .flat_map(|r| r["flips"].as_array().unwrap())
@@ -5526,8 +5582,6 @@ fn s3_a_later_dispatch_withdraws_an_already_reached_root() {
     assert!(rounds.first().unwrap().nodes[&0x1200].accepted);
     assert_eq!(reason(&out, 0x1200), Some(Reason::Data));
     assert!(!accepted(&out).contains(&0x1200));
-    // The frozen oracle retains the last observed source on a node when
-    // no admissible proposal remains (origin-site refusals clear it).
     assert!(
         out.candidates
             .iter()
@@ -5536,6 +5590,162 @@ fn s3_a_later_dispatch_withdraws_an_already_reached_root() {
             .evidence
             .contains(&Evidence::RelocatedPointer { site: 0x3100 })
     );
+}
+
+/// X86-H9 review: the pre-read is held to the dispatch-slot bound like the
+/// walk's read: a table of eight slots against a bound of three is the named
+/// local cut (PE0370), before any round, so nothing is walked or judged.
+#[test]
+fn x86_h9_the_pre_read_is_cut_by_the_dispatch_slot_bound_before_any_round() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.put(0x1200, &[0xff, 0x24, 0x85]);
+    f.ptr(0x1203, 0x3000);
+    for n in 0..8 {
+        f.ptr(0x3000 + n * 4, 0x1400);
+    }
+    f.put(0x1400, &[0xc3]);
+    let image = f.image(true);
+    let work = Rc::new(Work {
+        slot_limit: 3,
+        ..Work::new()
+    });
+    let out = discover_with_work(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        false,
+        work.clone(),
+        0,
+    );
+    assert!(work.slot_cut.get() && work.cut.get());
+    assert_eq!(out.usage.bounds["promotion_rounds"].used, 0);
+    assert!(out.usage.bounds["dispatch_slot_reads"].bound);
+    assert_eq!(accepted(&out), BTreeSet::new());
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(
+        summary.contains("dispatch slot reads 3/3, cut=true"),
+        "{summary}"
+    );
+    assert!(summary.contains("local cut=true"));
+}
+
+/// X86-H9 review: an owner refreshed by a non-call change answers with its
+/// current ranges, though `spans` still holds its old ones: `x` stays a
+/// discovery and flips between non-call and call, so `incoming(x)` reads the
+/// refreshed owner's stale span every time; and an owner refreshed while it
+/// is a tombstone answers as a fresh index's once it is reactivated.
+#[test]
+fn x86_h9_a_refreshed_owner_answers_with_its_current_ranges() {
+    let checkpoint = Checkpoint::never();
+    let work = Rc::new(Work::new());
+    let x = 0x10_0400;
+    let (a, b) = (0x10_0000, 0x10_0200);
+    let mut nodes = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
+    for owner in [a, b] {
+        nodes.insert(
+            owner,
+            Node {
+                accepted: true,
+                call: true,
+                ..Node::default()
+            },
+        );
+        let mut body = Body::default();
+        body.cover(owner, x, false, false);
+        for at in (owner..x).step_by(4) {
+            body.code.starts.push(at);
+            body.code.flags.push(0x14);
+            body.strong.starts.push(at);
+            body.strong.flags.push(0x14);
+        }
+        // Each owner reaches `x` on a weak path only.
+        body.cover(x, x + 4, false, true);
+        body.code.starts.push(x);
+        body.code.flags.push(0x24);
+        bodies.insert(owner, body);
+    }
+    nodes.insert(
+        x,
+        Node {
+            accepted: true,
+            ..Node::default()
+        },
+    );
+    let mut graph = Relations::new(&nodes, &bodies, work.clone(), &checkpoint);
+    let check = |graph: &Relations<'_, '_>, nodes: &BTreeMap<u32, Node>, step: &str| {
+        let fresh = Relations::new(nodes, &bodies, Rc::new(Work::new()), &checkpoint);
+        let live: BTreeSet<u32> = nodes
+            .iter()
+            .filter(|(_, n)| n.accepted)
+            .map(|(&at, _)| at)
+            .collect();
+        assert_eq!(graph.keys(), fresh.keys(), "keys {step}");
+        assert_eq!(graph.counts(&live), fresh.counts(&live), "counts {step}");
+        for at in [a, b, x] {
+            assert_eq!(
+                graph.targets(at),
+                fresh.targets(at),
+                "targets {at:x} {step}"
+            );
+            assert_eq!(
+                graph.incoming(at),
+                fresh.incoming(at),
+                "incoming {at:x} {step}"
+            );
+            assert_eq!(
+                graph.incoming_from(at, &live),
+                fresh.incoming_from(at, &live),
+                "incoming_from {at:x} {step}"
+            );
+            for owner in [a, b] {
+                assert_eq!(
+                    graph.cause(owner, at),
+                    fresh.cause(owner, at),
+                    "cause {step}"
+                );
+            }
+        }
+        fresh.release();
+    };
+    check(&graph, &nodes, "start");
+    assert_eq!(
+        graph.incoming(x),
+        vec![a, b],
+        "x is inside both while a non-call"
+    );
+    for step in 0..6 {
+        let n = nodes.get_mut(&x).unwrap();
+        n.call = step % 2 == 0;
+        if step == 2 {
+            // `b` is a tombstone while `x` changes, and comes back after.
+            nodes.get_mut(&b).unwrap().accepted = false;
+        }
+        if step == 4 {
+            nodes.get_mut(&b).unwrap().accepted = true;
+        }
+        graph.sync(&nodes, &bodies);
+        assert!(!work.cut.get());
+        check(&graph, &nodes, &format!("step {step}"));
+    }
+    assert!(graph.rebuilds() >= 6);
+    // Review: the tombstone's own refresh, alone. `b` is a tombstone while
+    // `x` changes; it comes back in a sync where `x` does not change, so only
+    // a refresh made while it was inactive can give it its current ranges.
+    nodes.get_mut(&b).unwrap().accepted = false;
+    graph.sync(&nodes, &bodies);
+    check(&graph, &nodes, "b retired");
+    let n = nodes.get_mut(&x).unwrap();
+    n.call = !n.call;
+    graph.sync(&nodes, &bodies);
+    check(&graph, &nodes, "x changed while b is retired");
+    nodes.get_mut(&b).unwrap().accepted = true;
+    graph.sync(&nodes, &bodies);
+    assert!(!work.cut.get());
+    check(&graph, &nodes, "b reactivated, x unchanged");
+    graph.release();
 }
 
 #[test]
@@ -5609,7 +5819,7 @@ fn s3_a_non_code_cf_entry_still_restricts_pointer_roots() {
     assert_eq!(cf.len(), 1);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     let frozen = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -5656,7 +5866,7 @@ fn s3_review_r9_invalidates_immediates_and_their_forwarded_destinations() {
         let image = f.image(true);
         let variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "fin-tail")
+            .find(|v| v.name == "h9-pre")
             .unwrap();
         let expected =
             oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -5676,6 +5886,40 @@ fn s3_review_r9_invalidates_immediates_and_their_forwarded_destinations() {
     }
 }
 
+/// X86-H9 (found on a C2 proxy by the h9-pre equality run): a forwarded
+/// root, a jump-table slot naming a five-byte `jmp` thunk, stays admissible
+/// whatever its slot, as the laboratory's `admissible` holds; but refused by
+/// the CF guard its reason is the laboratory's first that applies, `Data`
+/// for a consumed slot, not `NotInGuardTable`. The pre-read makes such a
+/// slot consumed on a CF image whose switch no walk reaches.
+#[test]
+fn x86_h9_a_guard_refused_forwarded_root_at_a_table_slot_is_data() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.put(0x1200, &[0xff, 0x24, 0x85]);
+    f.ptr(0x1203, 0x3100);
+    f.ptr(0x3100, 0x1400);
+    f.branch(0x1400, 0xe9, 0x1500);
+    f.put(0x1500, &[0xc3]);
+    let image = s3_guard_image(&mut f);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "h9-pre")
+        .unwrap();
+    let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    assert_eq!(expected.refused.get(&0x1500), Some(&oracle::Reason::Data));
+    let out = discover_metadata(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        &[],
+        true,
+    );
+    assert_eq!(reason(&out, 0x1500), Some(Reason::Data));
+    assert_eq!(out.rules.get(&0x1500), Some(&"R1"));
+}
+
 #[test]
 fn s3_review_guard_refusal_tracks_a_demoted_owner() {
     let mut f = Fixture::new();
@@ -5687,7 +5931,7 @@ fn s3_review_guard_refusal_tracks_a_demoted_owner() {
     let image = s3_guard_image(&mut f);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -5817,7 +6061,7 @@ fn s3_review_late_branch_boundary_preserves_an_earlier_immediate() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "fin-tail")
+        .find(|v| v.name == "h9-pre")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert!(expected.accepted.contains_key(&0x1300));
@@ -6229,6 +6473,134 @@ fn the_decision_revision_is_byte_identical() {
     assert_eq!(
         digest, "1de22cab7501caac068dd4277b3f24719d03c613fbb55e99629f6cce3efec0e5",
         "x86_recall_fin.rs moved"
+    );
+}
+
+/// X86-H9: the decision oracle since X86-H9 is the revision
+/// `x86_recall_h9.rs` (`h9-pre`), the library's shadow and every comparison
+/// here, frozen from this task on as `x86_recall_fin.rs` is: SHA-256 of its
+/// text with CRLF read as LF.
+#[test]
+fn the_h9_decision_revision_is_byte_identical() {
+    use sha2::{Digest, Sha256};
+    let text = include_str!("../../../examples/funcpeval/x86_recall_h9.rs").replace("\r\n", "\n");
+    let digest: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        digest, "96902ec7d0272f28a77e3385cd67e2a51e2106eed05c03cd7cfc059b7d603022",
+        "x86_recall_h9.rs moved"
+    );
+}
+
+/// X86-H9 (`x86_recall_h9.rs`, `h9-pre`): a dispatch table is read before
+/// the first round, so the case labels its relocated slots name are `Data`
+/// before any walk, even where no walk ever reaches the `jmp` (here the
+/// switch's function is never called). Without the pre-read, on an image
+/// with no CF table, each label is an admissible relocated-pointer root:
+/// walked, and published as a start. The shadow holds every round to the
+/// revision.
+#[test]
+fn x86_h9_case_labels_of_a_dispatch_table_are_data_before_any_walk() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.put(0x1200, &[0xff, 0x24, 0x85]);
+    f.ptr(0x1203, 0x3000);
+    f.ptr(0x3000, 0x1400);
+    f.ptr(0x3004, 0x1420);
+    f.put(0x1400, &[0xc3]);
+    f.put(0x1420, &[0xc3]);
+    let out = f.run(&[0x1000]);
+    assert_eq!(reason(&out, 0x1400), Some(Reason::Data));
+    assert_eq!(reason(&out, 0x1420), Some(Reason::Data));
+    assert_eq!(accepted(&out), BTreeSet::new());
+    // The walk's own read of a table read early adds nothing: a reached
+    // switch's labels are `Data` too, and its cases are walked as before.
+    let mut f = table_fixture();
+    f.ptr(0x1203, 0x3000);
+    f.ptr(0x3000, 0x1400);
+    f.ptr(0x3004, 0x1420);
+    let out = f.run(&[0x1000]);
+    assert_eq!(accepted(&out), BTreeSet::from([0x1200, 0x1500]));
+    assert_eq!(reason(&out, 0x1400), Some(Reason::Data));
+    assert_eq!(reason(&out, 0x1420), Some(Reason::Data));
+}
+
+/// X86-H9: a non-call discovery appearing or leaving refreshes the geometry
+/// of the owners whose runs hold it, not the whole index. The answers equal
+/// a fresh index's after every change, and the relation visits of the
+/// changes stay far below one rebuild of `OWNERS` bodies per change (before
+/// the fix each change rebuilt every owner: about 3 visits per strong row).
+#[test]
+fn x86_h9_a_non_call_change_refreshes_only_the_owners_that_hold_it() {
+    const OWNERS: u32 = 64;
+    const ROWS: u32 = 256;
+    const CHANGES: usize = 20;
+    let checkpoint = Checkpoint::never();
+    let work = Rc::new(Work::new());
+    let mut nodes = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
+    let x = 0x10_0000 + ROWS * 4;
+    for n in 0..OWNERS {
+        let at = 0x10_0000 + 0x1_0000 * n;
+        nodes.insert(
+            at,
+            Node {
+                accepted: true,
+                call: true,
+                ..Node::default()
+            },
+        );
+        let mut body = Body::default();
+        body.cover(at, at + ROWS * 4, false, false);
+        for k in 0..ROWS {
+            body.code.starts.push(at + 4 * k);
+            body.code.flags.push(0x14);
+            body.strong.starts.push(at + 4 * k);
+            body.strong.flags.push(0x14);
+        }
+        if n == 0 {
+            // The first owner reaches `x` on a weak path only: its inside
+            // runs hold `x` exactly while `x` is a non-call discovery.
+            body.cover(x, x + 4, false, true);
+            body.code.starts.push(x);
+            body.code.flags.push(0x24);
+        }
+        bodies.insert(at, body);
+    }
+    nodes.insert(x, Node::default());
+    let mut graph = Relations::new(&nodes, &bodies, work.clone(), &checkpoint);
+    let owner = 0x10_0000;
+    let before = work.relations.get();
+    for change in 0..CHANGES {
+        nodes.get_mut(&x).unwrap().accepted = change % 2 == 0;
+        graph.sync(&nodes, &bodies);
+        assert!(!work.cut.get());
+        let fresh = Relations::new(&nodes, &bodies, Rc::new(Work::new()), &checkpoint);
+        for at in [owner, x, 0x11_0000] {
+            assert_eq!(graph.targets(at), fresh.targets(at), "targets {at:x}");
+            assert_eq!(graph.incoming(at), fresh.incoming(at), "incoming {at:x}");
+        }
+        assert_eq!(
+            graph.cause(owner, x),
+            fresh.cause(owner, x),
+            "change {change}"
+        );
+        assert_eq!(
+            graph.cause(owner, x).is_some(),
+            change % 2 == 0,
+            "x is inside its owner exactly while it is a discovery"
+        );
+    }
+    let used = work.relations.get() - before;
+    let rebuild = u64::from(OWNERS * ROWS);
+    eprintln!(
+        "{CHANGES} non-call changes over {OWNERS} owners of {ROWS} rows: {used} relation visits"
+    );
+    assert!(
+        used < CHANGES as u64 * rebuild / 8,
+        "{CHANGES} non-call changes cost {used} relation visits, against {rebuild} rows per rebuild"
     );
 }
 
