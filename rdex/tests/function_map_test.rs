@@ -1866,3 +1866,88 @@ fn build_trace_is_not_a_serialized_or_fingerprinted_fact() {
     assert_eq!(map, restored);
     assert_eq!(map.fingerprint(), restored.fingerprint());
 }
+
+// ===========================================================================
+// Task X86-REVIEWFIX (adversarial review Low 3): a refused Guard CF table
+// refuses x86 discovery, as the decision laboratory refuses the image
+// ===========================================================================
+
+/// A PE32 image whose entry calls a function nothing else names (0x1100),
+/// with one HIGHLOW site (a `mov eax, imm32` at 0x1005 naming 0x1200), and a
+/// load config whose Guard CF function table is `guard_cf_function_table`.
+fn guard_cf_image(guard_cf_function_table: (u64, u64)) -> PeImage {
+    let mut code = vec![0xCC; 0x300];
+    code[0..5].copy_from_slice(&[0xE8, 0xFB, 0x00, 0x00, 0x00]);
+    code[5] = 0xB8;
+    code[6..10].copy_from_slice(&((PREFERRED_BASE_32 as u32) + 0x1200).to_le_bytes());
+    code[10] = 0xC3;
+    code[0x100] = 0xC3;
+    code[0x200] = 0xC3;
+    let config = build_load_config_blob(
+        false,
+        &LoadConfig {
+            size: LOAD_CONFIG_32_THROUGH_GUARD_FLAGS,
+            security_cookie: 0,
+            se_handler_table: (0, 0),
+            guard_cf_check_function_pointer: 0,
+            guard_cf_function_table,
+            guard_flags: 0,
+        },
+    );
+    let mut fixture = Fixture::x86()
+        .section(Section::text(code))
+        .load_config(&config)
+        .reloc_block(0x1000, &[(3, 0x006)]);
+    fixture.entry_point = 0x1000;
+    PeImage::load(&fixture.build()).expect("the fixture loads")
+}
+
+#[test]
+fn a_refused_guard_cf_table_refuses_x86_discovery() {
+    use rdex::function_map::FunctionMapOptions;
+    // The control: no Guard CF table, so discovery runs and the call
+    // target is a start.
+    let plain = FunctionMap::of(&guard_cf_image((0, 0)), None);
+    assert!(
+        plain.functions().iter().any(|f| f.start == 0x1100),
+        "with a readable load config discovery publishes the call target"
+    );
+    // The table runs past the image: its reader refuses it.
+    let image = guard_cf_image((PREFERRED_BASE_32 + 0x10_0000, 4));
+    let map = FunctionMap::of(&image, None);
+    let without = FunctionMap::of_with(
+        &image,
+        None,
+        &FunctionMapOptions::new().without_x86_discovery(),
+    )
+    .expect("no probe");
+    assert!(
+        map.diagnostics()
+            .by_code("PE0091")
+            .iter()
+            .any(|d| d.subject.contains("GuardCFFunctionTable")
+                || d.message.contains("GuardCFFunctionTable")),
+        "{:?}",
+        map.diagnostics()
+    );
+    assert!(
+        map.diagnostics().by_code("PE0370").iter().any(|d| d
+            .message
+            .starts_with("x86 discovery was not run: the Guard CF function table was refused")),
+        "{:?}",
+        map.diagnostics()
+    );
+    assert!(!map.functions().iter().any(|f| f.start == 0x1100));
+    assert_eq!(map.fingerprint(), without.fingerprint());
+    assert_eq!(map.candidates(), without.candidates());
+    // Discovery did not run, so a traced build keeps no trace (found by the
+    // x86_discovery fuzz corpus: a trace without its bounds).
+    let traced = FunctionMap::of_with(
+        &image,
+        None,
+        &FunctionMapOptions::new().with_x86_discovery_trace(),
+    )
+    .expect("no probe");
+    assert!(traced.x86_discovery_trace().is_none());
+    assert_eq!(traced.fingerprint(), map.fingerprint());
+}

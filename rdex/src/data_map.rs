@@ -496,6 +496,8 @@ pub struct DataMapOptions {
     emulation_certificates: bool,
     /// The dump's name and digest an `Observed` tier names (task K3g).
     dump: Option<(String, String)>,
+    /// [`without_x86_discovery`](Self::without_x86_discovery) was asked.
+    x86_discovery_off: bool,
 }
 
 impl Default for DataMapOptions {
@@ -504,6 +506,7 @@ impl Default for DataMapOptions {
             cancel: None,
             emulation_certificates: true,
             dump: None,
+            x86_discovery_off: false,
         }
     }
 }
@@ -554,6 +557,39 @@ impl DataMapOptions {
         self
     }
 
+    /// Build the function map the data map needs, when the caller hands in
+    /// none ([`DataMapInputs::functions`]), without x86 discovery
+    /// ([`crate::function_map::FunctionMapOptions::without_x86_discovery`]):
+    /// a PE32 image's map is then the one that option builds, at FACTS 29's
+    /// time and memory; a PE32+ image's is unchanged. A map handed in is
+    /// used as it is. Discovery is on by default (task X86-REVIEWFIX,
+    /// adversarial review Medium 1).
+    #[must_use]
+    pub fn without_x86_discovery(mut self) -> Self {
+        self.x86_discovery_off = true;
+        self
+    }
+
+    /// Whether a function map built here runs x86 discovery: `true` unless
+    /// [`without_x86_discovery`](Self::without_x86_discovery) was asked.
+    #[must_use]
+    pub fn x86_discovery(&self) -> bool {
+        !self.x86_discovery_off
+    }
+
+    /// The options a function map built here is built under: this map's
+    /// probe, and its x86 discovery setting.
+    pub(crate) fn function_map_options(&self) -> crate::function_map::FunctionMapOptions {
+        let mut maps = crate::function_map::FunctionMapOptions::new();
+        if let Some(probe) = self.probe() {
+            maps = maps.with_cancel(probe.clone());
+        }
+        if self.x86_discovery_off {
+            maps = maps.without_x86_discovery();
+        }
+        maps
+    }
+
     fn checkpoint(&self) -> Checkpoint<'_> {
         Checkpoint::new(self.probe())
     }
@@ -565,6 +601,7 @@ impl fmt::Debug for DataMapOptions {
             .field("cancel", &crate::cancel::probe_label(self.probe()))
             .field("emulation_certificates", &self.emulation_certificates)
             .field("dump", &self.dump)
+            .field("x86_discovery", &!self.x86_discovery_off)
             .finish()
     }
 }

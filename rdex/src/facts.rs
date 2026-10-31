@@ -462,7 +462,12 @@
 //!   guidance in `docs/VECTRE-HANDOFF.md`.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
-//!   version guards it), deeper payloads (the class and vtable ids inside a
+//!   version guards it), the two x86 discovery seams
+//!   `function_map::x86_counted_bytes_probe` (a test seam) and
+//!   `X86DiscoveryTrace::validation_fields` (the validation build's
+//!   comparison runner) — both `#[doc(hidden)]`, neither a fact nor a
+//!   contract, no facts version guards them (task X86-REVIEWFIX, adversarial
+//!   review Low 4), deeper payloads (the class and vtable ids inside a
 //!   [`TableShape`] or a [`TypeInfo`], the jump-table sites), the managed metadata's own types
 //!   (`clr_metadata::ManagedImage` and the rows under it, behind
 //!   `FunctionMap::managed`), the raw emulator and executor surface (one-function

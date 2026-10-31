@@ -87,6 +87,25 @@ fn the_inputs_and_the_options_say_what_was_handed_in() {
     assert!(!options.runs_emulation_certificates());
 }
 
+/// Task X86-REVIEWFIX (adversarial review Medium 1): the map a data map
+/// builds for itself honours the x86 opt-out, keeps the probe, and is the
+/// default discovery-on map unless asked.
+#[test]
+fn the_function_map_a_data_map_builds_honours_the_x86_opt_out() {
+    let plain = DataMapOptions::new();
+    assert!(plain.x86_discovery() && plain.function_map_options().x86_discovery());
+    assert!(format!("{plain:?}").contains("x86_discovery: true"));
+    let off = DataMapOptions::new()
+        .cancel(crate::cancel::probe_from_flag(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        )))
+        .without_x86_discovery();
+    let maps = off.function_map_options();
+    assert!(!off.x86_discovery() && !maps.x86_discovery());
+    assert!(maps.cancel().is_some(), "the probe reaches the map");
+    assert!(format!("{off:?}").contains("x86_discovery: false"));
+}
+
 /// A map answers the base of the image it maps.
 #[test]
 fn a_map_answers_its_images_base() {

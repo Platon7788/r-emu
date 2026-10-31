@@ -1296,11 +1296,15 @@ enum Invariant {
     /// is this, not a refusal of the file).
     IatFillWalk,
     RelocatedFillWalk,
+    /// An accepted node has evidence to publish (task X86-REVIEWFIX,
+    /// adversarial review Low 3): one without any is not dropped silently,
+    /// it is this cut and a `NotJudged` candidate.
+    AcceptedHasEvidence,
 }
 impl Invariant {
     #[cfg(test)]
     #[cfg(rdex_x86_lab)]
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::Eh4Fixed,
         Self::ProposalsAfterWalk,
         Self::BodyOnce,
@@ -1321,6 +1325,7 @@ impl Invariant {
         Self::WalkStatePage,
         Self::IatFillWalk,
         Self::RelocatedFillWalk,
+        Self::AcceptedHasEvidence,
     ];
     /// The name PE0370 gives the failed check.
     fn name(self) -> &'static str {
@@ -1345,6 +1350,7 @@ impl Invariant {
             Self::WalkStatePage => "a visited instruction has a decode page",
             Self::IatFillWalk => "the IAT fill walk visits the counted slots",
             Self::RelocatedFillWalk => "the relocated exclusion fill visits the counted ranges",
+            Self::AcceptedHasEvidence => "an accepted start has evidence",
         }
     }
 }
@@ -5346,11 +5352,23 @@ fn discover_with_metadata(
                 evidence.push(p.evidence());
             }
         }
-        let reason = if n.accepted {
+        let mut reason = if n.accepted {
             domain_reason(image.machine(), e.has_reloc, e.reloc_refused)
         } else {
             Some(n.reason.unwrap_or(Reason::NotJudged))
         };
+        // Low 3 (task X86-REVIEWFIX): an accepted start with no evidence
+        // to publish would vanish (neither a start nor a candidate); it is
+        // a named cut and a `NotJudged` candidate instead. A cancel can
+        // leave the list short, and publishes nothing.
+        if reason.is_none()
+            && !checkpoint.was_cancelled()
+            && !e
+                .work
+                .holds(!evidence.is_empty(), Invariant::AcceptedHasEvidence)
+        {
+            reason = Some(Reason::NotJudged);
+        }
         if let Some(reason) = reason {
             let rule = if n.accepted {
                 None

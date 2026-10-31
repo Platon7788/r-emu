@@ -304,6 +304,7 @@ fn every_x86_discovery_finding_and_seed_holds_to_its_oracle() {
         "anchor-table-in-code",
         "e8-stream-one-mib",
         "call-to-self-chain",
+        "zero-fill-code-64mib",
     ] {
         assert!(home.join(name).is_file(), "missing hostile seed: {name}");
     }
@@ -311,8 +312,8 @@ fn every_x86_discovery_finding_and_seed_holds_to_its_oracle() {
         fuzz_oracles::x86_discovery::check(bytes).map(|c| format!("{c:?}"))
     });
     assert!(
-        seeds >= 10,
-        "x86 discovery must replay its source, late-slot chain and six hostile seeds"
+        seeds >= 11,
+        "x86 discovery must replay its source, late-slot chain and seven hostile seeds"
     );
     let _serial = serial();
     for seed in inputs_in(&home) {
@@ -1534,6 +1535,9 @@ fn every_x86_discovery_corpus_input_holds_to_its_oracle() {
     let _serial = serial();
     let (mut inputs, mut reached, mut most) = (0usize, 0usize, 0usize);
     let mut worst = (0f64, String::new());
+    // Task X86-REVIEWFIX (Medium 6): the decode work per input byte, the
+    // measurement the oracle's file-linear decode bound is set from.
+    let (mut most_decoded, mut decode_worst) = (0u64, (0f64, String::new()));
     for input in inputs_in(Path::new(&dir)) {
         let bytes = std::fs::read(&input).unwrap();
         let checked = fuzz_oracles::x86_discovery::check(&bytes)
@@ -1541,15 +1545,24 @@ fn every_x86_discovery_corpus_input_holds_to_its_oracle() {
         inputs += 1;
         reached += usize::from(!checked.skipped);
         most = most.max(checked.allocated);
+        most_decoded = most_decoded.max(checked.decoded);
         // Per byte over inputs of 4 KiB and more, where the base is not most of it.
         let per_byte = checked.allocated as f64 / bytes.len().max(1) as f64;
         if bytes.len() >= 4096 && per_byte > worst.0 {
             worst = (per_byte, input.display().to_string());
         }
+        let decoded_per_byte = checked.decoded as f64 / bytes.len().max(1) as f64;
+        if bytes.len() >= 4096 && decoded_per_byte > decode_worst.0 {
+            decode_worst = (decoded_per_byte, input.display().to_string());
+        }
     }
     eprintln!(
         "x86_discovery corpus: {inputs} inputs, {reached} reached discovery, largest volume {most} bytes, largest {:.1} bytes per input byte at 4 KiB and more ({})",
         worst.0, worst.1
+    );
+    eprintln!(
+        "x86_discovery corpus: largest decode {most_decoded} bytes, largest {:.2} decoded bytes per input byte at 4 KiB and more ({})",
+        decode_worst.0, decode_worst.1
     );
 }
 

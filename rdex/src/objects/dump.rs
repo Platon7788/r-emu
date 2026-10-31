@@ -58,6 +58,8 @@ use crate::{DiskImageOutcome, DumpWithDiskImages, MinidumpLoader};
 #[derive(Clone, Default)]
 pub struct CensusOptions {
     cancel: Option<HeldProbe>,
+    /// [`without_x86_discovery`](Self::without_x86_discovery) was asked.
+    x86_discovery_off: bool,
 }
 
 impl CensusOptions {
@@ -79,6 +81,37 @@ impl CensusOptions {
     #[must_use]
     pub fn cancel(&self) -> Option<&CancelProbe> {
         self.cancel.as_ref().map(HeldProbe::get)
+    }
+
+    /// Build each analysed module's function map without x86 discovery
+    /// ([`FunctionMapOptions::without_x86_discovery`]): a PE32 module's
+    /// spans then come from the map that option builds, at FACTS 29's time
+    /// and memory; a PE32+ module's are unchanged. Discovery is on by
+    /// default (task X86-REVIEWFIX, adversarial review Medium 1).
+    #[must_use]
+    pub fn without_x86_discovery(mut self) -> Self {
+        self.x86_discovery_off = true;
+        self
+    }
+
+    /// Whether a PE32 module's map runs x86 discovery: `true` unless
+    /// [`without_x86_discovery`](Self::without_x86_discovery) was asked.
+    #[must_use]
+    pub fn x86_discovery(&self) -> bool {
+        !self.x86_discovery_off
+    }
+
+    /// The options each module's function map is built under: this
+    /// census's probe, and its x86 discovery setting.
+    pub(super) fn function_map_options(&self) -> FunctionMapOptions {
+        let mut maps = FunctionMapOptions::new();
+        if let Some(probe) = self.cancel() {
+            maps = maps.with_cancel(probe.clone());
+        }
+        if self.x86_discovery_off {
+            maps = maps.without_x86_discovery();
+        }
+        maps
     }
 
     fn checkpoint(&self) -> Checkpoint<'_> {
@@ -677,10 +710,9 @@ fn module_types(
     refusals: &mut Vec<Refusal>,
 ) -> Result<Analysed, Cancelled> {
     let mut rtti = RecoverOptions::default();
-    let mut maps = FunctionMapOptions::new();
+    let maps = options.function_map_options();
     if let Some(probe) = options.cancel() {
         rtti = rtti.with_cancel(probe.clone());
-        maps = maps.with_cancel(probe.clone());
     }
     // The ranking pass: one probe of the dump's **own** memory per record,
     // no file searched, so it is linear in the module list and cannot set a

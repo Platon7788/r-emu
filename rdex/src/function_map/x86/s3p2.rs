@@ -774,6 +774,11 @@ fn x86_discovery_fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
         chain.branch(at + 5, 0xe8, next);
         chain.put(at + 10, &[0xc3]);
     }
+    // Task X86-REVIEWFIX (adversarial review Medium 6): a small file whose
+    // `.text` declares 64 MiB, almost all of it zero fill the file does not
+    // hold, with calls and relocated pointers into that fill: the decode
+    // work must follow the bytes present, not the declared size.
+    let fill = zero_fill_code_64mib();
     vec![
         ("relocated-pointer", pointer.file(true)),
         ("code-immediate", immediate.file(true)),
@@ -785,7 +790,52 @@ fn x86_discovery_fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("anchor-table-in-code", code.file(true)),
         ("e8-stream-one-mib", e8),
         ("call-to-self-chain", chain.file(true)),
+        ("zero-fill-code-64mib", fill),
     ]
+}
+
+/// The `zero-fill-code-64mib` seed: `.text` at 0x1000 holds 0x200 bytes
+/// (60 `call rel32`s, one per MiB of the fill, then `ret`) and declares
+/// 64 MiB; `.rdata` past it holds 64 relocated pointers into the fill, each
+/// with its HIGHLOW entry in `.reloc`.
+fn zero_fill_code_64mib() -> Vec<u8> {
+    const DECLARED: u32 = 64 << 20;
+    let mut code = Vec::new();
+    for k in 1..=60u32 {
+        let at = 0x1000 + code.len() as u32;
+        let target = 0x1000 + k * (1 << 20) + 0x40;
+        code.push(0xe8);
+        code.extend(target.wrapping_sub(at + 5).to_le_bytes());
+    }
+    code.push(0xc3);
+    code.resize(0x200, 0xcc);
+    let data_rva = 0x1000 + DECLARED;
+    let mut data = Vec::new();
+    for k in 0..64u32 {
+        data.extend((0x1000_0000u32 + 0x1000 + k * (1 << 20) + 0x80).to_le_bytes());
+    }
+    let mut relocations = Vec::new();
+    relocations.extend(data_rva.to_le_bytes());
+    relocations.extend((8 + 2 * 64u32).to_le_bytes());
+    for k in 0..64u16 {
+        relocations.extend((0x3000u16 | (4 * k)).to_le_bytes());
+    }
+    let reloc_rva = data_rva + 0x1000;
+    let mut file = test_image::build_file(
+        false,
+        &[
+            (".text", 0x1000, test_image::CODE, code),
+            (".rdata", data_rva, test_image::RDATA, data),
+            (".reloc", reloc_rva, test_image::RDATA, relocations.clone()),
+        ],
+        &[(5, reloc_rva, relocations.len() as u32)],
+        0x1000,
+    );
+    // `.text`'s VirtualSize: the first section header of a PE32 image
+    // (optional header 0xE0 bytes at 0x58), field +8.
+    let text = 0x58 + 0xE0;
+    file[text + 8..text + 12].copy_from_slice(&DECLARED.to_le_bytes());
+    file
 }
 
 /// The committed `x86_discovery` seeds are exactly this generator's output.
@@ -796,7 +846,7 @@ fn x86_discovery_fuzz_seeds_are_the_generators_output() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/x86_discovery");
     let bless = std::env::var("RDEX_X86_DISCOVERY_SEEDS_BLESS").as_deref() == Ok("1");
     let seeds = x86_discovery_fuzz_seeds();
-    assert_eq!(seeds.len(), 10);
+    assert_eq!(seeds.len(), 11);
     for (name, bytes) in seeds {
         let path = home.join(name);
         if bless {

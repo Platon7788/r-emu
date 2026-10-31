@@ -2002,7 +2002,23 @@ mod measurement {
                 );
             }
             let parsed = ParsedImage::new(image);
-            let map = FunctionMap::of_parsed(&parsed, None);
+            // Task X86-REVIEWFIX (adversarial review Medium 5), offline only:
+            // RDEX_PROBE_REACH_POPULATION=without-x86-discovery draws the
+            // population from the map without x86 discovery, FACTS 29's, so
+            // the sample a reset replaced is measured with today's probe.
+            let facts_29_population = offline
+                && std::env::var("RDEX_PROBE_REACH_POPULATION").as_deref()
+                    == Ok("without-x86-discovery");
+            let map = if facts_29_population {
+                FunctionMap::of_parsed_with(
+                    &parsed,
+                    None,
+                    &rdex::function_map::FunctionMapOptions::new().without_x86_discovery(),
+                )
+                .expect("no probe")
+            } else {
+                FunctionMap::of_parsed(&parsed, None)
+            };
             let Some(table) = prepared_or_skip(
                 &label,
                 "exception directory",

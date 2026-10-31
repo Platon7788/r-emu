@@ -302,10 +302,64 @@ const X86_CANDIDATE_RATCHETS: &[(&str, usize, usize)] = &[
 /// taken for a function because nothing yet says the call returns there
 /// (follow-up X86-MATH-LABELS, after X86-NORETURN-BEHAVIOUR). The caps are
 /// the counts at the ruling and may only go down; an image not listed has 0.
+/// Task X86-REVIEWFIX (adversarial review Low 1): each cap is the set of
+/// the class's starts by RVA, not only its size, so a label fixed and
+/// another false start of the class added at once is red (a start outside
+/// the set), and a start that leaves the class is named for removal. The
+/// RVAs are those of the image the PDB floors below were measured on (a
+/// Windows update re-measures both).
 ///
-/// measured: ntdll 7, ucrtbase 23 on 2026-10-30 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle the_x86_map -- --nocapture (X86-FINALLY-PORT; the laboratory revision's fin-tail gives the same)
+/// measured: ntdll 7, ucrtbase 23 on 2026-10-30 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle the_x86_map -- --nocapture (X86-FINALLY-PORT; the laboratory revision's fin-tail gives the same); the RVAs from X86-H9's run of the same command, 2026-10-31
 #[allow(dead_code)]
-const X86_MATH_LABEL_CAPS: &[(&str, usize)] = &[("ntdll.dll", 7), ("ucrtbase.dll", 23)];
+const X86_MATH_LABEL_CAPS: &[(&str, &[u32])] = &[
+    (
+        "ntdll.dll",
+        &[
+            0x7c3bf, 0x7c48f, 0x7c584, 0x7c749, 0x7c7af, 0x7c86d, 0x847fe,
+        ],
+    ),
+    (
+        "ucrtbase.dll",
+        &[
+            0x8d6ea, 0x8dfe7, 0x8e018, 0x8e02a, 0x8e0f8, 0x8e1ce, 0x8ece8, 0x8edbe, 0x8f938,
+            0x8f9de, 0x90338, 0x903ee, 0x907be, 0x91018, 0x910fe, 0x91698, 0x9177e, 0x91e7d,
+            0x92041, 0x937b8, 0x9386e, 0x93e98, 0x93f4e,
+        ],
+    ),
+];
+
+/// Low 1 (task X86-REVIEWFIX): the math-label class judged by RVA against
+/// an image's [`X86_MATH_LABEL_CAPS`] set: `(starts outside the set, set
+/// members that are no longer starts)`. The first is red whatever the
+/// count; the second only shrinks the set.
+#[allow(dead_code)]
+fn math_label_set_check(starts: &[u32], set: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let outside = starts
+        .iter()
+        .copied()
+        .filter(|at| !set.contains(at))
+        .collect();
+    let gone = set
+        .iter()
+        .copied()
+        .filter(|at| !starts.contains(at))
+        .collect();
+    (outside, gone)
+}
+
+/// Low 1: a class member fixed while another false start of the class is
+/// added keeps the count (the old cap passed it) and is red by address.
+#[test]
+fn the_math_label_class_is_judged_by_address_not_count() {
+    let set = [0x10, 0x20];
+    assert_eq!(
+        math_label_set_check(&[0x10, 0x30], &set),
+        (vec![0x30], vec![0x20])
+    );
+    assert_eq!(math_label_set_check(&[0x20, 0x10], &set), (vec![], vec![]));
+    assert_eq!(math_label_set_check(&[0x10], &set), (vec![], vec![0x20]));
+    assert_eq!(math_label_set_check(&[0x40], &[]), (vec![0x40], vec![]));
+}
 
 /// X86-FINALLY decision 2b: every other x86 discovery start that is no
 /// function of decision 2a's reference (`oracle::x86_reference`).
@@ -1962,6 +2016,7 @@ mod oracle {
         let functions = pdb.functions(image);
         let mut judged: BTreeSet<u32> = BTreeSet::new();
         let mut math: Vec<String> = Vec::new();
+        let mut math_at: Vec<u32> = Vec::new();
         let mut other: Vec<String> = Vec::new();
         for function in map.functions().iter().filter(|f| discovered_only(f)) {
             if functions.contains_key(&function.start) {
@@ -2007,7 +2062,10 @@ mod oracle {
                 from.map(|caller| format!("a shared body entered from {caller}"))
             };
             match math_label(pdb, &functions, function.start).or_else(entered) {
-                Some(name) => math.push(format!("{example} in {name}")),
+                Some(name) => {
+                    math.push(format!("{example} in {name}"));
+                    math_at.push(function.start);
+                }
                 None => {
                     let place = |at: u32| {
                         functions
@@ -2042,10 +2100,29 @@ mod oracle {
             }
         }
         m.discovered_false.retain(|_, list| !list.is_empty());
-        let math_cap = X86_MATH_LABEL_CAPS
+        let math_set: &[u32] = X86_MATH_LABEL_CAPS
             .iter()
             .find(|(module, _)| *module == label)
-            .map_or(0, |(_, cap)| *cap);
+            .map_or(&[], |(_, set)| set);
+        let math_cap = math_set.len();
+        let (outside, gone) = super::math_label_set_check(&math_at, math_set);
+        if !gone.is_empty() {
+            eprintln!(
+                "wow64 {label}: X86_MATH_LABEL_CAPS members no longer a start (remove them from the set): {gone:#x?}"
+            );
+        }
+        if !outside.is_empty() {
+            let lines: Vec<&String> = math
+                .iter()
+                .zip(&math_at)
+                .filter(|(_, at)| outside.contains(at))
+                .map(|(line, _)| line)
+                .collect();
+            red.push(format!(
+                "wow64 {label}: {} x87/SSE2 math dispatch label start(s) outside the image's X86_MATH_LABEL_CAPS set: {lines:?}",
+                outside.len()
+            ));
+        }
         eprintln!(
             "wow64 {label}: x86 discovery starts no PDB function names: {} decision 2a counts as functions, {} x87/SSE2 math dispatch label(s) (cap {math_cap}), {} other (cap {X86_DISCOVERY_FALSE_START_CAP})",
             judged.len() - math.len() - other.len(),

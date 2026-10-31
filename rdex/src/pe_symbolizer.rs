@@ -59,7 +59,9 @@ use std::collections::HashMap;
 #[cfg(feature = "pdb-symbols")]
 use std::path::Path;
 
-use crate::function_map::{FunctionMap, IndexedHit, NameSource, import_spelling};
+use crate::function_map::{
+    FunctionMap, FunctionMapOptions, IndexedHit, NameSource, import_spelling,
+};
 use crate::pe_debug::{DebugPayload, PeDebugError, read_pe_debug_directory_from_memory_typed};
 use crate::pe_exports::{PeExport, PeExportTarget, read_pe_exports, read_pe_exports_from_memory};
 use crate::pe_image::PeImage;
@@ -184,6 +186,10 @@ pub struct PeSymbolizer {
     /// Why a module's `RSDS` record could not be read, by base: the debug
     /// directory's refusal, or its CodeView payload's (task R30.2).
     debug_refusals: HashMap<u64, PeDebugError>,
+    /// Whether a PE32 module's map runs x86 discovery: `true` unless
+    /// [`without_x86_discovery`](PeSymbolizer::without_x86_discovery) was
+    /// asked (task X86-REVIEWFIX, adversarial review Medium 1).
+    x86_discovery: bool,
 }
 
 type SymbolCache = HashMap<u64, SymbolInfo>;
@@ -278,7 +284,28 @@ impl PeSymbolizer {
             maps: HashMap::new(),
             map_errors: HashMap::new(),
             debug_refusals: HashMap::new(),
+            x86_discovery: true,
         }
+    }
+
+    /// Build each module's function map without x86 discovery
+    /// ([`FunctionMapOptions::without_x86_discovery`]): a PE32 module's map
+    /// is then the one that option builds, at FACTS 29's time and memory; a
+    /// PE32+ module's is unchanged. Discovery is on by default, as in
+    /// [`FunctionMap::of_with_type_recovery`]. Asked before the first
+    /// resolution, it applies to every module; a module already analysed
+    /// keeps the map it was given.
+    #[must_use]
+    pub fn without_x86_discovery(mut self) -> Self {
+        self.x86_discovery = false;
+        self
+    }
+
+    /// Whether a PE32 module's map runs x86 discovery: `true` unless
+    /// [`without_x86_discovery`](Self::without_x86_discovery) was asked.
+    #[must_use]
+    pub fn x86_discovery(&self) -> bool {
+        self.x86_discovery
     }
 
     /// The index of the module whose range holds `address`.
@@ -570,7 +597,14 @@ impl PeSymbolizer {
     /// The function map, the forwarders and the IAT values of `image`.
     fn analyze_image(&mut self, module_name: &str, image: &PeImage) {
         let base = image.base();
-        let map = FunctionMap::of_with_type_recovery(image);
+        let map = if self.x86_discovery {
+            FunctionMap::of_with_type_recovery(image)
+        } else {
+            crate::cancel::uncancelled(FunctionMap::of_with_type_recovery_with(
+                image,
+                &FunctionMapOptions::new().without_x86_discovery(),
+            ))
+        };
         let functions = map
             .functions()
             .iter()

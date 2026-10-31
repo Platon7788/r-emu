@@ -126,6 +126,18 @@ pub fn outputs(file: &[u8]) -> Option<Outputs> {
     let base = map.base();
     let rendered: Vec<Vec<String>> = map.functions().iter().map(|f| f.names_at(base)).collect();
     lines.push(("names", digest_of(&rendered)));
+    // Task X86-REVIEWFIX (adversarial review Medium 4): the fingerprint
+    // above moves with its DOMAIN, so a DOMAIN bump moved every line and hid
+    // whatever else moved on x64. These two lines do not move with it: the
+    // x64 map's content from its fields (functions, candidates' starts and
+    // evidence, data, diagnostics), and its candidates' reasons. Both feed
+    // the combined digest, and `reopen_identity.rs` also pins the content
+    // digest on its own expected line.
+    if pe.is_64_bit() {
+        lines.push(("x64 map content", crate::x86_optout::content_digest(&map)));
+        let reasons: Vec<_> = map.candidates().iter().map(|c| c.reason).collect();
+        lines.push(("x64 candidate reasons", digest_of(&reasons)));
+    }
     let plain = FunctionMap::of(&pe, None);
     lines.push((
         "map of == of_parsed",

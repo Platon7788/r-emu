@@ -654,11 +654,15 @@ pub struct Function {
 }
 
 impl Function {
-    /// Confidence by evidence kind. Exception-directory extents, table seeds,
-    /// RTTI vtable slots and CLR methods are Proven; code-shape import thunks,
-    /// delay-load stubs and discovery are Inferred. Table-named thunks remain
-    /// Proven. Guard EH/long-jump continuations and address-taken IAT slots
-    /// never supply start evidence (interior addresses or data).
+    /// Confidence by evidence kind: Proven when any piece of the function's
+    /// evidence is a Proven kind. Exception-directory extents, table seeds,
+    /// RTTI vtable slots and CLR methods are Proven; code-shape import thunks
+    /// (`ImportThunk`), delay-load stubs and discovery (`DirectCall`,
+    /// `RelocatedPointer`, `CodeImmediate`, `JumpThunkTarget`) are Inferred.
+    /// An import thunk is Inferred by its own evidence, and Proven only when a
+    /// table also names its address (an export, a Guard CF entry). Guard
+    /// EH/long-jump continuations and address-taken IAT slots never supply
+    /// start evidence (interior addresses or data).
     pub fn tier(&self) -> crate::evidence::Tier {
         use crate::evidence::Tier;
         if self.evidence.iter().any(|e| match e {
@@ -721,8 +725,9 @@ impl Function {
 pub struct Candidate {
     /// The address the evidence names, as an RVA.
     pub start: u32,
-    /// The evidence that offered it: a direct call or relocated pointer,
-    /// with the lowest site naming the address.
+    /// The evidence that offered it: a direct call, a relocated pointer, a
+    /// code immediate or a jump thunk's target, each with the lowest site
+    /// naming the address.
     pub evidence: Vec<Evidence>,
     /// Why the structural discovery rules did not publish this start.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -735,7 +740,10 @@ pub struct Candidate {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum CandidateReason {
-    /// An x64 pointer on an image with no Guard CF table; also the serde default.
+    /// No rule judged it: an x64 relocated pointer on an image with no Guard
+    /// CF table, and every x86 candidate of a map built without x86 discovery
+    /// ([`FunctionMapOptions::without_x86_discovery`], or a PE32 image whose
+    /// Guard CF table was refused); also the serde default.
     #[default]
     Unproven,
     /// Another surviving body's ownership refutes this entry.
@@ -1118,6 +1126,11 @@ struct Builder<'a, 'c, 'p> {
     /// A parsed nonempty CF table restricts pointer proposals even when no
     /// entry qualifies as a code seed.
     has_cf: bool,
+    /// The Guard CF function table's reader refused it (`PE0091`): x86
+    /// discovery cannot tell a listed target from an unlisted one, so it is
+    /// not run, as the decision laboratory refuses such an image (task
+    /// X86-REVIEWFIX, adversarial review Low 3).
+    cf_refused: bool,
     data: Vec<DataSymbol>,
     diagnostics: Diagnostics,
     /// See [`FunctionMap::build_work`].
@@ -1407,7 +1420,9 @@ impl FunctionMapOptions {
     /// chrome.dll-sized image takes about 3.6 times as long and about 2.2 GB
     /// more at its peak, 2.7 GB private in all for a map built alone,
     /// measured exactly after the process exits). It changes nothing on a PE32+ image, and no x86 discovery
-    /// trace is kept ([`FunctionMap::x86_discovery_trace`] is `None`).
+    /// trace is kept ([`FunctionMap::x86_discovery_trace`] is `None`). A PE32
+    /// image whose Guard CF function table the reader refuses gets this map
+    /// without asking, with a PE0370 note saying why (task X86-REVIEWFIX).
     pub fn without_x86_discovery(mut self) -> Self {
         self.x86_discovery_off = true;
         self
@@ -1570,6 +1585,7 @@ impl FunctionMap {
             image,
             starts: BTreeMap::new(),
             has_cf: false,
+            cf_refused: false,
             data: Vec::new(),
             diagnostics: Diagnostics::new(),
             work: 0,
@@ -1735,7 +1751,10 @@ impl FunctionMap {
                     );
                 }
             }
-            Err(error) => b.refused("GuardCFFunctionTable", &error),
+            Err(error) => {
+                b.cf_refused = true;
+                b.refused("GuardCFFunctionTable", &error);
+            }
         }
         match read_se_handler_table(image) {
             Ok(handlers) => {
@@ -2002,6 +2021,17 @@ impl FunctionMap {
                 x86_trace.seeds.insert(start, seed);
             }
         }
+        // Low 3 (task X86-REVIEWFIX): a refused Guard CF table refuses x86
+        // discovery, as the decision laboratory refuses the image: the map
+        // is the one without it, and the note says why.
+        let cf_refuses_discovery = !x86.off && b.cf_refused && !image.is_64_bit();
+        if cf_refuses_discovery {
+            b.diagnostics.push(Refusal::note(
+                "x86 discovery",
+                "x86 discovery was not run: the Guard CF function table was refused (PE0091), so a relocated pointer listed in it cannot be told from one that is not; the functions and candidates are those of the map without x86 discovery",
+                diagnostics::X86_DISCOVERY_SUMMARY,
+            ));
+        }
         let mut discovered = discover(
             &mut b,
             &extents,
@@ -2009,7 +2039,7 @@ impl FunctionMap {
             parsed,
             discovery_budget,
             checkpoint,
-            (!x86.off).then_some(&mut x86_trace),
+            (!x86.off && !cf_refuses_discovery).then_some(&mut x86_trace),
         );
         checkpoint.check()?;
 
@@ -2368,7 +2398,8 @@ impl FunctionMap {
             diagnostics: std::mem::take(&mut b.diagnostics),
             managed: None,
             fingerprint: FunctionMapFingerprint::UNSET,
-            x86_discovery: (keep_trace && !image.is_64_bit()).then_some(x86_trace),
+            x86_discovery: (keep_trace && !image.is_64_bit() && !cf_refuses_discovery)
+                .then_some(x86_trace),
         }
         .sealed_with(checkpoint)
     }
@@ -2401,8 +2432,9 @@ impl FunctionMap {
     /// build asked for it ([`FunctionMapOptions::with_x86_discovery_trace`]).
     /// `None` on x64, on facts deserialized without executing discovery, on
     /// a build without x86 discovery
-    /// ([`FunctionMapOptions::without_x86_discovery`]), and on every build
-    /// that did not ask.
+    /// ([`FunctionMapOptions::without_x86_discovery`]), on a PE32 image whose
+    /// Guard CF function table was refused (discovery is not run there, see
+    /// the PE0370 note), and on every build that did not ask.
     pub fn x86_discovery_trace(&self) -> Option<&X86DiscoveryTrace> {
         self.x86_discovery.as_ref()
     }

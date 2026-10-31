@@ -766,6 +766,55 @@ fn a_probe_that_answers_true_cancels_the_census_of_a_dump() {
     assert!(CensusOptions::new().cancel().is_none());
 }
 
+/// Task X86-REVIEWFIX (adversarial review Medium 1): each module's function
+/// map is built under the census's x86 discovery setting, with its probe;
+/// discovery is on unless asked. The 32-bit dump's census runs under the
+/// opt-out.
+#[test]
+fn each_modules_function_map_honours_the_censuss_x86_opt_out() {
+    let plain = CensusOptions::new();
+    assert!(plain.x86_discovery() && plain.function_map_options().x86_discovery());
+    let probe: crate::cancel::CancelProbe = std::sync::Arc::new(|| false);
+    let off = CensusOptions::new()
+        .with_cancel(probe)
+        .without_x86_discovery();
+    let maps = off.function_map_options();
+    assert!(!off.x86_discovery() && !maps.x86_discovery());
+    assert!(maps.cancel().is_some(), "the probe reaches the map");
+    let mut spec = Spec {
+        arch: ARCH_X86,
+        ..Spec::default()
+    };
+    with_witness_x86(&mut spec);
+    let file = DumpFile::write("x86-optout", &spec);
+    let loader = file.load();
+    let heaps = DumpHeaps::from_parts(Vec::new(), Vec::new());
+    assert!(census_of_dump(&loader, &heaps, &off).is_ok());
+    // Review LOW-2: the census's module map really is built under the
+    // setting. The probe is asked through each module's map build, and x86
+    // discovery asks it more than the opt-out's descent does, so the
+    // opted-out census asks fewer times.
+    let asks = |opt_out: bool| {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = count.clone();
+        let probe: crate::cancel::CancelProbe = std::sync::Arc::new(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        });
+        let mut options = CensusOptions::new().with_cancel(probe);
+        if opt_out {
+            options = options.without_x86_discovery();
+        }
+        census_of_dump(&loader, &heaps, &options).expect("never cancelled");
+        count.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let (on, opted) = (asks(false), asks(true));
+    assert!(
+        opted < on,
+        "the opted-out census asked {opted} times, the default {on}: the module map ignored the setting"
+    );
+}
+
 /// Task CANCEL-COLD-GAPS: each module's disk-image search is made under the
 /// census's probe. It ran without asking, on the first question about the
 /// module's outcome, and reading and loading `msedge.dll`'s file held the

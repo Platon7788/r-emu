@@ -23,6 +23,7 @@ mod parsed_image_corpus;
 mod pe_fixture;
 mod reopen_outputs;
 mod rtti_fixture;
+mod x86_optout;
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -54,6 +55,13 @@ fn fixture_lines() -> String {
             panic!("{name}: {what}: {line}");
         }
         writeln!(out, "{name} {}", outputs.combined()).unwrap();
+        // Task X86-REVIEWFIX (review LOW-1): an x64 image's content digest on
+        // its own line, so a fingerprint DOMAIN bump that moves every combined
+        // line leaves this one visibly where it was. Its values were equal in
+        // a 2b477cdd build and in this tree on all 15 x64 fixtures.
+        if let Some((_, content)) = outputs.lines.iter().find(|(w, _)| *w == "x64 map content") {
+            writeln!(out, "{name} x64-content {content}").unwrap();
+        }
     }
     out
 }

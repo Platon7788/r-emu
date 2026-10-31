@@ -18,7 +18,7 @@ use crate::diagnostics::{
     RELOCATIONS_STRIPPED, Refusal,
 };
 use crate::evidence::{ProofStep, Tier};
-use crate::function_map::{DataKind, FunctionMap, FunctionMapOptions, NameSource};
+use crate::function_map::{DataKind, FunctionMap, NameSource};
 use crate::parsed_image::ParsedImage;
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory_typed};
 use crate::pe_image::PeImage;
@@ -181,13 +181,11 @@ pub(super) fn gather(
     // --- The function map.
     let owned_functions = checkpoint.heavy(match inputs.functions {
         Some(_) => None,
-        None => {
-            let mut maps = FunctionMapOptions::new();
-            if let Some(probe) = options.probe() {
-                maps = maps.with_cancel(probe.clone());
-            }
-            Some(FunctionMap::of_parsed_with(parsed, types, &maps)?)
-        }
+        None => Some(FunctionMap::of_parsed_with(
+            parsed,
+            types,
+            &options.function_map_options(),
+        )?),
     });
     checkpoint.check()?;
     let functions = inputs

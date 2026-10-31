@@ -5,7 +5,7 @@
       "from": 60.75,
       "key": "F1C66E9E97248D7B790D3C19ECB0C1CE1",
       "label": "SysWOW64/kernelbase.dll",
-      "reason": "X86-FINISH: the gate's 400-function stride is drawn from FunctionMap's x86 starts, a population X86-RECALL and X86-FINALLY roughly doubled on SysWOW64; the sample's members changed, not the probe. The new members' violations were investigated: ntdll ExecuteHandler2@20 (a handler in no executable memory is now refused before any call), ucrtbase __EH_prolog (its ret returns 16 bytes below the entry's stack: not judged), kernel32 _RtlCaptureContext@4 (the shim's named 32-bit refusal).",
+      "reason": "X86-FINISH: the gate's 400-function stride is drawn from FunctionMap's x86 starts, a population X86-RECALL and X86-FINALLY roughly doubled on SysWOW64; the sample's members changed, not the probe. The new members' violations were investigated: ntdll ExecuteHandler2@20 (a handler in no executable memory is now refused before any call), ucrtbase __EH_prolog (its ret returns 16 bytes below the entry's stack: not judged), kernel32 _RtlCaptureContext@4 (the shim's named 32-bit refusal). X86-REVIEWFIX (2026-10-31) tested that cause: the old sample (the stride over the map without x86 discovery, FACTS 29's population; offline selection mode, RDEX_PROBE_REACH_POPULATION=without-x86-discovery) measured with this probe reaches kernelbase 60.75% and ucrtbase 52.0%, exactly the baselines reset from, and the new sample 53.5% and 46.25%: the drop is the sample's, not the probe's.",
       "to": 53.5
     },
     {
@@ -13,7 +13,7 @@
       "from": 52.0,
       "key": "E3E2160A361F3DF627F0520144C994A41",
       "label": "SysWOW64/ucrtbase.dll",
-      "reason": "X86-FINISH: the gate's 400-function stride is drawn from FunctionMap's x86 starts, a population X86-RECALL and X86-FINALLY roughly doubled on SysWOW64; the sample's members changed, not the probe. The new members' violations were investigated: ntdll ExecuteHandler2@20 (a handler in no executable memory is now refused before any call), ucrtbase __EH_prolog (its ret returns 16 bytes below the entry's stack: not judged), kernel32 _RtlCaptureContext@4 (the shim's named 32-bit refusal).",
+      "reason": "X86-FINISH: the gate's 400-function stride is drawn from FunctionMap's x86 starts, a population X86-RECALL and X86-FINALLY roughly doubled on SysWOW64; the sample's members changed, not the probe. The new members' violations were investigated: ntdll ExecuteHandler2@20 (a handler in no executable memory is now refused before any call), ucrtbase __EH_prolog (its ret returns 16 bytes below the entry's stack: not judged), kernel32 _RtlCaptureContext@4 (the shim's named 32-bit refusal). X86-REVIEWFIX (2026-10-31) tested that cause: the old sample (the stride over the map without x86 discovery, FACTS 29's population; offline selection mode, RDEX_PROBE_REACH_POPULATION=without-x86-discovery) measured with this probe reaches kernelbase 60.75% and ucrtbase 52.0%, exactly the baselines reset from, and the new sample 53.5% and 46.25%: the drop is the sample's, not the probe's.",
       "to": 46.25
     }
   ],

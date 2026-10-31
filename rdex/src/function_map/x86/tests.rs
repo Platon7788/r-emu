@@ -988,7 +988,20 @@ fn every_evidence_and_seed_kind_has_an_explicit_tier() {
     assert_eq!(
         function.tier(),
         Tier::Proven,
-        "a table-named thunk remains Proven"
+        "a call target a table also names is Proven"
+    );
+    // Task X86-REVIEWFIX (adversarial review Low 4): the thunk itself, as
+    // the doc states it: Inferred alone, Proven when a table names it too.
+    function.evidence = vec![Evidence::ImportThunk { iat_rva: 0x2000 }];
+    assert_eq!(function.tier(), Tier::Inferred, "a code-shape thunk");
+    function.evidence = vec![
+        Evidence::ImportThunk { iat_rva: 0x2000 },
+        Evidence::Seed(EntryKind::Export { ordinal: 1 }),
+    ];
+    assert_eq!(
+        function.tier(),
+        Tier::Proven,
+        "a thunk an export names is Proven"
     );
 }
 
@@ -4295,6 +4308,43 @@ fn every_invariant_site_is_a_named_local_cut_in_a_release_build() {
             "{site:?}"
         );
     }
+}
+
+/// Task X86-REVIEWFIX (adversarial review Low 3): an accepted start whose
+/// evidence list is empty (broken here by injection, as a future bug would
+/// leave it) is not dropped silently: it is a `NotJudged` candidate and the
+/// named cut, and every start the clean run accepted is still published as
+/// a start or a candidate.
+#[test]
+fn an_accepted_start_without_evidence_is_a_named_cut_and_a_candidate() {
+    let f = every_check_fixture();
+    let clean = f.run(&[0x1000]);
+    let accepted: BTreeSet<u32> = clean.accepted.iter().map(|&(at, _)| at).collect();
+    assert!(!accepted.is_empty());
+    let (out, fired) = broken(Invariant::AcceptedHasEvidence, 0, || f.run(&[0x1000]));
+    let out = out.expect("a broken invariant does not panic");
+    assert!(fired);
+    let first = *accepted.first().unwrap();
+    assert!(
+        out.candidates
+            .iter()
+            .any(|c| c.start == first && c.reason == Reason::NotJudged),
+        "the first accepted start is a NotJudged candidate: {:?}",
+        out.candidates
+    );
+    assert!(!out.accepted.iter().any(|&(at, _)| at == first));
+    for at in &accepted {
+        assert!(
+            out.accepted.iter().any(|&(a, _)| a == *at)
+                || out.candidates.iter().any(|c| c.start == *at),
+            "{at:#x} vanished"
+        );
+    }
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(
+        summary.contains("invariant check failed=an accepted start has evidence"),
+        "{summary}"
+    );
 }
 
 /// One import descriptor whose IAT slot 0x3da0 an unseeded `jmp [iat]`
