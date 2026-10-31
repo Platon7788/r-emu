@@ -1067,3 +1067,126 @@ fn an_x86_thunk_can_be_built_by_a_consumer() {
     assert_eq!(thunk.func_info_rva, 0x50B8);
     assert_eq!(thunk.mov_offset, 17);
 }
+
+/// A memory that counts the reads made through it (task X86-SMALLPERF).
+struct CountingReads {
+    inner: OwnedMemory,
+    reads: std::cell::Cell<usize>,
+}
+
+impl MemoryTrait for CountingReads {
+    fn find_region(&self, addr: u64) -> Option<remu64::memory::MemoryRegionRef<'_>> {
+        self.inner.find_region(addr)
+    }
+    fn find_region_mut(&mut self, addr: u64) -> Option<remu64::memory::MemoryRegionMut<'_>> {
+        self.inner.find_region_mut(addr)
+    }
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        self.inner.permissions(addr)
+    }
+    fn read(&self, addr: u64, buf: &mut [u8]) -> remu64::Result<()> {
+        self.reads.set(self.reads.get() + 1);
+        self.inner.read(addr, buf)
+    }
+    fn map(&mut self, addr: u64, size: usize, perms: Permission) -> remu64::Result<()> {
+        self.inner.map(addr, size, perms)
+    }
+    fn unmap(&mut self, addr: u64, size: usize) -> remu64::Result<()> {
+        self.inner.unmap(addr, size)
+    }
+    fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> remu64::Result<()> {
+        self.inner.protect(addr, size, perms)
+    }
+}
+
+/// The thunk reader as it was: the window byte by byte, up to the first
+/// unreadable byte. The oracle of the one-read window below.
+fn x86_eh_thunk_bytewise(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    rva: u32,
+) -> Option<(u32, u32, u32, usize)> {
+    let address = base.checked_add(u64::from(rva))?;
+    let mut bytes = Vec::new();
+    while bytes.len() < rdex::pe_cxx_eh::MAX_X86_EH_THUNK_BYTES {
+        match memory.read_u8(address.checked_add(bytes.len() as u64)?) {
+            Ok(byte) => bytes.push(byte),
+            Err(_) => break,
+        }
+    }
+    for offset in 0..bytes.len().saturating_sub(9) {
+        if bytes[offset] != 0xB8 || bytes[offset + 5] != 0xE9 {
+            continue;
+        }
+        let imm = u32::from_le_bytes(bytes[offset + 1..offset + 5].try_into().ok()?);
+        let Some(func_info_rva) = u64::from(imm)
+            .checked_sub(base)
+            .and_then(|r| u32::try_from(r).ok())
+        else {
+            continue;
+        };
+        let disp = i32::from_le_bytes(bytes[offset + 6..offset + 10].try_into().ok()?);
+        let target = u32::try_from(i64::from(rva) + offset as i64 + 10 + i64::from(disp)).ok()?;
+        return Some((imm, func_info_rva, target, offset));
+    }
+    None
+}
+
+#[test]
+fn an_x86_eh_thunk_window_is_one_read_where_all_of_it_is_mapped() {
+    // X86-SMALLPERF: x86 discovery asks for a thunk at every relocated
+    // pointer into code; 64 one-byte reads were 5 % of its time on small
+    // console EXEs. A window wholly inside mapped memory takes one read.
+    let mut image = Image::new(0x400);
+    let at = image.bytes(0x100, &[0x90, 0x90, 0xB8]);
+    image.u32(at, (X86_BASE + 0x50B8) as u32);
+    image.bytes(at + 4, &[0xE9, 0x10, 0, 0, 0]);
+    let memory = CountingReads {
+        inner: memory_at(X86_BASE, &image.0),
+        reads: std::cell::Cell::new(0),
+    };
+    let thunk = x86_eh_thunk(&memory, X86_BASE, 0x100).expect("a thunk");
+    assert_eq!((thunk.func_info_rva, thunk.mov_offset), (0x50B8, 2));
+    assert_eq!(memory.reads.get(), 1, "reads made for one 64-byte window");
+}
+
+#[test]
+fn an_x86_eh_thunk_window_that_leaves_mapped_memory_reads_what_the_bytes_did() {
+    // The window is cut at the first unreadable byte, exactly as a byte-by-byte
+    // read cuts it: a thunk whose jump ends at the last mapped byte is found,
+    // one a byte further is not, at every offset near the end of the mapping.
+    for tail in 0..80usize {
+        let mut image = vec![0xCCu8; 0x1_0000];
+        let at = 0x1_0000 - tail.min(0x1_0000);
+        let shape = [0xB8, 0xB8, 0x50, 0x00, 0x10, 0xE9, 0xF0, 0xFF, 0xFF, 0xFF];
+        for (i, &b) in shape.iter().enumerate() {
+            if at + i < image.len() {
+                image[at + i] = b;
+            }
+        }
+        let memory = memory_at(X86_BASE, &image);
+        for rva in [at.saturating_sub(7), at.saturating_sub(1), at] {
+            let rva = rva as u32;
+            let got = x86_eh_thunk(&memory, X86_BASE, rva).map(|t| {
+                (
+                    t.func_info_va,
+                    t.func_info_rva,
+                    t.jump_target_rva,
+                    t.mov_offset,
+                )
+            });
+            assert_eq!(
+                got,
+                x86_eh_thunk_bytewise(&memory, X86_BASE, rva),
+                "tail {tail}, rva {rva:#x}"
+            );
+        }
+    }
+    // At the top of the address space the window's end overflows: answered
+    // as the byte-by-byte read answered it.
+    let memory = memory_at(X86_BASE, &[0; 16]);
+    assert_eq!(
+        x86_eh_thunk(&memory, u64::MAX - 8, 0).is_none(),
+        x86_eh_thunk_bytewise(&memory, u64::MAX - 8, 0).is_none()
+    );
+}

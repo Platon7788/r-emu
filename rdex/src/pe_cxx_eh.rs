@@ -1630,6 +1630,16 @@ pub fn x86_eh_thunk(memory: &dyn MemoryTrait, base: u64, thunk_rva: u32) -> Opti
     let address = base.checked_add(u64::from(thunk_rva))?;
     let mut window = [0u8; MAX_X86_EH_THUNK_BYTES];
     let mut got = 0;
+    // One read of the whole window when all of it is readable (task
+    // X86-SMALLPERF: x86 discovery asks this of every relocated pointer into
+    // code, and 64 one-byte reads were 5 % of its time on small images); a
+    // window that is not, or whose end passes the address space, is read
+    // byte by byte as before, so the bytes and the stop are the same.
+    if address.checked_add(window.len() as u64).is_some()
+        && memory.read(address, &mut window).is_ok()
+    {
+        got = window.len();
+    }
     while got < window.len() {
         match memory.read_u8(address.checked_add(got as u64)?) {
             Ok(byte) => {
