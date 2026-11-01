@@ -540,7 +540,14 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         // C1d part 3: the reference reads each proposal's addresses from its
         // own record, never through the ids production reads.
         assert_eq!(self.proposal_rvas.len(), self.proposals.len());
-        for (proposal, &(_, target)) in self.proposals.iter().zip(&self.proposal_rvas) {
+        // X86-REVERSE-KEY: each target's reported refusal is that of its
+        // least inadmissible proposal by (round, owner address, position),
+        // read from the reference's own record, so the queue order inside a
+        // round cannot change it. Root refusals, inserted above, still win.
+        let mut refused = BTreeMap::<u32, ((usize, u32, usize), Reason)>::new();
+        for (index, (proposal, &(owner, target, round))) in
+            self.proposals.iter().zip(&self.proposal_rvas).enumerate()
+        {
             if self.stride.tick() {
                 break;
             }
@@ -553,20 +560,33 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                     calls.insert(target);
                 }
             } else {
-                rejected.entry(target).or_insert(if proposal.invalid() {
-                    Reason::BodyInconsistent { at: proposal.site }
-                } else if proposal.cut() {
-                    Reason::NotJudged
-                } else if self.table_slots.contains(&proposal.site) {
-                    Reason::Data
-                } else if !self.nodes.by_id(proposal.owner_id as usize).accepted {
-                    Reason::ProposerDemoted {
-                        proposer: proposal.owner(&self.nodes),
-                    }
-                } else {
-                    Reason::NotInGuardTable
-                });
+                let key = (round, owner, index);
+                if refused.get(&target).is_some_and(|&(kept, _)| kept < key) {
+                    continue;
+                }
+                refused.insert(
+                    target,
+                    (
+                        key,
+                        if proposal.invalid() {
+                            Reason::BodyInconsistent { at: proposal.site }
+                        } else if proposal.cut() {
+                            Reason::NotJudged
+                        } else if self.table_slots.contains(&proposal.site) {
+                            Reason::Data
+                        } else if !self.nodes.by_id(proposal.owner_id as usize).accepted {
+                            Reason::ProposerDemoted {
+                                proposer: proposal.owner(&self.nodes),
+                            }
+                        } else {
+                            Reason::NotInGuardTable
+                        },
+                    ),
+                );
             }
+        }
+        for (target, (_, reason)) in refused {
+            rejected.entry(target).or_insert(reason);
         }
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         self.round_profile.finish(Phase::Evidence, clock);
@@ -798,7 +818,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         }
         // Surviving evidence comes only from surviving, complete proposers.
         let mut calls = BTreeSet::new();
-        for (p, &(owner, target)) in self.proposals.iter().zip(&self.proposal_rvas) {
+        for (p, &(owner, target, _)) in self.proposals.iter().zip(&self.proposal_rvas) {
             if self.stride.tick() {
                 break;
             }
@@ -825,7 +845,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let clock = self.round_profile.clock();
         let mut support: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        for (p, &(owner, target)) in self.proposals.iter().zip(&self.proposal_rvas) {
+        for (p, &(owner, target, _)) in self.proposals.iter().zip(&self.proposal_rvas) {
             if self.stride.tick() {
                 return;
             }

@@ -1981,9 +1981,11 @@ struct Engine<'a, 'c, 'p> {
     validation_enabled: bool,
     /// The shadow's own record of each proposal, by address (C1d part 3):
     /// the walk's start and the call's target, taken where they are met,
-    /// never through the node ids, which `propose` checks against it.
+    /// never through the node ids, which `propose` checks against it; and
+    /// the round it was made in (X86-REVERSE-KEY: the reference's reported
+    /// refusal is the least by round, owner and position).
     #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
-    proposal_rvas: Vec<(u32, u32)>,
+    proposal_rvas: Vec<(u32, u32, usize)>,
     /// The start of the walk being made, for `proposal_rvas`.
     #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     walking: u32,
@@ -3584,7 +3586,7 @@ impl<'a> Engine<'a, '_, '_> {
             Some(target),
             "a proposal's target id does not name the call's target"
         );
-        self.proposal_rvas.push((self.walking, target));
+        self.proposal_rvas.push((self.walking, target, self.rounds));
     }
 
     /// Walk the body of `start` straight into the body arena.

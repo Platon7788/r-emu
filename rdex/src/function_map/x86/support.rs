@@ -5,7 +5,9 @@ use super::*;
 /// What one node keeps here in every phase (C1b part 2, C1d part 2; the
 /// rules are in `x86.rs`): its outgoing and incoming list headers and, once
 /// a list holds anything, its block of at least 4 ids (its further ids are
-/// the proposals' `SUPPORT_EDGE_BYTES`); its first rejected proposal and reason;
+/// the proposals' `SUPPORT_EDGE_BYTES`);
+/// its reported rejected proposal (X86-REVERSE-KEY: the least by round,
+/// owner address and walk position) and reason;
 /// its evidence, root, invalid-target, dirty and
 /// call-input bits; its proposer and demotion address; its dirty id; and
 /// per reach pass its input and reached bits and its marked, dirty and
@@ -186,7 +188,21 @@ impl Support {
             self.new_targets.push(target);
             self.invalid[target] |= p.invalid();
             if !p.admissible() {
-                if self.rejected[target].proposal == usize::MAX {
+                // X86-REVERSE-KEY: the reported proposal is the least by
+                // (round, owner address, position in the owner's walk), not
+                // the first appended, so the queue order inside a round
+                // cannot change it. One sync indexes exactly one round's
+                // walks (`judge` runs once per round, after them; only the
+                // test-only `m7a` probe judges after each walk), so a kept
+                // proposal below `indexed` is from an earlier round and stays.
+                // Within this batch a lower owner replaces it; an equal owner
+                // keeps its earlier position (each owner is walked at most
+                // once per round: the queue is sorted and deduplicated). This
+                // is exactly the proposal strict order appends first.
+                let kept = self.rejected[target].proposal;
+                if kept == usize::MAX
+                    || (kept >= self.indexed && p.owner(nodes) < proposals[kept].owner(nodes))
+                {
                     self.rejected[target].proposal = self.indexed + offset;
                 }
                 continue;

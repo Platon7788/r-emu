@@ -6021,6 +6021,98 @@ fn s3_review_guard_refusal_tracks_a_demoted_owner() {
     );
 }
 
+/// X86-REVERSE-KEY: discovery on a CF image in one queue order. The strict
+/// order also runs the S3 shadow (the laboratory, strict); both orders run
+/// the in-library reference judgement every round.
+fn guard_run(image: &PeImage, roots: &[u32], reverse: bool) -> Output {
+    let mut work = Work::for_image(image, Budget::for_image(image).byte_limit);
+    work.s3_shadow = !reverse;
+    discover_with_metadata(
+        image,
+        &roots.iter().copied().collect(),
+        &mut Budget::for_image(image),
+        &Checkpoint::never(),
+        reverse,
+        Rc::new(work),
+        0,
+        &[],
+        true,
+    )
+}
+
+/// X86-REVERSE-KEY (the `/MERGE` CF proxies, SysWOW64 combase): a refused
+/// candidate proposed by two owners walked in one round reports the proposal
+/// of the lower owner, the one strict order appends first, in both queue
+/// orders. The demoted lower owner names it `ProposerDemoted`; the accepted
+/// higher one would name it `NotInGuardTable`.
+#[test]
+fn x86_reverse_key_a_refusal_with_two_proposers_in_one_round_is_order_independent() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.branch(0x1005, 0xe8, 0x1200);
+    f.put(0x100a, &[0xc3]);
+    f.push(0x1100, 0x1300);
+    f.put(0x1105, &[0x66; 15]);
+    f.push(0x1200, 0x1300);
+    f.put(0x1205, &[0xc3]);
+    f.put(0x1300, &[0xc3]);
+    let image = s3_guard_image(&mut f);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "nocf-abdl")
+        .unwrap();
+    let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    assert_eq!(
+        expected.refused.get(&0x1300),
+        Some(&oracle::Reason::ProposerDemoted(0x1100))
+    );
+    let strict = guard_run(&image, &[0x1000], false);
+    let reverse = guard_run(&image, &[0x1000], true);
+    assert!(accepted(&strict).contains(&0x1200));
+    assert!(!accepted(&strict).contains(&0x1100));
+    for out in [&strict, &reverse] {
+        assert_eq!(
+            reason(out, 0x1300),
+            Some(Reason::ProposerDemoted { proposer: 0x1100 })
+        );
+        assert_eq!(out.rules.get(&0x1300), Some(&"support/domain"));
+    }
+    assert_eq!(strict.accepted, reverse.accepted);
+    assert_eq!(strict.candidates, reverse.candidates);
+}
+
+/// X86-REVERSE-KEY: the key's first part is the round. A higher owner walked
+/// a round earlier keeps its proposal over a lower owner walked later, as
+/// strict order appends it first; an owner-only key would not.
+#[test]
+fn x86_reverse_key_the_earlier_round_outranks_the_lower_owner() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1800);
+    f.put(0x1005, &[0xc3]);
+    f.push(0x1800, 0x1300);
+    f.branch(0x1805, 0xe8, 0x1100);
+    f.put(0x180a, &[0xc3]);
+    f.push(0x1100, 0x1300);
+    f.put(0x1105, &[0x66; 15]);
+    f.put(0x1300, &[0xc3]);
+    let image = s3_guard_image(&mut f);
+    let variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "nocf-abdl")
+        .unwrap();
+    let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
+    assert_eq!(
+        expected.refused.get(&0x1300),
+        Some(&oracle::Reason::NotInGuardTable)
+    );
+    for reverse in [false, true] {
+        let out = guard_run(&image, &[0x1000], reverse);
+        assert!(accepted(&out).contains(&0x1800));
+        assert!(!accepted(&out).contains(&0x1100));
+        assert_eq!(reason(&out, 0x1300), Some(Reason::NotInGuardTable));
+    }
+}
+
 #[test]
 fn s3_review_containment_retains_only_first_support_pass_evidence() {
     let mut f = Fixture::new();
