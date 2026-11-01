@@ -75,6 +75,7 @@ pub(in crate::function_map::x86) fn engine<'a, 'c, 'p>(
         jumps: AddressMap::default(),
         stretch: None,
         tables_seen: BTreeSet::new(),
+        round_caps: BTreeMap::new(),
         table_slot_reads: 0,
         iat: None,
         scope: BTreeMap::new(),

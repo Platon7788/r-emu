@@ -101,6 +101,8 @@ use views::Views;
 mod judgement;
 use judgement::Judgement;
 
+mod reg_switch;
+
 mod support;
 use support::Support;
 
@@ -469,7 +471,8 @@ enum Held {
     /// The containment index of the last sync: rows by weight, chain heads
     /// by capacity. Replaced on every rebuild, zero once released.
     Relations,
-    /// `SLOT_BYTES` per dispatch slot read, `JUMP_BYTES` per jump row, and
+    /// `SLOT_BYTES` per dispatch slot read, `JUMP_BYTES` per jump row,
+    /// `CAP_BYTES` per table cap of the round (X86-NOCF-D2a), and
     /// the EH metadata and anchor caches (C1c part 3, `Engine::eh_bytes`).
     Dispatch,
     /// `NODE_BYTES` per node.
@@ -652,6 +655,9 @@ fn failure_text_bytes(failing: &[(u32, usize, &str)]) -> u64 {
 /// seen set and in the cut set, each a `BTreeSet<u32>`.
 const JUMP_BYTES: u64 =
     hash_unit(std::mem::size_of::<(u32, Option<Jump>)>()) + 2 * btree_more(4, 0);
+/// X86-NOCF-D2a: a table's cap for the round (`Engine::round_caps`), a
+/// `BTreeMap<u32, u16>` element: one per table a jump read in the round.
+const CAP_BYTES: u64 = btree_more(4, 2);
 /// The largest of `values`.
 const fn largest(values: &[u64]) -> u64 {
     let mut out = 0;
@@ -1897,8 +1903,16 @@ fn by_stage(
 #[derive(Clone, Copy)]
 struct Jump {
     table: u32,
-    /// Entries in the complete prefix; meaningful once `complete`.
-    len: u32,
+    /// Entries in the complete prefix; meaningful once `complete`. At most
+    /// `MAX_X86_JUMP_TABLE_ENTRIES`.
+    len: u16,
+    /// X86-NOCF-D2a: the most entries this jump's own read takes: the
+    /// proven bound of a register switch, else the whole allowance.
+    bound: u16,
+    /// X86-NOCF-D2a: the most entries the complete prefix was read with,
+    /// the round's cap of the table (`Engine::round_caps`). A visit in a
+    /// round whose cap differs reads the table again under that cap.
+    cap: u16,
     complete: bool,
     /// Complete with 1024 entries and a further code pointer: the table cut.
     cut_next: bool,
@@ -1906,6 +1920,7 @@ struct Jump {
 // Review H1: a jump entry is fixed-size and `Copy`, and needs no drop, so
 // no field can own heap storage.
 const _: () = assert!(std::mem::size_of::<Jump>() == 12);
+const _: () = assert!(MAX_X86_JUMP_TABLE_ENTRIES <= u16::MAX as usize);
 const _: () = assert!(!std::mem::needs_drop::<Jump>());
 const fn copy<T: Copy>() {}
 const _: () = copy::<Jump>();
@@ -2063,6 +2078,13 @@ struct Engine<'a, 'c, 'p> {
     stretch: Option<Stretch<'a>>,
     /// Distinct dispatch starts for diagnostics, not the slot cache key.
     tables_seen: BTreeSet<u32>,
+    /// X86-NOCF-D2a: per table a jump read in this round, the most entries
+    /// every read of it takes for the rest of the round: the first reader's
+    /// own bound (`Jump::bound`). The revision caches a table's targets at
+    /// its first read and clears that cache at the start of every round;
+    /// this is cleared there too. `CAP_BYTES` per entry, at most one per
+    /// jump row.
+    round_caps: BTreeMap<u32, u16>,
     /// Actual immutable slot reads; a negative cache entry is a read too.
     table_slot_reads: u64,
     /// Lazily read typed IAT and delay-IAT intervals.
@@ -2393,6 +2415,8 @@ impl<'a> Engine<'a, '_, '_> {
     /// retained-bytes ceiling, as the walk's read is: a refusal is the named
     /// local cut (PE0370), and no round runs after it. The walk's own reads
     /// of these tables later find every slot cached and published.
+    /// X86-NOCF-D2a: the same pass reads the tables of register switches
+    /// with a proven bound ([`read_reg_switch_early`](Self::read_reg_switch_early)).
     fn read_dispatch_tables(&mut self) {
         let mut from = 0u32;
         loop {
@@ -2414,21 +2438,129 @@ impl<'a> Engine<'a, '_, '_> {
             };
             if self.image.is_code_rva(jmp)
                 && let Some(op) = self.image.image().read_array::<3>(jmp as usize)
-                && op[0] == 0xff
-                && op[1] == 0x24
-                && op[2] >> 6 == 2
-                && op[2] & 7 == 5
-                && (op[2] >> 3) & 7 != 4
-                && let Some(table) = pointer(self.image, site)
-                && !self.read_table_early(table)
             {
-                break;
+                if op[0] == 0xff
+                    && op[1] == 0x24
+                    && op[2] >> 6 == 2
+                    && op[2] & 7 == 5
+                    && (op[2] >> 3) & 7 != 4
+                    && let Some(table) = pointer(self.image, site)
+                    && !self.read_table_early(table)
+                {
+                    break;
+                }
+                // X86-NOCF-D2a: the load of a register switch, `mov r32,
+                // [idx*4+disp32]`, is an 8B whose displacement is the site.
+                if op[0] == 0x8b && !self.read_reg_switch_early(site) {
+                    break;
+                }
             }
             let Some(next) = site.checked_add(1) else {
                 break;
             };
             from = next;
         }
+    }
+    /// X86-NOCF-D2a (the revision's `nocf_reg_bounded` pre-read): a
+    /// relocation site that is the displacement of `mov r32,[idx*4+T]`
+    /// followed by `jmp r32` (FF E0+r), whose range check proves an entry
+    /// count equal to the table's relocated code-pointer run
+    /// ([`reg_switch`](Self::reg_switch)): its slots, exactly that many, are
+    /// table slots from the first judgement, as those of an `FF 24` table.
+    /// Without a proven count nothing is consumed. False when a bound or a
+    /// cancel stopped it.
+    fn read_reg_switch_early(&mut self, site: u32) -> bool {
+        let Some(load_at) = site.checked_sub(3) else {
+            return true;
+        };
+        let Some(jmp_at) = load_at.checked_add(7) else {
+            return true;
+        };
+        if !self.image.is_code_rva(load_at)
+            || self
+                .image
+                .image()
+                .read_array::<2>(jmp_at as usize)
+                .is_none_or(|b| b[0] != 0xff || b[1] & 0xf8 != 0xe0)
+        {
+            return true;
+        }
+        let guard = match self.reg_switch(jmp_at) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => return true,
+            Err(()) => return false,
+        };
+        for n in 0..guard.bound {
+            if self.stride.tick() {
+                return false;
+            }
+            // In range: `reg_switch` read every one of these slots.
+            let slot = guard.table + 4 * n as u32;
+            self.publish_slot(slot);
+        }
+        true
+    }
+    /// A dispatch slot becomes a table slot, journaled for the next
+    /// judgement, as a table's first read publishes one.
+    fn publish_slot(&mut self, slot: u32) {
+        if !s3p2_probe!("m9c") && self.table_slots.insert(slot) {
+            self.roots_dirty = true;
+            self.forget_tail_roots();
+            self.judgement.data_slots.push(slot);
+            if s3p2_probe!("m7b") {
+                self.data.push((slot, slot.saturating_add(4)));
+                self.data.sort_unstable();
+                self.data_generation += 1;
+            }
+        }
+    }
+    /// X86-NOCF-D2a (the revision's `nocf_reg_bound`): the register switch
+    /// `jmp r32` at `jmp_at` with the entry count its range check proves
+    /// ([`reg_switch::guard`]), held to the table's own relocated
+    /// code-pointer run: `Some` only when the first `bound` slots are each a
+    /// relocated pointer into code. Each slot is read through the slot cache
+    /// `tables`, within the dispatch-slot bound and the retained-bytes
+    /// ceiling, as a table's read is. `Err` when one of those refused or a
+    /// cancel stopped it: a named local cut.
+    fn reg_switch(&mut self, jmp_at: u32) -> Result<Option<reg_switch::Guard>, ()> {
+        let Some(guard) =
+            reg_switch::guard(self.image, &self.reloc, jmp_at, MAX_X86_JUMP_TABLE_ENTRIES)
+        else {
+            return Ok(None);
+        };
+        for n in 0..guard.bound {
+            if self.stride.tick() {
+                return Err(());
+            }
+            let Some(slot) = guard.table.checked_add(4 * n as u32) else {
+                return Ok(None);
+            };
+            let target = match self.tables.get(&slot) {
+                Some(&target) => target,
+                None => {
+                    if !self.work.admit(
+                        self.table_slot_reads,
+                        self.work.slot_limit,
+                        &self.work.slot_cut,
+                    ) || !self.hold_dispatch(1, 0)
+                    {
+                        return Err(());
+                    }
+                    self.table_slot_reads += 1;
+                    let target = self
+                        .reloc
+                        .contains(&slot)
+                        .then(|| pointer(self.image, slot).filter(|&at| self.image.is_code_rva(at)))
+                        .flatten();
+                    self.tables.insert(slot, target);
+                    target
+                }
+            };
+            if target.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(guard))
     }
     /// One table of [`read_dispatch_tables`](Self::read_dispatch_tables):
     /// false when a bound or a cancel stopped it.
@@ -2488,7 +2620,7 @@ impl<'a> Engine<'a, '_, '_> {
         let mut entries = 0;
         if jump.complete {
             let len = jump.len as usize;
-            let iterations = if len < MAX_X86_JUMP_TABLE_ENTRIES {
+            let iterations = if len < jump.cap as usize {
                 len + 1
             } else {
                 len
@@ -2517,7 +2649,7 @@ impl<'a> Engine<'a, '_, '_> {
             return (entries, false);
         }
         let table = jump.table;
-        for n in 0..MAX_X86_JUMP_TABLE_ENTRIES {
+        for n in 0..jump.cap as usize {
             if self.stride.tick() || !self.work.relation() {
                 return (entries, true);
             }
@@ -2564,7 +2696,7 @@ impl<'a> Engine<'a, '_, '_> {
             push(target);
         }
         jump.complete = true;
-        jump.len = entries as u32;
+        jump.len = entries as u16;
         jump.cut_next = entries == MAX_X86_JUMP_TABLE_ENTRIES
             && table.checked_add(4 * entries as u32).is_some_and(|slot| {
                 self.reloc.contains(&slot)
@@ -3053,10 +3185,16 @@ impl<'a> Engine<'a, '_, '_> {
     /// Room for `slots` more dispatch slot reads and `jumps` more jump rows
     /// within the retained-bytes ceiling (C1 part 2).
     fn hold_dispatch(&self, slots: u64, jumps: u64) -> bool {
+        self.hold_rows(slots, jumps, 0)
+    }
+    /// [`hold_dispatch`](Self::hold_dispatch) with `caps` more table caps of
+    /// the round (`round_caps`, X86-NOCF-D2a).
+    fn hold_rows(&self, slots: u64, jumps: u64, caps: u64) -> bool {
         self.work.hold(
             Held::Dispatch,
             (self.table_slot_reads + slots) * SLOT_BYTES
                 + (self.jumps.len() as u64 + jumps) * JUMP_BYTES
+                + (self.round_caps.len() as u64 + caps) * CAP_BYTES
                 + self.eh_bytes,
         )
     }
@@ -3067,6 +3205,7 @@ impl<'a> Engine<'a, '_, '_> {
     fn hold_eh(&mut self, more: u64) -> bool {
         let total = self.table_slot_reads * SLOT_BYTES
             + self.jumps.len() as u64 * JUMP_BYTES
+            + self.round_caps.len() as u64 * CAP_BYTES
             + self.eh_bytes
             + more;
         if !self.work.hold(Held::Dispatch, total) {
@@ -3084,6 +3223,7 @@ impl<'a> Engine<'a, '_, '_> {
             Held::Dispatch,
             self.table_slot_reads * SLOT_BYTES
                 + self.jumps.len() as u64 * JUMP_BYTES
+                + self.round_caps.len() as u64 * CAP_BYTES
                 + self.eh_bytes
                 + more,
         )
@@ -3937,20 +4077,36 @@ impl<'a> Engine<'a, '_, '_> {
                         break;
                     }
                     FlowControl::IndirectBranch => {
-                        // A new jump adds one row (C1 part 2).
-                        if !self.jumps.contains_key(&at) && !self.hold_dispatch(0, 1) {
-                            body.cut = true;
-                            break;
-                        }
                         if !self.jumps.contains_key(&at) {
                             let site = at.saturating_add(offsets.displacement_offset() as u32);
-                            let table = (i.memory_index_scale() == 4
+                            let ff24 = i.memory_index_scale() == 4
                                 && i.memory_index() != Register::None
                                 && i.memory_base() == Register::None
                                 && offsets.displacement_size() == 4
-                                && self.reloc.contains(&site))
-                            .then(|| pointer(self.image, site))
-                            .flatten();
+                                && self.reloc.contains(&site);
+                            // X86-NOCF-D2a: a register switch with a proven
+                            // bound follows its table too, at most that many
+                            // entries; its bound is read once, here.
+                            let (table, bound) = if ff24 {
+                                (pointer(self.image, site), None)
+                            } else if i.op0_kind() == OpKind::Register {
+                                match self.reg_switch(at) {
+                                    Ok(Some(g)) => (Some(g.table), Some(g.bound as u16)),
+                                    Ok(None) => (None, None),
+                                    Err(()) => {
+                                        body.cut = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                (None, None)
+                            };
+                            let bound = bound.unwrap_or(MAX_X86_JUMP_TABLE_ENTRIES as u16);
+                            // A new jump adds one row (C1 part 2).
+                            if !self.hold_dispatch(0, 1) {
+                                body.cut = true;
+                                break;
+                            }
                             if let Some(table) = table {
                                 self.tables_seen.insert(table);
                             }
@@ -3959,18 +4115,40 @@ impl<'a> Engine<'a, '_, '_> {
                                 table.map(|table| Jump {
                                     table,
                                     len: 0,
+                                    bound,
+                                    cap: bound,
                                     complete: false,
                                     cut_next: false,
                                 }),
                             );
                         }
                         if let Some(Some(mut jump)) = self.jumps.get(&at).copied() {
+                            // X86-NOCF-D2a: the table's first read in this
+                            // round sets what every read of it takes until
+                            // the round ends, as the revision's table cache
+                            // does. A prefix read under another cap is read
+                            // again (its slots are cached).
+                            let cap = match self.round_caps.get(&jump.table) {
+                                Some(&cap) => cap,
+                                None => {
+                                    if !self.hold_rows(0, 0, 1) {
+                                        body.cut = true;
+                                        break;
+                                    }
+                                    self.round_caps.insert(jump.table, jump.bound);
+                                    jump.bound
+                                }
+                            };
+                            if jump.cap != cap {
+                                jump.cap = cap;
+                                jump.complete = false;
+                            }
                             // A replay pushes its prefix; a first read at
                             // most a whole table.
                             let most = if jump.complete {
                                 jump.len as usize
                             } else {
-                                MAX_X86_JUMP_TABLE_ENTRIES
+                                jump.cap as usize
                             };
                             if !walk_room(
                                 &self.work,
@@ -4976,6 +5154,7 @@ fn discover_with_metadata(
         jumps: AddressMap::default(),
         stretch: None,
         tables_seen: BTreeSet::new(),
+        round_caps: BTreeMap::new(),
         table_slot_reads: 0,
         iat: None,
         scope: BTreeMap::new(),
@@ -5122,6 +5301,10 @@ fn discover_with_metadata(
             // entries across rounds, unlike that memo.
             e.decoded.next_round();
         }
+        // X86-NOCF-D2a: a table's cap holds for one round (`round_caps`).
+        e.round_caps.clear();
+        let released = e.hold_dispatch(0, 0);
+        debug_assert!(released, "a release is always held");
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         if e.validation_enabled {
             e.reference_round_entry();

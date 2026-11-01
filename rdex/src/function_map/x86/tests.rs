@@ -1726,12 +1726,12 @@ fn lab(image: &PeImage, roots: &[u32], bytes: Option<u64>, scope: u64) -> oracle
     variant.fin_funclet_tail = true;
     // X86-NOCF-D2: and the nocf-abdl rules the library runs, in every
     // domain (in this one the code-immediate rules (b) and (l) have no
-    // source to act on, as in the laboratory). Rule (a)'s walk half is not
-    // gated by `s2_scope` in the laboratory: its port sets
-    // `nocf_reg_bounded` here too.
+    // source to act on, as in the laboratory). X86-NOCF-D2a: rule (a), the
+    // register switch with a proven bound, too.
     variant.nocf_eh3 = true;
     variant.nocf_cont = true;
     variant.nocf_lea = true;
+    variant.nocf_reg_bounded = true;
     variant.bytes = bytes;
     variant.cxx_scope_start = scope;
     oracle::run(image, &seeds(image, roots), variant, &mut || false).unwrap()
@@ -4591,6 +4591,12 @@ fn the_per_unit_weights_cover_what_they_name() {
     assert!(SLOT_BYTES >= slot, "{SLOT_BYTES} < {slot}");
     let jump = hash(size_of::<(u32, Option<Jump>)>()) + 2 * set_more;
     assert!(JUMP_BYTES >= jump, "{JUMP_BYTES} < {jump}");
+    // X86-NOCF-D2a: a further `BTreeMap<u32, u16>` element, a fifth of a
+    // node with eleven keys and values (12 bytes of header, rounded to 8)
+    // and twelve edges, and 16 bytes of block.
+    let cap =
+        ((((12 + 11 * 4 + 11 * 2) as f64 / 8.0).ceil() * 8.0 + 96.0 + 16.0) / 5.0).ceil() as u64;
+    assert!(CAP_BYTES >= cap, "{CAP_BYTES} < {cap}");
     let edge = 4 * 3 * size_of::<usize>() as u64;
     assert!(SUPPORT_EDGE_BYTES >= edge, "{SUPPORT_EDGE_BYTES} < {edge}");
     // A node (C1d part 2: phase-aware): at least, kept, its row,
@@ -6785,4 +6791,175 @@ fn l1_b_a_dump_without_its_relocation_page_discovers_nothing() {
         map.candidates()
     );
     assert_eq!(map.diagnostics().by_code("PE0376").len(), 1);
+}
+
+/// X86-NOCF-D2a (`x86_recall_nocf.rs`, `nocf_reg_bounded`): a switch whose
+/// entry is loaded into a register, `mov r32,[idx*4+T]; jmp r32`, with its
+/// range check found before it. Two such tables sit back to back. The first
+/// switch's index is spilled to the stack and reloaded (`cmp eax,2; ja`,
+/// three entries), the second compares it directly (`cmp eax,2; jae`, two
+/// entries). Their slots are `Data` before any walk, and the walk follows
+/// them, so a callee reached only from a case block is found. The relocated
+/// code pointer right after the second table's bound is not one of its
+/// slots. A third switch has no range check: its table is neither consumed
+/// nor followed. The shadow holds every round to the revision.
+#[test]
+fn x86_nocf_a_register_switch_with_a_proven_bound_is_consumed_and_followed() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.branch(0x1005, 0xe8, 0x1300);
+    f.branch(0x100a, 0xe8, 0x1200);
+    f.put(0x100f, &[0xc3]);
+    // mov eax,[ebp+8]; mov [ebp-4],eax; cmp eax,2; ja 0x1117;
+    // mov ecx,[ebp-4]; mov edx,[ecx*4+0x10003100]; jmp edx; ret.
+    f.put(
+        0x1100,
+        &[
+            0x8b, 0x45, 0x08, 0x89, 0x45, 0xfc, 0x83, 0xf8, 0x02, 0x77, 0x0c, 0x8b, 0x4d, 0xfc,
+            0x8b, 0x14, 0x8d,
+        ],
+    );
+    f.ptr(0x1111, 0x3100);
+    f.put(0x1115, &[0xff, 0xe2, 0xc3]);
+    // mov eax,[esp+4]; cmp eax,2; jae 0x1312; mov eax,[eax*4+0x1000310c];
+    // jmp eax; ret.
+    f.put(
+        0x1300,
+        &[
+            0x8b, 0x44, 0x24, 0x04, 0x83, 0xf8, 0x02, 0x73, 0x09, 0x8b, 0x04, 0x85,
+        ],
+    );
+    f.ptr(0x130c, 0x310c);
+    f.put(0x1310, &[0xff, 0xe0, 0xc3]);
+    // No range check: mov eax,[esp+4]; mov edx,[eax*4+0x10003200]; jmp edx.
+    f.put(0x1200, &[0x8b, 0x44, 0x24, 0x04, 0x8b, 0x14, 0x85]);
+    f.ptr(0x1207, 0x3200);
+    f.put(0x120b, &[0xff, 0xe2]);
+    for (slot, target) in [
+        (0x3100, 0x1400),
+        (0x3104, 0x1420),
+        (0x3108, 0x1440),
+        (0x310c, 0x1460),
+        (0x3110, 0x1480),
+        (0x3114, 0x14a0),
+        (0x3200, 0x14c0),
+        (0x3204, 0x14e0),
+    ] {
+        f.ptr(slot, target);
+    }
+    f.branch(0x1400, 0xe8, 0x1600);
+    f.put(0x1405, &[0xc3]);
+    for at in [
+        0x1420, 0x1440, 0x1460, 0x1480, 0x14a0, 0x14c0, 0x14e0, 0x1600,
+    ] {
+        f.put(at, &[0xc3]);
+    }
+    let out = f.run(&[0x1000]);
+    for at in [0x1400, 0x1420, 0x1440, 0x1460, 0x1480] {
+        assert_eq!(
+            reason(&out, at),
+            Some(Reason::Data),
+            "{at:#x}: {:?}",
+            out.candidates
+        );
+    }
+    let found = accepted(&out);
+    assert!(found.contains(&0x1600), "{found:x?}");
+    for at in [0x14a0, 0x14c0, 0x14e0] {
+        assert_ne!(reason(&out, at), Some(Reason::Data), "{at:#x}");
+    }
+}
+
+/// X86-NOCF-D2a: within a round, a table's targets are what its first read
+/// in that round took. A register switch with a proven bound of two reads a
+/// three-slot table first; a `jmp [idx*4+T]` over the same table, walked
+/// after it in the same round (ascending walk order), follows the same two.
+/// Its third slot is still `Data`, from the pre-read of the `FF 24` form.
+#[test]
+fn x86_nocf_a_table_a_bounded_switch_read_first_keeps_its_bound() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.branch(0x1005, 0xe8, 0x1300);
+    f.put(0x100a, &[0xc3]);
+    // mov eax,[esp+4]; cmp eax,1; ja 0x1112; mov eax,[eax*4+0x10003100];
+    // jmp eax; ret.
+    f.put(
+        0x1100,
+        &[
+            0x8b, 0x44, 0x24, 0x04, 0x83, 0xf8, 0x01, 0x77, 0x09, 0x8b, 0x04, 0x85,
+        ],
+    );
+    f.ptr(0x110c, 0x3100);
+    f.put(0x1110, &[0xff, 0xe0, 0xc3]);
+    // jmp [eax*4+0x10003100].
+    f.put(0x1300, &[0xff, 0x24, 0x85]);
+    f.ptr(0x1303, 0x3100);
+    for (slot, target) in [(0x3100, 0x1400), (0x3104, 0x1420), (0x3108, 0x1440)] {
+        f.ptr(slot, target);
+    }
+    f.branch(0x1440, 0xe8, 0x1600);
+    f.put(0x1445, &[0xc3]);
+    for at in [0x1400, 0x1420, 0x1600] {
+        f.put(at, &[0xc3]);
+    }
+    let out = f.run(&[0x1000]);
+    for at in [0x1400, 0x1420, 0x1440] {
+        assert_eq!(
+            reason(&out, at),
+            Some(Reason::Data),
+            "{at:#x}: {:?}",
+            out.candidates
+        );
+    }
+    let found = accepted(&out);
+    assert!(!found.contains(&0x1600), "{found:x?}");
+}
+
+/// X86-NOCF-D2a (review finding): a table's first read sets its targets for
+/// one round only, as the revision clears its table cache at each round.
+/// The register switch at 0x1100 (bound two) reads the three-slot table in
+/// one round; the `jmp [idx*4+T]` at 0x1300 over the same table is a
+/// callee of its first case, so it is walked in a later round, reads the
+/// table afresh and follows all three slots: the callee of the third case
+/// is found.
+#[test]
+fn x86_nocf_a_bounded_first_read_caps_its_table_for_one_round() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.put(0x1005, &[0xc3]);
+    // mov eax,[esp+4]; cmp eax,1; ja 0x1112; mov eax,[eax*4+0x10003100];
+    // jmp eax; ret.
+    f.put(
+        0x1100,
+        &[
+            0x8b, 0x44, 0x24, 0x04, 0x83, 0xf8, 0x01, 0x77, 0x09, 0x8b, 0x04, 0x85,
+        ],
+    );
+    f.ptr(0x110c, 0x3100);
+    f.put(0x1110, &[0xff, 0xe0, 0xc3]);
+    // jmp [eax*4+0x10003100].
+    f.put(0x1300, &[0xff, 0x24, 0x85]);
+    f.ptr(0x1303, 0x3100);
+    for (slot, target) in [(0x3100, 0x1400), (0x3104, 0x1420), (0x3108, 0x1440)] {
+        f.ptr(slot, target);
+    }
+    f.branch(0x1400, 0xe8, 0x1300);
+    f.put(0x1405, &[0xc3]);
+    f.branch(0x1440, 0xe8, 0x1600);
+    f.put(0x1445, &[0xc3]);
+    for at in [0x1420, 0x1600] {
+        f.put(at, &[0xc3]);
+    }
+    let out = f.run(&[0x1000]);
+    for at in [0x1400, 0x1420, 0x1440] {
+        assert_eq!(
+            reason(&out, at),
+            Some(Reason::Data),
+            "{at:#x}: {:?}",
+            out.candidates
+        );
+    }
+    let found = accepted(&out);
+    assert!(found.contains(&0x1300), "{found:x?}");
+    assert!(found.contains(&0x1600), "{found:x?}");
 }

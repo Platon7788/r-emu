@@ -136,7 +136,10 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
     assert_eq!(held(Held::Nodes), e.nodes.len() as u64 * NODE_BYTES);
     assert_eq!(
         held(Held::Dispatch),
-        e.table_slot_reads * SLOT_BYTES + e.jumps.len() as u64 * JUMP_BYTES + e.eh_bytes
+        e.table_slot_reads * SLOT_BYTES
+            + e.jumps.len() as u64 * JUMP_BYTES
+            + e.round_caps.len() as u64 * CAP_BYTES
+            + e.eh_bytes
     );
     assert_eq!(
         held(Held::Relocations),
@@ -459,6 +462,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             jumps: self.jumps.clone(),
             stretch: None,
             tables_seen: self.tables_seen.clone(),
+            round_caps: self.round_caps.clone(),
             table_slot_reads: self.table_slot_reads,
             iat: self.iat.clone(),
             scope: self.scope.clone(),

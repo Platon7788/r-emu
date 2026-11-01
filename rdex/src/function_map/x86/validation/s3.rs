@@ -68,9 +68,7 @@ impl Shadow {
             .find(|v| v.name == "nocf-abdl")
             .expect("the decision laboratory's nocf-abdl");
         // X86-NOCF-D2: the whole of `nocf-abdl`, rule (a) (register-form
-        // tables with a proven bound) included, which the library does not
-        // follow yet. Kept on deliberately: a fixture with a provable
-        // register table is a shadow mismatch, the red signal for that port.
+        // tables with a proven bound, ported by X86-NOCF-D2a) included.
         variant.bytes = Some(budget.left);
         variant.cxx_scope_start = scope;
         variant.reverse = reverse;
