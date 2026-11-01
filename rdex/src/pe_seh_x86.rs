@@ -154,6 +154,85 @@ pub(crate) fn eh4(
     out
 }
 
+/// X86-NOCF-D2 rule (c) (`x86_recall_nocf.rs`, `nocf_eh3_records`): the
+/// header-less scope table clang-cl emits (EH3): twelve-byte records
+/// `{enclosing level, filter, handler}` from the table's first byte. The
+/// first record's level is -1, each later one -1 or an earlier record; the
+/// handler and a non-zero filter are relocated pointers to code, in a
+/// non-writable section. Only handlers are returned: clang-cl outlines a
+/// filter as a function of its own. As in [`eh4`], every record tried takes
+/// one visit of the image-wide allowance, the failing one included. The
+/// read's `refused`, `failure` and `executable` are filled as [`eh4`] fills
+/// them, for a diagnostic; discovery reads `targets`, `records` and `cut`.
+pub(crate) fn eh3_handlers(
+    image: &PeImage,
+    reloc: &impl RelocationSites,
+    table: u32,
+    visits: &mut u64,
+    checkpoint: &Checkpoint<'_>,
+) -> ScopeRead {
+    let mut out = ScopeRead::default();
+    let Some(section) = image
+        .sections()
+        .iter()
+        .find(|s| s.rva <= table && table < s.end_rva() && s.characteristics & 0x8000_0000 == 0)
+    else {
+        out.refused = true;
+        out.failure = Some("table is outside a non-writable section");
+        return out;
+    };
+    out.executable = Some(section.characteristics & 0x2000_0000 != 0);
+    let mut stride = checkpoint.stride(cancel::PER_READ);
+    for n in 0..MAX_X86_SCOPE_RECORDS {
+        if stride.tick() || *visits >= MAX_SCOPE_RECORDS_PER_IMAGE {
+            out.cut = true;
+            break;
+        }
+        *visits += 1;
+        let parsed = (|| -> Result<u32, &'static str> {
+            let at = table.checked_add(n * 12).ok_or("record address overflow")?;
+            if at.checked_add(12).is_none_or(|end| end > section.end_rva()) {
+                return Err("record exceeds section");
+            }
+            image
+                .image()
+                .read_array::<12>(at as usize)
+                .ok_or("unreadable record")?;
+            let level = word(image, at).ok_or("unreadable enclosing level")?;
+            if (n == 0 && level != u32::MAX) || (level != u32::MAX && level >= n) {
+                return Err("enclosing level is not an earlier record or -1");
+            }
+            let handler = pointer(image, at + 8)
+                .filter(|&r| image.is_code_rva(r))
+                .ok_or("handler does not name code")?;
+            if !reloc.contains(&(at + 8)) {
+                return Err("handler field has no HIGHLOW relocation");
+            }
+            if word(image, at + 4).ok_or("unreadable filter")? != 0 {
+                pointer(image, at + 4)
+                    .filter(|&r| image.is_code_rva(r))
+                    .ok_or("filter does not name code")?;
+                if !reloc.contains(&(at + 4)) {
+                    return Err("filter field has no HIGHLOW relocation");
+                }
+            }
+            Ok(handler)
+        })();
+        match parsed {
+            Ok(handler) => {
+                out.targets.push(handler);
+                out.records += 1;
+            }
+            Err(failure) => {
+                out.failure = Some(failure);
+                break;
+            }
+        }
+    }
+    out.refused = out.records == 0 && !out.cut;
+    out
+}
+
 fn array(
     image: &PeImage,
     reloc: &impl RelocationSites,

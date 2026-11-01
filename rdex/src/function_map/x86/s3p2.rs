@@ -230,7 +230,7 @@ fn invalid_tail_target_does_not_invent_a_remembered_stop() {
     let image = f.image(true);
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     variant.cxx_scan_skip = Some(0x3000);
     let expected = oracle::run(&image, &seeds(&image, roots), variant, &mut || false).unwrap();
@@ -302,7 +302,7 @@ fn generated_tail_boundary_loss_reaches() {
         let image = f.image(true);
         let mut variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "h9-pre")
+            .find(|v| v.name == "nocf-abdl")
             .unwrap();
         variant.cxx_scan_skip = Some(0x3000);
         let expected =
@@ -423,7 +423,7 @@ fn late_slot_decisions_equal_the_instrumented_and_frozen_s3_oracles() {
     let image = f.image(true);
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     variant.cxx_scan_skip = Some(0x3000);
     let r = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -499,7 +499,7 @@ fn m5_case(f: &Fixture, action: u32) -> (bool, Option<Reason>) {
     let image = f.image(true);
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     variant.cxx_scan_skip = Some(0x3000);
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -632,8 +632,12 @@ fn m5_withholding_cf_seeds_retains_guard_membership() {
     );
 }
 
+/// X86-NOCF-D2 rule (c) restates F5: before it the EH3 handler was a
+/// relocated false start; since the revision `x86_recall_nocf.rs` an EH3
+/// table named by an FS:[0]-registering immediate is read, and its handler
+/// is a scope funclet of that table, as an EH4 handler is.
 #[test]
-fn f5_eh3_finally_handler_is_a_relocated_false_start() {
+fn f5_eh3_finally_handler_is_a_scope_funclet() {
     let mut f = Fixture::new();
     // EH3 scope entry: enclosing level, filter (zero for finally), handler.
     f.push(0x1000, 0x3000);
@@ -643,11 +647,11 @@ fn f5_eh3_finally_handler_is_a_relocated_false_start() {
     f.ptr(0x3008, 0x1400);
     f.put(0x1400, &[0xc3]);
     let out = f.run(&[0x1000]);
-    assert!(
-        out.accepted
-            .contains(&(0x1400, Evidence::RelocatedPointer { site: 0x3008 }))
+    assert!(!accepted(&out).contains(&0x1400), "{:?}", out.accepted);
+    assert_eq!(
+        reason(&out, 0x1400),
+        Some(Reason::ScopeFunclet { owner: 0x3000 })
     );
-    assert!(reason(&out, 0x1400).is_none());
 }
 
 /// The `x86_discovery` fuzz seeds, every byte generated here (design §6.4,
@@ -872,7 +876,7 @@ fn m9h_late_owner_continues_through_a_known_pointer_label() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     let actual = f.run(&[0x1000]);
@@ -977,7 +981,7 @@ fn generated_owner_accepted_after_its_lost_boundary_is_replayed() {
         let image = f.image(true);
         let mut variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "h9-pre")
+            .find(|v| v.name == "nocf-abdl")
             .unwrap();
         variant.cxx_scan_skip = Some(0x3000);
         let expected =
@@ -1103,7 +1107,7 @@ fn generated_prefixed_short_jump_stop_is_replayed() {
         let image = f.image(true);
         let mut variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "h9-pre")
+            .find(|v| v.name == "nocf-abdl")
             .unwrap();
         variant.cxx_scan_skip = Some(0x3000);
         let expected =

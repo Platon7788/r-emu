@@ -596,8 +596,8 @@ const SLOT_BYTES: u64 = hash_unit(std::mem::size_of::<(u32, Option<u32>)>())
     + vec_unit(8);
 /// A scope anchor: its `(table, instruction)` row in a doubling `Vec`, and
 /// its table in the scan's referenced list, a doubling `Vec<u32>` (C1c part
-/// 3).
-const SCOPE_ANCHOR_BYTES: u64 = vec_unit(8) + vec_unit(4);
+/// 3), and in the scan's EH3 list, another (X86-NOCF-D2).
+const SCOPE_ANCHOR_BYTES: u64 = vec_unit(8) + 2 * vec_unit(4);
 /// One more element of a std B-tree of `key`- and `value`-byte elements:
 /// a whole node for its first, a fifth of one after (C1c part 3).
 const fn tree_element(first: bool, key: usize, value: usize) -> u64 {
@@ -775,10 +775,11 @@ const NODE_BYTES: u64 = NODE_KEPT + NODE_GROWTH + phase_bytes(&NODE_PHASES);
 /// One path on a walk's stack: where it resumes; whether it is tail-owned,
 /// weak (after a call), after a call, and strong at its entry; and
 /// (X86-FINALLY) whether it was reached from an anchored SEH scope funclet,
-/// on which a five-byte jump is not a tail call. The last flag is never part
-/// of the visit state, as in the laboratory revision. X86-FINISH: the five
-/// flags share one byte, so an entry is 8 bytes, as it was before the
-/// funclet flag (the address and five `bool`s as a tuple are 12).
+/// on which a five-byte jump is not a tail call; and (X86-NOCF-D2 rule (b))
+/// whether it was reached from an anchored C++ funclet. The last two flags
+/// are never part of the visit state, as in the laboratory revisions.
+/// X86-FINISH: the flags share one byte, so an entry is 8 bytes, as it was
+/// before the funclet flag (the address and five `bool`s as a tuple are 12).
 #[derive(Clone, Copy)]
 struct PendingPath {
     at: u32,
@@ -791,7 +792,16 @@ impl PendingPath {
     const AFTER_CALL: u8 = 4;
     const STRONG: u8 = 8;
     const FUNCLET: u8 = 16;
-    fn new(at: u32, tail: bool, weak: bool, after_call: bool, strong: bool, funclet: bool) -> Self {
+    const CXX: u8 = 32;
+    fn new(
+        at: u32,
+        tail: bool,
+        weak: bool,
+        after_call: bool,
+        strong: bool,
+        funclet: bool,
+        cxx: bool,
+    ) -> Self {
         let flag = |on: bool, bit: u8| if on { bit } else { 0 };
         Self {
             at,
@@ -799,11 +809,12 @@ impl PendingPath {
                 | flag(weak, Self::WEAK)
                 | flag(after_call, Self::AFTER_CALL)
                 | flag(strong, Self::STRONG)
-                | flag(funclet, Self::FUNCLET),
+                | flag(funclet, Self::FUNCLET)
+                | flag(cxx, Self::CXX),
         }
     }
-    /// (address, tail, weak, after-call, strong, funclet).
-    fn parts(self) -> (u32, bool, bool, bool, bool, bool) {
+    /// (address, tail, weak, after-call, strong, SEH funclet, C++ funclet).
+    fn parts(self) -> (u32, bool, bool, bool, bool, bool, bool) {
         let on = |bit: u8| self.flags & bit != 0;
         (
             self.at,
@@ -812,6 +823,7 @@ impl PendingPath {
             on(Self::AFTER_CALL),
             on(Self::STRONG),
             on(Self::FUNCLET),
+            on(Self::CXX),
         )
     }
 }
@@ -2695,6 +2707,9 @@ impl<'a> Engine<'a, '_, '_> {
     }
     fn facts(&mut self) {
         let mut referenced = Vec::new();
+        // X86-NOCF-D2 rule (c): the referenced tables whose referencing
+        // instruction reaches an FS:[0] access, read for EH3 records below.
+        let mut eh3 = Vec::new();
         // The sites in ascending order straight from the bitset: no copy.
         let mut from = Some(0);
         while let Some(site) = from.and_then(|from| {
@@ -2742,6 +2757,11 @@ impl<'a> Engine<'a, '_, '_> {
                         return;
                     }
                     referenced.push(table);
+                    // X86-NOCF-D2 rule (c), as the laboratory asks it: from
+                    // the referencing instruction, charged and memoised.
+                    if self.touches_fs(at) {
+                        eh3.push(table);
+                    }
                     break;
                 }
             }
@@ -2787,6 +2807,55 @@ impl<'a> Engine<'a, '_, '_> {
                     return;
                 }
                 // C1c part 3: a new target within the ceiling.
+                if !self.eh4.contains_key(&target)
+                    && !self.hold_eh(tree_element(self.eh4.is_empty(), 4, 4))
+                {
+                    return;
+                }
+                self.eh4.entry(target).or_insert(table);
+                self.forget_tail_roots();
+            }
+        }
+        // X86-NOCF-D2 rule (c) (`x86_recall_nocf.rs`, `nocf_eh3_records`):
+        // after every referenced table, each one an FS:[0]-registering
+        // instruction names is read again as a header-less EH3 table. Its
+        // handlers are scope funclets as EH4's are; its filters are not
+        // (clang-cl outlines a filter as a function). The read is not kept
+        // in the scope cache, as the laboratory keeps none: that cache's keys
+        // are what the anchored route reads as EH4 answers.
+        eh3.sort_unstable();
+        eh3.dedup();
+        for table in eh3 {
+            if self.stride.tick() {
+                return;
+            }
+            // Admitted before it is read, as an EH4 read is: at most one
+            // target per record, in a doubling list at its last growth.
+            let bound = crate::limits::MAX_X86_SCOPE_RECORDS as usize;
+            if !self.hold_eh_while(growing_block(bound, 4)) {
+                return;
+            }
+            let before = self.scope_visits;
+            let read = seh::eh3_handlers(
+                self.image,
+                &self.reloc,
+                table,
+                &mut self.scope_visits,
+                self.checkpoint,
+            );
+            self.scope_cut |= read.cut;
+            self.peak_scope_table = self.peak_scope_table.max(read.records);
+            self.scan_scope[1] += self.scope_visits - before;
+            let valid = u64::from(read.records);
+            *self.scan_spending.entry("eh3_valid_records").or_default() += valid;
+            *self
+                .scan_spending
+                .entry("eh3_failed_record_reads")
+                .or_default() += self.scope_visits - before - valid;
+            for target in read.targets {
+                if self.stride.tick() {
+                    return;
+                }
                 if !self.eh4.contains_key(&target)
                     && !self.hold_eh(tree_element(self.eh4.is_empty(), 4, 4))
                 {
@@ -3430,7 +3499,9 @@ impl<'a> Engine<'a, '_, '_> {
         geometry.clear();
         let mut r9 = R9Events::default();
         if walk_room(&self.work, &mut pending, geometry.capacity(), 1, r9.bytes()) {
-            pending.push(PendingPath::new(start, false, false, false, true, false));
+            pending.push(PendingPath::new(
+                start, false, false, false, true, false, false,
+            ));
         } else {
             body.cut = true;
         }
@@ -3440,7 +3511,8 @@ impl<'a> Engine<'a, '_, '_> {
         let mut expected_visited = BTreeMap::<u32, u16>::new();
         let mut local = 0u64;
         while let Some(path) = pending.pop() {
-            let (mut at, mut tail, mut weak, mut after_call, mut strong, funclet) = path.parts();
+            let (mut at, mut tail, mut weak, mut after_call, mut strong, funclet, from_cxx) =
+                path.parts();
             let mut segment = self.proposals.len();
             loop {
                 if self.stride.tick() {
@@ -3673,8 +3745,11 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     // X86-FINALLY: an SEH funclet (EH4 filter, handler or
                     // `__finally`) owns what its five-byte jumps reach; a C++
-                    // funclet does not.
-                    pending.push(PendingPath::new(target, false, false, false, false, !cxx));
+                    // funclet does not. X86-NOCF-D2: a C++ funclet's paths
+                    // carry that they came from one (rule (b)).
+                    pending.push(PendingPath::new(
+                        target, false, false, false, false, !cxx, cxx,
+                    ));
                     #[cfg(test)]
                     #[cfg(rdex_x86_lab)]
                     {
@@ -3694,6 +3769,58 @@ impl<'a> Engine<'a, '_, '_> {
                         self.profile.walk_work[4] += 1;
                     }
                     let site = at + offsets.immediate_offset() as u32;
+                    // X86-NOCF-D2 rule (b) (`x86_recall_nocf.rs`,
+                    // `nocf_cont`): on a path an anchored C++ funclet reached,
+                    // `mov eax,imm32; ret` returns the continuation of a
+                    // catch, which is code of the parent function. It
+                    // proposes nothing; the walk goes on there, owned. The
+                    // look-ahead decode is charged as the laboratory's is.
+                    let continuation = from_cxx
+                        && i.mnemonic() == Mnemonic::Mov
+                        && i.op0_kind() == OpKind::Register
+                        && i.op0_register() == Register::EAX
+                        && self
+                            .instruction(next)
+                            .is_some_and(|(r, _)| r.flow_control() == FlowControl::Return);
+                    if continuation
+                        && self.reloc.contains(&site)
+                        && let Some(target) =
+                            pointer(self.image, site).filter(|&t| self.image.is_code_rva(t))
+                    {
+                        if !walk_room(&self.work, &mut pending, geometry.capacity(), 1, r9.bytes())
+                        {
+                            body.cut = true;
+                            break;
+                        }
+                        pending.push(PendingPath::new(
+                            target, false, false, false, false, false, false,
+                        ));
+                    } else if self.reloc.contains(&site)
+                        && let Some(target) = pointer(self.image, site)
+                        && !self.propose_owned(
+                            start_id,
+                            target,
+                            site,
+                            OwnedSource::CodeImmediate,
+                            false,
+                        )
+                    {
+                        body.cut = true;
+                        break;
+                    }
+                }
+                // X86-NOCF-D2 rule (l) (`x86_recall_nocf.rs`, `nocf_lea`):
+                // `lea r32,[disp32]` with a relocated displacement and no
+                // base or index names an address as `mov r32,imm32` does, so
+                // it is proposed as a code immediate through the same
+                // refusals. clang-cl `/Od` takes callback addresses this way.
+                if collect_immediates
+                    && i.mnemonic() == Mnemonic::Lea
+                    && i.memory_base() == Register::None
+                    && i.memory_index() == Register::None
+                    && offsets.displacement_size() == 4
+                {
+                    let site = at + offsets.displacement_offset() as u32;
                     if self.reloc.contains(&site)
                         && let Some(target) = pointer(self.image, site)
                         && !self.propose_owned(
@@ -3755,7 +3882,7 @@ impl<'a> Engine<'a, '_, '_> {
                                 break;
                             }
                             pending.push(PendingPath::new(
-                                target, tail, weak, after_call, false, funclet,
+                                target, tail, weak, after_call, false, funclet, from_cxx,
                             ));
                         }
                         strong = false;
@@ -3805,7 +3932,7 @@ impl<'a> Engine<'a, '_, '_> {
                             break;
                         }
                         pending.push(PendingPath::new(
-                            target, tail, weak, after_call, false, funclet,
+                            target, tail, weak, after_call, false, funclet, from_cxx,
                         ));
                         break;
                     }
@@ -3867,7 +3994,7 @@ impl<'a> Engine<'a, '_, '_> {
                                     geometry_capacity,
                                 ) {
                                     pending.push(PendingPath::new(
-                                        target, false, weak, after_call, false, funclet,
+                                        target, false, weak, after_call, false, funclet, from_cxx,
                                     ));
                                 } else {
                                     r9_cut = true;
@@ -5881,7 +6008,8 @@ impl Engine<'_, '_, '_> {
     clippy::single_element_loop,
     clippy::useless_vec,
     clippy::type_complexity,
-    reason = "The test-only decision oracle (the frozen file, or its X86-FINALLY revision) includes unused reporting fields and historical fixture style; its source remains unchanged"
+    clippy::question_mark,
+    reason = "The test-only decision oracle (the frozen file, or a later revision of it) includes unused reporting fields and historical fixture style; its source remains unchanged"
 )]
 mod oracle {
     include!(concat!(env!("OUT_DIR"), "/x86_shadow_oracle.rs"));

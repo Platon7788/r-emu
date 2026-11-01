@@ -825,15 +825,26 @@ fn flags(target: Target, source: &Path) -> Vec<String> {
                 ],
                 _ => Vec::new(),
             };
+            // X86-NOCF-D2: clang-cl hands a compile-side `/guard:cf-` to
+            // `lld-link`, which refuses it, and with `/guard:cf` on the
+            // compile line it asks `lld-link` for the table whatever the
+            // `/link` switches say (measured, LLVM 22.1.8). So on clang-cl
+            // a requested `/guard:cf-` drops `/guard:cf` from the standard
+            // set instead of following it.
+            let clang_unguarded = matches!(
+                target.toolchain,
+                Toolchain::ClangClX64 | Toolchain::ClangClX86
+            ) && target.extra_compile_flags.contains(&"/guard:cf-");
             flags.extend([
                 "/nologo".to_string(),
                 "/LD".to_string(),
                 "/Zi".to_string(),
                 "/GS".to_string(),
-                "/guard:cf".to_string(),
-                "/MD".to_string(),
-                "/W4".to_string(),
             ]);
+            if !clang_unguarded {
+                flags.push("/guard:cf".to_string());
+            }
+            flags.extend(["/MD".to_string(), "/W4".to_string()]);
             if is_cxx {
                 flags.push("/EHsc".to_string());
             }
@@ -848,7 +859,13 @@ fn flags(target: Target, source: &Path) -> Vec<String> {
                 }
                 .to_string(),
             );
-            flags.extend(target.extra_compile_flags.iter().map(|f| f.to_string()));
+            flags.extend(
+                target
+                    .extra_compile_flags
+                    .iter()
+                    .filter(|f| !(clang_unguarded && **f == "/guard:cf-"))
+                    .map(|f| f.to_string()),
+            );
             flags
         }
         Toolchain::ClangGnuX64 => {

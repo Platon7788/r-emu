@@ -281,14 +281,20 @@ const X86_COVERAGE_RATCHETS: &[(&str, usize)] = &[
 /// floors (774, 1501, 367, 3321, 931, 722) and caps (72, 39, 24, 8, 493,
 /// 16) described the superseded tier.
 ///
-/// measured: 2026-10-30 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle the_x86_map -- --nocapture (X86-FINALLY-PORT)
+/// **Re-blessed by X86-NOCF-D2 (2026-11-01):** the revision
+/// `x86_recall_nocf.rs` (`nocf-abdl`) refuses 2 more non-functions on ntdll
+/// and 14 more on ucrtbase, every one `NotInGuardTable` (1,375 to 1,377 and
+/// 988 to 1,002); no start and no true candidate moves on any image, and the
+/// library equals the revision on all six (funcpeval `--mode nocf`).
+///
+/// measured: 2026-11-01 by the X86-NOCF-D2 strict workspace suite (the gate's test step); first 2026-10-30 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle the_x86_map -- --nocapture (X86-FINALLY-PORT)
 #[allow(dead_code)]
 const X86_CANDIDATE_RATCHETS: &[(&str, usize, usize)] = &[
-    ("ntdll.dll", 2, 1554),
+    ("ntdll.dll", 2, 1556),
     ("kernelbase.dll", 37, 3948),
     ("kernel32.dll", 38, 281),
     ("combase.dll", 86, 4835),
-    ("ucrtbase.dll", 5, 1564),
+    ("ucrtbase.dll", 5, 1578),
     ("user32.dll", 11, 561),
 ];
 

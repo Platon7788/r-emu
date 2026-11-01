@@ -284,7 +284,7 @@ fn s3_oracle_accepts_a_relocated_pointer_root() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -302,7 +302,7 @@ fn s3_oracle_accepts_a_relocated_code_immediate() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -428,7 +428,7 @@ fn s3_oracle_forwards_a_call_through_a_jump_thunk() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -1724,6 +1724,14 @@ fn lab(image: &PeImage, roots: &[u32], bytes: Option<u64>, scope: u64) -> oracle
     variant.fin_exec_anchor = true;
     variant.fin_exec_scan = true;
     variant.fin_funclet_tail = true;
+    // X86-NOCF-D2: and the nocf-abdl rules the library runs, in every
+    // domain (in this one the code-immediate rules (b) and (l) have no
+    // source to act on, as in the laboratory). Rule (a)'s walk half is not
+    // gated by `s2_scope` in the laboratory: its port sets
+    // `nocf_reg_bounded` here too.
+    variant.nocf_eh3 = true;
+    variant.nocf_cont = true;
+    variant.nocf_lea = true;
     variant.bytes = bytes;
     variant.cxx_scope_start = scope;
     oracle::run(image, &seeds(image, roots), variant, &mut || false).unwrap()
@@ -2393,7 +2401,7 @@ fn a_kept_eh4_key_answers_the_cxx_route_as_the_laboratory_does() {
     );
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     variant.cxx_scope_start = 0;
     let decision = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -2753,7 +2761,12 @@ fn auxiliary_charge_stages_are_observed_not_redecoded_by_the_runner() {
     f.put(0x100a, &[0xc3]);
     f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
     let out = compare_lab(&f, &[0x1000], None, 0);
-    assert!(out.usage.auxiliary_bytes["following"] >= 5);
+    // X86-NOCF-D2 rule (c): the scan's FS:[0] probe from the `push` decodes
+    // the call first (charged to `touches_fs`), so the anchored route's
+    // read of it is a visit with no new charge, as in the laboratory.
+    assert!(out.usage.auxiliary_visits["following"] >= 1);
+    assert_eq!(out.usage.auxiliary_bytes["following"], 0);
+    assert!(out.usage.auxiliary_bytes["touches_fs"] >= 10);
 }
 #[test]
 fn shared_per_walk_byte_ceiling_has_the_lab_cut_point() {
@@ -5505,7 +5518,7 @@ fn s3_a_tail_owned_non_call_root_is_contained() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -5580,7 +5593,7 @@ fn s3_a_dispatch_table_refuses_its_label_before_any_round_accepts_it() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     let lab = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     let flips: Vec<_> = lab
@@ -5616,7 +5629,7 @@ fn s3_a_later_dispatch_the_pre_read_misses_withdraws_an_already_reached_root() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     let lab = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     let last = lab
@@ -5869,7 +5882,7 @@ fn s3_a_non_code_cf_entry_still_restricts_pointer_roots() {
     assert_eq!(cf.len(), 1);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     let frozen = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -5916,7 +5929,7 @@ fn s3_review_r9_invalidates_immediates_and_their_forwarded_destinations() {
         let image = f.image(true);
         let variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "h9-pre")
+            .find(|v| v.name == "nocf-abdl")
             .unwrap();
         let expected =
             oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -5954,7 +5967,7 @@ fn x86_h9_a_guard_refused_forwarded_root_at_a_table_slot_is_data() {
     let image = s3_guard_image(&mut f);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(expected.refused.get(&0x1500), Some(&oracle::Reason::Data));
@@ -5981,7 +5994,7 @@ fn s3_review_guard_refusal_tracks_a_demoted_owner() {
     let image = s3_guard_image(&mut f);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -6111,7 +6124,7 @@ fn s3_review_late_branch_boundary_preserves_an_earlier_immediate() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "h9-pre")
+        .find(|v| v.name == "nocf-abdl")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert!(expected.accepted.contains_key(&0x1300));
@@ -6542,6 +6555,58 @@ fn the_h9_decision_revision_is_byte_identical() {
         digest, "96902ec7d0272f28a77e3385cd67e2a51e2106eed05c03cd7cfc059b7d603022",
         "x86_recall_h9.rs moved"
     );
+}
+
+/// X86-NOCF-D2: the decision oracle since X86-NOCF-D2 is the revision
+/// `x86_recall_nocf.rs` (`nocf-abdl`), the library's shadow and every
+/// comparison here, frozen from this task on as `x86_recall_h9.rs` is:
+/// SHA-256 of its text with CRLF read as LF.
+#[test]
+fn the_nocf_decision_revision_is_byte_identical() {
+    use sha2::{Digest, Sha256};
+    let text = include_str!("../../../examples/funcpeval/x86_recall_nocf.rs").replace("\r\n", "\n");
+    let digest: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        digest, "9aa3f9858e577c86c916a51b1cdb988aca8a02234f6701df7b9ce1e112030ec3",
+        "x86_recall_nocf.rs moved"
+    );
+}
+
+/// X86-NOCF-D2 rule (l) (`x86_recall_nocf.rs`, `nocf_lea`): `lea r32,[disp32]`
+/// whose displacement is a relocation site, with no base and no index,
+/// names its target as `mov r32,imm32` does: a code immediate, proposed by
+/// the walk's owner through the same refusals. A displacement that is not
+/// relocated, or one with a base register, names nothing. The shadow holds
+/// every round to the revision.
+#[test]
+fn x86_nocf_lea_of_a_relocated_absolute_address_is_a_code_immediate() {
+    let mut f = Fixture::new();
+    // lea eax,[0x10001200] (8D 05 disp32), relocated.
+    f.put(0x1000, &[0x8d, 0x05]);
+    f.ptr(0x1002, 0x1200);
+    // lea ecx,[0x10001300] (8D 0D disp32), not relocated.
+    f.put(0x1006, &[0x8d, 0x0d]);
+    f.put(0x1008, &(0x1000_1300u32).to_le_bytes());
+    // lea edx,[esi+0x10001400] (8D 96 disp32), relocated but with a base.
+    f.put(0x100c, &[0x8d, 0x96]);
+    f.ptr(0x100e, 0x1400);
+    f.put(0x1012, &[0xc3]);
+    for at in [0x1200, 0x1300, 0x1400] {
+        f.put(at, &[0xc3]);
+    }
+    let out = f.run(&[0x1000]);
+    assert!(
+        out.accepted
+            .contains(&(0x1200, Evidence::CodeImmediate { site: 0x1002 })),
+        "{:?} {:?}",
+        out.accepted,
+        out.candidates
+    );
+    assert!(!accepted(&out).contains(&0x1300));
+    assert!(!accepted(&out).contains(&0x1400));
 }
 
 /// X86-H9 (`x86_recall_h9.rs`, `h9-pre`): a dispatch table is read before

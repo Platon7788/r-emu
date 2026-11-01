@@ -1,6 +1,6 @@
 //! S2 library/oracle comparison. The frozen laboratory is run on a map
 //! containing only the pre-discovery seeds; it never calls library discovery.
-use super::{Sample, Truth, x86_recall, x86_recall_fin, x86_recall_h9};
+use super::{Sample, Truth, x86_recall, x86_recall_fin, x86_recall_h9, x86_recall_nocf};
 use rdex::function_map::{
     Candidate, CandidateReason, Evidence, Function, FunctionMap, X86DiscoveryTrace,
 };
@@ -56,8 +56,10 @@ pub(super) enum Mode {
     S2,
     S3,
     Fin,
-    /// X86-H9: `h9-pre`, the decision oracle since X86-H9.
+    /// X86-H9: `h9-pre`, the decision oracle from X86-H9 to X86-NOCF-D2.
     H9,
+    /// X86-NOCF-D2: `nocf-abdl`, the decision oracle since X86-NOCF-D2.
+    Nocf,
 }
 
 impl Mode {
@@ -67,6 +69,7 @@ impl Mode {
             Mode::S3 => "R-inh-sb-ehu",
             Mode::Fin => "fin-tail",
             Mode::H9 => "h9-pre",
+            Mode::Nocf => "nocf-abdl",
         }
     }
     fn s3_like(self) -> bool {
@@ -187,8 +190,49 @@ fn h9_reason(reason: &x86_recall_h9::Reason) -> x86_recall::Reason {
     }
 }
 
+fn nocf_source(source: &x86_recall_nocf::Source) -> x86_recall::Source {
+    use x86_recall::Source as S;
+    use x86_recall_nocf::Source as F;
+    match source {
+        F::DirectCall => S::DirectCall,
+        F::RelocatedPointer => S::RelocatedPointer,
+        F::CodeImmediate => S::CodeImmediate,
+        F::JumpThunkTarget => S::JumpThunkTarget,
+    }
+}
+
+fn nocf_reason(reason: &x86_recall_nocf::Reason) -> x86_recall::Reason {
+    use x86_recall::Reason as R;
+    use x86_recall_nocf::Reason as F;
+    match *reason {
+        F::InsideBody(at) => R::InsideBody(at),
+        F::ScopeFunclet(at) => R::ScopeFunclet(at),
+        F::JumpThunkTarget(at) => R::JumpThunkTarget(at),
+        F::ImportThunk(at) => R::ImportThunk(at),
+        F::Overlap(at) => R::Overlap(at),
+        F::BodyInconsistent(at) => R::BodyInconsistent(at),
+        F::NotJudged => R::NotJudged,
+        F::NotInGuardTable => R::NotInGuardTable,
+        F::NoRelocations => R::NoRelocations,
+        F::MachineNotI386 => R::MachineNotI386,
+        F::ProposerDemoted(at) => R::ProposerDemoted(at),
+        F::Data => R::Data,
+    }
+}
+
 /// The laboratory `mode` names, run on `seeds`.
 fn run_lab(image: &PeImage, seeds: &FunctionMap, mode: Mode) -> anyhow::Result<Decisions> {
+    if mode == Mode::Nocf {
+        let variant = x86_recall_nocf::variants()
+            .into_iter()
+            .find(|v| v.name == mode.variant())
+            .expect("nocf revision variant");
+        return Ok(decisions!(
+            x86_recall_nocf::run(image, seeds, variant, &mut || false)?,
+            nocf_source,
+            nocf_reason
+        ));
+    }
     if mode == Mode::H9 {
         let variant = x86_recall_h9::variants()
             .into_iter()
@@ -294,6 +338,15 @@ fn oracle_observation(
     oracle: &Decisions,
     mode: Mode,
 ) -> anyhow::Result<OracleObservation> {
+    if mode == Mode::Nocf {
+        return Ok(observe!(
+            x86_nocf_evidence_oracle,
+            image,
+            seeds,
+            oracle,
+            mode.variant()
+        ));
+    }
     if mode == Mode::H9 {
         return Ok(observe!(
             x86_h9_evidence_oracle,
@@ -715,6 +768,7 @@ mod tests {
             (Mode::S3, "R-inh-sb-ehu"),
             (Mode::Fin, "fin-tail"),
             (Mode::H9, "h9-pre"),
+            (Mode::Nocf, "nocf-abdl"),
         ] {
             assert_eq!(mode.variant(), name);
         }
@@ -734,7 +788,16 @@ mod tests {
                 .any(|v| v.name == Mode::H9.variant())
         );
         assert!(
-            !Mode::S2.s3_like() && Mode::S3.s3_like() && Mode::Fin.s3_like() && Mode::H9.s3_like()
+            x86_recall_nocf::variants()
+                .iter()
+                .any(|v| v.name == Mode::Nocf.variant())
+        );
+        assert!(
+            !Mode::S2.s3_like()
+                && Mode::S3.s3_like()
+                && Mode::Fin.s3_like()
+                && Mode::H9.s3_like()
+                && Mode::Nocf.s3_like()
         );
     }
     /// The revision's refusals convert variant for variant into the frozen
@@ -766,6 +829,37 @@ mod tests {
             S::JumpThunkTarget,
         ] {
             assert_eq!(format!("{:?}", fin_source(&s)), format!("{s:?}"));
+        }
+    }
+    /// X86-NOCF-D2: the nocf revision's refusals and sources convert by name
+    /// too.
+    #[test]
+    fn the_nocf_revision_reasons_and_sources_convert_by_name() {
+        use x86_recall_nocf::{Reason as F, Source as S};
+        for (nocf, frozen) in [
+            (F::InsideBody(1), "InsideBody(1)"),
+            (F::ScopeFunclet(2), "ScopeFunclet(2)"),
+            (F::JumpThunkTarget(3), "JumpThunkTarget(3)"),
+            (F::ImportThunk(4), "ImportThunk(4)"),
+            (F::Overlap(5), "Overlap(5)"),
+            (F::BodyInconsistent(6), "BodyInconsistent(6)"),
+            (F::NotJudged, "NotJudged"),
+            (F::NotInGuardTable, "NotInGuardTable"),
+            (F::NoRelocations, "NoRelocations"),
+            (F::MachineNotI386, "MachineNotI386"),
+            (F::ProposerDemoted(7), "ProposerDemoted(7)"),
+            (F::Data, "Data"),
+        ] {
+            assert_eq!(format!("{:?}", nocf_reason(&nocf)), frozen);
+            assert_eq!(format!("{nocf:?}"), frozen);
+        }
+        for s in [
+            S::DirectCall,
+            S::RelocatedPointer,
+            S::CodeImmediate,
+            S::JumpThunkTarget,
+        ] {
+            assert_eq!(format!("{:?}", nocf_source(&s)), format!("{s:?}"));
         }
     }
     #[test]

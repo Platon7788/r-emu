@@ -68,6 +68,19 @@ fn generate_oracles(manifest: &std::path::Path, out: &std::path::Path) {
         } else {
             decision
         };
+        // X86-NOCF-D2: the revision `x86_recall_nocf.rs` (its `nocf-abdl`)
+        // is the decision oracle when present; `x86_recall_h9.rs` stays the
+        // `--mode h9` reference. Its instrumented copy serves `--mode nocf`
+        // and the library's shadow.
+        let nocf = lab_dir.join("x86_recall_nocf.rs");
+        let decision = if nocf.exists() {
+            let nocf = instrumented(&nocf);
+            std::fs::write(out.join("x86_nocf_evidence_oracle.rs"), &nocf)
+                .expect("write instrumented nocf revision");
+            nocf
+        } else {
+            decision
+        };
         // The shared library oracle also owns the historical frozen tests.
         // Example adapters suppress those tests because they already include
         // the original oracle in the same crate.

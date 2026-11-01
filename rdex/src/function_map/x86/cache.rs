@@ -114,6 +114,8 @@ pub(super) struct Parts {
 const NEAR: usize = 11;
 const MEMORY: usize = 12;
 const FS_ZERO: usize = 13;
+/// X86-NOCF-D2 rule (l): the instruction is `lea`.
+const LEA: usize = 14;
 impl Facts {
     pub fn invalid() -> Self {
         Self {
@@ -148,6 +150,7 @@ impl Facts {
             near.is_some(),
             memory.is_some(),
             i.segment_prefix() == Register::FS && i.memory_displacement64() == 0,
+            i.mnemonic() == Mnemonic::Lea,
         ]
         .into_iter()
         .enumerate()
@@ -192,6 +195,7 @@ impl Facts {
             near.is_some(),
             memory.is_some(),
             false,
+            p.mnemonic == Mnemonic::Lea,
         ]
         .into_iter()
         .enumerate()
@@ -270,6 +274,8 @@ impl Facts {
             Mnemonic::Mov
         } else if self.flag(5) {
             Mnemonic::Hlt
+        } else if self.flag(LEA) {
+            Mnemonic::Lea
         } else {
             Mnemonic::INVALID
         }

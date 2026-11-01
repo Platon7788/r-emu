@@ -563,7 +563,10 @@ pub enum Evidence {
         /// The RVA of the pointer.
         site: u32,
     },
-    /// A relocated immediate in a walked push or move instruction names this start.
+    /// A relocated immediate in a walked push or move instruction names this
+    /// start; on x86 since X86-NOCF-D2 also the relocated absolute
+    /// displacement of a walked `lea r32,[disp32]` (no base, no index), whose
+    /// `site` is then the displacement field.
     CodeImmediate {
         /// The RVA of the immediate field.
         site: u32,

@@ -107,10 +107,14 @@ const fn one_byte(op: u8, reg: Option<u8>) -> Option<Shape> {
         0x89 => named(shape(true, 0, E, true), Mnemonic::Mov),
         0x8a => named(shape(true, 0, G, false), Mnemonic::Mov),
         0x8b => named(shape(true, 0, G, true), Mnemonic::Mov),
-        0x8d => Shape {
-            memory_only: true,
-            ..shape(true, 0, G, true)
-        },
+        // X86-NOCF-D2 rule (l): named, so the walk can tell `lea`.
+        0x8d => named(
+            Shape {
+                memory_only: true,
+                ..shape(true, 0, G, true)
+            },
+            Mnemonic::Lea,
+        ),
         0x8f if matches!(reg, Some(0)) => shape(true, 0, E, true),
         0x90 => shape(false, 0, Other, true),
         0x98 | 0x99 => shape(false, 0, Other, true),
@@ -411,7 +415,7 @@ mod tests {
             assert!(
                 !matches!(
                     i.mnemonic(),
-                    Mnemonic::Jmp | Mnemonic::Push | Mnemonic::Mov | Mnemonic::Hlt
+                    Mnemonic::Jmp | Mnemonic::Push | Mnemonic::Mov | Mnemonic::Hlt | Mnemonic::Lea
                 ),
                 "unnamed mnemonic {at}"
             );
@@ -461,7 +465,7 @@ mod tests {
             Call, ConditionalBranch, IndirectBranch, IndirectCall, Next, Return,
             UnconditionalBranch,
         };
-        use Mnemonic::{Call as CALL, INVALID as UNNAMED, Jmp, Mov, Push};
+        use Mnemonic::{Call as CALL, INVALID as UNNAMED, Jmp, Lea, Mov, Push};
         let ip = 0x40_1000u64;
         type Golden = (
             u8,
@@ -526,7 +530,7 @@ mod tests {
             (&[0x8b, 0x04, 0x24], Some((3, Next, None, (0, 0), (0, 0), true, Mov))),
             (&[0x8b, 0x05, 0, 0x20, 0x40, 0], Some((6, Next, None, (2, 4), (0, 0), true, Mov))),
             // LEA is memory-only; a prefix is left to iced.
-            (&[0x8d, 0x00], Some((2, Next, None, (0, 0), (0, 0), true, UNNAMED))),
+            (&[0x8d, 0x00], Some((2, Next, None, (0, 0), (0, 0), true, Lea))),
             (&[0x8d, 0xc0], None),
             (&[0x66, 0x90], None),
         ];
