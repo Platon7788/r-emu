@@ -429,6 +429,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             probes: Probes::default(),
             walk_pending: Vec::new(),
             walk_geometry: Vec::new(),
+            walk_r9: R9Events::default(),
             root_count: self.root_count,
             #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             validation_residue: self.validation_residue,

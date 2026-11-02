@@ -6551,6 +6551,62 @@ fn r9_branch_only_journal_charges_only_target_addresses() {
     assert!(events.bytes() <= exact_block(128, std::mem::size_of::<u32>()));
 }
 
+/// X86-NOCF-PERF: a journal reused from an earlier, longer walk charges
+/// every push exactly as a journal made for this walk does (the same
+/// `bytes()`, the same counted walk bytes and the same peak after each
+/// push), and keeps at most its retained entries between walks.
+#[test]
+fn a_reused_r9_journal_charges_as_a_fresh_one() {
+    fn replay(events: &mut R9Events) -> Vec<(u64, u64, u64)> {
+        let work = Work::new();
+        let mut seen = Vec::new();
+        for n in 0..700u32 {
+            let event = if n % 7 == 3 {
+                R9Event::Violation {
+                    at: n,
+                    begin: 0,
+                    end: 0,
+                }
+            } else {
+                R9Event::Target(n)
+            };
+            assert!(events.push(event, &work, 16, 32));
+            seen.push((
+                events.bytes(),
+                work.held[Held::Walk as usize].get(),
+                work.held_peak.get(),
+            ));
+        }
+        seen
+    }
+    let mut fresh = R9Events::default();
+    let expected = replay(&mut fresh);
+    let mut reused = R9Events::default();
+    let work = Work::new();
+    for n in 0..5000u32 {
+        assert!(reused.push(R9Event::Target(n), &work, 0, 0));
+        if n < 600 {
+            assert!(reused.push(
+                R9Event::Violation {
+                    at: n,
+                    begin: 0,
+                    end: 0
+                },
+                &work,
+                0,
+                0
+            ));
+        }
+    }
+    reused.end();
+    assert!(reused.targets.capacity() <= R9_TARGETS_RETAINED);
+    assert!(reused.violations.capacity() <= R9_VIOLATIONS_RETAINED);
+    assert!(reused.targets.capacity() > 0, "the test reuses a kept list");
+    assert_eq!(reused.bytes(), 0, "nothing is charged between walks");
+    reused.begin();
+    assert_eq!(replay(&mut reused), expected);
+}
+
 #[test]
 fn s3_source_cut_before_first_judgement_keeps_unpublished_evidence_empty() {
     let mut f = Fixture::new();

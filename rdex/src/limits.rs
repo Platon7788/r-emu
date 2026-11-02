@@ -1661,7 +1661,7 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 
 /// What x86 discovery holds without counting it, because it does not grow
 /// with the input (task X86-RECALL C1c part 3, C1d, C1e2): 4 MiB, the sum
-/// of what can be live at once, about 2.37 MiB, and a stated slack:
+/// of what can be live at once, about 2.39 MiB, and a stated slack:
 /// - the export address table used to validate the IAT read: at most
 ///   65,536 entries of 4 B, and its read buffer beside it while it is
 ///   converted (the buffer's own last growth, 128 KiB beside 256 KiB, is
@@ -1677,6 +1677,10 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 ///   doubling: 1 MiB;
 /// - the walk stack kept between walks: 32 KiB; hash tables under 32
 ///   buckets and vectors under their first growth: under 64 KiB;
+/// - the R9 journal's two lists, reused from walk to walk and charged by
+///   the room a list made for the walk would have (X86-NOCF-PERF): what
+///   they hold beyond that room, at most 1,024 targets of 4 B and 256
+///   violation rows of 24 B, 10 KiB and two blocks' slack;
 /// - the block slack (rounding and header) of a node's lists, which the
 ///   node weight counts by element (C1d): at most 64 lists live at once,
 ///   4,160 bytes each: 260 KiB;

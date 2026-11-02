@@ -282,32 +282,56 @@ enum R9Event {
     Target(u32),
     Violation { at: u32, begin: usize, end: usize },
 }
+/// One walk's journal. X86-NOCF-PERF: its two lists are the engine's,
+/// reused from walk to walk (`walk_r9`) rather than allocated by each walk,
+/// and each is charged by `room`, the capacity a list made empty for this
+/// walk would have (doubling from empty, at least 4, `grown`): exactly what
+/// the per-walk lists were charged. What a list holds beyond that room,
+/// between walks or during one, is at most its `R9_*_RETAINED` entries, in
+/// the constant term.
 #[derive(Default)]
 struct R9Events {
     targets: Vec<u32>,
     violations: Vec<(u32, usize, usize)>,
+    /// This walk's charged capacities of `targets` and `violations`.
+    room: [usize; 2],
 }
+/// Entries the reused R9 lists keep between walks (X86-NOCF-PERF): 4 KiB
+/// of targets and 6 KiB of violations; a longer walk's excess is freed when
+/// it finishes.
+const R9_TARGETS_RETAINED: usize = 1024;
+const R9_VIOLATIONS_RETAINED: usize = 256;
+const R9_RETAINED_BYTES: u64 = (R9_TARGETS_RETAINED * std::mem::size_of::<u32>()
+    + R9_VIOLATIONS_RETAINED * std::mem::size_of::<(u32, usize, usize)>())
+    as u64
+    + 2 * LARGE_BLOCK_SLACK;
 impl R9Events {
+    /// Empty for a new walk: no event, nothing charged.
+    fn begin(&mut self) {
+        self.targets.clear();
+        self.violations.clear();
+        self.room = [0; 2];
+    }
+    /// After a walk: what is kept, at most the `R9_*_RETAINED` entries.
+    fn end(&mut self) {
+        self.begin();
+        self.targets.shrink_to(R9_TARGETS_RETAINED);
+        self.violations.shrink_to(R9_VIOLATIONS_RETAINED);
+    }
     fn bytes(&self) -> u64 {
-        exact_block(self.targets.capacity(), std::mem::size_of::<u32>())
-            + exact_block(
-                self.violations.capacity(),
-                std::mem::size_of::<(u32, usize, usize)>(),
-            )
+        exact_block(self.room[0], std::mem::size_of::<u32>())
+            + exact_block(self.room[1], std::mem::size_of::<(u32, usize, usize)>())
     }
     fn push(&mut self, event: R9Event, work: &Work, pending: usize, geometry: usize) -> bool {
-        let (len, old, unit) = match event {
-            R9Event::Target(_) => (
-                self.targets.len(),
-                self.targets.capacity(),
-                std::mem::size_of::<u32>(),
-            ),
+        let (list, len, unit) = match event {
+            R9Event::Target(_) => (0, self.targets.len(), std::mem::size_of::<u32>()),
             R9Event::Violation { .. } => (
+                1,
                 self.violations.len(),
-                self.violations.capacity(),
                 std::mem::size_of::<(u32, usize, usize)>(),
             ),
         };
+        let old = self.room[list];
         if len == old {
             let capacity = grown(len, old);
             let bytes = walk_bytes(pending, geometry) + self.bytes() - exact_block(old, unit)
@@ -315,10 +339,12 @@ impl R9Events {
             if !work.grow(Held::Walk, bytes + exact_block(old, unit), bytes) {
                 return false;
             }
+            // A list kept from an earlier walk may hold the room already.
             match event {
                 R9Event::Target(_) => self.targets.reserve_exact(capacity - len),
                 R9Event::Violation { .. } => self.violations.reserve_exact(capacity - len),
             }
+            self.room[list] = capacity;
         }
         match event {
             R9Event::Target(at) => self.targets.push(at),
@@ -848,18 +874,21 @@ fn proposal_bytes(capacity: usize, proposals: usize) -> u64 {
 /// Room on the walk stack for `n` more entries (C1 part 2): a stack without
 /// it doubles, or grows to fit them, only when the ceiling admits what it
 /// and the geometry buffer, of `geometry` rows' capacity, would then hold.
+/// The walk's R9 journal is counted only when the stack grows
+/// (X86-NOCF-PERF: asked at every instruction, the room is almost always
+/// there, and the journal's block sizes are then never needed).
 fn walk_room(
     work: &Work,
     pending: &mut Vec<PendingPath>,
     geometry: usize,
     n: usize,
-    r9_bytes: u64,
+    r9: &R9Events,
 ) -> bool {
     if pending.capacity() - pending.len() >= n {
         return true;
     }
     let capacity = (pending.capacity() * 2).max(pending.len() + n).max(16);
-    let bytes = walk_bytes(capacity, geometry) + r9_bytes;
+    let bytes = walk_bytes(capacity, geometry) + r9.bytes();
     let old = pending.capacity() * std::mem::size_of::<PendingPath>();
     if !work.grow(Held::Walk, bytes + old as u64, bytes) {
         return false;
@@ -875,6 +904,7 @@ fn walk_room(
 // the chain arena's slack, the walk stack kept, the small tables, and (C1d
 // part 2) the block slack of a node's lists, which its weight counts by
 // element: at most 64 lists live at once (45 kept, the rest a phase's).
+// X86-NOCF-PERF: and the R9 journal's lists kept between walks.
 const _: () = assert!(
     crate::limits::X86_UNCOUNTED_BYTES
         >= (512 << 10)
@@ -888,6 +918,7 @@ const _: () = assert!(
             + (32 << 10)
             + (64 << 10)
             + 64 * LARGE_BLOCK_SLACK
+            + R9_RETAINED_BYTES
 );
 
 /// The capacity a full vector of `len` grows to: double, at least 4.
@@ -2024,6 +2055,10 @@ struct Engine<'a, 'c, 'p> {
     walk_pending: Vec<PendingPath>,
     /// Reused dense instruction geometry; duplicate path flags merge at publication.
     walk_geometry: Vec<(u32, u8)>,
+    /// Reused R9 journal lists (X86-NOCF-PERF): beyond the room a walk
+    /// charges, between walks or during one, each holds at most its
+    /// `R9_*_RETAINED` entries, uncharged (the constant term).
+    walk_r9: R9Events,
     /// Independently proved seed rows, retained before proposal admission.
     root_count: usize,
     #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
@@ -2290,14 +2325,49 @@ impl<'a> Engine<'a, '_, '_> {
     /// (review M1, C1 finding 2): `None`, with a local named cut, when a new
     /// entry or page at an unbacked RVA would exceed it. An entry already
     /// held is always answered.
+    #[inline]
     fn entry_id(&mut self, at: u32) -> Option<usize> {
+        // X86-NOCF-PERF: the hint page's entry, inline; anything else (the
+        // previous page, the index, a new entry and its admission) is the
+        // out-of-line `try_id`, which would answer this case the same way.
+        if let Some(id) = self.decoded.hinted_id(at) {
+            return Some(id);
+        }
+        self.entry_id_slow(at)
+    }
+    #[inline(never)]
+    fn entry_id_slow(&mut self, at: u32) -> Option<usize> {
         let work = &self.work;
         self.decoded
             .try_id(at, |new_page, bytes| work.admit_entry(at, new_page, bytes))
     }
     /// The memo/budget gate and the shared charge of one instruction whose
     /// work unit was already taken; `id` is the decode entry of `at`.
+    #[inline]
     fn charged(&mut self, id: usize, at: u32) -> Option<(Facts, Offsets)> {
+        // X86-NOCF-PERF: an entry decoded and memoised in this round is
+        // answered inline, as below: no allowance test, no charge, the same
+        // facts (and, in the validation build, the same shadow check).
+        if let Some(facts) = self.decoded.memo_known(id) {
+            #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
+            if self.validation_enabled {
+                let raw = decode(self.image, at);
+                assert_eq!(
+                    facts.len(),
+                    raw.map_or(0, |(i, _)| i.len()),
+                    "shadow raw decode length {at:#x}"
+                );
+                let expected = raw.map_or_else(Facts::invalid, |(i, o)| {
+                    Facts::from_raw(i, o, self.image.base())
+                });
+                assert_eq!(facts, expected, "cached decode facts {at:#x}");
+            }
+            return facts.result();
+        }
+        self.charged_slow(id, at)
+    }
+    #[inline(never)]
+    fn charged_slow(&mut self, id: usize, at: u32) -> Option<(Facts, Offsets)> {
         let memo = self.decoded.memo(id);
         if !memo && self.budget.left < 15 {
             self.decode_cut = true;
@@ -3672,8 +3742,10 @@ impl<'a> Engine<'a, '_, '_> {
         pending.clear();
         let mut geometry = std::mem::take(&mut self.walk_geometry);
         geometry.clear();
-        let mut r9 = R9Events::default();
-        if walk_room(&self.work, &mut pending, geometry.capacity(), 1, r9.bytes()) {
+        // X86-NOCF-PERF: the journal's lists are reused from walk to walk.
+        let mut r9 = std::mem::take(&mut self.walk_r9);
+        r9.begin();
+        if walk_room(&self.work, &mut pending, geometry.capacity(), 1, &r9) {
             pending.push(PendingPath::new(
                 start, false, false, false, true, false, false,
             ));
@@ -3872,7 +3944,7 @@ impl<'a> Engine<'a, '_, '_> {
                     &mut pending,
                     geometry.capacity(),
                     funclets.len(),
-                    r9.bytes(),
+                    &r9,
                 ) {
                     body.cut = true;
                     break;
@@ -3962,8 +4034,7 @@ impl<'a> Engine<'a, '_, '_> {
                         && let Some(target) =
                             pointer(self.image, site).filter(|&t| self.image.is_code_rva(t))
                     {
-                        if !walk_room(&self.work, &mut pending, geometry.capacity(), 1, r9.bytes())
-                        {
+                        if !walk_room(&self.work, &mut pending, geometry.capacity(), 1, &r9) {
                             body.cut = true;
                             break;
                         }
@@ -4046,13 +4117,7 @@ impl<'a> Engine<'a, '_, '_> {
                                 body.cut = true;
                                 break;
                             }
-                            if !walk_room(
-                                &self.work,
-                                &mut pending,
-                                geometry.capacity(),
-                                1,
-                                r9.bytes(),
-                            ) {
+                            if !walk_room(&self.work, &mut pending, geometry.capacity(), 1, &r9) {
                                 body.cut = true;
                                 break;
                             }
@@ -4101,8 +4166,7 @@ impl<'a> Engine<'a, '_, '_> {
                             // body its function owns.
                             tail = !s3p2_probe!("m3") && !funclet;
                         }
-                        if !walk_room(&self.work, &mut pending, geometry.capacity(), 1, r9.bytes())
-                        {
+                        if !walk_room(&self.work, &mut pending, geometry.capacity(), 1, &r9) {
                             body.cut = true;
                             break;
                         }
@@ -4168,13 +4232,8 @@ impl<'a> Engine<'a, '_, '_> {
                             } else {
                                 jump.bound as usize
                             };
-                            if !walk_room(
-                                &self.work,
-                                &mut pending,
-                                geometry.capacity(),
-                                most,
-                                r9.bytes(),
-                            ) {
+                            if !walk_room(&self.work, &mut pending, geometry.capacity(), most, &r9)
+                            {
                                 body.cut = true;
                                 break;
                             }
@@ -4235,7 +4294,8 @@ impl<'a> Engine<'a, '_, '_> {
         );
         self.release_tail_memo();
         self.profile.walk_r9 += elapsed(clock);
-        drop(r9);
+        r9.end();
+        self.walk_r9 = r9;
         self.work.hold(
             Held::Walk,
             walk_bytes(pending.capacity(), geometry.capacity()),
@@ -5141,6 +5201,7 @@ fn discover_with_metadata(
         probes: Probes::default(),
         walk_pending: Vec::new(),
         walk_geometry: Vec::new(),
+        walk_r9: R9Events::default(),
         root_count: known.len(),
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         validation_residue: 0,

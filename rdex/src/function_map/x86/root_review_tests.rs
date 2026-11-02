@@ -46,6 +46,7 @@ pub(in crate::function_map::x86) fn engine<'a, 'c, 'p>(
         probes: Probes::default(),
         walk_pending: Vec::new(),
         walk_geometry: Vec::new(),
+        walk_r9: R9Events::default(),
         root_count: 0,
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         validation_residue: 0,

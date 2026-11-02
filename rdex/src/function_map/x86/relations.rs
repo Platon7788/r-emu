@@ -342,6 +342,49 @@ fn merge_in_place(runs: &mut Vec<(u32, u32)>) {
     }
     runs.truncate(kept);
 }
+/// `merge_in_place` of `runs`, whose first `first.len()` rows are a copy of
+/// `first` (X86-NOCF-PERF): when `first` and the rows after it are each
+/// ascending, one merge replaces the sort. Equal rows are equal tuples, so
+/// the merged rows are the sorted rows, and the join is the same loop; any
+/// other input takes `merge_in_place` itself.
+fn merge_after_sorted(runs: &mut Vec<(u32, u32)>, first: &[(u32, u32)]) {
+    let split = first.len();
+    if runs.len() < split
+        || runs[..split] != *first
+        || !first.is_sorted()
+        || !runs[split..].is_sorted()
+    {
+        merge_in_place(runs);
+        return;
+    }
+    // The first run is read from its copy `first`, the second in place.
+    // Writes go up from the start: the write index `i + (j - split)` never
+    // passes the second run's next unread row `j`, and once the first run
+    // is spent the second's remaining rows are already where they belong.
+    let (mut i, mut j) = (0, split);
+    while i < split {
+        let k = i + (j - split);
+        if j < runs.len() && runs[j] < first[i] {
+            runs[k] = runs[j];
+            j += 1;
+        } else {
+            runs[k] = first[i];
+            i += 1;
+        }
+    }
+    debug_assert!(runs.is_sorted());
+    let mut kept = 0;
+    for i in 0..runs.len() {
+        let (lo, hi) = runs[i];
+        if kept != 0 && lo <= runs[kept - 1].1 {
+            runs[kept - 1].1 = runs[kept - 1].1.max(hi);
+        } else {
+            runs[kept] = (lo, hi);
+            kept += 1;
+        }
+    }
+    runs.truncate(kept);
+}
 impl<'c, 'p> Relations<'c, 'p> {
     #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     pub(super) fn component_diagnostic(&mut self, live: &BTreeSet<u32>) -> serde_json::Value {
@@ -673,7 +716,7 @@ impl<'c, 'p> Relations<'c, 'p> {
             }
             let strong = self.starts.close(strong_start);
             debug_assert_eq!(strong, self.lens.close(strong_start));
-            merge_in_place(&mut spans);
+            merge_after_sorted(&mut spans, &inside);
             // Each span is counted before its copy is made (C1b part 2), all
             // of an owner's in one charge (C1c part 1), its range copy in the
             // pool (C1c lever 3).
@@ -943,7 +986,7 @@ impl<'c, 'p> Relations<'c, 'p> {
                     spans.push((at + 1, at.saturating_add(u32::from(len))));
                 }
             }
-            merge_in_place(&mut spans);
+            merge_after_sorted(&mut spans, &inside);
             let n = spans.len();
             let mark = if self.refreshed.contains(&owner) {
                 0
@@ -1726,6 +1769,57 @@ pub(super) fn select_counted<G: Graph>(
 #[cfg(rdex_x86_lab)]
 mod tests {
     use super::*;
+    /// X86-NOCF-PERF: the merge of an owner's inside runs with its strong
+    /// instruction spans gives exactly `merge_in_place`'s rows, on runs that
+    /// overlap, touch, nest and repeat, and on inputs the fast path refuses
+    /// (a second run out of order, a prefix that is not `first`).
+    #[test]
+    fn merge_after_sorted_is_merge_in_place() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n)) as u32
+        };
+        let mut fast_paths = 0;
+        for case in 0..4000 {
+            let mut inside = Vec::new();
+            let mut at = next(8);
+            for _ in 0..next(12) {
+                let lo = at + next(6);
+                let hi = lo + 1 + next(9);
+                inside.push((lo, hi));
+                at = hi + next(3);
+            }
+            merge_in_place(&mut inside);
+            let mut runs = inside.clone();
+            let mut at = next(16);
+            // Strong starts strictly ascend, as a body's do.
+            for _ in 0..next(24) {
+                at += 1 + next(4);
+                runs.push((at + 1, at + 1 + next(15)));
+            }
+            match case % 10 {
+                8 if runs.len() > inside.len() + 1 => {
+                    let last = runs.len() - 1;
+                    runs.swap(inside.len(), last);
+                }
+                9 if !inside.is_empty() => runs[0].1 += 1,
+                _ => {}
+            }
+            // The cases the merge itself answers (the others fall back).
+            let split = inside.len();
+            if runs[..split] == *inside && runs[split..].is_sorted() && runs.len() > split {
+                fast_paths += 1;
+            }
+            let mut expected = runs.clone();
+            merge_in_place(&mut expected);
+            merge_after_sorted(&mut runs, &inside);
+            assert_eq!(runs, expected, "case {case}: inside {inside:?}");
+        }
+        assert!(fast_paths > 2500, "{fast_paths} cases took the merge");
+    }
     /// An accepted call target whose body is one strong instruction.
     fn owner(start: u32, len: u8) -> (Node, Body) {
         let mut body = Body::default();

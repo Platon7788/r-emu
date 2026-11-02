@@ -67,7 +67,8 @@ use rdex::pe_imports::PeImport;
 /// states it (`X86_UNCOUNTED_BYTES`): the bounded export address read,
 /// the count-only import walk's string page,
 /// the targets of one FuncInfo handed to a walk step,
-/// the chain arena's slack, the walk stack kept between walks, hash tables
+/// the chain arena's slack, the walk stack kept between walks, the R9
+/// journal's reused lists beyond their charged room, hash tables
 /// under 32 buckets and vectors under their first growth.
 const UNCOUNTED: u64 = 4 << 20;
 

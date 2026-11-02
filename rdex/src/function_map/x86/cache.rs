@@ -498,6 +498,34 @@ mod tests {
             assert_eq!(decoded.known(id).map(|f| f.near), Some(id as u32));
         }
     }
+    /// X86-NOCF-PERF: the inline hint answer is `try_id`'s whenever it
+    /// answers, over lookups that move between pages, return to the
+    /// previous page and make entries; `try_id` then asks no admission.
+    #[test]
+    fn the_hinted_entry_is_the_try_id_entry() {
+        let mut decoded = Decoded::default();
+        let mut answered = 0;
+        // Three passes over one sequence: the first makes the entries, the
+        // later ones find them, through the hint or the slow path.
+        for n in 0..60_000u32 {
+            let m = n % 20_000;
+            let at = match m % 5 {
+                0 => m * 7,
+                1 => m * 7 + 1,
+                2 => 0x40_0000 + (m % 1000) * 3,
+                3 => m * 7 - (m % 3),
+                _ => 0x40_0000 + (m % 997) * 3,
+            };
+            if let Some(id) = decoded.hinted_id(at) {
+                answered += 1;
+                let made = decoded.try_id(at, |_, _| panic!("an existing entry asks nothing"));
+                assert_eq!(made, Some(id), "{at:#x}");
+            } else {
+                assert!(decoded.try_id(at, |_, _| true).is_some());
+            }
+        }
+        assert!(answered > 5_000, "{answered}");
+    }
     /// L2r: strong-start marks answer a window across a page edge, report
     /// a mark's first setting once, and clear together.
     #[test]
@@ -1226,6 +1254,17 @@ impl Decoded {
     ) -> Option<usize> {
         self.slot_within(at, admit)
     }
+    /// The entry of `at` when the hint page is `at`'s page and holds one
+    /// (X86-NOCF-PERF): exactly `try_id`'s first answer, with no other
+    /// state read or changed; `None` sends the caller to `try_id`.
+    #[inline]
+    pub fn hinted_id(&self, at: u32) -> Option<usize> {
+        let page = self.pages.get(self.hint)?;
+        if page.page != at >> 8 {
+            return None;
+        }
+        page.id(at & 255)
+    }
     fn slot_within(
         &mut self,
         at: u32,
@@ -1319,6 +1358,13 @@ impl Decoded {
         // `BLOCK - 1` ids unused per page: far below 2^32.
         let block = u32::try_from(first).expect("instruction/candidate bounded cache");
         Some(self.pages[self.hint].insert(slot, block))
+    }
+    /// The cached facts of entry `id` when it is decoded and memoised in
+    /// this round (X86-NOCF-PERF): `memo(id)` and `known(id)` in one read.
+    #[inline]
+    pub fn memo_known(&self, id: usize) -> Option<Facts> {
+        let facts = self.entry(id).facts;
+        (u16::from(facts.memo) == self.round && facts.len != u8::MAX).then_some(facts)
     }
     /// The cached facts of entry `id`, once decoded.
     #[inline]
