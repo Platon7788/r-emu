@@ -1,14 +1,17 @@
 //! Full discovery recomputed by the decision laboratory (X86-FINALLY: the
 //! revision `x86_recall_fin.rs`, variant `fin-tail`; since X86-H9 the
 //! revision `x86_recall_h9.rs`, variant `h9-pre`; since X86-NOCF-D2 the
-//! revision `x86_recall_nocf.rs`, variant `nocf-abdl`), never by the
+//! revision `x86_recall_nocf.rs`, variant `nocf-abdl`; since X86-SHADOW-K the
+//! revision `x86_recall_nocfk.rs`, variant `nocf-k`), never by the
 //! production proposal, support, memo or containment implementation.
-//! X86-TABLE-ORDER: the library gives every table read the reading
-//! dispatch's own cap, as the revision nocf-k does; nocf-abdl keeps the
-//! first reader's cap in a round. The two differ only when dispatches with
-//! different caps share one table in one round, the fixture
-//! `x86_table_order_a_shared_table_takes_each_readers_own_cap_in_both_orders`,
-//! which runs without this shadow.
+//! X86-SHADOW-K: since X86-TABLE-ORDER the library gives every table read
+//! the reading dispatch's own cap, which nocf-abdl does not (it keeps the
+//! first reader's cap in a round), so the two differed when dispatches with
+//! different caps share one table in one round. nocf-k is nocf-abdl with its
+//! table cache keyed by (table, cap), the library's rule, so the shadow now
+//! runs on that shape too, the fixture
+//! `x86_table_order_a_shared_table_takes_each_readers_own_cap_in_both_orders`
+//! in both queue orders.
 use super::*;
 use crate::function_map::x86::oracle;
 use crate::function_map::{
@@ -71,10 +74,11 @@ impl Shadow {
         };
         let mut variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "nocf-abdl")
-            .expect("the decision laboratory's nocf-abdl");
+            .find(|v| v.name == "nocf-k")
+            .expect("the decision laboratory's nocf-k");
         // X86-NOCF-D2: the whole of `nocf-abdl`, rule (a) (register-form
-        // tables with a proven bound, ported by X86-NOCF-D2a) included.
+        // tables with a proven bound, ported by X86-NOCF-D2a) included;
+        // X86-SHADOW-K: as `nocf-k`, each table read under its reader's cap.
         variant.bytes = Some(budget.left);
         variant.cxx_scope_start = scope;
         variant.reverse = reverse;

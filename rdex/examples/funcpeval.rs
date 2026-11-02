@@ -72,8 +72,10 @@
 //! a laboratory, address by address: S2's `S2-eh` by default, the frozen
 //! `R-inh-sb-ehu` with `--mode s3`, and the X86-FINALLY revision's
 //! `fin-tail` with `--mode fin`, the X86-H9 revision's `h9-pre` with
-//! `--mode h9`, and the X86-NOCF-D2 revision's `nocf-abdl`, the decision
-//! oracle since X86-NOCF-D2, with `--mode nocf`.
+//! `--mode h9`, the X86-NOCF-D2 revision's `nocf-abdl`, the decision
+//! oracle from X86-NOCF-D2 to X86-SHADOW-K, with `--mode nocf`, and the
+//! X86-SHADOW-K revision's `nocf-k`, the decision oracle since, with
+//! `--mode nocfk`.
 //!
 //! This is an off-line measurement like `cargo xtask coverage`, **not** a gate
 //! step: it needs a corpus that is not in this repository and never will be.
@@ -118,6 +120,12 @@ mod x86_h9_evidence_oracle {
 mod x86_nocf_evidence_oracle {
     include!(concat!(env!("OUT_DIR"), "/x86_nocf_evidence_oracle.rs"));
 }
+// X86-SHADOW-K: the nocfk revision's instrumented copy, for `--mode nocfk`.
+#[cfg(rdex_x86_validation)]
+#[allow(dead_code, clippy::type_complexity, clippy::question_mark)]
+mod x86_nocfk_evidence_oracle {
+    include!(concat!(env!("OUT_DIR"), "/x86_nocfk_evidence_oracle.rs"));
+}
 // X86-RECALL S3-L: the frozen laboratory plus an instrumentation patch, kept in
 // the frozen file's layout (rustfmt would move the patch's markers), and
 // its adapter.
@@ -158,6 +166,18 @@ mod x86_recall_h9;
 )]
 #[path = "funcpeval/x86_recall_nocf.rs"]
 mod x86_recall_nocf;
+// X86-SHADOW-K: the laboratory revision whose table cache is keyed by
+// (table, cap) (a new file beside `x86_recall_nocf.rs`); the decision oracle
+// since.
+#[rustfmt::skip]
+#[allow(
+    dead_code,
+    clippy::type_complexity,
+    clippy::question_mark,
+    reason = "the revision keeps the frozen file's unused reporting fields and its fin: tuples, and is frozen as measured"
+)]
+#[path = "funcpeval/x86_recall_nocfk.rs"]
+mod x86_recall_nocfk;
 #[path = "funcpeval/lab_fin.rs"]
 mod lab_fin;
 
@@ -887,7 +907,7 @@ fn samples_of(dataset: &Path) -> Vec<Sample> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>] [--x86-recall-diagnostic] [--x86-library-equality <new.jsonl> [--mode s3|fin|h9|nocf] | --library-jsonl <new.jsonl>] [--without-x86-discovery] [--x86-recall-s3 <new.jsonl> [--x86-s3-only <label>]]"
+        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>] [--x86-recall-diagnostic] [--x86-library-equality <new.jsonl> [--mode s3|fin|h9|nocf|nocfk] | --library-jsonl <new.jsonl>] [--without-x86-discovery] [--x86-recall-s3 <new.jsonl> [--x86-s3-only <label>]]"
     );
     eprintln!();
     eprintln!("Each <dir> is searched for datasets shaped");
@@ -933,6 +953,7 @@ fn main() {
                     "fin" => library_compare::Mode::Fin,
                     "h9" => library_compare::Mode::H9,
                     "nocf" => library_compare::Mode::Nocf,
+                    "nocfk" => library_compare::Mode::Nocfk,
                     _ => usage(),
                 };
             }

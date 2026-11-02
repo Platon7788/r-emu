@@ -284,7 +284,7 @@ fn s3_oracle_accepts_a_relocated_pointer_root() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -302,7 +302,7 @@ fn s3_oracle_accepts_a_relocated_code_immediate() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -428,7 +428,7 @@ fn s3_oracle_forwards_a_call_through_a_jump_thunk() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let result = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -1732,6 +1732,8 @@ fn lab(image: &PeImage, roots: &[u32], bytes: Option<u64>, scope: u64) -> oracle
     variant.nocf_cont = true;
     variant.nocf_lea = true;
     variant.nocf_reg_bounded = true;
+    // X86-SHADOW-K: and nocf-k's table read under each reader's own cap.
+    variant.nocfk_cap_key = true;
     variant.bytes = bytes;
     variant.cxx_scope_start = scope;
     oracle::run(image, &seeds(image, roots), variant, &mut || false).unwrap()
@@ -2401,7 +2403,7 @@ fn a_kept_eh4_key_answers_the_cxx_route_as_the_laboratory_does() {
     );
     let mut variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     variant.cxx_scope_start = 0;
     let decision = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -5518,7 +5520,7 @@ fn s3_a_tail_owned_non_call_root_is_contained() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -5593,7 +5595,7 @@ fn s3_a_dispatch_table_refuses_its_label_before_any_round_accepts_it() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let lab = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     let flips: Vec<_> = lab
@@ -5629,7 +5631,7 @@ fn s3_a_later_dispatch_the_pre_read_misses_withdraws_an_already_reached_root() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let lab = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     let last = lab
@@ -5882,7 +5884,7 @@ fn s3_a_non_code_cf_entry_still_restricts_pointer_roots() {
     assert_eq!(cf.len(), 1);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let frozen = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -5929,7 +5931,7 @@ fn s3_review_r9_invalidates_immediates_and_their_forwarded_destinations() {
         let image = f.image(true);
         let variant = oracle::variants()
             .into_iter()
-            .find(|v| v.name == "nocf-abdl")
+            .find(|v| v.name == "nocf-k")
             .unwrap();
         let expected =
             oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
@@ -5967,7 +5969,7 @@ fn x86_h9_a_guard_refused_forwarded_root_at_a_table_slot_is_data() {
     let image = s3_guard_image(&mut f);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(expected.refused.get(&0x1500), Some(&oracle::Reason::Data));
@@ -5994,7 +5996,7 @@ fn s3_review_guard_refusal_tracks_a_demoted_owner() {
     let image = s3_guard_image(&mut f);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -6053,7 +6055,7 @@ fn x86_reverse_key_a_refusal_with_two_proposers_in_one_round_is_order_independen
     let image = s3_guard_image(&mut f);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -6092,7 +6094,7 @@ fn x86_reverse_key_the_earlier_round_outranks_the_lower_owner() {
     let image = s3_guard_image(&mut f);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert_eq!(
@@ -6216,7 +6218,7 @@ fn s3_review_late_branch_boundary_preserves_an_earlier_immediate() {
     let image = f.image(true);
     let variant = oracle::variants()
         .into_iter()
-        .find(|v| v.name == "nocf-abdl")
+        .find(|v| v.name == "nocf-k")
         .unwrap();
     let expected = oracle::run(&image, &seeds(&image, &[0x1000]), variant, &mut || false).unwrap();
     assert!(expected.accepted.contains_key(&0x1300));
@@ -6649,10 +6651,9 @@ fn the_h9_decision_revision_is_byte_identical() {
     );
 }
 
-/// X86-NOCF-D2: the decision oracle since X86-NOCF-D2 is the revision
-/// `x86_recall_nocf.rs` (`nocf-abdl`), the library's shadow and every
-/// comparison here, frozen from this task on as `x86_recall_h9.rs` is:
-/// SHA-256 of its text with CRLF read as LF.
+/// X86-NOCF-D2: the decision oracle from X86-NOCF-D2 to X86-SHADOW-K was the
+/// revision `x86_recall_nocf.rs` (`nocf-abdl`), frozen from that task on as
+/// `x86_recall_h9.rs` is: SHA-256 of its text with CRLF read as LF.
 #[test]
 fn the_nocf_decision_revision_is_byte_identical() {
     use sha2::{Digest, Sha256};
@@ -6664,6 +6665,25 @@ fn the_nocf_decision_revision_is_byte_identical() {
     assert_eq!(
         digest, "9aa3f9858e577c86c916a51b1cdb988aca8a02234f6701df7b9ce1e112030ec3",
         "x86_recall_nocf.rs moved"
+    );
+}
+
+/// X86-SHADOW-K: the decision oracle since X86-SHADOW-K is the revision
+/// `x86_recall_nocfk.rs` (`nocf-k`), the library's shadow and every
+/// comparison here, frozen from this task on as `x86_recall_nocf.rs` is:
+/// SHA-256 of its text with CRLF read as LF.
+#[test]
+fn the_nocfk_decision_revision_is_byte_identical() {
+    use sha2::{Digest, Sha256};
+    let text =
+        include_str!("../../../examples/funcpeval/x86_recall_nocfk.rs").replace("\r\n", "\n");
+    let digest: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        digest, "813ba5d329074477a43f97fcad20887ed3736f7cc15e5fb70cc2b9861f9d02de",
+        "x86_recall_nocfk.rs moved"
     );
 }
 
@@ -6964,8 +6984,8 @@ fn x86_nocf_a_register_switch_with_a_proven_bound_is_consumed_and_followed() {
 /// entries, the `FF 24` form all three, so the callee of the third case
 /// (0x1600) is found in strict and in reverse queue order, and the two
 /// orders accept the same set. Under the first reader's cap, strict order
-/// (the switch first) missed it. The shadow is off: it is nocf-abdl, which
-/// keeps the first reader's cap.
+/// (the switch first) missed it. X86-SHADOW-K: both orders run the S3
+/// shadow, nocf-k, which keys its table cache by (table, cap).
 #[test]
 fn x86_table_order_a_shared_table_takes_each_readers_own_cap_in_both_orders() {
     let mut f = Fixture::new();
@@ -6995,13 +7015,20 @@ fn x86_table_order_a_shared_table_takes_each_readers_own_cap_in_both_orders() {
     }
     let image = f.image(true);
     let run = |reverse: bool| {
-        discover_ordered(
+        let mut work = Work::for_image(&image, Budget::for_image(&image).byte_limit);
+        work.s3_shadow = true;
+        let work = Rc::new(work);
+        let out = discover_with_work(
             &image,
             &[0x1000].into_iter().collect(),
             &mut Budget::for_image(&image),
             &Checkpoint::never(),
             reverse,
-        )
+            work.clone(),
+            0,
+        );
+        assert!(work.s3_shadow_rounds.get() >= 2, "reverse {reverse}");
+        out
     };
     let strict = run(false);
     let reverse = run(true);
@@ -7028,7 +7055,9 @@ fn x86_table_order_a_shared_table_takes_each_readers_own_cap_in_both_orders() {
 /// callee of its first case, so it is walked in a later round, reads the
 /// table afresh and follows all three slots: the callee of the third case
 /// is found. Since X86-TABLE-ORDER each reader takes its own cap in any
-/// round; this stays as the case where nocf-abdl, the shadow, agrees.
+/// round; this stays as the case where nocf-abdl, the shadow until
+/// X86-SHADOW-K, agreed with the library (nocf-k, the shadow since, agrees
+/// on both fixtures).
 #[test]
 fn x86_nocf_a_bounded_first_read_caps_its_table_for_one_round() {
     let mut f = Fixture::new();

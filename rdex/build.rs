@@ -81,6 +81,19 @@ fn generate_oracles(manifest: &std::path::Path, out: &std::path::Path) {
         } else {
             decision
         };
+        // X86-SHADOW-K: the revision `x86_recall_nocfk.rs` (its `nocf-k`)
+        // is the decision oracle when present; `x86_recall_nocf.rs` stays the
+        // `--mode nocf` reference. Its instrumented copy serves `--mode nocfk`
+        // and the library's shadow.
+        let nocfk = lab_dir.join("x86_recall_nocfk.rs");
+        let decision = if nocfk.exists() {
+            let nocfk = instrumented(&nocfk);
+            std::fs::write(out.join("x86_nocfk_evidence_oracle.rs"), &nocfk)
+                .expect("write instrumented nocfk revision");
+            nocfk
+        } else {
+            decision
+        };
         // The shared library oracle also owns the historical frozen tests.
         // Example adapters suppress those tests because they already include
         // the original oracle in the same crate.
@@ -279,6 +292,43 @@ mod tests {
         assert!(read("x86_shadow_oracle.rs").contains("name: \"fin-tail\""));
         assert!(read("x86_fin_evidence_oracle.rs").contains("name: \"fin-tail\""));
         assert!(!read("x86_evidence_oracle.rs").contains("fin-tail"));
+    }
+    /// X86-SHADOW-K: with every revision present, the shadow is the nocfk
+    /// revision's (it alone has `nocf-k`), and the nocf revision still gives
+    /// the `--mode nocf` evidence oracle.
+    #[test]
+    fn the_nocfk_revision_is_the_shadow_when_it_is_present() {
+        let tree = Scratch::new();
+        for (name, text) in [
+            (
+                "x86_recall.rs",
+                include_str!("examples/funcpeval/x86_recall.rs"),
+            ),
+            (
+                "x86_recall_fin.rs",
+                include_str!("examples/funcpeval/x86_recall_fin.rs"),
+            ),
+            (
+                "x86_recall_h9.rs",
+                include_str!("examples/funcpeval/x86_recall_h9.rs"),
+            ),
+            (
+                "x86_recall_nocf.rs",
+                include_str!("examples/funcpeval/x86_recall_nocf.rs"),
+            ),
+            (
+                "x86_recall_nocfk.rs",
+                include_str!("examples/funcpeval/x86_recall_nocfk.rs"),
+            ),
+        ] {
+            std::fs::write(tree.0.join("examples/funcpeval").join(name), text).unwrap();
+        }
+        tree.run();
+        let read = |name: &str| std::fs::read_to_string(tree.0.join("out").join(name)).unwrap();
+        assert!(read("x86_shadow_oracle.rs").contains("name: \"nocf-k\""));
+        assert!(read("x86_nocfk_evidence_oracle.rs").contains("name: \"nocf-k\""));
+        assert!(read("x86_nocf_evidence_oracle.rs").contains("name: \"nocf-abdl\""));
+        assert!(!read("x86_nocf_evidence_oracle.rs").contains("nocf-k"));
     }
     #[test]
     fn validation_normalizes_crlf_before_instrumentation() {
