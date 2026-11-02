@@ -97,17 +97,29 @@ mod tests {
     /// of it is malware, and the result is a dated record rather than a
     /// ratchet. Every one of those is a reason it cannot be a step every push
     /// pays for.
+    ///
+    /// Task GATE-UNRUN-TESTS: the example's *unit tests* need no corpus, and
+    /// the gate runs them (`test = true`, and the `clippy-no-pdb` step's
+    /// serde-shape `cargo test --example funcpeval`). What stays out is the
+    /// evaluation itself: no gate invocation that names the example, or any
+    /// example, may be anything but a `cargo test`.
     #[test]
     fn funcpeval_is_not_a_gate_step() {
         assert!(
             !GATE.iter().any(|step| step.name == "funcpeval"),
             "funcpeval must stay a command someone runs, not a step every push pays for"
         );
-        assert!(
-            !GATE
-                .iter()
-                .any(|step| step.args.contains(&"funcpeval") || step.args.contains(&"--example")),
-            "no gate step may run the funcpeval example"
-        );
+        for invocation in GATE
+            .iter()
+            .flat_map(|step| std::iter::once(step.args).chain(step.then.iter().copied()))
+        {
+            if invocation.contains(&"funcpeval") || invocation.contains(&"--example") {
+                assert_eq!(
+                    invocation.first(),
+                    Some(&"test"),
+                    "no gate step may run the funcpeval evaluation; only an example's unit tests may run: {invocation:?}"
+                );
+            }
+        }
     }
 }

@@ -226,6 +226,28 @@ name = "corpus_facts"
 path = "examples/corpus_facts.rs"
 test = true
 
+# Task GATE-UNRUN-TESTS: the FuncPEval runner's modules (the laboratory
+# revisions with their frozen tests, `library_compare`, the lab adapters)
+# and the two x86-recall tools carry unit tests that need no corpus; until
+# this entry they ran only when typed by hand. The gate's workspace test
+# step runs them in its shape; `funcpeval`'s `cfg(feature = "serde")` tests
+# run in the `clippy-no-pdb` step's serde shape (`--example funcpeval`).
+# The xtask guard `every_tracked_test_is_run_by_the_gate` keeps it so.
+[[example]]
+name = "funcpeval"
+path = "examples/funcpeval.rs"
+test = true
+
+[[example]]
+name = "x86_recall_classify"
+path = "examples/x86_recall_classify.rs"
+test = true
+
+[[example]]
+name = "x86_recall_symbols"
+path = "examples/x86_recall_symbols.rs"
+test = true
+
 # Wave 6 (D4): the reader benchmarks. Criterion needs `harness = false`;
 # `benches/readers.recorded` beside it carries the dated absolutes and says in
 # its header that it is not a gate step.

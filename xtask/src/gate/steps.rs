@@ -110,7 +110,7 @@ pub(crate) const GATE: &[Step] = &[
     // part of what the pass line and the docs say.
     Step {
         name: "clippy-no-pdb",
-        proves: "rdex still builds and lints clean without its optional dependencies (no pdb, no rayon, no clap) and with the serde feature on, its no-rayon output pins and its serde tests pass, and remu64 builds and lints clean on its own minimal iced-x86 feature set",
+        proves: "rdex still builds and lints clean without its optional dependencies (no pdb, no rayon, no clap) and with the serde feature on, its no-rayon output pins and its serde tests (the funcpeval example's included) pass, and remu64 builds and lints clean on its own minimal iced-x86 feature set",
         args: &[
             "clippy",
             "-p",
@@ -162,6 +162,24 @@ pub(crate) const GATE: &[Step] = &[
                 "a_vtable_symbol_the_export_table_named_is_claimed_by_its_name",
                 "a_deserialised_walk_answers_its_lookups",
                 "a_table_list_round_trips_through_json",
+            ],
+            // Task GATE-UNRUN-TESTS: the `funcpeval` example's
+            // `cfg(feature = "serde")` tests (six in `library_compare`,
+            // three in the frozen S3 lab's tests) compile only with
+            // `serde`, which the workspace test step does not turn on; its
+            // other tests run there too (`test = true`). The whole example
+            // runs here, unfiltered, so a new serde-gated test in it runs
+            // without a list to update. The xtask guard
+            // `every_tracked_test_is_run_by_the_gate` counts this command.
+            &[
+                "test",
+                "-p",
+                "rdex",
+                "--no-default-features",
+                "--features",
+                "serde",
+                "--example",
+                "funcpeval",
             ],
             &["clippy", "-p", "remu64", "--lib", "--", "-D", "warnings"],
         ],
@@ -287,7 +305,7 @@ mod tests {
     #[test]
     fn the_feature_step_runs_the_no_rayon_output_pins_after_linting() {
         let step = step("clippy-no-pdb");
-        assert_eq!(step.then.len(), 3, "{:?}", step.then);
+        assert_eq!(step.then.len(), 4, "{:?}", step.then);
         let then = step.then[0];
         assert_eq!(then[0], "test");
         assert!(then.contains(&"--no-default-features"), "{then:?}");
@@ -322,7 +340,7 @@ mod tests {
             describe(step)
         );
         // No other step has a follow-up: this is the one step that proves
-        // the shapes the workspace build hides, in three commands.
+        // the shapes the workspace build hides, in four commands.
         for other in GATE.iter().filter(|s| s.name != "clippy-no-pdb") {
             assert!(other.then.is_empty(), "{} has a follow-up", other.name);
         }
@@ -399,6 +417,26 @@ mod tests {
             ]
         );
         assert_eq!(filters.len(), 3, "{filters:?}");
+    }
+
+    /// Task GATE-UNRUN-TESTS: the publishable shape runs the `funcpeval`
+    /// example whole, so its `serde`-gated tests run; no filter, so a new
+    /// one runs without a list to update.
+    #[test]
+    fn the_feature_step_runs_the_funcpeval_example_in_the_serde_shape() {
+        assert_eq!(
+            step("clippy-no-pdb").then[2],
+            &[
+                "test",
+                "-p",
+                "rdex",
+                "--no-default-features",
+                "--features",
+                "serde",
+                "--example",
+                "funcpeval"
+            ]
+        );
     }
 
     /// A gate that reformats the tree during a push would turn a failure into a

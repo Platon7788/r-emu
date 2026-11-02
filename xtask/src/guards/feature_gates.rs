@@ -76,11 +76,13 @@
 //!
 //! It reads source text, not rustc's view: a `cfg` produced by a macro, a
 //! `cfg!(..)` expression (which removes no code) and the gates of
-//! `examples/`, `benches/` and `build.rs` are outside it. A filter is matched
-//! against the test function's name, not its module path, which can only
-//! make the guard stricter. That cargo *did* build what the configuration
-//! says is a runtime fact; the gate's test step compares the build's
-//! `Executable` lines with the run's `Running` lines for that.
+//! `examples/`, `benches/` and `build.rs` are outside it (whether a file
+//! holding tests is compiled by a run target at all is the rule of
+//! `every_tracked_test_is_run_by_the_gate`, in `unrun_tests.rs`). A filter
+//! is matched against the test function's name, not its module path, which
+//! can only make the guard stricter. That cargo *did* build what the
+//! configuration says is a runtime fact; the gate's test step compares the
+//! build's `Executable` lines with the run's `Running` lines for that.
 
 #![cfg(test)]
 
@@ -427,7 +429,7 @@ struct Manifest {
 /// `(section, key, value)` for every `key = value` of a TOML text, comments
 /// dropped, a value continued over lines until its brackets close. Enough
 /// TOML for the manifests this guard reads, and nothing it does not read.
-fn toml_entries(text: &str) -> Vec<(String, String, String)> {
+pub(super) fn toml_entries(text: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     let mut section = String::new();
     let mut tables: BTreeMap<String, usize> = BTreeMap::new();
@@ -483,7 +485,7 @@ fn balanced(value: &str) -> bool {
 }
 
 /// Every `"..."` in `value`, in order.
-fn strings_in(value: &str) -> Vec<String> {
+pub(super) fn strings_in(value: &str) -> Vec<String> {
     value
         .split('"')
         .enumerate()
@@ -684,6 +686,10 @@ fn configs_of(
         let (mut workspace, mut packages, mut features) = (false, Vec::new(), Vec::new());
         let (mut no_default, mut all_features, mut all_targets) = (false, false, false);
         let (mut lib, mut tests_flag, mut named) = (false, false, BTreeSet::new());
+        // Task GATE-UNRUN-TESTS: `--example` selects an example, which is
+        // neither the lib built as a test nor a test target; it only makes
+        // the command name its targets (its own sites are outside this guard).
+        let mut example = false;
         let mut i = 0;
         while i < cargo.len() {
             let arg = cargo[i].as_str();
@@ -705,6 +711,10 @@ fn configs_of(
                 "--tests" => tests_flag = true,
                 "--test" => {
                     named.insert(value()?);
+                }
+                "--example" => {
+                    value()?;
+                    example = true;
                 }
                 "--no-fail-fast" | "--locked" | "--offline" | "--frozen" => {}
                 other => {
@@ -744,7 +754,7 @@ fn configs_of(
         if workspace {
             on.extend(manifest.unified.iter().cloned());
         }
-        let selected = all_targets || lib || tests_flag || !named.is_empty();
+        let selected = all_targets || lib || tests_flag || example || !named.is_empty();
         let lib_test = if selected {
             all_targets || tests_flag || (lib && runs)
         } else {
@@ -824,24 +834,24 @@ struct Attr {
 
 /// One `mod` of a file.
 #[derive(Debug, Clone)]
-struct ModDecl {
+pub(super) struct ModDecl {
     /// Char offset of the `mod` keyword.
-    at: usize,
-    name: String,
+    pub(super) at: usize,
+    pub(super) name: String,
     /// `mod name;` (a file), else `mod name { .. }` with its brace span.
-    external: bool,
-    span: (usize, usize),
-    path_attr: Option<String>,
+    pub(super) external: bool,
+    pub(super) span: (usize, usize),
+    pub(super) path_attr: Option<String>,
 }
 
 /// One file's attributes, gated spans and modules.
 #[derive(Debug, Default)]
-struct Scan {
+pub(super) struct Scan {
     lines: Vec<usize>,
     /// Each `cfg`/`cfg_attr` attribute: the attribute, the span its gate
     /// covers, the item's name, and whether `#[test]` is in its group.
     sites: Vec<(Attr, (usize, usize), String, bool)>,
-    mods: Vec<ModDecl>,
+    pub(super) mods: Vec<ModDecl>,
 }
 
 impl Scan {
@@ -940,7 +950,7 @@ fn item_name(code: &[char], original: &[char], start: usize) -> String {
 }
 
 /// Every attribute, gated span and `mod` of `original`.
-fn scan(original: &str) -> Scan {
+pub(super) fn scan(original: &str) -> Scan {
     let code: Vec<char> = masked(original).chars().collect();
     let text: Vec<char> = original.chars().collect();
     let mut result = Scan {
@@ -1196,7 +1206,7 @@ struct Walk {
 }
 
 /// `a/b/../c` as `a/c`.
-fn normalise(path: &str) -> String {
+pub(super) fn normalise(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {
@@ -1210,7 +1220,7 @@ fn normalise(path: &str) -> String {
     parts.join("/")
 }
 
-fn parent(path: &str) -> String {
+pub(super) fn parent(path: &str) -> String {
     path.rsplit_once('/')
         .map_or(String::new(), |(dir, _)| dir.to_string())
 }
@@ -1744,6 +1754,7 @@ fn the_configurations_are_read_from_the_gate() {
             "clippy-no-pdb",
             "clippy-no-pdb then 0",
             "clippy-no-pdb then 1",
+            "clippy-no-pdb then 2",
             "test"
         ]
     );
@@ -1755,12 +1766,17 @@ fn the_configurations_are_read_from_the_gate() {
         "clippy-no-pdb",
         "clippy-no-pdb then 0",
         "clippy-no-pdb then 1",
+        "clippy-no-pdb then 2",
     ] {
         let features: Vec<&str> = by(label).features.iter().map(String::as_str).collect();
         assert_eq!(features, vec!["serde"], "{label}");
     }
     assert!(!by("clippy-no-pdb then 0").lib_test);
     assert!(by("clippy-no-pdb then 1").lib_test);
+    // Task GATE-UNRUN-TESTS: the serde-shape `--example funcpeval` run builds
+    // the lib, not its tests, and no test target.
+    let example = by("clippy-no-pdb then 2");
+    assert!(example.runs && !example.lib_test && example.tests == Tests::Nothing);
 }
 
 mod rules {

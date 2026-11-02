@@ -91,10 +91,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+// GATE-UNRUN-TESTS: `lab.rs` is frozen (`lab_s3`'s byte-identity test pins
+// it), and its test module sits mid-file; linted in test mode now.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::items_after_test_module,
+        reason = "the frozen S1 adapter, included unchanged"
+    )
+)]
 #[path = "funcpeval/lab.rs"]
 mod lab;
 #[path = "funcpeval/library_compare.rs"]
 mod library_compare;
+// GATE-UNRUN-TESTS: the frozen tests (`x86_recall_tests.rs`) are linted in
+// test mode now that this example runs them; the frozen files stay as they are.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::single_element_loop,
+        clippy::useless_vec,
+        reason = "the frozen laboratory tests, included unchanged"
+    )
+)]
 #[path = "funcpeval/x86_recall.rs"]
 mod x86_recall;
 #[cfg(rdex_x86_validation)]
@@ -131,6 +150,16 @@ mod x86_nocfk_evidence_oracle {
 // its adapter.
 #[rustfmt::skip]
 #[allow(dead_code, reason = "the patched copy keeps the frozen file's unused reporting fields")]
+// GATE-UNRUN-TESTS: as for `x86_recall`, with the frozen S3 tests.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::single_element_loop,
+        clippy::useless_vec,
+        clippy::int_plus_one,
+        reason = "the frozen laboratory tests, included unchanged"
+    )
+)]
 #[path = "funcpeval/x86_recall_s3.rs"]
 mod x86_recall_s3;
 #[path = "funcpeval/lab_s3.rs"]
@@ -143,6 +172,15 @@ mod lab_s3;
     clippy::type_complexity,
     reason = "the revision keeps the frozen file's unused reporting fields and its fin: tuples"
 )]
+// GATE-UNRUN-TESTS: as for `x86_recall`, the frozen tests linted in test mode.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::single_element_loop,
+        clippy::useless_vec,
+        reason = "the frozen laboratory tests, included unchanged"
+    )
+)]
 #[path = "funcpeval/x86_recall_fin.rs"]
 mod x86_recall_fin;
 // X86-H9: the laboratory revision that reads dispatch tables before the first
@@ -152,6 +190,15 @@ mod x86_recall_fin;
     dead_code,
     clippy::type_complexity,
     reason = "the revision keeps the frozen file's unused reporting fields and its fin: tuples"
+)]
+// GATE-UNRUN-TESTS: as for `x86_recall`, the frozen tests linted in test mode.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::single_element_loop,
+        clippy::useless_vec,
+        reason = "the frozen laboratory tests, included unchanged"
+    )
 )]
 #[path = "funcpeval/x86_recall_h9.rs"]
 mod x86_recall_h9;
@@ -164,6 +211,15 @@ mod x86_recall_h9;
     clippy::question_mark,
     reason = "the revision keeps the frozen file's unused reporting fields and its fin: tuples, and is frozen as measured"
 )]
+// GATE-UNRUN-TESTS: as for `x86_recall`, the frozen tests linted in test mode.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::single_element_loop,
+        clippy::useless_vec,
+        reason = "the frozen laboratory tests, included unchanged"
+    )
+)]
 #[path = "funcpeval/x86_recall_nocf.rs"]
 mod x86_recall_nocf;
 // X86-SHADOW-K: the laboratory revision whose table cache is keyed by
@@ -175,6 +231,15 @@ mod x86_recall_nocf;
     clippy::type_complexity,
     clippy::question_mark,
     reason = "the revision keeps the frozen file's unused reporting fields and its fin: tuples, and is frozen as measured"
+)]
+// GATE-UNRUN-TESTS: as for `x86_recall`, the frozen tests linted in test mode.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::single_element_loop,
+        clippy::useless_vec,
+        reason = "the frozen laboratory tests, included unchanged"
+    )
 )]
 #[path = "funcpeval/x86_recall_nocfk.rs"]
 mod x86_recall_nocfk;

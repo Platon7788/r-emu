@@ -46,11 +46,15 @@ use std::time::Duration;
 /// 2026-10-17 (this task's gates), less a margin of 21 (about 8 %) for test
 /// targets deliberately merged or removed. A change that takes the count
 /// below it restates this figure in the same commit, which is the point.
+/// Task GATE-UNRUN-TESTS measured 305 on 2026-11-02 (301 before it, plus
+/// `tests/build_oracles.rs` and three examples with `test = true`); the floor
+/// stays, since it bites only on a loss.
 pub(crate) const WORKSPACE_BINARY_FLOOR: usize = 250;
 
 /// The fewest binaries the invocation `args` may list (fix round 1, M6):
 /// [`WORKSPACE_BINARY_FLOOR`] for a `--workspace` run, one per `--test`
-/// target an invocation names (each names exactly one binary) and one for
+/// or `--example` target an invocation names (each names exactly one
+/// binary; `--example` since task GATE-UNRUN-TESTS) and one for
 /// `--lib` (task R21 S0), and one otherwise — an invocation that lists none
 /// compared nothing. Only cargo's own arguments count, not a harness
 /// filter after `--`.
@@ -61,7 +65,7 @@ pub(crate) fn binary_floor(args: &[&str]) -> usize {
     let cargo = &args[..args.iter().position(|a| *a == "--").unwrap_or(args.len())];
     cargo
         .iter()
-        .filter(|a| **a == "--test" || **a == "--lib")
+        .filter(|a| matches!(**a, "--test" | "--lib" | "--example"))
         .count()
         .max(1)
 }
@@ -407,6 +411,12 @@ mod tests {
         assert_eq!(binary_floor(step("clippy-no-pdb").then[0]), 3);
         // Task R21 S0: the lib's unit tests and `pointer_tables_test`.
         assert_eq!(binary_floor(step("clippy-no-pdb").then[1]), 2);
+        // Task GATE-UNRUN-TESTS: the `funcpeval` example in the serde shape.
+        assert_eq!(binary_floor(step("clippy-no-pdb").then[2]), 1);
+        assert_eq!(
+            binary_floor(&["test", "-p", "x", "--example", "a", "--test", "b"]),
+            2
+        );
         assert_eq!(binary_floor(&["test", "-p", "x", "--", "--lib"]), 1);
         const { assert!(WORKSPACE_BINARY_FLOOR < 271 && WORKSPACE_BINARY_FLOOR >= 271 * 9 / 10) };
         assert_eq!(binary_floor(&["test", "-p", "x"]), 1);
