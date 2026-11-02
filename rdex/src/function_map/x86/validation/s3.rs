@@ -3,6 +3,12 @@
 //! revision `x86_recall_h9.rs`, variant `h9-pre`; since X86-NOCF-D2 the
 //! revision `x86_recall_nocf.rs`, variant `nocf-abdl`), never by the
 //! production proposal, support, memo or containment implementation.
+//! X86-TABLE-ORDER: the library gives every table read the reading
+//! dispatch's own cap, as the revision nocf-k does; nocf-abdl keeps the
+//! first reader's cap in a round. The two differ only when dispatches with
+//! different caps share one table in one round, the fixture
+//! `x86_table_order_a_shared_table_takes_each_readers_own_cap_in_both_orders`,
+//! which runs without this shadow.
 use super::*;
 use crate::function_map::x86::oracle;
 use crate::function_map::{

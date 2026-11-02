@@ -471,8 +471,7 @@ enum Held {
     /// The containment index of the last sync: rows by weight, chain heads
     /// by capacity. Replaced on every rebuild, zero once released.
     Relations,
-    /// `SLOT_BYTES` per dispatch slot read, `JUMP_BYTES` per jump row,
-    /// `CAP_BYTES` per table cap of the round (X86-NOCF-D2a), and
+    /// `SLOT_BYTES` per dispatch slot read, `JUMP_BYTES` per jump row, and
     /// the EH metadata and anchor caches (C1c part 3, `Engine::eh_bytes`).
     Dispatch,
     /// `NODE_BYTES` per node.
@@ -655,9 +654,6 @@ fn failure_text_bytes(failing: &[(u32, usize, &str)]) -> u64 {
 /// seen set and in the cut set, each a `BTreeSet<u32>`.
 const JUMP_BYTES: u64 =
     hash_unit(std::mem::size_of::<(u32, Option<Jump>)>()) + 2 * btree_more(4, 0);
-/// X86-NOCF-D2a: a table's cap for the round (`Engine::round_caps`), a
-/// `BTreeMap<u32, u16>` element: one per table a jump read in the round.
-const CAP_BYTES: u64 = btree_more(4, 2);
 /// The largest of `values`.
 const fn largest(values: &[u64]) -> u64 {
     let mut out = 0;
@@ -1908,11 +1904,11 @@ struct Jump {
     len: u16,
     /// X86-NOCF-D2a: the most entries this jump's own read takes: the
     /// proven bound of a register switch, else the whole allowance.
+    /// X86-TABLE-ORDER (the revision nocf-k, which caches a table's read per
+    /// table and reading dispatch's own cap): every read and replay of this
+    /// jump takes this cap, whichever jump read the table first, so what a
+    /// jump follows does not depend on the walk order.
     bound: u16,
-    /// X86-NOCF-D2a: the most entries the complete prefix was read with,
-    /// the round's cap of the table (`Engine::round_caps`). A visit in a
-    /// round whose cap differs reads the table again under that cap.
-    cap: u16,
     complete: bool,
     /// Complete with 1024 entries and a further code pointer: the table cut.
     cut_next: bool,
@@ -2080,13 +2076,6 @@ struct Engine<'a, 'c, 'p> {
     stretch: Option<Stretch<'a>>,
     /// Distinct dispatch starts for diagnostics, not the slot cache key.
     tables_seen: BTreeSet<u32>,
-    /// X86-NOCF-D2a: per table a jump read in this round, the most entries
-    /// every read of it takes for the rest of the round: the first reader's
-    /// own bound (`Jump::bound`). The revision caches a table's targets at
-    /// its first read and clears that cache at the start of every round;
-    /// this is cleared there too. `CAP_BYTES` per entry, at most one per
-    /// jump row.
-    round_caps: BTreeMap<u32, u16>,
     /// Actual immutable slot reads; a negative cache entry is a read too.
     table_slot_reads: u64,
     /// X86-BOUNDS-a: uncached reads of the slot after a complete
@@ -2631,7 +2620,7 @@ impl<'a> Engine<'a, '_, '_> {
         let mut entries = 0;
         if jump.complete {
             let len = jump.len as usize;
-            let iterations = if len < jump.cap as usize {
+            let iterations = if len < jump.bound as usize {
                 len + 1
             } else {
                 len
@@ -2660,7 +2649,7 @@ impl<'a> Engine<'a, '_, '_> {
             return (entries, false);
         }
         let table = jump.table;
-        for n in 0..jump.cap as usize {
+        for n in 0..jump.bound as usize {
             if self.stride.tick() || !self.work.relation() {
                 return (entries, true);
             }
@@ -3220,16 +3209,10 @@ impl<'a> Engine<'a, '_, '_> {
     /// Room for `slots` more dispatch slot reads and `jumps` more jump rows
     /// within the retained-bytes ceiling (C1 part 2).
     fn hold_dispatch(&self, slots: u64, jumps: u64) -> bool {
-        self.hold_rows(slots, jumps, 0)
-    }
-    /// [`hold_dispatch`](Self::hold_dispatch) with `caps` more table caps of
-    /// the round (`round_caps`, X86-NOCF-D2a).
-    fn hold_rows(&self, slots: u64, jumps: u64, caps: u64) -> bool {
         self.work.hold(
             Held::Dispatch,
             (self.table_slot_reads + slots) * SLOT_BYTES
                 + (self.jumps.len() as u64 + jumps) * JUMP_BYTES
-                + (self.round_caps.len() as u64 + caps) * CAP_BYTES
                 + self.eh_bytes,
         )
     }
@@ -3240,7 +3223,6 @@ impl<'a> Engine<'a, '_, '_> {
     fn hold_eh(&mut self, more: u64) -> bool {
         let total = self.table_slot_reads * SLOT_BYTES
             + self.jumps.len() as u64 * JUMP_BYTES
-            + self.round_caps.len() as u64 * CAP_BYTES
             + self.eh_bytes
             + more;
         if !self.work.hold(Held::Dispatch, total) {
@@ -3258,7 +3240,6 @@ impl<'a> Engine<'a, '_, '_> {
             Held::Dispatch,
             self.table_slot_reads * SLOT_BYTES
                 + self.jumps.len() as u64 * JUMP_BYTES
-                + self.round_caps.len() as u64 * CAP_BYTES
                 + self.eh_bytes
                 + more,
         )
@@ -4151,39 +4132,22 @@ impl<'a> Engine<'a, '_, '_> {
                                     table,
                                     len: 0,
                                     bound,
-                                    cap: bound,
                                     complete: false,
                                     cut_next: false,
                                 }),
                             );
                         }
                         if let Some(Some(mut jump)) = self.jumps.get(&at).copied() {
-                            // X86-NOCF-D2a: the table's first read in this
-                            // round sets what every read of it takes until
-                            // the round ends, as the revision's table cache
-                            // does. A prefix read under another cap is read
-                            // again (its slots are cached).
-                            let cap = match self.round_caps.get(&jump.table) {
-                                Some(&cap) => cap,
-                                None => {
-                                    if !self.hold_rows(0, 0, 1) {
-                                        body.cut = true;
-                                        break;
-                                    }
-                                    self.round_caps.insert(jump.table, jump.bound);
-                                    jump.bound
-                                }
-                            };
-                            if jump.cap != cap {
-                                jump.cap = cap;
-                                jump.complete = false;
-                            }
-                            // A replay pushes its prefix; a first read at
-                            // most a whole table.
+                            // X86-TABLE-ORDER: the jump reads under its own
+                            // cap (`Jump::bound`), as the revision nocf-k
+                            // caches a table's read per (table, cap): what it
+                            // follows is what it would follow had it read
+                            // the table first. A replay pushes its prefix; a
+                            // first read at most its cap.
                             let most = if jump.complete {
                                 jump.len as usize
                             } else {
-                                jump.cap as usize
+                                jump.bound as usize
                             };
                             if !walk_room(
                                 &self.work,
@@ -5189,7 +5153,6 @@ fn discover_with_metadata(
         jumps: AddressMap::default(),
         stretch: None,
         tables_seen: BTreeSet::new(),
-        round_caps: BTreeMap::new(),
         table_slot_reads: 0,
         table_lookahead_reads: 0,
         iat: None,
@@ -5337,8 +5300,10 @@ fn discover_with_metadata(
             // entries across rounds, unlike that memo.
             e.decoded.next_round();
         }
-        // X86-NOCF-D2a: a table's cap holds for one round (`round_caps`).
-        e.round_caps.clear();
+        // Held bytes at their count at each round's start: this releases a
+        // read-time reservation (`hold_eh_while`) that a read kept nothing
+        // from. Since X86-NOCF-D2a; X86-TABLE-ORDER removed the round caps it
+        // also released, and keeps the release.
         let released = e.hold_dispatch(0, 0);
         debug_assert!(released, "a release is always held");
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]

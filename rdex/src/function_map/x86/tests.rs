@@ -4591,12 +4591,6 @@ fn the_per_unit_weights_cover_what_they_name() {
     assert!(SLOT_BYTES >= slot, "{SLOT_BYTES} < {slot}");
     let jump = hash(size_of::<(u32, Option<Jump>)>()) + 2 * set_more;
     assert!(JUMP_BYTES >= jump, "{JUMP_BYTES} < {jump}");
-    // X86-NOCF-D2a: a further `BTreeMap<u32, u16>` element, a fifth of a
-    // node with eleven keys and values (12 bytes of header, rounded to 8)
-    // and twelve edges, and 16 bytes of block.
-    let cap =
-        ((((12 + 11 * 4 + 11 * 2) as f64 / 8.0).ceil() * 8.0 + 96.0 + 16.0) / 5.0).ceil() as u64;
-    assert!(CAP_BYTES >= cap, "{CAP_BYTES} < {cap}");
     let edge = 4 * 3 * size_of::<usize>() as u64;
     assert!(SUPPORT_EDGE_BYTES >= edge, "{SUPPORT_EDGE_BYTES} < {edge}");
     // A node (C1d part 2: phase-aware): at least, kept, its row,
@@ -6962,13 +6956,18 @@ fn x86_nocf_a_register_switch_with_a_proven_bound_is_consumed_and_followed() {
     }
 }
 
-/// X86-NOCF-D2a: within a round, a table's targets are what its first read
-/// in that round took. A register switch with a proven bound of two reads a
-/// three-slot table first; a `jmp [idx*4+T]` over the same table, walked
-/// after it in the same round (ascending walk order), follows the same two.
-/// Its third slot is still `Data`, from the pre-read of the `FF 24` form.
+/// X86-TABLE-ORDER (Codex review of D2/D2a, finding 1; the decision
+/// revision nocf-k): a table read takes the reading dispatch's own cap,
+/// whichever dispatch read the table first. A register switch with a proven
+/// bound of two (0x1100) and a `jmp [idx*4+T]` (0x1300) share one
+/// three-slot table and are walked in the same round. The switch follows two
+/// entries, the `FF 24` form all three, so the callee of the third case
+/// (0x1600) is found in strict and in reverse queue order, and the two
+/// orders accept the same set. Under the first reader's cap, strict order
+/// (the switch first) missed it. The shadow is off: it is nocf-abdl, which
+/// keeps the first reader's cap.
 #[test]
-fn x86_nocf_a_table_a_bounded_switch_read_first_keeps_its_bound() {
+fn x86_table_order_a_shared_table_takes_each_readers_own_cap_in_both_orders() {
     let mut f = Fixture::new();
     f.branch(0x1000, 0xe8, 0x1100);
     f.branch(0x1005, 0xe8, 0x1300);
@@ -6994,26 +6993,42 @@ fn x86_nocf_a_table_a_bounded_switch_read_first_keeps_its_bound() {
     for at in [0x1400, 0x1420, 0x1600] {
         f.put(at, &[0xc3]);
     }
-    let out = f.run(&[0x1000]);
-    for at in [0x1400, 0x1420, 0x1440] {
-        assert_eq!(
-            reason(&out, at),
-            Some(Reason::Data),
-            "{at:#x}: {:?}",
-            out.candidates
-        );
+    let image = f.image(true);
+    let run = |reverse: bool| {
+        discover_ordered(
+            &image,
+            &[0x1000].into_iter().collect(),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            reverse,
+        )
+    };
+    let strict = run(false);
+    let reverse = run(true);
+    for (order, out) in [("strict", &strict), ("reverse", &reverse)] {
+        for at in [0x1400, 0x1420, 0x1440] {
+            assert_eq!(
+                reason(out, at),
+                Some(Reason::Data),
+                "{order} {at:#x}: {:?}",
+                out.candidates
+            );
+        }
+        let found = accepted(out);
+        assert!(found.contains(&0x1600), "{order}: {found:x?}");
     }
-    let found = accepted(&out);
-    assert!(!found.contains(&0x1600), "{found:x?}");
+    assert_eq!(strict.accepted, reverse.accepted);
+    assert_eq!(strict.candidates, reverse.candidates);
 }
 
-/// X86-NOCF-D2a (review finding): a table's first read sets its targets for
-/// one round only, as the revision clears its table cache at each round.
-/// The register switch at 0x1100 (bound two) reads the three-slot table in
+/// X86-NOCF-D2a (review finding): under the first reader's cap, that cap
+/// held for one round only, as the revision clears its table cache at each
+/// round. The register switch at 0x1100 (bound two) reads the three-slot table in
 /// one round; the `jmp [idx*4+T]` at 0x1300 over the same table is a
 /// callee of its first case, so it is walked in a later round, reads the
 /// table afresh and follows all three slots: the callee of the third case
-/// is found.
+/// is found. Since X86-TABLE-ORDER each reader takes its own cap in any
+/// round; this stays as the case where nocf-abdl, the shadow, agrees.
 #[test]
 fn x86_nocf_a_bounded_first_read_caps_its_table_for_one_round() {
     let mut f = Fixture::new();
