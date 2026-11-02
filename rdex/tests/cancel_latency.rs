@@ -3151,6 +3151,8 @@ const CHECKPOINT_SOURCES: &[&str] = &[
     "src/function_map/x86/judgement.rs",
     "src/function_map/x86/nodes.rs",
     "src/function_map/x86/r4.rs",
+    // Task X86-BOUNDS-a: the register-switch guard search ticks per decode.
+    "src/function_map/x86/reg_switch.rs",
     "src/function_map/x86/relations.rs",
     // Task X86-SUITE: the owned-source walks tick since `6821451e`.
     "src/function_map/x86/sources.rs",

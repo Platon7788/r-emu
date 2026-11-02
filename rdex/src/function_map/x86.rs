@@ -2089,6 +2089,9 @@ struct Engine<'a, 'c, 'p> {
     round_caps: BTreeMap<u32, u16>,
     /// Actual immutable slot reads; a negative cache entry is a read too.
     table_slot_reads: u64,
+    /// X86-BOUNDS-a: uncached reads of the slot after a complete
+    /// 1,024-entry prefix ([`lookahead`](Self::lookahead)).
+    table_lookahead_reads: u64,
     /// Lazily read typed IAT and delay-IAT intervals.
     iat: Option<Vec<(u32, u32)>>,
     /// EH4 table cache; never aliases a C++ registration-thunk key.
@@ -2523,10 +2526,16 @@ impl<'a> Engine<'a, '_, '_> {
     /// relocated pointer into code. Each slot is read through the slot cache
     /// `tables`, within the dispatch-slot bound and the retained-bytes
     /// ceiling, as a table's read is. `Err` when one of those refused or a
-    /// cancel stopped it: a named local cut.
+    /// cancel stopped it: a named local cut. X86-BOUNDS-a: the guard search
+    /// ticks the engine's stride once per decode.
     fn reg_switch(&mut self, jmp_at: u32) -> Result<Option<reg_switch::Guard>, ()> {
-        let Some(guard) =
-            reg_switch::guard(self.image, &self.reloc, jmp_at, MAX_X86_JUMP_TABLE_ENTRIES)
+        let Some(guard) = reg_switch::guard(
+            self.image,
+            &self.reloc,
+            jmp_at,
+            MAX_X86_JUMP_TABLE_ENTRIES,
+            &mut self.stride,
+        )?
         else {
             return Ok(None);
         };
@@ -2700,11 +2709,35 @@ impl<'a> Engine<'a, '_, '_> {
         jump.complete = true;
         jump.len = entries as u16;
         jump.cut_next = entries == MAX_X86_JUMP_TABLE_ENTRIES
-            && table.checked_add(4 * entries as u32).is_some_and(|slot| {
-                self.reloc.contains(&slot)
-                    && pointer(self.image, slot).is_some_and(|r| self.image.is_code_rva(r))
-            });
+            && table
+                .checked_add(4 * entries as u32)
+                .is_some_and(|slot| self.lookahead(slot));
         (entries, false)
+    }
+    /// X86-BOUNDS-a (Codex review of D2/D2a, finding 3): whether the slot
+    /// after a complete 1,024-entry prefix is a relocated code pointer, so
+    /// the table was cut. A cached slot is answered from the slot cache,
+    /// whose value is this same test, with no read. An uncached slot is read
+    /// and counted in `table_lookahead_reads`, outside the slot cache and
+    /// outside the dispatch-slot allowance: that read is the one the
+    /// revision makes unconditionally, so refusing it there would cut a walk
+    /// the revision completes, and caching it would move the count that the
+    /// allowance and the retained-bytes ceiling are held to. Its own bound
+    /// holds by construction instead: each such read follows 1,024 relation
+    /// units taken in the same call, so the reads are at most the relation
+    /// allowance over 1,024 (the `dispatch_lookahead_reads` row), and every
+    /// dispatch-slot read is within the two rows' limits together.
+    fn lookahead(&mut self, slot: u32) -> bool {
+        if let Some(&target) = self.tables.get(&slot) {
+            return target.is_some();
+        }
+        self.table_lookahead_reads += 1;
+        debug_assert!(
+            self.table_lookahead_reads * MAX_X86_JUMP_TABLE_ENTRIES as u64
+                <= self.work.relations.get()
+        );
+        self.reloc.contains(&slot)
+            && pointer(self.image, slot).is_some_and(|r| self.image.is_code_rva(r))
     }
     fn auxiliary(&mut self, at: u32, stage: Stage) -> Option<(Facts, Offsets)> {
         let before = self.budget.decoded;
@@ -5158,6 +5191,7 @@ fn discover_with_metadata(
         tables_seen: BTreeSet::new(),
         round_caps: BTreeMap::new(),
         table_slot_reads: 0,
+        table_lookahead_reads: 0,
         iat: None,
         scope: BTreeMap::new(),
         cxx: BTreeMap::new(),
@@ -5754,6 +5788,14 @@ fn discover_with_metadata(
             e.table_slot_reads,
             e.work.slot_limit,
             e.work.slot_cut.get(),
+        ),
+        // X86-BOUNDS-a: never refused; its limit holds by construction
+        // (`Engine::lookahead`).
+        (
+            "dispatch_lookahead_reads",
+            e.table_lookahead_reads,
+            e.work.relation_limit / MAX_X86_JUMP_TABLE_ENTRIES as u64,
+            false,
         ),
         (
             "unbacked_decode_entries",

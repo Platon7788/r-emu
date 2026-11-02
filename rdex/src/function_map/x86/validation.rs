@@ -464,6 +464,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             tables_seen: self.tables_seen.clone(),
             round_caps: self.round_caps.clone(),
             table_slot_reads: self.table_slot_reads,
+            table_lookahead_reads: self.table_lookahead_reads,
             iat: self.iat.clone(),
             scope: self.scope.clone(),
             cxx: self.cxx.clone(),

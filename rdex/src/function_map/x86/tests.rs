@@ -7055,3 +7055,190 @@ fn x86_nocf_a_bounded_first_read_caps_its_table_for_one_round() {
     assert!(found.contains(&0x1300), "{found:x?}");
     assert!(found.contains(&0x1600), "{found:x?}");
 }
+
+/// X86-BOUNDS-a (F2, Codex review finding 2): a failed register-switch guard
+/// search is polled at the engine's stride. Each 64-byte block is 40 NOPs,
+/// `ja +9`, `mov eax,[eax*4+T]` (T relocated) and `jmp eax`, with no compare:
+/// every one of the 39 windows tiles onto the `ja` and none gives a check, so
+/// each site decodes 2 + 3 + ... + 40 = 819 instructions and finds nothing.
+/// The control has `nop; nop` in place of the `ja`, and its search stops at
+/// the first byte check. The two images are otherwise byte for byte the
+/// same, so the asks the shape adds over the control are the asks its guard
+/// searches make: at least one per stride of their decodes, so a cancel is
+/// seen within one stride of decodes.
+#[test]
+fn x86_bounds_a_a_failed_guard_search_asks_once_per_stride_of_decodes() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    const BLOCKS: u32 = 60;
+    let shape = |ja: bool| {
+        let mut f = Fixture::new();
+        f.put(0x1000, &[0xc3]);
+        for k in 0..BLOCKS {
+            let at = 0x1040 + 64 * k;
+            f.put(at, &[0x90; 40]);
+            f.put(at + 40, if ja { &[0x77, 0x09] } else { &[0x90, 0x90] });
+            f.put(at + 42, &[0x8b, 0x04, 0x85]);
+            f.ptr(at + 45, 0x3100);
+            f.put(at + 49, &[0xff, 0xe0]);
+        }
+        f
+    };
+    let asks = |ja: bool| {
+        let image = shape(ja).image(true);
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let probe: crate::cancel::CancelProbe = Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let out = discover(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &checkpoint,
+        );
+        assert!(!checkpoint.was_cancelled());
+        (count.load(Ordering::Relaxed), accepted(&out))
+    };
+    let (shape_asks, shape_found) = asks(true);
+    let (control_asks, control_found) = asks(false);
+    assert_eq!(shape_found, control_found);
+    let decodes = (BLOCKS * 819) as usize;
+    let stride = crate::cancel::PER_ITEM as usize;
+    let added = shape_asks.saturating_sub(control_asks);
+    assert!(
+        added + 1 >= decodes / stride,
+        "{decodes} guard-search decodes added {added} asks ({shape_asks} against {control_asks}); one per {stride} is due"
+    );
+    assert!(
+        added <= decodes / stride + 2,
+        "{decodes} guard-search decodes added {added} asks: more than one per stride"
+    );
+}
+
+/// X86-BOUNDS-a (F3, Codex review finding 3): every dispatch-slot read is
+/// accounted, the 1025th-entry lookahead of a cut table included. Seventeen
+/// `jmp [eax*4+T]` sites, each over its own table of 1,025 code pointers,
+/// against a slot allowance set to what the allowance formula gives an
+/// image with 0x4000 code bytes (this fixture's `.text` is 0x1000 bytes, so
+/// `slot_limit` is set explicitly): 17 * 1024 = 17,408 slots. The pre-read takes each table's first 1,024
+/// slots, exactly the allowance; each walk finds them cached and reads the
+/// 1,025th, uncached, to see that the table was cut. So 17 * 1025 slots are
+/// read, and the stated allowance must hold them all, with no decision moved:
+/// no slot cut, and every table cut by its 1,024-entry bound.
+#[test]
+fn x86_bounds_a_the_overflow_lookahead_is_held_to_the_stated_allowance() {
+    const TABLES: u32 = 17;
+    let mut f = Fixture::new();
+    f.data.resize(0x13000, 0);
+    for k in 0..TABLES {
+        f.branch(0x1000 + 5 * k, 0xe8, 0x1100 + 16 * k);
+        let table = 0x4000 + 0x1010 * k;
+        f.put(0x1100 + 16 * k, &[0xff, 0x24, 0x85]);
+        f.ptr(0x1103 + 16 * k, table);
+        for n in 0..1025 {
+            f.ptr(table + 4 * n, 0x1400);
+        }
+    }
+    f.put(0x1000 + 5 * TABLES, &[0xc3]);
+    f.put(0x1400, &[0xc3]);
+    let image = f.image(true);
+    let allowance = crate::limits::x86_relative_limit(
+        u64::MAX,
+        crate::limits::X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES,
+        4 * 0x4000 + (1 << 20),
+    );
+    assert_eq!(allowance, u64::from(TABLES) * 1024);
+    let work = Rc::new(Work {
+        slot_limit: allowance,
+        ..Work::for_image(&image, Budget::for_image(&image).byte_limit)
+    });
+    let out = discover_with_work(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        false,
+        work.clone(),
+        0,
+    );
+    assert!(!work.slot_cut.get(), "the counted reads fit the allowance");
+    let slots = &out.usage.bounds["dispatch_slot_reads"];
+    assert_eq!((slots.used, slots.limit), (allowance, allowance));
+    assert!(out.usage.bounds["jump_entries_per_table"].bound);
+    let row = |field: fn(&crate::function_map::DiscoveryBound) -> u64| {
+        out.usage
+            .bounds
+            .iter()
+            .filter(|(name, _)| name.starts_with("dispatch_"))
+            .map(|(_, b)| field(b))
+            .sum::<u64>()
+    };
+    let performed = u64::from(TABLES) * 1025;
+    let (accounted, stated) = (row(|b| b.used), row(|b| b.limit));
+    assert_eq!(
+        accounted, performed,
+        "every dispatch-slot read is accounted: {:?}",
+        out.usage.bounds
+    );
+    assert!(
+        performed <= stated,
+        "{performed} slot reads beyond the stated allowance {stated}"
+    );
+}
+
+/// X86-BOUNDS-a (review LOW 1): the guard search itself stops at a cancel.
+/// One block of the shape above, against a probe that answers `true` at its
+/// first ask and a stride that asks at every tick: the first decode's tick
+/// sees the cancel, the search is `Err`, and nothing is decoded after it
+/// (one unit ticked). Without a probe the same search is `Ok(None)` after
+/// its 820 decodes.
+#[test]
+fn x86_bounds_a_a_cancelled_guard_search_is_err_and_decodes_nothing_more() {
+    let mut f = Fixture::new();
+    f.put(0x1040, &[0x90; 40]);
+    f.put(0x1068, &[0x77, 0x09, 0x8b, 0x04, 0x85]);
+    f.ptr(0x106d, 0x3100);
+    f.put(0x1071, &[0xff, 0xe0]);
+    let image = f.image(true);
+    let never = Checkpoint::never();
+    let mut sites = Sites::over(&image, &never);
+    sites.fill(
+        relocation_blocks(&image).unwrap().0,
+        &mut never.stride(cancel::PER_ITEM),
+    );
+    assert!(sites.contains(&0x106d));
+    let mut whole = never.stride(1);
+    assert_eq!(
+        reg_switch::guard(
+            &image,
+            &sites,
+            0x1071,
+            MAX_X86_JUMP_TABLE_ENTRIES,
+            &mut whole
+        ),
+        Ok(None)
+    );
+    assert_eq!(
+        whole.units, 820,
+        "the jmp and 2 + 3 + ... + 40 window decodes"
+    );
+    let probe = cancelling_after(0);
+    let checkpoint = Checkpoint::new(Some(&probe));
+    let mut stride = checkpoint.stride(1);
+    assert_eq!(
+        reg_switch::guard(
+            &image,
+            &sites,
+            0x1071,
+            MAX_X86_JUMP_TABLE_ENTRIES,
+            &mut stride
+        ),
+        Err(())
+    );
+    assert_eq!(stride.units, 1, "nothing is decoded after the cancel");
+}

@@ -1,18 +1,18 @@
 # How often each cancellable door asks its probe over one full run, on
 # fixed inputs (task R8 fix round 1, F2). Generated: never edit by hand.
 #   RDEX_CANCEL_ASKS_BLESS=1 cargo test -p rdex --test cancel_latency every_door_asks
-sources-digest: d4a980b2de35a0763d6dfa11a2e82677b78ead43b85890240a1df4da1cfbf7e6
+sources-digest: afff4d6a78e7f74e6a9e6c3eb4f31f6f0c345661b682431b5915021c97bac52e
 input mshtml.dll: 24055808 bytes, sha256 fb55c42faf7e8ba9
 input SysWOW64/mshtml.dll: 18688000 bytes, sha256 c5d55311b668c263
 input mscorlib.dll: 5445432 bytes, sha256 11ac114c43ecf699
 FunctionMap::of_with on mshtml.dll: 6881 asks
-FunctionMap::of_with on SysWOW64/mshtml.dll: 503734 asks
+FunctionMap::of_with on SysWOW64/mshtml.dll: 503735 asks
 FunctionMap::of_parsed_with on mshtml.dll: 6881 asks
-FunctionMap::of_parsed_with on SysWOW64/mshtml.dll: 503734 asks
+FunctionMap::of_parsed_with on SysWOW64/mshtml.dll: 503735 asks
 FunctionMap::of_with_type_recovery_with on mshtml.dll: 8158 asks
-FunctionMap::of_with_type_recovery_with on SysWOW64/mshtml.dll: 505138 asks
+FunctionMap::of_with_type_recovery_with on SysWOW64/mshtml.dll: 505139 asks
 FunctionMap::of_file_with on mshtml.dll: 8191 asks
-FunctionMap::of_file_with on SysWOW64/mshtml.dll: 505164 asks
+FunctionMap::of_file_with on SysWOW64/mshtml.dll: 505165 asks
 FunctionMap::of_file_with on mscorlib.dll: 54 asks
 rtti::recover_types_with on mshtml.dll: 1360 asks
 rtti::recover_types_with on SysWOW64/mshtml.dll: 1488 asks
@@ -35,4 +35,4 @@ pe_anomalies::read_pe_anomalies_with on mscorlib.dll: 3 asks
 ByteSource::chunks_with (a strings scan) on mshtml.dll: 31 asks
 ByteSource::chunks_with (a strings scan) on SysWOW64/mshtml.dll: 31 asks
 data_map::data_map on mshtml.dll: 30502 asks
-data_map::data_map on SysWOW64/mshtml.dll: 510692 asks
+data_map::data_map on SysWOW64/mshtml.dll: 510693 asks

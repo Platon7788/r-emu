@@ -13,7 +13,13 @@
 //! revision's reader does. The caller then holds the count to the table's
 //! own relocated code-pointer run, through the slot cache, so a count that
 //! is not the run is no bound.
+//!
+//! X86-BOUNDS-a (Codex review of D2/D2a, finding 2): a failed search decodes
+//! up to 819 instructions at one site (39 windows of 2 to 40 bytes), so each
+//! decode ticks the caller's stride, as the engine's other decode loops do,
+//! and a cancel is seen within one stride of decodes.
 use super::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register, Sites};
+use crate::cancel::Stride;
 use crate::pe_image::PeImage;
 use crate::pe_seh_x86::pointer;
 use std::collections::BTreeSet;
@@ -61,10 +67,38 @@ fn decode(image: &PeImage, at: u32) -> Option<Instruction> {
 }
 
 /// The register switch `jmp r32` at `jmp_at` and the entry count its range
-/// check proves, at most `limit`; `None` when any part of the shape is
-/// missing. A pure function of the image and its relocation sites.
-pub(super) fn guard(image: &PeImage, reloc: &Sites, jmp_at: u32, limit: usize) -> Option<Guard> {
-    let jmp = decode(image, jmp_at)?;
+/// check proves, at most `limit`; `Ok(None)` when any part of the shape is
+/// missing. A pure function of the image and its relocation sites. `stride`
+/// is ticked once per decode; `Err` when it saw a cancel, and the search
+/// decodes nothing after that.
+pub(super) fn guard(
+    image: &PeImage,
+    reloc: &Sites,
+    jmp_at: u32,
+    limit: usize,
+    stride: &mut Stride<'_, '_>,
+) -> Result<Option<Guard>, ()> {
+    let mut cancelled = false;
+    let found = search(image, reloc, jmp_at, limit, &mut |at| {
+        if cancelled || stride.tick() {
+            cancelled = true;
+            return None;
+        }
+        decode(image, at)
+    });
+    if cancelled { Err(()) } else { Ok(found) }
+}
+
+/// [`guard`] with every decode made through `decode`, which answers `None`
+/// once a cancel was seen.
+fn search(
+    image: &PeImage,
+    reloc: &Sites,
+    jmp_at: u32,
+    limit: usize,
+    decode: &mut impl FnMut(u32) -> Option<Instruction>,
+) -> Option<Guard> {
+    let jmp = decode(jmp_at)?;
     if jmp.mnemonic() != Mnemonic::Jmp || jmp.op0_kind() != OpKind::Register {
         return None;
     }
@@ -132,7 +166,7 @@ pub(super) fn guard(image: &PeImage, reloc: &Sites, jmp_at: u32, limit: usize) -
     let mut guard_end = load_at;
     let mut spill: Option<(Register, Register, u32, i64)> = None;
     if let Some(reload_at) = reload_start(load_at)
-        && let Some(reload) = decode(image, reload_at)
+        && let Some(reload) = decode(reload_at)
         && reload.op1_kind() == OpKind::Memory
     {
         guard_end = reload_at;
@@ -223,7 +257,7 @@ pub(super) fn guard(image: &PeImage, reloc: &Sites, jmp_at: u32, limit: usize) -
         let mut at = start;
         let mut tiles = true;
         while at < cmp_end {
-            let Some(i) = decode(image, at) else {
+            let Some(i) = decode(at) else {
                 tiles = false;
                 break;
             };
