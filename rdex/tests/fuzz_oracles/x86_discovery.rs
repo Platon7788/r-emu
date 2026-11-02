@@ -1,10 +1,13 @@
 //! PE32 discovery through the public file door, after the image oracle.
-//! The ordinary and traced doors must agree. Memory, CPU and the decode work
-//! follow file length: the decode allowance is derived from the bytes the
-//! file holds, not from the code size its headers declare, which is what
-//! production's own budget (`Budget::for_image`) follows (task X86-REVIEWFIX,
-//! adversarial review Medium 6). Production's reported limit is also held to
-//! a restatement of that formula, a tripwire against a changed limit.
+//! The ordinary and traced doors must agree. Memory and CPU follow file
+//! length. Production's work follows the executable bytes the file holds,
+//! not the code size its headers declare (task X86-BOUNDS-M2, adversarial
+//! review C, Medium 2, remedy (a)): every production-only work counter, and
+//! the decode work through them, is held here to the bound production now
+//! states over those bytes (`limits::x86_work_basis`). The shared decode
+//! budget still follows the declared code (`Budget::for_image`, as the
+//! laboratory defines it); its reported limit is held to a restatement of
+//! that formula, a tripwire against a changed limit.
 use std::time::Duration;
 
 use rdex::function_map::{FunctionMap, FunctionMapOptions};
@@ -14,6 +17,12 @@ use rdex::pe_image::PeImage;
 pub struct Checked {
     pub decoded: u64,
     pub allowance: u64,
+    /// The executable bytes the image holds, `present` in the bounds below.
+    pub present: u64,
+    /// Production's instruction visits.
+    pub visits: u64,
+    /// Production's relation visits.
+    pub relation_visits: u64,
     pub peak: usize,
     pub allocated: usize,
     pub cpu: Duration,
@@ -27,35 +36,70 @@ pub fn memory_bound(bytes: usize) -> u64 {
     (bytes as u64).saturating_mul(512).saturating_add(64 << 20)
 }
 
-/// The decode work a file of `bytes` bytes may cost, from its length alone:
-/// `DECODE_PER_FILE_BYTE × bytes + DECODE_BASE`. Production's budget is
-/// 4 × the code its sections declare + 1 MiB (at most 256 MiB), so a file
-/// that declares far more code than it holds could decode far more than it
-/// holds under that budget; this bound is what catches it. The constants:
-/// see `DECODE_PER_FILE_BYTE`.
-pub fn decode_bound(bytes: usize) -> u64 {
-    (bytes as u64)
-        .saturating_mul(DECODE_PER_FILE_BYTE)
-        .saturating_add(DECODE_BASE)
+/// The executable bytes `image` holds: the present bytes of every section
+/// whose start is code, which is what production's work basis follows (its
+/// `Backed`, computed here through the public image API). At most the
+/// file's length, unless section headers map one raw range at several
+/// RVAs, when each mapping counts; never declared zero fill.
+pub fn present_code(image: &PeImage) -> u64 {
+    image
+        .sections()
+        .iter()
+        .filter(|s| image.is_code_rva(s.rva))
+        .flat_map(|s| image.image().runs(s.rva as usize..s.end_rva() as usize))
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum()
 }
 
-/// The slope, above production's 4 per declared code byte: for a file whose
-/// code is what it holds, production's whole budget (4 × code + 1 MiB) fits
-/// under this bound, so the bound refuses decode work that followed
-/// declared, unheld code, or that aliased sections multiplied past the
-/// file's length. Measured 2026-10-31 (task X86-REVIEWFIX,
-/// `every_x86_discovery_corpus_input_holds_to_its_oracle` over the 6,130-input
-/// campaign corpus, 3,155 of which reach discovery, and the eleven seeds):
-/// at most 8.70 decoded bytes per input byte (inputs of 4 KiB and more,
-/// base included), 1.0 on the one-MiB `call` stream.
-const DECODE_PER_FILE_BYTE: u64 = 16;
-/// The base: production's 1 MiB floor and the zero fill a small file
-/// declares. Measured the same day: the largest decode of any input is
-/// 133,442 bytes, from the 2,560-byte `zero-fill-code-64mib` seed whose
-/// `.text` declares 64 MiB (production's budget for it: 256 MiB); the
-/// decode cache's unbacked allowance stops it there. The base is 31 times
-/// that.
-const DECODE_BASE: u64 = 4 << 20;
+/// The work production states for `present` executable bytes held
+/// (`limits::x86_work_basis`, restated: the crate's constants are not
+/// public): `ceil(per_64 / 64 * (20 * present + 1.5 MiB))` units of a counter
+/// whose limit production takes as `per_64` sixty-fourths of its work basis.
+/// The basis is the smaller of this and the decode budget, so this is an
+/// upper bound whatever the sections declare.
+pub fn work_bound(present: u64, per_64: u64) -> u64 {
+    present
+        .saturating_mul(WORK_BYTES_PER_PRESENT_BYTE)
+        .saturating_add(WORK_BASE_BYTES)
+        .saturating_mul(per_64)
+        .div_ceil(64)
+}
+
+/// The decode work a file whose code holds `present` bytes may cost: at most
+/// [`DECODE_PER_VISIT`] bytes per instruction visit, so at most
+/// `375 * present + 29,491,200` bytes (and never above the shared budget).
+/// Until task X86-BOUNDS-M2 this was `16 * file + 4 MiB`, a bound measured
+/// over the campaign corpus (8.70 decoded bytes per input byte at most) that
+/// production did not guarantee: its work bounds followed the declared code,
+/// so a stretch of zero fill that each of many roots re-enters was walked
+/// once per root (the seed `zero-fill-reentered-by-every-root`: 60,945,501
+/// instruction visits from 8,704 bytes before the task).
+pub fn decode_bound(present: u64) -> u64 {
+    work_bound(present, VISITS_PER_64).saturating_mul(DECODE_PER_VISIT)
+}
+
+/// Production's work basis per present executable byte, and its constant:
+/// `limits::X86_WORK_BYTES_PER_BACKED_BYTE` and `X86_WORK_BASE_BYTES`, the
+/// decode budget's `4 * code + 1 MiB` over the present bytes and the two
+/// two-byte zero-fill entries per present byte, plus 65,536, that the
+/// decode cache admits.
+const WORK_BYTES_PER_PRESENT_BYTE: u64 = 20;
+const WORK_BASE_BYTES: u64 = (1 << 20) + 4 * 2 * 65_536;
+/// The bounds production takes over its work basis, in 64ths
+/// (`limits::X86_*_PER_64_BUDGET_BYTES`), by the trace's row name. The
+/// lookahead row is at most a 1,024th of the relation visits.
+const VISITS_PER_64: u64 = 80;
+const WORK_ROWS: [(&str, u64); 5] = [
+    ("instruction_visits", VISITS_PER_64),
+    ("relation_visits", 68),
+    ("relation_entries", 17),
+    ("proposals", 4),
+    ("dispatch_slot_reads", 1),
+];
+/// The most bytes one instruction visit charges to the shared decode
+/// budget: an instruction's length, or 15 when it does not decode; the
+/// closed-form R4 pass charges its members' sum with as many visits.
+const DECODE_PER_VISIT: u64 = 15;
 
 pub fn check(bytes: &[u8]) -> Result<Checked, String> {
     super::alloc::assert_installed("x86_discovery");
@@ -74,11 +118,13 @@ pub fn check(bytes: &[u8]) -> Result<Checked, String> {
                     ..Checked::default()
                 });
             }
-            let allowance = decode_bound(bytes.len());
+            let present = present_code(&image);
+            let allowance = decode_bound(present);
             // A restatement, not an independent bound: `Budget::for_image`'s
             // formula over the declared code, a tripwire against a changed
-            // limit (the file-linear bound above cannot see one: production's
-            // whole budget fits under it for a file that holds its code).
+            // limit (the work bounds below cannot see one: the shared budget
+            // is not a production-only bound, and its decode work is held
+            // through the instruction visits).
             let restated = image
                 .sections()
                 .iter()
@@ -121,17 +167,44 @@ pub fn check(bytes: &[u8]) -> Result<Checked, String> {
                     decoded.limit
                 ));
             }
-            if decoded.used > allowance {
+            // Production's work, held to the bound it states over the bytes
+            // present (task X86-BOUNDS-M2): the counter itself, not only its
+            // limit, so a counter that outgrew its limit is seen here too.
+            let row = |name: &str| {
+                trace
+                    .bounds
+                    .get(name)
+                    .ok_or_else(|| format!("x86_discovery: missing work bound {name}"))
+            };
+            for (name, per_64) in WORK_ROWS {
+                let bound = work_bound(present, per_64);
+                let used = row(name)?.used;
+                if used > bound {
+                    return Err(format!(
+                        "x86_discovery: {name} {used} over the {bound} production states for {present} executable bytes held ({}-byte file)",
+                        bytes.len()
+                    ));
+                }
+            }
+            let visits = row("instruction_visits")?.used;
+            let relation_visits = row("relation_visits")?.used;
+            let lookahead = row("dispatch_lookahead_reads")?.used;
+            if lookahead > relation_visits / 1024 {
                 return Err(format!(
-                    "x86_discovery: decoded {} bytes (production's limit {}) over the file-linear allowance {allowance} for a {}-byte file",
+                    "x86_discovery: {lookahead} lookahead reads over a 1,024th of {relation_visits} relation visits"
+                ));
+            }
+            if decoded.used > visits.saturating_mul(DECODE_PER_VISIT) || decoded.used > allowance {
+                return Err(format!(
+                    "x86_discovery: decoded {} bytes (production's limit {}) in {visits} instruction visits, over {DECODE_PER_VISIT} a visit or the allowance {allowance} for {present} executable bytes held ({}-byte file)",
                     decoded.used,
                     decoded.limit,
                     bytes.len()
                 ));
             }
             // A tripwire, not an independent bound: each limit is production's
-            // own, which its work counters refuse to pass. Only the decode
-            // allowance above is derived here, from the file's length.
+            // own, which its work counters refuse to pass. The bounds above are
+            // derived here, from the bytes present.
             for (name, bound) in &trace.bounds {
                 if bound.used > bound.limit {
                     return Err(format!(
@@ -146,6 +219,9 @@ pub fn check(bytes: &[u8]) -> Result<Checked, String> {
             Ok(Checked {
                 decoded: decoded.used,
                 allowance,
+                present,
+                visits,
+                relation_visits,
                 ..Checked::default()
             })
         })
@@ -171,6 +247,16 @@ pub fn check(bytes: &[u8]) -> Result<Checked, String> {
             usage.total
         ));
     }
+    // The base covers the constant term of the work production states for
+    // any file (task X86-BOUNDS-M2: 1,966,080 instruction visits and
+    // 1,671,168 relation visits a door, see `work_bound`), which a file of a
+    // few KB can reach: the `zero-fill-reentered-by-every-root` seed spends
+    // 1.53 s of a debug build's CPU on its 2,004,480 visits through both
+    // doors (2026-11-02), 70% of the 2.17 s the old 2 s base gave its 8,704
+    // bytes. 4 s is 2.6 times it. That is measured on a shape that reaches
+    // the instruction-visit constant only; one that also spends the
+    // relation-visit constant has not been measured, and is what to measure
+    // first if this base is ever reached.
     super::work::hold(
         "x86_discovery",
         "file bytes",
@@ -178,7 +264,7 @@ pub fn check(bytes: &[u8]) -> Result<Checked, String> {
         bytes.len() as u64,
         super::work::Linear {
             per_unit: Duration::from_micros(20),
-            base: Duration::from_secs(2),
+            base: Duration::from_secs(4),
         },
     )?;
     checked.peak = usage.peak;

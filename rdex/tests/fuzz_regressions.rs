@@ -305,6 +305,8 @@ fn every_x86_discovery_finding_and_seed_holds_to_its_oracle() {
         "e8-stream-one-mib",
         "call-to-self-chain",
         "zero-fill-code-64mib",
+        "zero-fill-reentered-every-round",
+        "zero-fill-reentered-by-every-root",
     ] {
         assert!(home.join(name).is_file(), "missing hostile seed: {name}");
     }
@@ -312,8 +314,8 @@ fn every_x86_discovery_finding_and_seed_holds_to_its_oracle() {
         fuzz_oracles::x86_discovery::check(bytes).map(|c| format!("{c:?}"))
     });
     assert!(
-        seeds >= 11,
-        "x86 discovery must replay its source, late-slot chain and seven hostile seeds"
+        seeds >= 13,
+        "x86 discovery must replay its source, late-slot chain and nine hostile seeds"
     );
     let _serial = serial();
     for seed in inputs_in(&home) {
@@ -325,9 +327,12 @@ fn every_x86_discovery_finding_and_seed_holds_to_its_oracle() {
             seed.display()
         );
         eprintln!(
-            "x86_discovery seed {}: {} bytes, decoded {} of {}, peak {}, allocated {}, cpu {:?}",
+            "x86_discovery seed {}: {} bytes, {} executable bytes held, {} instruction visits, {} relation visits, decoded {} of {}, peak {}, allocated {}, cpu {:?}",
             seed.file_name().unwrap().to_string_lossy(),
             bytes.len(),
+            checked.present,
+            checked.visits,
+            checked.relation_visits,
             checked.decoded,
             checked.allowance,
             checked.peak,
@@ -1535,8 +1540,9 @@ fn every_x86_discovery_corpus_input_holds_to_its_oracle() {
     let _serial = serial();
     let (mut inputs, mut reached, mut most) = (0usize, 0usize, 0usize);
     let mut worst = (0f64, String::new());
-    // Task X86-REVIEWFIX (Medium 6): the decode work per input byte, the
-    // measurement the oracle's file-linear decode bound is set from.
+    // Task X86-REVIEWFIX (Medium 6): the decode work per input byte, reported
+    // (since task X86-BOUNDS-M2 the oracle holds it to the bound production
+    // states, not to a measured slope).
     let (mut most_decoded, mut decode_worst) = (0u64, (0f64, String::new()));
     for input in inputs_in(Path::new(&dir)) {
         let bytes = std::fs::read(&input).unwrap();

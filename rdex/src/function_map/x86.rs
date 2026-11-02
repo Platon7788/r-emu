@@ -901,8 +901,11 @@ fn grown(len: usize, capacity: usize) -> usize {
 
 /// Independent limits for repeated instruction work and relation-entry visits.
 /// Values are calibrated from the complete development maximum, then multiplied
-/// by four, and follow the image's decode budget (`Work::for_budget`). No
-/// shared decode charge is changed by either guard.
+/// by four, and follow the image's work basis (`Work::for_budget` over
+/// `limits::x86_work_basis`: the decode budget, or the same formula over the
+/// code the decode-cache allowance admits for the executable bytes the image
+/// backs, when that is smaller). No shared decode charge is changed by
+/// either guard.
 #[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 struct Work {
     instructions: Cell<u64>,
@@ -1079,12 +1082,20 @@ impl Work {
         at.each_ref().map(Cell::get)
     }
     /// The production limits for `image`, whose decode budget is
-    /// `byte_limit`: [`for_budget`](Self::for_budget), and the decode-cache
-    /// allowance over the executable bytes the image backs.
+    /// `byte_limit`: [`for_budget`](Self::for_budget) over the work basis,
+    /// and the decode-cache allowance, both over the executable bytes the
+    /// image backs. Task X86-BOUNDS-M2 (adversarial review C, Medium 2):
+    /// the work bounds follow `limits::x86_work_basis`, the smaller of the
+    /// decode budget and the same formula over the code the allowance can
+    /// admit for the backed bytes, so a file that declares far more code
+    /// than it holds gets the work bounds of what it holds (`25X +
+    /// 1,966,080` instruction visits for `X` backed bytes; the whole
+    /// statement is at `x86_work_basis`). The decode budget, shared with
+    /// the laboratory, is unchanged.
     fn for_image(image: &PeImage, byte_limit: u64) -> Self {
         use crate::limits::{
             MAX_X86_UNBACKED_DECODE_ENTRIES, MAX_X86_UNBACKED_DECODE_PAGES,
-            X86_DECODE_ENTRIES_PER_BACKED_BYTE, X86_DECODE_PAGES_PER_BACKED_PAGE,
+            X86_DECODE_ENTRIES_PER_BACKED_BYTE, X86_DECODE_PAGES_PER_BACKED_PAGE, x86_work_basis,
         };
         let backed = Backed::of(image);
         let entries = backed
@@ -1096,11 +1107,12 @@ impl Work {
             .div_ceil(256)
             .saturating_mul(X86_DECODE_PAGES_PER_BACKED_PAGE)
             .saturating_add(MAX_X86_UNBACKED_DECODE_PAGES);
+        let basis = x86_work_basis(byte_limit, backed.bytes);
         Self {
             cache_entry_limit: usize::try_from(entries).unwrap_or(usize::MAX),
             cache_page_limit: usize::try_from(pages).unwrap_or(usize::MAX),
             backed,
-            ..Self::for_budget(byte_limit)
+            ..Self::for_budget(basis)
         }
     }
     /// The limits for an image whose decode budget is `byte_limit` (review
@@ -2406,7 +2418,8 @@ impl<'a> Engine<'a, '_, '_> {
     /// label's walk is as large as the switch's reach (X86-H9 attribution:
     /// 1,518 such walks, 6.96 MB walked, on a clang-cl SQLite build). Each
     /// slot read is held within the dispatch-slot bound and the
-    /// retained-bytes ceiling, as the walk's read is: a refusal is the named
+    /// retained-bytes ceiling, and each slot iteration to the relation-visit
+    /// bound (X86-BOUNDS-M2), as the walk's read is: a refusal is the named
     /// local cut (PE0370), and no round runs after it. The walk's own reads
     /// of these tables later find every slot cached and published.
     /// X86-NOCF-D2a: the same pass reads the tables of register switches
@@ -2563,10 +2576,16 @@ impl<'a> Engine<'a, '_, '_> {
         Ok(Some(guard))
     }
     /// One table of [`read_dispatch_tables`](Self::read_dispatch_tables):
-    /// false when a bound or a cancel stopped it.
+    /// false when a bound or a cancel stopped it. Task X86-BOUNDS-M2
+    /// (adversarial review C, Low 1): one stride tick and one relation unit
+    /// per slot iteration, the terminating read included, as
+    /// [`dispatch`](Self::dispatch) charges, so a replay of cached slots
+    /// (many sites naming one table, or overlapping tables) is work the
+    /// relation-visit bound sees. A refused unit is the named local cut
+    /// (PE0370), and no round runs after it.
     fn read_table_early(&mut self, table: u32) -> bool {
         for n in 0..MAX_X86_JUMP_TABLE_ENTRIES {
-            if self.stride.tick() {
+            if self.stride.tick() || !self.work.relation() {
                 return false;
             }
             let Some(slot) = table.checked_add(4 * n as u32) else {

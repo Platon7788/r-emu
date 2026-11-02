@@ -7286,3 +7286,154 @@ fn x86_bounds_a_a_cancelled_guard_search_is_err_and_decodes_nothing_more() {
     );
     assert_eq!(stride.units, 1, "nothing is decoded after the cancel");
 }
+
+/// Task X86-BOUNDS-M2 (adversarial review C, Medium 2, remedy (a)): the
+/// production-only work bounds follow the executable bytes the image backs,
+/// not the code its headers declare. `.text` holds 0x400 bytes and declares
+/// 16 MiB, so the shared decode budget is `4 * 16 MiB + 1 MiB`, unchanged,
+/// while every work bound is taken over `20 * backed + 1.5 MiB`
+/// (`limits::x86_work_basis`). The control, an image that holds the code it
+/// declares, keeps the budget's limits.
+#[test]
+fn x86_bounds_m2_production_work_bounds_follow_the_backed_bytes() {
+    use crate::limits::{
+        MAX_X86_DISCOVERY_VISITS, MAX_X86_RELATION_ENTRIES, MAX_X86_RELATION_VISITS,
+        X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES, X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES,
+        X86_PROPOSALS_PER_64_BUDGET_BYTES, X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
+        X86_RELATION_VISITS_PER_64_BUDGET_BYTES, x86_relative_limit,
+    };
+    const DECLARED: u32 = 16 << 20;
+    let limits = |work: &Work| {
+        [
+            work.instruction_limit,
+            work.relation_limit,
+            work.entry_limit,
+            work.proposal_limit,
+            work.slot_limit,
+        ]
+    };
+    let over = |basis: u64| {
+        [
+            x86_relative_limit(
+                MAX_X86_DISCOVERY_VISITS,
+                X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES,
+                basis,
+            ),
+            x86_relative_limit(
+                MAX_X86_RELATION_VISITS,
+                X86_RELATION_VISITS_PER_64_BUDGET_BYTES,
+                basis,
+            ),
+            x86_relative_limit(
+                MAX_X86_RELATION_ENTRIES,
+                X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
+                basis,
+            ),
+            x86_relative_limit(u64::MAX, X86_PROPOSALS_PER_64_BUDGET_BYTES, basis),
+            x86_relative_limit(u64::MAX, X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES, basis),
+        ]
+    };
+    let mut code = vec![0xcc; 0x400];
+    code[0] = 0xc3;
+    let data_rva = 0x1000 + DECLARED;
+    let mut file = test_image::build_file(
+        false,
+        &[
+            (".text", 0x1000, test_image::CODE, code.clone()),
+            (".rdata", data_rva, test_image::RDATA, vec![0; 0x10]),
+        ],
+        &[],
+        0x1000,
+    );
+    // `.text`'s VirtualSize: a PE32 section table starts at 0x58 + 0xE0.
+    let table = 0x58 + 0xE0;
+    file[table + 8..table + 12].copy_from_slice(&DECLARED.to_le_bytes());
+    let image = PeImage::load(&file).unwrap();
+    let budget = Budget::for_image(&image);
+    assert_eq!(budget.byte_limit, 4 * u64::from(DECLARED) + (1 << 20));
+    let work = Work::for_image(&image, budget.byte_limit);
+    assert_eq!(work.backed.bytes, 0x400);
+    assert_eq!(
+        limits(&work),
+        over(20 * 0x400 + (3 << 19)),
+        "the work bounds follow the 0x400 backed bytes, not the declared 16 MiB"
+    );
+    assert!(work.instruction_limit < over(budget.byte_limit)[0]);
+    assert_eq!(work.instruction_limit, 25 * 0x400 + 1_966_080);
+    // The control: the same code, held as declared.
+    let honest = test_image::build(
+        false,
+        &[
+            (".text", 0x1000, test_image::CODE, code),
+            (".rdata", 0x2000, test_image::RDATA, vec![0; 0x10]),
+        ],
+        &[],
+        0x1000,
+    );
+    let budget = Budget::for_image(&honest);
+    let work = Work::for_image(&honest, budget.byte_limit);
+    assert!(work.backed.bytes >= 0x400);
+    assert_eq!(limits(&work), over(budget.byte_limit));
+}
+
+/// Task X86-BOUNDS-M2 (adversarial review C, Low 1): the pre-read charges
+/// one relation unit per slot iteration, as `dispatch` does, so its replay
+/// of cached slots is work a bound sees. Eight relocated `jmp
+/// [eax*4+0x4000]` sites name one table of 1,024 code pointers, and no walk
+/// reaches them, so only the pre-read reads the table: once, then seven
+/// replays. Against the same image with one site, at least 7 * 1,024 more
+/// relation units must be taken; and a relation-visit bound of three
+/// tables' worth is the named local cut, before any round.
+#[test]
+fn x86_bounds_m2_the_pre_read_replay_is_charged_to_the_relation_bound() {
+    const SITES: u32 = 8;
+    let shape = |sites: u32| {
+        let mut f = Fixture::new();
+        f.data.resize(0x2000, 0);
+        f.put(0x1000, &[0xc3]);
+        for k in 0..sites {
+            f.put(0x1100 + 16 * k, &[0xff, 0x24, 0x85]);
+            f.ptr(0x1103 + 16 * k, 0x4000);
+        }
+        for n in 0..1024 {
+            f.ptr(0x4000 + 4 * n, 0x1400);
+        }
+        f.put(0x1400, &[0xc3]);
+        f.image(true)
+    };
+    let run = |image: &PeImage, work: Work| {
+        let work = Rc::new(work);
+        let out = discover_with_work(
+            image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(image),
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        );
+        (out, work)
+    };
+    let production = |image: &PeImage| Work::for_image(image, Budget::for_image(image).byte_limit);
+    let one = shape(1);
+    let many = shape(SITES);
+    let (_, w1) = run(&one, production(&one));
+    let (out, w8) = run(&many, production(&many));
+    assert!(!w8.cut.get());
+    assert_eq!(out.usage.bounds["dispatch_slot_reads"].used, 1024);
+    let added = w8.relations.get() - w1.relations.get();
+    assert!(
+        added >= u64::from(SITES - 1) * 1024,
+        "seven replays of a 1,024-slot table added {added} relation units"
+    );
+    let (out, work) = run(
+        &many,
+        Work {
+            relation_limit: 3 * 1024,
+            ..production(&many)
+        },
+    );
+    assert!(work.relation_cut.get() && work.cut.get());
+    assert!(out.usage.bounds["relation_visits"].bound);
+    assert_eq!(out.usage.bounds["promotion_rounds"].used, 0);
+}

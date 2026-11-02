@@ -795,7 +795,122 @@ fn x86_discovery_fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("e8-stream-one-mib", e8),
         ("call-to-self-chain", chain.file(true)),
         ("zero-fill-code-64mib", fill),
+        (
+            "zero-fill-reentered-every-round",
+            zero_fill_reentered_every_round(),
+        ),
+        (
+            "zero-fill-reentered-by-every-root",
+            zero_fill_reentered_by_every_root(),
+        ),
     ]
+}
+
+/// Where the two X86-BOUNDS-M2 seeds' zero fill starts: `.text` holds
+/// 0x400 bytes at 0x1000 and declares 0x1000 + [`M2_FILL_BYTES`], so from
+/// here to 0x20000 it is zero fill, 61,440 two-byte `add [eax],al`s, within
+/// the decode cache's unbacked allowance (65,536 entries and two per backed
+/// byte), so no cache cut ends a run.
+const M2_FILL: u32 = 0x2000;
+const M2_FILL_BYTES: u32 = 0x1E000;
+
+/// The `zero-fill-reentered-every-round` seed (task X86-BOUNDS-M2,
+/// adversarial review C, Medium 2, the review's scenario): a file of a few
+/// KB whose code declares 64 MiB, so the shared decode budget is the
+/// 256 MiB ceiling. `.text` holds 40 levels, 16 bytes apart: level `k`
+/// calls level `k + 1` and `M2_FILL + 2k`, then returns, so each round
+/// finds one more level and one more call into the fill. Measured on
+/// 9a036086: 41 rounds, 63,362 instruction visits and 129,124 decode bytes,
+/// all within the bound production now states: a call into a stretch
+/// already walked is not walked again in a later round, and each later round
+/// decodes only the fill's call targets again (R4, under the round memo).
+fn zero_fill_reentered_every_round() -> Vec<u8> {
+    const LEVELS: u32 = 40;
+    fn call(code: &mut [u8], site: u32, target: u32) {
+        let o = (site - 0x1000) as usize;
+        code[o] = 0xe8;
+        code[o + 1..o + 5].copy_from_slice(&target.wrapping_sub(site + 5).to_le_bytes());
+    }
+    let mut code = vec![0xcc; 0x400];
+    for k in 0..LEVELS {
+        let at = 0x1000 + 16 * k;
+        let o = (at - 0x1000) as usize;
+        if k + 1 < LEVELS {
+            call(&mut code, at, at + 16);
+        } else {
+            code[o..o + 5].copy_from_slice(&[0x90; 5]);
+        }
+        call(&mut code, at + 5, M2_FILL + 2 * k);
+        code[o + 10] = 0xc3;
+    }
+    m2_fill_file(code, &[0x1000])
+}
+
+/// The `zero-fill-reentered-by-every-root` seed (task X86-BOUNDS-M2): the
+/// shape that shows the gap the review named. `.text` holds a `ret` at
+/// 0x1000; `.rdata` holds 1,000 relocated pointers into the fill,
+/// `M2_FILL + 2k`, each a root whose walk runs through the rest of the fill
+/// to `.text2`'s `ret`. Measured on 9a036086, from 8,704 bytes: 60,945,501
+/// instruction visits, 245,309,406 relation visits, 60,943,503 relation
+/// entries and 1.89 GB retained (40 s of a debug build for one door), where
+/// production now states 2,004,480 visits for its 1,536 executable bytes
+/// held, and cuts there.
+fn zero_fill_reentered_by_every_root() -> Vec<u8> {
+    const ROOTS: u32 = 1_000;
+    let mut code = vec![0xcc; 0x400];
+    code[0] = 0xc3;
+    let mut pointers = vec![0x1000];
+    pointers.extend((0..ROOTS).map(|k| M2_FILL + 2 * k));
+    m2_fill_file(code, &pointers)
+}
+
+/// The two X86-BOUNDS-M2 seeds' file: `.text` (`code`, 0x400 bytes, over
+/// the fill, see [`M2_FILL`]); `.text2` right after the fill, executable,
+/// beginning with `ret` so a walk through the fill ends there, and declaring
+/// 64 MiB; `.rdata` past it with a relocated pointer to each of `pointers`,
+/// each with its HIGHLOW entry in `.reloc`.
+fn m2_fill_file(code: Vec<u8>, pointers: &[u32]) -> Vec<u8> {
+    const DECLARED: u32 = 64 << 20;
+    let text2 = M2_FILL + M2_FILL_BYTES;
+    let mut tail = vec![0xcc; 0x200];
+    tail[0] = 0xc3;
+    let data_rva = text2 + DECLARED;
+    let data: Vec<u8> = pointers
+        .iter()
+        .flat_map(|&at| (0x1000_0000u32 + at).to_le_bytes())
+        .collect();
+    let mut relocations = Vec::new();
+    let sites = pointers.len() as u32;
+    for page in 0..sites.div_ceil(1024) {
+        let first = page * 1024;
+        let mut entries: Vec<u16> = (first..(first + 1024).min(sites))
+            .map(|n| 0x3000 | (4 * (n - first)) as u16)
+            .collect();
+        if !entries.len().is_multiple_of(2) {
+            entries.push(0);
+        }
+        relocations.extend((data_rva + 0x1000 * page).to_le_bytes());
+        relocations.extend((8 + 2 * entries.len() as u32).to_le_bytes());
+        relocations.extend(entries.iter().flat_map(|s| s.to_le_bytes()));
+    }
+    let reloc_rva = data_rva + (data.len() as u32).div_ceil(0x1000) * 0x1000;
+    let mut file = test_image::build_file(
+        false,
+        &[
+            (".text", 0x1000, test_image::CODE, code),
+            (".text2", text2, test_image::CODE, tail),
+            (".rdata", data_rva, test_image::RDATA, data),
+            (".reloc", reloc_rva, test_image::RDATA, relocations.clone()),
+        ],
+        &[(5, reloc_rva, relocations.len() as u32)],
+        0x1000,
+    );
+    // The two code sections' VirtualSize fields: the section table of a
+    // PE32 image starts at 0x58 + 0xE0, 40 bytes a header, field +8.
+    let table = 0x58 + 0xE0;
+    file[table + 8..table + 12].copy_from_slice(&(0x1000 + M2_FILL_BYTES).to_le_bytes());
+    file[table + 48..table + 52].copy_from_slice(&DECLARED.to_le_bytes());
+    file
 }
 
 /// The `zero-fill-code-64mib` seed: `.text` at 0x1000 holds 0x200 bytes
@@ -850,7 +965,7 @@ fn x86_discovery_fuzz_seeds_are_the_generators_output() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/x86_discovery");
     let bless = std::env::var("RDEX_X86_DISCOVERY_SEEDS_BLESS").as_deref() == Ok("1");
     let seeds = x86_discovery_fuzz_seeds();
-    assert_eq!(seeds.len(), 11);
+    assert_eq!(seeds.len(), 13);
     for (name, bytes) in seeds {
         let path = home.join(name);
         if bless {

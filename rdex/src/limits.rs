@@ -1737,10 +1737,87 @@ pub(crate) const MAX_X86_RELATION_ENTRIES: u64 = 70_000_000;
 /// A small image gets small limits: an image of a few hundred KB can no
 /// longer spend the 333M visits a 256 MiB budget earns.
 /// Enforced by `function_map/x86.rs` (`Work::for_budget`).
+///
+/// Task X86-BOUNDS-M2 (adversarial review C, Medium 2): the `byte_limit`
+/// these limits are taken over is no longer the decode budget alone but
+/// [`x86_work_basis`], the smaller of it and the same formula over the
+/// code the decode cache can hold for the executable bytes the image
+/// backs. The shared decode budget itself is unchanged.
 pub(crate) const fn x86_relative_limit(cap: u64, per_64: u64, byte_limit: u64) -> u64 {
     let relative = byte_limit.saturating_mul(per_64).div_ceil(64);
     if relative < cap { relative } else { cap }
 }
+/// The basis of x86 discovery's production-only work bounds (task
+/// X86-BOUNDS-M2, adversarial review C, Medium 2, remedy (a)):
+/// `min(byte_limit, X86_WORK_BYTES_PER_BACKED_BYTE * backed +
+/// X86_WORK_BASE_BYTES)`, where `byte_limit` is the shared decode budget
+/// (`4 * declared code + 1 MiB`, at most
+/// [`MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE`]) and `backed` the executable
+/// bytes the image holds (a file's raw data, a dump's captured pages; never
+/// declared zero fill), what the decode-cache allowance already follows.
+/// Every bound [`x86_relative_limit`] makes (instruction visits, relation
+/// visits, relation entries, proposals, dispatch-slot reads, and the
+/// lookahead row's `relation_limit / 1024`) is taken over this basis, so it
+/// follows the bytes present, not the code size the headers declare: a
+/// file of a few KB declaring 64 MiB of `.text` gets a small file's limits.
+/// Being a minimum, it never raises a limit.
+///
+/// The second term is the decode budget's own formula, four times the code
+/// plus 1 MiB, over the code the decode cache can hold for `X` backed
+/// bytes: the `X` bytes themselves and at most `2X + 65,536` entries at
+/// unbacked RVAs (the allowance, [`X86_DECODE_ENTRIES_PER_BACKED_BYTE`] and
+/// [`MAX_X86_UNBACKED_DECODE_ENTRIES`]), each counted as a two-byte
+/// `add [eax],al` of zero fill: `4 * (X + 2 * (2X + 65,536)) + 1 MiB =
+/// 20X + 1,572,864`. So a packed image whose roots lie in the zero fill it
+/// declares, or a dump whose uncaptured pages read as zero fill, has the
+/// work room for every entry its allowance admits (the tests
+/// `a_packed_image_with_roots_in_zero_fill_keeps_its_backed_decisions` and
+/// `a_partially_captured_dump_keeps_its_backed_decisions`, which `4X + 1 MiB`
+/// cut).
+///
+/// The resulting bound on production work, for `X` backed bytes (at most
+/// the file's length, unless section headers map one raw range at several
+/// RVAs, when each mapping counts), whatever the sections declare, each
+/// figure rounded up to a whole unit:
+/// - instruction visits at most `80/64` of the basis, `25X + 1,966,080`;
+/// - relation visits at most `21.25X + 1,671,168`;
+/// - retained relation entries at most `5.3125X + 417,792`;
+/// - proposals at most `1.25X + 98,304`;
+/// - dispatch-slot reads at most `0.3125X + 24,576`, and lookahead reads
+///   at most a 1,024th of the relation visits;
+/// - shared decode charges at most 15 per instruction visit (each charge
+///   follows one visit and is at most 15 bytes, the closed-form R4 pass
+///   included), so at most `375X + 29,491,200` bytes, and never above the
+///   shared decode budget.
+///
+/// `measured:` 2026-11-02 (task X86-BOUNDS-M2) over the x86 equality sets
+/// (development 138, C2 40, D1 100, qjs 24, SysWOW64 6; the sixth set, G4,
+/// is x64 and has no x86 work bounds): on every row the basis is the decode
+/// budget, so every limit is what it was. The rows that declare the most
+/// code beyond what they back, `msvs_whatever_32_Od_gvim` and `_Od_vim`
+/// (both paddings: 2,818,560 backed bytes against 4,204,497 declared), have
+/// a second term over three times their budget. The largest ratio of any
+/// row's counter to its limit, after the change, is 0.372 (relation visits,
+/// `clang-cl-22_o1_qjs.exe`: 1,325,223 of 3,566,464, 0.316 before the
+/// pre-read took a relation unit per slot iteration); on chrome.dll it is
+/// 0.310 (instruction visits, random padding). Every row is within half of
+/// every limit. The rows and their figures are in the task's report.
+/// Enforced by `function_map/x86.rs` (`Work::for_image`).
+pub(crate) const fn x86_work_basis(byte_limit: u64, backed: u64) -> u64 {
+    let held = backed
+        .saturating_mul(X86_WORK_BYTES_PER_BACKED_BYTE)
+        .saturating_add(X86_WORK_BASE_BYTES);
+    if held < byte_limit { held } else { byte_limit }
+}
+/// Work-basis bytes per backed executable byte: 20, the decode budget's
+/// four per code byte over the backed byte and the two two-byte zero-fill
+/// entries the allowance admits for it ([`x86_work_basis`]).
+pub(crate) const X86_WORK_BYTES_PER_BACKED_BYTE: u64 =
+    4 * (1 + 2 * X86_DECODE_ENTRIES_PER_BACKED_BYTE);
+/// The work basis's constant term: 1,572,864, the decode budget's 1 MiB
+/// floor and four times the 2 bytes of each of the allowance's 65,536
+/// unbacked entries ([`x86_work_basis`]).
+pub(crate) const X86_WORK_BASE_BYTES: u64 = (1 << 20) + 4 * 2 * MAX_X86_UNBACKED_DECODE_ENTRIES;
 /// `k` for [`MAX_X86_DISCOVERY_VISITS`]: 80/64 = 1.25. `measured:`
 /// 2026-10-27 at commit 02b55dd2 (the stage-B calibration run, 138 rows):
 /// largest ratio 0.310009, 83,217,474 visits over a 268,435,456-byte budget,
