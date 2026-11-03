@@ -1,5 +1,6 @@
 //! Every tracked `#[test]` is in a file that a test target the gate *runs*
-//! compiles (task GATE-UNRUN-TESTS).
+//! compiles (task GATE-UNRUN-TESTS), under `cfg` gates some such command
+//! turns on (review D LOW-1).
 //!
 //! # Why
 //!
@@ -17,9 +18,9 @@
 //!   blanked) carries a `#[test]` attribute.
 //! - **The commands** are the gate's `cargo test` invocations, read from
 //!   [`GATE`] (each step's `args` and each `then`). One with a harness filter
-//!   after `--` runs only some of its tests, so it makes no file "run" here
-//!   (the feature guard judges filtered tests by name). A cargo flag this
-//!   guard does not know is refused by name.
+//!   after `--` runs only some of its tests, so it makes no file "run" here;
+//!   it runs the `#[test]`s whose function name holds one of its filters. A
+//!   cargo flag this guard does not know is refused by name.
 //! - **The targets** of each command, per workspace member, from its
 //!   manifest: the lib, bins, test targets (auto-discovered and `[[test]]`),
 //!   and examples and benches whose entry says `test = true` when no target
@@ -29,30 +30,45 @@
 //!   built (defaults, the command's `--features` and what they imply).
 //! - **The walk.** From each target's root file, `mod name;` declarations
 //!   (with `#[path]`) and `include!("literal")` are followed, so a file is
-//!   reached when some run target compiles it.
+//!   reached when some run target compiles it. Each way a file is reached
+//!   keeps the command's features and the `cfg` gates of every declaration
+//!   on the way (review D LOW-1).
+//! - **The items.** Each `#[test]` of a reached file is judged under each way
+//!   the file is reached: its own `cfg`s, its enclosing items' and modules'
+//!   (`#![cfg]` included) and the way's chain, evaluated with the way's
+//!   features and `test` on, by the feature guard's predicate reader (host
+//!   atoms take the gate host's values; an atom it does not know is refused
+//!   by name).
 //!
 //! # The rule
 //!
-//! A tracked file that holds a `#[test]` and that no run target reaches is
-//! red, naming the file and its test count, unless it is in
-//! [`UNRUN_TESTS_EXEMPT`] with a reason. An entry whose file is gone, holds
-//! no test, or is reached is red too, so the list cannot go stale.
+//! - A tracked file that holds a `#[test]` and that no run target reaches is
+//!   red, naming the file and its test count, unless it is in
+//!   [`UNRUN_TESTS_EXEMPT`] with a reason. An entry whose file is gone, holds
+//!   no test, or is reached is red too, so the list cannot go stale.
+//! - A `#[test]` in a reached file whose gates are off under every way that
+//!   reaches it (a `cfg(feature = ..)` combination no gate command builds for
+//!   that target, examples included) is red, naming its file, line and
+//!   function, unless the feature guard argues it in `UNRUN_CFG_ALLOWED`.
+//!   One whose gates are false under every feature assignment, through
+//!   target atoms alone (OS, architecture, pointer width, toolchain), is a
+//!   portability arm: admitted and pinned by count ([`PORTABILITY_TESTS`]).
+//!   A private switch the gate never sets (`rdex_x86_validation`, `miri`)
+//!   makes none.
 //!
 //! # What it cannot see
 //!
-//! It judges files, not items, and it does not evaluate `cfg`: a `#[test]`
-//! under a `cfg` that the running configuration turns off is compiled out
-//! inside a reached file, and a `mod` declaration under such a `cfg` is
-//! followed as if it were on, so its file counts as reached. For
-//! `rdex/src` and `rdex/tests` that is `every_feature_gated_item_is_built_by_the_gate`'s
-//! rule; in other files, the `cfg(feature = "serde")` tests of the
-//! `funcpeval` example are run by the `clippy-no-pdb` step's serde-shape
-//! `--example funcpeval` command, which this guard counts. Workspace feature
-//! unification is not modelled, which can only make it stricter.
+//! It reads source text: a `cfg` a macro produces and a `cfg_attr` that
+//! gates a test are outside it, and a filter is matched against the
+//! function's name, not its module path. Workspace feature unification is
+//! not modelled, which can only make it stricter.
 
 #![cfg(test)]
 
-use super::feature_gates::{normalise, parent, scan, strings_in, toml_entries};
+use super::feature_gates::{
+    Pred, Scan, UNRUN_CFG_ALLOWED, cfg_gates_at, eval, normalise, parent, satisfiable, scan,
+    strings_in, toml_entries,
+};
 use crate::gate::steps::{GATE, Step};
 use crate::test_support::masked;
 use crate::util::{git_in, workspace_root};
@@ -67,6 +83,13 @@ const UNRUN_TESTS_EXEMPT: &[(&str, &str)] = &[];
 /// directory: 587 were counted on the base of 2026-11-02 and 588 after task
 /// GATE-UNRUN-TESTS, less a margin.
 const TEST_FILES_FLOOR: usize = 500;
+
+/// `#[test]`s admitted as portability arms (`cfg(not(all(windows,
+/// target_arch = "x86_64")))` and the like: off on the gate host whatever
+/// the features, through target atoms alone): 37 host-oracle skip notices
+/// on 2026-11-03. Pinned exactly, so a new arm is a reviewed one-line diff
+/// (review D LOW-1).
+const PORTABILITY_TESTS: usize = 37;
 
 // ------------------------------------------------------------- manifests
 
@@ -297,8 +320,9 @@ struct Command {
     lib: bool,
     tests: BTreeSet<String>,
     examples: BTreeSet<String>,
-    /// A harness filter after `--`: only some tests run.
-    filtered: bool,
+    /// The harness filters after `--`: when any, only the tests whose name
+    /// holds one run.
+    filters: Vec<String>,
 }
 
 /// The gate's `cargo test` invocations.
@@ -326,7 +350,10 @@ fn test_commands(gate: &[Step]) -> Result<Vec<Command>, String> {
             }
             let mut command = Command {
                 label: label.clone(),
-                filtered: split + 1 < args.len(),
+                filters: args[(split + 1).min(args.len())..]
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
                 ..Command::default()
             };
             let cargo = &args[1..split];
@@ -392,9 +419,12 @@ impl Command {
         package.closure(on)
     }
 
-    /// The root files of `package`'s targets this command runs the tests of.
-    fn run_roots(&self, package: &Package) -> Vec<String> {
-        if self.filtered || !(self.workspace || self.packages.contains(&package.name)) {
+    /// The root files of `package`'s targets this command runs tests of,
+    /// each with the package features the command turns on and its harness
+    /// filters (a filtered command makes no file "run"; it runs the
+    /// `#[test]`s its filters name).
+    fn run_roots(&self, package: &Package) -> Vec<(String, Way)> {
+        if !(self.workspace || self.packages.contains(&package.name)) {
             return Vec::new();
         }
         let on = self.features_of(package);
@@ -415,29 +445,63 @@ impl Command {
                     t.test
                 }
             })
-            .map(|t| t.root.clone())
+            .map(|t| {
+                (
+                    t.root.clone(),
+                    Way {
+                        features: on.clone(),
+                        chain: Vec::new(),
+                        filters: self.filters.clone(),
+                    },
+                )
+            })
             .collect()
     }
 }
 
 // ------------------------------------------------------------------- walk
 
+/// One way a run target compiles a file: the package features its command
+/// turns on, the `cfg` gates of every `mod` declaration and `include!` on
+/// the way from the target's root, and the command's harness filters
+/// (review D LOW-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Way {
+    features: BTreeSet<String>,
+    chain: Vec<Pred>,
+    filters: Vec<String>,
+}
+
 /// Every file reached from `roots` by `mod` declarations and literal
-/// `include!`s, among `files`.
-fn reach(files: &BTreeMap<String, String>, roots: &[String]) -> BTreeSet<String> {
-    let mut reached = BTreeSet::new();
-    // (file, the directory its child modules resolve under)
-    let mut stack: Vec<(String, String)> = roots
+/// `include!`s, among `files`, with each way it is reached. A `mod`
+/// declaration is followed whatever its gates say; the gates go into the
+/// chain, and [`judge`] evaluates them per `#[test]`.
+fn reach(
+    files: &BTreeMap<String, String>,
+    scans: &BTreeMap<&str, Scan>,
+    roots: &[(String, Way)],
+) -> Result<BTreeMap<String, Vec<Way>>, String> {
+    let mut reached: BTreeMap<String, Vec<Way>> = BTreeMap::new();
+    // (file, the directory its child modules resolve under, how)
+    let mut stack: Vec<(String, String, Way)> = roots
         .iter()
-        .filter(|r| files.contains_key(*r))
-        .map(|r| (r.clone(), parent(r)))
+        .filter(|(r, _)| files.contains_key(r))
+        .map(|(r, way)| (r.clone(), parent(r), way.clone()))
         .collect();
-    while let Some((file, dir)) = stack.pop() {
-        if !reached.insert(file.clone()) {
+    while let Some((file, dir, how)) = stack.pop() {
+        let ways = reached.entry(file.clone()).or_default();
+        if ways.contains(&how) {
             continue;
         }
+        ways.push(how.clone());
         let text = &files[&file];
-        let scanned = scan(text);
+        let scanned = &scans[file.as_str()];
+        let gated = |at: usize| -> Result<Way, String> {
+            let mut next = how.clone();
+            next.chain
+                .extend(cfg_gates_at(scanned, at).map_err(|why| format!("{file}: {why}"))?);
+            Ok(next)
+        };
         for decl in scanned.mods.iter().filter(|m| m.external) {
             let mut enclosing: Vec<_> = scanned
                 .mods
@@ -469,24 +533,24 @@ fn reach(files: &BTreeMap<String, String>, roots: &[String]) -> BTreeSet<String>
                 } else {
                     child.trim_end_matches(".rs").to_string()
                 };
-                stack.push((child.clone(), child_dir));
+                stack.push((child.clone(), child_dir, gated(decl.at)?));
             }
         }
-        for included in literal_includes(text) {
+        for (at, included) in literal_includes(text) {
             let path = normalise(&format!("{}/{included}", parent(&file)));
             if files.contains_key(&path) {
                 // Rust resolves an included file's `mod`s against the
                 // including module, not the included file's folder.
-                stack.push((path, dir.clone()));
+                stack.push((path, dir.clone(), gated(at)?));
             }
         }
     }
-    reached
+    Ok(reached)
 }
 
 /// The literal paths of `include!("..")` in `text` (not `include_str!`,
-/// not a computed path).
-fn literal_includes(text: &str) -> Vec<String> {
+/// not a computed path), each with the char offset of its `include!`.
+fn literal_includes(text: &str) -> Vec<(usize, String)> {
     let code: Vec<char> = masked(text).chars().collect();
     let original: Vec<char> = text.chars().collect();
     let needle: Vec<char> = "include!(".chars().collect();
@@ -508,7 +572,7 @@ fn literal_includes(text: &str) -> Vec<String> {
             .iter()
             .take_while(|c| **c != '"')
             .collect();
-        out.push(path);
+        out.push((at, path));
     }
     out
 }
@@ -534,6 +598,91 @@ fn test_count(text: &str) -> usize {
     count
 }
 
+/// Each `#[test]` of `text`: the char offset of the item it marks (past
+/// any further attributes), its line, and `fn name`.
+fn test_items(text: &str) -> Vec<(usize, usize, String)> {
+    let code: Vec<char> = masked(text).chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < code.len() {
+        if code[i] == '#' && code.get(i + 1) == Some(&'[') {
+            let close = (i + 2..code.len())
+                .find(|&j| code[j] == ']')
+                .unwrap_or(code.len());
+            let inner: String = code[i + 2..close]
+                .iter()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if inner == "test" {
+                let line = 1 + code[..i].iter().filter(|c| **c == '\n').count();
+                let mut at = close + 1;
+                loop {
+                    while at < code.len() && code[at].is_whitespace() {
+                        at += 1;
+                    }
+                    if code.get(at) == Some(&'#') && code.get(at + 1) == Some(&'[') {
+                        let mut depth = 0i64;
+                        while at < code.len() {
+                            match code[at] {
+                                '[' => depth += 1,
+                                ']' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        at += 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            at += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let rest: String = code[at.min(code.len())..]
+                    .iter()
+                    .take_while(|c| **c != '{' && **c != '\n')
+                    .collect();
+                let words: Vec<&str> = rest
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let name = words
+                    .iter()
+                    .position(|w| *w == "fn")
+                    .and_then(|k| words.get(k + 1))
+                    .map_or_else(|| rest.trim().to_string(), |n| format!("fn {n}"));
+                out.push((at, line, name));
+            }
+            i = close;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether every host atom of `pred` names the target (its OS, architecture,
+/// pointer width or toolchain), so a predicate false through them alone is
+/// a portability arm rather than a switch the gate never sets.
+fn only_target_atoms(pred: &Pred) -> bool {
+    match pred {
+        Pred::Feature(_) => true,
+        Pred::Host(key, _) => matches!(
+            key.as_str(),
+            "windows"
+                | "unix"
+                | "target_os"
+                | "target_arch"
+                | "target_pointer_width"
+                | "target_env"
+                | "test"
+        ),
+        Pred::All(list) | Pred::Any(list) => list.iter().all(only_target_atoms),
+        Pred::Not(inner) => only_target_atoms(inner),
+    }
+}
+
 // ------------------------------------------------------------------ judge
 
 #[derive(Debug, Default)]
@@ -544,6 +693,13 @@ struct Judgement {
     roots: BTreeSet<String>,
     /// Files with tests no run target reaches, not exempt: `(file, tests)`.
     unrun: Vec<(String, usize)>,
+    /// `#[test]`s in reached files whose `cfg` gates (their own, their
+    /// enclosing items', and the `mod` declarations' on the way) are off in
+    /// every run configuration that reaches the file: `file:line: fn name`.
+    compiled_out: Vec<String>,
+    /// `#[test]`s admitted as portability arms: off on the gate host under
+    /// every feature assignment, through host atoms alone.
+    portability: Vec<String>,
     /// Exemption lines that no longer hold.
     stale: Vec<String>,
 }
@@ -555,6 +711,7 @@ fn judge(
     members: &[(String, String)],
     gate: &[Step],
     exempt: &[(&str, &str)],
+    cfg_allowed: &[(&str, &str, &str)],
 ) -> Result<Judgement, String> {
     let names: BTreeSet<String> = files.keys().cloned().collect();
     let commands = test_commands(gate)?;
@@ -564,12 +721,17 @@ fn judge(
         let package = parse_package(dir, manifest, &names)?;
         for command in &commands {
             for root in command.run_roots(&package) {
-                judgement.roots.insert(format!("{}: {root}", command.label));
+                if root.1.filters.is_empty() {
+                    judgement
+                        .roots
+                        .insert(format!("{}: {}", command.label, root.0));
+                }
                 roots.push(root);
             }
         }
     }
-    let reached = reach(files, &roots);
+    let scans: BTreeMap<&str, Scan> = files.iter().map(|(p, t)| (p.as_str(), scan(t))).collect();
+    let reached = reach(files, &scans, &roots)?;
     judgement.with_tests = files
         .iter()
         .map(|(path, text)| (path.clone(), test_count(text)))
@@ -577,8 +739,49 @@ fn judge(
         .collect();
     let exempt_files: BTreeSet<&str> = exempt.iter().map(|(f, _)| *f).collect();
     for (file, n) in &judgement.with_tests {
-        if !reached.contains(file) && !exempt_files.contains(file.as_str()) {
-            judgement.unrun.push((file.clone(), *n));
+        let ways = reached.get(file).map_or(&[][..], Vec::as_slice);
+        if !ways.iter().any(|way| way.filters.is_empty()) {
+            if !exempt_files.contains(file.as_str()) {
+                judgement.unrun.push((file.clone(), *n));
+            }
+            continue;
+        }
+        for (at, line, item) in test_items(&files[file]) {
+            let gates =
+                cfg_gates_at(&scans[file.as_str()], at).map_err(|why| format!("{file}: {why}"))?;
+            let named = |way: &Way| {
+                way.filters.is_empty() || way.filters.iter().any(|f| item.contains(f.as_str()))
+            };
+            let runs = ways.iter().any(|way| {
+                named(way)
+                    && way
+                        .chain
+                        .iter()
+                        .chain(&gates)
+                        .all(|gate| eval(gate, &way.features, true))
+            });
+            // A portability arm (false under every feature assignment, so
+            // false on the gate host through host atoms alone) never runs
+            // there by design; the feature guard lists and counts the ones
+            // in rdex, and it is not this rule's business elsewhere.
+            // Only target atoms (the OS, the architecture, the toolchain)
+            // make one: a test behind a private switch the gate never sets
+            // (`rdex_x86_validation`, `miri`) is compiled out, not portable.
+            let portability = ways.iter().all(|way| {
+                let all = Pred::All(way.chain.iter().chain(&gates).cloned().collect());
+                !satisfiable(&all, &[true]) && only_target_atoms(&all)
+            });
+            let argued = cfg_allowed
+                .iter()
+                .any(|(f, i, _)| *f == file.as_str() && *i == item.as_str());
+            if !runs && !argued {
+                let into = if portability {
+                    &mut judgement.portability
+                } else {
+                    &mut judgement.compiled_out
+                };
+                into.push(format!("{file}:{line}: {item}"));
+            }
         }
     }
     for (file, reason) in exempt {
@@ -586,7 +789,10 @@ fn judge(
             judgement.stale.push(format!(
                 "{file} ({reason}): no tracked file of that name holds a #[test]"
             ));
-        } else if reached.contains(*file) {
+        } else if reached
+            .get(*file)
+            .is_some_and(|ways| ways.iter().any(|way| way.filters.is_empty()))
+        {
             judgement.stale.push(format!(
                 "{file} ({reason}): a test target the gate runs compiles it now"
             ));
@@ -644,8 +850,14 @@ fn members_on_disk() -> Vec<(String, String)> {
 #[test]
 fn every_tracked_test_is_run_by_the_gate() {
     let files = tracked_files();
-    let judgement = judge(&files, &members_on_disk(), GATE, UNRUN_TESTS_EXEMPT)
-        .unwrap_or_else(|why| panic!("{why}"));
+    let judgement = judge(
+        &files,
+        &members_on_disk(),
+        GATE,
+        UNRUN_TESTS_EXEMPT,
+        UNRUN_CFG_ALLOWED,
+    )
+    .unwrap_or_else(|why| panic!("{why}"));
     for root in &judgement.roots {
         println!("runs: {root}");
     }
@@ -672,6 +884,18 @@ fn every_tracked_test_is_run_by_the_gate() {
             .map(|(f, n)| format!("{f}: {n} #[test]"))
             .collect::<Vec<_>>()
             .join("\n")
+    );
+    assert_eq!(
+        judgement.portability.len(),
+        PORTABILITY_TESTS,
+        "the #[test]s admitted as portability arms moved; read each, then move PORTABILITY_TESTS:\n{}",
+        judgement.portability.join("\n")
+    );
+    assert!(
+        judgement.compiled_out.is_empty(),
+        "{} #[test](s) sit in a file the gate compiles, under cfg gates that are off in every gate command that runs that file's target (run the combination in a gate command, or drop the gate; a feature-off counterpart that checks nothing is argued in UNRUN_CFG_ALLOWED):\n{}",
+        judgement.compiled_out.len(),
+        judgement.compiled_out.join("\n")
     );
     assert!(
         judgement.stale.is_empty(),
@@ -724,7 +948,7 @@ fn a_build_script_and_an_untested_example_are_named() {
     ]);
     let manifest = "[package]\nname = \"p\"\n\n[[example]]\nname = \"f\"\ntest = true\n";
     let members = vec![("p".to_string(), manifest.to_string())];
-    let judgement = judge(&files, &members, &[TEST_STEP], &[]).unwrap();
+    let judgement = judge(&files, &members, &[TEST_STEP], &[], &[]).unwrap();
     let unrun: Vec<&str> = judgement.unrun.iter().map(|(f, _)| f.as_str()).collect();
     assert_eq!(unrun, vec!["p/build.rs", "p/examples/e/m.rs"]);
     assert!(
@@ -772,11 +996,11 @@ fn filters_required_features_and_harness_are_read() {
             "e",
         ]],
     };
-    let judgement = judge(&files, &members, &[filtered], &[]).unwrap();
+    let judgement = judge(&files, &members, &[filtered], &[], &[]).unwrap();
     let unrun: Vec<&str> = judgement.unrun.iter().map(|(f, _)| f.as_str()).collect();
     // The lib only under a filter; `r` needs `b`, off without defaults.
     assert_eq!(unrun, vec!["p/src/lib.rs", "p/tests/h.rs", "p/tests/r.rs"]);
-    let judgement = judge(&files, &members, &[TEST_STEP], &[]).unwrap();
+    let judgement = judge(&files, &members, &[TEST_STEP], &[], &[]).unwrap();
     let unrun: Vec<&str> = judgement.unrun.iter().map(|(f, _)| f.as_str()).collect();
     assert_eq!(unrun, vec!["p/examples/e.rs", "p/tests/h.rs"]);
 }
@@ -791,7 +1015,7 @@ fn a_stale_exemption_is_named() {
         ("p/src/lib.rs", "reached"),
         ("p/gone.rs", "gone"),
     ];
-    let judgement = judge(&files, &members, &[TEST_STEP], &exempt).unwrap();
+    let judgement = judge(&files, &members, &[TEST_STEP], &exempt, &[]).unwrap();
     assert!(judgement.unrun.is_empty(), "{:?}", judgement.unrun);
     assert_eq!(judgement.stale.len(), 2, "{:?}", judgement.stale);
     assert!(judgement.stale[0].starts_with("p/src/lib.rs"));
@@ -820,4 +1044,142 @@ fn an_unknown_cargo_flag_is_refused() {
     };
     let why = test_commands(&[step]).unwrap_err();
     assert!(why.contains("`--ignored`"), "{why}");
+}
+
+/// Review D LOW-1, red first: a `#[test]` in a reached example file whose
+/// `cfg(feature = ..)` gates, its own or a `mod` declaration's, are off in
+/// every command that runs the example is named; one that some command
+/// turns on is not.
+#[test]
+fn a_test_compiled_out_of_a_reached_example_is_named() {
+    let files = tree(&[
+        (
+            "p/examples/e.rs",
+            "#[cfg(feature = \"pdb\")]\nmod m;\nmod n;\nfn main() {}\n#[cfg(test)]\nmod tests {\n#[cfg(feature = \"serde\")]\n#[test]\nfn serde_only() {}\n#[cfg(feature = \"serde\")]\n#[cfg(feature = \"pdb\")]\n#[test]\nfn both() {}\n#[test]\n#[cfg(not(feature = \"pdb\"))]\nfn without_pdb() {}\n}\n",
+        ),
+        ("p/examples/m.rs", TESTED),
+        (
+            "p/examples/n.rs",
+            "#![cfg(all(feature = \"serde\", feature = \"pdb\"))]\n#[test]\nfn inner_gated() {}\n",
+        ),
+    ]);
+    let manifest = "[package]\nname = \"p\"\n\n[features]\ndefault = [\"pdb\"]\npdb = []\nserde = []\n\n[[example]]\nname = \"e\"\ntest = true\n";
+    let members = vec![("p".to_string(), manifest.to_string())];
+    const SERDE_SHAPE: Step = Step {
+        name: "serde",
+        proves: "",
+        args: &[
+            "test",
+            "-p",
+            "p",
+            "--no-default-features",
+            "--features",
+            "serde",
+            "--example",
+            "e",
+        ],
+        env: &[],
+        then: &[],
+    };
+    let judgement = judge(&files, &members, &[TEST_STEP, SERDE_SHAPE], &[], &[]).unwrap();
+    assert!(judgement.unrun.is_empty(), "{:?}", judgement.unrun);
+    assert_eq!(
+        judgement.compiled_out,
+        vec![
+            "p/examples/e.rs:12: fn both",
+            "p/examples/n.rs:2: fn inner_gated",
+        ]
+    );
+    // Without the serde-shape command, the serde-gated and the pdb-off
+    // tests are named too; the `pdb`-gated module's test still runs.
+    let judgement = judge(&files, &members, &[TEST_STEP], &[], &[]).unwrap();
+    assert_eq!(
+        judgement.compiled_out,
+        vec![
+            "p/examples/e.rs:8: fn serde_only",
+            "p/examples/e.rs:12: fn both",
+            "p/examples/e.rs:14: fn without_pdb",
+            "p/examples/n.rs:2: fn inner_gated",
+        ]
+    );
+    // An argued feature-off counterpart is admitted.
+    let allowed = [("p/examples/e.rs", "fn both", "argued")];
+    let judgement = judge(&files, &members, &[TEST_STEP, SERDE_SHAPE], &[], &allowed).unwrap();
+    assert_eq!(
+        judgement.compiled_out,
+        vec!["p/examples/n.rs:2: fn inner_gated"]
+    );
+}
+
+/// Review D LOW-1's counterexample on the real tree: `pdb-symbols` added to
+/// the serde-gated `measure_views_control_is_exact` of the `funcpeval`
+/// example. The workspace run lacks `serde` and the serde-shape run lacks
+/// `pdb-symbols`, so no gate command runs it, and the guard names it.
+#[test]
+fn the_reviews_combined_feature_counterexample_is_named() {
+    let file = "rdex/examples/funcpeval/library_compare.rs";
+    let mut files = tracked_files();
+    let text = files
+        .get_mut(file)
+        .expect("the funcpeval example is tracked");
+    let item = "fn measure_views_control_is_exact()";
+    let normalised = text.replace("\r\n", "\n");
+    let at = normalised
+        .find(item)
+        .unwrap_or_else(|| panic!("{file} no longer holds the review's item"));
+    let above: Vec<&str> = normalised[..at]
+        .lines()
+        .rev()
+        .take(3)
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        above,
+        ["", "#[test]", "#[cfg(feature = \"serde\")]"],
+        "{file}: the review's item is no longer a serde-gated test"
+    );
+    *text = format!(
+        "{}#[cfg(feature = \"pdb-symbols\")] {}",
+        &normalised[..at],
+        &normalised[at..]
+    );
+    let judgement = judge(
+        &files,
+        &members_on_disk(),
+        GATE,
+        UNRUN_TESTS_EXEMPT,
+        UNRUN_CFG_ALLOWED,
+    )
+    .unwrap_or_else(|why| panic!("{why}"));
+    let named: Vec<&String> = judgement
+        .compiled_out
+        .iter()
+        .filter(|s| s.starts_with(file))
+        .collect();
+    assert_eq!(named.len(), 1, "{:?}", judgement.compiled_out);
+    assert!(
+        named[0].ends_with(": fn measure_views_control_is_exact"),
+        "{named:?}"
+    );
+}
+
+/// A test false on the gate host through target atoms alone is a
+/// portability arm; one behind a private switch the gate never sets is
+/// compiled out, though both are false under every feature assignment.
+#[test]
+fn only_target_atoms_make_a_portability_arm() {
+    let files = tree(&[(
+        "p/src/lib.rs",
+        "#[cfg(not(windows))]\n#[test]\nfn off_windows() {}\n#[cfg(rdex_x86_validation)]\n#[test]\nfn private_switch() {}\n",
+    )]);
+    let members = vec![("p".to_string(), "[package]\nname = \"p\"\n".to_string())];
+    let judgement = judge(&files, &members, &[TEST_STEP], &[], &[]).unwrap();
+    assert_eq!(
+        judgement.portability,
+        vec!["p/src/lib.rs:2: fn off_windows"]
+    );
+    assert_eq!(
+        judgement.compiled_out,
+        vec!["p/src/lib.rs:5: fn private_switch"]
+    );
 }

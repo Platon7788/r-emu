@@ -77,8 +77,9 @@
 //! It reads source text, not rustc's view: a `cfg` produced by a macro, a
 //! `cfg!(..)` expression (which removes no code) and the gates of
 //! `examples/`, `benches/` and `build.rs` are outside it (whether a file
-//! holding tests is compiled by a run target at all is the rule of
-//! `every_tracked_test_is_run_by_the_gate`, in `unrun_tests.rs`). A filter
+//! holding tests is compiled by a run target at all, and whether each of its
+//! `#[test]`s is gated on in such a target, examples included, is the rule
+//! of `every_tracked_test_is_run_by_the_gate`, in `unrun_tests.rs`). A filter
 //! is matched against the test function's name, not its module path, which
 //! can only make the guard stricter. That cargo *did* build what the
 //! configuration says is a runtime fact; the gate's test step compares the
@@ -107,7 +108,7 @@ const DOC_ONLY_ARMS: usize = 1;
 /// Feature-off counterparts no gate configuration runs, each argued:
 /// `(file, item, reason)`. Admitted only for code that checks nothing about
 /// rdex. A line whose site is gone, or no longer refused, is red.
-const UNRUN_CFG_ALLOWED: &[(&str, &str, &str)] = &[
+pub(super) const UNRUN_CFG_ALLOWED: &[(&str, &str, &str)] = &[
     (
         "rdex/tests/cxx_fixture_test.rs",
         "fn the_pdb_names_a_function_that_is_only_in_the_pdb",
@@ -190,7 +191,7 @@ const FILES_READ_FLOOR: usize = 350;
 
 /// A parsed `cfg` predicate.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Pred {
+pub(super) enum Pred {
     Feature(String),
     Host(String, Option<String>),
     All(Vec<Pred>),
@@ -340,6 +341,9 @@ fn host_atom(key: &str, value: Option<&str>, test: bool) -> Result<bool, String>
             .is_file(),
         ("target_os", Some(v)) => v == "windows",
         ("target_arch", Some(v)) => v == "x86_64",
+        // The gate host builds with the MSVC toolchain (review D LOW-1: an
+        // example gates a link-time test on it).
+        ("target_env", Some(v)) => v == "msvc",
         ("target_pointer_width", Some(v)) => v == "64",
         _ => {
             let atom = match value {
@@ -364,7 +368,7 @@ fn check_atoms(pred: &Pred) -> Result<(), String> {
 
 /// Whether `pred` holds with `features` on and `test` as given. The atoms
 /// were checked when the predicate was parsed.
-fn eval(pred: &Pred, features: &BTreeSet<String>, test: bool) -> bool {
+pub(super) fn eval(pred: &Pred, features: &BTreeSet<String>, test: bool) -> bool {
     match pred {
         Pred::Feature(f) => features.contains(f),
         Pred::Host(key, value) => host_atom(key, value.as_deref(), test).unwrap_or(false),
@@ -387,7 +391,7 @@ fn feature_atoms(pred: &Pred, into: &mut BTreeSet<String>) {
 
 /// Whether some assignment of `pred`'s feature atoms, with `test` taking
 /// one of `tests`, makes it true.
-fn satisfiable(pred: &Pred, tests: &[bool]) -> bool {
+pub(super) fn satisfiable(pred: &Pred, tests: &[bool]) -> bool {
     let mut atoms = BTreeSet::new();
     feature_atoms(pred, &mut atoms);
     let atoms: Vec<String> = atoms.into_iter().collect();
@@ -1193,6 +1197,28 @@ fn site_kind(attr: &Attr) -> SiteKind {
         return SiteKind::OffGate { names_command };
     }
     SiteKind::Gate(pred)
+}
+
+/// The `cfg` predicates over char offset `at` of a scanned file: every
+/// `cfg` attribute whose item or module covers it, an attribute at `at`
+/// itself excepted (review D LOW-1: `unrun_tests` judges each `#[test]` of a
+/// reached file by these). A `cfg_attr` is not a gate here; a predicate the
+/// parser refuses is an error naming it.
+pub(super) fn cfg_gates_at(scan: &Scan, at: usize) -> Result<Vec<Pred>, String> {
+    let mut gates = Vec::new();
+    for (attr, span, ..) in &scan.sites {
+        if attr.path != "cfg" || attr.at == at || !(span.0 <= at && at < span.1) {
+            continue;
+        }
+        match site_kind(attr) {
+            SiteKind::Gate(pred) => gates.push(pred),
+            SiteKind::Unreadable(why) => {
+                return Err(format!("line {}: {why}", scan.line_of(attr.at)));
+            }
+            SiteKind::Ignored | SiteKind::OffGate { .. } => {}
+        }
+    }
+    Ok(gates)
 }
 
 /// The sites of every file, by walking the module tree from each crate root.

@@ -167,6 +167,34 @@ fn a_release_of_a_block_counted_before_the_measurement_does_not_lower_it() {
     );
 }
 
+/// Review D LOW-2, the wrap boundary with the number space reduced to two:
+/// the first measurement takes the next number, the second the last, and
+/// the third is refused instead of wrapping to a number blocks counted
+/// earlier may carry. The numbers taken stay unique, so the binary's later
+/// measurements are untouched.
+#[test]
+fn a_measurement_past_the_last_number_is_refused_not_wrapped() {
+    let _serial = serial();
+    let limit = fuzz_oracles::alloc::limit_measurements(2);
+    for _ in 0..2 {
+        let ((), usage) =
+            fuzz_oracles::alloc::measure(|| drop(std::hint::black_box(vec![1u8; 64])));
+        assert!(usage.total >= 64, "{usage:?}");
+    }
+    let third = std::panic::catch_unwind(|| fuzz_oracles::alloc::measure(|| ()));
+    let why =
+        third.expect_err("a measurement past the last number wrapped instead of being refused");
+    let why = why
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| why.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(why.contains("last measurement number"), "{why}");
+    drop(limit);
+    let ((), usage) = fuzz_oracles::alloc::measure(|| drop(std::hint::black_box(vec![1u8; 64])));
+    assert!(usage.total >= 64, "{usage:?}");
+}
+
 /// Burns this thread's CPU until its own clock has read `cpu`; what it read.
 fn burn(cpu: std::time::Duration) -> std::time::Duration {
     let clock = fuzz_oracles::thread_clock::Stopwatch::start();

@@ -930,11 +930,36 @@ fn s3_evidence_is_inferred() {
     }
 }
 
+/// Review C LOW-4(a), finished by X86-REVIEW-D-FIXES: a function whose
+/// evidence is one kind alone has the tier production gives that kind, seed
+/// by seed. Proven is a table or format record naming the start (`.pdata`,
+/// a fragment, a vtable slot, a .NET method row, and the seeds that name
+/// function starts); Inferred is code shape alone, and the three Guard
+/// tables that list continuation, IAT and longjmp targets rather than
+/// function starts. Every arm below must be reached by the samples, so a
+/// kind the samples lose is red rather than skipped.
 #[test]
-fn every_evidence_and_seed_kind_has_an_explicit_tier() {
+fn a_function_with_one_kind_of_evidence_has_the_tier_production_gives_it() {
     use crate::evidence::Tier;
     use crate::function_map::{Function, FunctionCode, Name, NameSource, fingerprint};
     use crate::pe_seeds::EntryKind;
+    fn seed_tier(seed: &EntryKind) -> (&'static str, Tier) {
+        match seed {
+            EntryKind::EntryPoint => ("EntryPoint", Tier::Proven),
+            EntryKind::DllMain => ("DllMain", Tier::Proven),
+            EntryKind::TlsCallback => ("TlsCallback", Tier::Proven),
+            EntryKind::GuardCfFunction { .. } => ("GuardCfFunction", Tier::Proven),
+            EntryKind::SeHandler => ("SeHandler", Tier::Proven),
+            EntryKind::Export { .. } => ("Export", Tier::Proven),
+            EntryKind::ScopeFilter => ("ScopeFilter", Tier::Proven),
+            EntryKind::ScopeHandler => ("ScopeHandler", Tier::Proven),
+            EntryKind::CxxFunclet { .. } => ("CxxFunclet", Tier::Proven),
+            EntryKind::ExceptionHandler => ("ExceptionHandler", Tier::Proven),
+            EntryKind::GuardEhContinuation => ("GuardEhContinuation", Tier::Inferred),
+            EntryKind::GuardAddressTakenIatEntry => ("GuardAddressTakenIatEntry", Tier::Inferred),
+            EntryKind::GuardLongJumpTarget => ("GuardLongJumpTarget", Tier::Inferred),
+        }
+    }
     let mut function = Function {
         start: 0x1000,
         extent: None,
@@ -945,42 +970,31 @@ fn every_evidence_and_seed_kind_has_an_explicit_tier() {
         evidence: Vec::new(),
         code: FunctionCode::Native,
     };
-    for evidence in fingerprint::samples::evidence() {
-        let expected = match &evidence {
-            Evidence::Pdata { .. }
-            | Evidence::Fragment { .. }
-            | Evidence::VtableSlot { .. }
-            | Evidence::MethodDef { .. }
-            | Evidence::Seed(_) => Tier::Proven,
-            Evidence::DirectCall { .. }
-            | Evidence::RelocatedPointer { .. }
-            | Evidence::CodeImmediate { .. }
-            | Evidence::JumpThunkTarget { .. }
-            | Evidence::ImportThunk { .. }
-            | Evidence::DelayLoadStub { .. } => Tier::Inferred,
+    let mut reached = std::collections::BTreeSet::new();
+    let seeds = fingerprint::samples::entry_kinds();
+    let evidence = fingerprint::samples::evidence()
+        .into_iter()
+        .chain(seeds.iter().cloned().map(Evidence::Seed));
+    for evidence in evidence {
+        let (kind, expected) = match &evidence {
+            Evidence::Pdata { .. } => ("Pdata", Tier::Proven),
+            Evidence::Fragment { .. } => ("Fragment", Tier::Proven),
+            Evidence::VtableSlot { .. } => ("VtableSlot", Tier::Proven),
+            Evidence::MethodDef { .. } => ("MethodDef", Tier::Proven),
+            Evidence::Seed(seed) => seed_tier(seed),
+            Evidence::DirectCall { .. } => ("DirectCall", Tier::Inferred),
+            Evidence::RelocatedPointer { .. } => ("RelocatedPointer", Tier::Inferred),
+            Evidence::CodeImmediate { .. } => ("CodeImmediate", Tier::Inferred),
+            Evidence::JumpThunkTarget { .. } => ("JumpThunkTarget", Tier::Inferred),
+            Evidence::ImportThunk { .. } => ("ImportThunk", Tier::Inferred),
+            Evidence::DelayLoadStub { .. } => ("DelayLoadStub", Tier::Inferred),
         };
+        reached.insert(kind);
         function.evidence = vec![evidence];
-        assert_eq!(function.tier(), expected);
+        assert_eq!(function.tier(), expected, "{kind}");
     }
-    for seed in fingerprint::samples::entry_kinds() {
-        let expected = match seed {
-            EntryKind::EntryPoint
-            | EntryKind::DllMain
-            | EntryKind::TlsCallback
-            | EntryKind::GuardCfFunction { .. }
-            | EntryKind::SeHandler
-            | EntryKind::Export { .. }
-            | EntryKind::ScopeFilter
-            | EntryKind::ScopeHandler
-            | EntryKind::CxxFunclet { .. }
-            | EntryKind::ExceptionHandler => Tier::Proven,
-            EntryKind::GuardEhContinuation
-            | EntryKind::GuardAddressTakenIatEntry
-            | EntryKind::GuardLongJumpTarget => Tier::Inferred,
-        };
-        function.evidence = vec![Evidence::Seed(seed)];
-        assert_eq!(function.tier(), expected);
-    }
+    // Ten evidence kinds besides `Seed`, and thirteen seed kinds.
+    assert_eq!(reached.len(), 23, "the samples lost a kind: {reached:?}");
     function.evidence = vec![
         Evidence::DirectCall { site: 0x1000 },
         Evidence::Seed(EntryKind::SeHandler),

@@ -5,10 +5,16 @@
 //! script). Its output is byte-identical to the build script's before the
 //! move.
 
+/// The laboratory variant the library's x86 shadow expects, and the file
+/// that defines it.
+const SHADOW_VARIANT: &str = "nocf-k";
+const SHADOW_FILE: &str = "x86_recall_nocfk.rs";
+
 /// Writes the instrumented copy of each laboratory file present under
 /// `manifest`/examples/funcpeval into `out`, and the shared shadow oracle
 /// (the newest revision present, its frozen tests enabled); nothing when
-/// the frozen laboratory is absent.
+/// the frozen laboratory is absent. Panics, naming [`SHADOW_FILE`], when the
+/// newest revision present is not the one defining [`SHADOW_VARIANT`].
 pub fn generate_oracles(manifest: &std::path::Path, out: &std::path::Path) {
     // The comparison example needs final source sets, including nodes that
     // never flip in the round journal. Generate an instrumented oracle copy
@@ -25,8 +31,7 @@ pub fn generate_oracles(manifest: &std::path::Path, out: &std::path::Path) {
         // X86-FINALLY-PORT: the decision oracle is the laboratory revision
         // `x86_recall_fin.rs` (its `fin-tail`); the frozen file stays the
         // `--mode s3` reference. The revision's instrumented copy serves
-        // `--mode fin` and the library's shadow. A tree with the frozen
-        // file alone shadows against it, as before the revision.
+        // `--mode fin`. A tree without the shadow's revision fails below.
         let revision = lab_dir.join("x86_recall_fin.rs");
         let decision = if revision.exists() {
             let fin = instrumented(&revision);
@@ -75,6 +80,14 @@ pub fn generate_oracles(manifest: &std::path::Path, out: &std::path::Path) {
         } else {
             decision
         };
+        // Review D: the library's shadow (`function_map/x86/validation`)
+        // expects `SHADOW_VARIANT`. A laboratory without its revision would
+        // shadow against the newest older one, a configuration nothing
+        // validates, so the build stops here and names the file.
+        assert!(
+            decision.contains(&format!("name: \"{SHADOW_VARIANT}\"")),
+            "build/oracles.rs: the library's x86 shadow expects the laboratory variant `{SHADOW_VARIANT}` from examples/funcpeval/{SHADOW_FILE}, which is not present (or no longer defines it); restore it rather than shadow against an older revision"
+        );
         // The shared library oracle also owns the historical frozen tests.
         // Example adapters suppress those tests because they already include
         // the original oracle in the same crate.

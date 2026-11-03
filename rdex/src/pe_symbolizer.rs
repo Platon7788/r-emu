@@ -292,13 +292,47 @@ impl PeSymbolizer {
     /// ([`FunctionMapOptions::without_x86_discovery`]): a PE32 module's map
     /// is then the one that option builds, at FACTS 29's time and memory; a
     /// PE32+ module's is unchanged. Discovery is on by default, as in
-    /// [`FunctionMap::of_with_type_recovery`]. Asked before the first
-    /// resolution, it applies to every module; a module already analysed
-    /// keeps the map it was given.
+    /// [`FunctionMap::of_with_type_recovery`]. It applies to every module:
+    /// asked after a resolution, it forgets what was analysed, and the next
+    /// resolution in each module analyses it again under the opt-out, so no
+    /// map built with discovery is served (review D).
     #[must_use]
     pub fn without_x86_discovery(mut self) -> Self {
-        self.x86_discovery = false;
+        if self.x86_discovery {
+            self.x86_discovery = false;
+            self.forget_analysis();
+        }
         self
+    }
+
+    /// Back to the state [`new`](Self::new) left: every module unanalysed
+    /// and nothing derived from one kept. Destructured, so a new field is
+    /// placed here or argued.
+    fn forget_analysis(&mut self) {
+        let Self {
+            module_ranges,
+            pdb_points,
+            points,
+            pdb_info_cache,
+            procedure_buckets,
+            forwarders,
+            maps,
+            map_errors,
+            debug_refusals,
+            // The setting, not analysis.
+            x86_discovery: _,
+        } = self;
+        for range in module_ranges.iter_mut() {
+            range.analyzed = false;
+        }
+        pdb_points.clear();
+        points.clear();
+        pdb_info_cache.clear();
+        *procedure_buckets = RangeBuckets::default();
+        forwarders.clear();
+        maps.clear();
+        map_errors.clear();
+        debug_refusals.clear();
     }
 
     /// Whether a PE32 module's map runs x86 discovery: `true` unless

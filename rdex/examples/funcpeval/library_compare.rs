@@ -54,7 +54,9 @@ pub(super) fn seed_map(map: &FunctionMap) -> anyhow::Result<FunctionMap> {
 /// `fin-tail` (`--mode fin`), the decision oracle from X86-FINALLY to X86-H9,
 /// or a later revision, each named at its variant below (the decision oracle
 /// since X86-SHADOW-K is `nocf-k`, `--mode nocfk`). Every mode but S2
-/// compares refusal evidence and leaves the shared accounting out.
+/// compares refusal evidence. S2 and the decision modes (`nocf`, `nocfk`)
+/// judge the shared accounting; the historical modes do not
+/// ([`Mode::judges_shared_accounting`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Mode {
     S2,
@@ -83,6 +85,67 @@ impl Mode {
     fn s3_like(self) -> bool {
         self != Mode::S2
     }
+    /// Review D MEDIUM-1: whether a difference in the counters the
+    /// laboratory shares with production (`decode_bytes`, `scope_records`,
+    /// `rounds`) is a difference of the equality. The decision modes judge
+    /// them: a charged read the oracle does not make is a change even when
+    /// every decision is equal, because a later image near the shared budget
+    /// stops at a different point.
+    fn judges_shared_accounting(self) -> bool {
+        match self {
+            Mode::S2 | Mode::Nocf | Mode::Nocfk => true,
+            // Historical modes re-run a frozen revision's decision record.
+            // Production's charges moved after each of them without moving
+            // its decisions (X86-FINALLY moved decode and scope accounting;
+            // X86-BOUNDS and the nocf revisions charge reads those revisions
+            // never made), so their counters describe the older revision's
+            // work, not a contract production still keeps.
+            Mode::S3 | Mode::Fin | Mode::H9 => false,
+        }
+    }
+}
+
+/// The counters the laboratory shares with production.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SharedAccounting {
+    decode_bytes: u64,
+    scope_records: u64,
+    rounds: u64,
+}
+
+/// The shared-accounting differences of one row under `mode`: none when the
+/// mode does not judge them, else one per counter that differs.
+fn shared_accounting_differences(
+    mode: Mode,
+    oracle: SharedAccounting,
+    production: SharedAccounting,
+) -> Vec<Value> {
+    if !mode.judges_shared_accounting() {
+        return Vec::new();
+    }
+    [
+        ("decode_bytes", oracle.decode_bytes, production.decode_bytes),
+        ("scope_records", oracle.scope_records, production.scope_records),
+        ("rounds", oracle.rounds, production.rounds),
+    ]
+    .into_iter()
+    .filter(|(_, expected, actual)| expected != actual)
+    .map(|(name, expected, actual)| {
+        json!({"kind":"shared_accounting","bound":name,"expected":expected,"actual":actual})
+    })
+    .collect()
+}
+
+/// The equality's result for one row: any difference fails it.
+fn equality_verdict(label: &str, differences: &[Value], path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        differences.is_empty(),
+        "{}: {} address differences (written to {})",
+        label,
+        differences.len(),
+        path.display()
+    );
+    Ok(())
 }
 
 /// One laboratory run's decisions and accounting, in the frozen file's
@@ -759,27 +822,19 @@ pub(super) fn measure(
         result["oracle_ceilings"] = json!(oracle.ceilings);
         result["oracle_accounting"] = json!({"decoded":oracle.decoded,"budget":oracle.budget,
             "scope_visits":oracle.scope_records_read,"rounds":oracle.rounds,"cut_walks":oracle.cut_walks});
-        for (name, expected, actual) in [
-            (
-                "decode_bytes",
-                oracle.decoded,
-                trace.bounds["decode_bytes"].used,
-            ),
-            (
-                "scope_records",
-                oracle.scope_records_read,
-                trace.scope_visits,
-            ),
-            (
-                "rounds",
-                oracle.rounds as u64,
-                trace.bounds["promotion_rounds"].used,
-            ),
-        ] {
-            if !s3 && expected != actual {
-                differences.push(json!({"kind":"shared_accounting","bound":name,"expected":expected,"actual":actual}));
-            }
-        }
+        differences.extend(shared_accounting_differences(
+            mode,
+            SharedAccounting {
+                decode_bytes: oracle.decoded,
+                scope_records: oracle.scope_records_read,
+                rounds: oracle.rounds as u64,
+            },
+            SharedAccounting {
+                decode_bytes: trace.bounds["decode_bytes"].used,
+                scope_records: trace.scope_visits,
+                rounds: trace.bounds["promotion_rounds"].used,
+            },
+        ));
     }
     if let Some(trace) = map.x86_discovery_trace() {
         result["bounds"] = json!(
@@ -806,14 +861,7 @@ pub(super) fn measure(
     let mut file = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).open(path)?);
     writeln!(file, "{result}")?;
     file.flush()?;
-    anyhow::ensure!(
-        differences.is_empty(),
-        "{}: {} address differences (written to {})",
-        sample.label(),
-        differences.len(),
-        path.display()
-    );
-    Ok(())
+    equality_verdict(&sample.label(), &differences, path)
 }
 
 #[cfg(test)]
@@ -1200,5 +1248,105 @@ mod tests {
                 .iter()
                 .any(|x| x["kind"] == "seed")
         );
+    }
+
+    const ACCOUNTING: SharedAccounting = SharedAccounting {
+        decode_bytes: 4096,
+        scope_records: 12,
+        rounds: 3,
+    };
+
+    /// Review D MEDIUM-1's negative control: the decision views are equal
+    /// (`sides()` is the exact control), one shared counter differs, and the
+    /// equality of each decision mode reports that counter and fails.
+    #[cfg(feature = "serde")]
+    fn a_counter_mismatch_alone_fails_the_decision_equality(
+        bound: &str,
+        production: SharedAccounting,
+    ) {
+        for mode in [Mode::Nocf, Mode::Nocfk] {
+            let mut differences = built(&sides());
+            assert_eq!(differences, Vec::<Value>::new(), "{mode:?}: views");
+            differences.extend(shared_accounting_differences(mode, ACCOUNTING, production));
+            assert_eq!(
+                differences,
+                vec![json!({"kind":"shared_accounting","bound":bound,
+                "expected":match bound {
+                    "decode_bytes" => ACCOUNTING.decode_bytes,
+                    "scope_records" => ACCOUNTING.scope_records,
+                    _ => ACCOUNTING.rounds,
+                },
+                "actual":match bound {
+                    "decode_bytes" => production.decode_bytes,
+                    "scope_records" => production.scope_records,
+                    _ => production.rounds,
+                }})],
+                "{mode:?}"
+            );
+            assert!(
+                equality_verdict("row", &differences, Path::new("rows.jsonl")).is_err(),
+                "{mode:?}: a {bound} difference must fail the equality"
+            );
+        }
+    }
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_decode_bytes_mismatch_alone_fails_the_decision_equality() {
+        a_counter_mismatch_alone_fails_the_decision_equality(
+            "decode_bytes",
+            SharedAccounting {
+                decode_bytes: ACCOUNTING.decode_bytes + 1,
+                ..ACCOUNTING
+            },
+        );
+    }
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_scope_records_mismatch_alone_fails_the_decision_equality() {
+        a_counter_mismatch_alone_fails_the_decision_equality(
+            "scope_records",
+            SharedAccounting {
+                scope_records: ACCOUNTING.scope_records + 1,
+                ..ACCOUNTING
+            },
+        );
+    }
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_rounds_mismatch_alone_fails_the_decision_equality() {
+        a_counter_mismatch_alone_fails_the_decision_equality(
+            "rounds",
+            SharedAccounting {
+                rounds: ACCOUNTING.rounds - 1,
+                ..ACCOUNTING
+            },
+        );
+    }
+    /// Equal counters add no difference and the equality passes, in every
+    /// mode; a different counter is judged by S2 and the decision modes only.
+    #[test]
+    fn the_historical_modes_alone_leave_the_shared_accounting_unjudged() {
+        let other = SharedAccounting {
+            rounds: ACCOUNTING.rounds + 1,
+            ..ACCOUNTING
+        };
+        for mode in [
+            Mode::S2,
+            Mode::S3,
+            Mode::Fin,
+            Mode::H9,
+            Mode::Nocf,
+            Mode::Nocfk,
+        ] {
+            let equal = shared_accounting_differences(mode, ACCOUNTING, ACCOUNTING);
+            assert_eq!(equal, Vec::<Value>::new(), "{mode:?}");
+            assert!(equality_verdict("row", &equal, Path::new("rows.jsonl")).is_ok());
+            let judged = !shared_accounting_differences(mode, ACCOUNTING, other).is_empty();
+            assert_eq!(
+                judged,
+                matches!(mode, Mode::S2 | Mode::Nocf | Mode::Nocfk),
+                "{mode:?}"
+            );
+        }
     }
 }

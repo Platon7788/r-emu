@@ -118,6 +118,56 @@ fn the_symbolizer_builds_its_module_maps_without_x86_discovery_when_asked() {
     assert_ne!(default_map.fingerprint(), map.fingerprint());
 }
 
+/// Review D's symbolizer-cache gap: `without_x86_discovery` asked of a
+/// symbolizer that has already resolved an address in its PE32 module. The
+/// module's map was built with discovery; after the move the symbolizer
+/// says the opt-out, so it must not serve that map: the next resolution
+/// builds the opt-out map, the one a symbolizer opted out from the start
+/// builds.
+#[test]
+fn a_symbolizer_opted_out_after_resolving_serves_no_map_built_with_discovery() {
+    let image = PeImage::load(WITNESS_X86).expect("the witness loads");
+    let mut memory = OwnedMemory::new();
+    image.map_into(&mut memory).expect("the witness maps");
+    let base = image.base();
+    let mut symbolizer = PeSymbolizer::new(OneModule {
+        base,
+        size: image.size_of_image(),
+    });
+    let entry = base + u64::from(image.entry_point_rva().expect("the witness has an entry"));
+    let _ = symbolizer.resolve_address(&memory, entry);
+    let discovered = symbolizer
+        .function_map(base)
+        .expect("resolving an address analyses its module")
+        .fingerprint();
+    let mut symbolizer = symbolizer.without_x86_discovery();
+    assert!(!symbolizer.x86_discovery());
+    let (opted_out, _, _) = symbolizer_map(true);
+    assert_ne!(
+        discovered,
+        opted_out.fingerprint(),
+        "the door must matter on this image"
+    );
+    if let Some(stale) = symbolizer.function_map(base) {
+        assert_eq!(
+            stale.fingerprint(),
+            opted_out.fingerprint(),
+            "the opted-out symbolizer serves the map it built with discovery"
+        );
+    }
+    let _ = symbolizer.resolve_address(&memory, entry);
+    let map = symbolizer
+        .function_map(base)
+        .expect("resolving an address analyses its module");
+    assert_eq!(map.fingerprint(), opted_out.fingerprint());
+    assert_eq!(map.diagnostics(), opted_out.diagnostics());
+    assert!(
+        discovery_codes(map).is_empty(),
+        "{:?}",
+        discovery_codes(map)
+    );
+}
+
 /// Review LOW-2: the data map's own map follows its options. Built with no
 /// map handed in, under `without_x86_discovery`, the data map is the one
 /// built over the opt-out map handed in; by default, the one over the

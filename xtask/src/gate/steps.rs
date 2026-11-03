@@ -180,7 +180,7 @@ pub(crate) const GATE: &[Step] = &[
                 "a_table_list_round_trips_through_json",
             ],
             // Task GATE-UNRUN-TESTS: the `funcpeval` example's
-            // `cfg(feature = "serde")` tests (six in `library_compare`,
+            // `cfg(feature = "serde")` tests (nine in `library_compare`,
             // three in the frozen S3 lab's tests) compile only with
             // `serde`, which the workspace test step does not turn on; its
             // other tests run there too (`test = true`). The whole example

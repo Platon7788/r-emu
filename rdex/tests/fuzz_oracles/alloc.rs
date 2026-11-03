@@ -58,8 +58,9 @@
 //! only in a step that finds its own number still there, and a measurement
 //! starts with one step that takes the next number and zeroes the count.
 //! So a call that frees blocks counted before it began has a peak that can
-//! exceed its own by at most [`Usage::earlier_released`]; it is never under
-//! (but for the measurement-number wrap of [`EPOCH_MASK`]).
+//! exceed its own by at most [`Usage::earlier_released`]; it is never under.
+//! A number is never taken twice in one process: the measurement after the
+//! last one [`EPOCH_MASK`] holds panics rather than wrap (review D LOW-2).
 //!
 //! What is left is what a thread that never measured allocates while
 //! another measures: libtest spawning the next test's thread, and that test
@@ -88,13 +89,45 @@ pub struct Counting;
 /// oracle sets is a few hundred MB).
 const COUNT_BITS: u32 = 36;
 const COUNT_MASK: u64 = (1 << COUNT_BITS) - 1;
-/// The high 28 bits hold the measurement's number: compared for equality
-/// only, so it wraps after 268,435,456 measurements, some thirty million
-/// `pe_image` inputs in one fuzzing process. A block released exactly that
-/// many measurements after it was counted is the one case it misnames: it
-/// can lower that one measurement's count by its size, never below zero
-/// (see [`released`]).
+/// The high 28 bits hold the measurement's number, compared for equality
+/// only. Number 0 is the one before any measurement; measurements take 1 to
+/// 268,435,455, some thirty million `pe_image` inputs in one fuzzing
+/// process, and the one after the last is refused ([`next_epoch`]): a
+/// wrapped number would match blocks an earlier measurement counted and
+/// still holds, and their release would lower the new measurement's peak
+/// under its own (review D LOW-2). A campaign that long restarts its
+/// process.
 const EPOCH_MASK: u64 = (1 << (64 - COUNT_BITS)) - 1;
+
+/// The last measurement number this process may take: [`EPOCH_MASK`], lower
+/// only while a [`limit_measurements`] guard lives.
+static LAST_EPOCH: AtomicU64 = AtomicU64::new(EPOCH_MASK);
+
+/// The number after `current`, or none when `current` is `last`: numbers
+/// are never reused.
+fn next_epoch(current: u64, last: u64) -> Option<u64> {
+    (current < last).then_some(current + 1)
+}
+
+/// Leaves this process `left` more measurement numbers until the guard
+/// drops, so a test reaches the last number without 268 million
+/// measurements. It never lowers the number now counting: the numbers taken
+/// stay unique.
+#[allow(
+    dead_code,
+    reason = "used by fuzz_regressions only; the other binaries include this file too"
+)]
+#[must_use = "the limit lasts while the guard lives"]
+pub fn limit_measurements(left: u64) -> impl Drop {
+    struct Limit;
+    impl Drop for Limit {
+        fn drop(&mut self) {
+            LAST_EPOCH.store(EPOCH_MASK, Ordering::SeqCst);
+        }
+    }
+    LAST_EPOCH.store((epoch() + left).min(EPOCH_MASK), Ordering::SeqCst);
+    Limit
+}
 
 /// The number of the measurement now counting, above the bytes counted in
 /// it: every counted allocation adds its size, and a release subtracts it
@@ -465,7 +498,12 @@ pub fn measure<T>(f: impl FnOnce() -> T) -> (T, Usage) {
     // One step: the next number, and a count of zero.
     let mut seen = COUNT.load(Ordering::SeqCst);
     let number = loop {
-        let next = (epoch_of(seen) + 1) & EPOCH_MASK;
+        let last = LAST_EPOCH.load(Ordering::SeqCst);
+        let Some(next) = next_epoch(epoch_of(seen), last) else {
+            panic!(
+                "alloc::measure: this process has taken its last measurement number ({last}); another would reuse a number that blocks still held may carry, and their release would lower its peak under its own: restart the process (review D LOW-2)"
+            );
+        };
         match COUNT.compare_exchange_weak(
             seen,
             next << COUNT_BITS,
