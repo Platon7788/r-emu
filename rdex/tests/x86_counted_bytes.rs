@@ -42,7 +42,9 @@
 //!   the round boundaries.
 //!
 //! The inputs: every in-tree x86 image; while they are on this host, a few
-//! of its 32-bit system DLLs (only their memory is looked at here); and
+//! of its 32-bit system DLLs (only their memory is looked at here; an
+//! absent one is a skip, and a failure under
+//! `RDEX_REQUIRE_X86_COUNTED_BYTES_HOST=1`, which the gate sets); and
 //! seven synthetic images, each dominated by one kind: nodes walked (calls
 //! to many leaves), the same with six containment cycles beside the leaves
 //! (so the selection runs the full pass over every node), nodes alone
@@ -329,6 +331,11 @@ const REPO: &[&str] = &[
 ];
 const SYSWOW64: &[&str] = &["kernel32.dll", "user32.dll", "msvcrt.dll", "shlwapi.dll"];
 
+/// The gate's strict variable for the host inputs: set, an absent
+/// [`SYSWOW64`] DLL (or an absent file `RDEX_X86_COUNTED_INPUTS` lists) is
+/// a failure naming it rather than a skip.
+const STRICT: &str = "RDEX_REQUIRE_X86_COUNTED_BYTES_HOST";
+
 /// The many-nodes image's shape: its entry calls `MIDS` functions, each of
 /// which calls `LEAVES` functions of its own.
 const MIDS: u32 = 200;
@@ -609,17 +616,30 @@ fn the_counted_bytes_cover_what_x86_discovery_holds() {
         );
     }
     let mut measured = 0;
+    let mut absent = Vec::new();
     for (name, path) in &inputs {
         let bytes = match host_files::read(path) {
             Ok(bytes) => bytes,
             Err(failure) if failure.is_absent() && !name.starts_with("repo:") => {
                 println!("{name}: absent on this host");
+                absent.push(name.as_str());
                 continue;
             }
             Err(failure) => panic!("{name}: {failure}"),
         };
         check(name, &bytes, UNCOUNTED);
         measured += 1;
+    }
+    // Adversarial review Low 4: an absent host input is a skip, and under
+    // the gate's strict variable a failure naming it, so the comparison
+    // cannot lose its real DLLs and stay green.
+    if std::env::var(STRICT).as_deref() == Ok("1") {
+        assert!(
+            absent.is_empty(),
+            "{STRICT}=1, but {} host input(s) are absent, so x86 discovery's counted bytes were not compared with the allocator on them: {}",
+            absent.len(),
+            absent.join(", ")
+        );
     }
     assert!(measured >= REPO.len(), "every in-tree input is measured");
     check_dominated("synthetic:many-nodes", &many_nodes(), "nodes");

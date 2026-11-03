@@ -514,6 +514,12 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // first and refuses a host that moved them at `[1/N]` (C1d2,
     // `gate/x86_optout_host.rs`).
     ("RDEX_REQUIRE_X86_OPTOUT_HOST", "1"),
+    // `rdex/tests/x86_counted_bytes.rs`'s host inputs — adversarial review
+    // Low 4. Four SysWOW64 DLLs are held to the allocator beside the
+    // in-tree images; an absent one was skipped silently, so unset the
+    // retained-bytes comparison would shrink to the in-tree and synthetic
+    // inputs and the gate would still be green.
+    ("RDEX_REQUIRE_X86_COUNTED_BYTES_HOST", "1"),
     // R21 known-truth probe fixture, built and executed at both widths.
     ("RDEX_REQUIRE_PROBE_ORACLE", "1"),
     // R21 S7: system L-scratch / Stop / R22 reach floor, cap and frame checks.

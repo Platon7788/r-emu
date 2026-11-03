@@ -1951,3 +1951,164 @@ fn a_refused_guard_cf_table_refuses_x86_discovery() {
     assert!(traced.x86_discovery_trace().is_none());
     assert_eq!(traced.fingerprint(), map.fingerprint());
 }
+
+// ===========================================================================
+// Function::tier names every kind (adversarial review Low 4)
+// ===========================================================================
+
+/// The variants of the `enum` whose declaration line is `header` in `src`:
+/// the identifiers that open an item at the enum's own brace depth.
+fn enum_variants(src: &str, header: &str) -> Vec<String> {
+    let start = src.find(header).unwrap_or_else(|| panic!("no `{header}`"));
+    let body = &src[start + header.len()..];
+    let mut variants = Vec::new();
+    let mut depth = 1usize;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if depth == 1 && !trimmed.starts_with('#') {
+            let name: String = trimmed
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                variants.push(name);
+            }
+        }
+        for c in trimmed.chars() {
+            match c {
+                '{' | '(' => depth += 1,
+                '}' | ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            return variants;
+        }
+    }
+    panic!("`{header}` is not closed")
+}
+
+/// The body of the function whose signature starts with `signature`.
+fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+    let start = src
+        .find(signature)
+        .unwrap_or_else(|| panic!("no `{signature}`"));
+    let open = start + src[start..].find('{').expect("a body");
+    let mut depth = 0usize;
+    for (at, c) in src[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[open..=open + at];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("`{signature}` is not closed")
+}
+
+/// What keeps `body` from naming every one of `kinds` (`(path, variants)`)
+/// in exactly one arm, with no wildcard arm a new kind could fall into:
+/// empty when each is named once and nothing else is matched.
+fn tier_naming_problems(body: &str, kinds: &[(&str, Vec<String>)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (path, variants) in kinds {
+        for variant in variants {
+            let named = format!("{path}::{variant}");
+            let times = body
+                .match_indices(&named)
+                .filter(|(at, _)| {
+                    !body[at + named.len()..]
+                        .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+                .count();
+            if times != 1 {
+                problems.push(format!("{named} is named {times} times, not once"));
+            }
+        }
+    }
+    for line in body.lines() {
+        let pattern = line.trim().trim_start_matches('|').trim();
+        let Some((head, _)) = pattern.split_once("=>") else {
+            continue;
+        };
+        let head = head.trim();
+        let bare = !head.is_empty()
+            && head
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if bare || head.split('|').any(|alt| alt.trim() == "_") {
+            problems.push(format!("a wildcard arm: `{}`", line.trim()));
+        }
+    }
+    problems
+}
+
+/// `Function::tier`'s match names every `Evidence` and `EntryKind` variant
+/// declared in the sources, each in exactly one arm, and has no wildcard:
+/// a kind added later cannot take a tier it was never given. Which kind is
+/// which tier is pinned by the crate's own tests (`function_map::x86::tests`);
+/// what this checks is that the table is explicit, with the kinds read from
+/// their declarations rather than typed again here.
+#[test]
+fn the_tier_names_every_evidence_and_seed_kind_with_no_wildcard() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |file: &str| {
+        std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"))
+    };
+    let map_src = read("src/function_map.rs");
+    let seeds_src = read("src/pe_seeds.rs");
+    let kinds = [
+        ("Evidence", enum_variants(&map_src, "pub enum Evidence {")),
+        (
+            "EntryKind",
+            enum_variants(&seeds_src, "pub enum EntryKind {"),
+        ),
+    ];
+    // The declarations are read, not empty: 11 evidence kinds and 13 seed
+    // kinds when this test was written.
+    assert!(kinds[0].1.len() >= 11, "{:?}", kinds[0].1);
+    assert!(kinds[1].1.len() >= 13, "{:?}", kinds[1].1);
+    let body = fn_body(&map_src, "pub fn tier(&self)");
+    let problems = tier_naming_problems(body, &kinds);
+    assert!(
+        problems.is_empty(),
+        "Function::tier must name every kind once, with no wildcard: {problems:#?}"
+    );
+
+    // The checker itself, on the real body with one change each: a
+    // wildcard arm, a binding arm, a kind left out, a kind named twice.
+    let anchor = "| Evidence::DelayLoadStub { .. } => false,";
+    assert!(body.contains(anchor), "the tier body moved: {body}");
+    let wildcard = body.replace(anchor, &format!("{anchor}\n            _ => false,"));
+    assert_eq!(
+        tier_naming_problems(&wildcard, &kinds),
+        ["a wildcard arm: `_ => false,`"]
+    );
+    let binding = body.replace(anchor, &format!("{anchor}\n            other => false,"));
+    assert_eq!(
+        tier_naming_problems(&binding, &kinds),
+        ["a wildcard arm: `other => false,`"]
+    );
+    let left_out = body.replace("| EntryKind::ScopeHandler", "");
+    assert_ne!(left_out, body);
+    assert_eq!(
+        tier_naming_problems(&left_out, &kinds),
+        ["EntryKind::ScopeHandler is named 0 times, not once"]
+    );
+    let twice = body.replace(
+        "| Evidence::ImportThunk { .. }",
+        "| Evidence::ImportThunk { .. }\n            | Evidence::Pdata { .. }",
+    );
+    assert_ne!(twice, body);
+    assert_eq!(
+        tier_naming_problems(&twice, &kinds),
+        ["Evidence::Pdata is named 2 times, not once"]
+    );
+}

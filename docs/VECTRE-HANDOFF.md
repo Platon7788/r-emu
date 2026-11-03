@@ -100,6 +100,10 @@ table wants both kinds and the tool only finds one of them.
 | x86 discovery published a catch funclet's continuation (`mov eax,imm32; ret`) as a start, left an EH3 scope table's handlers as relocated-pointer starts, and read no `lea r32,[disp32]` as evidence | **FACTS 30 (unpublished), task X86-NOCF-D2 — same signatures, other decisions** (no baseline move): on a path an anchored C++ funclet reached, the continuation is walked as its function's code and proposes nothing; a table an FS:[0]-registering immediate names is also read as a header-less EH3 table, whose handlers are `CandidateReason::ScopeFunclet` (filters stay starts); a relocated `lea r32,[disp32]` is `Evidence::CodeImmediate` with `site` its displacement field. Not gated on a Guard CF table: on chrome.dll x86 the starts do not move and 52 candidates per padding change or gain a reason, so its fingerprint moves. | The laboratory revision `x86_recall_nocf.rs` (`nocf-abdl`) was the decision oracle for this task; since X86-TABLE-ORDER (next row) it is `x86_recall_nocfk.rs` (`nocf-k`). The false starts these rules remove are the no-CF classes the forecast found. | Re-take any stored x86 fingerprint. A `CodeImmediate` site may now name a `lea` displacement, not an immediate. |
 | x86 discovery read a jump table that two dispatches share under the cap of the dispatch that read it first in a round: a register switch with a proven bound, read first, cut the table short for a `jmp [idx*4+T]` over it, and an `FF 24` jump read first let a register switch follow entries past its proven bound | **FACTS 30 (unpublished), task X86-TABLE-ORDER — same signatures** (no baseline move): each dispatch reads a shared table under its own cap (a register switch its proven bound, any other dispatch 1,024 entries), whichever dispatch read it first and in either walk order. The decisions on every corpus image did not move (x86: dev 138, C2 40, D1 100, qjs 24, SysWOW64 6, in both walk orders; x64: G4 140), and on chrome.dll x86 the starts and the fingerprint did not move. | The laboratory revision `x86_recall_nocfk.rs` (`nocf-k`: `nocf-abdl` with its table cache keyed by (table, cap)) is the decision oracle, and the library's test-build shadow since task X86-SHADOW-K. | Nothing. A map of an image where two dispatches with different caps share one table in one round can move either way: it may gain what the longer reader reaches, and lose what a register switch read after an `FF 24` jump followed past its proven bound; its fingerprint then moves. |
 | `PeSymbolizer`, `objects::census_of_dump` and `data_map::data_map` / `data_map_of_dump_module` / `data_map_of_memory` (with no map handed in) built each module's map with x86 discovery on and no way to turn it off | **additive, FACTS 30 (unpublished), task X86-REVIEWFIX:** `PeSymbolizer::without_x86_discovery` / `x86_discovery`, `CensusOptions::without_x86_discovery` / `x86_discovery`, `DataMapOptions::without_x86_discovery` / `x86_discovery`; each builds its maps under `FunctionMapOptions::without_x86_discovery`. A map handed in to the data map is used as it is. Independently of these: with discovery on, a PE32 image whose Guard CF function table the reader refuses (`PE0091`) gets the map without x86 discovery and a `PE0370` note saying so, as the decision laboratory refuses such an image. | The opt-out is the escape hatch of the owner's ruling of 2026-10-27; it now reaches every door that builds a map for you. | Optional: call them where an x86 module's map must cost what it did at version 29. |
+| x86 discovery followed no register-form switch (`mov r32,[idx*4+T]; jmp r32`): the table's slots stayed relocated pointers and their targets were followed only as such | **FACTS 30 (unpublished), task X86-NOCF-D2a — same signatures, other decisions** (no baseline move): a register switch whose index range check (`cmp idx,N` or `sub idx,N`, then `ja` or `jae`, possibly through a store and reload of the index on the stack) is found before the load has a proven entry count (N+1 after `ja`, N after `jae`), held to the table's own run of relocated code pointers. Discovery consumes exactly that many slots as the table's before the walks (in the same pre-read as the `FF 24` tables), and then follows their targets, at most the bound. So a callee reached only through a case can become a new start, and a relocated pointer in a consumed slot, which was a candidate (a case label), becomes `CandidateReason::Data`, as for an `FF 24` table. Without a proven count no slot is consumed and nothing is followed. The map's fingerprint moves wherever this happens. | Rule (a) of the decision revision `nocf-abdl`, the compiler switch on images without a Guard CF table; the library equals the revision (since task X86-SHADOW-K, `nocf-k`) on every image of the equality sets. | Re-take any stored x86 fingerprint. A map of an image with such switches can gain the starts their cases call. |
+| x86 discovery's register-switch guard search (up to 819 decodes at one site) did not ask the cancel probe, and the read of the slot after a complete 1,024-entry table prefix was counted in no row | **FACTS 30 (unpublished), task X86-BOUNDS-a — same signatures, same decisions**: the search asks the probe once per stride of decodes, and a cancel ends it as a cancel ends the rest of the build; an uncached slot read after a complete prefix (a cached one is answered without a read) is counted in a new row of `X86DiscoveryTrace::bounds`, `dispatch_lookahead_reads`, never refused, whose limit is the relation-visit limit over 1,024 and holds by construction. No start, reason or rule moved. | A cancel is answered inside the longest search too, and every slot read is in some row. | Nothing. A reader of the trace's bound rows sees one more. |
+| x86 discovery's production-only work bounds (instruction visits, relation visits, relation entries, proposals, dispatch-slot reads) were taken over the decode budget, 4 × the declared code + 1 MiB, so a file of a few KB declaring 64 MiB of `.text` earned 333 M instruction visits | **FACTS 30 (unpublished), task X86-BOUNDS-M2 — same signatures, a cut where there was work** (no baseline move): they are taken over the smaller of the decode budget and the same formula over the code the image backs. For X executable bytes present (a file's raw data, a dump's captured pages), instruction visits are at most 25X + 1,966,080, relation visits 21.25X + 1,671,168, relation entries 5.3125X + 417,792, proposals 1.25X + 98,304, dispatch-slot reads 0.3125X + 24,576. That basis is min(decode budget, 20 × backed code bytes + 1,572,864). In the same task the pre-read of an `FF 24` table takes one relation unit per slot it replays, as the walk's dispatch does. A bound reached is a local cut named in `PE0370`, as before, but the cut can now land earlier: an input whose declared code far exceeds its bytes, or that replays a table many times, gets a smaller map than before, and its fingerprint follows. The committed fuzz seed `zero-fill-reentered-by-every-root` (8,704 bytes) did 60,945,501 instruction visits before and is cut at 2,004,480. The shared decode budget is unchanged, and on every image of the equality sets no limit moved (the statement and its measurement are on `x86_work_basis` in `rdex/src/limits.rs`). | Work follows the bytes an image holds, not the code size its headers declare. | Nothing for a real image. A hostile image that declares far more code than it holds is cut sooner, by name. |
+| x86 discovery replayed up to a register switch's proven bound of cached slots at every relocated site of that switch, charged to no work bound | **FACTS 30 (unpublished), task X86-L1B-L3 — same signatures, a cut where there was work** (no baseline move): each replayed slot takes one relation unit and one probe stride, as a table read does; a refused unit is the named local cut (`PE0370`), so a replay-heavy image can reach the relation bound earlier and get a smaller map, with its fingerprint following. On the equality sets the charge moved `relation_visits` on 10 images and no bound binds. | Repeated work on one table is now inside the relation-visit bound. | Nothing for the images measured. Where `PE0370` names a relation-visit cut, the map stopped there. |
 
 ## 1. What to use, by job
 
@@ -1456,13 +1460,41 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   `ntoskrnl.exe`, 86 on `tpm.sys`, 74 on `mscories.dll` and 16 on
   `tcblaunch.exe`. Read `candidates()` beside `functions()` and decide with
   your own evidence; nothing else moved. **Tail jumps are not starts** (64 true against 137
-  false, no rule found). **x86: a candidate tier, never starts** —
-  `FunctionMap::candidates() -> &[Candidate { start, evidence }]`, the
+  false, no rule found). **x86, since facts version 30 (unpublished): with
+  x86 discovery on, which is the default, a candidate is a refusal record,
+  not a likely function.** `FunctionMap::candidates() -> &[Candidate {
+  start, evidence, reason }]`. Discovery promotes a call target, a relocated
+  pointer or a code immediate to a start when its rules accept it; what the
+  rules refuse stays in the tier with the rule that refused it in
+  `Candidate::reason` (`InsideBody`, `ProposerDemoted`, `ScopeFunclet`,
+  `JumpThunkTarget`, `ImportThunk`, `Overlap`, `BodyInconsistent`,
+  `NotJudged`, `NotInGuardTable`, `Data`, ... with the witness address where
+  the variant has one). Measured on the gate host's SysWOW64 DLLs against
+  their PDBs (2026-11-01, when the caps below were set, and the same on
+  2026-11-03), the candidates the PDB calls functions are ntdll 2 of 1,558
+  (0.13%), kernelbase 37 of 3,985 (0.93%), kernel32 38 of 319 (11.9%),
+  combase 86 of 4,921 (1.75%), ucrtbase 5 of 1,583 (0.32%) and user32 11 of
+  572 (1.92%). These are the values the host oracle holds as caps on both
+  numbers (`X86_CANDIDATE_RATCHETS` in
+  `rdex/tests/function_map_host_oracle.rs`): a true candidate is a real
+  function the rules refused, recall lost, so neither number may grow. **Do
+  not use them as hints**: read `reason` to see why an address was refused,
+  and take starts from `functions()`. The starts themselves, measured the
+  same way (`X86_START_PR_FLOORS`, parts per million, floors): precision
+  ntdll 998,393, kernelbase 1,000,000, kernel32 1,000,000, combase 999,321,
+  ucrtbase 990,353, user32 1,000,000; recall ntdll 986,821, kernelbase
+  952,302, kernel32 967,765, combase 975,956, ucrtbase 957,831, user32
+  560,606 (version 29's map: ntdll 512,837, user32 282,174). Precision on
+  ntdll and ucrtbase is below version 29's (1,000,000 and 991,412); the
+  cause is declared in `docs/CLAIMS.md` (the x86 discovery section).
+  **With `FunctionMapOptions::without_x86_discovery`** (and on a PE32 image
+  whose Guard CF function table the reader refuses, `PE0091`, which gets a
+  `PE0370` note saying discovery was not run) the tier is version 29's: the
   `call rel32` targets of a straight-line descent from the map's starts,
-  published with the measured precision: SysWOW64 ntdll 774 of 846 (91.5%),
-  held-out kernelbase 97.5%, kernel32 93.9%, combase 99.8%, user32 97.8%,
-  ucrtbase 65.4%; `clmods.dll` 3,393 candidates beside its 177 functions.
-  Use them as hints, not as functions. On x64 the tier holds the
+  each with `CandidateReason::Unproven`, measured then at SysWOW64 ntdll 774
+  of 846 (91.5%), held-out kernelbase 97.5%, kernel32 93.9%, combase 99.8%,
+  user32 97.8%, ucrtbase 65.4%; `clmods.dll` 3,393 candidates beside its 177
+  functions. Those are hints, and only those. On x64 the tier holds the
   relocated-pointer offers above (203 on `vectre.exe`, 7 on this
   repository's Rust fixture; on the held-out
   Microsoft images the PDBs call none of `ntoskrnl`'s 105 a function, which
@@ -2267,6 +2299,18 @@ no `rayon`, no `clap`, `serde` on; and, since task DEPS, `clippy -p remu64
 variable, and **`api`** — and
 its pass line says `all 6 steps passed`.
 
+Since facts version 30 (unpublished) every tracked file holding a test is
+reached by some gate `cargo test`. `clippy-no-pdb` also runs `cargo test -p rdex --no-default-features
+--features serde --example funcpeval` (task GATE-UNRUN-TESTS) and replays
+the fuzz findings in the fuzzers' one-thread shape (`--test
+fuzz_regressions` under the same features, task ORACLE-CPU). The xtask guard
+`every_tracked_test_is_run_by_the_gate` refuses a tracked file holding a
+`#[test]` that no gate `cargo test` reaches. A tracked test file moved out
+of every gate command is therefore red in `cargo test -p xtask`, not
+silently unrun. The guard judges files, not test items: a test compiled out
+by a `cfg` inside a reached file (a feature no gate command combines) is
+not seen by it.
+
 **The `api` step is the contract this document describes, checked by a tool.**
 `cargo semver-checks check-release -p rdex --baseline-rev <hash>` compares
 rdex's public API with the commit named in `rdex/semver-baseline.rev` (one
@@ -2537,7 +2581,7 @@ facade test is what catches such a removal.
 | 27 | 2026-10-20 | additive, +37 items, 505 items, published (task FACADE4, your R19′, R20 and the R8 repeat; written as 26 on its branch, renumbered 27 when it was rebased onto task R40's 26): the frame-facts door and the `UNWIND_INFO` readers and unwinder under it (the frame row above), `pe_image::{mapped_sections, MappedSectionsError}`, `pe_imports_rebuild::{rebuild_imports_from_memory_with, rebuild_delay_imports_from_memory_with}`; codes `PE0310`..`PE0331`; baseline `428cf9c` unmoved |
 | 28 | 2026-10-23 | additive, +28 items, 533 items, published (task R22, your R22): the CRT helpers door, its answer, the effect vocabulary and the two ceilings (the CRT helpers row above); codes `PE0332`..`PE0335`; baseline `428cf9c` unmoved (`cargo semver-checks` against the last declared baseline move `d296851`: no semver update required, rdex and remu64) |
 | 29 | 2026-10-24 | breaking: RunError (+NoModel, non_exhaustive) and WinEnvState (non_exhaustive); additive R21 facade +78, 611 items, published. Baseline `28b6c709` under §5. Probe vocabulary available in every feature shape; the two execution doors require oracle. Read-only VectRE grep dated 2026-10-24 found no use of either broken type. |
-| 30 | 2026-10-27 | additive, +13 items, 624 items, unpublished (task X86-RECALL): x86 structural direct-call discovery, on by default, and `FunctionMapOptions::without_x86_discovery` back to the same functions and candidates as version 29 (the fingerprint follows DOMAIN v2, and each candidate's `reason` is new); `CandidateReason`, `DiscoveryBound`, `X86DiscoveryTrace`, codes `PE0370`..`PE0376`, `MAX_X86_JUMP_TABLE_ENTRIES`, `MAX_X86_SCOPE_RECORDS`, `MAX_X86_PROMOTION_ROUNDS`; baseline `28b6c709` unmoved. Draft: the behaviour note and the measured cost come with the publish stage. |
+| 30 | 2026-10-27 | additive, +13 items, 624 items, unpublished (task X86-RECALL): x86 structural direct-call discovery, on by default, and `FunctionMapOptions::without_x86_discovery` back to the same functions and candidates as version 29 (the fingerprint follows DOMAIN v2, and each candidate's `reason` is new); `CandidateReason`, `DiscoveryBound`, `X86DiscoveryTrace`, codes `PE0370`..`PE0376`, `MAX_X86_JUMP_TABLE_ENTRIES`, `MAX_X86_SCOPE_RECORDS`, `MAX_X86_PROMOTION_ROUNDS`; baseline `28b6c709` unmoved. Additive in the API only. **Behaviour:** with discovery on, an x86 map has more starts and its candidates are refusal records, not hints (§1.4, the x86 paragraph of the candidate tier, with the measured precision and recall); every §0 row marked FACTS 30 is a behaviour change of this version. The measured cost (time and peak against version 29) is stated in this row when the performance task X86-NOCF-PERF closes. |
 
 **Version 19, in one place** (unpublished; additive at baseline `22516bd`; +44 items, 298 in all). Three tasks, folded into one number because none was published before the next was ready: **K2, the object census** (29 items: `census_of_dump` and its parts, the typed words of a reported object, its lifecycle, `TypesReason`; codes `PE0190`..`PE0197`); **WOW64-CTX, a thread's context at a width** (3 items: `ContextOfWidth`, `ContextSource`, `Wow64ContextRefusal`; codes `PE0200`..`PE0212`; the census reads every world's stack pointer through it); **MODSRC, the authoritative module set** (12 items: `ModuleSet` and its parts, two limits; codes `PE0220`..`PE0235`; the census reads its modules from it, and `hidden_modules` shares its judgement of a header). No facade item changed signature, so no `breaking:` line and no baseline move; `hidden_modules`' changed refusals are behaviour, said in §1.1's row and in §0's MODSRC row.
 

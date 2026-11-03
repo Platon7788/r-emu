@@ -786,7 +786,9 @@ pub enum CandidateReason {
     },
     /// A work ceiling prevented a complete judgement.
     NotJudged,
-    /// A relocated x64 pointer is absent from the image's Guard CF table.
+    /// A relocated pointer is absent from the image's Guard CF table: on
+    /// x64, and on x86 for a pointer x86 discovery reads on an image that
+    /// has the table.
     NotInGuardTable,
     /// No usable relocations: x86 discovery cannot establish its data defences.
     NoRelocations,
