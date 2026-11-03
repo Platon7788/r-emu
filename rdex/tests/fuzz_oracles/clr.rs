@@ -26,7 +26,7 @@
 //! * the peak heap is at most [`peak_bound`];
 //! * the work — bytes allocated in all, which is what these readers do per
 //!   byte they copy or decode — is at most [`work_bound`];
-//! * this thread's CPU time is at most [`WORK`], linear in the root and the
+//! * the work's CPU time is at most [`WORK`], linear in the root and the
 //!   heap bytes copied: the net under work that allocates nothing (fix
 //!   round 1, review M5).
 //!

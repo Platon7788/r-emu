@@ -97,7 +97,9 @@ use std::collections::{BTreeMap, BTreeSet};
 // R21 S6 adds two x86 test arms: the assembly harness and TEB self-pointer
 // load, compiled and executed by probe_oracle's real WoW64 child. The gate
 // host is x64, so this source walk still classifies them as portability arms.
-const PORTABILITY_ARMS: (usize, usize) = (5, 47);
+// Task ORACLE-CPU adds two test arms: `thread_clock::ThreadHandle`'s off-Windows
+// `this_thread` and `cycles`, which answer `None` where there is no cycle clock.
+const PORTABILITY_ARMS: (usize, usize) = (5, 49);
 
 /// `#[cfg(doc)]` sites, measured the same day.
 const DOC_ONLY_ARMS: usize = 1;

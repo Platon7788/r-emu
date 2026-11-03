@@ -8,7 +8,9 @@
 //! ruling; `fuzz_oracles::image::cpu_unit`): the loads, the relocation walk
 //! and the chunk walk per byte of the file; the image read back out of
 //! memory and type recovery — from memory and over the image — per byte of
-//! address space the sections map, capped at 1 GiB. For those doors CPU is
+//! address space the sections map and a page per section, capped at 1 GiB,
+//! the page reads and the scans each at their own slope (task ORACLE-CPU,
+//! `fuzz_oracles::image::cpu_limit`). For those doors CPU is
 //! linear in the mapped space, **not** in the file's size: sections that map
 //! one raw range of the file make that space up to about 6,400 times the
 //! file, and those doors read or scan all of it (memory stays bounded by the

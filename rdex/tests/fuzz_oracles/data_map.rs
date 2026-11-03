@@ -30,7 +30,7 @@
 //! work no budget charges.
 //!
 //! The counter does not see a loop over what was already read (the
-//! arbiter's claims, say); this thread's CPU does, and it is held to a
+//! arbiter's claims, say); the work's CPU does, and it is held to a
 //! bound linear in the held bytes **and the counted work** ([`CPU`]): the
 //! counter must explain the time. Peak heap is held to [`peak_bound`].
 //!
@@ -134,7 +134,7 @@ pub const DECODE_BUDGET: u64 =
 pub const EMULATION_BUDGET: u64 =
     (MAX_CRT_CERTIFICATES + MAX_VECTOR_ITERATOR_CERTIFICATES) as u64 * (MAX_CERTIFICATE_STEPS + 1);
 
-/// This thread's CPU per byte held and per unit of counted work, and per
+/// The work's CPU per byte held and per unit of counted work, and per
 /// input: about ten times the most measured (see [`READ_PER_BYTE`]).
 pub const CPU: super::work::Linear = super::work::Linear {
     per_unit: Duration::from_nanos(1_000),
@@ -177,7 +177,7 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     for (name, door) in &doors {
         if let Some(limit) = cpu_over(held, door) {
             over.push(format!(
-                "{name}: {:?} of this thread's CPU in the fastest of {runs} run(s), above {limit:?} ({:?} per byte held and per unit of counted work, {} + {} units, and {:?}): time the counter does not explain",
+                "{name}: {:?} of the work's CPU in the fastest of {runs} run(s), above {limit:?} ({:?} per byte held and per unit of counted work, {} + {} units, and {:?}): time the counter does not explain",
                 door.cpu,
                 CPU.per_unit,
                 held,

@@ -17,7 +17,7 @@
 //!   characteristics;
 //! * **memory**: the door's peak at most 64 KiB plus 128 bytes per input
 //!   byte (a section is a few dozen bytes and a name, from 40 input bytes);
-//! * **work**: this thread's CPU time linear in the input.
+//! * **work**: the work's CPU time linear in the input.
 
 use rdex::diagnostics::known_code;
 use rdex::facts::{MemoryTrait, Permission, mapped_headers, mapped_sections as sections_of};

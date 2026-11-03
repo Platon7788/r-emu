@@ -2,7 +2,7 @@
 //! `rdex::crt_helpers`, on the named pass (the image's exports and imports
 //! read) and the blind one (`ignore_image_names`), each held to a bound on
 //! the work an **independent** counter (`rdex::work_meter`) saw it do, on
-//! its anchor proposals, on its peak heap and on this thread's CPU.
+//! its anchor proposals, on its peak heap and on the work's CPU.
 //!
 //! It is the `crt_helpers` fuzz target's oracle (`rdex/fuzz/fuzz_targets/
 //! crt_helpers.rs`, `cargo xtask fuzz crt_helpers`) and the replay's
@@ -106,7 +106,7 @@ pub const PAGE_READS_PER_STEP: u64 = 3;
 /// answered, as a helper or as a candidate, or counted as left.
 pub const RUNS_PER_BODY: u64 = 22;
 
-/// This thread's CPU per byte held and per unit of counted work, and per
+/// The work's CPU per byte held and per unit of counted work, and per
 /// input (see [`DECODE_PER_BYTE`]).
 pub const CPU: super::work::Linear = super::work::Linear {
     per_unit: Duration::from_nanos(10_000),
@@ -204,7 +204,7 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
     for (name, door) in &doors {
         if let Some(limit) = cpu_over(held, door) {
             over.push(format!(
-                "{name}: {:?} of this thread's CPU in the fastest of {runs} run(s), above {limit:?} ({:?} per byte held and per unit of counted work, {} + {} units, and {:?}): time the counter does not explain",
+                "{name}: {:?} of the work's CPU in the fastest of {runs} run(s), above {limit:?} ({:?} per byte held and per unit of counted work, {} + {} units, and {:?}): time the counter does not explain",
                 door.cpu,
                 CPU.per_unit,
                 held,

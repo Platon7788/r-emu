@@ -96,6 +96,20 @@ pub(crate) const GATE: &[Step] = &[
     // value VectRE caches) compiles only in this shape; its other legs are
     // host-free (the gate sample, the recorded PDB truth, the witness).
     //
+    // Task ORACLE-CPU: and `tests/fuzz_regressions.rs`, every committed fuzz
+    // finding and seed replayed in the shape the fuzz targets build rdex in
+    // (`default-features = false`: no rayon, one thread). The `test` step
+    // replays them in the default shape; the findings were found in this
+    // one, and the `cfg(not(feature = "parallel"))` sweeps they run through
+    // here are code no other command replays them on. Until its oracles'
+    // CPU clock read every thread of the work (`fuzz_oracles::work`), the
+    // two shapes disagreed: three `pe_image` CPU limits, calibrated on a
+    // clock that missed rayon's workers, were red here and green there. It
+    // costs about 280 s of run time (2026-11-03, debug build, the 65,535-
+    // section inputs being most of it) and one build of the test binary in
+    // this shape. It reads no strict variable, so this step's empty `env`
+    // loses it nothing.
+    //
     // Task DEPS, fix round 1: a second shape nothing else builds is `remu64`
     // alone. Its own `iced-x86` dependency asks only for `std`, `decoder`
     // and `instr_info`, but every other build in the gate turns iced's
@@ -110,7 +124,7 @@ pub(crate) const GATE: &[Step] = &[
     // part of what the pass line and the docs say.
     Step {
         name: "clippy-no-pdb",
-        proves: "rdex still builds and lints clean without its optional dependencies (no pdb, no rayon, no clap) and with the serde feature on, its no-rayon output pins and its serde tests (the funcpeval example's included) pass, and remu64 builds and lints clean on its own minimal iced-x86 feature set",
+        proves: "rdex still builds and lints clean without its optional dependencies (no pdb, no rayon, no clap) and with the serde feature on, its no-rayon output pins, its serde tests (the funcpeval example's included) and the fuzz findings replayed in the fuzzer's one-thread shape pass, and remu64 builds and lints clean on its own minimal iced-x86 feature set",
         args: &[
             "clippy",
             "-p",
@@ -138,6 +152,8 @@ pub(crate) const GATE: &[Step] = &[
                 "function_map_test",
                 "--test",
                 "demangle_structure",
+                "--test",
+                "fuzz_regressions",
             ],
             // Task R21 S0: the `serde` tests in files the command above
             // does not run — two lib unit tests and one leg of
@@ -332,9 +348,14 @@ mod tests {
                 .any(|w| w == ["--test", "demangle_structure"]),
             "{then:?}"
         );
+        // Task ORACLE-CPU: the fuzz findings replay in the fuzzer's shape.
+        assert!(
+            then.windows(2).any(|w| w == ["--test", "fuzz_regressions"]),
+            "{then:?}"
+        );
         assert!(
             describe(step).contains(
-                " && cargo test -p rdex --no-default-features --features serde --test pe_anomalies_test --test function_map_test --test demangle_structure && "
+                " && cargo test -p rdex --no-default-features --features serde --test pe_anomalies_test --test function_map_test --test demangle_structure --test fuzz_regressions && "
             ),
             "{}",
             describe(step)

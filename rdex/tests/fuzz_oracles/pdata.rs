@@ -48,7 +48,8 @@
 //!   calling thread's CPU time after that ask; a `k` past `N` changes
 //!   nothing.
 //! * **memory** at most [`peak_bound`], from what the input laid out;
-//! * **work** — this thread's CPU time — at most [`cpu_bound`], linear in
+//! * **work** — the CPU time of the threads that did it, rayon's workers
+//!   included (`work::timed`, task ORACLE-CPU) — at most [`cpu_bound`], linear in
 //!   the image, the bytes the doors may decode and the entries, per scan:
 //!   the net under work that grows faster than the input and allocates
 //!   nothing (review M5).
@@ -715,8 +716,10 @@ pub struct Checked {
     pub decode_bound: u64,
     /// Whole scans run.
     pub scans: u32,
-    /// This thread's CPU time for all of them.
+    /// The work's CPU time for all of them.
     pub cpu: std::time::Duration,
+    /// What [`check`] allowed them ([`cpu_bound`]), for the record.
+    pub cpu_limit: std::time::Duration,
 }
 
 /// A probe that answers "cancel" from ask `at` on, and counts the asks.
@@ -764,9 +767,7 @@ pub const CANCEL_LATENCY: std::time::Duration = std::time::Duration::from_millis
 pub fn check(input: &PdataInput) -> Result<Checked, String> {
     super::alloc::assert_installed("pointer_tables");
     let built = build(input);
-    let clock = thread_clock::Stopwatch::start();
-    let (result, usage) = measure(|| run(input, &built));
-    let cpu = clock.cpu();
+    let ((result, usage), cpu) = super::work::timed(|| measure(|| run(input, &built)));
     let mut checked = result?;
     checked.usage = usage;
     checked.cpu = cpu;
@@ -782,9 +783,10 @@ pub fn check(input: &PdataInput) -> Result<Checked, String> {
     }
     let work = work_units(&built, checked.decode_bound);
     let limit = cpu_bound(work, checked.scans);
+    checked.cpu_limit = limit;
     if cpu > limit {
         return Err(format!(
-            "{} scans of an image of {work} work units (SizeOfImage, the bytes the doors may decode, 64 per entry) took {cpu:?} of this thread's CPU, above the linear bound of {limit:?} ({CPU_PER_WORK_UNIT:?} per unit per scan and {CPU_BASE:?}): work that grows faster than the input, which no allocation shows",
+            "{} scans of an image of {work} work units (SizeOfImage, the bytes the doors may decode, 64 per entry) took {cpu:?} of the work's CPU, above the linear bound of {limit:?} ({CPU_PER_WORK_UNIT:?} per unit per scan and {CPU_BASE:?}): work that grows faster than the input, which no allocation shows",
             checked.scans
         ));
     }
@@ -822,8 +824,8 @@ pub fn work_units(built: &Built, decode_bound: u64) -> u64 {
     u64::from(built.size_of_image) + decode_bound + 64 * built.pdata.len() as u64
 }
 
-/// This thread's CPU time per work unit per scan, and per input, that
-/// [`check`] allows: measured in the replay's debug build — the slow one;
+/// The work's CPU time (`work::timed`) per work unit per scan, and per
+/// input, that [`check`] allows: measured in the replay's debug build — the slow one;
 /// the fuzz build is optimised — over the committed seeds and 400 corpus
 /// inputs, the most per unit was 330 ns (fix round 1), and this is
 /// ten times that. A scan whose work grows faster than the image — a walk

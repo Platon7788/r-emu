@@ -24,7 +24,7 @@
 //! * **memory**: the door's peak at most 64 KiB plus 64 bytes per input
 //!   byte (a chain's infos are a few KiB; the epilogue matcher may read the
 //!   input's `.pdata`, bounded by the input);
-//! * **work**: this thread's CPU time linear in the input.
+//! * **work**: the work's CPU time linear in the input.
 
 use rdex::diagnostics::known_code;
 use rdex::facts::{

@@ -13,22 +13,25 @@
 //!
 //! **The two builds differ, on purpose** (task FUZZ fix round 1, review
 //! N1). The fuzz targets build rdex with `default-features = false`: one
-//! thread, so an input's peak heap and its thread-CPU time are its own and
-//! the same on every run, which is what an in-loop bound needs. This replay
+//! thread, so an input's peak heap and its CPU time are its own and the
+//! same on every run, which is what an in-loop bound needs. This replay
 //! builds rdex as `cargo test` does, with the default features — the shape
 //! consumers link, and the one the gate runs — where `parallel` sends the
 //! RTTI section sweep that `pointer_tables` uses through rayon; the
 //! counting allocator is the process's, so every worker's allocations are
 //! in the measure. Same code, the shape a consumer runs: the right one for
-//! the gate. The CPU bounds are the other way round: `pointer_tables`'
-//! (`fuzz_oracles::pdata::cpu_bound`) reads the calling thread's clock, so
-//! in this build the rayon workers' share of the RTTI sweep is not in it;
-//! the fuzzer's one-thread build measures all of it (fix round 2, re-review
-//! R-N1). `demangle`'s reads the process clock, its work being on a helper
-//! thread, and holds `thread_clock::process_cpu_exclusive` so that no other
-//! process-CPU reading or burn overlaps it. The fuzzer's shape is replayed too, by hand:
-//! `cargo test -p rdex --no-default-features --test fuzz_regressions`
-//! (fix round 1: every committed input passes in both).
+//! the gate. The CPU bounds read the work wherever it ran (task
+//! ORACLE-CPU, `fuzz_oracles::work`, "Whose CPU counts"): the calling
+//! thread, rayon's workers and any other thread of the process, less the
+//! test threads that have measured. Until then they read the calling
+//! thread's clock, which in this build missed the workers' share of the
+//! RTTI sweep, and the image oracle's limits, calibrated on it, were red in
+//! the one-thread build on three inputs that were green here. `demangle`'s
+//! reads the process clock, its work being on a helper thread. Every CPU
+//! reading holds `thread_clock::process_cpu_exclusive`, so that no other
+//! process-CPU reading or burn overlaps it. The fuzzer's shape is replayed
+//! by the gate too (the `clippy-no-pdb` step's first follow-up):
+//! `cargo test -p rdex --no-default-features --features serde --test fuzz_regressions`.
 
 mod fuzz_oracles;
 mod host_files;
@@ -49,9 +52,12 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// The check is a measurement, so from here on this test's thread is one
 /// that has measured, and what it allocates after it releases the lock is
 /// kept out of the next test's measurement — whether or not the test
-/// measures anything itself.
+/// measures anything itself. The same holds for CPU: the thread enrols as
+/// one that measures, so its cycles after it releases the lock are kept out
+/// of the next test's (`fuzz_oracles::work`, "Whose CPU counts").
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    fuzz_oracles::work::enrol();
     fuzz_oracles::alloc::assert_installed("fuzz replay");
     guard
 }
@@ -69,7 +75,13 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 ///
 /// The peak is 3 MiB and the channels' few hundred bytes: the 8 MiB counted
 /// would put it above 11 MiB, and the drop counted would hide the 2 MiB and
-/// leave it at 1 MiB.
+/// leave it at 1 MiB. The 3 MiB floor is exact, not a margin: nothing
+/// released during the measurement lowers the count below where it began
+/// (task ALLOC-FLOOR, pinned by the test after this one), so the helper's
+/// 1 MiB and the 2 MiB, both alive at once, are in the peak on any host.
+/// Before that rule the peak came in 55 and then 109 bytes under it, on a
+/// shared host, when a thread that never measured freed bytes it had
+/// allocated earlier.
 #[test]
 fn the_measure_counts_its_helpers_and_not_a_finished_measurer() {
     use std::hint::black_box;
@@ -100,6 +112,7 @@ fn the_measure_counts_its_helpers_and_not_a_finished_measurer() {
         drop((own, helped));
     });
     finished.join().expect("the finished measurer ends");
+    eprintln!("attribution: {usage:?}");
     assert!(
         usage.excluded >= 8 * MIB,
         "the finished measurer's 8 MiB were not excluded: {usage:?}"
@@ -107,6 +120,109 @@ fn the_measure_counts_its_helpers_and_not_a_finished_measurer() {
     assert!(
         (3 * MIB..3 * MIB + (64 << 10)).contains(&usage.peak),
         "the peak is not the helper's 1 MiB and the measuring thread's 2 MiB: {usage:?}"
+    );
+}
+
+/// The fourth rule of the allocator's attribution, pinned (task
+/// ALLOC-FLOOR): a thread that never measured allocates 1 MiB before the
+/// measurement and frees it during it, while the measuring thread holds
+/// 1 MiB of its own and before it allocates 2 MiB more. The free is the
+/// release of a block counted before the measurement began, so it does not
+/// lower the count: the peak is the measuring thread's 3 MiB, and the
+/// foreign 1 MiB is in `earlier_released`. Counted as a release, it would
+/// put the peak at 2 MiB, under the old rule (a count that a release could
+/// take below where the measurement began) and under one that let any
+/// release lower the count while it held as much.
+#[test]
+fn a_release_of_a_block_counted_before_the_measurement_does_not_lower_it() {
+    use std::hint::black_box;
+    use std::sync::mpsc::channel;
+    const MIB: usize = 1 << 20;
+    let _serial = serial();
+    let (held_tx, held_rx) = channel::<()>();
+    let (free_tx, free_rx) = channel::<()>();
+    let (freed_tx, freed_rx) = channel::<()>();
+    let earlier = std::thread::spawn(move || {
+        let block = black_box(vec![1u8; MIB]);
+        held_tx.send(()).expect("the test waits");
+        free_rx.recv().expect("the test says free");
+        drop(block);
+        freed_tx.send(()).expect("the test waits");
+    });
+    held_rx.recv().expect("the block is held");
+    let ((), usage) = fuzz_oracles::alloc::measure(|| {
+        let first = black_box(vec![1u8; MIB]);
+        free_tx.send(()).expect("the thread waits");
+        freed_rx.recv().expect("the block is freed");
+        drop((first, black_box(vec![1u8; 2 * MIB])));
+    });
+    earlier.join().expect("the thread ends");
+    assert!(
+        (3 * MIB..3 * MIB + (64 << 10)).contains(&usage.peak),
+        "the peak is not the measuring thread's 3 MiB: a release of a block counted before the measurement lowered it: {usage:?}"
+    );
+    assert!(
+        usage.earlier_released >= MIB,
+        "the 1 MiB counted before the measurement and freed during it is not in earlier_released: {usage:?}"
+    );
+}
+
+/// Burns this thread's CPU until its own clock has read `cpu`; what it read.
+fn burn(cpu: std::time::Duration) -> std::time::Duration {
+    let clock = fuzz_oracles::thread_clock::Stopwatch::start();
+    let mut spin = 1u64;
+    while clock.cpu() < cpu {
+        for _ in 0..10_000 {
+            spin = std::hint::black_box(spin.wrapping_mul(6364136223846793005).wrapping_add(1));
+        }
+    }
+    clock.cpu()
+}
+
+/// The work clock's attribution, pinned (task ORACLE-CPU), as the
+/// allocator's is above: inside one `work::timed`,
+///
+/// * a thread that never measured burns 200 ms, as a rayon worker does for
+///   the measured call: counted, though the measuring thread only waits;
+/// * a thread that has measured (enrolled, as the replay's lock enrols every
+///   test thread) burns 200 ms at the same time, as a finished test's
+///   thread runs libtest's post-test copy: kept out.
+///
+/// The calling thread's clock, which the oracles read until this task,
+/// reads almost nothing here; the process's clock reads both burns.
+#[test]
+fn the_work_clock_counts_its_helpers_and_not_a_finished_measurer() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    const BURN: Duration = Duration::from_millis(200);
+    let _serial = serial();
+    let (ready_tx, ready_rx) = channel::<()>();
+    let (go_tx, go_rx) = channel::<()>();
+    let (burnt_tx, burnt_rx) = channel::<Duration>();
+    let finished = std::thread::spawn(move || {
+        fuzz_oracles::work::enrol();
+        ready_tx.send(()).expect("the test waits");
+        go_rx.recv().expect("the test says go");
+        burnt_tx.send(burn(BURN)).expect("the test receives");
+    });
+    ready_rx.recv().expect("the finished measurer is enrolled");
+    let ((helper, kept_out), cpu) = fuzz_oracles::work::timed(|| {
+        go_tx.send(()).expect("the finished measurer waits");
+        let helper = std::thread::spawn(|| burn(BURN))
+            .join()
+            .expect("the helper burns");
+        let kept_out = burnt_rx.recv().expect("the finished measurer burns");
+        (helper, kept_out)
+    });
+    finished.join().expect("the finished measurer ends");
+    eprintln!("work clock: {cpu:?}, the helper's {helper:?}, the finished measurer's {kept_out:?}");
+    assert!(
+        cpu >= helper.mul_f64(0.9),
+        "the work clock read {cpu:?} where a helper thread burned {helper:?} for the measured call: it does not count the threads the work ran on"
+    );
+    assert!(
+        cpu < helper + kept_out / 2,
+        "the work clock read {cpu:?}: the helper's {helper:?} and much of the {kept_out:?} a thread that had measured burned meanwhile, which it should keep out"
     );
 }
 
@@ -203,12 +319,14 @@ fn every_pointer_tables_finding_and_seed_holds_to_its_oracle() {
         };
         check(&input).map(|c| {
             format!(
-                "{} entries, decoded {:?}, {} asks{}; peak {} B",
+                "{} entries, decoded {:?}, {} asks{}; peak {} B; cpu {:?} of {:?}",
                 c.entries,
                 c.decoded.iter().map(|(_, d)| *d).collect::<Vec<_>>(),
                 c.asks,
                 if c.cancelled { ", cancelled" } else { "" },
-                c.usage.peak
+                c.usage.peak,
+                c.cpu,
+                c.cpu_limit
             )
         })
     });
@@ -356,7 +474,7 @@ fn x86_discovery_oracle_accepts_refused_and_relocation_free_inputs() {
 /// Task K3h: the `data_map` target's findings and seeds — the images the
 /// data map's own hostile and per-code tests lay
 /// (`data_map::tests::seeds`) — each through `fuzz_oracles::data_map`: the
-/// work the independent meter counted, the peak heap and this thread's CPU,
+/// work the independent meter counted, the peak heap and the work's CPU,
 /// each held to its bound. The first run (`cargo xtask fuzz data_map --time
 /// 600`, 2026-10-10, four workers, about 56,500 executions) found no input
 /// over a bound; libFuzzer named five `timeout-*` inputs (10 s) and 22 slow
@@ -1354,6 +1472,81 @@ fn calibrate_the_image_cpu_slope() {
     );
 }
 
+/// Every door's CPU on the work clock (`fuzz_oracles::work`, task
+/// ORACLE-CPU), the fastest of three runs, door by door, over the committed
+/// `pe_image` inputs, the three 65,535-section regressions and the
+/// calibration's inputs: what the image oracle's CPU limits are taken from.
+/// It judges nothing, so it measures what a limit would refuse. One line per
+/// door, tab-separated, for a script: `door-cpu`, the input, its length, its
+/// present bytes, its sections, the door, nanoseconds. Run by hand, once in
+/// each shape:
+/// `cargo test -p rdex --test fuzz_regressions measure_the_image_doors -- --ignored --nocapture`
+/// and the same with `--no-default-features`.
+#[test]
+#[ignore = "a measurement, minutes of CPU; run by hand when the doors change"]
+fn measure_the_image_doors() {
+    let _serial = serial();
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut inputs: Vec<(String, Vec<u8>)> = Vec::new();
+    for dir in [
+        "tests/fuzz_regressions/pe_image",
+        "tests/fuzz_seeds/pe_image",
+    ] {
+        for path in inputs_in(&crate_dir.join(dir)) {
+            let bytes = std::fs::read(&path).expect("a committed input reads");
+            let name = path.file_name().expect("a file").to_string_lossy();
+            inputs.push((name.into_owned(), bytes));
+        }
+    }
+    inputs.push((
+        "65,535 aliasing sections".into(),
+        fuzz_oracles::image::aliasing_image(u16::MAX, 0x3000, 0),
+    ));
+    inputs.push((
+        "65,535 overlapping sections".into(),
+        fuzz_oracles::image::aliasing_image(u16::MAX, 0x3000, 0x200),
+    ));
+    inputs.push((
+        "65,535 truncated sections".into(),
+        fuzz_oracles::image::truncated_sections_image(u16::MAX),
+    ));
+    for (sections, raw) in [(4u16, 0x4000u32), (64, 0x10000), (256, 0x40000)] {
+        inputs.push((
+            format!("{sections} sections of {raw:#x}"),
+            fuzz_oracles::image::aliasing_image(sections, raw, raw),
+        ));
+    }
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    for dll in ["dbghelp.dll", "ntdll.dll", "kernelbase.dll", "combase.dll"] {
+        match host_files::read(format!("{root}\\System32\\{dll}")) {
+            Ok(file) => inputs.push((dll.to_string(), file)),
+            Err(failure) if failure.is_absent() => eprintln!("not measured: {failure}"),
+            Err(failure) => panic!("this host cannot read {failure}"),
+        }
+    }
+    for (name, file) in &inputs {
+        let present = fuzz_oracles::image::present_pages(file);
+        let sections = fuzz_oracles::image::section_count(file);
+        let mut fastest: Vec<(&'static str, std::time::Duration)> = Vec::new();
+        for _ in 0..3 {
+            let (doors, _) = fuzz_oracles::image::run_doors(file);
+            for (door, d) in doors {
+                match fastest.iter_mut().find(|(n, _)| *n == door) {
+                    Some((_, best)) => *best = (*best).min(d.cpu),
+                    None => fastest.push((door, d.cpu)),
+                }
+            }
+        }
+        for (door, cpu) in fastest {
+            eprintln!(
+                "door-cpu\t{name}\t{}\t{present}\t{sections}\t{door}\t{}",
+                file.len(),
+                cpu.as_nanos()
+            );
+        }
+    }
+}
+
 /// The aliasing factor of real images, for task ALIAS-CAP (fix round 2, the
 /// controller's request): for every DLL under System32 and SysWOW64 that
 /// loads, the bytes of address space the loader fills from the file
@@ -1428,7 +1621,7 @@ fn measure_the_aliasing_factor() {
 /// memory were descriptors × slots; it now reads the directory through the
 /// import walk, whose ceiling is on the **directory's** slots, so both are
 /// linear in what one directory may hold. Held by the fuzz oracles' two
-/// measures, the counting allocator's peak and this thread's CPU time; the
+/// measures, the counting allocator's peak and the work's CPU time; the
 /// rebuild reaches no work meter (`rdex`'s meter is wired to `data_map` and
 /// the code scan only).
 ///

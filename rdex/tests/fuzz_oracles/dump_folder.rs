@@ -21,7 +21,7 @@
 //!   likes, and a disk read would be the host's file, not the input), whose
 //!   `key()` is taken, so every door the manifest steers is inside the
 //!   measurement;
-//! * memory and this thread's CPU linear in the input, the bounds below.
+//! * memory and the work's CPU linear in the input, the bounds below.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -232,7 +232,7 @@ pub fn folder() -> &'static Path {
 pub struct Outcome {
     pub usage: Usage,
     pub answer: String,
-    /// This thread's CPU for the input.
+    /// The work's CPU for the input.
     pub cpu: std::time::Duration,
 }
 

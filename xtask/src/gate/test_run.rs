@@ -408,7 +408,8 @@ mod tests {
     fn each_test_invocation_of_the_gate_has_its_measured_floor() {
         use crate::test_support::step;
         assert_eq!(binary_floor(step("test").args), WORKSPACE_BINARY_FLOOR);
-        assert_eq!(binary_floor(step("clippy-no-pdb").then[0]), 3);
+        // Task ORACLE-CPU: and `fuzz_regressions` in the fuzzer's shape.
+        assert_eq!(binary_floor(step("clippy-no-pdb").then[0]), 4);
         // Task R21 S0: the lib's unit tests and `pointer_tables_test`.
         assert_eq!(binary_floor(step("clippy-no-pdb").then[1]), 2);
         // Task GATE-UNRUN-TESTS: the `funcpeval` example in the serde shape.

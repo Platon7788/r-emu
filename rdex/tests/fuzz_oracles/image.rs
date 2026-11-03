@@ -174,6 +174,28 @@ pub fn section_count(file: &[u8]) -> u64 {
         .map_or(0, |b| u64::from(u16::from_le_bytes([b[0], b[1]])))
 }
 
+/// The section headers the file holds: `NumberOfSections`, but no more than
+/// the whole 40-byte headers that fit between the end of the optional header
+/// and the end of the file (task ORACLE-CPU review: a count the header
+/// declares and the file does not hold buys no CPU). 0 without a COFF header.
+pub fn table_sections(file: &[u8]) -> u64 {
+    let Some(at) = file
+        .get(0x3c..0x40)
+        .map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")) as u64)
+    else {
+        return 0;
+    };
+    let Some(optional) = file
+        .get(at as usize + 20..at as usize + 22)
+        .map(|b| u64::from(u16::from_le_bytes([b[0], b[1]])))
+    else {
+        return 0;
+    };
+    let table = at + 24 + optional;
+    let held = (file.len() as u64).saturating_sub(table) / 40;
+    section_count(file).min(held)
+}
+
 /// The bound a door over the file is held to: see the module documentation.
 pub fn bound(file: &[u8]) -> u64 {
     8 * file.len() as u64 + 256 * section_count(file) + BASE
@@ -194,38 +216,119 @@ pub fn held_pages(image: &PeImage) -> u64 {
 }
 
 /// What a door's CPU is charged by: its own input (the controller's ruling on
-/// fix round 2, I3).
+/// fix round 2, I3), and the group its CPU is summed and held in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuUnit {
     /// Per byte of the file.
     File,
-    /// Per byte of the address space the sections map, as the loader copies
-    /// it ([`present_pages`]), at most [`MAPPED_CAP`].
-    Mapped,
+    /// The page reads: per byte of the file and per mapped unit
+    /// ([`mapped_units`]) at [`NS_PER_PAGE_UNIT`].
+    Pages,
+    /// The type-recovery scans: per byte of the file and per mapped unit at
+    /// [`NS_PER_SCAN_UNIT`].
+    Scan,
 }
+
+/// The groups, in the order [`check`] holds and reports them.
+pub const CPU_UNITS: [CpuUnit; 3] = [CpuUnit::File, CpuUnit::Pages, CpuUnit::Scan];
 
 /// The most mapped address space a door is charged for: 1 GiB, the most an
 /// image may declare (`MAX_IMAGE_SIZE`). Past it the cancel guarantee is
 /// what bounds a door (task R8).
 pub const MAPPED_CAP: u64 = 1 << 30;
 
-/// The CPU a door over the mapped address space may spend per byte of it,
-/// beyond [`WORK`] per byte of the file (task FUZZ-F1 fix round 3, IMP-4a):
-/// ten times the most measured. Measured 2026-09-29, the replay's debug
-/// build, the doors over the mapped space of the aliasing inputs, fastest
-/// run: 65,535 sections over 12 KiB, 1.8 s over 807,919,616 mapped bytes
-/// (2.2 ns a byte); 65,535 overlapping sections, 1.8 s over 805 MB (2.2 ns);
-/// 4,000 sections over one page repeated, 1.1 s over 1,048,739,840 (1.0
-/// ns); before the page reader of fix round 3 the most was 4.95 ns a byte
-/// (4.0 s over 807.9 MB). Ten times that is 50 ns.
+/// What a door over the mapped address space is charged per section, in
+/// bytes of it: a page. Such a door visits every section, and a section
+/// costs it about a page's worth even when it maps a few bytes (task
+/// ORACLE-CPU, measured on 65,535 sections of a few bytes each, 2.6 MB
+/// present: 4.4 µs a section for the page reads and 129 µs for the three
+/// scans, in the default build). Charged per byte present alone, that
+/// input cost the scans 3.2 µs a byte (8.46 s over 2,625,536 bytes), some
+/// twenty-five times what a byte of the 65,535 aliasing sections costs them
+/// (122 ns: 98.9 s over 807,919,616).
+pub const BYTES_PER_SECTION: u64 = 4096;
+
+/// A door over the mapped address space's input: the bytes the sections map
+/// as the loader copies them ([`present_pages`]) and [`BYTES_PER_SECTION`]
+/// per section header the file holds ([`table_sections`]), at most
+/// [`MAPPED_CAP`].
+pub fn mapped_units(present: u64, sections: u64) -> u64 {
+    present
+        .saturating_add(sections.saturating_mul(BYTES_PER_SECTION))
+        .min(MAPPED_CAP)
+}
+
+/// The CPU the page reads (`PeImage::from_mapped_memory`, over the image and
+/// over its dump) may spend per mapped unit, beyond [`WORK`] per byte of
+/// the file: ten times the most measured (task ORACLE-CPU). Measured
+/// 2026-11-03 by `measure_the_image_doors` (`fuzz_regressions.rs`, by hand),
+/// the replay's debug build, the fastest of three runs, on the work clock
+/// (`work::timed`), in the default and the one-thread build: over every
+/// input of at least 1 MiB of units the most was 1.76 ns a unit (dbghelp,
+/// one-thread build); 65,535 aliasing sections 0.62 ns; 65,535 sections
+/// of a few bytes 1.07 ns. Ten times the most is 18 ns.
 ///
-/// Round 2 charged those doors 1.7 µs per mapped byte — the file doors'
-/// slope, some four hundred times what a mapped byte costs. An injected
-/// O(pages × runs) walk in the page reader (a sum over every run at each
-/// run it records) took the 65,535-section input to 117.5 s in the fastest
-/// of three runs: red against this limit, 44.9 s, and green against round
-/// 2's, 1,373 s.
-pub const NS_PER_MAPPED_BYTE: u64 = 50;
+/// Before task ORACLE-CPU these doors and the scans were one group at 50 ns
+/// a mapped byte, ten times what the calling thread's clock measured
+/// (FUZZ-F1 fix round 3, IMP-4a: 4.95 ns a byte before its page reader).
+/// That clock missed the scans' work on rayon's workers, which the work
+/// clock reads: about 110 ns a byte. Held in one group under the scans'
+/// limit, the page reads of the 65,535 aliasing sections (0.68 s) could
+/// grow over two thousand times unseen (that input's scan limit is 1,772
+/// s). An injected O(pages × runs) walk in the page reader (a sum over
+/// every run at each run it records) took the 65,535-section input to
+/// 117.5 s on the old clock in the fastest of three runs: red against
+/// round 3's 44.9 s, and green against round 2's 1,373 s. The same walk
+/// at the top of `PageReader::run` (every run recorded, extended or new)
+/// took this group to 28.46 s on the work clock: red against its 23.86 s
+/// (task ORACLE-CPU, default build, the fastest of three runs).
+pub const NS_PER_PAGE_UNIT: u64 = 18;
+
+/// The CPU the type-recovery scans (`rtti::recover_types`, and
+/// `rtti::recover_types_from_memory` over the image and its dump) may spend:
+/// [`SCAN_BASE`], [`NS_PER_SCAN_FILE_BYTE`] per byte of the file and
+/// [`NS_PER_SCAN_UNIT`] per mapped unit, each ten times the most measured
+/// where its term is the one that grows (task ORACLE-CPU, the review's I2).
+/// Measured 2026-11-03 as [`NS_PER_PAGE_UNIT`] was, both builds:
+///
+/// * **Per mapped unit**, over the inputs of at least 16 MiB of units: at
+///   most 163.0 ns (`sections-overlap-raw-ranges`, default build); 65,535
+///   aliasing sections 92 ns, 4,000 sections over one page repeated 109 ns,
+///   65,535 sections of a few bytes 31 ns (default build; the one-thread
+///   build up to 30 % less, rayon's overhead with six workers being the
+///   difference). Ten times the most is 1,630 ns.
+/// * **Per byte of the file**, over the files of at least 1 MiB whose units
+///   are at most twice the file: at most 408.6 ns (dbghelp, default build),
+///   real images' RTTI being denser than the synthetic inputs'. Ten times
+///   that is 4,090 ns. A real image's units are about its file, so it is
+///   charged by both terms; an aliasing input by the second almost alone.
+/// * **The base**: the most an input below those sizes cost the scans was
+///   15.7 ms (`x64-text-rdata-data`, a 2.5 KB seed); ten times that is
+///   160 ms.
+///
+/// The headroom this leaves differs by class, and is the price of one limit
+/// for all of them: on the fastest run of the default build the 65,535
+/// aliasing sections have 18 times their cost, the one-page-repeated
+/// input 15 times, the System32 DLLs 14 to 22 times, the 65,535 sections of
+/// a few bytes 54 times. A scan regression smaller than that on one class
+/// is not seen here; a growth with the input's square is. The figures were
+/// taken with six rayon workers (`RAYON_NUM_THREADS=6`, the shared host's
+/// rule); the gate runs rayon's default, a worker per logical CPU, and the
+/// work clock charges the pool's overhead too: 30 % from one thread to six
+/// on the aliasing inputs, so on sixteen, by that slope, their headroom
+/// would be about twelve times (an estimate, not a measurement).
+///
+/// The scans run over rayon under `parallel`; until task ORACLE-CPU the
+/// calling thread's clock saw almost none of their work, and they were
+/// held, with the page reads, to 50 ns a mapped byte: in the one-thread
+/// build, where the calling thread does all of it, three inputs went red.
+pub const NS_PER_SCAN_UNIT: u64 = 1_630;
+
+/// See [`NS_PER_SCAN_UNIT`].
+pub const NS_PER_SCAN_FILE_BYTE: u64 = 4_090;
+
+/// See [`NS_PER_SCAN_UNIT`].
+pub const SCAN_BASE: std::time::Duration = std::time::Duration::from_millis(160);
 
 /// The unit each door's CPU is charged in, with the reason. Memory is held
 /// to the file for every door ([`bound`]); CPU is not, for the doors whose
@@ -236,30 +339,36 @@ pub fn cpu_unit(door: &str) -> CpuUnit {
     match door {
         // Reads every page the memory holds, to learn what it holds: its
         // input is the mapped address space, which is a dump's memory.
-        "PeImage::from_mapped_memory" | "PeImage::from_mapped_memory (dump)" => CpuUnit::Mapped,
+        "PeImage::from_mapped_memory" | "PeImage::from_mapped_memory (dump)" => CpuUnit::Pages,
         // The same page reads, and then scans every scanned section.
         "rtti::recover_types_from_memory" | "rtti::recover_types_from_memory (dump)" => {
-            CpuUnit::Mapped
+            CpuUnit::Scan
         }
         // Scans every scanned section at its own RVA: a vtable's meaning
         // depends on its address, so an aliased section is another scan.
-        "rtti::recover_types" => CpuUnit::Mapped,
+        "rtti::recover_types" => CpuUnit::Scan,
         // The loads, the relocation walk and the chunk walk follow the file:
         // what they copy, walk or hand out is the file's bytes, shared.
         _ => CpuUnit::File,
     }
 }
 
-/// What one group of doors may spend: [`WORK`] per byte of the file, and —
-/// for the doors over the mapped address space — [`NS_PER_MAPPED_BYTE`] per
-/// byte of it, capped at [`MAPPED_CAP`].
+/// What one group of doors may spend: [`WORK`] per byte of the file; for
+/// the page reads [`NS_PER_PAGE_UNIT`] per mapped unit ([`mapped_units`])
+/// beside it; for the scans their own terms ([`NS_PER_SCAN_UNIT`]).
 pub fn cpu_limit(unit: CpuUnit, file: &[u8], present: u64) -> std::time::Duration {
-    let file_part = WORK.at(file.len() as u64);
+    use std::time::Duration;
+    let len = file.len() as u64;
+    let units = mapped_units(present, table_sections(file));
     match unit {
-        CpuUnit::File => file_part,
-        CpuUnit::Mapped => {
-            file_part
-                + std::time::Duration::from_nanos(present.min(MAPPED_CAP) * NS_PER_MAPPED_BYTE)
+        CpuUnit::File => WORK.at(len),
+        CpuUnit::Pages => {
+            WORK.at(len) + Duration::from_nanos(units.saturating_mul(NS_PER_PAGE_UNIT))
+        }
+        CpuUnit::Scan => {
+            SCAN_BASE
+                + Duration::from_nanos(len.saturating_mul(NS_PER_SCAN_FILE_BYTE))
+                + Duration::from_nanos(units.saturating_mul(NS_PER_SCAN_UNIT))
         }
     }
 }
@@ -273,10 +382,19 @@ fn group_cpu(doors: &[(&'static str, Door)], unit: CpuUnit) -> std::time::Durati
         .sum()
 }
 
+/// A group's name in a report.
+fn unit_name(unit: CpuUnit) -> &'static str {
+    match unit {
+        CpuUnit::File => "file",
+        CpuUnit::Pages => "pages",
+        CpuUnit::Scan => "scan",
+    }
+}
+
 /// Each group's CPU (the fastest run [`check`] held) against its limit, for
-/// a report: `file 12ms of 336ms, mapped 180ms of 900ms`.
+/// a report: `file 12ms of 336ms, pages 18ms of 900ms, scan 1.2s of 9.1s`.
 pub fn cpu_margins(file: &[u8], checked: &Checked) -> String {
-    [CpuUnit::File, CpuUnit::Mapped]
+    CPU_UNITS
         .into_iter()
         .map(|unit| {
             let cpu = checked
@@ -284,12 +402,9 @@ pub fn cpu_margins(file: &[u8], checked: &Checked) -> String {
                 .iter()
                 .find(|(u, _)| *u == unit)
                 .map_or_else(|| group_cpu(&checked.doors, unit), |(_, cpu)| *cpu);
-            let name = match unit {
-                CpuUnit::File => "file",
-                CpuUnit::Mapped => "mapped",
-            };
             format!(
-                "{name} {cpu:.1?} of {:.1?}",
+                "{} {cpu:.1?} of {:.1?}",
+                unit_name(unit),
                 cpu_limit(unit, file, checked.present_pages)
             )
         })
@@ -302,7 +417,7 @@ pub fn cpu_margins(file: &[u8], checked: &Checked) -> String {
 /// extent, which is the test's allocation and not the reader's.
 const MAX_DUMP: u64 = 64 << 20;
 
-/// This thread's CPU time per unit of a door's input ([`cpu_unit`]: a byte of
+/// The work's CPU time per unit of a door's input ([`cpu_unit`]: a byte of
 /// the file, or of the address space the sections map), and per input,
 /// that [`check`] allows each of the two groups of doors together.
 ///
@@ -322,6 +437,12 @@ const MAX_DUMP: u64 = 64 << 20;
 ///   1 MiB cost was 163.6 ns a byte (ntdll); images of distinct synthetic
 ///   sections fit 4.8 ns a byte, and the aliasing regression 20.1. The
 ///   slope is ten times the most: 1.7 µs.
+/// * **Re-measured on the work clock** (task ORACLE-CPU, 2026-11-03,
+///   `measure_the_image_doors`, both builds): the doors over the file cost
+///   at most 154.5 ns a byte of a file of at least 1 MiB (65,535 aliasing
+///   sections); ten times that is within 1.7 µs, which stands. The doors
+///   over the mapped space have their own slopes ([`NS_PER_PAGE_UNIT`],
+///   [`NS_PER_SCAN_UNIT`]) beside this one.
 ///
 /// Before round 1 a door read every page the header declared — 1.1 s for
 /// `from_mapped_memory` and 4.5 s for type recovery from memory, in a
@@ -337,14 +458,14 @@ const CPU_PER_BYTE_NS: u64 = 1_700;
 /// See [`WORK`].
 const CPU_BASE_MS: u64 = 50;
 
-/// What one door did: its allocations and this thread's CPU for it.
+/// What one door did: its allocations and the work's CPU for it.
 #[derive(Debug, Clone, Copy)]
 pub struct Door {
     pub usage: Usage,
     pub cpu: std::time::Duration,
 }
 
-/// `f` measured: its answer, its allocations, this thread's CPU.
+/// `f` measured: its answer, its allocations, the work's CPU.
 fn door<T>(f: impl FnOnce() -> T) -> (T, Door) {
     let ((out, usage), cpu) = super::work::timed(|| measure(f));
     (out, Door { usage, cpu })
@@ -385,7 +506,7 @@ pub fn dump_of(image: &PeImage) -> Option<OwnedMemory> {
 }
 
 /// Every door over `file`, each measured: each held to [`bound`] in
-/// memory, all of them together to [`WORK`] in this thread's CPU. A panic
+/// memory, all of them together to [`WORK`] in the work's CPU. A panic
 /// in a reader is the caller's to catch (the replay catches it; libFuzzer
 /// names it).
 pub fn check(file: &[u8]) -> Result<Checked, String> {
@@ -420,12 +541,13 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
         .collect();
     // CPU, per door's own input (the controller's rulings on fix rounds 2
     // and 3): a door over the file per byte of the file; a door over the
-    // mapped address space per byte of the file and per byte the sections
-    // map (see `cpu_unit`, `cpu_limit`). Held on the fastest of up to three
-    // runs, as the slope was calibrated: a group over its limit runs the
+    // mapped address space per byte of the file and per mapped unit, the
+    // page reads and the scans each at their own slope (task ORACLE-CPU;
+    // see `cpu_unit`, `cpu_limit`). Held on the fastest of up to three
+    // runs, as the slopes were calibrated: a group over its limit runs the
     // doors again.
     let mut fastest = Vec::new();
-    for unit in [CpuUnit::File, CpuUnit::Mapped] {
+    for unit in CPU_UNITS {
         let allowed = cpu_limit(unit, file, present);
         let mut best = group_cpu(&doors, unit);
         let mut best_doors = doors.clone();
@@ -447,17 +569,21 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
                 .max_by_key(|(_, d)| d.cpu)
                 .map(|(name, d)| format!(" (the slowest door: {name}, {:?})", d.cpu))
                 .unwrap_or_default();
+            let units = mapped_units(present, table_sections(file));
             let what = match unit {
                 CpuUnit::File => "the doors over the file".to_string(),
-                CpuUnit::Mapped => format!(
-                    "the doors over the mapped address space ({} bytes, at most 1 GiB, at {NS_PER_MAPPED_BYTE} ns each, and the file's {} bytes at {:?} each)",
-                    present.min(MAPPED_CAP),
+                CpuUnit::Pages => format!(
+                    "the page reads over the mapped address space ({units} units: {present} bytes present and {BYTES_PER_SECTION} per section header held, at most 1 GiB, at {NS_PER_PAGE_UNIT} ns each, and the file's {} bytes at {:?} each)",
                     file.len(),
                     WORK.per_unit
                 ),
+                CpuUnit::Scan => format!(
+                    "the type-recovery scans ({units} mapped units at {NS_PER_SCAN_UNIT} ns each, the file's {} bytes at {NS_PER_SCAN_FILE_BYTE} ns each, and {SCAN_BASE:?})",
+                    file.len()
+                ),
             };
             over.push(format!(
-                "pe_image: {what} took {best:?} of this thread's CPU in the fastest of {runs} run(s), above their limit of {allowed:?}: work that grows faster than the input, which no allocation shows{slowest}"
+                "pe_image: {what} took {best:?} of the work's CPU in the fastest of {runs} run(s), above their limit of {allowed:?}: work that grows faster than the input, which no allocation shows{slowest}"
             ));
         }
     }
@@ -475,7 +601,7 @@ pub fn check(file: &[u8]) -> Result<Checked, String> {
 
 /// Every door over `file`, once, each measured; and `SizeOfImage` as the
 /// lenient load mapped it (0 when it refused).
-fn run_doors(file: &[u8]) -> (Vec<(&'static str, Door)>, u64) {
+pub fn run_doors(file: &[u8]) -> (Vec<(&'static str, Door)>, u64) {
     let mut doors: Vec<(&'static str, Door)> = Vec::new();
     let (strict, measured) = door(|| PeImage::load(file));
     doors.push(("PeImage::load", measured));

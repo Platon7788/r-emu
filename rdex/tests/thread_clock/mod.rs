@@ -28,7 +28,8 @@
 //! out over rayon puts its workers' time outside it, so the reading is low,
 //! never high: a ceiling judged on it can miss a regression on a worker, but
 //! cannot go red because of the host. A test on such a call says so where it
-//! uses it, or reads [`process_cycles`].
+//! uses it, or reads [`process_cycles`] (the fuzz oracles' `work::timed`
+//! does, less the threads [`ThreadHandle`] names as not the work's).
 //!
 //! Off Windows there is no cycle clock here: the raw readings are `None`,
 //! and [`Stopwatch`] falls back to the wall clock, as the tests were before.
@@ -36,7 +37,9 @@
 //! # `unsafe`
 //!
 //! Three `kernel32` calls on pseudo-handles (`QueryThreadCycleTime`,
-//! `QueryProcessCycleTime`, `GetThreadTimes`) and the `RDTSC` intrinsic.
+//! `QueryProcessCycleTime`, `GetThreadTimes`), `DuplicateHandle` for a
+//! real handle to a thread and `QueryThreadCycleTime` on it
+//! ([`ThreadHandle`], task ORACLE-CPU), and the `RDTSC` intrinsic.
 //! `tests/` is a separate crate and exempt from `rdex`'s `deny(unsafe_code)`.
 
 #![allow(dead_code)]
@@ -85,6 +88,76 @@ pub fn process_cycles() -> Option<u64> {
 #[cfg(not(windows))]
 pub fn process_cycles() -> Option<u64> {
     None
+}
+
+/// A real handle to a thread, which another thread can read the cycle count
+/// of ([`ThreadHandle::cycles`]), and keeps reading after the thread has
+/// ended: the thread object lives while a handle to it is open, and this
+/// one is never closed (task ORACLE-CPU: one per thread that measures, a
+/// few dozen in a test binary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadHandle(usize);
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn GetCurrentThread() -> *mut std::ffi::c_void;
+    fn DuplicateHandle(
+        source_process: *mut std::ffi::c_void,
+        source: *mut std::ffi::c_void,
+        target_process: *mut std::ffi::c_void,
+        target: *mut *mut std::ffi::c_void,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32;
+    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+}
+
+impl ThreadHandle {
+    /// A real handle to the calling thread (`DuplicateHandle` of its pseudo
+    /// handle, same access); `None` off Windows or when the call fails.
+    #[cfg(windows)]
+    pub fn this_thread() -> Option<Self> {
+        const DUPLICATE_SAME_ACCESS: u32 = 2;
+        let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: both process handles are the current-process pseudo
+        // handle, the source is the current-thread pseudo handle, and the
+        // out-pointer is to a live stack pointer, the type the call writes.
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                GetCurrentThread(),
+                GetCurrentProcess(),
+                &mut handle,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        (ok != 0 && !handle.is_null()).then_some(ThreadHandle(handle as usize))
+    }
+
+    #[cfg(not(windows))]
+    pub fn this_thread() -> Option<Self> {
+        None
+    }
+
+    /// The thread's cycle count (`QueryThreadCycleTime`, as
+    /// [`thread_cycles`]), whichever thread asks; `None` when the call fails.
+    #[cfg(windows)]
+    pub fn cycles(self) -> Option<u64> {
+        let mut cycles = 0u64;
+        // SAFETY: the handle is a real thread handle `this_thread` opened
+        // and nothing closes, and the out-pointer is to a live stack `u64`.
+        let ok = unsafe { QueryThreadCycleTime(self.0 as *mut std::ffi::c_void, &mut cycles) };
+        (ok != 0).then_some(cycles)
+    }
+
+    #[cfg(not(windows))]
+    pub fn cycles(self) -> Option<u64> {
+        None
+    }
 }
 
 /// One process-CPU measurement at a time, in a test binary: a reading of
