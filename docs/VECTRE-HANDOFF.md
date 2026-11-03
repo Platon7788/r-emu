@@ -2308,9 +2308,13 @@ fuzz_regressions` under the same features, task ORACLE-CPU). The xtask guard
 `every_tracked_test_is_run_by_the_gate` refuses a tracked file holding a
 `#[test]` that no gate `cargo test` reaches. A tracked test file moved out
 of every gate command is therefore red in `cargo test -p xtask`, not
-silently unrun. The guard judges files, not test items: a test compiled out
-by a `cfg` inside a reached file (a feature no gate command combines) is
-not seen by it.
+silently unrun. Since task X86-REVIEW-D-FIXES it also judges each test
+item: every `#[test]` in a reached file is evaluated under its own `cfg`,
+its enclosing modules' `cfg` and the gates on each `mod`/`include!` on the
+way, with each gate command's features, and one no gate command builds is
+refused. Outside this source-text reader are attributes produced by macros
+and a test gated through `cfg_attr`; tests off on this host only by OS or
+architecture are admitted as portability arms, pinned by count.
 
 **The `api` step is the contract this document describes, checked by a tool.**
 `cargo semver-checks check-release -p rdex --baseline-rev <hash>` compares
