@@ -20,6 +20,8 @@ use rdex::pe_cxx_eh::{
 use rdex::pe_exception::{HandlerKind, identify_handler_by_code};
 use remu64::memory::{MemoryTrait, OwnedMemory, Permission};
 
+mod pe_fixture;
+
 const BASE: u64 = 0x1_0000_0000;
 
 /// A base a 32-bit absolute pointer can lie above, for the x86 shapes.
@@ -1182,11 +1184,273 @@ fn an_x86_eh_thunk_window_that_leaves_mapped_memory_reads_what_the_bytes_did() {
             );
         }
     }
-    // At the top of the address space the window's end overflows: answered
-    // as the byte-by-byte read answered it.
-    let memory = memory_at(X86_BASE, &[0; 16]);
+    // The window whose end passes the top of the address space is
+    // `a_window_at_the_top_of_the_address_space_is_read_byte_by_byte`, over
+    // memory that is mapped there (task X86-L1B-L3).
+}
+
+/// Every `read` asked of `inner`, its address and length, in order, with
+/// whether it succeeded: what tells the one-read window from the byte loop.
+struct RecordedReads<'a> {
+    inner: &'a dyn MemoryTrait,
+    reads: std::cell::RefCell<Vec<(u64, usize, bool)>>,
+}
+
+impl<'a> RecordedReads<'a> {
+    fn new(inner: &'a dyn MemoryTrait) -> Self {
+        RecordedReads {
+            inner,
+            reads: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn take(&self) -> Vec<(u64, usize, bool)> {
+        std::mem::take(&mut *self.reads.borrow_mut())
+    }
+}
+
+impl MemoryTrait for RecordedReads<'_> {
+    fn find_region(&self, addr: u64) -> Option<remu64::memory::MemoryRegionRef<'_>> {
+        self.inner.find_region(addr)
+    }
+    fn find_region_mut(&mut self, _addr: u64) -> Option<remu64::memory::MemoryRegionMut<'_>> {
+        None
+    }
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        self.inner.permissions(addr)
+    }
+    fn read(&self, addr: u64, buf: &mut [u8]) -> remu64::Result<()> {
+        let result = self.inner.read(addr, buf);
+        self.reads
+            .borrow_mut()
+            .push((addr, buf.len(), result.is_ok()));
+        result
+    }
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(remu64::EmulatorError::InvalidArgument(
+            "a borrowed view".into(),
+        ))
+    }
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(remu64::EmulatorError::InvalidArgument(
+            "a borrowed view".into(),
+        ))
+    }
+    fn protect(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(remu64::EmulatorError::InvalidArgument(
+            "a borrowed view".into(),
+        ))
+    }
+}
+
+/// The fields [`x86_eh_thunk_bytewise`] answers with.
+fn thunk_fields(memory: &dyn MemoryTrait, base: u64, rva: u32) -> Option<(u32, u32, u32, usize)> {
+    x86_eh_thunk(memory, base, rva).map(|t| {
+        (
+            t.func_info_va,
+            t.func_info_rva,
+            t.jump_target_rva,
+            t.mov_offset,
+        )
+    })
+}
+
+/// Where `.text`'s file bytes end and its zero fill starts: `.text` is
+/// [`pe_fixture::TEXT_RVA`] with 0x1000 file bytes and a VirtualSize of
+/// 0x2000, so its second page is zero fill, in the file and in the memory
+/// it is read back from.
+const ZERO_FILL_EDGE: u32 = 0x2000;
+/// The page of `.data` the memory the image is read back from does not
+/// hold: `.data` is 0x3000..0x6000.
+const ABSENT_EDGE: u32 = 0x4000;
+/// `SizeOfImage`, the end of `.data`.
+const SIZE_OF_IMAGE_EDGE: u32 = 0x6000;
+
+/// The memory type x86 discovery reads thunks through, `ImageMemory`, of a
+/// PE32 at [`X86_BASE`] with `shape` written at `at` (bytes outside the
+/// file bytes dropped): loaded from the file, or, `read_back`, read back
+/// out of guest memory that lost the page at [`ABSENT_EDGE`]. Its regions
+/// stop at `.text`'s zero fill and at `SizeOfImage`, and, read back, at
+/// the page the memory did not hold.
+fn image_with_edges(at: u32, shape: &[u8], read_back: bool) -> rdex::PeImage {
+    use pe_fixture::*;
+    let mut text = vec![0xCCu8; (ZERO_FILL_EDGE - TEXT_RVA) as usize];
+    let mut data = vec![0xCCu8; (SIZE_OF_IMAGE_EDGE - DATA_RVA) as usize];
+    for (i, &b) in shape.iter().enumerate() {
+        let rva = at as usize + i;
+        if let Some(slot) = rva
+            .checked_sub(TEXT_RVA as usize)
+            .and_then(|o| text.get_mut(o))
+        {
+            *slot = b;
+        } else if let Some(slot) = rva
+            .checked_sub(DATA_RVA as usize)
+            .and_then(|o| data.get_mut(o))
+        {
+            *slot = b;
+        }
+    }
+    let mut text = Section::text(text);
+    text.virtual_size = 0x2000;
+    let file = Fixture::x86()
+        .section(text)
+        .section(Section::data(data))
+        .size_of_image(SIZE_OF_IMAGE_EDGE)
+        .build();
+    let loaded = rdex::PeImage::load(&file).expect("the fixture loads");
+    if !read_back {
+        return loaded;
+    }
+    let mut memory = OwnedMemory::new();
+    loaded.map_into(&mut memory).expect("map");
+    memory
+        .unmap(X86_BASE + u64::from(ABSENT_EDGE), 0x1000)
+        .expect("unmap");
+    rdex::PeImage::from_mapped_memory(&memory, X86_BASE).expect("read back")
+}
+
+#[test]
+fn an_x86_eh_thunk_window_over_the_image_memory_reads_what_the_bytes_did() {
+    // Task X86-L1B-L3 (adversarial review C, LOW-3): the one-read window
+    // against the byte loop over the memory production passes,
+    // `ImageMemory`, loaded from a file and read back out of guest memory.
+    // Its regions stop where `.text`'s file bytes give way to zero fill, at
+    // `SizeOfImage`, and, read back, at a page the memory did not hold. The
+    // thunk's `jmp rel32` is `+0x10`, so its last three bytes are zeros: at
+    // the zero fill they are completed, and from six bytes before it a
+    // `jmp +0` is; at a page not held and at `SizeOfImage` a thunk is found
+    // exactly when all ten bytes lie before the edge.
+    let shape = [0xB8, 0xB8, 0x50, 0x00, 0x10, 0xE9, 0x10, 0x00, 0x00, 0x00];
+    for read_back in [false, true] {
+        // Edge, the first tail whose thunk is found, and its `rel32`. Loaded
+        // from the file, the page at ABSENT_EDGE is held: no edge there.
+        let edges = [
+            (ZERO_FILL_EDGE, 6, 0),
+            (ABSENT_EDGE, if read_back { 10 } else { 0 }, 0x10),
+            (SIZE_OF_IMAGE_EDGE, 10, 0x10),
+        ];
+        for (edge, first_found, disp) in edges {
+            let mut found = None;
+            for tail in 0..24u32 {
+                let at = edge - tail;
+                let image = image_with_edges(at, &shape, read_back);
+                let memory = image.as_memory();
+                let base = image.base();
+                assert_eq!(base, X86_BASE);
+                // The edges are region edges of this memory.
+                let region_end = |rva: u32| {
+                    memory
+                        .find_region(base + u64::from(rva))
+                        .map(|r| r.address + r.data.len() as u64 - base)
+                };
+                assert_eq!(region_end(ZERO_FILL_EDGE - 1), Some(0x2000));
+                assert!(memory.read_u8(base + u64::from(ZERO_FILL_EDGE)).is_ok());
+                assert_eq!(
+                    memory.read_u8(base + u64::from(ABSENT_EDGE)).is_err(),
+                    read_back
+                );
+                assert!(memory.read_u8(base + u64::from(ABSENT_EDGE) - 1).is_ok());
+                assert!(
+                    memory
+                        .read_u8(base + u64::from(ABSENT_EDGE) + 0x1000)
+                        .is_ok()
+                );
+                assert!(
+                    memory
+                        .read_u8(base + u64::from(SIZE_OF_IMAGE_EDGE) - 1)
+                        .is_ok()
+                );
+                assert!(
+                    memory
+                        .read_u8(base + u64::from(SIZE_OF_IMAGE_EDGE))
+                        .is_err()
+                );
+                for rva in [at - 7, at - 1, at] {
+                    assert_eq!(
+                        thunk_fields(&memory, base, rva),
+                        x86_eh_thunk_bytewise(&memory, base, rva),
+                        "read back {read_back}, edge {edge:#x}, tail {tail}, rva {rva:#x}"
+                    );
+                }
+                let got = thunk_fields(&memory, base, at);
+                if found.is_none() && got.is_some() {
+                    assert_eq!(
+                        got,
+                        Some((0x1000_50B8, 0x50B8, at + 10 + disp, 0)),
+                        "read back {read_back}, edge {edge:#x}, tail {tail}"
+                    );
+                    found = Some(tail);
+                }
+            }
+            assert_eq!(
+                found,
+                Some(first_found),
+                "read back {read_back}, edge {edge:#x}: the first tail whose thunk is found"
+            );
+        }
+        // A window wholly inside the image that crosses into the zero fill
+        // is one read of all 64 bytes.
+        let rva = ZERO_FILL_EDGE - 10;
+        let image = image_with_edges(rva, &shape, read_back);
+        let memory = image.as_memory();
+        let recorded = RecordedReads::new(&memory);
+        assert!(thunk_fields(&recorded, X86_BASE, rva).is_some());
+        assert_eq!(
+            recorded.take(),
+            vec![(X86_BASE + u64::from(rva), 64, true)],
+            "read back {read_back}: a window crossing into zero fill"
+        );
+    }
+    // One that crosses into the page that is not held falls back to the
+    // byte loop, which stops at that page.
+    let rva = ABSENT_EDGE - 10;
+    let image = image_with_edges(rva, &shape, true);
+    let memory = image.as_memory();
+    let recorded = RecordedReads::new(&memory);
+    assert!(thunk_fields(&recorded, X86_BASE, rva).is_some());
+    let address = X86_BASE + u64::from(rva);
+    let mut expected = vec![(address, 64, false)];
+    expected.extend((0..=10).map(|i| (address + i, 1, i < 10)));
     assert_eq!(
-        x86_eh_thunk(&memory, u64::MAX - 8, 0).is_none(),
-        x86_eh_thunk_bytewise(&memory, u64::MAX - 8, 0).is_none()
+        recorded.take(),
+        expected,
+        "a window crossing into an absent page"
     );
+}
+
+#[test]
+fn a_window_at_the_top_of_the_address_space_is_read_byte_by_byte() {
+    // Task X86-L1B-L3 (adversarial review C, LOW-3): the window whose end
+    // passes the top of the address space (`pe_cxx_eh.rs`, the
+    // `checked_add` guard before the one read) is read byte by byte, as the
+    // byte loop reads it, and no read is asked that passes the top. The
+    // memory is mapped there: an image at 0xFFFF_FFFF_FFFF_0000 whose
+    // SizeOfImage, 0xFFFF, ends at the last address (one that passes it is
+    // refused at load), so `ImageMemory` answers up to the last address and
+    // not at it. No thunk can be found this high (its
+    // `imm32` would have to lie above the base), so what is held to the
+    // byte loop is the reads.
+    use pe_fixture::*;
+    const TOP_BASE: u64 = 0xFFFF_FFFF_FFFF_0000;
+    let file = Fixture::x64()
+        .image_base(TOP_BASE)
+        .section(Section::text(vec![0xB8; 0x200]))
+        .section(Section::data(vec![0xB8; 0x2000]))
+        .size_of_image(0xFFFF)
+        .build();
+    let (image, _) = rdex::PeImage::load_lenient(&file).expect("the lenient loader maps it");
+    assert_eq!(image.base(), TOP_BASE);
+    let memory = image.as_memory();
+    let rva = 0xFFF8u32;
+    let address = TOP_BASE + u64::from(rva);
+    assert_eq!(address, u64::MAX - 7);
+    assert!(address.checked_add(64).is_none(), "the overflow branch");
+    let recorded = RecordedReads::new(&memory);
+    assert_eq!(thunk_fields(&recorded, TOP_BASE, rva), None);
+    let reads = recorded.take();
+    assert_eq!(x86_eh_thunk_bytewise(&recorded, TOP_BASE, rva), None);
+    let bytewise = recorded.take();
+    let expected: Vec<_> = (0..8).map(|i| (address + i, 1, i < 7)).collect();
+    assert_eq!(bytewise, expected, "the byte loop's reads");
+    assert_eq!(reads, bytewise, "the window's reads are the byte loop's");
 }

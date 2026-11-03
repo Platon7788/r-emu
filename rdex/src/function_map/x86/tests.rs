@@ -7493,3 +7493,84 @@ fn x86_bounds_m2_the_pre_read_replay_is_charged_to_the_relation_bound() {
     assert!(out.usage.bounds["relation_visits"].bound);
     assert_eq!(out.usage.bounds["promotion_rounds"].used, 0);
 }
+
+/// Task X86-L1B-L3 (X86-BOUNDS-M2, Open: the same class as Low 1): the
+/// register-switch pre-read charges one relation unit per slot iteration in
+/// each of its two loops, the guard's slot read (`reg_switch`) and the
+/// publication (`read_reg_switch_early`), as `dispatch` does, so a replay of
+/// cached slots is work a bound sees. Eight relocated register switches,
+/// `mov eax,[esp+4]; cmp eax,1023; ja +9; mov eax,[eax*4+0x4000]; jmp eax`,
+/// name one table of 1,024 code pointers, and no walk reaches them, so only
+/// the pre-read reads the table: once, then seven replays. Against the same
+/// image with one switch, exactly 7 * 2 * 1,024 more relation units are
+/// taken (0 before this task); and a relation-visit bound of three tables'
+/// worth is the named local cut, before any round.
+#[test]
+fn x86_l1b_the_register_switch_pre_read_replay_is_charged_to_the_relation_bound() {
+    const SITES: u32 = 8;
+    let shape = |sites: u32| {
+        let mut f = Fixture::new();
+        f.data.resize(0x2000, 0);
+        f.put(0x1000, &[0xc3]);
+        for k in 0..sites {
+            let at = 0x1100 + 32 * k;
+            f.put(
+                at,
+                &[
+                    0x8b, 0x44, 0x24, 0x04, 0x3d, 0xff, 0x03, 0x00, 0x00, 0x77, 0x09, 0x8b, 0x04,
+                    0x85,
+                ],
+            );
+            f.ptr(at + 14, 0x4000);
+            f.put(at + 18, &[0xff, 0xe0, 0xc3]);
+        }
+        for n in 0..1024 {
+            f.ptr(0x4000 + 4 * n, 0x1400);
+        }
+        f.put(0x1400, &[0xc3]);
+        f.image(true)
+    };
+    let run = |image: &PeImage, work: Work| {
+        let work = Rc::new(work);
+        let out = discover_with_work(
+            image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(image),
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        );
+        (out, work)
+    };
+    let production = |image: &PeImage| Work::for_image(image, Budget::for_image(image).byte_limit);
+    let one = shape(1);
+    let many = shape(SITES);
+    let (out, w1) = run(&one, production(&one));
+    assert!(!w1.cut.get());
+    assert_eq!(
+        reason(&out, 0x1400),
+        Some(Reason::Data),
+        "the switch's slots are table slots: {:?}",
+        out.candidates
+    );
+    let (out, w8) = run(&many, production(&many));
+    assert!(!w8.cut.get());
+    assert_eq!(out.usage.bounds["dispatch_slot_reads"].used, 1024);
+    let added = w8.relations.get() - w1.relations.get();
+    assert_eq!(
+        added,
+        u64::from(SITES - 1) * 2 * 1024,
+        "seven replays of a 1,024-slot register-switch table added {added} relation units"
+    );
+    let (out, work) = run(
+        &many,
+        Work {
+            relation_limit: 3 * 1024,
+            ..production(&many)
+        },
+    );
+    assert!(work.relation_cut.get() && work.cut.get());
+    assert!(out.usage.bounds["relation_visits"].bound);
+    assert_eq!(out.usage.bounds["promotion_rounds"].used, 0);
+}

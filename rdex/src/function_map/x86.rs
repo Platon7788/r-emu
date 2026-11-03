@@ -2545,7 +2545,12 @@ impl<'a> Engine<'a, '_, '_> {
     /// ([`reg_switch`](Self::reg_switch)): its slots, exactly that many, are
     /// table slots from the first judgement, as those of an `FF 24` table.
     /// Without a proven count nothing is consumed. False when a bound or a
-    /// cancel stopped it.
+    /// cancel stopped it. Task X86-L1B-L3 (the X86-BOUNDS-M2 Low 1 class):
+    /// one stride tick and one relation unit per publication, as
+    /// [`read_table_early`](Self::read_table_early) charges, so a replay of a
+    /// cached table (many switches naming one table) is work the
+    /// relation-visit bound sees. A refused unit is the named local cut
+    /// (PE0370), and no round runs after it.
     fn read_reg_switch_early(&mut self, site: u32) -> bool {
         let Some(load_at) = site.checked_sub(3) else {
             return true;
@@ -2568,7 +2573,7 @@ impl<'a> Engine<'a, '_, '_> {
             Err(()) => return false,
         };
         for n in 0..guard.bound {
-            if self.stride.tick() {
+            if self.stride.tick() || !self.work.relation() {
                 return false;
             }
             // In range: `reg_switch` read every one of these slots.
@@ -2597,9 +2602,13 @@ impl<'a> Engine<'a, '_, '_> {
     /// code-pointer run: `Some` only when the first `bound` slots are each a
     /// relocated pointer into code. Each slot is read through the slot cache
     /// `tables`, within the dispatch-slot bound and the retained-bytes
-    /// ceiling, as a table's read is. `Err` when one of those refused or a
-    /// cancel stopped it: a named local cut. X86-BOUNDS-a: the guard search
-    /// ticks the engine's stride once per decode.
+    /// ceiling, as a table's read is. X86-BOUNDS-a: the guard search ticks
+    /// the engine's stride once per decode. Task X86-L1B-L3: each slot
+    /// iteration, a cached slot included, takes one stride tick and one
+    /// relation unit, as [`dispatch`](Self::dispatch) charges. `Err` when
+    /// the dispatch-slot bound, the retained-bytes ceiling or the
+    /// relation-visit bound refused, or a cancel stopped it: a named local
+    /// cut.
     fn reg_switch(&mut self, jmp_at: u32) -> Result<Option<reg_switch::Guard>, ()> {
         let Some(guard) = reg_switch::guard(
             self.image,
@@ -2612,7 +2621,7 @@ impl<'a> Engine<'a, '_, '_> {
             return Ok(None);
         };
         for n in 0..guard.bound {
-            if self.stride.tick() {
+            if self.stride.tick() || !self.work.relation() {
                 return Err(());
             }
             let Some(slot) = guard.table.checked_add(4 * n as u32) else {
