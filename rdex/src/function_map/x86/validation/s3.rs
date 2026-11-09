@@ -310,7 +310,7 @@ impl SourceReference {
                     .is_some_and(|n| matches!(n.reason, Some(Reason::JumpThunkTarget { .. })));
             completed
                 .roots
-                .entry((p.target, p.site, p.forwarded))
+                .entry((p.target, p.site, p.forwarded()))
                 .or_insert(early);
         }
         compare_sites(e, &completed);
@@ -374,7 +374,7 @@ impl Engine<'_, '_, '_> {
         }
         if phase == 0 {
             for p in &self.root_proposals {
-                let key = (p.target, p.site, p.forwarded);
+                let key = (p.target, p.site, p.forwarded());
                 let admitted = self.root_refusal(p).is_none();
                 let early = self
                     .nodes
@@ -447,7 +447,7 @@ pub(in crate::function_map::x86) fn compare_sites(
     let roots: BTreeMap<_, _> = actual
         .root_proposals
         .iter()
-        .map(|p| ((p.target, p.site, p.forwarded), p.observed))
+        .map(|p| ((p.target, p.site, p.forwarded()), p.observed()))
         .collect();
     assert_eq!(roots, expected.roots, "shadow root evidence sites/observed");
 }

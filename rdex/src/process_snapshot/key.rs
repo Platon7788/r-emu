@@ -3,11 +3,26 @@
 //! sorted `(base u64 LE, size u64 LE, SHA-256 of the whole file)` of each
 //! member file. The membership is the version's:
 //!
-//! * [`SnapshotKeyVersion::V2`] (the key, `key()`): every file that holds at
+//! * [`SnapshotKeyVersion::V2`] (ordinary folders' default): every file that holds at
 //!   least one byte of the snapshot's memory — the captured module files, the
 //!   region files and the `capture_segments` files, the 64-bit world's
 //!   modules of a two-world snapshot included; prefix
 //!   `vectre dump folder key v2\n`.
+//! * [`SnapshotKeyVersion::V3`]: V2's members, plus a Memory64 placement
+//!   vector: count u64 LE, then sorted `(base, len, file offset)`
+//!   as u64 LE, permission bits as u32 LE, and the computed whole-file digest.
+//!   The prefix is `vectre dump folder key v3\n`. This is the default for
+//!   Memory64 folders: the same container can place different bytes at one
+//!   address. Path bytes and manifest digests are not serialized, but paths
+//!   determine file membership and piece boundaries. `memory64_ranges[].file`
+//!   rejects a second canonical spelling of one container. Ordinary region,
+//!   segment and module files are not checked this way: their spellings of
+//!   that container in a hybrid folder remain separate members, each with
+//!   one whole-file read, up to the row cap. Hard links also remain distinct
+//!   members; both can change the key and multiply whole-file hashing.
+//!   The vector holds final captured pieces only when Memory64 contributes;
+//!   otherwise it is empty, even for an explicit `key_with(V3)` request.
+//!   Ordinary folders continue to default to V2.
 //! * [`SnapshotKeyVersion::V1`]: VectRE's `snapshot_identity` at 182338d7,
 //!   its plan's membership (the modules it maps, the regions it maps a byte
 //!   of), prefix `vectre dump folder key v1\n` — a pinned legacy vector, so
@@ -33,8 +48,13 @@ use crate::cancel::{Cancelled, Checkpoint};
 pub enum SnapshotKeyVersion {
     /// VectRE's legacy key at 182338d7: its plan's membership.
     V1,
-    /// The key: every file that holds a byte of the snapshot's memory.
+    /// Whole-file membership: every file that holds a byte of memory.
+    /// Use `key()` to select the version the capture needs.
     V2,
+    /// V2's files plus final placement when Memory64 contributes. The
+    /// placement vector is empty for other folders, even when requested
+    /// explicitly; their default remains V2.
+    V3,
 }
 
 impl SnapshotKeyVersion {
@@ -43,6 +63,7 @@ impl SnapshotKeyVersion {
         match self {
             SnapshotKeyVersion::V1 => b"vectre dump folder key v1\n",
             SnapshotKeyVersion::V2 => b"vectre dump folder key v2\n",
+            SnapshotKeyVersion::V3 => b"vectre dump folder key v3\n",
         }
     }
 }
@@ -191,6 +212,7 @@ pub(crate) type DigestCache = std::sync::Mutex<std::collections::HashMap<PathBuf
 pub(crate) fn compute(
     version: SnapshotKeyVersion,
     files: &[KeyFile],
+    layout: &[crate::piece_memory::Piece],
     cache: &DigestCache,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<SnapshotKey, KeyRefusal> {
@@ -224,6 +246,7 @@ pub(crate) fn compute(
     hasher.update(version.prefix());
     let mut bytes = 0u64;
     let mut mismatches = Vec::new();
+    let mut digests = std::collections::HashMap::new();
     // A cancel anywhere wins over an unreadable file (nothing is cached).
     if hashed
         .iter()
@@ -233,6 +256,7 @@ pub(crate) fn compute(
     }
     for (file, result) in sorted.iter().zip(hashed) {
         let (digest, len) = result?;
+        digests.insert(file.path.as_path(), digest);
         hasher.update(file.base.to_le_bytes());
         hasher.update(file.size.to_le_bytes());
         hasher.update(digest);
@@ -246,6 +270,19 @@ pub(crate) fn compute(
                     computed,
                 });
             }
+        }
+    }
+    if version == SnapshotKeyVersion::V3 {
+        let mut ordered: Vec<_> = layout.iter().collect();
+        ordered.sort_by_key(|piece| piece.base);
+        hasher.update((ordered.len() as u64).to_le_bytes());
+        for piece in ordered {
+            checkpoint.check()?;
+            hasher.update(piece.base.to_le_bytes());
+            hasher.update(piece.len.to_le_bytes());
+            hasher.update(piece.offset.to_le_bytes());
+            hasher.update(piece.permissions.bits().to_le_bytes());
+            hasher.update(digests[piece.file.as_path()]);
         }
     }
     Ok(SnapshotKey {

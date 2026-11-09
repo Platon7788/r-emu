@@ -38,7 +38,18 @@
 //!    `RtlCallVectoredHandlers` does with a value that is not `-1`.
 //! 3. **Walks the frames** with [`crate::unwind::virtual_unwind`] from the
 //!    fault's context, through the same table cache `RtlLookupFunctionEntry`
-//!    keeps. A frame in no table is a leaf whose return address is at
+//!    keeps. A frame whose unwind reads a volatile register, which is
+//!    `.setframe rax, 0` or a frame set on `Rcx`, `Rdx` or `R8`..`R11`, ends
+//!    the walk by name, the unwind pass's too, at
+//!    any depth and on any value: the host's dispatcher does not take that
+//!    register from the context, and its outcome there changes from process to
+//!    process and can be the process's death (measured; the table is in
+//!    `tests/seh_host_oracle.rs`), so there is no host answer to reproduce.
+//!    A frame that finds its caller without such a register can still take its
+//!    establisher frame from one, which is the same value used another way: the
+//!    search goes past it when it has no handler, ends at it when it has one,
+//!    and the unwind pass, which compares every frame to its target, ends at it
+//!    either way. A frame in no table is a leaf whose return address is at
 //!    `[Rsp]`. A frame whose primary `UNWIND_INFO` carries `UNW_FLAG_EHANDLER`
 //!    has its language handler called as a guest function with
 //!    `(ExceptionRecord, EstablisherFrame, ContextRecord, DispatcherContext)`
@@ -231,7 +242,7 @@ use crate::address_space::{RETURN_SENTINEL_32, RETURN_SENTINEL_64};
 use crate::process_trait::{ProcessArchitecture, VmMemory};
 use crate::syscall::{CallAbi, GuestEngine, integer_argument};
 use crate::thread_context::ThreadContext;
-use crate::unwind::{HandlerType, virtual_unwind};
+use crate::unwind::{HandlerType, virtual_unwind_traced};
 
 use super::context::{
     self, CAPTURED_CONTEXT_FLAGS, CAPTURED_CONTEXT32_FLAGS, CONTEXT_SIZE, CONTEXT32_SIZE,
@@ -671,6 +682,12 @@ fn record_field(address: u64) -> impl Fn(u64) -> Result<u64> {
     }
 }
 
+/// The x64 general registers' names, in encoding order.
+const REGISTER_NAMES: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15",
+];
+
 /// One frame the dispatcher walked, as [`Dispatch::Unhandled`] reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -679,8 +696,18 @@ pub struct Frame {
     pub pc: u64,
     /// `Rsp` when the frame was entered by the walk.
     pub rsp: u64,
-    /// The frame's establisher frame, or `Rsp` for a leaf.
+    /// The frame's establisher frame, or `Rsp` for a leaf. On a frame with no
+    /// handler that took it from a volatile register, what the context held:
+    /// nothing was called with it, and it is a record and no more.
+    /// [`establisher_read`](Self::establisher_read) says which this is.
     pub establisher_frame: u64,
+    /// The volatile register `establisher_frame` was taken from, by encoding
+    /// number, as in `WalkStop::VolatileFrameRegister`. `Some` means the value
+    /// is untrusted: the host's dispatcher does not read that register from the
+    /// context, so it is no recovered frame. Only a frame with no handler can
+    /// carry it, because the search ends before reporting one that has a
+    /// handler to call with the value. `None` for every other frame.
+    pub establisher_read: Option<u8>,
     /// The guest address of the `RUNTIME_FUNCTION` the frame was unwound
     /// with; `None` for a leaf.
     pub function_entry: Option<u64>,
@@ -718,11 +745,23 @@ impl fmt::Display for Frame {
         }
         write!(f, "pc {:#x}, rsp {:#x}", self.pc, self.rsp)?;
         match self.function_entry {
-            Some(entry) => write!(
-                f,
-                ", RUNTIME_FUNCTION at {entry:#x}, establisher {:#x}",
-                self.establisher_frame
-            )?,
+            Some(entry) => {
+                write!(
+                    f,
+                    ", RUNTIME_FUNCTION at {entry:#x}, establisher {:#x}",
+                    self.establisher_frame
+                )?;
+                if let Some(register) = self.establisher_read {
+                    let name = REGISTER_NAMES
+                        .get(usize::from(register))
+                        .copied()
+                        .unwrap_or("no such register");
+                    write!(
+                        f,
+                        " (untrusted: what the context held in volatile register {register}, {name}; not a recovered frame)"
+                    )?;
+                }
+            }
             None => write!(f, ", leaf")?,
         }
         if let Some(handler) = self.handler {
@@ -2108,7 +2147,7 @@ impl WindowsEnvironment {
                     address,
                     entry,
                 } => {
-                    let unwound = match virtual_unwind(
+                    let traced = match virtual_unwind_traced(
                         &engine.memory,
                         image_base,
                         pc,
@@ -2116,7 +2155,7 @@ impl WindowsEnvironment {
                         &current,
                         HandlerType::Exception,
                     ) {
-                        Ok(unwound) => unwound,
+                        Ok(traced) => traced,
                         Err(error) => {
                             ending = format!(
                                 "frame {} at pc {pc:#x} (RUNTIME_FUNCTION at {address:#x}) could not be unwound: {error:#}",
@@ -2125,16 +2164,35 @@ impl WindowsEnvironment {
                             break;
                         }
                     };
+                    if let Some(register) = traced.volatile_read {
+                        ending = format!(
+                            "frame {} at pc {pc:#x} (RUNTIME_FUNCTION at {address:#x}) {}",
+                            frames.len(),
+                            rests_on_a_volatile_register(register)
+                        );
+                        break;
+                    }
+                    let establisher_read = traced.establisher_read;
+                    let unwound = traced.unwound;
                     let mut frame = Frame {
                         pc,
                         rsp: current.rsp(),
                         establisher_frame: unwound.establisher_frame,
+                        establisher_read,
                         function_entry: Some(address),
                         handler: unwound.handler,
                         disposition: None,
                         registration: None,
                     };
                     if let Some(handler) = unwound.handler {
+                        if let Some(register) = establisher_read {
+                            ending = format!(
+                                "frame {} at pc {pc:#x} (RUNTIME_FUNCTION at {address:#x}) {}",
+                                frames.len(),
+                                establisher_on_a_volatile_register(register)
+                            );
+                            break;
+                        }
                         record = ExceptionRecord::read(&engine.memory, structures.record_at)?;
                         if nested_boundary
                             .is_some_and(|boundary| unwound.establisher_frame > boundary)
@@ -2250,6 +2308,7 @@ impl WindowsEnvironment {
                         pc,
                         rsp,
                         establisher_frame: rsp,
+                        establisher_read: None,
                         function_entry: None,
                         handler: None,
                         disposition: None,
@@ -2352,6 +2411,7 @@ impl WindowsEnvironment {
                 pc: context.rip,
                 rsp: next,
                 establisher_frame: frame,
+                establisher_read: None,
                 function_entry: None,
                 handler: Some(handler),
                 disposition: None,
@@ -3733,7 +3793,7 @@ impl WindowsEnvironment {
                     address,
                     entry,
                 } => {
-                    let unwound = virtual_unwind(
+                    let traced = virtual_unwind_traced(
                         &engine.memory,
                         image_base,
                         pc,
@@ -3747,6 +3807,21 @@ impl WindowsEnvironment {
                             context.rsp()
                         ))
                     })?;
+                    if let Some(register) = traced.volatile_read {
+                        return Err(call.fail(format!(
+                            "frame {frames} at pc {pc:#x} (RUNTIME_FUNCTION at {address:#x}) {}",
+                            rests_on_a_volatile_register(register)
+                        )));
+                    }
+                    // Every frame of this pass is compared to the target, with
+                    // or without a handler.
+                    if let Some(register) = traced.establisher_read {
+                        return Err(call.fail(format!(
+                            "frame {frames} at pc {pc:#x} (RUNTIME_FUNCTION at {address:#x}) {}",
+                            establisher_on_a_volatile_register(register)
+                        )));
+                    }
+                    let unwound = traced.unwound;
                     if let Some(handler) = unwound.handler {
                         let is_target = unwound.establisher_frame == target_frame;
                         if is_target {
@@ -4358,6 +4433,23 @@ fn dc_field(address: u64) -> impl Fn(u64) -> Result<u64> {
             ))
         })
     }
+}
+
+/// Why a dispatcher does not go through a frame whose unwind reads `register`
+/// (module docs, step 3), after the words naming the frame.
+fn rests_on_a_volatile_register(register: u8) -> String {
+    format!(
+        "reads volatile register {register} to find its caller, and what the host's dispatcher reads there is not the context's: its outcome changes from process to process and can be the process's death (measured), so the walk ends there"
+    )
+}
+
+/// Why a dispatcher does not use the establisher frame of a frame that took it
+/// from `register`, after the words naming the frame. The frame's caller may
+/// not need the register, but a handler's argument and a target match do.
+fn establisher_on_a_volatile_register(register: u8) -> String {
+    format!(
+        "takes its establisher frame from volatile register {register}, and what the host's dispatcher reads there is not the context's, so that value is neither handed to a handler nor compared to a target, and the walk ends there"
+    )
 }
 
 fn write_dispatcher_context(

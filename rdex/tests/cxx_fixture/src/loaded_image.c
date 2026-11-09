@@ -83,6 +83,56 @@ static void *rdex_heap_objects[8];
 #pragma comment(linker, "/EXPORT:rdex_park=_rdex_park@16")
 #endif
 
+/* F3's opt-in offset witnesses must own their data, not borrow the ambient
+ * desktop's population. These objects are made once before ready and held
+ * unchanged until the process exits. No window is shown, no churn thread
+ * runs, and 4,160 objects remain below the default 10,000 USER quota.
+ * Resolve dynamically: the other consumers of this source need no new
+ * linker library and do not opt in. The parent owns and reaps this child;
+ * process teardown releases every USER object, including on failure. */
+static void rdex_populate_gui(void)
+{
+    typedef HMENU(WINAPI *create_menu_fn)(void);
+    typedef BOOL(WINAPI *append_menu_fn)(HMENU, UINT, UINT_PTR, LPCWSTR);
+    typedef HWND(WINAPI *create_window_fn)(DWORD, LPCWSTR, LPCWSTR, DWORD,
+                                         int, int, int, int, HWND, HMENU,
+                                         HINSTANCE, LPVOID);
+    static HMENU menus[4096];
+    static HWND windows[64];
+    HMODULE user = LoadLibraryA("user32.dll");
+    if (user == NULL)
+        ExitProcess(8);
+    create_menu_fn create_menu = (create_menu_fn)GetProcAddress(user, "CreatePopupMenu");
+    append_menu_fn append_menu = (append_menu_fn)GetProcAddress(user, "AppendMenuW");
+    create_window_fn create_window = (create_window_fn)GetProcAddress(user, "CreateWindowExW");
+    if (create_menu == NULL || append_menu == NULL || create_window == NULL)
+        ExitProcess(8);
+    for (int i = 0; i < 64; i++) {
+        /* No WS_VISIBLE and no ShowWindow. The system STATIC class needs
+         * no registration or application window procedure. */
+        windows[i] = create_window(0, L"STATIC", L"", WS_POPUP,
+                                   0, 0, 1, 1, NULL, NULL, NULL, NULL);
+        if (windows[i] == NULL)
+            ExitProcess(8);
+    }
+    for (int i = 0; i < 4096; i++) {
+        WCHAR text[513];
+        /* Nonperiodic per-object text: identical strings or repeated
+         * all-zero pages would be poor page-offset discriminators. */
+        unsigned long state = 0x9e3779b9UL ^ (unsigned long)(i + 1);
+        for (int j = 0; j < 512; j++) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            text[j] = (WCHAR)(0x100 + state % 0x7000);
+        }
+        text[512] = 0;
+        menus[i] = create_menu();
+        if (menus[i] == NULL || !append_menu(menus[i], MF_STRING, (UINT_PTR)(i + 1), text))
+            ExitProcess(8);
+    }
+}
+
 /* The cross-capture oracle's entry: `rundll32 loaded_image.dll,rdex_park
  * <ready> <done> <dll>...` does what `rdex_hold` does, then allocates a few
  * heap objects, inverts `rdex_rdata_mark[16..32]` behind `VirtualProtect`,
@@ -104,10 +154,17 @@ __declspec(dllexport) void CALLBACK rdex_park(HWND window, HINSTANCE instance, L
     if (rdex_call_delay() == 0)
         ExitProcess(4);
     char *dll;
+    int populate_gui = 0;
     while ((dll = next_word(&cursor)) != NULL) {
+        if (lstrcmpA(dll, "--xcap-populate-gui") == 0) {
+            populate_gui = 1;
+            continue;
+        }
         if (LoadLibraryA(dll) == NULL)
             ExitProcess(5);
     }
+    if (populate_gui)
+        rdex_populate_gui();
     for (int i = 0; i < 8; i++) {
         rdex_heap_objects[i] = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 0x40 + 0x10 * i);
         if (rdex_heap_objects[i] == NULL)

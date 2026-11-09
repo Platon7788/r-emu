@@ -94,7 +94,8 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The caller's "should I stop?" — asked by a long reader between pieces of
 /// work; `true` cancels the call (see the module doc). Owned and shareable:
@@ -250,6 +251,13 @@ pub(crate) struct Checkpoint<'p> {
     probe: Option<&'p (dyn Fn() -> bool + Send + Sync)>,
     cancelled: AtomicBool,
     graveyard: Mutex<Vec<Box<dyn Send>>>,
+    /// How many of the blocks this call handed the reaper by weight it has
+    /// not freed ([`release_weighed`](Self::release_weighed)); made by the
+    /// first.
+    weighed: OnceLock<Arc<AtomicUsize>>,
+    /// The sticky flag again, for a count that holds no checkpoint
+    /// ([`stop_signal`](Self::stop_signal)); made by the first who asks.
+    stop: OnceLock<Arc<AtomicBool>>,
 }
 
 impl<'p> Checkpoint<'p> {
@@ -259,6 +267,8 @@ impl<'p> Checkpoint<'p> {
             probe: probe.map(|probe| &**probe),
             cancelled: AtomicBool::new(false),
             graveyard: Mutex::new(Vec::new()),
+            weighed: OnceLock::new(),
+            stop: OnceLock::new(),
         }
     }
 
@@ -295,9 +305,92 @@ impl<'p> Checkpoint<'p> {
     /// keeps the plain drop.
     pub(crate) fn release<T: Send + 'static>(&self, value: T) {
         if self.probe.is_some() {
-            reap(vec![Box::new(value)]);
+            reap(vec![Box::new(value)], None);
         } else {
             drop(value);
+        }
+    }
+
+    /// [`release`](Self::release) for a value of `bytes` bytes that a count
+    /// is about to stop seeing while the call goes on growing. The caller
+    /// [settles](Self::settle_frees) **before it takes them off its count**:
+    /// that is what keeps a free that happens later inside the count. A
+    /// block under [`INLINE_FREE_BYTES`] is freed here: such a free is short,
+    /// and it is the many short lists a build outgrows, so the queue carries
+    /// only what a free could stretch.
+    pub(crate) fn release_weighed<T: Send + 'static>(&self, value: T, bytes: u64) {
+        if self.probe.is_none() || bytes < INLINE_FREE_BYTES {
+            drop(value);
+            return;
+        }
+        reap(
+            vec![Box::new(value)],
+            Some(self.weighed.get_or_init(Arc::default).clone()),
+        );
+    }
+
+    /// Wait, asking, until the reaper has freed all this call handed it by
+    /// [`release_weighed`](Self::release_weighed). So a count that comes down
+    /// only after this has never been short of what is live: the bytes stay
+    /// counted while the reaper works, the time moves and no charge does. It
+    /// asks only while the reaper is behind, and what it waits for is this
+    /// call's own, so a concurrent call's frees do not hold it past the queue
+    /// order. A call with no probe has handed nothing over, and returns.
+    ///
+    /// Two things end the wait early, and neither needs an answer from here.
+    /// A cancel: the caller's count goes by [`stop_signal`](Self::stop_signal),
+    /// which from then on lets it neither rise nor fall. And a panic: while
+    /// the thread unwinds nothing grows after this, and the probe that may
+    /// have panicked is not asked again. A reaper that died does not need a
+    /// third: its jobs complete as they go ([`Job`]).
+    pub(crate) fn settle_frees(&self) {
+        let Some(pending) = self.weighed.get() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        while pending.load(Ordering::Acquire) > 0 {
+            let asking = WaitAsking::begin();
+            let cancelled = self.poll();
+            drop(asking);
+            if cancelled {
+                return;
+            }
+            std::thread::sleep(SETTLE_PAUSE);
+        }
+    }
+
+    /// A flag that turns true with this call's sticky flag: what a count
+    /// asks that holds no checkpoint. A count that reads it refuses every
+    /// change once it is true, so a cancel ends a build's growth at the one
+    /// place all its growth is admitted, and no site between an ask and the
+    /// end of the door has a cancel to propagate.
+    pub(crate) fn stop_signal(&self) -> Arc<AtomicBool> {
+        self.stop
+            .get_or_init(|| Arc::new(AtomicBool::new(self.was_cancelled())))
+            .clone()
+    }
+
+    /// Whether the call has a probe: without one nothing can stop it, so a
+    /// piece of work that is split only to ask may run whole.
+    #[inline]
+    pub(crate) fn has_probe(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    /// A [`SharedStride`] over this checkpoint asking the probe once every
+    /// `every` ticks (at least 1).
+    pub(crate) fn shared_stride(&self, every: u32) -> SharedStride<'_, 'p> {
+        let every = if self.probe.is_some() {
+            every.max(1)
+        } else {
+            u32::MAX
+        };
+        SharedStride {
+            checkpoint: self,
+            every,
+            left: std::cell::Cell::new(every),
         }
     }
 
@@ -322,6 +415,9 @@ impl<'p> Checkpoint<'p> {
         match self.probe {
             Some(probe) if probe() => {
                 self.cancelled.store(true, Ordering::Relaxed);
+                if let Some(stop) = self.stop.get() {
+                    stop.store(true, Ordering::Relaxed);
+                }
                 true
             }
             _ => false,
@@ -384,6 +480,14 @@ impl<'p> Checkpoint<'p> {
         }
     }
 
+    /// `list` as a [`HeavyList`].
+    pub(crate) fn heavy_list<E: Send + 'static>(&self, list: Vec<E>) -> HeavyList<'_, 'p, E> {
+        HeavyList {
+            list,
+            checkpoint: self,
+        }
+    }
+
     /// A counted stride over this checkpoint asking the probe once every
     /// `every` ticks (at least 1).
     #[inline]
@@ -415,7 +519,7 @@ impl Drop for Checkpoint<'_> {
         if buried.is_empty() {
             return;
         }
-        reap(buried);
+        reap(buried, None);
     }
 }
 
@@ -451,6 +555,9 @@ type Buried = Vec<Box<dyn Send>>;
 ///   seconds), so one caller cannot outrun it, and memory in flight is at
 ///   most the sum of the builds cancelled in the last few hundred
 ///   milliseconds.
+///   That is the reaper's own account. What x86 discovery hands over while
+///   it goes on growing is held to more than that: `pending` is what the call
+///   waits on before its count comes down ([`Checkpoint::release_weighed`]).
 /// * **No leak at exit.** The graveyard holds values, never resources: what
 ///   rdex buries is heap memory (maps, tables, image copies, the
 ///   collections a build holds). At process exit the OS takes the thread and
@@ -459,50 +566,131 @@ type Buried = Vec<Box<dyn Send>>;
 /// * **If the thread cannot be started** (the process is out of threads or
 ///   memory), the batch is freed inline: the one path on the caller's thread,
 ///   and the only alternative to leaking.
-fn reap(buried: Buried) {
-    use std::sync::OnceLock;
+fn reap(buried: Buried, pending: Pending) {
     use std::sync::mpsc::{Sender, channel};
-    static REAPER: OnceLock<Option<Sender<Buried>>> = OnceLock::new();
+    static REAPER: OnceLock<Option<Sender<Job>>> = OnceLock::new();
+    let job = Job::new(buried, pending);
     let reaper = REAPER.get_or_init(|| {
-        let (sender, receiver) = channel::<Buried>();
+        let (sender, receiver) = channel::<Job>();
         std::thread::Builder::new()
             .name("rdex-cancel-reaper".to_string())
-            .spawn(move || {
-                for batch in receiver {
-                    // The count comes down whatever the drop does (fix
-                    // round 3, R7): a value whose `Drop` panics is caught
-                    // here, so the thread lives on and the next batch is
-                    // freed on it — no rdex type panics in `Drop`, but a
-                    // buried value is a caller's data shape too. The guard
-                    // decrements even if the catch itself were to unwind.
-                    struct Freed;
-                    impl Drop for Freed {
-                        fn drop(&mut self) {
-                            BACKLOG.fetch_sub(1, Ordering::Release);
-                        }
-                    }
-                    let freed = Freed;
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(batch)));
-                    drop(freed);
-                }
-            })
+            .spawn(move || receiver.into_iter().for_each(drop))
             .ok()
             .map(|_| sender)
     });
-    match reaper {
-        Some(sender) => {
-            BACKLOG.fetch_add(1, Ordering::AcqRel);
-            if let Err(returned) = sender.send(buried) {
-                BACKLOG.fetch_sub(1, Ordering::Release);
-                drop(returned.0);
+    // A job the channel refuses comes back in the error and goes with it, here.
+    if let Some(sender) = reaper {
+        let _ = sender.send(job);
+    }
+}
+
+/// The count of a call's weighed jobs not yet freed, for a job that has one.
+type Pending = Option<Arc<AtomicUsize>>;
+
+/// A batch on its way, which owns its own completion: **dropped is done**,
+/// wherever that happens. On the reaper, after a refused send, with no reaper
+/// at all, or in the queue's teardown should the reaper's thread ever end
+/// (dropping a `Receiver` drops what it holds): so no path leaves a count
+/// standing, a wait needs no news of the worker, and what a dead reaper held
+/// is freed, not forgotten.
+///
+/// Dropping one never panics, so nothing a batch does can end the reaper. A
+/// value whose `Drop` panics is caught (fix round 3, R7: no rdex type panics
+/// in `Drop`, but a buried value is a caller's data shape too). The payload
+/// of that panic is a caller's value as well, and its own `Drop` may panic,
+/// so it is leaked rather than dropped. That leak has no bound: a payload can
+/// own a buffer of any size, and each such panic leaks its own. It is an
+/// exceptional path, one no rdex type reaches, and dropping the payload could
+/// end the reaper.
+struct Job {
+    batch: Buried,
+    pending: Pending,
+}
+
+impl Job {
+    fn new(batch: Buried, pending: Pending) -> Self {
+        BACKLOG.fetch_add(1, Ordering::AcqRel);
+        if let Some(pending) = &pending {
+            pending.fetch_add(1, Ordering::AcqRel);
+        }
+        Job { batch, pending }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // One value at a time: the rest of a `Vec` dropped during a panic
+        // would be dropped during that panic, and a second one aborts.
+        for value in std::mem::take(&mut self.batch) {
+            let freed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)));
+            if let Err(payload) = freed {
+                std::mem::forget(payload);
             }
         }
-        None => drop(buried),
+        if let Some(pending) = &self.pending {
+            pending.fetch_sub(1, Ordering::AcqRel);
+        }
+        BACKLOG.fetch_sub(1, Ordering::Release);
     }
 }
 
 /// Batches handed to the reaper and not yet freed.
-static BACKLOG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BACKLOG: AtomicUsize = AtomicUsize::new(0);
+
+/// A block below this is freed where it stops being used: no stretch, against
+/// 31-52 ms for a third of a gigabyte, and a list that doubles from nothing
+/// then sends only its last blocks to the reaper.
+const INLINE_FREE_BYTES: u64 = 1 << 20;
+
+/// How long [`Checkpoint::settle_frees`] sleeps between asks: the wait gives the
+/// reaper the core, and a cancel still lands within a few of these.
+const SETTLE_PAUSE: std::time::Duration = std::time::Duration::from_micros(200);
+
+std::thread_local! {
+    /// Whether this thread's probe call is [`Checkpoint::settle_frees`]'s.
+    static WAIT_ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`WAIT_ASKING`] set for as long as this lives, and put back however it
+/// ends: a probe may panic.
+struct WaitAsking(bool);
+
+impl WaitAsking {
+    fn begin() -> Self {
+        WaitAsking(WAIT_ASKING.replace(true))
+    }
+}
+
+impl Drop for WaitAsking {
+    fn drop(&mut self) {
+        WAIT_ASKING.set(self.0);
+    }
+}
+
+/// Whether the probe now running was called by a wait on the reaper, not by
+/// the work: for the probe of a test that pins how often a door asks, since
+/// how long a free takes is the host's and such an ask is on no input's
+/// path. **Not part of the supported surface**, as [`reaper_backlog`].
+#[doc(hidden)]
+pub fn asked_by_a_wait() -> bool {
+    WAIT_ASKING.get()
+}
+
+/// Stop the reaper until `go` turns true, behind what is already queued: a
+/// slow reaper, made to order, for the memory tests. **Not part of the
+/// supported surface**, as [`reaper_backlog`].
+#[doc(hidden)]
+pub fn stall_reaper(go: Arc<AtomicBool>) {
+    struct Stall(Arc<AtomicBool>);
+    impl Drop for Stall {
+        fn drop(&mut self) {
+            while !self.0.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+        }
+    }
+    reap(vec![Box::new(Stall(go))], None);
+}
 
 /// How many batches the reaper has not freed yet — cancelled calls' work
 /// and, since fix round 4, the large values probed calls released. For the
@@ -563,6 +751,50 @@ impl<T: Default + Send + 'static> Drop for Heavy<'_, '_, T> {
             // located by `cancel_latency` under RDEX_LATENCY_WHERE).
             self.checkpoint.release(value);
         }
+    }
+}
+
+/// A [`Heavy`] list inside a count: what it holds when it goes is weighed and
+/// settled ([`Checkpoint::release_weighed`], [`Checkpoint::settle_frees`]), so a
+/// caller that takes the list off its count after the drop is never short
+/// of what is live. A list taken out or never filled sends nothing to the
+/// reaper, where a [`Heavy`] sends its empty value.
+pub(crate) struct HeavyList<'c, 'p, E: Send + 'static> {
+    list: Vec<E>,
+    checkpoint: &'c Checkpoint<'p>,
+}
+
+impl<E: Send + 'static> HeavyList<'_, '_, E> {
+    /// The list, out of the guard.
+    pub(crate) fn into_inner(mut self) -> Vec<E> {
+        std::mem::take(&mut self.list)
+    }
+}
+
+impl<E: Send + 'static> std::ops::Deref for HeavyList<'_, '_, E> {
+    type Target = Vec<E>;
+    #[inline]
+    fn deref(&self) -> &Vec<E> {
+        &self.list
+    }
+}
+
+impl<E: Send + 'static> std::ops::DerefMut for HeavyList<'_, '_, E> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<E> {
+        &mut self.list
+    }
+}
+
+impl<E: Send + 'static> Drop for HeavyList<'_, '_, E> {
+    fn drop(&mut self) {
+        if self.list.capacity() == 0 {
+            return;
+        }
+        let list = std::mem::take(&mut self.list);
+        let bytes = (list.capacity() * std::mem::size_of::<E>()) as u64;
+        self.checkpoint.release_weighed(list, bytes);
+        self.checkpoint.settle_frees();
     }
 }
 
@@ -698,6 +930,45 @@ fn lay_out_under<'a, T: Copy + 'a>(
     Some(out)
 }
 
+/// `values` given the capacity `capacity`, as `Vec::reserve_exact` gives it,
+/// with `checkpoint` asked every [`PER_ITEM`]` * 16` elements copied. `false`
+/// when the checkpoint stopped it, `values` then unchanged. For a list that
+/// doubles while it is filled: `reserve_exact` moves the whole list in one
+/// call, a stretch without an ask that grows with the list (task
+/// X86-DUMP-BOUNDS fix round 5: 17 and 35 ms as a hostile seed's staged rows
+/// passed 8 and 16 million). The old block is
+/// [released](Checkpoint::release_weighed) and settled before this returns,
+/// so its free is not such a stretch either and a caller that then takes it
+/// off a count is not short of what is live; a cancel in that wait is the
+/// count's to answer ([`Checkpoint::stop_signal`]). A short list takes
+/// `reserve_exact` itself and never asks, and so does any list of a call
+/// with no probe: there is nothing to ask, and the allocator may grow the
+/// block where it stands.
+pub(crate) fn grow_under<T: Copy + Send + 'static>(
+    values: &mut Vec<T>,
+    capacity: usize,
+    checkpoint: &Checkpoint<'_>,
+) -> bool {
+    const PIECE: usize = PER_ITEM as usize * 16;
+    if values.len() <= PIECE || !checkpoint.has_probe() {
+        values.reserve_exact(capacity - values.len());
+        return true;
+    }
+    let mut grown = checkpoint.heavy_list(Vec::with_capacity(capacity));
+    let mut stride = checkpoint.stride(PER_ITEM * 16);
+    for piece in values.chunks(PIECE) {
+        if stride.tick_by(piece.len() as u32) {
+            return false;
+        }
+        grown.extend_from_slice(piece);
+    }
+    let old = std::mem::replace(values, grown.into_inner());
+    let bytes = (old.capacity() * std::mem::size_of::<T>()) as u64;
+    checkpoint.release_weighed(old, bytes);
+    checkpoint.settle_frees();
+    true
+}
+
 /// `values` sorted by `key`, **stably** — the order `slice::sort_by_key`
 /// gives, so a tie keeps its first-pushed element first — with `checkpoint`
 /// asked between runs and during the merges: a bottom-up merge sort over
@@ -777,6 +1048,10 @@ pub(crate) fn dedup_by_key_under<T: Copy, K: PartialEq>(
     key: impl Fn(&T) -> K,
     checkpoint: &Checkpoint<'_>,
 ) -> bool {
+    if !checkpoint.has_probe() {
+        values.dedup_by(|a, b| key(a) == key(b));
+        return true;
+    }
     let mut write = 0usize;
     let mut stride = checkpoint.stride(PER_ITEM);
     for read in 0..values.len() {
@@ -813,7 +1088,12 @@ pub(crate) struct Stride<'c, 'p> {
     pub(crate) units: u64,
 }
 
-impl Stride<'_, '_> {
+impl<'c, 'p> Stride<'c, 'p> {
+    /// The checkpoint it counts for.
+    pub(crate) fn checkpoint(&self) -> &'c Checkpoint<'p> {
+        self.checkpoint
+    }
+
     /// One unit of work: `true` when the call is cancelled (asked once per
     /// stride; between asks, `false`).
     #[inline]
@@ -844,10 +1124,314 @@ impl Stride<'_, '_> {
     }
 }
 
+/// One count for many short passes, kept by whatever makes them. A [`Stride`]
+/// made inside a query counts that query alone: a query of fewer ticks than
+/// the stride never asks, however many of them a caller makes between its own
+/// asks, and a caller's stride multiplies the callee's (task X86-DUMP-BOUNDS
+/// fix round 5: a relation query inside a pass over live owners, 56 ms without
+/// an ask on a real module and growing with the conflicts a hub holds).
+pub(crate) struct SharedStride<'c, 'p> {
+    checkpoint: &'c Checkpoint<'p>,
+    every: u32,
+    left: std::cell::Cell<u32>,
+}
+
+impl SharedStride<'_, '_> {
+    /// One unit of work: the checkpoint's answer once a stride, else `false`.
+    #[inline]
+    pub(crate) fn tick(&self) -> bool {
+        // No probe: nothing to count towards. A decrement here is a store
+        // the next visit's load waits on, on every relation visit of every
+        // call, for an ask that never comes.
+        if self.every == u32::MAX {
+            return false;
+        }
+        let left = self.left.get();
+        if left > 1 {
+            self.left.set(left - 1);
+            return false;
+        }
+        self.left.set(self.every);
+        self.checkpoint.poll()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+
+    /// Task X86-DUMP-BOUNDS fix round 5: the move of a long list is pieces
+    /// with an ask each, the same list at the same capacity, and a short
+    /// list's growth never asks.
+    #[test]
+    fn a_long_list_grows_in_asked_pieces_and_a_short_one_does_not_ask() {
+        const PIECE: usize = PER_ITEM as usize * 16;
+        let (probe, asks) = counting(usize::MAX);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mut long: Vec<u32> = (0..4 * PIECE as u32 + 5).collect();
+        let want = long.clone();
+        assert!(grow_under(&mut long, want.len() * 2, &checkpoint));
+        assert_eq!(long, want);
+        assert_eq!(long.capacity(), want.len() * 2);
+        assert_eq!(asks.load(Ordering::Relaxed), 4);
+        let mut short: Vec<u32> = (0..PIECE as u32).collect();
+        assert!(grow_under(&mut short, PIECE * 2, &checkpoint));
+        assert_eq!(short.capacity(), PIECE * 2);
+        assert_eq!(asks.load(Ordering::Relaxed), 4);
+    }
+
+    /// A block the reaper gets, and what it weighs.
+    fn a_large_block() -> (Vec<u8>, u64) {
+        (vec![0; INLINE_FREE_BYTES as usize], INLINE_FREE_BYTES)
+    }
+
+    fn pending(checkpoint: &Checkpoint<'_>) -> usize {
+        checkpoint
+            .weighed
+            .get()
+            .map_or(0, |p| p.load(Ordering::Acquire))
+    }
+
+    /// Task X86-DUMP-BOUNDS fix round 6, review finding 1: with the reaper
+    /// held back a wait goes on asking, and a cancel ends it with the bytes
+    /// still the reaper's.
+    #[test]
+    fn a_wait_on_the_reaper_asks_and_a_cancel_ends_it() {
+        let go = Arc::new(AtomicBool::new(false));
+        stall_reaper(go.clone());
+        let (probe, asks) = counting(3);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let (block, bytes) = a_large_block();
+        checkpoint.release_weighed(block, bytes);
+        assert_eq!(pending(&checkpoint), 1);
+        checkpoint.settle_frees();
+        assert_eq!(asks.load(Ordering::Relaxed), 3);
+        assert!(checkpoint.was_cancelled());
+        assert_eq!(pending(&checkpoint), 1, "the wait gave up, no more");
+        go.store(true, Ordering::Release);
+    }
+
+    /// Fix round 7, review finding 1: the flag a count reads turns with the
+    /// sticky flag, made before the cancel or after it.
+    #[test]
+    fn the_stop_signal_is_the_sticky_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let probe = probe_from_flag(flag.clone());
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let before = checkpoint.stop_signal();
+        assert!(!before.load(Ordering::Relaxed));
+        flag.store(true, Ordering::Relaxed);
+        assert!(!before.load(Ordering::Relaxed), "asked by nobody yet");
+        assert!(checkpoint.poll());
+        assert!(before.load(Ordering::Relaxed));
+        let probe = probe_from_flag(flag);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        assert!(checkpoint.poll());
+        assert!(checkpoint.stop_signal().load(Ordering::Relaxed));
+    }
+
+    /// Noted when it is dropped.
+    struct Counted(Arc<AtomicUsize>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Fix round 7, review finding 2: a worker that dies with weighed jobs
+    /// queued. They are freed and complete as the queue goes, so a call that
+    /// never cancels is not left waiting, and a job sent after that completes
+    /// too. The probe ends the wait at a deadline only so that the old
+    /// behaviour is a red test rather than a hung one.
+    #[test]
+    fn a_dead_reaper_leaves_no_wait_standing() {
+        let start = std::time::Instant::now();
+        let probe: CancelProbe =
+            Arc::new(move || start.elapsed() > std::time::Duration::from_secs(10));
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let count = checkpoint.weighed.get_or_init(Arc::default).clone();
+        let freed = Arc::new(AtomicUsize::new(0));
+        let job =
+            || -> Job { Job::new(vec![Box::new(Counted(freed.clone()))], Some(count.clone())) };
+        let (sender, receiver) = std::sync::mpsc::channel::<Job>();
+        for _ in 0..3 {
+            sender.send(job()).expect("the receiver is alive");
+        }
+        let worker = std::thread::spawn(move || {
+            drop(receiver.recv());
+            // No hook, so no message: the unwinding is what is under test.
+            std::panic::resume_unwind(Box::new("the worker dies"));
+        });
+        assert!(worker.join().is_err());
+        checkpoint.settle_frees();
+        assert!(!checkpoint.was_cancelled(), "the wait ran to its deadline");
+        assert_eq!(freed.load(Ordering::Acquire), 3, "freed, not forgotten");
+        assert_eq!(pending(&checkpoint), 0);
+        assert!(sender.send(job()).is_err());
+        assert_eq!(freed.load(Ordering::Acquire), 4);
+        assert_eq!(pending(&checkpoint), 0);
+    }
+
+    /// Fix round 7, review finding 3: a probe that panics inside a wait
+    /// leaves the marker as it found it, so the thread's later asks are the
+    /// work's.
+    #[test]
+    fn a_panic_in_a_wait_restores_the_wait_marker() {
+        let go = Arc::new(AtomicBool::new(false));
+        stall_reaper(go.clone());
+        let probe: CancelProbe = Arc::new(|| std::panic::resume_unwind(Box::new("probe")));
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let (block, bytes) = a_large_block();
+        checkpoint.release_weighed(block, bytes);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            checkpoint.settle_frees();
+        }));
+        go.store(true, Ordering::Release);
+        assert!(unwound.is_err());
+        assert!(!asked_by_a_wait());
+    }
+
+    /// The test binary again, running only `test` with `RDEX_CANCEL_CHILD`
+    /// set: an abort there is the child's exit, seen here, where in this
+    /// process it would end every test.
+    fn in_a_child(test: &str) -> Option<std::process::Output> {
+        if std::env::var_os("RDEX_CANCEL_CHILD").is_some() {
+            return None;
+        }
+        let exe = std::env::current_exe().expect("the running test binary");
+        let output = std::process::Command::new(exe)
+            .args([&format!("cancel::tests::{test}"), "--exact", "--nocapture"])
+            .env("RDEX_CANCEL_CHILD", "1")
+            .output()
+            .expect("the child starts");
+        Some(output)
+    }
+
+    /// Fix round 7, review finding 3, in a child so that an abort shows: a
+    /// probe that panics in the middle of a long list's growth, with the
+    /// reaper held back. The half-grown list goes while the thread unwinds;
+    /// asking the probe again from there is a panic during a panic.
+    #[test]
+    fn a_probe_that_panics_in_a_growth_is_not_asked_while_unwinding() {
+        const PIECE: usize = PER_ITEM as usize * 16;
+        const TOLD: &str = "the caller caught it";
+        if let Some(child) =
+            in_a_child("a_probe_that_panics_in_a_growth_is_not_asked_while_unwinding")
+        {
+            let told = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && told.contains(TOLD),
+                "{:?}: {told}{}",
+                child.status,
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+        let go = Arc::new(AtomicBool::new(false));
+        stall_reaper(go.clone());
+        let asks = Arc::new(AtomicUsize::new(0));
+        let seen = asks.clone();
+        let probe: CancelProbe = Arc::new(move || {
+            if seen.fetch_add(1, Ordering::Relaxed) + 1 >= 2 {
+                std::panic::resume_unwind(Box::new("probe"));
+            }
+            false
+        });
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mut long: Vec<u64> = vec![1; 8 * PIECE];
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            grow_under(&mut long, 16 * PIECE, &checkpoint);
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(asks.load(Ordering::Relaxed), 2, "asked while unwinding");
+        assert_eq!(pending(&checkpoint), 1, "the reaper's, and nobody waits");
+        go.store(true, Ordering::Release);
+        println!("{TOLD}");
+    }
+
+    /// A wait ends when the reaper has freed the call's bytes, not before:
+    /// they are what the caller's count still holds.
+    #[test]
+    fn a_wait_on_the_reaper_ends_when_it_has_freed() {
+        let go = Arc::new(AtomicBool::new(false));
+        stall_reaper(go.clone());
+        let release = go.clone();
+        let probe: CancelProbe = Arc::new(move || {
+            assert!(asked_by_a_wait());
+            release.store(true, Ordering::Release);
+            false
+        });
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let (block, bytes) = a_large_block();
+        checkpoint.release_weighed(block, bytes);
+        checkpoint.settle_frees();
+        assert!(go.load(Ordering::Acquire), "it never waited");
+        assert_eq!(pending(&checkpoint), 0);
+        assert!(!asked_by_a_wait());
+    }
+
+    /// A block under the inline line never reaches the queue, and a call
+    /// with no probe frees all it is handed where it stands and waits for
+    /// nobody.
+    #[test]
+    fn a_short_block_and_a_call_without_a_probe_free_inline() {
+        struct Noted(Arc<AtomicBool>);
+        impl Drop for Noted {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let (probe, _) = counting(usize::MAX);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let freed = Arc::new(AtomicBool::new(false));
+        checkpoint.release_weighed(Noted(freed.clone()), INLINE_FREE_BYTES - 1);
+        assert!(freed.load(Ordering::Acquire));
+        let never = Checkpoint::never();
+        let freed = Arc::new(AtomicBool::new(false));
+        never.release_weighed(Noted(freed.clone()), u64::MAX / 2);
+        assert!(freed.load(Ordering::Acquire));
+        never.settle_frees();
+    }
+
+    /// A call with no probe grows as `reserve_exact` grows, and asks nothing.
+    #[test]
+    fn a_list_of_a_call_without_a_probe_takes_reserve_exact() {
+        const PIECE: usize = PER_ITEM as usize * 16;
+        let mut long: Vec<u32> = (0..4 * PIECE as u32).collect();
+        let want = long.clone();
+        assert!(grow_under(&mut long, want.len() * 2, &Checkpoint::never()));
+        assert_eq!(long, want);
+        assert_eq!(long.capacity(), want.len() * 2);
+    }
+
+    #[test]
+    fn a_cancelled_growth_leaves_the_list_as_it_was() {
+        const PIECE: usize = PER_ITEM as usize * 16;
+        let (probe, asks) = counting(2);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mut long: Vec<u32> = (0..4 * PIECE as u32).collect();
+        let (want, capacity) = (long.clone(), long.capacity());
+        assert!(!grow_under(&mut long, want.len() * 2, &checkpoint));
+        assert_eq!(long, want);
+        assert_eq!(long.capacity(), capacity);
+        assert_eq!(asks.load(Ordering::Relaxed), 2);
+    }
+
+    /// The count outlives the pass: short passes of fewer ticks than the
+    /// stride ask as one long one would, which a stride made per pass never
+    /// does.
+    #[test]
+    fn a_shared_stride_counts_across_short_passes() {
+        let (probe, asks) = counting(usize::MAX);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let shared = checkpoint.shared_stride(PER_ITEM);
+        for _ in 0..16 {
+            for _ in 0..PER_ITEM / 2 {
+                assert!(!shared.tick());
+            }
+        }
+        assert_eq!(asks.load(Ordering::Relaxed), 8);
+    }
 
     /// A typed door's `Cancelled` shows the cancel sentence once under
     /// `{:#}`: the variant's `Display` is its own short sentence and
@@ -950,6 +1534,13 @@ mod tests {
                 panic!("a buried value whose Drop panics");
             }
         }
+        // Fix round 7, review finding 2: and one whose panic's payload does.
+        struct PayloadBomb;
+        impl Drop for PayloadBomb {
+            fn drop(&mut self) {
+                std::panic::panic_any(Bomb);
+            }
+        }
         struct Tell(std::sync::mpsc::Sender<Option<String>>);
         impl Drop for Tell {
             fn drop(&mut self) {
@@ -966,6 +1557,7 @@ mod tests {
             let checkpoint = Checkpoint::new(Some(&probe));
             assert!(checkpoint.poll());
             checkpoint.bury(Bomb);
+            checkpoint.bury(PayloadBomb);
         }
         let (sender, receiver) = std::sync::mpsc::channel();
         {

@@ -202,16 +202,26 @@ fn walk_heap_input(input: &[u8]) -> (rdex::dump_heap::DumpHeaps, u64) {
     };
     let (teb, ntdll) = (HEAP_REGION_BASE + offset(0), HEAP_REGION_BASE + offset(2));
     let stream = input.get(4..).unwrap_or_default();
+    // Synthetic fixture metadata: the prefix identifies which explicitly
+    // measured original-width identity this fuzz world supplies.
+    let x86 =
+        stream.get(offset(2) as usize + 0x84..offset(2) as usize + 0x86) == Some(&[0x4c, 0x01][..]);
+    let (timestamp, image_size) = if x86 {
+        (0x0197_3ebf, 0x1bf000)
+    } else {
+        (0x5ffc_11eb, 0x267000)
+    };
     let modules = vec![(
         "C:\\Windows\\System32\\ntdll.dll".to_string(),
         ntdll,
-        stream.len() as u64,
+        image_size,
     )];
     let walked = rdex::dump_heap::walk_regions(
         &[(HEAP_REGION_BASE, stream)],
         Some(teb),
         &modules,
         HEAP_NTDLL_VERSION,
+        timestamp,
     );
     (walked, HEAP_REGION_BASE + stream.len() as u64)
 }

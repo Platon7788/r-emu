@@ -460,9 +460,9 @@
 //!   `rdex::winapi::WinEnvState` (non_exhaustive)
 //!   are declared breaks outside this facade, with construction/matching
 //!   guidance in `docs/VECTRE-HANDOFF.md`.
-//! * **What is not in it:** the test hook `cancel::reaper_backlog`
-//!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
-//!   version guards it), the two x86 discovery seams
+//! * **What is not in it:** the test hooks `cancel::reaper_backlog`,
+//!   `cancel::stall_reaper` and `cancel::asked_by_a_wait` (`#[doc(hidden)]`, task R8 fix round 3: not
+//!   supported items, no facts version guards them), the two x86 discovery seams
 //!   `function_map::x86_counted_bytes_probe` (a test seam) and
 //!   `X86DiscoveryTrace::validation_fields` (the validation build's
 //!   comparison runner) — both `#[doc(hidden)]`, neither a fact nor a
@@ -561,10 +561,11 @@ pub use crate::pe_imports::read_pe_delay_imports_from_memory_with_diagnostics;
 // ── Imports rebuilt out of a dump: the IAT read back by address (FACADE2) ──
 pub use crate::pe_imports::iat_range_from_memory;
 pub use crate::pe_imports_rebuild::{
-    ExportsOf, PeImportsRebuildError, RebuiltImports, UnresolvedSlot, find_iat_candidates,
-    find_iat_candidates_typed, rebuild_delay_imports_from_memory,
-    rebuild_delay_imports_from_memory_typed, rebuild_imports_from_memory,
-    rebuild_imports_from_memory_typed, rebuild_imports_from_memory_with_diagnostics,
+    ExportsOf, ImportRebuildContext, PeImportsRebuildError, RebuiltImports, ShimRedirect,
+    UnresolvedSlot, find_iat_candidates, find_iat_candidates_typed,
+    rebuild_delay_imports_from_memory, rebuild_delay_imports_from_memory_typed,
+    rebuild_imports_from_memory, rebuild_imports_from_memory_typed,
+    rebuild_imports_from_memory_with_context_typed, rebuild_imports_from_memory_with_diagnostics,
 };
 
 // ── Debug directory: the PDB key and the other entries (R30.1) ─────────────
@@ -639,7 +640,7 @@ pub use crate::minidump_streams::MiscInfo;
 // ── Minidump: call stacks, the crash, hidden modules ───────────────────────
 pub use crate::call_stack::{Frame, FrameKind, WalkStop};
 pub use crate::minidump_modules::{CrashSummary, HiddenEvidence, HiddenModule};
-pub use crate::peb::LdrList;
+pub use crate::peb::{LDR_FLAG_SHIM_DLL, LdrList};
 
 // ── Minidump: modules' images from disk, each search's answer (R27) ──────
 pub use crate::minidump_modules::{
@@ -871,7 +872,9 @@ pub use crate::winapi::{
 pub use crate::function_probe::{probe_function, probe_function_with};
 
 // X86 discovery (FACTS 30): its refusal reasons, its diagnostics, its shared
-// ceilings, and the build accounting a map keeps when its options ask for it
+// ceilings, the largest work scale a caller may ask
+// (`FunctionMapOptions::with_x86_work_scale`), and the build accounting a map
+// keeps when its options ask for it
 // (`FunctionMapOptions::with_x86_discovery_trace`), which
 // `FunctionMap::x86_discovery_trace` returns.
 pub use crate::diagnostics::{
@@ -881,5 +884,5 @@ pub use crate::diagnostics::{
 };
 pub use crate::function_map::{CandidateReason, DiscoveryBound, X86DiscoveryTrace};
 pub use crate::limits::{
-    MAX_X86_JUMP_TABLE_ENTRIES, MAX_X86_PROMOTION_ROUNDS, MAX_X86_SCOPE_RECORDS,
+    MAX_X86_JUMP_TABLE_ENTRIES, MAX_X86_PROMOTION_ROUNDS, MAX_X86_SCOPE_RECORDS, MAX_X86_WORK_SCALE,
 };

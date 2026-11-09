@@ -1268,6 +1268,44 @@ pub fn read_unwind_info_typed(
     Ok(info)
 }
 
+/// The positions in [`UnwindInfo::codes`] of the `UNWIND_INFO` at
+/// `unwind_info_rva` that the file wrote as `UWOP_SAVE_NONVOL_FAR`. The reader
+/// folds that op into [`UnwindCode::SaveNonvol`], and the host's
+/// `ContextPointers` is the one place the form shows: this is for that, and
+/// reads what [`read_unwind_info_typed`] has already accepted.
+pub(crate) fn far_integer_save_codes(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    unwind_info_rva: u32,
+) -> Result<Vec<usize>> {
+    let start = base
+        .checked_add(u64::from(unwind_info_rva))
+        .and_then(|start| start.checked_add(UNWIND_INFO_HEADER_SIZE))
+        .ok_or_else(|| {
+            anyhow::anyhow!("the UNWIND_INFO at RVA {unwind_info_rva:#x} is not an address")
+        })?;
+    let count = usize::from(memory.read_u8(start - 2)?);
+    let mut slots = [0u8; 255 * UNWIND_CODE_SIZE as usize];
+    let slots = &mut slots[..count * UNWIND_CODE_SIZE as usize];
+    memory.read(start, slots)?;
+    let mut far = Vec::new();
+    let (mut index, mut position) = (0usize, 0usize);
+    while index < count {
+        let (op, info) = (slots[index * 2 + 1] & 0xf, slots[index * 2 + 1] >> 4);
+        if op == UWOP_SAVE_NONVOL_FAR {
+            far.push(position);
+        }
+        index += match op {
+            UWOP_ALLOC_LARGE if info == 0 => 2,
+            UWOP_ALLOC_LARGE | UWOP_SAVE_NONVOL_FAR | UWOP_SAVE_XMM128_FAR => 3,
+            UWOP_SAVE_NONVOL | UWOP_EPILOG | UWOP_SAVE_XMM128 => 2,
+            _ => 1,
+        };
+        position += 1;
+    }
+    Ok(far)
+}
+
 /// How deep a chain of `UNW_FLAG_CHAININFO` fragments is followed before it
 /// is called a loop: the unwinder's own bound, [`crate::unwind::MAX_CHAIN_DEPTH`],
 /// so the two walks over the same chain cannot disagree about when it is a

@@ -3,6 +3,7 @@
 use super::bodies::BodyRef;
 use super::levels::{self, Chains, Pool, Slice, Spans};
 use super::*;
+use crate::cancel::SharedStride;
 
 /// Where the index reads walked bodies from, by start address.
 pub(super) trait BodySource {
@@ -48,6 +49,11 @@ pub(super) trait Graph {
     /// answer. A cache built from an incomplete answer must not be kept.
     fn complete(&self) -> bool {
         true
+    }
+    /// What the SCC allowance `32 * (V + E + 1)` is multiplied by: the
+    /// caller's work scale (`Work::scaled`), one for a graph without one.
+    fn scc_scale(&self) -> u64 {
+        1
     }
     /// The selection's scratch now holds `bytes` (C1c part 3: its DFS
     /// stack, one row per logical edge at most): false, a named cut, when
@@ -186,27 +192,46 @@ impl Charge {
         )
     }
     /// Room for one more element in a sync's staging list.
-    fn stage<T>(&mut self, work: &Work, list: &mut Vec<T>) -> bool {
-        self.stage_room(work, list, 1)
+    fn stage<T: Copy + Send + 'static>(
+        &mut self,
+        work: &Work,
+        checkpoint: &Checkpoint<'_>,
+        list: &mut Vec<T>,
+    ) -> bool {
+        self.stage_room(work, checkpoint, list, 1)
     }
     /// Room for `n` more elements in a sync's staging list: a list without
     /// it doubles, or grows to fit them, only once the ceiling admits its
     /// old and new blocks together, then counts the new one alone.
-    fn stage_room<T>(&mut self, work: &Work, list: &mut Vec<T>, n: usize) -> bool {
-        self.list_room(work, list, n, |charge| &mut charge.staged)
+    fn stage_room<T: Copy + Send + 'static>(
+        &mut self,
+        work: &Work,
+        checkpoint: &Checkpoint<'_>,
+        list: &mut Vec<T>,
+        n: usize,
+    ) -> bool {
+        self.list_room(work, checkpoint, list, n, |charge| &mut charge.staged)
     }
     /// Room for `n` more runs in a reused per-owner buffer (C1c part 3), as
     /// `stage_room` makes it, counted in `scratch`.
-    fn scratch_room<T>(&mut self, work: &Work, list: &mut Vec<T>, n: usize) -> bool {
-        self.list_room(work, list, n, |charge| &mut charge.scratch)
+    fn scratch_room<T: Copy + Send + 'static>(
+        &mut self,
+        work: &Work,
+        checkpoint: &Checkpoint<'_>,
+        list: &mut Vec<T>,
+        n: usize,
+    ) -> bool {
+        self.list_room(work, checkpoint, list, n, |charge| &mut charge.scratch)
     }
     /// Room for `n` more elements in `list`, counted in the term `term`
     /// names: the list doubles, or grows to fit them, only once the
     /// ceiling admits its old and new blocks together, then counts the new
-    /// one alone.
-    fn list_room<T>(
+    /// one alone. The move of a long list asks (`cancel::grow_under`); false
+    /// on a named local cut or a cancel.
+    fn list_room<T: Copy + Send + 'static>(
         &mut self,
         work: &Work,
+        checkpoint: &Checkpoint<'_>,
         list: &mut Vec<T>,
         n: usize,
         term: impl Fn(&mut Charge) -> &mut u64,
@@ -227,7 +252,9 @@ impl Charge {
         if !self.set(work, during) {
             return false;
         }
-        list.reserve_exact(capacity - list.len());
+        if !cancel::grow_under(list, capacity, checkpoint) {
+            return false;
+        }
         let mut after = *self;
         *term(&mut after) -= old;
         self.set(work, after)
@@ -326,6 +353,14 @@ pub(super) struct Relations<'c, 'p> {
     refreshed: BTreeSet<u32>,
     work: Rc<Work>,
     checkpoint: &'c Checkpoint<'p>,
+    /// One count for every query on the index: a query is short, a pass makes
+    /// millions of them, and a pass's own stride counts a query as one tick.
+    queries: SharedStride<'c, 'p>,
+}
+/// A sync's additions in the order they apply, each once; false on a cancel.
+fn order_additions(additions: &mut Vec<levels::Span>, checkpoint: &Checkpoint<'_>) -> bool {
+    levels::sort_rows_under(additions, checkpoint)
+        && cancel::dedup_by_key_under(additions, |&row| row, checkpoint)
 }
 /// Sort and join overlapping or touching runs in place.
 fn merge_in_place(runs: &mut Vec<(u32, u32)>) {
@@ -458,6 +493,7 @@ impl<'c, 'p> Relations<'c, 'p> {
             refreshed: BTreeSet::new(),
             work,
             checkpoint,
+            queries: checkpoint.shared_stride(cancel::PER_ITEM),
         }
     }
     #[cfg(test)]
@@ -543,7 +579,8 @@ impl<'c, 'p> Relations<'c, 'p> {
         ids: &mut Decoded,
         profiling: bool,
     ) {
-        let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
+        let checkpoint = self.checkpoint;
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         {
             self.linear_calls.set(0);
@@ -577,7 +614,10 @@ impl<'c, 'p> Relations<'c, 'p> {
                 self.non_calls.remove(&at)
             };
             if changed {
-                if !self.charge.stage(&self.work, &mut changed_non_calls) {
+                if !self
+                    .charge
+                    .stage(&self.work, checkpoint, &mut changed_non_calls)
+                {
                     return;
                 }
                 changed_non_calls.push(at);
@@ -593,10 +633,14 @@ impl<'c, 'p> Relations<'c, 'p> {
                 clock.elapsed().as_secs_f64()
             );
         }
-        let mut new_rows = Vec::new();
-        let mut new_starts = Vec::new();
-        let mut added_ranges = Vec::new();
-        let mut added_runs = Vec::new();
+        // Heavy: a sync's lists hold up to its relation entries, and their
+        // free at the sync's end, or at a cut, is a stretch without an ask
+        // that grows with them. They settle as they go, before `sync_diff`
+        // takes them off the count.
+        let mut new_rows = checkpoint.heavy_list(Vec::new());
+        let mut new_starts = checkpoint.heavy_list(Vec::new());
+        let mut added_ranges = checkpoint.heavy_list(Vec::new());
+        let mut added_runs = checkpoint.heavy_list(Vec::new());
         // Non-call weak-entry exceptions are outside S2's DirectCall sources:
         // an owner's inside runs read the non-call discoveries its runs hold,
         // and nothing else of the index does. Until X86-H9 a change rebuilt
@@ -614,8 +658,9 @@ impl<'c, 'p> Relations<'c, 'p> {
                 return;
             }
         }
-        candidates.sort_unstable();
-        candidates.dedup();
+        if !levels::sort_dedup_ids_under(&mut candidates, checkpoint) {
+            return;
+        }
         // C1c part 1: a head for every decode entry, made once per sync
         // before any row links (the cache makes no entry during a sync).
         if !candidates.is_empty() && !self.grow_heads(ids.len()) {
@@ -655,7 +700,7 @@ impl<'c, 'p> Relations<'c, 'p> {
             spans.clear();
             if !self
                 .charge
-                .scratch_room(&self.work, &mut spans, inside.len() + linked)
+                .scratch_room(&self.work, checkpoint, &mut spans, inside.len() + linked)
             {
                 return;
             }
@@ -673,8 +718,12 @@ impl<'c, 'p> Relations<'c, 'p> {
             let more = record + linked as u64 * CHAIN_BYTES;
             if (linked != 0 && !self.work.entry(self.stored_entries + linked - 1))
                 || !self.charge.rows(&self.work, more)
-                || !self.charge.stage_room(&self.work, &mut new_rows, linked)
-                || !self.charge.stage_room(&self.work, &mut new_starts, linked)
+                || !self
+                    .charge
+                    .stage_room(&self.work, checkpoint, &mut new_rows, linked)
+                || !self
+                    .charge
+                    .stage_room(&self.work, checkpoint, &mut new_starts, linked)
                 || !self
                     .charge
                     .pool_room(&self.work, &mut self.runs, inside.len())
@@ -724,7 +773,9 @@ impl<'c, 'p> Relations<'c, 'p> {
             if n != 0
                 && (!self.work.entry(self.stored_entries + n - 1)
                     || !self.charge.rows(&self.work, n as u64 * SPAN_BYTES)
-                    || !self.charge.stage_room(&self.work, &mut added_ranges, n)
+                    || !self
+                        .charge
+                        .stage_room(&self.work, checkpoint, &mut added_ranges, n)
                     || !self.charge.pool_room(&self.work, &mut self.runs, n))
             {
                 return;
@@ -743,7 +794,9 @@ impl<'c, 'p> Relations<'c, 'p> {
                 if n != 0
                     && (!self.work.entry(self.stored_entries + n - 1)
                         || !self.charge.rows(&self.work, n as u64 * SPAN_BYTES)
-                        || !self.charge.stage_room(&self.work, &mut added_runs, n))
+                        || !self
+                            .charge
+                            .stage_room(&self.work, checkpoint, &mut added_runs, n))
                 {
                     return;
                 }
@@ -769,7 +822,7 @@ impl<'c, 'p> Relations<'c, 'p> {
         // each found through the decode cache and its chain, never a search.
         // Every chain step is charged, so a nop slide's long chains stay
         // within the relation-visit bound.
-        let mut additions = Vec::new();
+        let mut additions = checkpoint.heavy_list(Vec::new());
         let reserve = |work: &Work, stored: usize, staged: usize| {
             // Reserve both the staged pair and its eventual retained copy
             // before growing this temporary join output.
@@ -779,7 +832,7 @@ impl<'c, 'p> Relations<'c, 'p> {
                     .saturating_add(1),
             )
         };
-        for &(at, owner, len) in &new_rows {
+        for &(at, owner, len) in new_rows.iter() {
             if stride.tick() || !self.work.relation() {
                 return;
             }
@@ -796,14 +849,14 @@ impl<'c, 'p> Relations<'c, 'p> {
                     return;
                 }
                 if !reserve(&self.work, self.stored_entries, additions.len())
-                    || !self.charge.stage(&self.work, &mut additions)
+                    || !self.charge.stage(&self.work, checkpoint, &mut additions)
                 {
                     return;
                 }
                 additions.push((owner, inner, id as u32));
             }
         }
-        for &(bad, bad_id) in &new_starts {
+        for &(bad, bad_id) in new_starts.iter() {
             if stride.tick() || !self.work.relation() {
                 return;
             }
@@ -829,7 +882,7 @@ impl<'c, 'p> Relations<'c, 'p> {
                     if stride.tick()
                         || !work.relation()
                         || !reserve(work, stored, additions.len())
-                        || !charge.stage(work, &mut additions)
+                        || !charge.stage(work, checkpoint, &mut additions)
                     {
                         return false;
                     }
@@ -841,9 +894,10 @@ impl<'c, 'p> Relations<'c, 'p> {
                 }
             }
         }
-        additions.sort_unstable();
-        additions.dedup();
-        for (owner, bad, bad_id) in additions {
+        if !order_additions(&mut additions, checkpoint) {
+            return;
+        }
+        for &(owner, bad, bad_id) in additions.iter() {
             if stride.tick() || !self.work.relation() {
                 return;
             }
@@ -881,11 +935,20 @@ impl<'c, 'p> Relations<'c, 'p> {
                 self.back.entry(bad).or_default().insert(owner);
             }
         }
-        added_ranges.sort_unstable();
-        self.spans.add(&added_ranges);
-        if let Some(runs) = self.owner_runs.as_mut() {
-            added_runs.sort_unstable();
-            runs.add(&added_runs);
+        // Nothing reads it past here, and the span merges below are the
+        // sync's largest lists: they need not stand on top of it. It stays
+        // counted until the sync's end, as its room was.
+        drop(additions);
+        if !levels::sort_rows_under(&mut added_ranges, checkpoint)
+            || !self.spans.add(&added_ranges, checkpoint)
+        {
+            return;
+        }
+        if let Some(runs) = self.owner_runs.as_mut()
+            && levels::sort_rows_under(&mut added_runs, checkpoint)
+        {
+            // The sync's last work: a cancel here is answered by the next ask.
+            runs.add(&added_runs, checkpoint);
         }
     }
     /// X86-H9: after the non-call set changed at `changed`, recompute the
@@ -902,8 +965,9 @@ impl<'c, 'p> Relations<'c, 'p> {
         stride: &mut Stride<'_, '_>,
         added: &mut Vec<(u32, u32, u32)>,
     ) -> bool {
+        let checkpoint = self.checkpoint;
         if self.owner_runs.is_none() {
-            let mut rows = Vec::new();
+            let mut rows = checkpoint.heavy_list(Vec::new());
             let owners: Vec<u32> = self.owners.keys().copied().collect();
             for owner in owners {
                 let Some(body) = self.work.found(bodies.body(owner), Invariant::OwnerHasBody)
@@ -918,7 +982,7 @@ impl<'c, 'p> Relations<'c, 'p> {
                     || !self.work.relation()
                     || !self.work.entry(self.stored_entries + n - 1)
                     || !self.charge.rows(&self.work, n as u64 * SPAN_BYTES)
-                    || !self.charge.stage_room(&self.work, &mut rows, n)
+                    || !self.charge.stage_room(&self.work, checkpoint, &mut rows, n)
                 {
                     return false;
                 }
@@ -927,9 +991,10 @@ impl<'c, 'p> Relations<'c, 'p> {
                     self.stored_entries += 1;
                 }
             }
-            rows.sort_unstable();
             let mut runs = Spans::default();
-            runs.add(&rows);
+            if !levels::sort_rows_under(&mut rows, checkpoint) || !runs.add(&rows, checkpoint) {
+                return false;
+            }
             self.owner_runs = Some(runs);
         }
         let mut affected = BTreeSet::new();
@@ -972,7 +1037,7 @@ impl<'c, 'p> Relations<'c, 'p> {
                 .count();
             if !self
                 .charge
-                .scratch_room(&self.work, &mut spans, inside.len() + linked)
+                .scratch_room(&self.work, checkpoint, &mut spans, inside.len() + linked)
             {
                 return false;
             }
@@ -998,7 +1063,7 @@ impl<'c, 'p> Relations<'c, 'p> {
             if (n != 0
                 && (!self.work.entry(self.stored_entries + n - 1)
                     || !self.charge.rows(&self.work, n as u64 * SPAN_BYTES + mark)
-                    || !self.charge.stage_room(&self.work, added, n)))
+                    || !self.charge.stage_room(&self.work, checkpoint, added, n)))
                 || (n == 0 && !self.charge.rows(&self.work, mark))
                 || !self
                     .charge
@@ -1035,6 +1100,7 @@ impl<'c, 'p> Relations<'c, 'p> {
         body: &BodyRef<'_>,
         stride: &mut Stride<'_, '_>,
     ) -> Option<[Vec<(u32, u32)>; 3]> {
+        let checkpoint = self.checkpoint;
         // Reused scratch runs: no temporary allocation per owner, and
         // each grown only within the ceiling (C1c part 3).
         let [mut owned, mut strong, mut inside] = std::mem::take(&mut self.scratch);
@@ -1042,8 +1108,12 @@ impl<'c, 'p> Relations<'c, 'p> {
         strong.clear();
         inside.clear();
         let runs = body.owners.len();
-        if !self.charge.scratch_room(&self.work, &mut owned, runs)
-            || !self.charge.scratch_room(&self.work, &mut strong, runs)
+        if !self
+            .charge
+            .scratch_room(&self.work, checkpoint, &mut owned, runs)
+            || !self
+                .charge
+                .scratch_room(&self.work, checkpoint, &mut strong, runs)
         {
             return None;
         }
@@ -1061,10 +1131,12 @@ impl<'c, 'p> Relations<'c, 'p> {
         merge_in_place(&mut owned);
         merge_in_place(&mut strong);
         // The intersection has at most a run per run of either side.
-        if !self
-            .charge
-            .scratch_room(&self.work, &mut inside, owned.len() + strong.len())
-        {
+        if !self.charge.scratch_room(
+            &self.work,
+            checkpoint,
+            &mut inside,
+            owned.len() + strong.len(),
+        ) {
             return None;
         }
         let (mut a, mut b) = (0, 0);
@@ -1093,7 +1165,10 @@ impl<'c, 'p> Relations<'c, 'p> {
                     return None;
                 }
                 if body.entry(at, 0x20) {
-                    if !self.charge.scratch_room(&self.work, &mut inside, 1) {
+                    if !self
+                        .charge
+                        .scratch_room(&self.work, checkpoint, &mut inside, 1)
+                    {
                         return None;
                     }
                     inside.push((at, at.saturating_add(1)));
@@ -1112,7 +1187,10 @@ impl<'c, 'p> Relations<'c, 'p> {
                     return None;
                 }
                 if !run.weak || body.entry(at, 0x20) {
-                    if !self.charge.scratch_room(&self.work, &mut inside, 1) {
+                    if !self
+                        .charge
+                        .scratch_room(&self.work, checkpoint, &mut inside, 1)
+                    {
                         return None;
                     }
                     inside.push((at, at.saturating_add(1)));
@@ -1153,19 +1231,31 @@ impl<'c, 'p> Relations<'c, 'p> {
             },
         )
     }
-    /// Release the index; what it held is no longer counted. Nothing grows
-    /// after a release (the build is over, or cut), so the reaper may free
-    /// it while the term reads zero.
+    /// Release the index; what it held is no longer counted. A replay goes
+    /// on walking after this, so the count comes down only once the reaper
+    /// has freed it.
     pub(super) fn release(self) {
-        self.work.hold(Held::Relations, 0);
-        self.free_counted();
+        let (work, checkpoint) = (self.work.clone(), self.checkpoint);
+        let held = self.charge.total();
+        self.hand_over(held);
+        checkpoint.settle_frees();
+        work.hold(Held::Relations, 0);
+    }
+    /// What the index holds, as a test wants it: a block the reaper takes.
+    #[cfg(test)]
+    pub(super) fn hold_rows_for_test(&mut self, bytes: u64) {
+        assert!(self.charge.rows(&self.work, bytes));
     }
     /// Free the index's memory but leave what it held counted (X86-FINISH):
     /// the owner zeroes `Held::Relations` itself where the count used to
     /// end, so every count, peak and ceiling answer reads as before while
     /// the bytes are already gone.
-    pub(super) fn free_counted(mut self) {
-        self.checkpoint.release((
+    pub(super) fn free_counted(self) {
+        self.hand_over(0);
+    }
+    /// The index to the reaper, weighing `bytes`.
+    fn hand_over(mut self, bytes: u64) {
+        let parts = (
             self.owners,
             self.chains.take(),
             self.back,
@@ -1174,7 +1264,13 @@ impl<'c, 'p> Relations<'c, 'p> {
             self.active,
             self.non_calls,
             (self.owner_runs.take(), self.refreshed),
-        ));
+            (self.runs, self.starts, self.lens, self.scratch),
+        );
+        if bytes == 0 {
+            self.checkpoint.release(parts);
+        } else {
+            self.checkpoint.release_weighed(parts, bytes);
+        }
     }
     pub(super) fn entries(&self) -> usize {
         self.stored_entries
@@ -1183,6 +1279,11 @@ impl<'c, 'p> Relations<'c, 'p> {
     /// since X86-H9, a full rebuild before).
     pub(super) fn rebuilds(&self) -> usize {
         self.rebuilds
+    }
+    /// One relation visit of a query: asked through `queries`, then charged.
+    /// False on a cancel or a named local cut.
+    fn visit(&self) -> bool {
+        !self.queries.tick() && self.work.relation()
     }
     pub(super) fn cause(&self, owner: u32, target: u32) -> Option<Reason> {
         if !self.active.contains(&owner) {
@@ -1195,7 +1296,7 @@ impl<'c, 'p> Relations<'c, 'p> {
         );
         let i = starts.partition_point(|&at| at < target);
         for n in (0..i).rev() {
-            if !self.work.relation() {
+            if !self.visit() {
                 return None;
             }
             let at = starts[n];
@@ -1216,10 +1317,10 @@ impl<'c, 'p> Relations<'c, 'p> {
         // its search one more, as one chain step did.
         let starts = self.owners.get(&target).map(|t| self.starts.get(t.strong));
         for &bad in geometry.conflicts.keys() {
-            if !self.work.relation() {
+            if !self.visit() {
                 return None;
             }
-            if !self.work.relation() {
+            if !self.visit() {
                 return None;
             }
             if starts.is_some_and(|starts| starts.binary_search(&bad).is_ok()) {
@@ -1235,13 +1336,12 @@ impl<'c, 'p> Relations<'c, 'p> {
         within: &BTreeSet<u32>,
         result: &mut BTreeSet<u32>,
     ) {
-        let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
         for &id in geometry.conflicts.values() {
-            if stride.tick() || !self.work.relation() {
+            if !self.visit() {
                 return;
             }
             let complete = self.chains.owners(id as usize, |other| {
-                if stride.tick() || !self.work.relation() {
+                if !self.visit() {
                     return false;
                 }
                 // As the lab's conflict edges (and the range targets above),
@@ -1262,6 +1362,9 @@ impl Graph for Relations<'_, '_> {
     fn complete(&self) -> bool {
         !self.work.cut.get() && !self.checkpoint.was_cancelled()
     }
+    fn scc_scale(&self) -> u64 {
+        self.work.scale
+    }
     fn scratch(&self, bytes: u64) -> bool {
         self.work.hold(Held::Selection, bytes)
     }
@@ -1270,17 +1373,16 @@ impl Graph for Relations<'_, '_> {
     }
     fn keys(&self) -> Vec<u32> {
         let mut result = Vec::new();
-        let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
         for (&owner, geometry) in &self.owners {
             if !self.active.contains(&owner) {
                 continue;
             }
-            if stride.tick() || !self.work.relation() {
+            if !self.visit() {
                 break;
             }
             let mut any = false;
             for &(lo, hi) in self.runs.get(geometry.ranges) {
-                if stride.tick() || !self.work.relation() {
+                if !self.visit() {
                     return result;
                 }
                 if self.nodes.range(lo..hi).any(|&at| at != owner) {
@@ -1299,16 +1401,15 @@ impl Graph for Relations<'_, '_> {
     }
     fn targets_among(&self, owner: u32, within: &BTreeSet<u32>) -> Vec<u32> {
         let mut result = BTreeSet::new();
-        let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
         if self.active.contains(&owner)
             && let Some(geometry) = self.owners.get(&owner)
         {
             for &(lo, hi) in self.runs.get(geometry.ranges) {
-                if stride.tick() || !self.work.relation() {
+                if !self.visit() {
                     break;
                 }
                 for &at in within.range(lo..hi) {
-                    if stride.tick() || !self.work.relation() {
+                    if !self.visit() {
                         break;
                     }
                     if at != owner && self.nodes.contains(&at) {
@@ -1322,12 +1423,11 @@ impl Graph for Relations<'_, '_> {
     }
     fn incoming(&self, target: u32) -> Vec<u32> {
         let mut result = BTreeSet::new();
-        let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
         if !self.nodes.contains(&target) {
             return Vec::new();
         }
         self.spans.covering(target, |owner, hi| {
-            if stride.tick() || !self.work.relation() {
+            if !self.visit() {
                 return false;
             }
             // X86-H9: a refreshed owner's old spans stay in the levels; its
@@ -1347,12 +1447,12 @@ impl Graph for Relations<'_, '_> {
         });
         if let Some(geometry) = self.owners.get(&target) {
             for bad in self.starts.get(geometry.strong) {
-                if stride.tick() || !self.work.relation() {
+                if !self.visit() {
                     break;
                 }
                 if let Some(owners) = self.back.get(bad) {
                     for &owner in owners {
-                        if stride.tick() || !self.work.relation() {
+                        if !self.visit() {
                             break;
                         }
                         if owner != target && self.active.contains(&owner) {
@@ -1372,9 +1472,8 @@ impl Graph for Relations<'_, '_> {
             #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
             self.linear_calls.set(self.linear_calls.get() + 1);
             let mut out = Vec::new();
-            let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
             for &owner in live {
-                if stride.tick() || !self.work.relation() {
+                if !self.visit() {
                     break;
                 }
                 if owner != target && self.cause(owner, target).is_some() {
@@ -1395,14 +1494,13 @@ impl Graph for Relations<'_, '_> {
         let ids: Vec<_> = self.nodes.iter().copied().collect();
         // One cell per node already retained; never a declared file count.
         let mut delta = vec![0i64; ids.len() + 1];
-        let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
         for (&owner, geometry) in &self.owners {
             if !self.active.contains(&owner) {
                 continue;
             }
             let ranges = self.runs.get(geometry.ranges);
             for &(lo, hi) in ranges {
-                if stride.tick() || !self.work.relation() {
+                if !self.visit() {
                     return (BTreeMap::new(), 0);
                 }
                 let a = ids.partition_point(|&at| at < lo);
@@ -1419,7 +1517,7 @@ impl Graph for Relations<'_, '_> {
             let mut extras = BTreeSet::new();
             self.extra(owner, geometry, &self.nodes, &mut extras);
             for target in extras {
-                if stride.tick() || !self.work.relation() {
+                if !self.visit() {
                     return (BTreeMap::new(), 0);
                 }
                 if !data(ranges, target)
@@ -1434,7 +1532,7 @@ impl Graph for Relations<'_, '_> {
         let mut current = 0i64;
         let mut edges = 0;
         for (&at, &d) in ids.iter().zip(&delta) {
-            if stride.tick() {
+            if self.queries.tick() {
                 break;
             }
             current += d;
@@ -1442,7 +1540,7 @@ impl Graph for Relations<'_, '_> {
             edges += current as u64;
         }
         for &at in live {
-            if stride.tick() {
+            if self.queries.tick() {
                 break;
             }
             counts.entry(at).or_insert(0);
@@ -1673,7 +1771,9 @@ pub(super) fn select_counted<G: Graph>(
     }
     let mut demoted = BTreeMap::new();
     let mut cycles = 0;
-    let limit = (live.len() as u64 + edges + 1).saturating_mul(32);
+    let limit = (live.len() as u64 + edges + 1)
+        .saturating_mul(32)
+        .saturating_mul(graph.scc_scale());
     let mut work = limit;
     while !remaining.is_empty() {
         if stride.tick() {
@@ -1762,6 +1862,125 @@ pub(super) fn select_counted<G: Graph>(
         pending: remaining,
         scc_used: limit - work,
         scc_limit: limit,
+    }
+}
+
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+    use crate::cancel::CancelProbe;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Task X86-DUMP-BOUNDS fix round 5: the growth of a long staged list,
+    /// the stretch the scaled door measured, asks, and is charged as a plain
+    /// doubling is: both blocks while it runs, the new one after.
+    #[test]
+    fn the_charge_grows_a_long_list_under_asks() {
+        let asks = Arc::new(AtomicUsize::new(0));
+        let seen = asks.clone();
+        let probe: CancelProbe = Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let work = Work::new();
+        let mut charge = Charge::default();
+        let n = 1usize << 18;
+        let mut list: Vec<(u32, u32)> = Vec::with_capacity(n);
+        list.resize(n, (1, 2));
+        assert!(charge.stage_room(&work, &checkpoint, &mut list, 1));
+        assert_eq!(list.capacity(), 2 * n);
+        assert_eq!(charge.staged, heap_block(2 * n * 8) - heap_block(n * 8));
+        assert!(asks.load(Ordering::Relaxed) >= 16);
+    }
+
+    std::thread_local! {
+        static WORK: std::cell::RefCell<Option<Rc<Work>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Task X86-DUMP-BOUNDS fix round 6, review finding 1: a released index
+    /// stays counted while the reaper is behind it, because a replay goes on
+    /// walking after a release. The probe reads the count during the wait.
+    #[test]
+    fn a_released_index_stays_counted_while_the_reaper_is_behind() {
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::cancel::stall_reaper(go.clone());
+        let during = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (seen, release) = (during.clone(), go.clone());
+        let probe: CancelProbe = Arc::new(move || {
+            if crate::cancel::asked_by_a_wait() {
+                let held = WORK.with_borrow(|work| {
+                    work.as_ref().expect("set below").held[Held::Relations as usize].get()
+                });
+                seen.store(held, Ordering::Relaxed);
+                release.store(true, Ordering::Release);
+            }
+            false
+        });
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let work = Rc::new(Work::new());
+        WORK.set(Some(work.clone()));
+        let mut graph = Relations::empty(work.clone(), &checkpoint);
+        let held = 32 << 20;
+        graph.charge.rows = held;
+        assert!(work.hold(Held::Relations, held));
+        graph.release();
+        WORK.set(None);
+        assert_eq!(during.load(Ordering::Relaxed), held);
+        assert_eq!(work.held[Held::Relations as usize].get(), 0);
+    }
+
+    /// Fix round 7, review finding 1: a cancel seen in a growth's wait, the
+    /// reaper still holding the old block. The old block stays counted
+    /// beside the new one, and what comes next neither allocates nor moves
+    /// the count, a release included: the block it would release is not gone.
+    #[test]
+    fn a_cancel_in_a_growth_s_wait_ends_growth_and_the_count_stands() {
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::cancel::stall_reaper(go.clone());
+        let probe: CancelProbe = Arc::new(crate::cancel::asked_by_a_wait);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let work = Work::new();
+        work.watch(&checkpoint);
+        let held = || work.held[Held::Relations as usize].get();
+        let mut charge = Charge::default();
+        let n = 1usize << 18;
+        let mut list: Vec<(u32, u32)> = Vec::with_capacity(n);
+        list.resize(n, (1, 2));
+        charge.staged = heap_block(n * 8);
+        assert!(work.hold(Held::Relations, charge.total()));
+        assert!(!charge.stage_room(&work, &checkpoint, &mut list, 1));
+        assert!(checkpoint.was_cancelled());
+        assert_eq!(list.capacity(), 2 * n);
+        let both = heap_block(n * 8) + heap_block(2 * n * 8);
+        assert_eq!(held(), both, "the old block is still live");
+        let mut next: Vec<(u32, u32)> = Vec::with_capacity(n);
+        next.resize(n, (3, 4));
+        assert!(!charge.stage_room(&work, &checkpoint, &mut next, 1));
+        assert_eq!(next.capacity(), n, "a list grew after the cancel");
+        let mut pool = Pool::<u32>::default();
+        assert!(!charge.pool_room(&work, &mut pool, 1));
+        assert_eq!(pool.capacities().iter().sum::<usize>(), 0);
+        assert!(!work.hold(Held::Relations, 0));
+        assert_eq!(held(), both);
+        go.store(true, Ordering::Release);
+    }
+
+    /// Task X86-DUMP-BOUNDS fix round 6, review finding 4: the sync's dedup
+    /// answers a cancel on its own. The sorted list is short enough for the
+    /// sort to ask once, so a cancel from the second ask on reaches only the
+    /// dedup, past its stride; a plain `dedup` here finishes and goes red.
+    #[test]
+    fn the_dedup_of_a_sync_s_additions_asks_past_its_stride() {
+        let asks = Arc::new(AtomicUsize::new(0));
+        let seen = asks.clone();
+        let probe: CancelProbe = Arc::new(move || seen.fetch_add(1, Ordering::Relaxed) >= 1);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let n = 3 * crate::cancel::PER_ITEM;
+        let mut additions: Vec<levels::Span> = (0..n).map(|at| (1, at, at)).collect();
+        assert!(!order_additions(&mut additions, &checkpoint));
+        assert_eq!(asks.load(Ordering::Relaxed), 2);
     }
 }
 

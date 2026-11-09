@@ -904,8 +904,11 @@ baseline: 28b6c709e7c048886b385871f7d08f6d1872ca1e
 + winapi::ShimRefusalReason
 + winapi::UnsupportedInstructionKind
 
-version 30 additive 2026-10-27 (task X86-RECALL: x86 structural direct-call discovery, on by default, with FunctionMapOptions::without_x86_discovery as the way back to FACTS 29's map; its refusal reasons, its diagnostics PE0370-PE0376, its shared ceilings and its build accounting; unpublished)
-baseline: 28b6c709e7c048886b385871f7d08f6d1872ca1e
+version 30 breaking: 2026-11-03 (task PT-EXTENT-MEMORY) rdex::pointer_tables::FunctionExtent::Pdata.ranges is rdex::pointer_tables::ExtentRanges (immutable, shared by every site of a unit, with a sorted membership index), not Vec<(u64, u64)>: a function of R chained fragments with S dispatch sites held S x R ranges in its output; values, Debug and serde wire form unchanged; VectRE grep 2026-11-03 at 0532259044c306427bfd01e96973e8c12a3c66cd: no FunctionExtent, JumpSite or ExtentRanges in crates/; rdex::winapi::Frame gains establisher_read (task FRAME-FACTS-OUTSIDE, outside the facade; VectRE grep 2026-11-06 at 0532259044c306427bfd01e96973e8c12a3c66cd: no use of rdex::winapi, no struct literal of the type); dump_heap::HeapRefusalReason::UnknownLayout gains ntdll_size_of_image (HOST-26300 F1, joint breaking declaration under HANDOFF section5, same pending baseline move to real parent 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2; VectRE grep 2026-11-08 at 0532259044c306427bfd01e96973e8c12a3c66cd: no HeapRefusalReason or UnknownLayout use). Additive 2026-10-27 (task X86-RECALL: x86 structural direct-call discovery, on by default, with FunctionMapOptions::without_x86_discovery as the way back to FACTS 29's map; its refusal reasons, its diagnostics PE0370-PE0376, its shared ceilings and its build accounting; unpublished)
+baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
+# The extent a JumpTable site was held to is shared, not copied per site
+~ pointer_tables::TableShape
+~ pointer_tables::PtrTable
 + diagnostics::X86_DISCOVERY_NO_RELOCATIONS
 + diagnostics::X86_DISCOVERY_SUMMARY
 + diagnostics::X86_JUMP_TABLE_CEILING
@@ -919,3 +922,14 @@ baseline: 28b6c709e7c048886b385871f7d08f6d1872ca1e
 + limits::MAX_X86_JUMP_TABLE_ENTRIES
 + limits::MAX_X86_PROMOTION_ROUNDS
 + limits::MAX_X86_SCOPE_RECORDS
++ limits::MAX_X86_WORK_SCALE
+# DUMP-FOLDER-M64: additive load_with_diagnostics method and UnsupportedCapture variant on the already non_exhaustive DumpFolderRefusal; Memory64 pieces and refusal findings are FACTS 30 behaviour. No item-set change from M64.
+# Memory64 folders default to additive SnapshotKeyVersion::V3: V2 members plus final base/length/file-offset/permission/computed-file-digest placement. V1/V2 remain immutable; the version enum is already non_exhaustive.
+
+~ dump_heap::HeapRefusalReason
+# HOST-26300 F1 behavior: exact ntdll TimeDateStamp+SizeOfImage+width; unknown identities refuse.
+# HOST-26300 joint breaking declaration under HANDOFF section5: UnknownLayout gains ntdll_size_of_image; hidden walk_regions requires timestamp. The existing hash-changing baseline move is shared with Frame.establisher_read; commit validation awaits controller integration.
++ pe_imports_rebuild::ImportRebuildContext
++ pe_imports_rebuild::ShimRedirect
++ pe_imports_rebuild::rebuild_imports_from_memory_with_context_typed
++ peb::LDR_FLAG_SHIM_DLL

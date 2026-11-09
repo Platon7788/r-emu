@@ -335,10 +335,11 @@ pub use pe_exports::{
 };
 pub use pe_imports::{iat_range, iat_range_from_memory};
 pub use pe_imports_rebuild::{
-    ExportsOf, ImportDirectoryBuilder, PeImportsRebuildError, RebuiltImportDirectory,
-    RebuiltImports, UnresolvedSlot, find_iat_candidates, find_iat_candidates_typed,
-    rebuild_delay_imports_from_memory, rebuild_delay_imports_from_memory_typed,
-    rebuild_imports_from_memory, rebuild_imports_from_memory_typed,
+    ExportsOf, ImportDirectoryBuilder, ImportRebuildContext, PeImportsRebuildError,
+    RebuiltImportDirectory, RebuiltImports, ShimRedirect, UnresolvedSlot, find_iat_candidates,
+    find_iat_candidates_typed, rebuild_delay_imports_from_memory,
+    rebuild_delay_imports_from_memory_typed, rebuild_imports_from_memory,
+    rebuild_imports_from_memory_typed, rebuild_imports_from_memory_with_context_typed,
     rebuild_imports_from_memory_with_diagnostics,
 };
 pub use peb::{api_set_map_offset, api_set_map_pointer};
@@ -364,8 +365,8 @@ pub use minidump_streams::{
 };
 pub use pe_image::ImageSource;
 pub use peb::{
-    LDR_FLAG_PROCESS_ATTACH_CALLED, LdrEntry, LdrList, ldr_pointer, peb_image_base_address,
-    walk_ldr_list,
+    LDR_FLAG_PROCESS_ATTACH_CALLED, LDR_FLAG_SHIM_DLL, LdrEntry, LdrList, ldr_pointer,
+    peb_image_base_address, walk_ldr_list,
 };
 // Wave 6 task 6b: pointer tables.
 pub use pointer_tables::{

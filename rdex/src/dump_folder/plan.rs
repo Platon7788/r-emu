@@ -36,6 +36,8 @@ pub(crate) struct Plan {
     pub(crate) declared_peb: (Option<u64>, Option<u64>),
     /// The `V2` key's members: every file that holds a byte of the pieces.
     pub(crate) key_v2: Vec<KeyFile>,
+    /// Final placement for the offset-aware Memory64 key (V3).
+    pub(crate) key_layout: Vec<Piece>,
 }
 
 /// What a builder hands back.
@@ -54,6 +56,9 @@ pub(crate) struct Loader<'a, 'p> {
     pub(crate) findings: Findings,
     pub(crate) bitness: u32,
     pub(crate) bytes_read: u64,
+    /// An ordinary source resolved to a nonempty file, even if later rules
+    /// exclude all its bytes. Such a refusal must not claim an empty folder.
+    pub(crate) had_bytes: bool,
     pub(crate) checkpoint: &'a Checkpoint<'p>,
 }
 
@@ -85,6 +90,7 @@ impl<'a, 'p> Loader<'a, 'p> {
             findings: Findings::default(),
             bitness,
             bytes_read: 0,
+            had_bytes: false,
             checkpoint,
         }
     }
@@ -100,7 +106,10 @@ impl<'a, 'p> Loader<'a, 'p> {
                 );
                 None
             }
-            Ok(resolved) => Some(resolved),
+            Ok(resolved) => {
+                self.had_bytes = true;
+                Some(resolved)
+            }
             Err(why) => {
                 self.findings.degraded(
                     DUMP_FOLDER_FILE_UNUSABLE,
@@ -126,13 +135,26 @@ impl<'a, 'p> Loader<'a, 'p> {
     /// section table needs more. The bytes, and the parsed headers when they
     /// are a PE's.
     pub(crate) fn head(&mut self, path: &Path) -> Option<(Vec<u8>, Option<Headers>)> {
-        let mut bytes = self.read_range(path, 0, HEAD_PAGE)?;
+        self.head_at(path, 0, u64::MAX)
+    }
+
+    /// The same bounded header read inside one captured container piece.
+    pub(crate) fn head_at(
+        &mut self,
+        path: &Path,
+        offset: u64,
+        available: u64,
+    ) -> Option<(Vec<u8>, Option<Headers>)> {
+        let mut bytes = self.read_range(path, offset, available.min(HEAD_PAGE as u64) as usize)?;
         if let Some(needed) = Headers::needed(&bytes)
             && needed > bytes.len()
             && bytes.len() == HEAD_PAGE
         {
-            let more = needed.min(HEAD_MAX) - HEAD_PAGE;
-            if let Some(rest) = self.read_range(path, HEAD_PAGE as u64, more) {
+            let more = needed
+                .min(HEAD_MAX)
+                .min(available.min(HEAD_MAX as u64) as usize)
+                - HEAD_PAGE;
+            if let Some(rest) = self.read_range(path, offset + HEAD_PAGE as u64, more) {
                 bytes.extend_from_slice(&rest);
             }
         }

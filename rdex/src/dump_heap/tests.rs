@@ -76,6 +76,26 @@ fn layout_of(width: HeapWidth) -> &'static NtLayout {
     }
 }
 
+/// Map a captured PE prefix carrying a fixture's measured identity.
+pub(super) fn map_ntdll_identity(memory: &mut Synthetic, base: u64, width: HeapWidth) {
+    memory.map(base, vec![0; 0x200]);
+    memory.write(base, b"MZ");
+    memory.write(base + 0x3c, &0x80u32.to_le_bytes());
+    memory.write(base + 0x80, b"PE\0\0");
+    let (machine, stamp) = match width {
+        HeapWidth::Bits32 => (0x14cu16, 0x0197_3ebfu32),
+        HeapWidth::Bits64 => (0x8664u16, 0x5ffc_11ebu32),
+    };
+    memory.write(base + 0x84, &machine.to_le_bytes());
+    memory.write(base + 0x88, &stamp.to_le_bytes());
+}
+fn measured_identity(width: HeapWidth) -> (u32, u64) {
+    match width {
+        HeapWidth::Bits32 => (0x0197_3ebf, 0x1bf000),
+        HeapWidth::Bits64 => (0x5ffc_11eb, 0x267000),
+    }
+}
+
 fn put_ptr(memory: &mut Synthetic, layout: &NtLayout, at: u64, value: u64) {
     if layout.ptr == 8 {
         memory.write(at, &value.to_le_bytes());
@@ -295,6 +315,12 @@ fn lay_out_at(model: &Model, place: Addresses) -> Laid {
     memory.write(ntdll + 0x80, b"PE\0\0");
     let machine: u16 = if layout.ptr == 8 { 0x8664 } else { 0x014c };
     memory.write(ntdll + 0x84, &machine.to_le_bytes());
+    let stamp: u32 = if layout.ptr == 8 {
+        0x5ffc_11eb
+    } else {
+        0x0197_3ebf
+    };
+    memory.write(ntdll + 0x88, &stamp.to_le_bytes());
     memory.write(ntdll + 0x86, &1u16.to_le_bytes());
     let optional: u16 = if layout.ptr == 8 { 0xf0 } else { 0xe0 };
     memory.write(ntdll + 0x94, &optional.to_le_bytes());
@@ -316,7 +342,7 @@ fn lay_out_at(model: &Model, place: Addresses) -> Laid {
         modules: vec![(
             "C:\\Windows\\System32\\ntdll.dll".to_string(),
             ntdll,
-            0x3000,
+            if layout.ptr == 8 { 0x267000 } else { 0x1bf000 },
         )],
         expected,
         base,
@@ -705,9 +731,15 @@ fn the_heap_seeds_of_the_streams_fuzz_target_walk_to_their_models() {
         let modules = [(
             "C:\\Windows\\System32\\ntdll.dll".to_string(),
             place.ntdll,
-            0x3000,
+            measured_identity(width).1,
         )];
-        let heaps = super::walk_regions(&regions, Some(place.teb), &modules, super::HOST_NTDLL);
+        let heaps = super::walk_regions(
+            &regions,
+            Some(place.teb),
+            &modules,
+            super::HOST_NTDLL,
+            measured_identity(width).0,
+        );
         assert_eq!(reported(&heaps, laid.base), laid.expected, "{name}");
         let _ = uncommitted;
     }
@@ -920,6 +952,7 @@ pub(super) fn every_reason() -> Vec<HeapRefusalReason> {
             minor: 0,
             build: 22621,
             ntdll_timestamp: Some(0x1234_5678),
+            ntdll_size_of_image: None,
         },
         AmbiguousLayout,
         HeadInvalid,
@@ -2057,8 +2090,9 @@ fn the_heap_ceiling_is_inclusive_and_set_by_the_options() {
     let cap = 8usize;
     let limits = HeapWalkLimits::new().with_max_heaps(cap);
     let region = |i: u64| nt_heap_region(HeapWidth::Bits64, 0x0000_0600_0000_0000 + i * 0x10_0000);
-    let ntdll = [("ntdll.dll".to_string(), 0x0000_7ff0_0000_0000u64, 0x1000u64)];
+    let ntdll = [("ntdll.dll".to_string(), NTDLL64, 0x267000)];
     let mut memory = Synthetic::default();
+    map_ntdll_identity(&mut memory, NTDLL64, HeapWidth::Bits64);
     for i in 0..cap as u64 {
         let (base, bytes) = region(i);
         memory.map(base, bytes);
@@ -2684,6 +2718,7 @@ mod facade {
                 minor: 0,
                 build: 22621,
                 ntdll_timestamp: Some(0x1234_5678),
+                ntdll_size_of_image: Some(measured_identity(width).1 as u32),
             };
             let heap = heap_of(&other, laid.base);
             assert_eq!(heap.kind, HeapKind::Unknown);
@@ -2705,7 +2740,7 @@ mod facade {
             let six_two = walk_as(&laid, Some([6, 2, 26100, 7920]), None);
             assert_eq!(reported(&six_two, laid.base), laid.expected);
             // No version: the measured timestamps, and no other.
-            let by_stamp = walk_as(&laid, None, Some(0x5FFC_11EB));
+            let by_stamp = walk_as(&laid, None, Some(measured_identity(width).0));
             assert_eq!(reported(&by_stamp, laid.base), laid.expected);
             let unknown_stamp = walk_as(&laid, None, Some(0x0BAD_0BAD));
             assert_eq!(
@@ -2715,12 +2750,13 @@ mod facade {
                     minor: 0,
                     build: 0,
                     ntdll_timestamp: Some(0x0BAD_0BAD),
+                    ntdll_size_of_image: Some(measured_identity(width).1 as u32),
                 }
             );
         }
         // Every accepted build has its measured timestamps.
         for accepted in super::super::layout::ACCEPTED {
-            assert!(!accepted.timestamps.is_empty());
+            assert!(accepted.timestamp != 0 && accepted.size_of_image != 0);
         }
     }
 
@@ -2831,7 +2867,7 @@ mod facade {
         let optional = 0xe0u64;
         let section = NTDLL32 + 0x98 + optional;
         large.memory.write(section + 8, &0x10_1000u32.to_le_bytes());
-        large.modules[0].2 = 0x10_3000;
+        // Captured section prefix may grow; listed binary identity stays fixed.
         let (many, cancelled) = polls(&large, usize::MAX);
         assert!(!cancelled);
         assert!(many > few + 50, "{few} polls, then {many}");
@@ -3013,9 +3049,9 @@ mod facade {
         let record = |base: u64| ModuleRecord {
             path: "C:\\Windows\\System32\\ntdll.dll".to_string(),
             base,
-            size: 0x3000,
+            size: 0x1bf000,
             version: Some([10, 0, 26100, 7920]),
-            timestamp: None,
+            timestamp: Some(0x0197_3ebf),
         };
         let never = Checkpoint::never();
         let walk = |modules: &[ModuleRecord]| {
@@ -3030,26 +3066,29 @@ mod facade {
         assert!(found(&walk(&[record(arm64), record(0x6600_0000)])));
     }
 
-    /// A revision of build 26100 other than the measured one is walked with
-    /// the tables and named in a note (`PE0167`); the measured one is not.
+    /// Unknown identities refuse even inside a measured build; version text
+    /// cannot turn a different binary into a measured layout.
     #[test]
-    fn an_unmeasured_revision_is_noted() {
+    fn an_unmeasured_identity_is_refused_without_a_revision_note() {
         for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
             let laid = lay_out(&plain(width));
             let later = walk_as(&laid, Some([10, 0, 26100, 8037]), Some(0x1111_2222));
-            assert_eq!(reported(&later, laid.base), laid.expected);
-            let notes = later.notes.by_code("PE0167");
-            assert_eq!(notes.len(), 1, "{width:?}: {:?}", later.notes);
-            assert_eq!(notes[0].severity, crate::diagnostics::Severity::Note);
-            assert!(
-                notes[0].message.contains("26100.8037"),
-                "{}",
-                notes[0].message
+            assert!(reported(&later, laid.base).is_empty());
+            assert!(matches!(
+                heap_of(&later, laid.base).refusals[0].reason,
+                HeapRefusalReason::UnknownLayout {
+                    ntdll_timestamp: Some(0x1111_2222),
+                    ..
+                }
+            ));
+            assert!(later.notes.is_empty());
+            let measured = walk_as(
+                &laid,
+                Some([10, 0, 26100, 8037]),
+                Some(measured_identity(width).0),
             );
-            let measured = walk_as(&laid, Some([10, 0, 26100, 7920]), None);
-            assert!(measured.notes.is_empty(), "{:?}", measured.notes);
-            // Judged by timestamp alone: a measured file, no note.
-            assert!(walk_as(&laid, None, Some(0x5FFC_11EB)).notes.is_empty());
+            assert_eq!(reported(&measured, laid.base), laid.expected);
+            assert!(measured.notes.is_empty());
         }
     }
 
@@ -3059,8 +3098,13 @@ mod facade {
     #[test]
     fn the_heap_ceiling_cuts_after_the_worlds_are_ordered_and_names_each_world() {
         use super::super::{HeapLimit, walk_bytes_with_limits};
-        let ntdll = [("ntdll.dll".to_string(), 0x0000_7ff0_0000_0000u64, 0x1000u64)];
+        let ntdll = [
+            ("ntdll.dll".to_string(), NTDLL32, 0x1bf000),
+            ("ntdll.dll".to_string(), NTDLL64, 0x267000),
+        ];
         let mut memory = Synthetic::default();
+        map_ntdll_identity(&mut memory, NTDLL32, HeapWidth::Bits32);
+        map_ntdll_identity(&mut memory, NTDLL64, HeapWidth::Bits64);
         // 64-bit heaps at lower addresses than the 32-bit ones, so the scan
         // meets them first.
         for i in 0..3u64 {
@@ -3111,6 +3155,7 @@ mod facade {
             minor: 0,
             build,
             ntdll_timestamp,
+            ntdll_size_of_image: None,
         };
         let versioned = unknown(10, 22621, None).to_string();
         assert!(versioned.contains("10.0.22621"), "{versioned}");
@@ -3131,12 +3176,10 @@ mod facade {
         );
     }
 
-    /// Each world is judged by its own `ntdll` (by the machine its header
-    /// says), and a world whose `ntdll` the dump does not list takes the
-    /// other world's — not just any module named `ntdll.dll`. The scan of a
-    /// width runs only when that width's build is accepted.
+    /// Each world needs its own exact identity; a missing world never
+    /// borrows the other world's binary.
     #[test]
-    fn each_world_is_judged_by_its_own_ntdll_or_the_other_world_s() {
+    fn each_world_is_judged_only_by_its_own_ntdll_identity() {
         use super::super::ModuleRecord;
         let laid = lay_out(&plain(HeapWidth::Bits32));
         let mut memory = laid.memory.clone();
@@ -3150,9 +3193,15 @@ mod facade {
         let record = |base: u64, build: u16| ModuleRecord {
             path: "C:\\Windows\\System32\\ntdll.dll".to_string(),
             base,
-            size: 0x3000,
+            size: if base == NTDLL32 { 0x1bf000 } else { 0x267000 },
             version: Some([10, 0, build, 1]),
-            timestamp: None,
+            timestamp: Some(if build != 26100 {
+                0x1234_5678
+            } else if base == NTDLL32 {
+                0x0197_3ebf
+            } else {
+                0x5ffc_11eb
+            }),
         };
         let walk = |modules: &[ModuleRecord]| {
             let never = Checkpoint::never();
@@ -3167,9 +3216,9 @@ mod facade {
         let other_build = walk(&[record(x64, 26100), record(NTDLL32, 22621)]);
         assert!(!found(&other_build));
         // No x86 ntdll listed (one unmapped, so no machine; one x64): the
-        // 32-bit world takes the x64 one's build, not the first listed.
+        // 32-bit world refuses: neither record proves its identity.
         let fallback = walk(&[record(0x6600_0000, 22621), record(x64, 26100)]);
-        assert!(found(&fallback), "{:?}", fallback.refusals);
+        assert!(!found(&fallback), "{:?}", fallback.refusals);
     }
 
     /// `DumpHeaps` is shared between threads (VectRE condition): pinned
@@ -3198,5 +3247,131 @@ mod facade {
         for (_, block) in heaps.blocks() {
             assert!(matches!(back.place_at(block.address), HeapPlace::Block(_, b) if b == block));
         }
+    }
+}
+
+/// The listed binary's identity, not its fixed version alone, chooses a table.
+mod identity_contract {
+    #[test]
+    fn identity_contract_existing_family_discriminants_stay_stable() {
+        use super::super::LayoutFamily;
+        assert_eq!(LayoutFamily::Nt26100 as u8, 0);
+        assert_eq!(LayoutFamily::Segment26100 as u8, 1);
+        assert_eq!(LayoutFamily::Nt26100Expanded as u8, 2);
+    }
+
+    use super::super::{HeapWalkLimits, ModuleRecord};
+    use super::*;
+    use crate::cancel::Checkpoint;
+
+    fn walk_identity(
+        laid: &Laid,
+        version: Option<[u16; 4]>,
+        timestamp: Option<u32>,
+        size: u64,
+    ) -> DumpHeaps {
+        let modules: Vec<ModuleRecord> = laid
+            .modules
+            .iter()
+            .map(|(path, base, _)| ModuleRecord {
+                path: path.clone(),
+                base: *base,
+                size,
+                version,
+                timestamp,
+            })
+            .collect();
+        super::super::discover::walk_all(
+            &laid.memory,
+            &[laid.teb],
+            &modules,
+            &HeapWalkLimits::new(),
+            &Checkpoint::never(),
+        )
+        .expect("no cancellation")
+    }
+
+    fn original(width: HeapWidth) -> (u32, u64) {
+        match width {
+            HeapWidth::Bits32 => (0x0197_3ebf, 0x1bf000),
+            HeapWidth::Bits64 => (0x5ffc_11eb, 0x267000),
+        }
+    }
+
+    #[test]
+    fn identity_contract_same_build_unknown_stamp_never_walks() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let laid = lay_out(&plain(width));
+            let (_, size) = original(width);
+            let out = walk_identity(&laid, Some([10, 0, 26100, 7920]), Some(0x1234_5678), size);
+            assert!(
+                reported(&out, laid.base).is_empty(),
+                "an unknown binary was walked"
+            );
+            assert!(out.heaps.iter().any(|h| {
+                h.refusals
+                    .iter()
+                    .any(|r| matches!(r.reason, HeapRefusalReason::UnknownLayout { .. }))
+            }));
+        }
+    }
+
+    #[test]
+    fn identity_contract_known_stamp_wrong_size_never_walks() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let laid = lay_out(&plain(width));
+            let (stamp, size) = original(width);
+            let out = walk_identity(&laid, None, Some(stamp), size + 0x1000);
+            assert!(
+                reported(&out, laid.base).is_empty(),
+                "timestamp alone admitted a different image size"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_contract_known_binary_does_not_depend_on_version_text() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let laid = lay_out(&plain(width));
+            let (stamp, size) = original(width);
+            let out = walk_identity(&laid, Some([6, 2, 26100, 65535]), Some(stamp), size);
+            assert_eq!(reported(&out, laid.base), laid.expected);
+            assert!(
+                out.notes.is_empty(),
+                "a known binary was treated as an unmeasured layout"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_contract_live_binary_selects_expanded_table() {
+        for (width, stamp, size) in [
+            (HeapWidth::Bits32, 0xd194_7208, 0x1c4000),
+            (HeapWidth::Bits64, 0x6715_6ed3, 0x26c000),
+        ] {
+            let laid = lay_out(&plain(width));
+            let out = walk_identity(&laid, Some([10, 0, 26100, 9818]), Some(stamp), size);
+            let heap = out.heaps.iter().find(|h| h.base == laid.base).unwrap();
+            assert_eq!(
+                heap.layout.map(|l| l.name()),
+                Some("nt-10.0.26100-expanded")
+            );
+            assert_eq!(reported(&out, laid.base), laid.expected);
+        }
+    }
+
+    #[test]
+    fn identity_contract_other_width_cannot_supply_its_neighbor() {
+        let laid = lay_out(&plain(HeapWidth::Bits32));
+        let out = walk_identity(
+            &laid,
+            Some([10, 0, 26100, 7920]),
+            Some(0x5ffc_11eb),
+            0x267000,
+        );
+        assert!(
+            reported(&out, laid.base).is_empty(),
+            "x64 identity admitted x86 table"
+        );
     }
 }

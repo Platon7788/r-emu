@@ -929,7 +929,7 @@ struct Inner {
     key_inputs: Option<KeyInputs>,
     /// Each version's key once computed (`V1`, `V2`); a cancelled or
     /// failed computation caches nothing.
-    keys: [OnceLock<SnapshotKey>; 2],
+    keys: [OnceLock<SnapshotKey>; 3],
     /// Each member file's digest once read, shared by the versions.
     digests: key::DigestCache,
 }
@@ -1140,7 +1140,7 @@ impl ProcessSnapshot {
                 },
                 passport: None,
                 key_inputs: None,
-                keys: [OnceLock::new(), OnceLock::new()],
+                keys: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
                 digests: Default::default(),
             }),
         })
@@ -1437,7 +1437,7 @@ impl ProcessSnapshot {
                 worlds: worlds.unwrap_or(ProcessWorlds::Native),
                 passport,
                 key_inputs,
-                keys: [OnceLock::new(), OnceLock::new()],
+                keys: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
                 digests: Default::default(),
             }),
         })
@@ -1471,11 +1471,21 @@ impl ProcessSnapshot {
         self.inner.worlds
     }
 
-    /// The snapshot's key ([`key_with`](Self::key_with)`(V2, ..)`): `None`
+    /// The snapshot's key (V3 for Memory64 folders, otherwise V2): `None`
     /// for the minidump and pieces producers, whose identity is their
     /// file's hash or has no file-level key.
     pub fn key(&self, options: &ReadOptions) -> Result<Option<SnapshotKey>, KeyRefusal> {
-        self.key_with(SnapshotKeyVersion::V2, options)
+        let version = if self
+            .inner
+            .key_inputs
+            .as_ref()
+            .is_some_and(|inputs| !inputs.layout.is_empty())
+        {
+            SnapshotKeyVersion::V3
+        } else {
+            SnapshotKeyVersion::V2
+        };
+        self.key_with(version, options)
     }
 
     /// The snapshot's key of `version` (task ARCH-AUDIT-2a2, VectRE's A4):
@@ -1492,7 +1502,8 @@ impl ProcessSnapshot {
         };
         let slot = match version {
             SnapshotKeyVersion::V1 => &self.inner.keys[0],
-            _ => &self.inner.keys[1],
+            SnapshotKeyVersion::V2 => &self.inner.keys[1],
+            SnapshotKeyVersion::V3 => &self.inner.keys[2],
         };
         if let Some(key) = slot.get() {
             return Ok(Some(key.clone()));
@@ -1509,7 +1520,13 @@ impl ProcessSnapshot {
             }
             _ => &inputs.v2,
         };
-        let key = match key::compute(version, files, &self.inner.digests, &checkpoint) {
+        let key = match key::compute(
+            version,
+            files,
+            &inputs.layout,
+            &self.inner.digests,
+            &checkpoint,
+        ) {
             Ok(key) => key,
             Err(refusal) => {
                 // A cancelled or failed key keeps nothing, not even the

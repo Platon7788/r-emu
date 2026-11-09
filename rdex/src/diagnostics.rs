@@ -93,7 +93,7 @@
 //! | `PE0068` | `pdata-entries-overlap` | Degraded | a `RUNTIME_FUNCTION` that begins inside an earlier entry (the PE format has the entries disjoint), found by the pointer-table scan, which says which case applies. A **nested** entry (it ends inside the earlier one too) is decoded once, in the unit its "nested in, fragment of" path resolves to — the function that contains it, whose code past the nested end stays the outer function's, or one member of a cycle the path closes — with the chains on the path folded into that unit, and a unit whose ranges overlap is decoded as their union. So a byte is decoded once per distinct unit whose ranges cover it: a nested entry that is a **fragment** whose chain resolves to a unit other than its container's is decoded again in its chain's unit, once per such distinct unit, and the image decode budget (`MAX_DECODE_BYTES_PER_IMAGE_BYTE` × `SizeOfImage`, `PE0063`) holds those repeats. On a **partial** overlap (it ends past the earlier one) the earlier entry is clipped to its begin, `RtlLookupFunctionEntry`'s rule and `FunctionMap::function_containing`'s: a jump table of that function carries the clipped extent, while `function_map` keeps the table's. The entry is named with both ranges and its bytes, and the table is read with every other entry as it is (task R13, VectRE R13) |
 //! | `PE0070` | `disk-image-not-found` | Degraded | `MinidumpLoader::module_image_from_disk` found no file for a dump module — not at the recorded path, not in a caller's store or `_NT_SYMBOL_PATH`'s local stores under `<name>/<TimeDateStamp><SizeOfImage>/<name>` — whose identity is the dump's; the entry names every place looked and why each was passed over, and the answer is `Ok(None)` (wave 6 task 8, item 19) |
 //! | `PE0071` | `disk-image-identity-mismatch` | Note | a file that exists where a dump module's image was looked for, but whose `TimeDateStamp`, `SizeOfImage` or `RSDS` GUID/age is not the one the dump recorded — a different build on disk than in the process; passed over by name, never mapped in the module's place (wave 6 task 8, item 19) |
-//! | `PE0072` | `call-stack-stopped` | Degraded | a call-stack walk ended before the stack did: a frame `virtual_unwind` refused, a pc in no module and no dynamic function table, a `.pdata` that could not be read, a return-address slot the dump did not capture, a stack pointer that did not move up or left the thread's stack, or `MAX_CALL_STACK_FRAMES`; the last `Frame` carries the same `WalkStop` (wave 6 task 8, item 21) |
+//! | `PE0072` | `call-stack-stopped` | Degraded | a call-stack walk ended before the stack did: a frame `virtual_unwind` refused, a pc in no module and no dynamic function table, a `.pdata` that could not be read, a return-address slot the dump did not capture, a stack pointer that did not move up or left the thread's stack, a frame past the first whose unwind reads a volatile register, or `MAX_CALL_STACK_FRAMES`; the last `Frame` carries the same `WalkStop` (wave 6 task 8, item 21) |
 //! | `PE0073` | `hidden-module` | Note | evidence that an image is in the process without being in the list a tool reads: in `PEB.Ldr` and not the dump's module list, the other way round, unlinked from one of the three `Ldr` lists, a page-aligned `MZ`/`PE` header in an executable allocation no module covers, or a `MEM_IMAGE` region no module covers — evidence, not a verdict (wave 6 task 8, item 20) |
 //! | `PE0074` | `ldr-list-unreadable` | Degraded | the dump does not hold `PEB.Ldr` and its entries (a dump written without the process's private memory), or a list is a loop, a forgery past `MAX_LDR_ENTRIES`, or names a string it cannot read: the three `Ldr` evidences were not checked and the entry says why; `hidden_modules` refuses, `hidden_modules_with_diagnostics` continues with the other two (wave 6 task 8, item 20) |
 //! | `PE0075` | `memory-info-absent` | Degraded | the dump has no `MemoryInfoListStream` (written without `MiniDumpWithFullMemoryInfo`), so no page's protection, state or allocation is known: the header sweep and the `MEM_IMAGE` evidence of a hidden-module check were not run and the entry says so, rather than treating every page as executable (fix round 1, I3) |
@@ -124,9 +124,10 @@
 //! | `PE0373` | `x86-jump-table-ceiling` | Degraded | a resolved x86 jump table exceeded MAX_X86_JUMP_TABLE_ENTRIES |
 //! | `PE0374` | `x86-promotion-demoted` | Note | support, containment and re-check demotions, mutual containment cycles and residue |
 //! | `PE0375` | `x86-promotion-rounds-ceiling` | Degraded | MAX_X86_PROMOTION_ROUNDS reached without a convergence witness |
+//! | `PE0377` | `x86-dispatch-label-starts` | Degraded | accepted sole relocated-pointer starts after a saturated or refused dispatch may be case labels |
 //! | `PE0376` | `x86-discovery-no-relocations` | Degraded | no usable HIGHLOW directory; discovered x86 entries remain candidates |
 //! | `PE0114` | `function-discovery-summary` | Note | what function discovery added to the map: `call rel32` targets found by the walk of `.pdata`'s extents, code pointers found through base relocations, the pointers each structural rule rejected (wave 6 task 11b) |
-//! | `PE0115` | `function-discovery-ceiling` | Degraded | a function-discovery ceiling was reached: a walked range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's `MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE` spent (the walks after it not made), or `MAX_FUNCTION_CANDIDATES` candidates held (wave 6 task 11b) |
+//! | `PE0115` | `function-discovery-ceiling` | Degraded | a function-discovery ceiling was reached: a walked range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's `MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE` spent (the walks after it not made, or on x86 the work unfinished), or `MAX_FUNCTION_CANDIDATES` candidates held (wave 6 task 11b); on x86 also a local work cut, the SCC allowance, or an EH4 table at `MAX_X86_SCOPE_RECORDS` |
 //! | `PE0116` | `pdata-begin-in-filler` | Note | a primary `RUNTIME_FUNCTION` whose `BeginAddress` is inside the `int3` filler between functions: the run of `int3` there ends on a 16-byte boundary more aligned than `BeginAddress`, so it is alignment filler: the start is the first byte after it, the extent stays the one the table holds, and the entry is named with both addresses — or, when the entry is filler (`int3`, and any `nop`s) end to end, with the fact that it holds no instruction, and so belongs to no function here although the host's `RtlLookupFunctionEntry` still answers it; or a table naming a moved entry's own `BeginAddress`, joined to that function with any name it gives, and the name the function then has (wave 6 task PAD) |
 //! | `PE0120` | `import-descriptor-unnamed` | Degraded | an import descriptor with no lookup table (`OriginalFirstThunk == 0`) in an image read back out of memory: the loader overwrote its `FirstThunk`, the only table its names were in, so its slots are not listed; the entry names the library and the slot range `rebuild_imports_from_memory` resolves by address (`pe_imports::read_pe_imports_with_diagnostics`, and the function map and type recovery, which read imports through it; task R2 fix round 1) |
 //! | `PE0121` | `import-chain-ended` | Degraded | an import descriptor that is not the all-zero terminator but has `Name == 0` or `FirstThunk == 0` (or both): the Windows loader ends the import chain there — it binds the descriptors before it and neither binds nor loads the library of any after it (measured on PE32+ and PE32 images, ntdll 10.0.26200, `rdex/tests/import_terminator_host_oracle.rs`) — so `pe_imports` ends the list there too, and the entry names the descriptor; it and any after it are declared and not listed ([`ImportNote::ChainEnded`](crate::pe_imports::ImportNote::ChainEnded); task R38.2 — until then the whole directory was refused) |
@@ -394,7 +395,7 @@ pub enum Severity {
     /// The reader took a leniency the loader takes, or found something worth
     /// naming; the result is complete.
     Note,
-    /// The result is missing something the file declared, and this says which.
+    /// Completeness or reliability is not established; the message says why.
     Degraded,
     /// The reader produced no result.
     Refused,
@@ -896,6 +897,8 @@ pub const X86_PROMOTION_DEMOTED: &str = "PE0374";
 pub const X86_PROMOTION_ROUNDS_CEILING: &str = "PE0375";
 /// `PE0376`.
 pub const X86_DISCOVERY_NO_RELOCATIONS: &str = "PE0376";
+/// `PE0377`: accepted relocated starts may be dispatch case labels.
+pub const X86_DISPATCH_LABEL_STARTS: &str = "PE0377";
 /// `PE0114`.
 pub const FUNCTION_DISCOVERY_SUMMARY: &str = "PE0114";
 /// `PE0115`.
@@ -2773,6 +2776,11 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: X86_DISCOVERY_NO_RELOCATIONS,
         name: "x86-discovery-no-relocations",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: X86_DISPATCH_LABEL_STARTS,
+        name: "x86-dispatch-label-starts",
         severities: &[Severity::Degraded],
     },
 ];

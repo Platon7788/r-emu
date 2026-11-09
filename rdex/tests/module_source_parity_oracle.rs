@@ -786,7 +786,12 @@ mod host {
     const FLOOR_IMPORT_STRING_HOLES: usize = 50;
     const FLOOR_IAT_HOLES: usize = 115;
     const FLOOR_DELAY_HOLES: usize = 130;
-    const FLOOR_DELAY_STRING_HOLES: usize = 15;
+    // HOST-26300, 2026-11-09, build 26300.9818: old floor 15 -> 14.
+    // Unmodified 7b5485bb and batch both exercise 14 on the same 96 files.
+    // Recovered historical subset: page co-residence removes 7 eligible
+    // holes, adds 3; the live set adds 3 outside that subset. Equality at
+    // base separates this input change from a batch reader regression.
+    const FLOOR_DELAY_STRING_HOLES: usize = 14;
     // Task ARCH-AUDIT-3c, the rebuild (`pe_imports_rebuild`) held to the
     // import walk's memory door where the two claim the same facts.
     // Measured 2026-10-13 on this host over the same 96 modules: 72
@@ -801,7 +806,10 @@ mod host {
     const FLOOR_REBUILD_IAT_RANGES: usize = 88;
     const FLOOR_REBUILD_IAT_SLOTS: usize = 29_000;
     const FLOOR_REBUILD_DELAY_HOLES: usize = 130;
-    const FLOOR_REBUILD_DELAY_STRING_HOLES: usize = 15;
+    // HOST-26300, 2026-11-09, build 26300.9818: old floor 15 -> 14.
+    // Same page-co-residence attribution as the walk above; independently
+    // measured rebuild count 14 at unmodified 7b5485bb and at the batch.
+    const FLOOR_REBUILD_DELAY_STRING_HOLES: usize = 14;
     const FLOOR_REBUILD_DELAY_IAT_HOLES: usize = 65;
     const FLOOR_REBUILD_IAT_RANGE_HOLES: usize = 88;
 

@@ -1,4 +1,34 @@
 use super::*;
+
+#[test]
+fn dispatch_label_marks_union_suffixes_without_crossing_a_pointer_run_gap() {
+    let image = image();
+    let checkpoint = Checkpoint::never();
+    let mut budget = Budget::for_image(&image);
+    let mut e = engine(&image, &mut budget, &checkpoint, Rc::new(Work::new()));
+    e.root_proposals = [0x3001, 0x3005, 0x3009, 0x300d, 0x4001]
+        .into_iter()
+        .map(|site| {
+            Root::new(
+                0x1200,
+                site,
+                if site < 0x4000 { 0x3001 } else { 0x4001 },
+                false,
+            )
+        })
+        .collect();
+    e.mark_dispatch_run(0x3001, 0x3009);
+    e.mark_dispatch_run(0x3001, 0x3005);
+    e.mark_dispatch_run(0x3001, 0x300d);
+    e.mark_dispatch_run(0x3501, 0x3501);
+    assert_eq!(
+        e.root_proposals
+            .iter()
+            .map(|p| p.suspect())
+            .collect::<Vec<_>>(),
+        [false, true, true, true, false]
+    );
+}
 use crate::function_map::test_image;
 pub(super) fn image() -> PeImage {
     PeImage::load(&test_image::build_file(
@@ -89,6 +119,7 @@ pub(in crate::function_map::x86) fn engine<'a, 'c, 'p>(
         rounds: 0,
         max_table: 0,
         table_cuts: BTreeSet::new(),
+        long_walk_starts: Vec::new(),
         demotions: [0; 3],
         demoted_examples: BTreeSet::new(),
         cycles: 0,
@@ -129,9 +160,7 @@ fn root_review_consumed_only_root_dirties_source_snapshot() {
     e.root_proposals.push(Root {
         target: 0x1200,
         site: 0x3100,
-        forwarded: false,
-        observed: false,
-        admissible: false,
+        ..Root::review(0, 0)
     });
     e.refresh_roots();
     assert!(e.support.roots[0]);
@@ -220,9 +249,7 @@ fn root_review_cf_membership_survives_partial_table_root_hold() {
     let p = Root {
         target: 0x1200,
         site: 0x3200,
-        forwarded: false,
-        observed: false,
-        admissible: false,
+        ..Root::review(0, 0)
     };
     assert_eq!(
         e.root_refusal(&p),
@@ -289,6 +316,211 @@ fn replay_review_geometry_replaces_a_cached_relation() {
         e.relations.is_none(),
         "replacement geometry must discard cached owner rows"
     );
+}
+
+/// Fix round 7, review finding 1: R4's rows are as long as the nodes and
+/// admitted by nobody, so a cancel seen before the pass makes none.
+#[test]
+fn a_cancelled_r4_makes_no_rows() {
+    let image = image();
+    let probe: cancel::CancelProbe = std::sync::Arc::new(|| true);
+    let checkpoint = Checkpoint::new(Some(&probe));
+    assert!(checkpoint.poll());
+    let mut budget = Budget::for_image(&image);
+    let mut e = engine(&image, &mut budget, &checkpoint, Rc::new(Work::new()));
+    e.nodes.insert(0x1000, Node::default());
+    e.r4();
+    assert_eq!(e.entries.retained_bytes(), 0);
+}
+
+/// Fix round 7, review finding 1: a cancel in the wait of a replay's release.
+/// The index is still the reaper's, so its count stands, and the replay does
+/// not go on to walk: the body it would replace is as it was, not refused.
+#[test]
+fn a_cancel_in_a_replay_s_release_ends_the_replay() {
+    let image = image();
+    let go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    cancel::stall_reaper(go.clone());
+    let probe: cancel::CancelProbe = std::sync::Arc::new(cancel::asked_by_a_wait);
+    let checkpoint = Checkpoint::new(Some(&probe));
+    let mut budget = Budget::for_image(&image);
+    let work = Rc::new(Work::new());
+    work.watch(&checkpoint);
+    let mut e = engine(&image, &mut budget, &checkpoint, work.clone());
+    e.nodes.insert(0x1000, Node::default());
+    e.walk(0x1000, &views::IdSet::default());
+    let mut graph = Relations::empty(work.clone(), &checkpoint);
+    graph.hold_rows_for_test(32 << 20);
+    e.relations = Some(graph);
+    let held: Vec<u64> = work.held.iter().map(Cell::get).collect();
+    e.walk_inner(0x1000, &views::IdSet::default(), true);
+    assert!(checkpoint.was_cancelled());
+    assert_eq!(work.held.iter().map(Cell::get).collect::<Vec<_>>(), held);
+    assert!(!e.bodies.get(0).unwrap().cut, "the replay walked on");
+    go.store(true, std::sync::atomic::Ordering::Release);
+}
+
+std::thread_local! {
+    /// The instruction visits [`staged_replay`] left, for its way out.
+    static STAGED_VISITS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Task X86-DUMP-BOUNDS fix round 8, as the round loop meets it: a body marked
+/// with a losable stop, an index past the reaper's line, the owner queued
+/// behind nothing and another address behind it, and a node `Support` has not
+/// seen, which a judgement would size its lists for.
+fn staged_replay(e: &mut Engine<'_, '_, '_>, queue: Option<&mut Vec<u32>>) {
+    let Some(queue) = queue else {
+        assert_eq!(e.rounds, 1, "the round ran");
+        assert!(e.checkpoint.was_cancelled());
+        assert!(!e.bodies.get(0).unwrap().cut, "the replay walked on");
+        assert!(e.judgement.pending.is_empty(), "the walk loop went on");
+        assert_eq!(
+            e.support.evidence.len(),
+            2,
+            "the round went on to a judgement"
+        );
+        assert_eq!(e.work.instructions.get(), STAGED_VISITS.get());
+        assert!(
+            e.work.held[Held::Relations as usize].get() >= 32 << 20,
+            "the count came down with the index still the reaper's"
+        );
+        return;
+    };
+    marked_owner(e);
+    STAGED_VISITS.set(e.work.instructions.get());
+    let mut graph = Relations::empty(e.work.clone(), e.checkpoint);
+    graph.hold_rows_for_test(32 << 20);
+    e.relations = Some(graph);
+    e.nodes.insert(0x1300, Node::default());
+    queue.extend([0x1000, 0x1200]);
+}
+
+/// Review finding 7 of task X86-DUMP-BOUNDS: the same cancel through the round
+/// loop itself, scheduling included, and out by the round's exit: the queue
+/// stops, nothing is judged, and the output says nothing.
+#[test]
+fn a_cancel_in_a_replay_s_release_leaves_by_the_round_s_exit() {
+    let image = tail_image();
+    let go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    cancel::stall_reaper(go.clone());
+    let probe: cancel::CancelProbe = std::sync::Arc::new(cancel::asked_by_a_wait);
+    let checkpoint = Checkpoint::new(Some(&probe));
+    let mut budget = Budget::for_image(&image);
+    let work = Rc::new(Work {
+        round_seam: Some(staged_replay),
+        ..Work::new()
+    });
+    let out = discover_with_work(
+        &image,
+        &BTreeSet::new(),
+        &mut budget,
+        &checkpoint,
+        false,
+        work,
+        0,
+    );
+    go.store(true, std::sync::atomic::Ordering::Release);
+    assert!(checkpoint.was_cancelled(), "the release never waited");
+    assert!(out.accepted.is_empty() && out.candidates.is_empty());
+}
+
+/// Task X86-DUMP-BOUNDS fix round 8: `tick` asks only every so often, so a
+/// pass entered after a cancel would run on. Cancelled before it, the source
+/// refresh makes no list.
+#[test]
+fn a_cancelled_source_refresh_makes_no_lists() {
+    let image = image();
+    let probe: cancel::CancelProbe = std::sync::Arc::new(|| true);
+    let checkpoint = Checkpoint::new(Some(&probe));
+    assert!(checkpoint.poll());
+    let mut budget = Budget::for_image(&image);
+    let mut e = engine(&image, &mut budget, &checkpoint, Rc::new(Work::new()));
+    e.nodes.insert(0x1000, Node::default());
+    e.refresh_owned_sources(0);
+    assert!(e.source_inputs.is_empty(), "the refresh sized its lists");
+}
+
+/// Task X86-DUMP-BOUNDS fix round 8: a cancel at each ask of a judgement. The
+/// root rows are long enough for the root refresh to ask, and that is the
+/// case at stake: the sync before it stops by itself, and from there the
+/// judgement has no answer to read. A refresh that sized no list says the
+/// cancel came before it, so `prepare` was not entered either.
+#[test]
+fn a_cancel_before_prepare_sizes_nothing() {
+    const ROOT_ROWS: u32 = 3000;
+    let mut in_the_roots = 0;
+    for at in 1.. {
+        let image = image();
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = asks.clone();
+        let probe: cancel::CancelProbe = std::sync::Arc::new(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= at
+        });
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mut budget = Budget::for_image(&image);
+        let mut e = engine(&image, &mut budget, &checkpoint, Rc::new(Work::new()));
+        e.nodes.insert(0x1000, Node::default());
+        e.first_sites.push([u32::MAX; 3]);
+        for site in 0..ROOT_ROWS {
+            e.root_proposals.push(Root {
+                target: 0x1000,
+                site: 0x3100 + 4 * site,
+                ..Root::review(0, 0)
+            });
+        }
+        let next = e.judge();
+        if !checkpoint.was_cancelled() {
+            break;
+        }
+        assert!(next.is_empty(), "a cancelled judgement listed next walks");
+        if e.source_inputs.is_empty() {
+            assert!(e.judgement.local.is_empty(), "`prepare` sized its list");
+            in_the_roots += usize::from(e.support.evidence.len() == 1);
+        }
+    }
+    assert!(
+        in_the_roots > 0,
+        "no ask landed between the sync and `prepare`"
+    );
+}
+
+/// Task X86-DUMP-BOUNDS fix round 8: a cancel at R4's first ask, in the middle
+/// of a judgement. The selection's refresh is not entered, so what it would
+/// take from the views stays there, and neither is the last one, so no next
+/// walks are listed although the views hold some. The nodes are table roots,
+/// which the judgement leaves accepted, and few enough that the engine's own
+/// stride does not ask inside those refreshes and stop them by itself.
+#[test]
+fn a_cancel_inside_a_judgement_lists_no_next_walks() {
+    let image = image();
+    let probe: cancel::CancelProbe = std::sync::Arc::new(|| r4::OWN_ASK.get());
+    let checkpoint = Checkpoint::new(Some(&probe));
+    let mut budget = Budget::for_image(&image);
+    let mut e = engine(&image, &mut budget, &checkpoint, Rc::new(Work::new()));
+    for n in 0..100 {
+        e.nodes.insert(
+            0x1000 + n,
+            Node {
+                accepted: true,
+                table: true,
+                ..Node::default()
+            },
+        );
+    }
+    e.nodes.seal_roots();
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    assert!(e.views.refresh(
+        &mut e.nodes,
+        &mut stride,
+        &e.work,
+        Invariant::TableBitsRoundStart
+    ));
+    let live = e.views.live.len();
+    assert!(live > 0 && !e.views.next.addresses(&e.nodes).is_empty());
+    assert!(e.judge().is_empty(), "the next walks were listed");
+    assert!(checkpoint.was_cancelled(), "R4's stride never asked");
+    assert_eq!(e.views.live.len(), live, "the selection took the views");
 }
 
 /// Review Important 1: a replayed owner must not traverse every decode page.
@@ -410,9 +642,7 @@ fn marked_owner(e: &mut Engine<'_, '_, '_>) {
     e.root_proposals.push(Root {
         target: 0x1200,
         site: 0x3100,
-        forwarded: false,
-        observed: false,
-        admissible: false,
+        ..Root::review(0, 0)
     });
     let known = views::IdSet::of(&[e.nodes.id(0x1200).unwrap()]);
     e.walk(0x1000, &known);
@@ -641,9 +871,7 @@ fn replay_review_many_stops_at_many_refused_starts_cost_linear_work() {
                 e.root_proposals.push(Root {
                     target: target(k),
                     site,
-                    forwarded: false,
-                    observed: false,
-                    admissible: false,
+                    ..Root::review(0, 0)
                 });
             }
         }
@@ -652,13 +880,11 @@ fn replay_review_many_stops_at_many_refused_starts_cost_linear_work() {
         e.root_proposals.push(Root {
             target: target(k),
             site,
-            forwarded: false,
-            observed: false,
-            admissible: false,
+            ..Root::review(0, 0)
         });
     }
     e.root_proposals
-        .sort_unstable_by_key(|p| (p.target, p.site, p.forwarded));
+        .sort_unstable_by_key(|p| (p.target, p.site, p.forwarded()));
     let before = work.relations.get();
     e.walk(0x1000, &views::IdSet::of(&known));
     let used = work.relations.get() - before;
@@ -712,9 +938,7 @@ fn x86_h9_rescanning_a_stopped_body_costs_its_stops_not_its_rows() {
     e.root_proposals.push(Root {
         target,
         site: 0x20_0000,
-        forwarded: false,
-        observed: false,
-        admissible: true,
+        meta: Root::ADMISSIBLE,
     });
     assert!(
         e.support

@@ -41,6 +41,17 @@
 //!   live bytes the other kinds leave uncovered (`check_node_margin`), at
 //!   the round boundaries.
 //!
+//! - **A slow reaper, unless it is asked for.** A build with no probe frees
+//!   inline. `a_stalled_reaper_leaves_nothing_off_the_count` is the one
+//!   that builds with a probe and holds the reaper back, so what the count
+//!   let go of and the reaper has not freed shows in the live bytes.
+//!   `a_cancel_in_a_wait_ends_allocation` holds it back through a cancel, and
+//!   `a_cancel_in_a_cut_sync_s_release_ends_allocation` through one in a
+//!   locally cut sync's release. No input here replays with an index past the
+//!   reaper's line, so a wait in a replay's release is held by the crate's
+//!   `a_cancel_in_a_replay_s_release_leaves_by_the_round_s_exit`: a staged
+//!   state through the real round loop, on the counts, not the allocator.
+//!
 //! The inputs: every in-tree x86 image; while they are on this host, a few
 //! of its 32-bit system DLLs (only their memory is looked at here; an
 //! absent one is a skip, and a failure under
@@ -57,11 +68,11 @@ mod host_files;
 mod pe_fixture;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rdex::ParsedImage;
-use rdex::function_map::{FunctionMap, x86_counted_bytes_probe};
+use rdex::function_map::{FunctionMap, FunctionMapOptions, x86_counted_bytes_probe};
 use rdex::pe_image::PeImage;
 use rdex::pe_imports::PeImport;
 
@@ -716,6 +727,509 @@ fn the_decode_cache_is_counted_on_a_long_body() {
 fn the_containment_index_is_counted_on_shared_instructions() {
     let _alone = alone();
     check_dominated("synthetic:relation-heavy", &shared_run(), "relations");
+}
+
+/// The reaper of [`a_stalled_reaper_leaves_nothing_off_the_count`], stopped
+/// until this turns true; `None` while it runs.
+static STALL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+/// Asks by a wait on that reaper, as the probe saw them.
+static WAITS: AtomicU64 = AtomicU64::new(0);
+
+fn stall_the_reaper() {
+    let go = Arc::new(AtomicBool::new(false));
+    rdex::cancel::stall_reaper(go.clone());
+    *STALL.lock().expect("no test panics holding it") = Some(go);
+}
+
+/// The worst reaper that still ends: it frees nothing until the build stops
+/// to wait for it, frees all it holds, and stops again.
+fn reaper_only_when_waited_for() -> bool {
+    let mut stall = STALL.lock().expect("no test panics holding it");
+    if rdex::cancel::asked_by_a_wait() {
+        WAITS.fetch_add(1, Ordering::Relaxed);
+        if let Some(go) = stall.take() {
+            go.store(true, Ordering::Release);
+        }
+    } else if stall.is_none() && rdex::cancel::reaper_backlog() == 0 {
+        drop(stall);
+        stall_the_reaper();
+    }
+    false
+}
+
+fn built_with_a_probe(image: &PeImage) -> FunctionMap {
+    let options = FunctionMapOptions::new().with_cancel(Arc::new(reaper_only_when_waited_for));
+    FunctionMap::of_with(image, None, &options).expect("a probe that never cancels")
+}
+
+/// Task X86-DUMP-BOUNDS fix round 6, review finding 1: freed later is not
+/// freed. Blocks a build with a probe hands to the reaper must stay in the
+/// count until they are gone, so with the reaper held back the live bytes are
+/// the place to see one that left early. `check_built` holds each interval's
+/// live peak to its counted peak at the same allowance as a build that frees
+/// inline; the waits say the reaper was in the way, so the pass is not an
+/// input that never needed it.
+#[test]
+fn a_stalled_reaper_leaves_nothing_off_the_count() {
+    let _alone = alone();
+    let bytes = shared_run();
+    WAITS.store(0, Ordering::Relaxed);
+    stall_the_reaper();
+    let held = std::panic::catch_unwind(|| {
+        check_built(
+            "synthetic:stalled-reaper",
+            &bytes,
+            SYNTHETIC_UNCOUNTED,
+            built_with_a_probe,
+        )
+    });
+    if let Some(go) = STALL.lock().expect("no test panics holding it").take() {
+        go.store(true, Ordering::Release);
+    }
+    while rdex::cancel::reaper_backlog() > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if let Err(panic) = held {
+        std::panic::resume_unwind(panic);
+    }
+    let waits = WAITS.load(Ordering::Relaxed);
+    println!("stalled reaper: {waits} asks by a wait");
+    assert!(waits > 0, "nothing ever waited for the reaper");
+}
+
+/// The wait ask at which [`cancels_in_a_wait`] says true.
+static CANCEL_AT: AtomicU64 = AtomicU64::new(0);
+/// What the allocator had handed out when it did.
+static ALLOCATED_AT_CANCEL: AtomicU64 = AtomicU64::new(0);
+
+/// [`reaper_only_when_waited_for`], ending in a cancel at the wait ask
+/// [`CANCEL_AT`], the reaper held back: what that wait waited for stays queued
+/// for the rest of the call.
+fn cancels_in_a_wait() -> bool {
+    let waited = rdex::cancel::asked_by_a_wait();
+    if waited && WAITS.load(Ordering::Relaxed) + 1 == CANCEL_AT.load(Ordering::Relaxed) {
+        ALLOCATED_AT_CANCEL.store(ALLOCATED.load(Ordering::Relaxed), Ordering::Relaxed);
+        return true;
+    }
+    reaper_only_when_waited_for()
+}
+
+/// Let the reaper go, and wait until it has freed all it holds.
+fn free_the_reaper() {
+    if let Some(go) = STALL.lock().expect("no test panics holding it").take() {
+        go.store(true, Ordering::Release);
+    }
+    while rdex::cancel::reaper_backlog() > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// What the door may still allocate after the cancel: its way out, the
+/// output's empty lists, the trace and the diagnostics' text, the graveyard's
+/// boxes, and a pass of queries as far as its next ask. No list of the build
+/// is among them. Measured: at most 24,128 bytes, at every ask of three shapes.
+const AFTER_A_CANCEL: u64 = 32 << 10;
+
+/// Task X86-DUMP-BOUNDS fix round 7, review finding 1: a cancel seen in a wait
+/// ends allocation, wherever in a build the wait is. The reaper is held back,
+/// so what the wait gave up on is live, and the allocator, not the count, says
+/// what came after: at the first wait, the middle one and the last of a
+/// build's, the bytes handed out from the cancel to the door's return.
+#[test]
+fn a_cancel_in_a_wait_ends_allocation() {
+    let _alone = alone();
+    let bytes = shared_run();
+    let image = PeImage::load(&bytes).expect("a synthetic PE32");
+    WAITS.store(0, Ordering::Relaxed);
+    stall_the_reaper();
+    let map = built_with_a_probe(&image);
+    free_the_reaper();
+    drop(map);
+    let waits = WAITS.load(Ordering::Relaxed);
+    assert!(waits > 2, "{waits} wait asks: this input does not wait");
+    for at in [1, waits / 2, waits] {
+        WAITS.store(0, Ordering::Relaxed);
+        CANCEL_AT.store(at, Ordering::Relaxed);
+        ALLOCATED_AT_CANCEL.store(0, Ordering::Relaxed);
+        stall_the_reaper();
+        let options = FunctionMapOptions::new().with_cancel(Arc::new(cancels_in_a_wait));
+        let answer = FunctionMap::of_with(&image, None, &options);
+        let handed_out = ALLOCATED.load(Ordering::Relaxed);
+        free_the_reaper();
+        let cancelled_at = ALLOCATED_AT_CANCEL.load(Ordering::Relaxed);
+        // The asks of a wait can differ from the first run's: a wait's length
+        // is the host's. One that came too late to reach `at` is a finished
+        // build, and says nothing.
+        if cancelled_at == 0 {
+            assert!(answer.is_ok());
+            println!("wait ask {at} of {waits}: not reached");
+            continue;
+        }
+        assert!(answer.is_err(), "a cancelled build returned a map");
+        let after = handed_out - cancelled_at;
+        println!("wait ask {at} of {waits}: {after} bytes handed out after the cancel");
+        assert!(
+            after <= AFTER_A_CANCEL,
+            "{after} bytes handed out after a cancel at wait ask {at} of {waits}, past the {AFTER_A_CANCEL} of the way out"
+        );
+    }
+    CANCEL_AT.store(0, Ordering::Relaxed);
+}
+
+/// The ask at which [`cancels_at_an_ask`] says true; asks so far.
+static ASK_AT: AtomicU64 = AtomicU64::new(0);
+static ASKS: AtomicU64 = AtomicU64::new(0);
+/// What was live when it did, and the peak is measured from there.
+static LIVE_AT_CANCEL: AtomicU64 = AtomicU64::new(0);
+
+fn cancels_at_an_ask() -> bool {
+    // How many of those there are is the host's; the work's asks are the input's.
+    if rdex::cancel::asked_by_a_wait() {
+        return false;
+    }
+    if ASKS.fetch_add(1, Ordering::Relaxed) + 1 == ASK_AT.load(Ordering::Relaxed) {
+        let live = LIVE.load(Ordering::Relaxed);
+        LIVE_AT_CANCEL.store(live, Ordering::Relaxed);
+        PEAK.store(live, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+/// Fix round 7, review finding 1: the same at an ordinary ask, across a
+/// build, for no phase after a cancel has any growth of its own: not the
+/// round's judgement, not the sources' last refresh, whose lists are as long
+/// as the nodes. Here the measure is what the live bytes rise by, not what is
+/// handed out: an ordinary ask can land inside a pass of relation queries,
+/// which makes and frees a list a query. This samples a large build; the
+/// every-ask sweeps are `a_cancel_in_the_data_merge_ends_allocation` and,
+/// every eighth, `a_cancel_in_a_relation_query_ends_the_pass`.
+#[test]
+fn a_cancel_at_any_ask_ends_allocation() {
+    let _alone = alone();
+    for (name, bytes) in [
+        ("relation-heavy", shared_run()),
+        ("node-only", many_thunks_of(THUNKS_PAST_DOUBLING)),
+    ] {
+        let image = PeImage::load(&bytes).expect("a synthetic PE32");
+        ASK_AT.store(0, Ordering::Relaxed);
+        ASKS.store(0, Ordering::Relaxed);
+        let options = FunctionMapOptions::new().with_cancel(Arc::new(cancels_at_an_ask));
+        FunctionMap::of_with(&image, None, &options).expect("a probe that never cancels");
+        let asks = ASKS.load(Ordering::Relaxed);
+        let mut worst = (0, 0);
+        for step in 1..=24 {
+            let at = (asks * step / 24).max(1);
+            ASK_AT.store(at, Ordering::Relaxed);
+            ASKS.store(0, Ordering::Relaxed);
+            let answer = FunctionMap::of_with(&image, None, &options);
+            let rise = PEAK.load(Ordering::Relaxed) - LIVE_AT_CANCEL.load(Ordering::Relaxed);
+            assert!(answer.is_err(), "{name}: ask {at} of {asks} did not cancel");
+            drop(answer);
+            worst = worst.max((rise, at));
+        }
+        ASK_AT.store(0, Ordering::Relaxed);
+        println!(
+            "{name}: live bytes rose at most {} after a cancel, at ask {} of {asks}",
+            worst.0, worst.1
+        );
+        assert!(
+            worst.0 <= AFTER_A_CANCEL,
+            "{name}: live bytes rose {} after a cancel at ask {} of {asks}, past the {AFTER_A_CANCEL} of the way out",
+            worst.0,
+            worst.1
+        );
+    }
+    while rdex::cancel::reaper_backlog() > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// `count` calls to jump thunks, as [`many_thunks_of`], ending in a relocated
+/// `jmp [eax*4 + table]` over a table of four relocated code pointers: its
+/// slots are read before the first round, so that round's data merge runs
+/// with the thunks' nodes new and unordered, and `Support` not yet sized for
+/// them.
+fn thunks_and_a_table(count: u32) -> Vec<u8> {
+    use pe_fixture::{PREFERRED_BASE_32, TEXT_RVA};
+    let calls = TEXT_RVA + 5;
+    let jump = calls + 5 * count;
+    let ret = jump + 7;
+    let thunks = (ret + 1).next_multiple_of(16);
+    let end = thunks + 5 * count;
+    let mut text = vec![0xcc_u8; (end - TEXT_RVA) as usize];
+    let site = anchor_entry(&mut text);
+    for n in 0..count {
+        call(&mut text, calls + 5 * n, thunks + 5 * n);
+        branch(&mut text, 0xe9, thunks + 5 * n, ret);
+    }
+    let table = end.next_multiple_of(0x1000);
+    let base = PREFERRED_BASE_32 as u32;
+    put(&mut text, jump, &[0xff, 0x24, 0x85]);
+    put(&mut text, jump + 3, &(base + table).to_le_bytes());
+    put(&mut text, ret, &[0xc3]);
+    let mut rdata = Vec::new();
+    let mut sites = vec![site, jump + 3];
+    for slot in 0..4 {
+        rdata.extend((base + ret).to_le_bytes());
+        sites.push(table + 4 * slot);
+    }
+    rdata.extend([0; 16]);
+    image(text, &rdata, &sites)
+}
+
+/// Task X86-DUMP-BOUNDS fix round 8, review finding 1: a cancel inside the
+/// round's data merge, which asks at least once for each round that found
+/// slots. Which ask that is, is the source's, so every ask of the build is
+/// tried: past the merge the node order and `Support`'s lists, as long as the
+/// nodes, are `THUNKS_BESIDE_A_TABLE * 113` bytes and more, well past what the
+/// way out may make, and an ask here goes red if it lets them be made.
+#[test]
+fn a_cancel_in_the_data_merge_ends_allocation() {
+    const THUNKS_BESIDE_A_TABLE: u32 = 2048;
+    let _alone = alone();
+    let bytes = thunks_and_a_table(THUNKS_BESIDE_A_TABLE);
+    let image = PeImage::load(&bytes).expect("a synthetic PE32");
+    ASK_AT.store(0, Ordering::Relaxed);
+    ASKS.store(0, Ordering::Relaxed);
+    let options = FunctionMapOptions::new()
+        .with_cancel(Arc::new(cancels_at_an_ask))
+        .with_x86_discovery_trace();
+    let map = FunctionMap::of_with(&image, None, &options).expect("a probe that never cancels");
+    let trace = map.x86_discovery_trace().expect("the trace was asked for");
+    assert_eq!(trace.table_slot_reads, 5, "the table was not read");
+    drop(map);
+    let asks = ASKS.load(Ordering::Relaxed);
+    let mut worst = (0, 0);
+    for at in 1..=asks {
+        ASK_AT.store(at, Ordering::Relaxed);
+        ASKS.store(0, Ordering::Relaxed);
+        let answer = FunctionMap::of_with(&image, None, &options);
+        let rise = PEAK.load(Ordering::Relaxed) - LIVE_AT_CANCEL.load(Ordering::Relaxed);
+        assert!(answer.is_err(), "ask {at} of {asks} did not cancel");
+        drop(answer);
+        worst = worst.max((rise, at));
+    }
+    ASK_AT.store(0, Ordering::Relaxed);
+    println!(
+        "every ask of {asks}: live bytes rose at most {} after a cancel, at ask {}",
+        worst.0, worst.1
+    );
+    assert!(
+        worst.0 <= AFTER_A_CANCEL,
+        "live bytes rose {} after a cancel at ask {} of {asks}, past the {AFTER_A_CANCEL} of the way out",
+        worst.0,
+        worst.1
+    );
+    while rdex::cancel::reaper_backlog() > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// `RUNS` runs of `RUN_LEN` one-byte instructions ending in `ret`, the entry
+/// calling `RUN_OWNERS` places in each: every owner's body is a suffix of its
+/// run, so the second round's sync passes the relation-entry limit, a local
+/// cut, with an index past the reaper's line and `RUNS * RUN_OWNERS` walks in
+/// the round.
+const RUNS: u32 = 1024;
+const RUN_OWNERS: u32 = 16;
+const RUN_LEN: u32 = 256;
+fn runs_past_the_entry_limit() -> Vec<u8> {
+    use pe_fixture::TEXT_RVA;
+    let owners = RUNS * RUN_OWNERS;
+    let first = (TEXT_RVA + 5 + 5 * owners + 1).next_multiple_of(16);
+    let mut text = vec![0xcc_u8; (first + RUNS * (RUN_LEN + 1) - TEXT_RVA) as usize];
+    let site = anchor_entry(&mut text);
+    for r in 0..RUNS {
+        let run = first + r * (RUN_LEN + 1);
+        for n in 0..RUN_OWNERS {
+            let at = TEXT_RVA + 5 + 5 * (r * RUN_OWNERS + n);
+            call(&mut text, at, run + n * (RUN_LEN / RUN_OWNERS));
+        }
+        for n in 0..RUN_LEN {
+            put(&mut text, run + n, &[if n % 2 == 0 { 0x40 } else { 0x48 }]);
+        }
+        put(&mut text, run + RUN_LEN, &[0xc3]);
+    }
+    put(&mut text, TEXT_RVA + 5 + 5 * owners, &[0xc3]);
+    image(text, &[], &[site])
+}
+
+/// Task X86-DUMP-BOUNDS fix round 8, review finding 1: a cancel in the wait
+/// of the release a locally cut sync ends in. The cut stands, but nothing of a
+/// cancelled build is kept, so the round's rollback, whose lists are as long
+/// as the round and the bodies, is not made while the reaper holds the index.
+/// That release is the build's last wait; a wait's asks are the host's, so the
+/// last few are tried and at least one must land.
+#[test]
+fn a_cancel_in_a_cut_sync_s_release_ends_allocation() {
+    let _alone = alone();
+    let bytes = runs_past_the_entry_limit();
+    let image = PeImage::load(&bytes).expect("a synthetic PE32");
+    WAITS.store(0, Ordering::Relaxed);
+    stall_the_reaper();
+    let options = FunctionMapOptions::new()
+        .with_cancel(Arc::new(reaper_only_when_waited_for))
+        .with_x86_discovery_trace();
+    let map = FunctionMap::of_with(&image, None, &options).expect("a probe that never cancels");
+    free_the_reaper();
+    let trace = map.x86_discovery_trace().expect("the trace was asked for");
+    assert!(
+        trace.bounds["relation_entries"].bound,
+        "this input no longer cuts the sync"
+    );
+    drop(map);
+    let waits = WAITS.load(Ordering::Relaxed);
+    let mut landed = 0;
+    for at in waits.saturating_sub(3).max(1)..=waits {
+        WAITS.store(0, Ordering::Relaxed);
+        CANCEL_AT.store(at, Ordering::Relaxed);
+        ALLOCATED_AT_CANCEL.store(0, Ordering::Relaxed);
+        stall_the_reaper();
+        let options = FunctionMapOptions::new().with_cancel(Arc::new(cancels_in_a_wait));
+        let answer = FunctionMap::of_with(&image, None, &options);
+        let handed_out = ALLOCATED.load(Ordering::Relaxed);
+        free_the_reaper();
+        let cancelled_at = ALLOCATED_AT_CANCEL.load(Ordering::Relaxed);
+        if cancelled_at == 0 {
+            assert!(answer.is_ok());
+            continue;
+        }
+        landed += 1;
+        assert!(answer.is_err(), "a cancelled build returned a map");
+        let after = handed_out - cancelled_at;
+        println!("wait ask {at} of {waits}: {after} bytes handed out after the cancel");
+        assert!(
+            after <= AFTER_A_CANCEL,
+            "{after} bytes handed out after a cancel at wait ask {at} of {waits}, past the {AFTER_A_CANCEL} of the way out"
+        );
+    }
+    CANCEL_AT.store(0, Ordering::Relaxed);
+    assert!(landed > 0, "no wait ask of the last four was reached");
+}
+
+/// `QUERY_RUNS` runs of 64 one-byte instructions ending in `ret`, the entry
+/// calling 16 places in each: containment demotes most owners, so the witness
+/// pass makes a query for each of a couple of thousand targets.
+const QUERY_RUNS: u32 = 128;
+fn runs_of_queries() -> Vec<u8> {
+    use pe_fixture::TEXT_RVA;
+    let owners = QUERY_RUNS * 16;
+    let first = (TEXT_RVA + 5 + 5 * owners + 1).next_multiple_of(16);
+    let mut text = vec![0xcc_u8; (first + QUERY_RUNS * 65 - TEXT_RVA) as usize];
+    let site = anchor_entry(&mut text);
+    for r in 0..QUERY_RUNS {
+        let run = first + r * 65;
+        for n in 0..16 {
+            call(&mut text, TEXT_RVA + 5 + 5 * (r * 16 + n), run + n * 4);
+        }
+        for n in 0..64 {
+            put(&mut text, run + n, &[if n % 2 == 0 { 0x40 } else { 0x48 }]);
+        }
+        put(&mut text, run + 64, &[0xc3]);
+    }
+    put(&mut text, TEXT_RVA + 5 + 5 * owners, &[0xc3]);
+    image(text, &[], &[site])
+}
+
+/// Task X86-DUMP-BOUNDS fix round 8: a cancel seen by a relation query, whose
+/// count is its own. The pass of queries stops at its next target, not at its
+/// own next ask, up to 1,024 targets on, each a witness kept and a list made.
+/// Every eighth ask of the build, so the asks of that pass are met many times.
+#[test]
+fn a_cancel_in_a_relation_query_ends_the_pass() {
+    let _alone = alone();
+    let bytes = runs_of_queries();
+    let image = PeImage::load(&bytes).expect("a synthetic PE32");
+    ASK_AT.store(0, Ordering::Relaxed);
+    ASKS.store(0, Ordering::Relaxed);
+    let options = FunctionMapOptions::new().with_cancel(Arc::new(cancels_at_an_ask));
+    FunctionMap::of_with(&image, None, &options).expect("a probe that never cancels");
+    let asks = ASKS.load(Ordering::Relaxed);
+    let mut worst = (0, 0);
+    for at in (1..=asks).step_by(8) {
+        ASK_AT.store(at, Ordering::Relaxed);
+        ASKS.store(0, Ordering::Relaxed);
+        let answer = FunctionMap::of_with(&image, None, &options);
+        let rise = PEAK.load(Ordering::Relaxed) - LIVE_AT_CANCEL.load(Ordering::Relaxed);
+        assert!(answer.is_err(), "ask {at} of {asks} did not cancel");
+        drop(answer);
+        worst = worst.max((rise, at));
+    }
+    ASK_AT.store(0, Ordering::Relaxed);
+    println!(
+        "every eighth ask of {asks}: live bytes rose at most {} after a cancel, at ask {}",
+        worst.0, worst.1
+    );
+    assert!(
+        worst.0 <= AFTER_A_CANCEL,
+        "live bytes rose {} after a cancel at ask {} of {asks}, past the {AFTER_A_CANCEL} of the way out",
+        worst.0,
+        worst.1
+    );
+    while rdex::cancel::reaper_backlog() > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// The test binary again, running only `test` with `RDEX_COUNTED_CHILD` set:
+/// an abort there is the child's exit, seen here.
+fn in_a_child(test: &str) -> Option<std::process::Output> {
+    if std::env::var_os("RDEX_COUNTED_CHILD").is_some() {
+        return None;
+    }
+    let exe = std::env::current_exe().expect("the running test binary");
+    let output = std::process::Command::new(exe)
+        .args([test, "--exact", "--nocapture"])
+        .env("RDEX_COUNTED_CHILD", "1")
+        .output()
+        .expect("the child starts");
+    Some(output)
+}
+
+fn panics_from_a_wait_on() -> bool {
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if rdex::cancel::asked_by_a_wait() || SEEN.load(Ordering::Relaxed) {
+        SEEN.store(true, Ordering::Relaxed);
+        std::panic::resume_unwind(Box::new("the probe panics"));
+    }
+    false
+}
+
+/// Task X86-DUMP-BOUNDS fix round 7, review finding 3, through the public
+/// door and in a child, so that an abort shows: a probe that panics in a wait
+/// and at every ask after it, the reaper held back. The panic reaches the
+/// caller's `catch_unwind`, nothing asks while the build's lists go, and the
+/// thread's next build is an ordinary one.
+#[test]
+fn a_panicking_probe_reaches_the_caller_through_a_build() {
+    const TOLD: &str = "the caller caught it";
+    if let Some(child) = in_a_child("a_panicking_probe_reaches_the_caller_through_a_build") {
+        let told = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && told.contains(TOLD),
+            "{:?}: {told}{}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    let _alone = alone();
+    let bytes = shared_run();
+    let image = PeImage::load(&bytes).expect("a synthetic PE32");
+    let plain = FunctionMap::of(&image, None).functions().len();
+    stall_the_reaper();
+    let options = FunctionMapOptions::new().with_cancel(Arc::new(panics_from_a_wait_on));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        FunctionMap::of_with(&image, None, &options).map(|map| map.functions().len())
+    }));
+    assert!(caught.is_err(), "the probe never panicked");
+    assert!(!rdex::cancel::asked_by_a_wait());
+    free_the_reaper();
+    let options = FunctionMapOptions::new().with_cancel(Arc::new(|| false));
+    let again = FunctionMap::of_with(&image, None, &options).expect("a probe that never cancels");
+    assert_eq!(again.functions().len(), plain);
+    println!("{TOLD}");
 }
 
 /// C1d part 2: an EH-heavy input, the scope anchors' weight held to the

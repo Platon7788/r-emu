@@ -105,33 +105,110 @@ impl Iterator for RelocatedPointers<'_> {
 pub(super) struct Root {
     pub target: u32,
     pub site: u32,
-    pub forwarded: bool,
-    /// Diagnostic source retained when every proposal becomes inadmissible.
-    /// It never grants support; an origin-site refusal clears it.
-    pub observed: bool,
-    /// Eligibility at the last changed-input refresh; observed is still updated each judgement.
-    admissible: bool,
+    // The run's aligned start plus four flags. Image RVAs are below 1 GiB;
+    // its low two bits equal site's, since a run advances by four bytes.
+    // This keeps the original 12-byte record and every retention charge.
+    pub(super) meta: u32,
 }
 const _: () = assert!(std::mem::size_of::<Root>() == 12);
+const _: () = assert!(crate::limits::MAX_IMAGE_SIZE <= 1 << 30);
 impl Root {
-    /// A plain relocated-pointer root, for the fixture-image tests.
-    #[cfg(test)]
-    #[cfg(rdex_x86_lab)]
-    pub fn review(target: u32, site: u32) -> Self {
+    const FORWARDED: u32 = 1 << 31;
+    const OBSERVED: u32 = 1 << 30;
+    pub(super) const ADMISSIBLE: u32 = 1;
+    const SUSPECT: u32 = 2;
+    pub(super) fn new(target: u32, site: u32, run: u32, forwarded: bool) -> Self {
         Self {
             target,
             site,
-            forwarded: false,
-            observed: false,
-            admissible: false,
+            meta: (run & 0x3fff_fffc) | if forwarded { Self::FORWARDED } else { 0 },
         }
     }
+    #[cfg(all(test, rdex_x86_lab))]
+    pub fn review(target: u32, site: u32) -> Self {
+        Self::new(target, site, site, false)
+    }
+    pub(super) fn forwarded(self) -> bool {
+        self.meta & Self::FORWARDED != 0
+    }
+    pub(super) fn observed(self) -> bool {
+        self.meta & Self::OBSERVED != 0
+    }
+    fn admissible(self) -> bool {
+        self.meta & Self::ADMISSIBLE != 0
+    }
+    fn set(&mut self, flag: u32, on: bool) {
+        self.meta = (self.meta & !flag) | if on { flag } else { 0 };
+    }
+    fn run(self) -> u32 {
+        (self.meta & 0x3fff_fffc) | (self.site & 3)
+    }
+    pub(super) fn suspect(self) -> bool {
+        self.meta & Self::SUSPECT != 0
+    }
     pub fn evidence(self) -> Evidence {
-        if self.forwarded {
+        if self.forwarded() {
             Evidence::JumpThunkTarget { site: self.site }
         } else {
             Evidence::RelocatedPointer { site: self.site }
         }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_label_flags_tests {
+    use super::{Root, order_root_sources};
+
+    #[test]
+    fn cancellation_after_the_pre_read_does_not_start_a_root_sort() {
+        let probe: crate::cancel::CancelProbe = std::sync::Arc::new(|| true);
+        let checkpoint = crate::cancel::Checkpoint::new(Some(&probe));
+        let mut roots = [
+            Root::new(0x1300, 0x3000, 0x3000, false),
+            Root::new(0x1200, 0x3004, 0x3000, false),
+        ];
+        assert!(checkpoint.poll());
+        order_root_sources(&mut roots, &checkpoint);
+        assert_eq!(
+            roots.map(|p| p.target),
+            [0x1300, 0x1200],
+            "a cancelled pre-read must unwind without sorting its root vector"
+        );
+    }
+
+    #[test]
+    fn flags_preserve_the_unaligned_run_at_the_largest_image_rva() {
+        let mut root = Root::new(0x1000, 0x3fff_ffff, 0x3fff_fff3, true);
+        root.set(Root::OBSERVED, true);
+        root.set(Root::ADMISSIBLE, true);
+        root.set(Root::SUSPECT, true);
+        assert_eq!(root.run(), 0x3fff_fff3);
+        assert!(root.forwarded() && root.observed() && root.admissible() && root.suspect());
+        root.set(Root::ADMISSIBLE, false);
+        root.set(Root::OBSERVED, false);
+        assert_eq!(root.run(), 0x3fff_fff3);
+        assert!(root.forwarded() && root.suspect());
+        assert!(!root.admissible() && !root.observed());
+    }
+}
+
+/// A row for every relocated word at most, once a build. A site is proposed
+/// once and each of its rows differs in target or `forwarded`, so no two rows
+/// share a key. A cancel leaves them unordered, and nothing that cancel
+/// reaches publishes.
+pub(super) fn order_root_sources(roots: &mut [Root], checkpoint: &Checkpoint<'_>) {
+    if !checkpoint.was_cancelled() {
+        levels::sort_keyed_under(
+            roots,
+            9,
+            |p, level| match level {
+                0..4 => levels::key_byte(p.target, level),
+                4..8 => levels::key_byte(p.site, level - 4),
+                _ => usize::from(p.forwarded()),
+            },
+            |rows| rows.sort_unstable_by_key(|p| (p.target, p.site, p.forwarded())),
+            checkpoint,
+        );
     }
 }
 
@@ -475,13 +552,19 @@ impl Engine<'_, '_, '_> {
         super::super::discovery::merge_in_place_under(&mut loader, self.checkpoint);
         super::super::discovery::merge_in_place_under(&mut excluded, self.checkpoint);
         let mut from = Some(0);
+        let mut previous: Option<u32> = None;
+        let mut run = 0;
         while let Some((site, target)) = from.and_then(|from| {
             RelocatedPointers::new(self.image, &self.reloc, &loader, &excluded, self.checkpoint)
                 .starting_at(from)
                 .next()
         }) {
             from = site.checked_add(1);
-            if !self.propose_root(target, site, transient) {
+            if previous.and_then(|p| p.checked_add(4)) != Some(site) {
+                run = site;
+            }
+            previous = Some(site);
+            if !self.propose_root(target, site, run, transient) {
                 break;
             }
         }
@@ -497,11 +580,10 @@ impl Engine<'_, '_, '_> {
             drop(loader);
         }
         drop(excluded);
-        self.root_proposals
-            .sort_unstable_by_key(|p| (p.target, p.site, p.forwarded));
+        // Keep site order through the pre-read for diagnostic run marking.
     }
 
-    fn propose_root(&mut self, mut target: u32, site: u32, transient: u64) -> bool {
+    fn propose_root(&mut self, mut target: u32, site: u32, run: u32, transient: u64) -> bool {
         let begin = self.root_proposals.len();
         let mut forwarded = false;
         loop {
@@ -557,17 +639,15 @@ impl Engine<'_, '_, '_> {
             self.root_proposals
                 .reserve_exact(capacity - self.root_proposals.len());
             self.roots_dirty = true;
-            self.root_proposals.push(Root {
-                target,
-                site,
-                forwarded,
-                observed: false,
-                admissible: false,
-            });
+            self.root_proposals
+                .push(Root::new(target, site, run, forwarded));
             self.first_sites.resize(self.nodes.len(), [u32::MAX; 3]);
             self.r3.resize(self.nodes.len(), None);
             if let Some(&owner) = self.eh4.get(&target) {
-                self.root_proposals.last_mut().unwrap().observed = true;
+                self.root_proposals
+                    .last_mut()
+                    .unwrap()
+                    .set(Root::OBSERVED, true);
                 let node = self.nodes.by_id_mut(id);
                 node.reason = Some(Reason::ScopeFunclet { owner });
                 node.rule = Some(Rule::R2);
@@ -593,7 +673,10 @@ impl Engine<'_, '_, '_> {
                     target: destination,
                 });
                 node.rule = Some(Rule::R3);
-                self.root_proposals.last_mut().unwrap().observed = true;
+                self.root_proposals
+                    .last_mut()
+                    .unwrap()
+                    .set(Root::OBSERVED, true);
                 target = destination;
                 forwarded = true;
             } else {
@@ -609,14 +692,14 @@ impl Engine<'_, '_, '_> {
             return None;
         }
         if let Some(&(table, target)) = self.cxx_slots.get(&p.site) {
-            if !p.forwarded && target == p.target {
+            if !p.forwarded() && target == p.target {
                 return Some(Reason::ScopeFunclet { owner: table });
             }
-            if p.forwarded && pointer(self.image, p.site) == Some(target) {
+            if p.forwarded() && pointer(self.image, p.site) == Some(target) {
                 return Some(Reason::ProposerDemoted { proposer: target });
             }
         }
-        if !p.forwarded && self.table_slots.contains(&p.site) {
+        if !p.forwarded() && self.table_slots.contains(&p.site) {
             return Some(Reason::Data);
         }
         if self.guard_refuses(p.target) {
@@ -624,7 +707,7 @@ impl Engine<'_, '_, '_> {
             // (only a relocated pointer is refused there), but refused by the
             // guard it takes the laboratory's first reason that applies:
             // `Data` for a consumed slot comes before `NotInGuardTable`.
-            return Some(if p.forwarded && self.table_slots.contains(&p.site) {
+            return Some(if p.forwarded() && self.table_slots.contains(&p.site) {
                 Reason::Data
             } else {
                 Reason::NotInGuardTable
@@ -700,7 +783,7 @@ impl Engine<'_, '_, '_> {
                         self.profile.refresh_work[2][2] += 1;
                     }
                     let refusal = self.root_refusal(&self.root_proposals[index]);
-                    self.root_proposals[index].admissible = refusal.is_none();
+                    self.root_proposals[index].set(Root::ADMISSIBLE, refusal.is_none());
                     admitted |= refusal.is_none();
                     reason = reason.or(refusal);
                     if matches!(
@@ -722,9 +805,9 @@ impl Engine<'_, '_, '_> {
             ) && (admitted || self.support.has_calls(id) || origin.is_none());
             if admitted || self.support.has_calls(id) || origin.is_some() {
                 for index in begin..end {
-                    let observed = self.root_proposals[index].admissible
-                        || (keep_early && self.root_proposals[index].observed);
-                    self.root_proposals[index].observed = observed;
+                    let observed = self.root_proposals[index].admissible()
+                        || (keep_early && self.root_proposals[index].observed());
+                    self.root_proposals[index].set(Root::OBSERVED, observed);
                 }
             }
             begin = end;
@@ -829,3 +912,25 @@ mod root_review_tests;
 #[cfg(test)]
 #[cfg(rdex_x86_lab)]
 pub(super) use root_review_tests::engine as review_engine;
+
+impl Engine<'_, '_, '_> {
+    /// Called only during the pre-read, while roots are still in site order.
+    /// The source scan already established each contiguous relocated-pointer
+    /// run, including pointers whose known target needed no root proposal.
+    pub(super) fn mark_dispatch_run(&mut self, table: u32, from: u32) {
+        let begin = self.root_proposals.partition_point(|p| p.site < from);
+        let Some(first) = self.root_proposals.get(begin) else {
+            return;
+        };
+        let run = first.run();
+        if run > table {
+            return;
+        }
+        for p in &mut self.root_proposals[begin..] {
+            if p.run() != run || p.suspect() || self.checkpoint.poll() {
+                break;
+            }
+            p.set(Root::SUSPECT, true);
+        }
+    }
+}

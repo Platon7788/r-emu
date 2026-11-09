@@ -1318,6 +1318,314 @@ mod host_free {
         );
     }
 
+    // -----------------------------------------------------------------------
+    // A frame reconstructed from a register no unwind restores
+    // -----------------------------------------------------------------------
+
+    /// Where `framed_memory`'s function returns to in these fixtures: the
+    /// body of a function at `MODULE + 0x600` whose frame register is the one
+    /// under test.
+    const SET_ON_REGISTER: u64 = MODULE + 0x640;
+    /// `Rsp` in that body, once the frame at `MODULE + 0x300` has returned.
+    const BODY_RSP: u64 = STACK + 0x130;
+    /// A stale frame: a stack address a callee left in the register, holding
+    /// a plausible return address at `+ 0x28`, as a real stack can.
+    const STALE: u64 = STACK + 0x800;
+
+    /// `framed_memory` with `sub rsp, 28h; mov <register>, rsp` at
+    /// `MODULE + 0x600`, its info at `+ 0xa00` (`ALLOC_SMALL 0x28`, then
+    /// `SET_FPREG` at 7, `FrameRegister` as given, `FrameOffset` 0), and an
+    /// honest frame above: `RETURN` at `[BODY_RSP + 0x28]`, then zero. `STALE`
+    /// is laid out the same way.
+    fn frame_set_on(frame_register: u8) -> OwnedMemory {
+        let mut memory = framed_memory();
+        memory
+            .write(
+                MODULE + 0x600,
+                &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0xc4, 0x90],
+            )
+            .unwrap();
+        memory.write(MODULE + 0x640, &[0x90; 8]).unwrap();
+        memory
+            .write(
+                MODULE + 0xa00,
+                &[1, 7, 2, frame_register, 0x07, 0x03, 0x04, 0x42],
+            )
+            .unwrap();
+        memory.write_u64(STACK + 0x128, SET_ON_REGISTER).unwrap();
+        memory.write_u64(BODY_RSP + 0x28, RETURN).unwrap();
+        memory.write_u64(BODY_RSP + 0x30, 0).unwrap();
+        memory.write_u64(STALE + 0x28, RETURN).unwrap();
+        memory.write_u64(STALE + 0x30, 0).unwrap();
+        memory
+    }
+
+    fn set_on_table() -> Vec<rdex::PeRuntimeFunction> {
+        vec![entry(0x300, 0x310, 0x800), entry(0x600, 0x660, 0xa00)]
+    }
+
+    fn walk_set_on(memory: &OwnedMemory, context: &ThreadContext) -> Vec<Frame> {
+        rdex::call_stack(
+            memory,
+            &NoProcess,
+            context,
+            &|_| Some(set_on_table()),
+            &[],
+            64,
+        )
+        .unwrap()
+    }
+
+    /// Two frames, the review's scenario: a callee left a stack address in
+    /// `Rax`, and the frame above it is a `.setframe rax, 0`. The host would
+    /// read `RETURN` off that stale value. The frame the return address led
+    /// to is real and is reported; what lies past it is not vouched for.
+    #[test]
+    fn a_frame_set_on_rax_past_the_first_stops_by_name_on_a_stale_rax() {
+        let mut context = context(MODULE + 0x308, STACK + 0x100);
+        context.gpr[0] = STALE;
+        let frames = walk_set_on(&frame_set_on(0), &context);
+        assert_eq!(frames.len(), 2, "{frames:#x?}");
+        assert_eq!(frames[0].how, FrameKind::Context);
+        assert_eq!(frames[1].rip, SET_ON_REGISTER);
+        assert_eq!(frames[1].rsp, BODY_RSP);
+        assert_eq!(frames[1].how, FrameKind::Unwound);
+        let stop = frames[1].stop.clone().expect("the walk says why it ended");
+        assert_eq!(stop, WalkStop::VolatileFrameRegister { register: 0 });
+        assert_eq!(stop.code(), Some("PE0072"));
+        assert!(stop.to_string().contains("register 0"), "{stop}");
+    }
+
+    /// The dependent return-address read fails for stale RAX=0. The walk
+    /// must still name the volatile dependency, not generic UnwindFailed.
+    #[test]
+    fn a_frame_set_on_rax_past_the_first_names_an_unreadable_stale_rax() {
+        let mut context = context(MODULE + 0x308, STACK + 0x100);
+        context.gpr[0] = 0;
+        let frames = walk_set_on(&frame_set_on(0), &context);
+        assert_eq!(frames.len(), 2, "{frames:#x?}");
+        assert_eq!(frames[1].rip, SET_ON_REGISTER);
+        assert_eq!(frames[1].how, FrameKind::Unwound);
+        assert_eq!(
+            frames[1].stop,
+            Some(WalkStop::VolatileFrameRegister { register: 0 })
+        );
+    }
+
+    /// The honest value is no better placed: past the first frame the walk
+    /// cannot tell it from a stale one, so it stops all the same.
+    #[test]
+    fn a_frame_set_on_rax_past_the_first_stops_even_on_the_right_rax() {
+        let mut context = context(MODULE + 0x308, STACK + 0x100);
+        context.gpr[0] = BODY_RSP;
+        let frames = walk_set_on(&frame_set_on(0), &context);
+        assert_eq!(frames.len(), 2, "{frames:#x?}");
+        assert_eq!(
+            frames[1].stop,
+            Some(WalkStop::VolatileFrameRegister { register: 0 })
+        );
+    }
+
+    /// The first frame's `Rax` is the thread's own, so that frame unwinds as
+    /// the host unwinds it, and an ordinary `Unwound` frame follows.
+    #[test]
+    fn the_first_frame_set_on_a_captured_rax_unwinds() {
+        let mut context = context(SET_ON_REGISTER, BODY_RSP);
+        context.gpr[0] = BODY_RSP;
+        let frames = walk_set_on(&frame_set_on(0), &context);
+        assert_eq!(frames.len(), 2, "{frames:#x?}");
+        assert_eq!(frames[0].how, FrameKind::Context);
+        assert_eq!(frames[0].stop, None);
+        assert_eq!(frames[1].rip, RETURN);
+        assert_eq!(frames[1].rsp, BODY_RSP + 0x30);
+        assert_eq!(frames[1].how, FrameKind::Unwound);
+        assert_eq!(frames[1].stop, Some(WalkStop::EndOfStack));
+    }
+
+    /// A return address before the `SET_FPREG` code replays nothing that reads
+    /// the register, so nothing stops: the walk stops where the frame rests on
+    /// the register, not where the function merely names it.
+    #[test]
+    fn a_pc_before_the_set_fpreg_reads_no_register_and_walks_on() {
+        let mut memory = frame_set_on(0);
+        memory.write_u64(STACK + 0x128, MODULE + 0x605).unwrap();
+        let mut context = context(MODULE + 0x308, STACK + 0x100);
+        context.gpr[0] = STALE;
+        let frames = walk_set_on(&memory, &context);
+        assert_eq!(frames.len(), 3, "{frames:#x?}");
+        assert_eq!(frames[2].rip, RETURN);
+        assert_eq!(frames[2].stop, Some(WalkStop::EndOfStack));
+    }
+
+    /// A frame past the first reached through a leaf is as far from the
+    /// thread's own registers as one reached by an unwind.
+    #[test]
+    fn a_leaf_return_into_a_frame_set_on_rax_stops_by_name() {
+        let mut memory = frame_set_on(0);
+        memory.write_u64(STACK + 0x200, SET_ON_REGISTER).unwrap();
+        let mut context = context(RETURN, STACK + 0x200);
+        context.gpr[0] = STALE;
+        let frames = walk_set_on(&memory, &context);
+        assert_eq!(frames.len(), 2, "{frames:#x?}");
+        assert_eq!(frames[1].how, FrameKind::LeafReturn);
+        assert_eq!(
+            frames[1].stop,
+            Some(WalkStop::VolatileFrameRegister { register: 0 })
+        );
+    }
+
+    /// The rule is the calling convention's, not `Rax`'s: every volatile
+    /// frame register stops the walk, and no nonvolatile one does.
+    #[test]
+    fn only_a_volatile_frame_register_stops_the_walk() {
+        for register in 1u8..16 {
+            if register == 4 {
+                continue;
+            }
+            let mut context = context(MODULE + 0x308, STACK + 0x100);
+            context.gpr[usize::from(register)] = BODY_RSP;
+            let frames = walk_set_on(&frame_set_on(register), &context);
+            if matches!(register, 1 | 2 | 8..=11) {
+                assert_eq!(frames.len(), 2, "register {register}: {frames:#x?}");
+                assert_eq!(
+                    frames[1].stop,
+                    Some(WalkStop::VolatileFrameRegister { register }),
+                    "register {register}"
+                );
+            } else {
+                assert_eq!(frames.len(), 3, "register {register}: {frames:#x?}");
+                assert_eq!(frames[2].rip, RETURN, "register {register}");
+                assert_eq!(
+                    frames[2].stop,
+                    Some(WalkStop::EndOfStack),
+                    "register {register}"
+                );
+            }
+        }
+    }
+
+    /// `lea rsp, [rcx + 8]; ret` at a return address: the epilogue path reads
+    /// the frame register too.
+    #[test]
+    fn an_epilogue_lea_off_a_volatile_frame_register_stops_the_walk() {
+        let mut memory = frame_set_on(1);
+        memory
+            .write(MODULE + 0x650, &[0x48, 0x8d, 0x61, 0x08, 0xc3])
+            .unwrap();
+        memory.write_u64(STACK + 0x128, MODULE + 0x650).unwrap();
+        let mut context = context(MODULE + 0x308, STACK + 0x100);
+        context.gpr[1] = BODY_RSP;
+        let frames = walk_set_on(&memory, &context);
+        assert_eq!(frames.len(), 2, "{frames:#x?}");
+        assert_eq!(
+            frames[1].stop,
+            Some(WalkStop::VolatileFrameRegister { register: 1 })
+        );
+    }
+
+    /// A failing pop depends on the volatile LEA before it can complete.
+    #[test]
+    fn a_volatile_epilogue_lea_names_its_dependency_before_an_unreadable_pop() {
+        let mut memory = frame_set_on(1);
+        memory
+            .write(MODULE + 0x650, &[0x48, 0x8d, 0x61, 0, 0x5b, 0xc3])
+            .unwrap();
+        memory.write_u64(STACK + 0x128, MODULE + 0x650).unwrap();
+        let mut context = context(MODULE + 0x308, STACK + 0x100);
+        context.gpr[1] = 0;
+        let frames = walk_set_on(&memory, &context);
+        assert_eq!(frames.len(), 2, "{frames:#x?}");
+        assert_eq!(
+            frames[1].stop,
+            Some(WalkStop::VolatileFrameRegister { register: 1 })
+        );
+    }
+
+    /// The captured context really owns RCX; its unreadable pop is a memory
+    /// failure, not the later-frame stale-register refusal.
+    #[test]
+    fn a_captured_volatile_epilogue_lea_with_an_unreadable_pop_stays_an_unwind_failure() {
+        let mut memory = frame_set_on(1);
+        memory
+            .write(MODULE + 0x650, &[0x48, 0x8d, 0x61, 0, 0x5b, 0xc3])
+            .unwrap();
+        let mut context = context(MODULE + 0x650, BODY_RSP);
+        context.gpr[1] = 0;
+        let frames = walk_set_on(&memory, &context);
+        assert_eq!(frames.len(), 1, "{frames:#x?}");
+        assert!(
+            matches!(frames[0].stop, Some(WalkStop::UnwindFailed { .. })),
+            "{frames:#x?}"
+        );
+    }
+
+    /// A chained fragment with `rcx` as its frame register and no `SET_FPREG`
+    /// of its own: its establisher frame comes from `rcx`, and a save read off
+    /// that frame rests on it. Without a save nothing does.
+    #[test]
+    fn a_save_read_off_a_volatile_frame_stops_the_walk_and_no_save_does_not() {
+        for (count, saves) in [(2u8, true), (0, false)] {
+            let mut memory = frame_set_on(1);
+            // Version 1, UNW_FLAG_CHAININFO, no prologue, `count` slots, rcx.
+            let mut info = vec![0x21, 0, count, 1];
+            if saves {
+                // SAVE_NONVOL rbx at offset 0, slot 2 (16 bytes).
+                info.extend_from_slice(&[0x00, 0x34, 0x02, 0x00]);
+            }
+            // The primary, the plain `sub rsp, 28h` at +0x300.
+            for word in [0x300u32, 0x310, 0x800] {
+                info.extend_from_slice(&word.to_le_bytes());
+            }
+            memory.write(MODULE + 0xb00, &info).unwrap();
+            memory.write(MODULE + 0x680, &[0x90; 8]).unwrap();
+            memory.write_u64(STACK + 0x128, MODULE + 0x684).unwrap();
+            memory.write_u64(STALE + 0x10, 0x5151).unwrap();
+            let mut context = context(MODULE + 0x308, STACK + 0x100);
+            context.gpr[1] = STALE;
+            let frames = rdex::call_stack(
+                &memory,
+                &NoProcess,
+                &context,
+                &|_| Some(vec![entry(0x300, 0x310, 0x800), entry(0x680, 0x690, 0xb00)]),
+                &[],
+                64,
+            )
+            .unwrap();
+            if saves {
+                assert_eq!(frames.len(), 2, "{frames:#x?}");
+                assert_eq!(
+                    frames[1].stop,
+                    Some(WalkStop::VolatileFrameRegister { register: 1 })
+                );
+            } else {
+                assert_eq!(frames.len(), 3, "{frames:#x?}");
+                assert_eq!(frames[2].rip, RETURN);
+            }
+        }
+    }
+
+    /// The opt-in scan goes on from that stop as from any other, and its frame
+    /// says what it is. `RETURN` sits on the honest stack above the frame.
+    #[test]
+    fn an_asked_for_scan_goes_past_the_stop_and_says_so() {
+        let memory = frame_set_on(0);
+        let mut context = context(MODULE + 0x308, STACK + 0x100);
+        context.gpr[0] = STALE;
+        let tables = UnwindTables::new();
+        tables.insert(MODULE, set_on_table()).unwrap();
+        let frames = rdex::call_stack_with(
+            &memory,
+            &modules,
+            &context,
+            &tables,
+            &[],
+            &CallStackOptions::new(64).scan(true),
+        )
+        .unwrap();
+        assert_eq!(frames[2].rip, RETURN, "{frames:#x?}");
+        assert_eq!(frames[2].how, FrameKind::ScannedReturnAddress);
+    }
+
     /// M4: a stack that really ends at the `max`-th frame says so; the cap
     /// is named only when a next frame existed.
     #[test]

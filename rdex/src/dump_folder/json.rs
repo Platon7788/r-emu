@@ -703,6 +703,9 @@ pub(crate) fn string<'de, A: MapAccess<'de>>(
 ) -> Result<Option<String>, A::Error> {
     match scalar(cx, path, key, map)? {
         Scalar::Null => Ok(None),
+        Scalar::Str(s) if key == "sha256" && s.len() > 64 => {
+            Err(wrong(cx, path, key, "a SHA-256 string of at most 64 bytes"))
+        }
         Scalar::Str(s) => Ok(Some(s)),
         _ => Err(wrong(cx, path, key, "a string")),
     }

@@ -9,9 +9,10 @@
 //!   refuses as the taxonomy (design §3) says; an unexplained refusal is red;
 //! * the census reaches 0 unknown fields (cap 0, floor: every folder that
 //!   opens);
-//! * the v1 edit profile and the restore hold against this host's disk
-//!   files of equal `TimeDateStamp` (floor 100 modules matched; every field
-//!   that differs is declared; over-declared fields counted);
+//! * the v1 edit profile and the restore hold against identity-matched
+//!   disk twins, including the symbol store (floor 100 modules matched;
+//!   every differing field declared; generation-gone identities reported
+//!   separately, never passed; over-declared fields counted);
 //! * v2 internal consistency: the captured file is the analysis file past
 //!   the header page, and the sidecar copies (`api_sets`, `main_images`) are
 //!   the bytes the snapshot holds there;
@@ -29,6 +30,11 @@
 #[path = "dump_folder_local/mod.rs"]
 mod dump_folder_local;
 mod host_files;
+#[path = "dump_folder_corpus/memory64.rs"]
+mod memory64;
+mod symbol_store;
+#[path = "dump_folder_corpus/twins.rs"]
+mod twins;
 
 use std::path::Path;
 
@@ -44,7 +50,8 @@ use dump_folder_local::{Kind, Local};
 
 fn corpus() -> Option<Local> {
     let required = std::env::var("RDEX_REQUIRE_DUMP_FOLDER_CORPUS").as_deref() == Ok("1");
-    dump_folder_local::local(required, "the dump folder corpus")
+    let local = dump_folder_local::local(required, "the dump folder corpus")?;
+    twins::records_available().then_some(local)
 }
 
 /// The schema of the folder at `path`, from its manifest.
@@ -113,8 +120,9 @@ fn no_piece_of_a_v1_module_file_lies_past_its_original_size_of_image() {
 ///   restored `SizeOfImage` (`System32`, `SysWOW64`, or a `WinSxS`
 ///   component, where a side-by-side DLL such as the v6 common controls
 ///   lives), mapped and relocated to the module's base by `PeImage::load_at`;
-///   every byte must agree. A module with no such disk file is counted as
-///   could-not-compare, capped at 0 on this host;
+///   every byte must agree. HOST-26300: symbol-store twins are also read;
+///   closed, declared vanished-generation identities are reported as
+///   unavailable, never counted as compared;
 /// * the floors are the measured counts, per kind: 2 modules whose file is
 ///   longer than their `bytes` (one module, two folders) and 2 whose file
 ///   is shorter.
@@ -126,12 +134,13 @@ fn no_piece_of_a_v1_module_file_lies_past_its_original_size_of_image() {
 #[test]
 fn a_v1_module_whose_header_matches_its_file_is_served_whole() {
     let Some(local) = corpus() else { return };
-    let (mut longer, mut shorter, mut compared_modules, mut uncomparable) =
-        (0u32, 0u32, 0u32, 0u32);
+    let (mut longer, mut shorter, mut compared_modules, mut unavailable) = (0u32, 0u32, 0u32, 0u32);
+    let (mut signed, mut catalog, mut provenance) = (0u32, 0u32, 0u32);
     let mut wrong = Vec::new();
     // Every disk candidate that is there and could not be read: each is a
     // twin this test may have missed, so each keeps its path and OS error.
     let mut unread = host_files::HostFiles::new();
+    let mut twins = twins::Lookup::new();
     for folder in local.opens() {
         if schema_of(&local.root, folder) != 1 {
             continue;
@@ -196,25 +205,35 @@ fn a_v1_module_whose_header_matches_its_file_is_served_whole() {
             // I1: the newly served tail against the disk file.
             if whole && len > declared {
                 let captured = std::fs::read(&path).unwrap();
-                match disk_twin(&file, &captured, module.size, &mut unread) {
-                    None => {
-                        uncomparable += 1;
+                let identity = twins::Identity::of(&file, &captured, Some(module.size))
+                    .expect("the captured tail module has a PE identity");
+                match twins.resolve(&identity, &mut unread) {
+                    Err(error) => wrong.push(format!("{folder}: {error}")),
+                    Ok(twins::Outcome::Unavailable) => {
+                        unavailable += 1;
                         println!(
-                            "{folder}: {file}: no disk file of its TimeDateStamp and SizeOfImage: could not compare"
+                            "{folder}: {identity}: unavailable: generation gone; tail not compared"
                         );
                     }
-                    Some(disk_path) => {
+                    Ok(twins::Outcome::Available(twin)) => {
                         compared_modules += 1;
+                        match twin.tier {
+                            twins::Tier::EmbeddedValid => signed += 1,
+                            twins::Tier::CatalogValid => catalog += 1,
+                            twins::Tier::MsdlProvenance => provenance += 1,
+                        }
                         let (bytes, differing) =
-                            compare_tail(&s, module.base, module.size, declared, &disk_path);
+                            compare_tail(&s, module.base, module.size, declared, &twin.path);
+                        twins.compared(&identity);
                         println!(
-                            "{folder}: {file}: the tail past {declared} in read-only sections, outside the IAT, against {}: {bytes} bytes compared, {differing} differ",
-                            disk_path.display()
+                            "{folder}: {file}: the tail past {declared} in read-only sections, outside the IAT, against {} ({}): {bytes} bytes compared, {differing} differ",
+                            twin.path.display(),
+                            twin.tier
                         );
                         if bytes == 0 || differing != 0 {
                             wrong.push(format!(
                                 "{folder}: {file}: {bytes} tail bytes compared with {}, {differing} differ",
-                                disk_path.display()
+                                twin.path.display()
                             ));
                         }
                     }
@@ -241,49 +260,23 @@ fn a_v1_module_whose_header_matches_its_file_is_served_whole() {
             }
         }
     }
+    if let Err(error) = twins.finish() {
+        wrong.push(error);
+    }
+    unread.assert_at_most(0, "tail twin candidates");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(
         longer >= 2 && shorter >= 2,
         "{longer} modules served whole with a file longer than their bytes, {shorter} with one shorter: the corpus holds 2 of each"
     );
     assert!(
-        compared_modules >= 2 && uncomparable == 0,
-        "{compared_modules} tails compared with a disk file, {uncomparable} could not be (the cap is 0 on this host); disk candidates: {}",
+        compared_modules + unavailable == longer,
+        "{compared_modules} tails compared ({signed} embedded-valid, {catalog} live catalog-valid, {provenance} msdl-provenance); {unavailable} unavailable: generation gone, not compared; {longer} tails require a disposition; disk candidates: {}",
         unread.report()
     );
-}
-
-/// This host's disk file of `name` whose `TimeDateStamp` is `captured`'s and
-/// whose `SizeOfImage` is `size` (the module's restored one): `System32`,
-/// `SysWOW64`, then every `WinSxS` component directory that holds the name.
-///
-/// A candidate that is not there is no candidate; one that is there and
-/// cannot be read is kept in `unread`, with its path and OS error, for the
-/// message that judges `uncomparable`.
-fn disk_twin(
-    name: &str,
-    captured: &[u8],
-    size: u64,
-    unread: &mut host_files::HostFiles,
-) -> Option<std::path::PathBuf> {
-    let tds = fields(captured)?.tds;
-    let windows = Path::new(r"C:\Windows");
-    let mut dirs = vec![windows.join("System32"), windows.join("SysWOW64")];
-    if let Ok(entries) = std::fs::read_dir(windows.join("WinSxS")) {
-        dirs.extend(entries.flatten().map(|e| e.path()));
-    }
-    dirs.into_iter().map(|d| d.join(name)).find(|p| {
-        let bytes = match host_files::read(p) {
-            Ok(bytes) => bytes,
-            Err(failure) => {
-                if !failure.is_absent() {
-                    unread.leave_out(failure);
-                }
-                return false;
-            }
-        };
-        fields(&bytes).is_some_and(|f| f.tds == tds && f.size.1 == size)
-    })
+    println!(
+        "tails: {compared_modules} compared ({signed} embedded-valid, {catalog} live catalog-valid, {provenance} msdl-provenance); {unavailable} unavailable: generation gone, never counted as compared"
+    );
 }
 
 /// The bytes the snapshot serves (`CURRENT`) at `base + [declared, size)`,
@@ -384,7 +377,17 @@ fn the_manifests_totals_are_what_their_lists_hold() {
         }
         let regions = list("regions");
         check("regions_listed", regions.len() as u64);
-        // A row is dumped when it has a file or a capture segment.
+        let mut embedded: Vec<_> = list("memory64_ranges")
+            .iter()
+            .map(|range| {
+                let base = memory64::num(&range["base"]);
+                (base, base + memory64::num(&range["size"]))
+            })
+            .collect();
+        embedded.sort_unstable();
+        // A row is dumped when a file, segment or Memory64 range holds it.
+        // The producer counts hole filler as dumped; residency is checked
+        // separately by the independent Memory64 oracle.
         check(
             "regions_dumped",
             regions
@@ -394,6 +397,12 @@ fn the_manifests_totals_are_what_their_lists_hold() {
                         || r["capture_segments"]
                             .as_array()
                             .is_some_and(|s| !s.is_empty())
+                        || (!embedded.is_empty() && {
+                            let base = memory64::num(&r["base"]);
+                            let end = base + memory64::num(&r["size"]);
+                            let at = embedded.partition_point(|range| range.1 <= base);
+                            embedded.get(at).is_some_and(|range| range.0 < end)
+                        })
                 })
                 .count() as u64,
         );
@@ -438,15 +447,24 @@ fn snapshot(root: &Path, folder: &str) -> ProcessSnapshot {
 fn every_folder_opens_or_refuses_as_the_taxonomy_says() {
     let Some(local) = corpus() else { return };
     let mut wrong = Vec::new();
-    let (mut opened, mut kernel, mut placeholders, mut containers) = (0, 0, 0, 0);
+    let (mut opened, mut kernel, mut placeholders, mut staging, mut containers) = (0, 0, 0, 0, 0);
     for folder in dump_folder_local::directories(&local.root) {
         let loaded = DumpFolder::load(&local.root.join(&folder), &ReadOptions::new());
         let kind = local.kind_of(&folder);
         match loaded {
-            Ok(loaded) if kind == Some(Kind::Opens) => match loaded.into_snapshot(&files()) {
-                Ok(_) => opened += 1,
-                Err(e) => wrong.push(format!("{folder}: loads and its snapshot is refused: {e}")),
-            },
+            Ok(loaded)
+                if matches!(
+                    kind,
+                    Some(Kind::Opens | Kind::OpensUnrecorded | Kind::Memory64Unrecorded)
+                ) =>
+            {
+                match loaded.into_snapshot(&files()) {
+                    Ok(_) => opened += 1,
+                    Err(e) => {
+                        wrong.push(format!("{folder}: loads and its snapshot is refused: {e}"))
+                    }
+                }
+            }
             Err(e) if kind == Some(Kind::Kernel) && e.code() == "PE0281" => kernel += 1,
             Err(DumpFolderRefusal::NoManifest {
                 staged_sibling: Some(_),
@@ -456,7 +474,26 @@ fn every_folder_opens_or_refuses_as_the_taxonomy_says() {
                 staged_sibling: None,
                 temp_manifest: false,
                 ..
-            }) if kind.is_none() => containers += 1,
+            }) if kind == Some(Kind::Staging) => {
+                staging += 1;
+                assert!(
+                    dump_folder_local::staging_metadata_only(&local.root.join(&folder)),
+                    "{folder}: staging holds capture payload, not just owner metadata and empty directories"
+                );
+            }
+            Err(DumpFolderRefusal::NoManifest {
+                staged_sibling: None,
+                temp_manifest: false,
+                ..
+            }) if kind.is_none()
+                && !folder
+                    .rsplit('\\')
+                    .next()
+                    .unwrap()
+                    .starts_with(".vex-staging-") =>
+            {
+                containers += 1
+            }
             Ok(_) => wrong.push(format!(
                 "{folder}: opens, and the taxonomy says it does not"
             )),
@@ -465,16 +502,26 @@ fn every_folder_opens_or_refuses_as_the_taxonomy_says() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(
-        (opened, kernel, placeholders),
+        (opened, kernel, placeholders, staging),
         (
-            local.of(Kind::Opens).len(),
+            local.opens().len(),
             local.of(Kind::Kernel).len(),
-            local.of(Kind::Placeholder).len()
+            local.of(Kind::Placeholder).len(),
+            local.of(Kind::Staging).len()
         ),
         "every folder the taxonomy lists was met"
     );
     assert!(opened >= 21, "{opened} folders opened (floor 21)");
+    assert_eq!(staging, 1, "metadata-only staging population is pinned");
     assert!(containers >= 1, "{containers} containers");
+    assert_eq!(
+        (
+            local.of(Kind::OpensUnrecorded).len(),
+            local.of(Kind::Memory64Unrecorded).len()
+        ),
+        (2, 3),
+        "two folders await legacy recordings; three need a successor recording plan or an explicit stays-unrecorded decision (Memory64List oracle covers their bytes)"
+    );
 }
 
 /// The census: every field of every manifest is read, refused or ignored by
@@ -485,10 +532,19 @@ fn the_census_reaches_zero_unknown_fields() {
     let Some(local) = corpus() else { return };
     let mut unknown = Vec::new();
     let mut measured = 0;
-    for folder in local.opens() {
-        let loaded = DumpFolder::load(&local.root.join(folder), &ReadOptions::new()).unwrap();
+    for folder in dump_folder_local::directories(&local.root) {
+        if !local
+            .root
+            .join(&folder)
+            .join("dump_manifest.json")
+            .is_file()
+        {
+            continue;
+        }
+        let (_, diagnostics) =
+            DumpFolder::load_with_diagnostics(&local.root.join(&folder), &ReadOptions::new());
         measured += 1;
-        for r in loaded.diagnostics().by_code("PE0288") {
+        for r in diagnostics.by_code("PE0288") {
             unknown.push(format!("{folder}: {r}"));
         }
     }
@@ -511,7 +567,6 @@ struct Fields {
     image_base: (usize, u64),
     checksum: (usize, u64),
     dll_characteristics: u16,
-    tds: u32,
     directories: Vec<(usize, u64)>,
     sections: Vec<(usize, u64)>,
 }
@@ -539,7 +594,6 @@ fn fields(b: &[u8]) -> Option<Fields> {
         image_base: (base_at, image_base),
         checksum: (optional + 64, u64::from(u32_at(b, optional + 64))),
         dll_characteristics: u16_at(b, optional + 70),
-        tds: u32_at(b, e + 8),
         directories: [1usize, 4, 12, 13]
             .iter()
             .map(|i| {
@@ -556,11 +610,17 @@ fn fields(b: &[u8]) -> Option<Fields> {
     })
 }
 
-/// The v1 profile and the restore, against this host's disk files.
+/// The v1 profile and restore: the identity-recorded original cohort,
+/// exact twin records and current system filenames; private files outside
+/// this scope are explicitly not compared.
 #[test]
 fn the_v1_profile_and_the_restore_hold_against_this_hosts_disk_files() {
     let Some(local) = corpus() else { return };
-    let (mut matched, mut moved_on, mut over_declared) = (0, 0, 0);
+    let (mut matched, mut unavailable, mut over_declared) = (0, 0, 0);
+    let (mut signed, mut catalog, mut provenance) = (0, 0, 0);
+    let mut out_of_scope = 0;
+    let mut unread = host_files::HostFiles::new();
+    let mut twins = twins::Lookup::new();
     let mut wrong = Vec::new();
     for folder in local
         .opens()
@@ -568,12 +628,6 @@ fn the_v1_profile_and_the_restore_hold_against_this_hosts_disk_files() {
         .filter(|f| schema_of(&local.root, f) == 1)
     {
         let s = snapshot(&local.root, folder);
-        let wide = s.architecture() == ProcessArchitecture::X64;
-        let system = if wide {
-            r"C:\Windows\System32"
-        } else {
-            r"C:\Windows\SysWOW64"
-        };
         let passport = s.folder_passport().unwrap();
         for fm in &passport.modules {
             let Some(module) = s.module_at(fm.base) else {
@@ -586,18 +640,42 @@ fn the_v1_profile_and_the_restore_hold_against_this_hosts_disk_files() {
             {
                 continue;
             }
-            let Ok(disk) = std::fs::read(Path::new(system).join(&fm.name)) else {
-                continue;
-            };
             let captured = std::fs::read(fm.captured_file.as_ref().unwrap()).unwrap();
-            let (Some(d), Some(c)) = (fields(&disk), fields(&captured)) else {
-                continue;
+            let identity = twins::Identity::of(&fm.name, &captured, Some(module.size))
+                .expect("the captured profile module has a PE identity");
+            let view_bitness = if s.architecture() == ProcessArchitecture::X64 {
+                64
+            } else {
+                32
             };
-            if d.tds != c.tds {
-                moved_on += 1;
+            if !twins::profile_in_scope(&identity, view_bitness) {
+                out_of_scope += 1;
+                println!("{folder}: {identity}: out of profile scope; not compared");
                 continue;
             }
+            let twin = match twins.resolve(&identity, &mut unread) {
+                Ok(twins::Outcome::Available(twin)) => twin,
+                Ok(twins::Outcome::Unavailable) => {
+                    unavailable += 1;
+                    println!(
+                        "{folder}: {identity}: unavailable: generation gone; profile not compared"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    wrong.push(format!("{folder}: {error}"));
+                    continue;
+                }
+            };
+            let disk = host_files::read_or_panic(&twin.path);
+            let d = fields(&disk).expect("the admitted twin has PE fields");
+            let c = fields(&captured).expect("the captured module has PE fields");
             matched += 1;
+            match twin.tier {
+                twins::Tier::EmbeddedValid => signed += 1,
+                twins::Tier::CatalogValid => catalog += 1,
+                twins::Tier::MsdlProvenance => provenance += 1,
+            }
             let name = format!("{folder}: {}", fm.name);
             // The restore.
             let image = s.memory(OriginSet::IMAGE);
@@ -680,9 +758,16 @@ fn the_v1_profile_and_the_restore_hold_against_this_hosts_disk_files() {
                     "a section's raw size and offset",
                 );
             }
+            twins.compared(&identity);
         }
     }
-    println!("matched {matched}, moved on {moved_on}, over-declared fields {over_declared}");
+    if let Err(error) = twins.finish() {
+        wrong.push(error);
+    }
+    unread.assert_at_most(0, "profile twin candidates");
+    println!(
+        "matched {matched} ({signed} embedded-valid, {catalog} live catalog-valid, {provenance} msdl-provenance), {unavailable} unavailable: generation gone (not compared), {out_of_scope} out of profile scope (not compared), over-declared fields {over_declared}"
+    );
     assert!(
         wrong.is_empty(),
         "{}",
@@ -858,6 +943,7 @@ fn the_worlds_of_every_folder() {
             passport.process.wow64,
         ) {
             (2, 32, Some(true)) => ProcessWorlds::Wow64Both,
+            (2, 64, _) => ProcessWorlds::Native,
             (1, 64, _) => ProcessWorlds::Native,
             (1, 32, _) => ProcessWorlds::Wow64GuestOnly,
             other => panic!("{folder}: {other:?}"),
@@ -901,7 +987,12 @@ fn the_worlds_of_every_folder() {
             {
                 wrong.push(format!("{folder}: no 64-bit module above 4 GiB"));
             }
-            if s.architecture() != ProcessArchitecture::X86
+            let context_arch = if manifest["capture"]["context_arch"] == "x64" {
+                ProcessArchitecture::X64
+            } else {
+                ProcessArchitecture::X86
+            };
+            if s.architecture() != context_arch
                 || s.address_width() != rdex::piece_memory::AddressWidth::Bits64
             {
                 wrong.push(format!(

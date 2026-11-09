@@ -641,9 +641,16 @@ mod host {
         // `object` failing to read one is not allowed at all.
         // measured: 2026-09-24, System32 0 unreadable and 42 refused by
         // PeImage::load, SysWOW64 0 unreadable and 11 refused.
+        // measured: 2026-11-07, after the Windows update of that day (build
+        // 26200.9711): System32 0 unreadable and 44 refused, every one a
+        // managed (IL) image, as many as pe_resource_facts_host_oracle
+        // compares through the byte seam alone; SysWOW64 0 unreadable and 18
+        // refused, 12 managed images and six 8,960-byte 16-bit stubs that
+        // arrived with the update (compobj, ole2, ole2disp, ole2nls, storage,
+        // typelib).
         const LEFT_OUT: [(&str, usize, usize); 2] = [
-            (r"C:\Windows\System32", 0, 42),
-            (r"C:\Windows\SysWOW64", 0, 11),
+            (r"C:\Windows\System32", 0, 44),
+            (r"C:\Windows\SysWOW64", 0, 18),
         ];
         for (dir, unreadable_cap, unloadable_cap) in LEFT_OUT {
             let (mut files, mut compared, mut unloadable, mut object_refused) =

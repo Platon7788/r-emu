@@ -5,7 +5,8 @@
 //!
 //! The same loop `RtlUnwindEx` and the host's `RtlCaptureStackBackTrace`
 //! run, read-only: find the `RUNTIME_FUNCTION` that holds the pc, hand it to
-//! [`virtual_unwind`], take the caller's context, repeat. The lookup is the
+//! [`virtual_unwind`](crate::unwind::virtual_unwind), take the caller's
+//! context, repeat. The lookup is the
 //! host's: the module that contains the pc and its `.pdata` first, then the
 //! dynamic function tables (`RtlAddFunctionTable`, a dump's stream 13) for a
 //! pc in no module, the first covering table answering. A pc inside a module
@@ -24,19 +25,29 @@
 //! The walk ends at the first frame it cannot unwind, and the last [`Frame`]
 //! carries the reason in [`Frame::stop`] ([`WalkStop`]): the natural end
 //! (a return address of zero — the frame below `RtlUserThreadStart`), or a
-//! named stop (`PE0072`). **It never guesses past one by default.** In one
-//! place that makes it stricter than the host: a pc in no module and in no
+//! named stop (`PE0072`). **It never guesses past one by default.** In two
+//! places that makes it stricter than the host. A pc in no module and in no
 //! dynamic table is [`WalkStop::NoFunctionEntry`] here, where
 //! `RtlWalkFrameChain` would treat it as a leaf and pop `[rsp]` — for code
 //! nothing describes, "the return address is on top of the stack" is a
 //! guess, and a dump analyst is better served by the named stop and the
 //! opt-in scan ([`CallStackOptions::scan`]) than by a frame that may be a
-//! spilled pointer.
+//! spilled pointer. And past the first frame, a frame whose unwind reads a
+//! volatile register is [`WalkStop::VolatileFrameRegister`] here, where the
+//! host reads what the register still holds: `.setframe rax, 0` is the shape
+//! that does it. Only the first frame's registers are the thread's own; no
+//! unwind restores `Rax`, so below that frame it is whatever a callee left,
+//! and a stale value that points into the stack yields a return address read
+//! from nowhere the tables describe.
+//! [`virtual_unwind`](crate::unwind::virtual_unwind) itself stays the host's
+//! on the context it is given. [`crate::winapi::exceptions`] draws the same
+//! line for its own reason, and at the first frame too.
 //!
 //! # What it reads
 //!
 //! Everything through `memory`: the stack, the code bytes at each pc (the
-//! epilogue check of [`virtual_unwind`] reads them), the `UNWIND_INFO`s and
+//! epilogue check of [`virtual_unwind`](crate::unwind::virtual_unwind) reads
+//! them), the `UNWIND_INFO`s and
 //! the `.pdata`. For a dump whose module pages were not captured —
 //! `MiniDumpNormal` captures none — [`crate::MinidumpLoader::call_stack_of`]
 //! hands a memory that falls back to the module's image on disk; see
@@ -61,7 +72,7 @@ use crate::pe_exception::{
 };
 use crate::process_trait::{DynamicFunctionTable, ModuleHit, ProcessArchitecture, ProcessTrait};
 use crate::thread_context::ThreadContext;
-use crate::unwind::{HandlerType, virtual_unwind};
+use crate::unwind::{HandlerType, virtual_unwind_traced};
 
 /// Index of RSP in [`ThreadContext::gpr`].
 const GPR_RSP: usize = 4;
@@ -98,7 +109,8 @@ pub struct Frame {
 pub enum FrameKind {
     /// The first frame: the thread's context as handed in.
     Context,
-    /// [`virtual_unwind`] of the frame above, through its `RUNTIME_FUNCTION`.
+    /// [`virtual_unwind`](crate::unwind::virtual_unwind) of the frame above,
+    /// through its `RUNTIME_FUNCTION`.
     Unwound,
     /// The frame above was a leaf — inside a module (or a dynamic table's
     /// range) but in no entry — so its return address was at `[rsp]`.
@@ -136,7 +148,7 @@ pub enum WalkStop {
         /// What the reader said.
         reason: String,
     },
-    /// [`virtual_unwind`] refused the frame.
+    /// [`virtual_unwind`](crate::unwind::virtual_unwind) refused the frame.
     UnwindFailed {
         /// What it said.
         reason: String,
@@ -166,6 +178,19 @@ pub enum WalkStop {
     ScanFoundNothing {
         /// The stop the scan tried to get past.
         after: Box<WalkStop>,
+    },
+    /// Past the first frame, this frame's unwind reads a volatile register:
+    /// `register` (in encoding order) is what `SET_FPREG` rebases `Rsp` on, or
+    /// what the saves are read off. No unwind restores such a register, so
+    /// here it holds what a callee left, and the frame it would give is not
+    /// one the tables vouch for. The first frame reads the thread's own, and
+    /// unwinds. This frame is real: a return address led to it. Shipped code
+    /// with such a frame makes no calls, so a walk meets it only as the first
+    /// frame: of all System32, 28 `.setframe rax, 0` functions and eight on
+    /// `r10` or `r11` in `smartscreen.dll` and `ThreatAssessment.dll`.
+    VolatileFrameRegister {
+        /// The register.
+        register: u8,
     },
 }
 
@@ -216,6 +241,10 @@ impl std::fmt::Display for WalkStop {
             WalkStop::StackDidNotMoveUp { from, to } => write!(
                 f,
                 "the next frame's rsp {to:#x} is not above this frame's {from:#x}"
+            ),
+            WalkStop::VolatileFrameRegister { register } => write!(
+                f,
+                "unwinding this frame reads register {register}, a volatile one no unwind restores, so past the first frame it holds what a callee left and the next frame would rest on that"
             ),
             WalkStop::LeftTheStack { rsp, stack } => write!(
                 f,
@@ -510,7 +539,7 @@ fn walk(
         // really ends at the `max`-th frame says `EndOfStack`, and
         // `MaxFrames` means a next frame existed and was not taken.
         let at_cap = frames.len() + 1 == max;
-        let step = lookup.and_then(|lookup| step(memory, &current, pc, rsp, lookup));
+        let step = lookup.and_then(|lookup| step(memory, &current, how, pc, rsp, lookup));
         let step = step.and_then(|(next, next_how)| {
             check_progress(rsp, &next, options.stack).map(|()| (next, next_how))
         });
@@ -621,18 +650,33 @@ fn find_entry(
 fn step(
     memory: &dyn MemoryTrait,
     current: &ThreadContext,
+    how: FrameKind,
     pc: u64,
     rsp: u64,
     lookup: Lookup,
 ) -> std::result::Result<(ThreadContext, FrameKind), WalkStop> {
     match lookup {
         Lookup::Entry { image_base, entry } => {
-            let unwound =
-                virtual_unwind(memory, image_base, pc, &entry, current, HandlerType::None)
-                    .map_err(|error| WalkStop::UnwindFailed {
+            let traced =
+                virtual_unwind_traced(memory, image_base, pc, &entry, current, HandlerType::None)
+                    .map_err(|error| {
+                    if how != FrameKind::Context
+                        && let Some(dependency) =
+                            error.downcast_ref::<crate::unwind::VolatileFrameDependency>()
+                    {
+                        return WalkStop::VolatileFrameRegister {
+                            register: dependency.register,
+                        };
+                    }
+                    WalkStop::UnwindFailed {
                         reason: format!("{error:#}"),
-                    })?;
-            Ok((unwound.context, FrameKind::Unwound))
+                    }
+                })?;
+            // Only the context handed in is the thread's own.
+            if let (true, Some(register)) = (how != FrameKind::Context, traced.volatile_read) {
+                return Err(WalkStop::VolatileFrameRegister { register });
+            }
+            Ok((traced.unwound.context, FrameKind::Unwound))
         }
         Lookup::Leaf => {
             let return_address = memory

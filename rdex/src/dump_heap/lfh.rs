@@ -361,7 +361,9 @@ pub(crate) fn walk_front_ends(
             if heap.width != width || heap.front_end != FrontEnd::Lfh {
                 continue;
             }
-            let Some(family) = heap.layout else { continue };
+            let Some(family) = walk.families[usize::from(ptr == 8)] else {
+                continue;
+            };
             let Some(layout) = layout::table(family, ptr) else {
                 continue;
             };

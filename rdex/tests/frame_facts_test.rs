@@ -259,6 +259,103 @@ fn the_far_forms_and_a_large_allocation_are_read_in_bytes() {
     );
 }
 
+/// The host gives no pointer for a `UWOP_SAVE_NONVOL_FAR`
+/// (`virtual_unwind_host_oracle.rs` measures it), so the frame facts oracle
+/// judges that register by value. This holds the judging itself: a right
+/// value agrees, a wrong one does not, on and off the 8-byte grid, and the
+/// pass goes to a far save only.
+#[test]
+fn a_far_save_with_no_pointer_is_judged_by_its_value_and_a_near_save_is_not() {
+    for displacement in [0x1_0008, 0x1_000b] {
+        let mut memory = memory();
+        put(
+            &mut memory,
+            0x3000,
+            &info(
+                1,
+                0,
+                20,
+                (0, 0),
+                &[
+                    save_nonvol_far(20, RDI, displacement),
+                    alloc_large(10, 0x2_0000),
+                    push(1, RBX),
+                ],
+                &[],
+            ),
+        );
+        let facts = facts_agreeing(&memory, &entry(0x1000, 0x1080, 0x3000));
+        let probe = frame_check::probe(&memory, BASE, &facts, &STACK).unwrap();
+        let unwound = rdex::facts::virtual_unwind(
+            &memory,
+            BASE,
+            probe.pc,
+            &facts.resolved,
+            &probe.context,
+            rdex::facts::HandlerType::None,
+        )
+        .unwrap();
+        let far = frame_check::far_integer_saves(&memory, BASE, &facts);
+        assert_eq!(far, [RDI]);
+
+        // What the host answers: the value restored, the pointer not written.
+        let mut host = unwound.restored_from.clone();
+        host.integer[usize::from(RDI)] = None;
+        let judge = |pointers: &rdex::facts::ContextPointers, gpr: &[u64; 16]| {
+            frame_check::compare(&facts, &probe, pointers, gpr, unwound.context.rip)
+        };
+        let (filled, judged) = frame_check::far_saves_by_value(&facts, &probe, &host, &far);
+        assert_eq!(judged, 1);
+        assert_eq!(judge(&filled, &unwound.context.gpr), Verdict::Agrees);
+
+        // The wrong value at the right slot is a disagreement.
+        let mut wrong = unwound.context.gpr;
+        wrong[usize::from(RDI)] ^= 8;
+        assert!(
+            matches!(judge(&filled, &wrong), Verdict::Disagrees(why) if why.contains("register 7")),
+            "displacement {displacement:#x}"
+        );
+
+        // With no far save named, the empty pointer is a disagreement, and
+        // a pointer the host did write is left as it is.
+        let (not_far, judged) = frame_check::far_saves_by_value(&facts, &probe, &host, &[]);
+        assert_eq!(judged, 0);
+        assert!(
+            matches!(judge(&not_far, &unwound.context.gpr), Verdict::Disagrees(why) if why.contains("register 7")),
+            "displacement {displacement:#x}"
+        );
+        let (kept, judged) =
+            frame_check::far_saves_by_value(&facts, &probe, &unwound.restored_from, &far);
+        assert_eq!(judged, 0);
+        assert_eq!(kept, unwound.restored_from);
+    }
+}
+
+#[test]
+fn a_near_save_is_not_a_far_save() {
+    let mut memory = memory();
+    put(
+        &mut memory,
+        0x3000,
+        &info(
+            1,
+            0,
+            20,
+            (0, 0),
+            &[
+                save_xmm(24, 6, 0x10),
+                save_nonvol(20, RDI, 0x18),
+                alloc_large(10, 0x2_0000),
+                alloc_large(9, 0x100),
+                push(1, RBX),
+            ],
+            &[],
+        ),
+    );
+    let facts = facts_agreeing(&memory, &entry(0x1000, 0x1080, 0x3000));
+    assert!(frame_check::far_integer_saves(&memory, BASE, &facts).is_empty());
+}
+
 #[test]
 fn a_fragment_is_folded_into_its_primary_and_answers_with_its_handler() {
     let mut memory = memory();

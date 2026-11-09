@@ -943,10 +943,13 @@ const STREAM_TABLE: [Row; 22] = [
 /// `pe_seeds_host_oracle.rs` (wave 6 task 2) names the four of
 /// `pe_process_host_oracle.rs`, the two symbolizer modules that carry TLS
 /// callbacks (`shlwapi.dll`, `dbghelp.dll`), and one image of its own —
-/// `appverifUI.dll`, the only `System32` DLL on this host with XFG hashes
-/// (42 of 45 CFG entries, measured 2026-09-19) — which joined the sample
-/// with it; every directory it declares is one the census already
-/// classifies, so `pe_ignored` stayed 0. `pe_cxx_eh_host_oracle.rs` (wave
+/// `appverifUI.dll`, which had XFG hashes when it came (42 of 45 CFG entries,
+/// measured 2026-09-19; the SDK build of 2026-11-04 has none) — which joined
+/// the sample with it; every directory it declares is one the census already
+/// classifies, so `pe_ignored` stayed 0. Its XFG leg now reads the SDK's
+/// `dxil.dll`, a `const` of its own, off-sample by choice: no `System32` image
+/// on this host has an XFG hash, and these counts stay over what Windows
+/// delivers. `pe_cxx_eh_host_oracle.rs` (wave
 /// 6 task 3) names the four CRT images — `vcruntime140.dll`,
 /// `vcruntime140_1.dll`, `msvcp140.dll`, `ucrtbase.dll` — which joined the
 /// sample with it; every directory they declare is one the census already
@@ -1039,9 +1042,10 @@ const PE_SAMPLE: &[(&str, &str)] = &[
         "C:\\Windows\\System32\\shlwapi.dll",
         "tests/pe_symbolizer_host_oracle.rs",
     ),
-    // Optional: the seeds oracle's XFG leg (fix round 1, L11). Absent, the
-    // presence counts run over the nine others and say so; the oracle skips
-    // its leg by name in lenient mode and fails under its strict variable.
+    // Optional: it comes with the SDK's Application Verifier (fix round 1,
+    // L11). Absent, the presence counts run over the nine others and say so;
+    // the oracle skips it by name in lenient mode and fails under its strict
+    // variable.
     (
         "C:\\Windows\\System32\\appverifUI.dll",
         "tests/pe_seeds_host_oracle.rs",
@@ -1095,8 +1099,8 @@ const PE_SAMPLE: &[(&str, &str)] = &[
     ),
 ];
 
-/// The sample images a host may lack — the XFG leg's `appverifUI.dll` and
-/// the type-recovery oracle's `msvcp140.dll` (the VC redistributable).
+/// The sample images a host may lack — the seeds oracle's `appverifUI.dll`
+/// and the type-recovery oracle's `msvcp140.dll` (the VC redistributable).
 const PE_SAMPLE_OPTIONAL: &[&str] = &[
     "C:\\Windows\\System32\\appverifUI.dll",
     "C:\\Windows\\System32\\msvcp140.dll",
@@ -1687,7 +1691,7 @@ mod census {
                 Ok(file) => file,
                 Err(error) if crate::PE_SAMPLE_OPTIONAL.contains(path) && error.is_absent() => {
                     report(&format!(
-                        "structure-census: `{path}` is not on this host ({error}); it is optional (the seeds oracle's XFG leg) and the presence counts run without it\n"
+                        "structure-census: `{path}` is not on this host ({error}); it is optional (the SDK's Application Verifier) and the presence counts run without it\n"
                     ));
                     continue;
                 }

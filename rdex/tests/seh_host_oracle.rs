@@ -1375,6 +1375,600 @@ mod oracle {
     }
 
     // -----------------------------------------------------------------------
+    // A frame set on Rax, which the host's dispatcher cannot be compared on
+    // -----------------------------------------------------------------------
+    //
+    // `.setframe rax, 0` under dispatch has no host answer to hold ours to,
+    // and these cases do not run one: it can take the test process with it.
+    // Measured 2026-11-06 on Windows 10.0.26200, twelve processes a row, on the
+    // fixtures below, with the filter stepping over the fault so no unwind
+    // pass follows:
+    //
+    // | the frame | `Rax` in the fault's context | filter once | repeatedly | died |
+    // |---|---|---|---|---|
+    // | has the scope, a callee faults | the frame | 9 | 3 | 0 |
+    // | has the scope, a callee faults | 1 | 8 | 4 | 0 |
+    // | has the scope, a callee faults | non-canonical | 9 | 3 | 0 |
+    // | its caller has the scope, a callee faults | the frame | 0 | 0 | 12 |
+    // | its caller has the scope, it faults itself | the frame | 0 | 0 | 12 |
+    // | has the scope, `FrameRegister` `rdx` | the frame | 3 | 0 | 9 |
+    //
+    // So the outcome does not follow the context's `Rax`: the first three rows
+    // are one distribution over three values, one of them right, and even the
+    // right value in the faulting frame itself does not reach the caller. The
+    // dispatcher unwinds a working copy that holds what the unwind needs of
+    // the nonvolatile state, and what it reads as `Rax` differs from process
+    // to process. An `EXCEPTION_EXECUTE_HANDLER` at the frame's own scope, which
+    // sends the unwind pass across it, overflowed the host's stack.
+    //
+    // The other volatile registers, measured the same day on the same shape
+    // with a callee that leaves the register alone: the frame has the scope, the
+    // register holds the frame in the fault's context, and the filter records
+    // the `EstablisherFrame` it is handed. 24 processes a row, the control 12:
+    //
+    // | the frame | filter once | repeatedly | died |
+    // |---|---|---|---|
+    // | no frame register (the control) | 12 | 0 | 0 |
+    // | `FrameRegister` `rdx` | 5 | 0 | 19 |
+    // | `FrameRegister` `rcx` | 7 | 0 | 17 |
+    // | `FrameRegister` `r8` | 17 | 0 | 7 |
+    // | `FrameRegister` `r9` | 5 | 0 | 19 |
+    // | `FrameRegister` `r10` | 10 | 0 | 14 |
+    // | `FrameRegister` `r11` | 7 | 0 | 17 |
+    // | a chained fragment on `rcx` that replays nothing | 7 | 0 | 17 |
+    // | the same, `rcx` holding `0x5151` | 7 | 0 | 17 |
+    //
+    // Every death was an access violation. All twelve filters of the control
+    // were handed the frame, and none of the 65 that ran on a volatile register
+    // was, though the context held it; the three values read out sat `0x13d0`
+    // below it, on the dispatcher's own stack. That is one fault shape and, but
+    // for the last row, one value of each register, so refusing every
+    // other shape and value is a conservative policy and not a measurement.
+    //
+    // So a dispatcher that reads the guest's register there is inventing an
+    // answer. Ours ends the walk by name: for `Rax` as it did before
+    // `virtual_unwind` learned these frames, and for the others newly, since
+    // the unwinder used to take them from the context as it takes a nonvolatile
+    // one. `RtlVirtualUnwind` itself is a different question,
+    // and has its answer on the context it is given:
+    // `virtual_unwind_host_oracle.rs` and `the_set_fpreg_records_refused_as_facts_unwind_as_the_host_unwinds_them`.
+
+    /// `UWOP_SET_FPREG`.
+    const UWOP_SET_FPREG: u8 = 3;
+
+    /// The `UNWIND_INFO` of [`rax_framed`]: `ALLOC_SMALL 0x28` at 4, `SET_FPREG`
+    /// at 7, and `FrameRegister` zero, which is `.setframe rax, 0`.
+    fn rax_frame_info(flags: u8, handler: Option<(u32, &[u8])>) -> Vec<u8> {
+        let slots = [
+            fx::code(7, UWOP_SET_FPREG, 0),
+            fx::code(4, fx::UWOP_ALLOC_SMALL, (0x28 / 8) - 1),
+        ];
+        let mut bytes = vec![1 | (flags << 3), 7, slots.len() as u8, 0];
+        for slot in slots {
+            bytes.extend_from_slice(&slot.to_le_bytes());
+        }
+        if let Some((rva, language_data)) = handler {
+            bytes.extend_from_slice(&rva.to_le_bytes());
+            bytes.extend_from_slice(language_data);
+        }
+        bytes
+    }
+
+    /// `sub rsp, 0x28; mov rax, rsp`, the frame recorded, a `call` of `callee`
+    /// inside a try range, and the shape of [`guarded`] after it. `Rax` holds
+    /// the frame at the call, as a hand-written `.setframe rax, 0` keeps it.
+    fn rax_framed(builder: &mut ModuleBuilder<'_>, callee: u64) -> Guarded {
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut try_begin = a.create_label();
+            let mut try_end = a.create_label();
+            let mut landing = a.create_label();
+            let mut done = a.create_label();
+            let mut end = a.create_label();
+            a.sub(rsp, 0x28)?;
+            a.mov(rax, rsp)?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + FRAME_RSP), rsp)?;
+            a.set_label(&mut try_begin)?;
+            a.call(callee)?;
+            a.nop()?;
+            a.set_label(&mut try_end)?;
+            a.mov(eax, 0x11)?;
+            a.jmp(done)?;
+            a.set_label(&mut landing)?;
+            a.mov(rcx, results)?;
+            a.mov(qword_ptr(rcx + LANDING_RAX), rax)?;
+            log(a, results, TAG_LANDING)?;
+            a.mov(eax, 7)?;
+            a.set_label(&mut done)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![try_begin, try_end, landing, end])
+        });
+        Guarded {
+            function,
+            try_begin: labels[0],
+            try_end: labels[1],
+            landing: labels[2],
+            end: labels[3],
+        }
+    }
+
+    /// A leaf with no `RUNTIME_FUNCTION`: a write to null, `Rax` as it came.
+    fn faulting_leaf(builder: &mut ModuleBuilder<'_>) -> u64 {
+        let (leaf, _) = builder.code(|a| {
+            a.xor(ecx, ecx)?;
+            a.mov(dword_ptr(rcx), 1)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        leaf
+    }
+
+    /// The refusal a dispatcher gives at such a frame.
+    fn assert_refused_at_the_rax_frame(error: &str, what: &str) {
+        for needle in [
+            "reads volatile register 0",
+            "what the host's dispatcher reads there is not the context's",
+        ] {
+            assert!(
+                error.contains(needle),
+                "{what}: the refusal must say `{needle}`; it says: {error}"
+            );
+        }
+    }
+
+    /// The search pass reaches a `.setframe rax, 0` with `Rax` holding the
+    /// frame, the best case there is, and ends there by name: the fault is
+    /// reported unhandled with the walk's reason, no filter runs at the frame
+    /// or past it. Before this the guest ran the filter and walked on, in
+    /// shapes where the host dies (the table above).
+    #[test]
+    fn the_search_pass_ends_by_name_at_a_frame_set_on_rax() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        for (arena_index, own_scope) in [(50, true), (51, false)] {
+            let what = if own_scope {
+                "the frame's own scope"
+            } else {
+                "its caller's scope"
+            };
+            let arena = Arena::new(arena_index);
+            let mut guest = Guest::bare(&arena);
+            let mut builder = ModuleBuilder::new(&arena, &mut guest);
+            let (thunk_rva, slot) = builder.handler_thunk();
+            let leaf = faulting_leaf(&mut builder);
+            let framed = rax_framed(&mut builder, leaf);
+            let filter_at = filter(&mut builder, TAG_FILTER, EXCEPTION_EXECUTE_HANDLER);
+            let top = if own_scope {
+                let scopes = scope_table(&[Scope {
+                    begin: builder.rva(framed.try_begin),
+                    end: builder.rva(framed.try_end),
+                    handler: builder.rva(filter_at),
+                    jump_target: builder.rva(framed.landing),
+                }]);
+                builder.function(
+                    framed.function,
+                    framed.end,
+                    rax_frame_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+                );
+                framed.function
+            } else {
+                builder.function(framed.function, framed.end, rax_frame_info(0, None));
+                let caller = guarded(&mut builder, |a| a.call(framed.function));
+                let scopes = scope_table(&[Scope {
+                    begin: builder.rva(caller.try_begin),
+                    end: builder.rva(caller.try_end),
+                    handler: builder.rva(filter_at),
+                    jump_target: builder.rva(caller.landing),
+                }]);
+                builder.function(
+                    caller.function,
+                    caller.end,
+                    guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+                );
+                caller.function
+            };
+            let module = builder.finish(thunk_rva, slot);
+            module.clear_results(&arena, &mut guest);
+            let error = run_guest(&module, &mut guest, top)
+                .expect_err("the walk ends, so the fault is unhandled")
+                .to_string();
+            assert_refused_at_the_rax_frame(&error, what);
+            assert!(
+                error.contains("STATUS_ACCESS_VIOLATION"),
+                "{what}: the fault stays the fault: {error}"
+            );
+            assert_eq!(
+                module.guest_results(&guest).log_names(),
+                Vec::<&str>::new(),
+                "{what}: no filter ran"
+            );
+        }
+    }
+
+    /// `RtlUnwindEx` from a callee, across a `.setframe rax, 0`: the unwind
+    /// pass reads the frame the same way, and is refused the same way.
+    #[test]
+    fn an_unwind_across_a_frame_set_on_rax_is_refused_by_name() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(52);
+        let mut guest = Guest::bare(&arena);
+        let unwind_ex = guest.trampoline("RtlUnwindEx");
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let context_buffer = builder.base() + 0x8000;
+        // RtlUnwindEx(TargetFrame = above the frame, TargetIp = this function's
+        // own `ret`, NULL, 0, a context buffer, NULL).
+        let (unwinder, labels) = builder.code(|a| {
+            let mut after = a.create_label();
+            let mut end = a.create_label();
+            a.sub(rsp, 0x38)?;
+            a.mov(rax, results)?;
+            a.mov(rcx, qword_ptr(rax + FRAME_RSP))?;
+            a.add(rcx, 0x30)?;
+            a.lea(rdx, qword_ptr(after))?;
+            a.xor(r8d, r8d)?;
+            a.xor(r9d, r9d)?;
+            a.mov(rax, context_buffer)?;
+            a.mov(qword_ptr(rsp + 0x20), rax)?;
+            a.mov(qword_ptr(rsp + 0x28), 0)?;
+            a.mov(rax, unwind_ex)?;
+            a.call(rax)?;
+            a.set_label(&mut after)?;
+            a.add(rsp, 0x38)?;
+            a.ret()?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![end])
+        });
+        let mut info = vec![1, 4, 1, 0];
+        info.extend_from_slice(&fx::code(4, fx::UWOP_ALLOC_SMALL, (0x38 / 8) - 1).to_le_bytes());
+        info.extend_from_slice(&[0, 0]);
+        builder.function(unwinder, labels[0], info);
+        let framed = rax_framed(&mut builder, unwinder);
+        builder.function(framed.function, framed.end, rax_frame_info(0, None));
+        let caller = guarded(&mut builder, |a| a.call(framed.function));
+        builder.function(caller.function, caller.end, guarded_unwind_info(0, None));
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        let error = run_guest(&module, &mut guest, caller.function)
+            .expect_err("the unwind cannot cross the frame")
+            .to_string();
+        assert_refused_at_the_rax_frame(&error, "RtlUnwindEx");
+    }
+
+    // -----------------------------------------------------------------------
+    // An establisher frame taken from a volatile register
+    // -----------------------------------------------------------------------
+    //
+    // A frame can name a volatile frame register and not need it to find its
+    // caller: `call_stack_host_oracle.rs` walks through such a chained fragment,
+    // which replays no save. Its establisher frame still comes from the
+    // register, and a dispatcher uses that value where a walk does not: it hands
+    // it to a language handler, and the unwind pass compares it to `TargetFrame`.
+
+    /// `UNW_FLAG_CHAININFO`.
+    const UNW_FLAG_CHAININFO: u8 = 4;
+
+    /// What [`rcx_established`] leaves in `rcx`: no frame of this stack.
+    const STALE_RCX: u64 = 0x5151;
+
+    /// [`rcx_established`]'s two table entries, and the shape of [`guarded`].
+    struct Fragmented {
+        fragment: u64,
+        body: Guarded,
+    }
+
+    /// `sub rsp, 0x28`, the primary, then a fragment that records the frame,
+    /// leaves [`STALE_RCX`] in `rcx` and calls `callee` inside a try range.
+    fn rcx_established(builder: &mut ModuleBuilder<'_>, callee: u64) -> Fragmented {
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut fragment = a.create_label();
+            let mut try_begin = a.create_label();
+            let mut try_end = a.create_label();
+            let mut landing = a.create_label();
+            let mut done = a.create_label();
+            let mut end = a.create_label();
+            a.sub(rsp, 0x28)?;
+            a.set_label(&mut fragment)?;
+            a.mov(rax, results)?;
+            a.mov(qword_ptr(rax + FRAME_RSP), rsp)?;
+            a.mov(rcx, STALE_RCX)?;
+            a.set_label(&mut try_begin)?;
+            a.call(callee)?;
+            a.nop()?;
+            a.set_label(&mut try_end)?;
+            a.mov(eax, 0x11)?;
+            a.jmp(done)?;
+            a.set_label(&mut landing)?;
+            log(a, results, TAG_LANDING)?;
+            a.mov(eax, 7)?;
+            a.set_label(&mut done)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![fragment, try_begin, try_end, landing, end])
+        });
+        Fragmented {
+            fragment: labels[0],
+            body: Guarded {
+                function,
+                try_begin: labels[1],
+                try_end: labels[2],
+                landing: labels[3],
+                end: labels[4],
+            },
+        }
+    }
+
+    /// Register [`rcx_established`]: the primary with `primary_info`, which
+    /// lands at `primary_info_rva`, and a fragment chained to it that has `rcx`
+    /// as its frame register and no codes of its own, so nothing it replays
+    /// reads the register.
+    fn register_rcx_established(
+        builder: &mut ModuleBuilder<'_>,
+        framed: &Fragmented,
+        primary_info: Vec<u8>,
+        primary_info_rva: u32,
+    ) {
+        builder.function(framed.body.function, framed.fragment, primary_info);
+        let mut chained = vec![1 | (UNW_FLAG_CHAININFO << 3), 0, 0, 1];
+        for word in [
+            builder.rva(framed.body.function),
+            builder.rva(framed.fragment),
+            primary_info_rva,
+        ] {
+            chained.extend_from_slice(&word.to_le_bytes());
+        }
+        builder.function(framed.fragment, framed.body.end, chained);
+    }
+
+    /// A leaf with no `RUNTIME_FUNCTION`: a write to null that leaves `rcx` alone.
+    fn faulting_leaf_keeping_rcx(builder: &mut ModuleBuilder<'_>) -> u64 {
+        let (leaf, _) = builder.code(|a| {
+            a.xor(eax, eax)?;
+            a.mov(dword_ptr(rax), 1)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        leaf
+    }
+
+    /// The refusal a dispatcher gives before it uses such a frame.
+    fn assert_refused_at_the_rcx_establisher(error: &str, what: &str) {
+        for needle in [
+            "takes its establisher frame from volatile register 1",
+            "what the host's dispatcher reads there is not the context's",
+        ] {
+            assert!(
+                error.contains(needle),
+                "{what}: the refusal must say `{needle}`; it says: {error}"
+            );
+        }
+    }
+
+    /// The primary's handler answers for the fragment, and would be called with
+    /// what `rcx` holds as `EstablisherFrame`: the search ends there by name.
+    #[test]
+    fn a_handler_is_not_called_with_an_establisher_frame_off_a_volatile_register() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(53);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let leaf = faulting_leaf_keeping_rcx(&mut builder);
+        let framed = rcx_established(&mut builder, leaf);
+        let filter_at = filter(&mut builder, TAG_FILTER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(framed.body.try_begin),
+            end: builder.rva(framed.body.try_end),
+            handler: builder.rva(filter_at),
+            jump_target: builder.rva(framed.body.landing),
+        }]);
+        let info = guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes)));
+        register_rcx_established(&mut builder, &framed, info, fx::SYNTH_INFO);
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        let outcome = run_guest(&module, &mut guest, framed.body.function);
+        let results = module.guest_results(&guest);
+        assert_eq!(
+            results.log_names(),
+            Vec::<&str>::new(),
+            "no filter ran, so none saw an establisher frame of {:#x}; the run answered {outcome:?}",
+            results.establisher
+        );
+        let error = outcome
+            .expect_err("the search ends, so the fault is unhandled")
+            .to_string();
+        assert_refused_at_the_rcx_establisher(&error, "the search pass");
+        assert!(
+            error.contains("STATUS_ACCESS_VIOLATION"),
+            "the fault stays the fault: {error}"
+        );
+    }
+
+    /// With no handler, the frame costs a search nothing: its caller is found
+    /// without the register, and the caller's filter runs. The unwind that
+    /// filter asks for compares every frame to its target, so it stops here.
+    #[test]
+    fn a_search_goes_past_such_a_frame_with_no_handler_and_the_unwind_stops_at_it() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(54);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let leaf = faulting_leaf_keeping_rcx(&mut builder);
+        let framed = rcx_established(&mut builder, leaf);
+        let info = guarded_unwind_info(0, None);
+        register_rcx_established(&mut builder, &framed, info, fx::SYNTH_INFO);
+        let filter_at = filter(&mut builder, TAG_FILTER, EXCEPTION_EXECUTE_HANDLER);
+        let caller = guarded(&mut builder, |a| a.call(framed.body.function));
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(caller.try_begin),
+            end: builder.rva(caller.try_end),
+            handler: builder.rva(filter_at),
+            jump_target: builder.rva(caller.landing),
+        }]);
+        builder.function(
+            caller.function,
+            caller.end,
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        let outcome = run_guest(&module, &mut guest, caller.function);
+        assert_eq!(
+            module.guest_results(&guest).log_names(),
+            vec!["filter"],
+            "the caller's filter ran and its landing pad did not; the run answered {outcome:?}"
+        );
+        let error = outcome
+            .expect_err("the unwind cannot cross the frame")
+            .to_string();
+        assert_refused_at_the_rcx_establisher(&error, "the unwind pass");
+    }
+
+    /// With no handler anywhere the search runs out past such a frame, and the
+    /// report it leaves holds what `rcx` held as that frame's establisher frame.
+    /// The value is kept, and marked: an analyst or a typed consumer must not
+    /// take `0x5151` for a recovered frame, and the frames either side of it
+    /// must not read as untrusted.
+    #[test]
+    fn an_unhandled_report_marks_an_establisher_frame_off_a_volatile_register() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(56);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let leaf = faulting_leaf_keeping_rcx(&mut builder);
+        let framed = rcx_established(&mut builder, leaf);
+        let info = guarded_unwind_info(0, None);
+        register_rcx_established(&mut builder, &framed, info, fx::SYNTH_INFO);
+        let caller = guarded(&mut builder, |a| a.call(framed.body.function));
+        builder.function(caller.function, caller.end, guarded_unwind_info(0, None));
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        let error =
+            run_guest(&module, &mut guest, caller.function).expect_err("nothing handles the fault");
+        let unhandled = error
+            .downcast_ref::<UnhandledException>()
+            .unwrap_or_else(|| panic!("the run's error is not an UnhandledException: {error:#}"));
+        let report = unhandled.to_string();
+        let in_range = |pc: u64, begin: u64, end: u64| (begin..end).contains(&pc);
+        let marked = unhandled
+            .frames
+            .iter()
+            .find(|frame| in_range(frame.pc, framed.fragment, framed.body.end))
+            .unwrap_or_else(|| panic!("the search reached the fragment: {report}"));
+        let beyond = unhandled
+            .frames
+            .iter()
+            .find(|frame| in_range(frame.pc, caller.function, caller.end))
+            .unwrap_or_else(|| panic!("the search went through the fragment: {report}"));
+        assert_eq!(marked.establisher_frame, STALE_RCX, "{report}");
+        assert_eq!(
+            marked.establisher_read,
+            Some(1),
+            "a typed reader must be told the value came from rcx: {report}"
+        );
+        assert_eq!(
+            beyond.establisher_read, None,
+            "the caller's establisher frame came from no volatile register: {report}"
+        );
+        for needle in ["establisher 0x5151 (untrusted", "volatile register 1, rcx"] {
+            assert!(
+                marked.to_string().contains(needle),
+                "the frame must say `{needle}`; it says: {marked}"
+            );
+            assert!(
+                report.contains(needle),
+                "the report must say `{needle}`; it says: {report}"
+            );
+        }
+        assert!(
+            !beyond.to_string().contains("untrusted"),
+            "the caller's establisher frame came from no volatile register: {beyond}"
+        );
+    }
+
+    /// `RtlUnwindEx` leaves `TargetFrame` in `rcx`, its first argument, and no
+    /// unwind changes it, so at this frame the register equals the target: a
+    /// frame that is not the target, with no handler, must not be taken for it.
+    #[test]
+    fn a_target_frame_is_not_matched_against_an_establisher_frame_off_a_volatile_register() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(55);
+        let mut guest = Guest::bare(&arena);
+        let unwind_ex = guest.trampoline("RtlUnwindEx");
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let context_buffer = builder.base() + 0x8000;
+        // RtlUnwindEx(TargetFrame = above the frame, TargetIp = this function's
+        // own `ret`, NULL, 0, a context buffer, NULL).
+        let (unwinder, labels) = builder.code(|a| {
+            let mut after = a.create_label();
+            let mut end = a.create_label();
+            a.sub(rsp, 0x38)?;
+            a.mov(rax, results)?;
+            a.mov(rcx, qword_ptr(rax + FRAME_RSP))?;
+            a.add(rcx, 0x100)?;
+            a.lea(rdx, qword_ptr(after))?;
+            a.xor(r8d, r8d)?;
+            a.xor(r9d, r9d)?;
+            a.mov(rax, context_buffer)?;
+            a.mov(qword_ptr(rsp + 0x20), rax)?;
+            a.mov(qword_ptr(rsp + 0x28), 0)?;
+            a.mov(rax, unwind_ex)?;
+            a.call(rax)?;
+            a.set_label(&mut after)?;
+            a.add(rsp, 0x38)?;
+            a.ret()?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![end])
+        });
+        let mut info = vec![1, 4, 1, 0];
+        info.extend_from_slice(&fx::code(4, fx::UWOP_ALLOC_SMALL, (0x38 / 8) - 1).to_le_bytes());
+        info.extend_from_slice(&[0, 0]);
+        let unwinder_info_size = info.len() as u32;
+        builder.function(unwinder, labels[0], info);
+        let framed = rcx_established(&mut builder, unwinder);
+        register_rcx_established(
+            &mut builder,
+            &framed,
+            guarded_unwind_info(0, None),
+            fx::SYNTH_INFO + unwinder_info_size,
+        );
+        let module = builder.finish(thunk_rva, slot);
+
+        module.clear_results(&arena, &mut guest);
+        let error = run_guest(&module, &mut guest, framed.body.function)
+            .expect_err("the unwind cannot take that frame for its target")
+            .to_string();
+        assert_refused_at_the_rcx_establisher(&error, "RtlUnwindEx");
+    }
+
+    // -----------------------------------------------------------------------
     // (c): __finally
     // -----------------------------------------------------------------------
 

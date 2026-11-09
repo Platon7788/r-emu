@@ -507,118 +507,151 @@ fn body_end(module: &Module<'_>, va: u64) -> Option<u64> {
     )
 }
 
-/// Read the body at `va` linearly to its end ([`body_end`]); a function
-/// with no `RUNTIME_FUNCTION` (a leaf) also ends at its first return, and
-/// every body at padding and at an indirect jump.
+/// Read only reachable blocks of the bounded body. Returns, padding and
+/// indirect jumps end a block; a direct branch may reach another block
+/// inside the same bound, including one after return/padding. An address is
+/// revisited for new IID evidence; one instruction budget bounds all visits.
 fn scan_body(module: &Module<'_>, va: u64) -> Option<Body> {
     if !module.is_code_va(va) {
         return None;
     }
     let end = body_end(module, va)?;
-    let rva = u32::try_from(va.checked_sub(module.base)?).ok()?;
-    let framed = module
-        .functions
-        .binary_search_by_key(&rva, |f| f.begin)
-        .is_ok();
     let bytes = module.bytes_at(va, usize::try_from(end.checked_sub(va)?).ok()?)?;
-    let mut decoder = Decoder::with_ip(64, &bytes, va, DecoderOptions::NONE);
-    // Registers holding the IID pointer (`rdx` on entry, and its copies);
-    // registers holding a half loaded from it (0 or 8).
-    let mut riid: Vec<Register> = vec![Register::RDX];
-    let mut loaded: Vec<(Register, u64)> = Vec::new();
+    // Every pending block carries the IID-pointer/half state at its edge.
+    // A conditional branch's fallthrough and target must not mutate each
+    // other's state while being decoded.
+    let mut pending = vec![(va, vec![Register::RDX], Vec::<(Register, u64)>::new())];
+    let mut seen = std::collections::HashSet::new();
+    let mut first_comparisons = std::collections::HashMap::new();
+    let mut outgoing = Vec::new();
+    let mut decoded = 0usize;
     let mut body = Body {
         halves: Vec::new(),
         unknown_immediate: false,
         hands_on: Vec::new(),
     };
-    for _ in 0..QI_WINDOW_INSNS {
-        if !decoder.can_decode() {
+    while let Some((start, mut riid, mut loaded)) = pending.pop() {
+        if decoded == QI_WINDOW_INSNS {
             break;
         }
-        let i = decoder.decode();
-        if i.is_invalid()
-            || i.mnemonic() == Mnemonic::Int3
-            || i.flow_control() == FlowControl::IndirectBranch
-            || (i.flow_control() == FlowControl::Return && !framed)
-        {
-            break;
-        }
-        if (0..i.op_count()).any(|op| {
-            matches!(i.op_kind(op), OpKind::Immediate64 | OpKind::Immediate32to64)
-                && i.immediate(op) == IUNKNOWN_HIGH_HALF
-        }) {
-            body.unknown_immediate = true;
-        }
-        if matches!(
-            i.flow_control(),
-            FlowControl::Call | FlowControl::UnconditionalBranch
-        ) && i.op0_kind() == OpKind::NearBranch64
-        {
-            let target = i.near_branch_target();
-            if target < va || target >= end {
-                body.hands_on.push(target);
-                // A jump out is a tail call: the body ends there, unless
-                // `.pdata` says it goes on.
-                if i.flow_control() == FlowControl::UnconditionalBranch && !framed {
+        let offset = usize::try_from(start.checked_sub(va)?).ok()?;
+        let mut decoder = Decoder::with_ip(64, &bytes[offset..], start, DecoderOptions::NONE);
+        while decoder.can_decode() && decoded < QI_WINDOW_INSNS {
+            // Evidence is a set: ordering of equivalent incoming edges
+            // must not spend the shared budget or suppress a different state.
+            riid.sort_unstable_by_key(|register| *register as u32);
+            loaded.sort_unstable_by_key(|(register, half)| (*register as u32, *half));
+            if !seen.insert((decoder.ip(), riid.clone(), loaded.clone())) {
+                break;
+            }
+            decoded += 1;
+            let i = decoder.decode();
+            if i.is_invalid()
+                || i.mnemonic() == Mnemonic::Int3
+                || matches!(
+                    i.flow_control(),
+                    FlowControl::IndirectBranch | FlowControl::Return
+                )
+            {
+                break;
+            }
+            if (0..i.op_count()).any(|op| {
+                matches!(i.op_kind(op), OpKind::Immediate64 | OpKind::Immediate32to64)
+                    && i.immediate(op) == IUNKNOWN_HIGH_HALF
+            }) {
+                body.unknown_immediate = true;
+            }
+            if matches!(
+                i.flow_control(),
+                FlowControl::Call
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::ConditionalBranch
+            ) && i.op0_kind() == OpKind::NearBranch64
+            {
+                let target = i.near_branch_target();
+                let inside = va <= target && target < end;
+                if i.flow_control() != FlowControl::Call && inside {
+                    pending.push((target, riid.clone(), loaded.clone()));
+                }
+                if !inside && i.flow_control() != FlowControl::ConditionalBranch {
+                    outgoing.push((i.ip(), target));
+                }
+                // A direct jump has no fallthrough, whether it stays in
+                // this body or hands the request to another function.
+                if i.flow_control() == FlowControl::UnconditionalBranch {
                     break;
                 }
             }
-        }
-        let dst = (i.op0_kind() == OpKind::Register).then(|| i.op0_register().full_register());
-        let mem_from_riid = i.op1_kind() == OpKind::Memory
-            && riid.contains(&i.memory_base())
-            && i.memory_index() == Register::None
-            && i.memory_size().size() == 8;
-        match i.mnemonic() {
-            Mnemonic::Mov
-                if dst.is_some()
-                    && i.op1_kind() == OpKind::Register
-                    && riid.contains(&i.op1_register().full_register()) =>
-            {
-                riid.push(dst.unwrap());
-                continue;
+            let dst = (i.op0_kind() == OpKind::Register).then(|| i.op0_register().full_register());
+            let mem_from_riid = i.op1_kind() == OpKind::Memory
+                && riid.contains(&i.memory_base())
+                && i.memory_index() == Register::None
+                && i.memory_size().size() == 8;
+            match i.mnemonic() {
+                Mnemonic::Mov
+                    if dst.is_some()
+                        && i.op1_kind() == OpKind::Register
+                        && riid.contains(&i.op1_register().full_register()) =>
+                {
+                    if !riid.contains(&dst.unwrap()) {
+                        riid.push(dst.unwrap());
+                    }
+                    continue;
+                }
+                Mnemonic::Mov if dst.is_some() && mem_from_riid => {
+                    let d = i.memory_displacement64();
+                    let dst = dst.unwrap();
+                    loaded.retain(|(r, _)| *r != dst);
+                    riid.retain(|r| *r != dst);
+                    if d == 0 || d == 8 {
+                        loaded.push((dst, d));
+                    }
+                    continue;
+                }
+                Mnemonic::Sub | Mnemonic::Cmp
+                    if dst.is_some()
+                        && i.op1_kind() == OpKind::Memory
+                        && i.memory_base() == Register::RIP
+                        && i.memory_size().size() == 8 =>
+                {
+                    if let Some(&(_, d)) = loaded.iter().find(|(r, _)| Some(*r) == dst) {
+                        let key = i.ip_rel_memory_address().wrapping_sub(d);
+                        let bit = if d == 0 { 1 } else { 2 };
+                        first_comparisons
+                            .entry(key)
+                            .and_modify(|at: &mut u64| *at = (*at).min(i.ip()))
+                            .or_insert(i.ip());
+                        match body.halves.iter_mut().find(|(k, _)| *k == key) {
+                            Some((_, mask)) => *mask |= bit,
+                            None => body.halves.push((key, bit)),
+                        }
+                    }
+                    if i.mnemonic() == Mnemonic::Sub
+                        && let Some(dst) = dst
+                    {
+                        loaded.retain(|(r, _)| *r != dst);
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            Mnemonic::Mov if dst.is_some() && mem_from_riid => {
-                let d = i.memory_displacement64();
-                let dst = dst.unwrap();
+            // Any other write to a tracked register ends what it held.
+            if let Some(dst) = dst
+                && i.op0_access_is_write()
+            {
                 loaded.retain(|(r, _)| *r != dst);
                 riid.retain(|r| *r != dst);
-                if d == 0 || d == 8 {
-                    loaded.push((dst, d));
-                }
-                continue;
             }
-            Mnemonic::Sub | Mnemonic::Cmp
-                if dst.is_some()
-                    && i.op1_kind() == OpKind::Memory
-                    && i.memory_base() == Register::RIP
-                    && i.memory_size().size() == 8 =>
-            {
-                if let Some(&(_, d)) = loaded.iter().find(|(r, _)| Some(*r) == dst) {
-                    let key = i.ip_rel_memory_address().wrapping_sub(d);
-                    let bit = if d == 0 { 1 } else { 2 };
-                    match body.halves.iter_mut().find(|(k, _)| *k == key) {
-                        Some((_, mask)) => *mask |= bit,
-                        None => body.halves.push((key, bit)),
-                    }
-                }
-                if i.mnemonic() == Mnemonic::Sub
-                    && let Some(dst) = dst
-                {
-                    loaded.retain(|(r, _)| *r != dst);
-                }
-                continue;
-            }
-            _ => {}
-        }
-        // Any other write to a tracked register ends what it held.
-        if let Some(dst) = dst
-            && i.op0_access_is_write()
-        {
-            loaded.retain(|(r, _)| *r != dst);
-            riid.retain(|r| *r != dst);
         }
     }
+    // Block traversal order must not change the public code-order lists,
+    // nor which first QI_HAND_ON_CALLS outgoing calls are examined.
+    body.halves.sort_by_key(|(key, _)| first_comparisons[key]);
+    outgoing.sort_unstable();
+    // Revisiting a block must not count the same call site twice against
+    // the separate hand-on-call bound.
+    outgoing.dedup();
+    body.hands_on = outgoing.into_iter().map(|(_, target)| target).collect();
     Some(body)
 }
 
@@ -632,8 +665,12 @@ const THIS_ONLY_WINDOW: usize = 64;
 /// round 2: a `combase.dll` run whose slot 0 is `SerializableQueryInterface`
 /// and whose slot 1 is `ModernSTAThreadWaitForHandles(DWORD, DWORD, …)`
 /// was claimed as COM). A call clobbers the three (they are volatile);
-/// `xor r, r` only writes. Code that cannot be read (x86, a slot through
-/// an import) is not refused by this rule.
+/// `xor r, r` only writes. A decoded return must also have a result in
+/// `rax` (its low 32 bits are the ULONG); a void method that merely returns
+/// is neither AddRef nor Release. A call may supply that result. This is
+/// a contradiction check, not a proof of a callee's return type: code that
+/// cannot be read, or a tail forward whose result is not inspected, is not
+/// refused by this rule.
 pub(crate) fn takes_only_this(module: &Module<'_>, slot: u64) -> bool {
     let Some((at, _)) = thunk_body(module, slot) else {
         return true;
@@ -658,6 +695,7 @@ pub(crate) fn takes_only_this(module: &Module<'_>, slot: u64) -> bool {
     let mut decoder = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE);
     let mut info = iced_x86::InstructionInfoFactory::new();
     let mut written = [false; 3];
+    let mut result_written = false;
     for _ in 0..THIS_ONLY_WINDOW {
         if !decoder.can_decode() {
             break;
@@ -679,6 +717,17 @@ pub(crate) fn takes_only_this(module: &Module<'_>, slot: u64) -> bool {
                 _ => false,
             };
         for used in info.info(&i).used_registers() {
+            if used.register().full_register() == Register::RAX
+                && matches!(
+                    used.access(),
+                    iced_x86::OpAccess::Write
+                        | iced_x86::OpAccess::CondWrite
+                        | iced_x86::OpAccess::ReadWrite
+                        | iced_x86::OpAccess::ReadCondWrite
+                )
+            {
+                result_written = true;
+            }
             let Some(index) = argument(used.register()) else {
                 continue;
             };
@@ -704,7 +753,18 @@ pub(crate) fn takes_only_this(module: &Module<'_>, slot: u64) -> bool {
         }
         if matches!(
             i.flow_control(),
-            FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
+            FlowControl::Call | FlowControl::IndirectCall
+        ) {
+            // The callee may return the count. Do not require a redundant
+            // EAX move in a wrapper, or claim to know its return type.
+            result_written = true;
+        }
+        if i.flow_control() == FlowControl::Return {
+            return result_written;
+        }
+        if matches!(
+            i.flow_control(),
+            FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
         ) {
             break;
         }

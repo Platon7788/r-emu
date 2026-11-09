@@ -17,6 +17,9 @@ fn v2() -> Value {
     value["modules"] = json!([module()]);
     value["regions"] = json!([region()]);
     value["threads"] = json!([thread()]);
+    value["capture"]["context_arch"] = json!("x86");
+    value["memory64_ranges"] = json!([{"file": "state.bin", "base": "0x400000", "size": 8192, "file_offset": 64,
+        "holes": [{"offset": 4096, "size": 4096, "filled": "zero"}], "read_provenance": "synthetic"}]);
     value
 }
 

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8d6e6a4baf412e3a7c9edc66d969257556e581cf927ac8a36f406b21e9be6e57 # shrinks to chunks = [Chunk { units: 2, allocated: false, skip: false, unused: 0 }], heap_key = 0, lfh_key = 0, seed = 0

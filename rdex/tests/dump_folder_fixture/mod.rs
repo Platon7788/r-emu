@@ -426,3 +426,46 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+
+/// A state capture with two disjoint ranges in one synthetic container.
+/// The nonzero prefix and hole filler catch wrong offsets and zero filling.
+pub fn memory64() -> V2 {
+    let mut v = V2::new(32, true);
+    let mut bytes = vec![0xEE; 64];
+    bytes.extend(image(false, 0x400000, true));
+    bytes.extend(image(true, 0x1_4000_0000, true));
+    v.file("state.bin", bytes, "minidump");
+    v.manifest["capture"]["context_arch"] = json!("x86");
+    v.manifest["modules"] = json!([
+        {"name": "guest.bin", "base": "0x400000", "size": SIZE, "bitness": 32,
+         "file": null, "capture_file": null, "file_role": "unknown", "status": "ok",
+         "minidump_size": SIZE, "minidump_size_source": "header"},
+        {"name": "native.bin", "base": "0x140000000", "size": SIZE, "bitness": 64,
+         "file": null, "capture_file": null, "file_role": "unknown", "status": "skipped"}
+    ]);
+    v.row(
+        0x400000,
+        u64::from(SIZE),
+        "commit",
+        "image",
+        0x20,
+        0x400000,
+        None,
+    );
+    v.row(
+        0x1_4000_0000,
+        u64::from(SIZE),
+        "commit",
+        "image",
+        0x04,
+        0x1_4000_0000,
+        None,
+    );
+    v.manifest["memory64_ranges"] = json!([
+        {"file": "state.bin", "base": "0x400000", "size": SIZE, "file_offset": 64,
+         "holes": [{"offset": 8192, "size": 4096, "filled": "zero"}], "read_provenance": "synthetic"},
+        {"file": "state.bin", "base": "0x140000000", "size": SIZE, "file_offset": 64 + SIZE,
+         "holes": [], "read_provenance": "synthetic"}
+    ]);
+    v
+}

@@ -54,6 +54,10 @@
 //! release, the Chromium image mapped too (`DONT_RESOLVE_DLL_REFERENCES`:
 //! mapped and listed, its `DllMain` not run), through `dump_fixture`.
 //!
+//! One door runs at `MAX_X86_WORK_SCALE` on a committed hostile seed instead
+//! (task X86-DUMP-BOUNDS): the images above fit the default limits, so at any
+//! scale they would measure the default's run. See [`SCALED_SEED`].
+//!
 //! `RDEX_REQUIRE_CANCEL_ORACLE=1` (which `cargo xtask gate` sets) turns a
 //! host that cannot run these — not Windows on x86-64, no `mshtml.dll`, or in
 //! a release build no Chromium image — into a failure naming what is
@@ -80,6 +84,7 @@ use std::time::{Duration, Instant};
 use rdex::cancel::{CancelProbe, ReadOptions, probe_from_flag};
 use rdex::facts::{FunctionMap, ParsedImage, PeImage, ProcessTrait};
 use rdex::function_map::FunctionMapOptions;
+use rdex::limits::MAX_X86_WORK_SCALE;
 use rdex::minidump_loader::MinidumpLoader;
 use rdex::pe_exception::PeRuntimeFunction;
 use rdex::pointer_tables::{PointerTableOptions, PointerTablesError};
@@ -253,11 +258,17 @@ impl Door {
 // ===========================================================================
 
 /// A probe that counts its asks and answers `true` from ask `from` on
-/// (`usize::MAX`: never).
+/// (`usize::MAX`: never). An ask made by a wait on the reaper is not counted:
+/// how long a free takes is the host's, and what is pinned is the input's.
 fn counting(from: usize) -> (CancelProbe, Arc<AtomicUsize>) {
     let asked = Arc::new(AtomicUsize::new(0));
     let seen = asked.clone();
-    let probe: CancelProbe = Arc::new(move || seen.fetch_add(1, Ordering::SeqCst) + 1 >= from);
+    let probe: CancelProbe = Arc::new(move || {
+        if rdex::cancel::asked_by_a_wait() {
+            return seen.load(Ordering::SeqCst) >= from;
+        }
+        seen.fetch_add(1, Ordering::SeqCst) + 1 >= from
+    });
     (probe, asked)
 }
 
@@ -300,7 +311,9 @@ fn unchanged_and_never_partial(door: &Door) {
     // after still cancels the call — the first `true` is the answer.
     for at in [1, asks.div_ceil(2)] {
         let count = AtomicUsize::new(0);
-        let once: CancelProbe = Arc::new(move || count.fetch_add(1, Ordering::SeqCst) + 1 == at);
+        let once: CancelProbe = Arc::new(move || {
+            !rdex::cancel::asked_by_a_wait() && count.fetch_add(1, Ordering::SeqCst) + 1 == at
+        });
         let answer = (door.with)(Some(once));
         assert_eq!(
             answer,
@@ -316,7 +329,7 @@ fn unchanged_and_never_partial(door: &Door) {
     let count = AtomicUsize::new(0);
     let late: CancelProbe = Arc::new(move || {
         let answer = token();
-        if count.fetch_add(1, Ordering::SeqCst) + 1 == asks {
+        if !rdex::cancel::asked_by_a_wait() && count.fetch_add(1, Ordering::SeqCst) + 1 == asks {
             flag.store(true, Ordering::SeqCst);
         }
         answer
@@ -1465,6 +1478,51 @@ fn function_map_of() -> Vec<Door> {
     })
 }
 
+/// The input of the door at the largest work scale (task X86-DUMP-BOUNDS):
+/// the hostile seed of the saved corpus that goes furthest past the default
+/// limits in a few seconds. At the scale it spends 30 times the default's
+/// instruction visits and 4.8 times its relation visits, and ends on the
+/// scaled relation-entry limit itself, which
+/// `the_maximum_scale_door_spends_the_scaled_limits` holds. It is a small
+/// file: it spends almost no SCC work, proposals or slot reads, and its
+/// graph is not a large module's.
+const SCALED_SEED: &str = "zero-fill-reentered-by-every-root";
+
+/// [`SCALED_SEED`]'s bytes, read once per test binary.
+fn scaled_seed() -> &'static [u8] {
+    static FILE: OnceLock<Vec<u8>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/x86_discovery");
+        crate::host_files::read_or_panic(home.join(SCALED_SEED))
+    })
+}
+
+fn scaled_map_options(probe: Option<CancelProbe>) -> FunctionMapOptions {
+    map_options(probe).with_x86_work_scale(MAX_X86_WORK_SCALE)
+}
+
+/// Not in [`every_door`]: the authority pins the default's asks, and this
+/// door's are a function of the limits' scale.
+fn function_map_at_maximum_work_scale() -> Vec<Door> {
+    let file = scaled_seed();
+    vec![Door::new(
+        "FunctionMap::of_file_with at the maximum work scale",
+        SCALED_SEED,
+        move || {
+            from_anyhow(
+                FunctionMap::of_file_with(file, &scaled_map_options(None)),
+                map_digest,
+            )
+        },
+        move |probe| {
+            from_anyhow(
+                FunctionMap::of_file_with(file, &scaled_map_options(probe)),
+                map_digest,
+            )
+        },
+    )]
+}
+
 fn function_map_of_parsed() -> Vec<Door> {
     over_native(|input| {
         Door::new(
@@ -2441,6 +2499,48 @@ door_tests!(
     function_map_of_stops_within_100_ms
 );
 door_tests!(
+    function_map_at_maximum_work_scale,
+    function_map_at_maximum_work_scale_is_unchanged_and_never_partial,
+    function_map_at_maximum_work_scale_stops_within_100_ms
+);
+
+/// The door above measures the scale only while its input spends it: a seed
+/// that stopped short of the default's limits would keep that door green and
+/// say nothing. Counted, so it holds in every build.
+#[test]
+fn the_maximum_scale_door_spends_the_scaled_limits() {
+    let build = |options: FunctionMapOptions| {
+        FunctionMap::of_file_with(scaled_seed(), &options.with_x86_discovery_trace())
+            .expect("no probe was given")
+    };
+    let default = build(FunctionMapOptions::new());
+    let scaled = build(scaled_map_options(None));
+    let default = default.x86_discovery_trace().expect("asked for");
+    let scaled = scaled.x86_discovery_trace().expect("asked for");
+    assert_eq!(scaled.work_scale, MAX_X86_WORK_SCALE);
+    assert!(
+        default.bounds["instruction_visits"].bound,
+        "the seed is no longer cut at the default"
+    );
+    for row in ["instruction_visits", "relation_visits"] {
+        let (used, limit) = (scaled.bounds[row].used, default.bounds[row].limit);
+        assert!(
+            used > limit,
+            "{row}: {used} at the scale is within the default's limit of {limit}"
+        );
+    }
+    let entries = &scaled.bounds["relation_entries"];
+    assert!(
+        entries.bound,
+        "the run no longer ends on a scaled limit: {entries:?}"
+    );
+    assert_eq!(
+        entries.limit,
+        default.bounds["relation_entries"].limit * u64::from(MAX_X86_WORK_SCALE)
+    );
+}
+
+door_tests!(
     function_map_of_parsed,
     function_map_of_parsed_is_unchanged_and_never_partial,
     function_map_of_parsed_stops_within_100_ms
@@ -3149,6 +3249,7 @@ const CHECKPOINT_SOURCES: &[&str] = &[
     "src/function_map/x86.rs",
     "src/function_map/x86/components.rs",
     "src/function_map/x86/judgement.rs",
+    "src/function_map/x86/levels.rs",
     "src/function_map/x86/nodes.rs",
     "src/function_map/x86/r4.rs",
     // Task X86-BOUNDS-a: the register-switch guard search ticks per decode.

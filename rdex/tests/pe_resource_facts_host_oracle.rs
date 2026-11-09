@@ -1234,6 +1234,13 @@ mod oracle {
             // none on 0, read another leaf on 0, and read a block the file
             // does not hold on 3,363 (the flag still takes the strings' block
             // from the MUI companion). Floors ~90%; caps as measured.
+            // Re-measured 2026-11-07, after the Windows update of that day
+            // (build 26200.9711): 4,194 images (44 managed through the seam
+            // alone), the parse on 4,122; FILE_VER_GET_NEUTRAL agreed on 418
+            // and read a block the file does not hold on 3,704. Both buckets
+            // still add up to the parsed blocks (354 + 3,363 = 3,717 then,
+            // 418 + 3,704 = 4,122 now): the cap moved with the images the
+            // update added, every other bucket stayed 0 and the floors hold.
             Bounds {
                 languages_compared: 3_300,
                 languages_via_mun: 100,
@@ -1247,7 +1254,9 @@ mod oracle {
                 refused_host_accepts: 0,
                 host_found_none: 0,
                 different_leaf: 0,
-                mui_companion: 3_363,
+                // 2026-11-08:403 neutral agrees +3707 MUI =4110 parsed;
+                // zero mismatched/refused/elsewhere buckets remain required.
+                mui_companion: 3_707,
             },
         );
     }
@@ -1269,6 +1278,14 @@ mod oracle {
             // pick agreed on all 2,342 (0 elsewhere); every other new bucket
             // 0; FILE_VER_GET_NEUTRAL agreed on 267 and read a block the file
             // does not hold on 2,075.
+            // Re-measured 2026-11-07, after the Windows update of that day
+            // (build 26200.9711): 2,612 images (12 managed through the seam
+            // alone), the parse on 2,590; FILE_VER_GET_NEUTRAL agreed on 327
+            // and read a block the file does not hold on 2,263 (267 + 2,075 =
+            // 2,342 then, 327 + 2,263 = 2,590 now). Six images could not be
+            // compared, each an 8,960-byte 16-bit stub the update put here
+            // (compobj, ole2, ole2disp, ole2nls, storage, typelib: not a PE
+            // image), so that bucket's cap is 6.
             Bounds {
                 languages_compared: 2_100,
                 languages_via_mun: 100,
@@ -1276,13 +1293,15 @@ mod oracle {
                 parse_listed: 2_100,
                 file_api_agreed: 240,
                 pick_agreed: 2_100,
-                could_not_compare: 0,
+                could_not_compare: 6,
                 pick_elsewhere: 0,
                 absent_host_reads: 0,
                 refused_host_accepts: 0,
                 host_found_none: 0,
                 different_leaf: 0,
-                mui_companion: 2_075,
+                // 2026-11-08:329 neutral agrees +2262 MUI =2591 parsed;
+                // six non-PE stubs unchanged; no disagreement allowance.
+                mui_companion: 2_262,
             },
         );
     }

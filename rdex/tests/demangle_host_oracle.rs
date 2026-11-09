@@ -1655,13 +1655,19 @@ mod compare {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap_or_else(|e| panic!("{}: {e}", tool.display()));
-        {
-            let mut stdin = child.stdin.take().expect("piped stdin");
-            for name in names {
-                writeln!(stdin, "{name}").expect("write to llvm-cxxfilt");
-            }
-        }
-        let output = child.wait_with_output().expect("llvm-cxxfilt exits");
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        // Both pipes can exceed the Windows pipe buffer. Drain stdout and
+        // stderr while a writer feeds stdin; closing it also delivers EOF.
+        let output = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                for name in names {
+                    writeln!(stdin, "{name}").expect("write to llvm-cxxfilt");
+                }
+            });
+            let output = child.wait_with_output().expect("llvm-cxxfilt exits");
+            writer.join().expect("llvm-cxxfilt writer exits");
+            output
+        });
         assert!(
             output.status.success(),
             "llvm-cxxfilt exited {}",
@@ -1679,6 +1685,15 @@ mod compare {
             names.len()
         );
         lines
+    }
+
+    #[test]
+    fn cxxfilt_drains_output_while_sending_more_than_a_pipe_buffer() {
+        let Some(tool) = cxxfilt() else { return };
+        let names: Vec<_> = (0..16_384)
+            .map(|i| format!("invented_symbol_{i:08}_{}", "x".repeat(64)))
+            .collect();
+        assert_eq!(cxxfilt_all(&tool.0, &names), names);
     }
 
     /// One `llvm-cxxfilt` leg: every name through `ours`, compared exactly

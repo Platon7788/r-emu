@@ -345,17 +345,39 @@ fn every_pointer_tables_finding_and_seed_holds_to_its_oracle() {
         let Some(input) = PdataInput::from_bytes(bytes) else {
             return Ok("not an input".to_string());
         };
-        check(&input).map(|c| {
-            format!(
-                "{} entries, decoded {:?}, {} asks{}; peak {} B; cpu {:?} of {:?}",
+        check(&input).and_then(|mut c| {
+            // Apply 10x only without rayon: the process clock charges worker
+            // spin, which varies with worker wake-up and host state rather
+            // than this input's work.
+            // Under load, default workers put 13/28 inputs below 10x (least
+            // of five); without rayon all passed, worst 10.10x. The parallel
+            // shape keeps the existing oracle limit and prints its reading.
+            // Keep one reading at 10x; otherwise judge the least of up to five.
+            let mut readings = 1;
+            while !cfg!(feature = "parallel") && c.cpu * 10 > c.cpu_limit && readings < 5 {
+                let next = check(&input)?;
+                readings += 1;
+                if next.cpu < c.cpu {
+                    c = next;
+                }
+            }
+            if !cfg!(feature = "parallel") && c.cpu * 10 > c.cpu_limit {
+                return Err(format!(
+                    "CPU headroom below 10x: {:?} used of {:?} (least of {readings} readings)",
+                    c.cpu, c.cpu_limit,
+                ));
+            }
+            Ok(format!(
+                "{} entries, decoded {:?}, {} asks{}; peak {} of {} B; cpu {:?} of {:?} (least of {readings} readings)",
                 c.entries,
                 c.decoded.iter().map(|(_, d)| *d).collect::<Vec<_>>(),
                 c.asks,
                 if c.cancelled { ", cancelled" } else { "" },
                 c.usage.peak,
+                c.peak_limit,
                 c.cpu,
                 c.cpu_limit
-            )
+            ))
         })
     });
     assert!(
@@ -363,6 +385,241 @@ fn every_pointer_tables_finding_and_seed_holds_to_its_oracle() {
         "no seed of the pointer_tables target was found under rdex/tests/fuzz_seeds/pointer_tables: the replay replayed nothing"
     );
     eprintln!("pointer_tables: {regressions} regression(s) and {seeds} seed(s) replayed");
+}
+
+/// Copying a unit's ranges into every output site must exceed linear heap growth.
+/// The inputs vary R only, with S near 510, so this pins the slope in R at that
+/// S; it does not separate S + R from S x R growth in S.
+#[test]
+fn pointer_tables_many_fragment_peak_grows_with_sites_plus_ranges() {
+    use fuzz_oracles::pdata::{PdataInput, build};
+    use rdex::pe_image::PeImage;
+    use rdex::pointer_tables::{FunctionExtent, TableShape, pointer_tables_with_diagnostics};
+    let _serial = serial();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let scan = |size, expected_sites, expected_ranges| {
+        let path = root.join(format!(
+            "tests/fuzz_regressions/pointer_tables/sxr-1-r{size}.bin"
+        ));
+        let input = PdataInput::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+        let built = build(&input);
+        let image = PeImage::load(&built.file).unwrap();
+        let functions = rdex::read_pe_exception_directory(&image).unwrap();
+        let (answer, usage) = fuzz_oracles::alloc::measure(|| {
+            pointer_tables_with_diagnostics(&image, None, &functions).unwrap()
+        });
+        let mut sites = 0;
+        let mut range_counts = std::collections::BTreeMap::new();
+        for table in &answer.0 {
+            if let TableShape::JumpTable { sites: found, .. } = &table.shape {
+                for site in found {
+                    let FunctionExtent::Pdata { ranges } = &site.function else {
+                        panic!("the peak pin lost its pdata extent");
+                    };
+                    *range_counts.entry(ranges.len()).or_insert(0) += 1;
+                    sites += 1;
+                }
+            }
+        }
+        eprintln!("sxr-1-r{size}: {sites} sites, range counts {range_counts:?}");
+        assert_eq!(
+            sites, expected_sites,
+            "the peak pin lost accepted dispatches"
+        );
+        assert_eq!(
+            range_counts,
+            std::collections::BTreeMap::from([(expected_ranges, expected_sites)])
+        );
+        usage.peak
+    };
+    // Warm the process-global rayon pool before either charged scan.
+    scan(128, 508, 127);
+    let small = scan(128, 508, 127);
+    let large = scan(512, 511, 511);
+    eprintln!(
+        "sxr-1-r128/r512 peak: {small}/{large} B, ratio {:.3}, bound 2.0",
+        large as f64 / small as f64
+    );
+    // Measured shared peaks: 989,772 / 1,340,028 B (1.354x). These sxr
+    // sizes retain (S,R) = (508,127) / (511,511): S+R grows 1.61x,
+    // while S*R grows 4.05x. A 2x peak bound allows the linear case.
+    assert!(
+        large <= small * 2,
+        "per-site range copies exceeded linear peak growth: {small}/{large} B"
+    );
+}
+
+/// Captured on 7b5485bb before the extent representation changed. Include
+/// diagnostics, all table fields and range order, not allocator/CPU readings.
+#[test]
+fn pointer_tables_outputs_match_the_pre_sharing_implementation() {
+    use fuzz_oracles::pdata::{Block, Entry, PdataInput, Unwind, build};
+    use rdex::pe_image::PeImage;
+    use rdex::pointer_tables::pointer_tables_with_diagnostics;
+    use sha2::{Digest, Sha256};
+    let _serial = serial();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut inputs = Vec::new();
+    for folder in ["fuzz_regressions", "fuzz_seeds"] {
+        for path in inputs_in(&root.join("tests").join(folder).join("pointer_tables")) {
+            let input = PdataInput::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+            inputs.push((
+                format!("{folder}/{}", path.file_name().unwrap().to_str().unwrap()),
+                input,
+            ));
+        }
+    }
+    // Fixed PRNG: disjoint, nested and overlapping fragments and invalid
+    // targets. These original units produce no qualifying JumpTable sites;
+    // random-sharing below supplies multiple dispatches per shared unit.
+    let mut random = 0x8f70_398a_c241_693du64;
+    let mut next = || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random
+    };
+    for case in 0..32 {
+        let sites = 64 + next() as usize % 192;
+        let fragments = 64 + next() as usize % 192;
+        let mut entries = vec![Entry {
+            begin: 0,
+            len: 32,
+            unwind: Unwind::Own,
+        }];
+        for i in 1..fragments {
+            entries.push(Entry {
+                begin: (32 * i) as u16,
+                len: (32 + next() % 65) as u16,
+                unwind: Unwind::IndirectTo(0),
+            });
+        }
+        let input = PdataInput {
+            text_units: 1023,
+            full_text: true,
+            blocks: (0..sites)
+                .map(|_| Block::Switch {
+                    bound: (next() % 8) as u8,
+                    bad: if next() % 4 == 0 { 0 } else { 255 },
+                    bad_target: (next() % 16385) as u32,
+                })
+                .collect(),
+            entries,
+            unsorted: false,
+            memory_door: false,
+            guard_cf: None,
+            caller_ranges: Vec::new(),
+            r8: false,
+            cancel_at: 0,
+        };
+        inputs.push((format!("random-{case:02}"), input));
+    }
+    // Keep the original 120 answers, including the hostile overlapping
+    // units above. Add disjoint fragments that decode complete switches:
+    // their last slot is invalid, so each accepted table retains a prefix.
+    for case in 0..32 {
+        let fragments = 64 + next() as usize % 192;
+        let input = PdataInput {
+            text_units: 0,
+            full_text: false,
+            blocks: (0..fragments)
+                .map(|_| Block::Switch {
+                    bound: [7, 15, 31][next() as usize % 3],
+                    bad: 255,
+                    bad_target: 0,
+                })
+                .collect(),
+            entries: (0..fragments)
+                .map(|i| Entry {
+                    begin: (32 * i) as u16,
+                    len: 31,
+                    unwind: if i == 0 {
+                        Unwind::Own
+                    } else {
+                        Unwind::IndirectTo(0)
+                    },
+                })
+                .collect(),
+            unsorted: false,
+            memory_door: false,
+            guard_cf: None,
+            caller_ranges: Vec::new(),
+            r8: false,
+            cancel_at: 0,
+        };
+        inputs.push((format!("random-sharing-{case:02}"), input));
+    }
+    let mut actual = String::new();
+    let mut many_fragment_sites = 0;
+    for (name, input) in inputs {
+        let built = build(&input);
+        let image = PeImage::load(&built.file).unwrap();
+        let pdata = rdex::read_pe_exception_directory(&image).unwrap_or_default();
+        for (door, functions) in [("empty", &[][..]), ("pdata", &pdata[..])] {
+            let answer = pointer_tables_with_diagnostics(&image, None, functions);
+            if name.starts_with("random-") {
+                use rdex::pointer_tables::{FunctionExtent, TableShape};
+                if let Ok((tables, _)) = &answer {
+                    for table in tables {
+                        if let TableShape::JumpTable { sites, .. } = &table.shape {
+                            many_fragment_sites += sites.iter().filter(|site| {
+                                matches!(&site.function, FunctionExtent::Pdata { ranges } if ranges.len() >= 64)
+                            }).count();
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "serde")]
+            if let Ok((tables, _)) = &answer {
+                use rdex::pointer_tables::{FunctionExtent, PtrTable, TableShape};
+                let json = serde_json::to_string(tables).unwrap();
+                let decoded: Vec<PtrTable> = serde_json::from_str(&json).unwrap();
+                assert_eq!(&decoded, tables);
+                for table in tables {
+                    if let TableShape::JumpTable { sites, .. } = &table.shape {
+                        for site in sites {
+                            if let FunctionExtent::Pdata { ranges } = &site.function {
+                                assert_eq!(
+                                    serde_json::to_value(ranges).unwrap(),
+                                    serde_json::to_value(ranges.as_slice()).unwrap()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let digest = Sha256::digest(format!("{answer:?}").as_bytes());
+            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            actual.push_str(&format!("{hex} {name} {door}\n"));
+        }
+    }
+    eprintln!("random units: {many_fragment_sites} JumpTable sites with at least 64 ranges");
+    // Measured on both 7b5485bb and the shared implementation: the 32
+    // random-sharing units yield 10,026 sites across the two doors, each
+    // with at least 64 ranges. Refusal-only coverage must fail this floor.
+    assert!(
+        many_fragment_sites >= 10_026,
+        "random units lost many-fragment JumpTable coverage: {many_fragment_sites} sites"
+    );
+    let authority = root.join("tests/pointer_tables_outputs.expected");
+    if std::env::var("RDEX_POINTER_TABLES_OUTPUTS_BLESS").as_deref() == Ok("1") {
+        std::fs::write(&authority, &actual).unwrap();
+    }
+    let expected = std::fs::read_to_string(&authority).unwrap();
+    let actual: Vec<_> = actual.lines().collect();
+    let expected: Vec<_> = expected.lines().collect();
+    for line in 0..actual.len().max(expected.len()) {
+        let got = actual.get(line);
+        let want = expected.get(line);
+        let input = got.or(want).unwrap();
+        assert_eq!(
+            got,
+            want,
+            "pointer-table output moved at input {} (line {}); review the change, then set RDEX_POINTER_TABLES_OUTPUTS_BLESS=1 to bless",
+            input.split_once(' ').map_or(*input, |(_, name)| name),
+            line + 1
+        );
+    }
 }
 
 /// The seeds of the `pointer_tables` fuzz target, written to
@@ -453,6 +710,15 @@ fn every_x86_discovery_finding_and_seed_holds_to_its_oracle() {
         "zero-fill-code-64mib",
         "zero-fill-reentered-every-round",
         "zero-fill-reentered-by-every-root",
+        // Task X86-TAILS: the four slow units (over 2 s) of X86-D-CHECKS'
+        // 1,800 s x 4 run, mutants of the seed above. Each is cut at the
+        // instruction-visit bound for its 1,536 executable bytes (2,004,480)
+        // and stays inside every bound of the oracle: 1.9-2.4 s of debug CPU
+        // against 4.17-4.33 s, peak 12.8-13.4 MiB against 68.3-72.1 MiB.
+        "zero-fill-roots-slow-unit-1d2ebc1d",
+        "zero-fill-roots-slow-unit-4cafdc81",
+        "zero-fill-roots-slow-unit-899b1d50",
+        "zero-fill-roots-slow-unit-c0d557c0",
     ] {
         assert!(home.join(name).is_file(), "missing hostile seed: {name}");
     }
@@ -460,8 +726,8 @@ fn every_x86_discovery_finding_and_seed_holds_to_its_oracle() {
         fuzz_oracles::x86_discovery::check(bytes).map(|c| format!("{c:?}"))
     });
     assert!(
-        seeds >= 13,
-        "x86 discovery must replay its source, late-slot chain and nine hostile seeds"
+        seeds >= 17,
+        "x86 discovery must replay its source, late-slot chain, nine hostile seeds and four slow units"
     );
     let _serial = serial();
     for seed in inputs_in(&home) {
@@ -487,6 +753,26 @@ fn every_x86_discovery_finding_and_seed_holds_to_its_oracle() {
         );
     }
     eprintln!("x86_discovery: {regressions} regressions and {seeds} seeds");
+}
+
+/// Fallback A+: every hostile seed at the largest work scale a caller may
+/// ask. The work bounds hold at the scale, what is not work keeps its limit,
+/// and the retained-bytes ceiling holds memory.
+#[test]
+fn every_x86_discovery_seed_holds_at_the_maximum_work_scale() {
+    let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/x86_discovery");
+    let _serial = serial();
+    let mut reached = 0;
+    for seed in inputs_in(&home) {
+        let bytes = std::fs::read(&seed).unwrap();
+        let name = seed.file_name().unwrap().to_string_lossy().into_owned();
+        let cpu =
+            fuzz_oracles::x86_discovery::check_at_scale(&bytes, rdex::limits::MAX_X86_WORK_SCALE)
+                .unwrap_or_else(|why| panic!("seed {name}: {why}"));
+        eprintln!("x86_discovery at the maximum scale, seed {name}: cpu {cpu:?}");
+        reached += usize::from(cpu.is_some());
+    }
+    assert!(reached >= 17, "only {reached} seeds reached discovery");
 }
 
 #[test]

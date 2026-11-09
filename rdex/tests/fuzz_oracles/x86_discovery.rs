@@ -4,7 +4,7 @@
 //! not the code size its headers declare (task X86-BOUNDS-M2, adversarial
 //! review C, Medium 2, remedy (a)): every production-only work counter, and
 //! the decode work through them, is held here to the bound production now
-//! states over those bytes (`limits::x86_work_basis`). The shared decode
+//! states over those bytes (`limits::x86_held_basis`). The shared decode
 //! budget still follows the declared code (`Budget::for_image`, as the
 //! laboratory defines it); its reported limit is held to a restatement of
 //! that formula, a tripwire against a changed limit.
@@ -52,11 +52,12 @@ pub fn present_code(image: &PeImage) -> u64 {
 }
 
 /// The work production states for `present` executable bytes held
-/// (`limits::x86_work_basis`, restated: the crate's constants are not
-/// public): `ceil(per_64 / 64 * (20 * present + 1.5 MiB))` units of a counter
-/// whose limit production takes as `per_64` sixty-fourths of its work basis.
-/// The basis is the smaller of this and the decode budget, so this is an
-/// upper bound whatever the sections declare.
+/// (`limits::x86_held_basis` and `x86_work_limit`, restated: the crate's
+/// constants are not public): `ceil(per_64 / 64 * (20 * present + 1.5 MiB))`
+/// units of a counter whose held term production takes as `per_64`
+/// sixty-fourths of its held basis.
+/// The limit is the smaller of this, a budget term and a constant, so this
+/// is an upper bound whatever the sections declare.
 pub fn work_bound(present: u64, per_64: u64) -> u64 {
     present
         .saturating_mul(WORK_BYTES_PER_PRESENT_BYTE)
@@ -85,13 +86,15 @@ pub fn decode_bound(present: u64) -> u64 {
 /// decode cache admits.
 const WORK_BYTES_PER_PRESENT_BYTE: u64 = 20;
 const WORK_BASE_BYTES: u64 = (1 << 20) + 4 * 2 * 65_536;
-/// The bounds production takes over its work basis, in 64ths
-/// (`limits::X86_*_PER_64_BUDGET_BYTES`), by the trace's row name. The
-/// lookahead row is at most a 1,024th of the relation visits.
+/// The shares production takes of its held basis, in 64ths
+/// (`limits::X86_*_PER_64_HELD_BYTES`), by the trace's row name. The
+/// lookahead row is at most a 1,024th of the relation visits. Relation
+/// visits' share was 68 until task X86-DUMP-BOUNDS.
 const VISITS_PER_64: u64 = 80;
+const RELATION_VISITS_PER_64: u64 = 228;
 const WORK_ROWS: [(&str, u64); 5] = [
     ("instruction_visits", VISITS_PER_64),
-    ("relation_visits", 68),
+    ("relation_visits", RELATION_VISITS_PER_64),
     ("relation_entries", 17),
     ("proposals", 4),
     ("dispatch_slot_reads", 1),
@@ -100,6 +103,141 @@ const WORK_ROWS: [(&str, u64); 5] = [
 /// budget: an instruction's length, or 15 when it does not decode; the
 /// closed-form R4 pass charges its members' sum with as many visits.
 const DECODE_PER_VISIT: u64 = 15;
+
+/// The CPU the work production states for `present` executable bytes may
+/// cost through both doors (task X86-DUMP-BOUNDS): [`CPU_MARGIN`] times
+/// [`DOORS`] times the instruction-visit bound at [`NS_PER_VISIT`] and the
+/// relation-visit bound at [`NS_PER_RELATION_VISIT`]. The other work
+/// counters each follow one of those two (an entry, a proposal or a slot
+/// read is made in a visit), and the decode work is at most 15 bytes a
+/// visit, so a per-visit cost measured on a real input carries them.
+pub fn work_cpu(present: u64) -> Duration {
+    let visits = work_bound(present, VISITS_PER_64);
+    let relations = work_bound(present, RELATION_VISITS_PER_64);
+    let ns = visits
+        .saturating_mul(NS_PER_VISIT)
+        .saturating_add(relations.saturating_mul(NS_PER_RELATION_VISIT))
+        .saturating_mul(DOORS * CPU_MARGIN);
+    Duration::from_nanos(ns)
+}
+/// The ordinary and the traced door: each runs the whole discovery.
+const DOORS: u64 = 2;
+/// The CPU policy's margin over the most measured: ten times.
+///
+/// What this allowance is: a figure chosen from the work limits, not a
+/// measurement of a speed. Raising those limits raised it (about 4 s to
+/// 121 s for the 1,536-byte-present seed shape) with no change in how fast
+/// discovery runs, so the 33.8 times the saved corpus keeps under it
+/// (2026-11-06, 7,156 inputs) says the allowance is wide, not that discovery
+/// got cheaper, and two measured shapes are no universal upper bound. The
+/// input it can still catch is one that spends far more per unit than these.
+/// The two costliest per unit in that scan, a debug build on a shared host,
+/// all of the run's CPU over both doors: `fac6214f…`, 3.587 s for 2,004,480
+/// visits a door, 895 ns a visit (above [`NS_PER_VISIT`], taken on a quieter
+/// host); `68de9b32…`, 4.040 s for 6,478,848 relation visits a door, 312 ns a
+/// relation visit.
+const CPU_MARGIN: u64 = 10;
+/// A debug build's CPU per instruction visit, measured 2026-11-03 on the
+/// five `zero-fill-roots` seeds, which reach the visit bound's constant
+/// term and little else: at most 2.39 s for 2,004,480 visits a door through
+/// both doors, 596 ns a visit with every other cost of the run counted in.
+const NS_PER_VISIT: u64 = 600;
+/// A debug build's CPU per relation visit, measured 2026-11-03 on a module
+/// of the local dump corpus (one door, a real module whose relation work is
+/// the components graph's queries): 822 ns a relation visit with all of the
+/// run's CPU counted in.
+const NS_PER_RELATION_VISIT: u64 = 830;
+
+/// What a caller's work scale may do to `bytes` (fallback A+): each work
+/// bound over the bytes present, times `scale`, still holds, and every row
+/// that is not work keeps the default's limit, so the retained-bytes ceiling
+/// is what holds memory. No file-linear memory or volume bound applies here:
+/// a scaled run is allowed what the scale buys, up to that ceiling, and what
+/// it holds is held to the bytes it counted. `None` when `bytes` reaches no
+/// discovery.
+pub fn check_at_scale(bytes: &[u8], scale: u32) -> Result<Option<Duration>, String> {
+    super::alloc::assert_installed("x86_discovery");
+    let Ok(image) = PeImage::load(bytes) else {
+        return Ok(None);
+    };
+    if image.is_64_bit() {
+        return Ok(None);
+    }
+    let present = present_code(&image);
+    drop(image);
+    let build = |options: FunctionMapOptions| {
+        FunctionMap::of_file_with(bytes, &options.with_x86_discovery_trace()).ok()
+    };
+    let default = build(FunctionMapOptions::new());
+    let Some(default) = default.as_ref().and_then(|m| m.x86_discovery_trace()) else {
+        return Ok(None);
+    };
+    let (result, cpu) = super::work::timed(|| {
+        super::alloc::measure(|| build(FunctionMapOptions::new().with_x86_work_scale(scale)))
+    });
+    let (map, usage) = result;
+    let map = map.ok_or("x86_discovery: the scaled build failed where the default did not")?;
+    let trace = map
+        .x86_discovery_trace()
+        .ok_or("x86_discovery: the scaled build has no trace")?;
+    if trace.work_scale != scale {
+        return Err(format!(
+            "x86_discovery: asked for scale {scale}, ran at {}",
+            trace.work_scale
+        ));
+    }
+    let factor = u64::from(scale);
+    for (name, per_64) in WORK_ROWS {
+        let row = &trace.bounds[name];
+        let bound = work_bound(present, per_64).saturating_mul(factor);
+        if row.used > bound || row.limit != default.bounds[name].limit.saturating_mul(factor) {
+            return Err(format!(
+                "x86_discovery: {name} used {} of {} at scale {scale}, against {bound} for {present} executable bytes held and a default limit of {}",
+                row.used, row.limit, default.bounds[name].limit
+            ));
+        }
+    }
+    for (name, row) in &trace.bounds {
+        let work = WORK_ROWS.iter().any(|&(work, _)| work == *name);
+        let follows_work = matches!(*name, "dispatch_lookahead_reads" | "scc_work");
+        if row.used > row.limit && *name != "invariant_checks" {
+            return Err(format!(
+                "x86_discovery: bound {name} used {} over its limit {} at scale {scale}",
+                row.used, row.limit
+            ));
+        }
+        if !work && !follows_work && row.limit != default.bounds[name].limit {
+            return Err(format!(
+                "x86_discovery: {name} moved from {} to {} at scale {scale}, and only work scales",
+                default.bounds[name].limit, row.limit
+            ));
+        }
+    }
+    let held = &trace.bounds["retained_bytes"];
+    let room = held.used.saturating_add(memory_bound(bytes.len()));
+    if usage.peak as u64 > room {
+        return Err(format!(
+            "x86_discovery: peak {} over the {} bytes counted and the file's own {} at scale {scale}",
+            usage.peak,
+            held.used,
+            memory_bound(bytes.len())
+        ));
+    }
+    if trace.bounds["invariant_checks"].bound {
+        return Err("x86_discovery: an invariant check failed at scale".to_owned());
+    }
+    super::work::hold(
+        "x86_discovery at scale",
+        "file bytes",
+        cpu,
+        bytes.len() as u64,
+        super::work::Linear {
+            per_unit: Duration::from_micros(20),
+            base: Duration::from_secs(2).saturating_add(work_cpu(present).saturating_mul(scale)),
+        },
+    )?;
+    Ok(Some(cpu))
+}
 
 pub fn check(bytes: &[u8]) -> Result<Checked, String> {
     super::alloc::assert_installed("x86_discovery");
@@ -247,16 +385,10 @@ pub fn check(bytes: &[u8]) -> Result<Checked, String> {
             usage.total
         ));
     }
-    // The base covers the constant term of the work production states for
-    // any file (task X86-BOUNDS-M2: 1,966,080 instruction visits and
-    // 1,671,168 relation visits a door, see `work_bound`), which a file of a
-    // few KB can reach: the `zero-fill-reentered-by-every-root` seed spends
-    // 1.53 s of a debug build's CPU on its 2,004,480 visits through both
-    // doors (2026-11-02), 70% of the 2.17 s the old 2 s base gave its 8,704
-    // bytes. 4 s is 2.6 times it. That is measured on a shape that reaches
-    // the instruction-visit constant only; one that also spends the
-    // relation-visit constant has not been measured, and is what to measure
-    // first if this base is ever reached.
+    // The file's own term, 20 us a byte and 2 s, is what this bound was
+    // before task X86-BOUNDS-M2; on top of it, the CPU of the work production
+    // states for the bytes present (`work_cpu`), which a file of a few KB can
+    // reach through its constant term.
     super::work::hold(
         "x86_discovery",
         "file bytes",
@@ -264,7 +396,7 @@ pub fn check(bytes: &[u8]) -> Result<Checked, String> {
         bytes.len() as u64,
         super::work::Linear {
             per_unit: Duration::from_micros(20),
-            base: Duration::from_secs(4),
+            base: Duration::from_secs(2).saturating_add(work_cpu(checked.present)),
         },
     )?;
     checked.peak = usage.peak;

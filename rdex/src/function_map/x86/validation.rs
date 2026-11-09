@@ -473,6 +473,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             rounds: self.rounds,
             max_table: self.max_table,
             table_cuts: self.table_cuts.clone(),
+            long_walk_starts: self.long_walk_starts.clone(),
             demotions: self.demotions,
             demoted_examples: self.demoted_examples.clone(),
             cycles: self.cycles,
@@ -1102,7 +1103,9 @@ pub(super) struct CheckedGraph<'c, 'p> {
 }
 impl<'c, 'p> CheckedGraph<'c, 'p> {
     pub fn new(actual: Relations<'c, 'p>, nodes: &Nodes, bodies: &Bodies, round: usize) -> Self {
-        let fresh = shadow_enabled().then(|| {
+        // The frozen code knows the default's limits: a caller's work scale
+        // is outside what it can answer, as for the engine's own shadow.
+        let fresh = (shadow_enabled() && actual.scc_scale() == 1).then(|| {
             let rows = nodes.iter().map(|(&at, n)| (at, n.clone())).collect();
             frozen::Relations::new(
                 &rows,
@@ -1200,6 +1203,9 @@ macro_rules! checked_query {
 impl Graph for CheckedGraph<'_, '_> {
     fn complete(&self) -> bool {
         self.actual.complete()
+    }
+    fn scc_scale(&self) -> u64 {
+        self.actual.scc_scale()
     }
     fn scratch(&self, bytes: u64) -> bool {
         self.actual.scratch(bytes)

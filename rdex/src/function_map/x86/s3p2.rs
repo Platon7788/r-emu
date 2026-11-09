@@ -1366,7 +1366,7 @@ fn remembered_root_case(
         e.table_slots.insert(site);
     }
     e.root_proposals
-        .sort_unstable_by_key(|p| (p.target, p.site, p.forwarded));
+        .sort_unstable_by_key(|p| (p.target, p.site, p.forwarded()));
     assert_eq!(e.unified_tail_boundary(target), before, "before the change");
     assert_eq!(
         e.unified_tail_boundary(target),

@@ -536,6 +536,152 @@ fn a_version_one_epilogue_is_recognised_by_its_bytes_and_emulated_forward() {
 }
 
 #[test]
+fn one_bnd_prefix_stands_before_every_terminator_and_counts_in_a_jumps_length() {
+    let mut fixture = Fixture::new();
+    fixture.code(&[0x53; 0x40]);
+    let info = fixture.info(&fx::unwind_info(
+        1,
+        0,
+        1,
+        None,
+        &[fx::code(1, fx::UWOP_PUSH_NONVOL, fx::RBX)],
+        Trailer::None,
+    ));
+    let entry = fixture.entry(0x40, info);
+    let decoded = read_unwind_info(&fixture.memory, IMAGE, info).unwrap();
+    let offset = 0x10u32;
+    let pc = Fixture::context(offset).rip;
+    let mut decide = |bytes: &[u8]| {
+        fixture.memory.write(pc, bytes).unwrap();
+        match epilogue_at(&fixture.memory, IMAGE, pc, &entry, &decoded).unwrap() {
+            Some(Epilogue::Bytes { terminator, .. }) => Some(terminator),
+            Some(other) => panic!("{other:?}"),
+            None => None,
+        }
+    };
+    let bnd_ret = |imm16| Terminator::PrefixedRet {
+        prefix: 0xf2,
+        imm16,
+    };
+    let rep_ret = Terminator::PrefixedRet {
+        prefix: 0xf3,
+        imm16: false,
+    };
+    assert_eq!(decide(&[0xf2, 0xc3]), Some(bnd_ret(false)));
+    assert_eq!(decide(&[0xf2, 0xc2, 8, 0]), Some(bnd_ret(true)));
+    assert_eq!(decide(&[0xf2, 0xf3, 0xc3]), Some(rep_ret));
+    let begin = -(i64::from(offset) + 3);
+    assert_eq!(
+        decide(&[0xf2, 0xeb, begin as i8 as u8]),
+        Some(Terminator::JmpRel8)
+    );
+    assert_eq!(
+        decide(&[&[0xf2, 0xe9], &((begin - 3) as i32).to_le_bytes()[..]].concat()),
+        Some(Terminator::JmpRel32)
+    );
+    assert_eq!(
+        decide(&[0xf2, 0xff, 0x25, 0, 0, 0, 0]),
+        Some(Terminator::JmpRipRelative)
+    );
+    assert_eq!(
+        decide(&[0xf2, 0x48, 0xff, 0xe0]),
+        Some(Terminator::JmpIndirectRex)
+    );
+    // A pop, then the prefix.
+    assert_eq!(
+        decide(&[0x5b, 0xf2, 0xeb, (begin - 1) as i8 as u8]),
+        Some(Terminator::JmpRel8)
+    );
+    // The prefix is once only, and is the host's for `f2` alone.
+    assert_eq!(decide(&[0xf2, 0xf2, 0xc3]), None);
+    assert_eq!(decide(&[0xf3, 0xeb, 0x7f]), None);
+    assert_eq!(decide(&[0xf3, 0xc2, 8, 0]), None);
+    // The prefix is a byte of the jump: one byte further stays in the function.
+    assert_eq!(decide(&[0xf2, 0xeb, (begin + 1) as i8 as u8]), None);
+}
+
+/// The pop scan's bound (`MAX_EPILOGUE_POPS`): the host's matcher has none,
+/// and a run of `58` a hostile image or dump chooses costs a read per byte for
+/// every frame that lands in it. A `pop` counts as one in either encoding, and
+/// a run reaching the end of what is mapped stops at the ceiling rather than
+/// at the edge, which is what says the scan did not walk it.
+#[test]
+fn a_run_of_pops_is_read_to_the_ceiling_and_refused_by_name_past_it() {
+    let mut fixture = Fixture::new();
+    let info = fixture.info(&fx::unwind_info(
+        1,
+        0,
+        1,
+        None,
+        &[fx::code(1, fx::UWOP_PUSH_NONVOL, fx::RBX)],
+        Trailer::None,
+    ));
+    let entry = fixture.entry(0x2000, info);
+    let decoded = read_unwind_info(&fixture.memory, IMAGE, info).unwrap();
+    let pc = Fixture::context(0x10).rip;
+    let answer = |fixture: &mut Fixture, bytes: &[u8]| {
+        fixture.memory.write(pc, bytes).unwrap();
+        epilogue_at(&fixture.memory, IMAGE, pc, &entry, &decoded)
+    };
+    let run = |unit: &[u8], pops: usize| [unit.repeat(pops), vec![0xc3]].concat();
+    for unit in [&[0x5b][..], &[0x41, 0x5c]] {
+        match answer(&mut fixture, &run(unit, 64)).unwrap() {
+            Some(Epilogue::Bytes { pops, .. }) => assert_eq!(pops.len(), 64),
+            other => panic!("{other:?}"),
+        }
+        let refused = answer(&mut fixture, &run(unit, 65)).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("MAX_EPILOGUE_POPS (64)"),
+            "{refused:#}"
+        );
+    }
+    // From the pc to the end of the mapping, nothing but pops.
+    let to_the_edge = (IMAGE + 0x4000 - pc) as usize;
+    let refused = answer(&mut fixture, &vec![0x58; to_the_edge]).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("MAX_EPILOGUE_POPS (64)"),
+        "the scan walked to the edge of the mapping: {refused:#}"
+    );
+}
+
+#[test]
+fn set_fpreg_with_frame_register_zero_rebases_on_rax() {
+    let mut fixture = Fixture::new();
+    fixture.code(&[0x90; 0x20]);
+    let mut bytes = fx::unwind_info(
+        1,
+        0,
+        4,
+        None,
+        &[
+            fx::code(4, fx::UWOP_SET_FPREG, 0),
+            fx::code(1, fx::UWOP_PUSH_NONVOL, fx::RBX),
+        ],
+        Trailer::None,
+    );
+    bytes[3] = 2 << 4;
+    let info = fixture.info(&bytes);
+    let entry = fixture.entry(0x20, info);
+    let mut context = Fixture::context(8);
+    let rax = RSP + 0x1000;
+    context.gpr[0] = rax;
+    let unwound = virtual_unwind(
+        &fixture.memory,
+        IMAGE,
+        context.rip,
+        &entry,
+        &context,
+        HandlerType::None,
+    )
+    .unwrap();
+    let rebased = rax - 0x20;
+    assert_eq!(unwound.context.gpr[RBX], slot_at(rebased));
+    assert_eq!(unwound.context.rip, slot_at(rebased + 8));
+    assert_eq!(unwound.context.gpr[RSP_INDEX], rebased + 16);
+    assert_eq!(unwound.establisher_frame, RSP, "the same zero is no frame");
+}
+
+#[test]
 fn a_version_two_epilog_region_pops_by_the_slot_rule_and_consults_no_bytes() {
     // Fixture C of the oracle: push rbp; push rbx; push r12; sub rsp, 0x20;
     // then `add rsp, 0x20; pop r12; pop rbx; pop rbp; ret` — and an EPILOG

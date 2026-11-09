@@ -35,6 +35,7 @@ pub(crate) struct DumpManifest {
     pub(crate) regions: Option<Vec<Region>>,
     pub(crate) threads: Vec<Thread>,
     pub(crate) artifacts: Vec<Artifact>,
+    pub(crate) memory64_ranges: Vec<Memory64Range>,
 }
 
 impl Record for DumpManifest {
@@ -47,6 +48,10 @@ impl Record for DumpManifest {
     ) -> Result<bool, A::Error> {
         match key {
             "schema_version" => self.schema_version = number(cx, path, key, map)?,
+            "memory64_ranges" => {
+                self.memory64_ranges =
+                    list(cx, path, key, "Memory64 ranges", MAX_DUMP_REGION_ROWS, map)?
+            }
             "dump_status" => self.dump_status = string(cx, path, key, map)?,
             "image_base_main" => self.image_base_main = address(cx, path, key, map)?,
             "process" => self.process = object(cx, path, key, map)?,
@@ -230,6 +235,7 @@ impl Record for Dumper {
 /// `capture` (v2).
 #[derive(Debug, Default)]
 pub(crate) struct Capture {
+    pub(crate) context_arch: Option<String>,
     pub(crate) generation_id: Option<String>,
     pub(crate) release_state: Option<String>,
     /// `modules`, `regions`, `threads`, `memory`: the producer's own claims.
@@ -245,6 +251,7 @@ impl Record for Capture {
         map: &mut A,
     ) -> Result<bool, A::Error> {
         match key {
+            "context_arch" => self.context_arch = string(cx, path, key, map)?,
             "generation_id" => self.generation_id = string(cx, path, key, map)?,
             "release_state" => self.release_state = string(cx, path, key, map)?,
             "modules" | "regions" | "threads" | "memory" => {
@@ -252,6 +259,36 @@ impl Record for Capture {
                     self.claims.push((key.to_string(), claim));
                 }
             }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+/// Memory captured inside a container file rather than separate region files.
+#[derive(Debug, Default)]
+pub(crate) struct Memory64Range {
+    pub(crate) file: Option<String>,
+    pub(crate) base: Num,
+    pub(crate) size: Num,
+    pub(crate) file_offset: Num,
+    pub(crate) holes: Vec<Hole>,
+}
+
+impl Record for Memory64Range {
+    fn field<'de, A: MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        path: &str,
+        cx: &Cx,
+        map: &mut A,
+    ) -> Result<bool, A::Error> {
+        match key {
+            "file" => self.file = string(cx, path, key, map)?,
+            "base" => self.base = address(cx, path, key, map)?,
+            "size" => self.size = number(cx, path, key, map)?,
+            "file_offset" => self.file_offset = number(cx, path, key, map)?,
+            "holes" => self.holes = holes(cx, path, key, map)?,
             _ => return Ok(false),
         }
         Ok(true)

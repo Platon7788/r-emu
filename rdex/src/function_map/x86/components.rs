@@ -582,7 +582,9 @@ impl Components {
                 }
             }
         }
-        let limit = (live.len() as u64 + self.edges as u64 + 1).saturating_mul(32);
+        let limit = (live.len() as u64 + self.edges as u64 + 1)
+            .saturating_mul(32)
+            .saturating_mul(g.scc_scale());
         debug_assert!(used < limit);
         Some(relations::Selection {
             demoted: plans

@@ -790,6 +790,8 @@ mod tests {
             "rdex/tests/dump_corpus/matrix.tsv",
             // Task R39: the pinned reopen outputs of the blind fixtures.
             "rdex/tests/reopen_identity.expected",
+            // PT-EXTENT-MEMORY: full pointer-table output equivalence authority.
+            "rdex/tests/pointer_tables_outputs.expected",
             // R21: the native known-truth reference and register harnesses.
             "rdex/tests/probe_fixture/probe_fns.c",
             "rdex/tests/probe_fixture/harness64.s",

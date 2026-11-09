@@ -1377,6 +1377,28 @@ mod host {
     }
 
     fn capture(leg: Leg, inject: Option<Injection>) -> Result<Captures, String> {
+        let populate_gui = matches!(
+            inject,
+            Some(Injection::Named(
+                SharedRegion::UserHandleTable | SharedRegion::DesktopHeap
+            ))
+        );
+        capture_with_population(leg, inject, populate_gui)
+    }
+
+    fn capture_with_population(
+        leg: Leg,
+        inject: Option<Injection>,
+        populate_gui: bool,
+    ) -> Result<Captures, String> {
+        // Our opt-in GUI population must not appear or disappear during a
+        // sibling test's captures of the same desktop. Child is dropped
+        // before this guard, on both successful and early-error paths.
+        static CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _capture_guard = CAPTURE_LOCK
+            .lock()
+            .map_err(|_| "the cross-capture fixture lock was poisoned".to_string())?;
+
         let dll = fixture(if leg.x86 {
             Target::MSVC_X86
         } else {
@@ -1390,6 +1412,9 @@ mod host {
         let ready = event(&format!("{tag}-ready"));
         let done = event(&format!("{tag}-done"));
         let mut arguments = vec![format!("{tag}-ready"), format!("{tag}-done")];
+        if populate_gui {
+            arguments.push("--xcap-populate-gui".into());
+        }
         arguments.extend(
             WIDENING
                 .iter()
@@ -1421,7 +1446,7 @@ mod host {
         unsafe { ffi::CloseHandle(ready) };
         if waited != 0 {
             return Err(format!(
-                "the {} child never signalled ready (wait {waited:#x}, status {:?}; exit 2..7 is rdex_park's own refusal)",
+                "the {} child never signalled ready (wait {waited:#x}, status {:?}; exit 2..7 is rdex_park's own refusal; exit 8 is GUI-population API/allocation failure)",
                 leg.label,
                 child.child.try_wait()
             ));
@@ -3715,6 +3740,32 @@ mod host {
             runs + caps > 0,
             "{} served a page late was refused neither by its row's longest run nor by its byte cap: {failures:#?}",
             region.name()
+        );
+    }
+
+    /// Owning stable objects must not merely create churn above a cap.
+    /// The same populated witness without a source displacement stays green.
+    #[test]
+    fn a_populated_gui_capture_is_stable_without_an_offset_error() {
+        if dump_fixture::skip_unless_windows_x64(STRICT) {
+            return;
+        }
+        let leg = Leg {
+            label: "x64-populated-honest",
+            x86: false,
+        };
+        let captures = capture_with_population(leg, None, true)
+            .unwrap_or_else(|why| panic!("populated honest capture failed: {why}"));
+        let mut report = Report::default();
+        a1(&captures, &mut report);
+        a2(&captures, &mut report);
+        named_floors_and_caps(&captures, &mut report);
+        let cap_failures = volatile_cap_failures(&captures, &report);
+        report.failures.extend(cap_failures);
+        assert!(
+            report.failures.is_empty(),
+            "honest populated capture: {:#?}",
+            report.failures
         );
     }
 

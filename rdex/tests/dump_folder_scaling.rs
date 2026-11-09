@@ -33,10 +33,18 @@
 //! It runs inside the gate's suite, which holds the host lock; on its own,
 //! `cargo xtask host-lock -- cargo test -p rdex --test dump_folder_scaling -- --nocapture`.
 
+#[path = "fuzz_oracles/alloc.rs"]
+mod alloc;
 #[path = "dump_folder_fixture/mod.rs"]
 mod fixture;
 #[path = "thread_clock/mod.rs"]
 mod thread_clock;
+
+#[global_allocator]
+static ALLOCATOR: alloc::Counting = alloc::Counting;
+// Allocation counters belong to the binary. Keep the other scaling loads
+// out of the Memory64 measurement, including in api_census child runs.
+static LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use std::fmt::Write;
 use std::path::Path;
@@ -44,6 +52,66 @@ use std::time::Duration;
 
 use rdex::cancel::ReadOptions;
 use rdex::dump_folder::{DumpFolder, DumpFolderRefusal};
+
+/// One shared hostile digest must not be copied once per contributing
+/// range. The input is about 100 KiB; the old loop copies 32 MiB.
+#[test]
+fn memory64_shared_digest_costs_linear_allocations() {
+    let _guard = LOAD_LOCK.lock().unwrap();
+    alloc::assert_installed("memory64_scaling");
+    let folder = fixture::dir("memory64-scaling");
+    let mut v = fixture::memory64();
+    v.manifest["modules"] = serde_json::json!([]);
+    v.manifest["regions"] = serde_json::json!([
+        {"base":0x400000, "size":1024, "state":"commit", "protect":4}
+    ]);
+    v.manifest["artifacts"][0]["sha256"] = serde_json::json!("0".repeat(32_768));
+    v.manifest["memory64_ranges"] = serde_json::Value::Array(
+        (0..1024)
+            .map(|i| {
+                serde_json::json!({"file":"state.bin", "base":0x400000 + i,
+            "size":1, "file_offset":64 + i})
+            })
+            .collect(),
+    );
+    v.write(&folder);
+    let bytes = std::fs::read(folder.join("dump_manifest.json")).unwrap();
+    let (_, usage) = alloc::measure(|| {
+        DumpFolder::load_with_manifest_bytes(&folder, &bytes, &ReadOptions::new())
+    });
+    eprintln!(
+        "Memory64 shared digest: input {}, total {}",
+        bytes.len(),
+        usage.total
+    );
+    assert!(
+        usage.total <= 192 * bytes.len() + 1024 * 1024,
+        "a shared digest must cost O(input), not ranges times digest: {}",
+        usage.total
+    );
+    v.manifest["artifacts"][0]["sha256"] = serde_json::json!("0".repeat(64));
+    v.write(&folder);
+    let bytes = std::fs::read(folder.join("dump_manifest.json")).unwrap();
+    let (answer, copies) = alloc::allocations_of(64, || {
+        DumpFolder::load_with_manifest_bytes(&folder, &bytes, &ReadOptions::new())
+    });
+    answer.unwrap();
+    v.manifest["artifacts"][0]["sha256"] = serde_json::Value::Null;
+    v.write(&folder);
+    let bytes = std::fs::read(folder.join("dump_manifest.json")).unwrap();
+    let (answer, without_digest) = alloc::allocations_of(64, || {
+        DumpFolder::load_with_manifest_bytes(&folder, &bytes, &ReadOptions::new())
+    });
+    answer.unwrap();
+    let digest_copies = copies.saturating_sub(without_digest);
+    eprintln!(
+        "Memory64 1024 ranges: {copies} allocations of 64 bytes, {without_digest} without digest; digest adds {digest_copies}"
+    );
+    assert!(
+        digest_copies < 8,
+        "a digest must be shared once per container, not cloned per range: {digest_copies}"
+    );
+}
 
 /// The review's manifest, with threads: `n` skipped modules at descending
 /// bases, `2n` observations at bases no module has, `n` threads.
@@ -178,6 +246,7 @@ fn least_open(folder: &Path, runs: usize) -> u64 {
 /// thread's cycles, the least of five after a warm-up, bound 3.
 #[test]
 fn overlapping_rows_over_present_files_cost_load_linear_time() {
+    let _guard = LOAD_LOCK.lock().unwrap();
     if thread_clock::thread_cycles().is_none() {
         eprintln!("skipping: this host does not count thread cycles");
         return;
@@ -197,6 +266,7 @@ fn overlapping_rows_over_present_files_cost_load_linear_time() {
 
 #[test]
 fn load_is_linear_in_the_declared_counts_and_a_5_mb_manifest_is_refused_fast() {
+    let _guard = LOAD_LOCK.lock().unwrap();
     if thread_clock::thread_cycles().is_none() {
         eprintln!("skipping: this host does not count thread cycles");
         return;

@@ -5,8 +5,9 @@
 //! # What is compared
 //!
 //! Every `RUNTIME_FUNCTION` of `kernelbase.dll`, `ntdll.dll`, `combase.dll`
-//! and `mshtml.dll`, and of a sweep of System32 (every [`SWEEP_STEP`]th DLL
-//! by name), each loaded into this process with `LoadLibraryExW` and
+//! and `mshtml.dll`, and of a sweep of System32 (one DLL in
+//! [`SWEEP_MODULUS`], by a hash of its own name), each loaded into this
+//! process with `LoadLibraryExW` and
 //! `DONT_RESOLVE_DLL_REFERENCES` (mapped, its `DllMain` not run) and copied,
 //! page for page as the host mapped it, into an engine memory at the same
 //! base. For every entry the facts are taken over that copy; then a frame is
@@ -25,7 +26,10 @@
 //!
 //! Each must restore exactly the registers the facts name, each from the slot
 //! they name, and leave `Rsp` at the entry's plus eight with `Rip` the value
-//! at the entry's stack pointer ([`frame_check::compare`]). The host is also
+//! at the entry's stack pointer ([`frame_check::compare`]). The one place the
+//! host's pointer cannot say is a `UWOP_SAVE_NONVOL_FAR`, for which it writes
+//! none: such a register is judged by its value alone
+//! ([`frame_check::far_saves_by_value`]). The host is also
 //! asked for the exception handler (`UNW_FLAG_EHANDLER`): it must return the
 //! facts' handler exactly when the primary has that flag. A lone machine
 //! frame is compared too (fix round 1, review I1): `Rip` and `Rsp` then come
@@ -34,6 +38,13 @@
 //! pattern stack — is counted by its reason and each reason capped at its
 //! measured size; the named images are held to no refusal at all (review
 //! M2).
+//!
+//! # What a green run does not say
+//!
+//! The sweep is a sample, and "every record restores" is true of the sample.
+//! The images a full run of `System32` singled out are outside it, so they are
+//! compared by name on every run, each held to exactly what it is known to
+//! answer: [`KNOWN_CASES`].
 //!
 //! # The handler kind held to a name
 //!
@@ -61,7 +72,8 @@
 //!
 //! # Host requirements
 //!
-//! **Windows on x86-64** with `cl.exe`. `RDEX_REQUIRE_FRAME_FACTS_ORACLE=1`
+//! **Windows on x86-64** with `cl.exe` and clang/lld (the owned native BND
+//! fixture). `RDEX_REQUIRE_FRAME_FACTS_ORACLE=1`
 //! turns a skip into a failure, and `cargo xtask gate` sets it.
 //!
 //! # `unsafe`
@@ -74,10 +86,18 @@ mod frame_check;
 #[path = "cxx_fixture/mod.rs"]
 mod cxx_fixture;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "cxx_fixture/bnd_epilogue.rs"]
+mod bnd_epilogue;
+
+/// The sweep's rule: a file is in by its own name, not by its place.
+mod host_sample;
+
 /// The local symbol store: the PDB names a handler's kind by shape is held
 /// to (task FACADE4 M4).
 mod symbol_store;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const STRICT: &str = "RDEX_REQUIRE_FRAME_FACTS_ORACLE";
@@ -133,9 +153,587 @@ fn the_frame_facts_oracle_needs_a_windows_x86_64_host() {
     assert!(!host_can_run_the_oracle());
 }
 
-/// Every how-manyth System32 DLL, by name, the sweep takes.
+/// The sweep takes one System32 DLL in this many: those whose
+/// [`host_sample::takes`] answers yes, so a DLL a host gains or loses costs
+/// the sweep that one DLL. The positional every-80th pick this replaces
+/// passed its floor by the luck of where it started.
+///
+/// **Chosen by measurement** (2026-11-06, Windows 10.0.26200.8037), over a
+/// run of every one of the 3,176 DLLs that are not named images: 2,788 have
+/// a `.pdata`, with 3,760,473 records. At 19 **every** residue beats the
+/// recorded sweep of 2026-10-20 (35 images, 67,987 records, 66,397 primaries,
+/// 7,942 `/GS`-only): the weakest of the 19 gives 122 images, 133,524 records,
+/// 124,281 primaries and 10,738 `/GS`-only. So the floors' strength is not
+/// the luck of one residue, and the one taken is 0, untuned. It holds two
+/// images of `wmp.dll`'s scale (20,000 records or more; the recorded sweep
+/// had one), four of `wininet.dll`'s (6,000; it had two) and 14 of
+/// `vssapi.dll`'s (3,000; it had eight). At 31 the weakest residue falls under
+/// the recorded `/GS`-only count, and at 23 residue 0 holds no image of
+/// `wmp.dll`'s scale.
+///
+/// **The verdict is the luck of the residue, and that is why [`KNOWN_CASES`]
+/// exists.** The same run found four images that were not clean, and 4 of the
+/// 19 residues hold one: residue 3 `mfperfhelper.dll`, 7 `nvcpl.dll`, 11
+/// `Windows.Media.Protection.PlayReady.dll`, 13 `quartz.dll`. Residue 0 holds
+/// none, so a green sweep says nothing about them. It stays 0 because moving
+/// it, or widening it, would only trade which images the sweep reaches: the
+/// four are compared by name on every run, whatever the sweep takes, and at
+/// every prime from 11 to 31 residue 0 is clean, so no choice of a neighbouring
+/// modulus avoided them.
 #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-const SWEEP_STEP: usize = 80;
+const SWEEP_MODULUS: u64 = 19;
+
+/// What one image outside the sample is known to answer, exactly.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+struct KnownCase {
+    /// The file, in `System32`.
+    name: &'static str,
+    /// A count row tied to one measured build: TDS, SizeOfImage, PDB name/key.
+    identity: Option<(u32, u64, &'static str, &'static str)>,
+    /// What the image's one disagreement must say, every text of it; empty
+    /// when the image has none. No image here has more than one.
+    disagreements: &'static [&'static str],
+    /// The refusals, by code.
+    refusals: &'static [(&'static str, usize)],
+    /// Registers judged by value because the host gave no pointer for a
+    /// `UWOP_SAVE_NONVOL_FAR` ([`frame_check::far_saves_by_value`]).
+    far_by_value: usize,
+    /// Records that agreed, against `virtual_unwind`, then against the host:
+    /// what the row is worth. The columns above all hold at zero for an image
+    /// that compared nothing.
+    agreed: [usize; 2],
+    /// The records skipped, by reason, the same against each unwinder: a
+    /// comparison lost shows here, or as a reason that is new.
+    could_not: &'static [(&'static str, usize)],
+    /// Entries the row is about, each of which must be among those agreed, by
+    /// its index in the image's `.pdata`.
+    must_agree: &'static [usize],
+    /// Why the image answers so, which is what a changed count is read against.
+    why: &'static str,
+}
+
+/// What one image answered, in the units of a [`KnownCase`].
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+struct KnownAnswer<'a> {
+    disagreements: &'a [String],
+    refusals: &'a BTreeMap<&'static str, usize>,
+    far_by_value: usize,
+    /// Agreed against `virtual_unwind`, then against the host.
+    agreed: [usize; 2],
+    /// Skipped against `virtual_unwind`, then against the host, by reason.
+    could_not: [&'a BTreeMap<String, usize>; 2],
+    /// The entries the host agreed on.
+    agreed_entries: &'a BTreeSet<usize>,
+}
+
+/// The images outside the sample that a full run of `System32` singled out
+/// (2026-11-06, 2,788 images, 3,760,473 records), compared on every run by
+/// `the_known_cases_outside_the_sample_stay_what_they_were`. The match is
+/// exact, so a fix is as red as a regression and this table cannot go stale,
+/// and a comparison lost is as red as one that disagrees. A new build of an
+/// image moves these figures with no defect behind them: re-measure the row
+/// from the log line this test prints, and read the difference first.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+// Nvidia re-measured 2026-11-08: 12,659 pdata records, 12,654 agreements
+// against each unwinder and five records with no body pc. The three far-save
+// witness indices were re-read from the current file, not shifted by guess.
+// PlayReady is separately re-measured on this build and is a count witness
+// only: no compared BND-JMP epilogue remains. The owned native fixture below
+// carries the F2 E9 case, not an unrelated replacement .pdata index.
+const KNOWN_CASES: &[KnownCase] = &[
+    KnownCase {
+        name: "nvcpl.dll",
+        identity: None,
+        disagreements: &[],
+        refusals: &[],
+        far_by_value: 3,
+        agreed: [12_654, 12_654],
+        could_not: &[("no body pc outside an epilogue", 5)],
+        must_agree: &[8106, 8115, 8119],
+        why: "the only UWOP_SAVE_NONVOL_FAR in System32, three records; the host restores rbx from the slot the facts name and writes no pointer for it, so these three are judged by value",
+    },
+    KnownCase {
+        name: "Windows.Media.Protection.PlayReady.dll",
+        identity: Some((
+            0xe51e_e70e,
+            0x6d_4000,
+            "Windows.Media.Protection.PlayReady.pdb",
+            "17C6BF5C7335BC119FE30985135DC5F21",
+        )),
+        disagreements: &[],
+        refusals: &[],
+        far_by_value: 0,
+        agreed: [11_789, 11_789],
+        could_not: &[("no body pc outside an epilogue", 826)],
+        must_agree: &[],
+        why: "count witness only on this identity: 12,615 records, 11,789 agreements per unwinder, 826 skipped and zero disagreements/refusals; the compared PCs no longer contain an f2 e9 epilogue on this build, so the owned native bnd_epilogue.c fixture carries exactly that case",
+    },
+    KnownCase {
+        name: "quartz.dll",
+        identity: None,
+        disagreements: &[],
+        refusals: &[("PE0323", 14)],
+        far_by_value: 0,
+        agreed: [5_244, 5_244],
+        could_not: &[("no body pc outside an epilogue", 8)],
+        must_agree: &[],
+        why: "14 hand-written functions state `.setframe rax, 0`, which encodes as FrameRegister 0; the host then restores xmm6 and xmm7 relative to the body's Rsp, so no slot from the entry exists to state",
+    },
+    KnownCase {
+        name: "mfperfhelper.dll",
+        identity: None,
+        disagreements: &[],
+        refusals: &[("PE0323", 14)],
+        far_by_value: 0,
+        agreed: [1_438, 1_438],
+        could_not: &[],
+        must_agree: &[],
+        why: "the same 14 functions as quartz.dll",
+    },
+];
+
+/// Which way a [`KnownCase`] column moved. The columns do not move alike: fewer
+/// disagreements can be a fix, while fewer agreements is a comparison that
+/// stopped running, and that must not read as one.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+#[derive(Clone, Copy)]
+enum Moved {
+    CoverageLost,
+    CoverageGained,
+    DefectsFell,
+    DefectsRose,
+    DefectsChanged,
+}
+
+/// Every row's last word, whichever way it moved.
+const REBUILT_IMAGE: &str = "A rebuilt image moves these either way: if its build changed, check the move in both directions against the host before updating the row";
+
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+impl Moved {
+    /// What a count of comparisons that ran says, `known` being the row's.
+    fn compared(now: usize, known: usize) -> Self {
+        if now < known {
+            Self::CoverageLost
+        } else {
+            Self::CoverageGained
+        }
+    }
+
+    /// What a count of comparisons that did not run says. Skips that moved
+    /// between reasons at one total are lost until diagnosed.
+    fn skipped(now: usize, known: usize) -> Self {
+        if now < known {
+            Self::CoverageGained
+        } else {
+            Self::CoverageLost
+        }
+    }
+
+    /// What a count of disagreements or refusals says.
+    fn defects(now: usize, known: usize) -> Self {
+        match now.cmp(&known) {
+            std::cmp::Ordering::Less => Self::DefectsFell,
+            std::cmp::Ordering::Greater => Self::DefectsRose,
+            std::cmp::Ordering::Equal => Self::DefectsChanged,
+        }
+    }
+
+    fn advice(self) -> &'static str {
+        match self {
+            Self::CoverageLost => {
+                "Fewer agreements or more skips is coverage lost: find what stopped comparing, and do not lower the row to make this pass."
+            }
+            Self::CoverageGained => {
+                "More agreements or fewer skips is coverage gained: find what began comparing before raising the row."
+            }
+            Self::DefectsFell => {
+                "Fewer disagreements or refusals may be a fix: confirm that one is what changed, then lower the row in the same commit."
+            }
+            Self::DefectsRose => {
+                "More disagreements or refusals is a new defect until shown otherwise: find it before touching the row."
+            }
+            Self::DefectsChanged => {
+                "The same count of other disagreements or refusals is another defect: find it before touching the row."
+            }
+        }
+    }
+}
+
+/// Where `case` differs from what the run measured, one sentence each, by the
+/// image's name and with what to do about that column; empty when it matches
+/// exactly.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+fn known_case_problems(case: &KnownCase, answer: &KnownAnswer<'_>) -> Vec<String> {
+    let KnownAnswer {
+        disagreements,
+        refusals,
+        far_by_value,
+        ..
+    } = *answer;
+    let name = case.name;
+    let what_to_do = |moved: Moved| {
+        format!(
+            "KNOWN_CASES says of it: {}. {} {REBUILT_IMAGE}",
+            case.why,
+            moved.advice()
+        )
+    };
+    let mut problems = Vec::new();
+    let known_disagreements = usize::from(!case.disagreements.is_empty());
+    let texts_match = disagreements.len() == known_disagreements
+        && disagreements
+            .iter()
+            .all(|found| case.disagreements.iter().all(|text| found.contains(text)));
+    if !texts_match {
+        let moved = Moved::defects(disagreements.len(), known_disagreements);
+        problems.push(format!(
+            "{name}: {} disagreement(s), not the known {:?}: {disagreements:?}. {}",
+            disagreements.len(),
+            case.disagreements,
+            what_to_do(moved)
+        ));
+    }
+    let known: BTreeMap<&str, usize> = case.refusals.iter().copied().collect();
+    if *refusals != known {
+        let moved = Moved::defects(refusals.values().sum(), known.values().sum());
+        problems.push(format!(
+            "{name}: refusals {refusals:?}, not the known {known:?}. {}",
+            what_to_do(moved)
+        ));
+    }
+    if far_by_value != case.far_by_value {
+        problems.push(format!(
+            "{name}: {far_by_value} register(s) judged by value for want of a host pointer, not the known {}. {}",
+            case.far_by_value,
+            what_to_do(Moved::compared(far_by_value, case.far_by_value))
+        ));
+    }
+    let skipped: BTreeMap<String, usize> = case
+        .could_not
+        .iter()
+        .map(|(reason, count)| (reason.to_string(), *count))
+        .collect();
+    for (index, unwinder) in ["virtual_unwind", "the host"].into_iter().enumerate() {
+        let (agreed, could_not) = (answer.agreed[index], answer.could_not[index]);
+        if agreed != case.agreed[index] {
+            problems.push(format!(
+                "{name}: {agreed} record(s) agreed against {unwinder}, not the known {}: comparisons were gained or lost. {}",
+                case.agreed[index],
+                what_to_do(Moved::compared(agreed, case.agreed[index]))
+            ));
+        }
+        if *could_not != skipped {
+            let moved = Moved::skipped(could_not.values().sum(), skipped.values().sum());
+            problems.push(format!(
+                "{name}: skipped against {unwinder} {could_not:?}, not the known {skipped:?}: a comparison that does not run proves nothing. {}",
+                what_to_do(moved)
+            ));
+        }
+    }
+    for entry in case.must_agree {
+        if !answer.agreed_entries.contains(entry) {
+            problems.push(format!(
+                "{name}: entry {entry} did not agree with the host, and this row is about it: disagreed, refused or no longer compared. {}",
+                what_to_do(Moved::CoverageLost)
+            ));
+        }
+    }
+    problems
+}
+
+/// The standing red control: every way a row can move goes red by the
+/// image's name, and an exact match is silent.
+#[test]
+fn a_known_case_that_moves_goes_red_by_its_name() {
+    const REASON: &str = "no body pc outside an epilogue";
+    let case = KnownCase {
+        name: "known.dll",
+        identity: None,
+        disagreements: &["entry 7", "register 3"],
+        refusals: &[("PE0323", 2)],
+        far_by_value: 1,
+        agreed: [100, 100],
+        could_not: &[(REASON, 5)],
+        must_agree: &[9],
+        why: "the reason",
+    };
+    let matching = vec!["(b) known.dll entry 7: register 3: the facts say".to_string()];
+    let refused = BTreeMap::from([("PE0323", 2)]);
+    let skipped = BTreeMap::from([(REASON.to_string(), 5)]);
+    let entries = BTreeSet::from([8, 9]);
+    /// Exactly the row, with `change` made to one column of the answer.
+    fn with<'a>(
+        disagreements: &'a [String],
+        refusals: &'a BTreeMap<&'static str, usize>,
+        skipped: &'a BTreeMap<String, usize>,
+        entries: &'a BTreeSet<usize>,
+        change: impl FnOnce(&mut KnownAnswer<'a>),
+    ) -> KnownAnswer<'a> {
+        let mut answer = KnownAnswer {
+            disagreements,
+            refusals,
+            far_by_value: 1,
+            agreed: [100, 100],
+            could_not: [skipped, skipped],
+            agreed_entries: entries,
+        };
+        change(&mut answer);
+        answer
+    }
+    let exact = with(&matching, &refused, &skipped, &entries, |_| {});
+    assert!(known_case_problems(&case, &exact).is_empty());
+
+    let two_disagreements = [matching.clone(), matching.clone()].concat();
+    let other_disagreement = vec!["(b) known.dll entry 8: register 3".to_string()];
+    let one_refused = BTreeMap::from([("PE0323", 1)]);
+    let three_refused = BTreeMap::from([("PE0323", 3)]);
+    let other_code = BTreeMap::from([("PE0324", 2)]);
+    let more_skipped = BTreeMap::from([(REASON.to_string(), 6)]);
+    let fewer_skipped = BTreeMap::from([(REASON.to_string(), 4)]);
+    let moved_reason = BTreeMap::from([(REASON.to_string(), 4), ("a new reason".to_string(), 1)]);
+    let new_reason = BTreeMap::from([(REASON.to_string(), 5), ("a new reason".to_string(), 1)]);
+    let without_the_entry = BTreeSet::from([8]);
+    type Change<'a> = Box<dyn FnOnce(&mut KnownAnswer<'a>) + 'a>;
+    const LOST: &str = "is coverage lost";
+    const GAINED: &str = "is coverage gained";
+    const FELL: &str = "may be a fix";
+    const ROSE: &str = "is a new defect";
+    const OTHER: &str = "is another defect";
+    let moved: Vec<(&str, &str, Change<'_>)> = vec![
+        (
+            "a disagreement fixed",
+            FELL,
+            Box::new(|a| a.disagreements = &[]),
+        ),
+        (
+            "one more disagreement",
+            ROSE,
+            Box::new(|a| a.disagreements = &two_disagreements),
+        ),
+        (
+            "another disagreement",
+            OTHER,
+            Box::new(|a| a.disagreements = &other_disagreement),
+        ),
+        (
+            "a refusal fixed",
+            FELL,
+            Box::new(|a| a.refusals = &one_refused),
+        ),
+        (
+            "one more refusal",
+            ROSE,
+            Box::new(|a| a.refusals = &three_refused),
+        ),
+        (
+            "another code",
+            OTHER,
+            Box::new(|a| a.refusals = &other_code),
+        ),
+        ("no far save judged", LOST, Box::new(|a| a.far_by_value = 0)),
+        (
+            "one more far save judged",
+            GAINED,
+            Box::new(|a| a.far_by_value = 2),
+        ),
+        ("one comparison lost", LOST, Box::new(|a| a.agreed[1] = 99)),
+        ("one lost from ours", LOST, Box::new(|a| a.agreed[0] = 99)),
+        (
+            "one comparison gained",
+            GAINED,
+            Box::new(|a| a.agreed[1] = 101),
+        ),
+        (
+            "one more skipped",
+            LOST,
+            Box::new(|a| a.could_not[1] = &more_skipped),
+        ),
+        (
+            "one more skipped by ours",
+            LOST,
+            Box::new(|a| a.could_not[0] = &more_skipped),
+        ),
+        (
+            "one fewer skipped",
+            GAINED,
+            Box::new(|a| a.could_not[1] = &fewer_skipped),
+        ),
+        (
+            "a new reason",
+            LOST,
+            Box::new(|a| a.could_not[1] = &new_reason),
+        ),
+        (
+            "skips moved between reasons",
+            LOST,
+            Box::new(|a| a.could_not[1] = &moved_reason),
+        ),
+        (
+            "the entry no longer compared",
+            LOST,
+            Box::new(|a| a.agreed_entries = &without_the_entry),
+        ),
+    ];
+    for (what, advice, change) in moved {
+        let answer = with(&matching, &refused, &skipped, &entries, change);
+        let problems = known_case_problems(&case, &answer);
+        assert_eq!(problems.len(), 1, "{what}: {problems:?}");
+        let problem = &problems[0];
+        assert!(
+            problem.starts_with("known.dll: ")
+                && problem.contains("the reason")
+                && problem.contains(advice)
+                && problem.contains(REBUILT_IMAGE),
+            "{what}: {problems:?}"
+        );
+        // The review's case: a comparison lost must not be told it is a fix.
+        for other in [LOST, GAINED, FELL, ROSE, OTHER] {
+            assert!(
+                other == advice || !problem.contains(other),
+                "{what}: `{other}` is another column's advice: {problems:?}"
+            );
+        }
+    }
+    // The reviewer's case: the whole image stops comparing, and no column that
+    // counts a defect moves.
+    let nothing = BTreeSet::new();
+    let silent = KnownAnswer {
+        disagreements: &matching,
+        refusals: &refused,
+        far_by_value: 1,
+        agreed: [0, 0],
+        could_not: [&more_skipped, &more_skipped],
+        agreed_entries: &nothing,
+    };
+    let problems = known_case_problems(&case, &silent);
+    assert_eq!(problems.len(), 5, "{problems:?}");
+    assert!(problems.iter().any(|problem| problem.contains("entry 9")));
+    assert!(
+        problems.iter().all(|problem| problem.contains(LOST)),
+        "{problems:?}"
+    );
+}
+
+/// The swept images that left the comparison without a reason to: a file the
+/// loader would not take, or a `.pdata` that would not read. Both are pinned at
+/// zero, because the floors alone would miss a loss of ten images. An image
+/// with no `.pdata` is not here: 21 of the sweep have none, and that is the file.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+fn lost_from_the_sweep(load_failed: &[String], unreadable_pdata: &[String]) -> Vec<String> {
+    let lines = |what: &str, names: &[String]| -> Vec<String> {
+        names.iter().map(|name| format!("{what}: {name}")).collect()
+    };
+    [
+        lines("did not load", load_failed),
+        lines("unreadable .pdata", unreadable_pdata),
+    ]
+    .concat()
+}
+
+/// The standing red control: an image lost either way is named, and nothing
+/// lost is silent.
+#[test]
+fn an_image_lost_from_the_sweep_goes_red_by_name() {
+    assert!(lost_from_the_sweep(&[], &[]).is_empty());
+    assert_eq!(
+        lost_from_the_sweep(&["a.dll".to_string()], &[]),
+        ["did not load: a.dll"]
+    );
+    assert_eq!(
+        lost_from_the_sweep(&[], &["b.dll: the reason".to_string()]),
+        ["unreadable .pdata: b.dll: the reason"]
+    );
+}
+
+/// What the comparison reached, in the units the floors hold.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct Reached {
+    images: usize,
+    internal_primaries: usize,
+    host_primaries: usize,
+    gs_only: usize,
+}
+
+/// The floors. Measured 2026-11-06 on Windows 10.0.26200.8037 with
+/// `cargo test -p rdex --test frame_facts_host_oracle -- --nocapture` under
+/// every strict variable: 139 images, 285,718 records, 268,397 primaries
+/// agreeing with both unwinders, 29,365 `/GS`-only functions. The named four
+/// give 87,333 of the records, 82,322 primaries and 8,259 `/GS`-only.
+///
+/// **The margin** is what the largest swept image holds, then 3% of the rest,
+/// so one DLL lost cannot trip a floor alone while a lost comparison still
+/// does: 27,213 primaries (`windowsudk.shellcommon.dll`) and 5,805 `/GS`-only
+/// (`shell32.dll`). The image count takes 8%, as the floor of 2026-10-20 did.
+/// Every floor is above the 36, 140,000 and 15,000 it replaces.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+const FLOORS: Reached = Reached {
+    images: 128,
+    internal_primaries: 233_000,
+    host_primaries: 233_000,
+    gs_only: 22_500,
+};
+
+/// Each floor `reached` falls short of, by the floor's name and with both
+/// numbers; empty when all hold.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+fn floor_shortfalls(reached: Reached, floors: Reached) -> Vec<String> {
+    [
+        ("images", "images compared", reached.images, floors.images),
+        (
+            "internal_primaries",
+            "primaries agreed with rdex's unwinder",
+            reached.internal_primaries,
+            floors.internal_primaries,
+        ),
+        (
+            "host_primaries",
+            "primaries agreed with the host's unwinder",
+            reached.host_primaries,
+            floors.host_primaries,
+        ),
+        (
+            "gs_only",
+            "/GS-only functions",
+            reached.gs_only,
+            floors.gs_only,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, _, got, floor)| got < floor)
+    .map(|(name, what, got, floor)| format!("floor `{name}`: {got} {what}, under {floor}"))
+    .collect()
+}
+
+/// The standing red control: each floor, raised one past what was reached,
+/// goes red by its own name and no other, and a floor met is silent.
+#[test]
+fn a_raised_floor_goes_red_by_its_name() {
+    let reached = Reached {
+        images: 10,
+        internal_primaries: 20,
+        host_primaries: 30,
+        gs_only: 40,
+    };
+    assert_eq!(floor_shortfalls(reached, reached), Vec::<String>::new());
+    type Raise = (&'static str, fn(&mut Reached));
+    let raised: [Raise; 4] = [
+        ("images", |f| f.images += 1),
+        ("internal_primaries", |f| f.internal_primaries += 1),
+        ("host_primaries", |f| f.host_primaries += 1),
+        ("gs_only", |f| f.gs_only += 1),
+    ];
+    for (name, raise) in raised {
+        let mut floors = reached;
+        raise(&mut floors);
+        let short = floor_shortfalls(reached, floors);
+        assert_eq!(short.len(), 1, "raising {name}: {short:?}");
+        assert!(
+            short[0].starts_with(&format!("floor `{name}`:")),
+            "raising {name}: {short:?}"
+        );
+    }
+}
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod oracle {
@@ -144,19 +742,21 @@ mod oracle {
     /// build error, not an `ok` that compared nothing.
     pub(super) const COMPILED: () = ();
 
-    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
     use rdex::facts::{
         ContextPointers, FrameFacts, HandlerKind, HandlerNames, MemoryTrait, PeImage,
-        PeRuntimeFunction, Permission, frame_facts, frame_facts_resolving,
+        PeRuntimeFunction, Permission, UnwindCode, frame_facts, frame_facts_resolving,
         read_pe_exception_directory, read_pe_exception_directory_from_memory, read_pe_exports,
-        read_pe_exports_from_memory, read_pe_imports,
+        read_pe_exports_from_memory, read_pe_imports, read_unwind_info, virtual_unwind,
     };
     use remu64::memory::OwnedMemory;
 
     use super::frame_check::{self, Stack, Verdict};
-    use super::{STRICT, SWEEP_STEP, cxx_fixture};
+    use super::{
+        BTreeMap, BTreeSet, FLOORS, KNOWN_CASES, KnownAnswer, Reached, STRICT, SWEEP_MODULUS,
+        cxx_fixture, floor_shortfalls, host_sample, known_case_problems, lost_from_the_sweep,
+    };
 
     #[allow(non_snake_case)]
     mod win32 {
@@ -451,10 +1051,20 @@ mod oracle {
         host_agreed: usize,
         host_primaries_agreed: usize,
         host_could_not: BTreeMap<String, usize>,
+        /// The `.pdata` indices of the records the host agreed on.
+        host_agreed_entries: BTreeSet<usize>,
         handlers_compared: usize,
         disagreements: Vec<String>,
+        /// Registers the host restored from a `UWOP_SAVE_NONVOL_FAR` with no
+        /// pointer, so judged by value.
+        far_by_value: usize,
         kinds: BTreeMap<String, usize>,
         gs_only: usize,
+        /// Swept images not compared, by why, so a log line cannot read one
+        /// with no `.pdata` as one that failed to load.
+        load_failed: Vec<String>,
+        no_pdata: Vec<String>,
+        unreadable_pdata: Vec<String>,
         /// Refusals on the four named images, pinned at zero (review M2).
         named_refused: Vec<String>,
         /// Handlers whose kind the code's shape gave and an export names,
@@ -524,9 +1134,8 @@ mod oracle {
         })
     }
 
-    /// The System32 DLLs of the sweep: every [`SWEEP_STEP`]th by name,
-    /// the named four excluded.
-    fn sweep(named: &[&str]) -> Vec<PathBuf> {
+    /// Every System32 DLL but the named four, sorted by lower-cased name.
+    fn listing(named: &[&str]) -> Vec<PathBuf> {
         let mut all: Vec<PathBuf> = std::fs::read_dir("C:\\Windows\\System32")
             .expect("System32 lists")
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -544,13 +1153,60 @@ mod oracle {
                 !named.contains(&name.as_str())
             })
             .collect();
-        all.sort_by_key(|path| {
+        by_name(&mut all);
+        all
+    }
+
+    fn by_name(paths: &mut [PathBuf]) {
+        paths.sort_by_key(|path| {
             path.file_name()
                 .unwrap()
                 .to_string_lossy()
                 .to_ascii_lowercase()
         });
-        all.into_iter().step_by(SWEEP_STEP).collect()
+    }
+
+    fn file_name(path: &Path) -> String {
+        path.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    /// The System32 DLLs of the sweep: one in [`SWEEP_MODULUS`], by name.
+    fn sweep(listed: &[PathBuf]) -> Vec<PathBuf> {
+        listed
+            .iter()
+            .filter(|path| host_sample::takes(&file_name(path), SWEEP_MODULUS))
+            .cloned()
+            .collect()
+    }
+
+    /// The property the sweep is for, on this host's own listing: without any
+    /// one sampled DLL, or with one more name anywhere in the order, the
+    /// sample differs by that name at most.
+    #[test]
+    fn one_dll_more_or_less_moves_the_sweep_by_at_most_that_dll() {
+        let listed = listing(&NAMED);
+        let picked = sweep(&listed);
+        assert!(!picked.is_empty() && picked.len() < listed.len());
+        for gone in &picked {
+            let rest: Vec<PathBuf> = listed.iter().filter(|p| *p != gone).cloned().collect();
+            let expected: Vec<PathBuf> = picked.iter().filter(|p| *p != gone).cloned().collect();
+            assert_eq!(sweep(&rest), expected, "without {}", gone.display());
+        }
+        let mut gained = 0;
+        for phantom in (0..500).map(|n| format!("{}{n}.dll", ["0", "m", "z"][n % 3])) {
+            let path = Path::new("C:\\Windows\\System32").join(&phantom);
+            let mut more = listed.clone();
+            more.push(path.clone());
+            by_name(&mut more);
+            let mut expected = picked.clone();
+            if host_sample::takes(&phantom, SWEEP_MODULUS) {
+                expected.push(path);
+                by_name(&mut expected);
+                gained += 1;
+            }
+            assert_eq!(sweep(&more), expected, "with {phantom}");
+        }
+        assert!(gained > 0, "no phantom name was one the sweep takes");
     }
 
     fn one_image(
@@ -560,9 +1216,10 @@ mod oracle {
         host_stack: &HostStack,
         required: bool,
     ) {
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let name = file_name(path);
         let Some(base) = load(path) else {
             assert!(!required, "{name} does not load into this process");
+            tally.load_failed.push(name);
             return;
         };
         let mut memory = OwnedMemory::new();
@@ -571,8 +1228,14 @@ mod oracle {
         let stack = host_stack.stack;
         let table = match read_pe_exception_directory_from_memory(&memory, base) {
             Ok(table) if !table.is_empty() => table,
-            Ok(_) | Err(_) => {
-                assert!(!required, "{name} has no readable .pdata");
+            Ok(_) => {
+                assert!(!required, "{name} has no .pdata");
+                tally.no_pdata.push(name);
+                return;
+            }
+            Err(error) => {
+                assert!(!required, "{name} has no readable .pdata: {error}");
+                tally.unreadable_pdata.push(format!("{name}: {error}"));
                 return;
             }
         };
@@ -711,10 +1374,15 @@ mod oracle {
                 base + u64::from(pdata_rva) + 12 * index as u64
             };
             let host = host_unwind(unwind, base, entry_address, &probe);
-            match frame_check::compare(&facts, &probe, &host.restored_from, &host.gpr, host.rip) {
+            let far = frame_check::far_integer_saves(&memory, base, &facts);
+            let (restored_from, by_value) =
+                frame_check::far_saves_by_value(&facts, &probe, &host.restored_from, &far);
+            tally.far_by_value += by_value;
+            match frame_check::compare(&facts, &probe, &restored_from, &host.gpr, host.rip) {
                 Verdict::Agrees => {
                     tally.host_agreed += 1;
                     tally.host_primaries_agreed += usize::from(primary);
+                    tally.host_agreed_entries.insert(index);
                 }
                 Verdict::CouldNotCompare(why) => {
                     *tally.host_could_not.entry(reason_class(&why)).or_default() += 1;
@@ -739,10 +1407,13 @@ mod oracle {
         }
     }
 
+    /// The images every run compares, lower-cased; the sweep leaves them out.
+    const NAMED: [&str; 4] = ["kernelbase.dll", "ntdll.dll", "combase.dll", "mshtml.dll"];
+
     /// The named images and the sweep, every record against both unwinders.
     #[test]
     fn every_record_restores_from_the_slots_the_facts_name_on_both_unwinders() {
-        let named = ["kernelbase.dll", "ntdll.dll", "combase.dll", "mshtml.dll"];
+        let named = NAMED;
         let unwind = rtl_virtual_unwind();
         let mut tally = Tally::default();
         let system32 = Path::new("C:\\Windows\\System32");
@@ -750,18 +1421,23 @@ mod oracle {
         for name in named {
             one_image(&mut tally, unwind, &system32.join(name), &stack, true);
         }
-        let swept = sweep(&named);
+        let listed = listing(&named);
+        let swept = sweep(&listed);
         for path in &swept {
             one_image(&mut tally, unwind, path, &stack, false);
         }
         let could_not = |map: &BTreeMap<String, usize>| map.values().sum::<usize>();
         let refused: usize = tally.refused.values().sum();
         eprintln!(
-            "frame facts oracle: {} images ({} named, {} of {} swept loaded), {} records ({} primaries, {} fragments), {} refused {:?}",
+            "frame facts oracle: {} images compared ({} named, {} of the {} of {} listed DLLs swept: {} have no .pdata, {} an unreadable one, {} did not load), {} records ({} primaries, {} fragments), {} refused {:?}",
             tally.images.len(),
             named.len(),
             tally.images.len() - named.len(),
             swept.len(),
+            listed.len(),
+            tally.no_pdata.len(),
+            tally.unreadable_pdata.len(),
+            tally.load_failed.len(),
             tally.records,
             tally.primaries,
             tally.fragments,
@@ -798,6 +1474,12 @@ mod oracle {
             tally.pdb_images.join(", ")
         );
         eprintln!("  images: {}", tally.images.join(", "));
+        eprintln!(
+            "  swept, not compared: no .pdata [{}]; unreadable .pdata [{}]; did not load [{}]",
+            tally.no_pdata.join(", "),
+            tally.unreadable_pdata.join("; "),
+            tally.load_failed.join(", ")
+        );
         assert!(
             tally.disagreements.is_empty(),
             "{} disagreement(s), the first:\n{}",
@@ -810,27 +1492,23 @@ mod oracle {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        // Floors and caps: measured on this host's System32 (the report of
-        // task FACADE4), a margin below and above.
-        assert!(
-            tally.images.len() >= FLOOR_IMAGES,
-            "{} images",
-            tally.images.len()
+        // Floors and caps: measured on this host's System32, a margin below
+        // and above. The images go in the message: a sweep that fell short
+        // says what it did reach, and the log of a green run says the rest.
+        let short = floor_shortfalls(
+            Reached {
+                images: tally.images.len(),
+                internal_primaries: tally.internal_primaries_agreed,
+                host_primaries: tally.host_primaries_agreed,
+                gs_only: tally.gs_only,
+            },
+            FLOORS,
         );
         assert!(
-            tally.internal_primaries_agreed >= FLOOR_PRIMARIES,
-            "{} primaries agreed with rdex's unwinder",
-            tally.internal_primaries_agreed
-        );
-        assert!(
-            tally.host_primaries_agreed >= FLOOR_PRIMARIES,
-            "{} primaries agreed with the host's unwinder",
-            tally.host_primaries_agreed
-        );
-        assert!(
-            tally.gs_only >= FLOOR_GS_ONLY,
-            "{} /GS-only functions",
-            tally.gs_only
+            short.is_empty(),
+            "{}\nimages compared: {}",
+            short.join("\n"),
+            tally.images.join(", ")
         );
         // M4: the shape-given kinds held to the PDB's names, floored over
         // the named images whose PDB the gate guarantees. Without those
@@ -868,12 +1546,24 @@ mod oracle {
             tally.named_refused.len(),
             tally.named_refused.join("\n")
         );
-        // The refusals over all images, swept ones too: measured 0
-        // (2026-10-20, again 2026-10-23), so pinned at zero rather than capped.
+        // The refusals over the sample, the named images and the sweep:
+        // measured 0 (2026-10-20, again 2026-11-06), so pinned at zero rather
+        // than capped. Over all of System32 there are 28, `PE0323` on the two
+        // images KNOWN_CASES holds; the sample does not reach them.
         assert_eq!(
             refused, 0,
-            "refusals over the sweep, measured 0: {:?}",
+            "refusals over the sample, measured 0: {:?}",
             tally.refused
+        );
+        // Measured 0 and 0 on 2026-11-06. `required` is false for a swept
+        // image, so nothing else stops one leaving the tally: the floors have
+        // room for ten images and 35,000 primaries.
+        let lost = lost_from_the_sweep(&tally.load_failed, &tally.unreadable_pdata);
+        assert!(
+            lost.is_empty(),
+            "{} swept image(s) left the comparison; a reader or the host changed, so find which before lowering anything:\n{}",
+            lost.len(),
+            lost.join("\n")
         );
         for (which, buckets) in [
             ("(a)", &tally.internal_could_not),
@@ -892,14 +1582,370 @@ mod oracle {
         }
     }
 
-    /// The floors: measured 2026-10-20 on Windows 10.0.26200 (39 images,
-    /// 155,320 records, 148,642 primaries agreeing with both unwinders,
-    /// 16,201 `/GS`-only functions), then set below the measurement so a
-    /// System32 update does not trip them while a lost image or a lost
-    /// comparison does.
-    const FLOOR_IMAGES: usize = 36;
-    const FLOOR_PRIMARIES: usize = 140_000;
-    const FLOOR_GS_ONLY: usize = 15_000;
+    /// Every image of [`KNOWN_CASES`], whatever the sweep takes, against both
+    /// unwinders, held to exactly what it is known to answer. `nvcpl.dll` is a
+    /// display driver's, so an image a host lacks is a named skip, and red
+    /// under the strict variable.
+    #[test]
+    fn the_known_cases_outside_the_sample_stay_what_they_were() {
+        let unwind = rtl_virtual_unwind();
+        let stack = host_stack(8 << 20);
+        let strict = std::env::var(STRICT).as_deref() == Ok("1");
+        let mut problems = Vec::new();
+        for case in KNOWN_CASES {
+            let path = Path::new("C:\\Windows\\System32").join(case.name);
+            if !path.is_file() {
+                assert!(
+                    !strict,
+                    "{STRICT}=1 but {} is not on this host, so what KNOWN_CASES says of it was not compared",
+                    path.display()
+                );
+                eprintln!("skipping {}: not on this host", case.name);
+                continue;
+            }
+            if let Some((tds, size, pdb_name, pdb_key)) = case.identity {
+                let bytes = std::fs::read(&path).expect("known-case identity file");
+                let image = PeImage::load(&bytes).expect("known-case identity image");
+                assert_eq!(
+                    image.time_date_stamp(),
+                    tds,
+                    "{} TDS: re-measure before changing the count row",
+                    case.name
+                );
+                assert_eq!(image.size_of_image(), size, "{} SizeOfImage", case.name);
+                assert_eq!(
+                    super::symbol_store::pdb_key(&image).expect("known-case PDB identity"),
+                    (pdb_name.to_string(), pdb_key.to_string()),
+                    "{} PDB identity",
+                    case.name
+                );
+                eprintln!(
+                    "known case {} identity: TDS {tds:08x}, SizeOfImage {size:x}, PDB {pdb_name}/{pdb_key}; count witness only; owned native fixture carries f2 e9",
+                    case.name
+                );
+            }
+            let mut tally = Tally::default();
+            one_image(&mut tally, unwind, &path, &stack, false);
+            eprintln!(
+                "known case {}: {} records, {} disagreement(s), refusals {:?}, {} judged by value; agreed {} and {}, skipped {:?} and {:?}",
+                case.name,
+                tally.records,
+                tally.disagreements.len(),
+                tally.refused,
+                tally.far_by_value,
+                tally.internal_agreed,
+                tally.host_agreed,
+                tally.internal_could_not,
+                tally.host_could_not
+            );
+            if tally.images.is_empty() {
+                problems.push(format!(
+                    "{}: not compared: no .pdata [{}], unreadable .pdata [{}], did not load [{}]",
+                    case.name,
+                    tally.no_pdata.join(", "),
+                    tally.unreadable_pdata.join("; "),
+                    tally.load_failed.join(", ")
+                ));
+                continue;
+            }
+            problems.extend(known_case_problems(
+                case,
+                &KnownAnswer {
+                    disagreements: &tally.disagreements,
+                    refusals: &tally.refused,
+                    far_by_value: tally.far_by_value,
+                    agreed: [tally.internal_agreed, tally.host_agreed],
+                    could_not: [&tally.internal_could_not, &tally.host_could_not],
+                    agreed_entries: &tally.host_agreed_entries,
+                },
+            ));
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Ordinary body PCs use the public facts unchanged. For the three
+    /// explicit epilogue PCs, step ONLY the owned add/pop instructions by
+    /// hand: after ADD, RSP is entry-8; after POP, RSP is entry and RBX is
+    /// already restored. The remaining-save projection is a test expectation,
+    /// not a claim that FrameFacts describes epilogues. No epilogue matcher
+    /// chooses or filters these PCs; a missing F2 branch must disagree.
+    #[test]
+    fn owned_native_bnd_epilogue_matches_facts_on_both_unwinders() {
+        let Some(built) = super::bnd_epilogue::build(STRICT) else {
+            return;
+        };
+        let image = PeImage::load(&built.bytes()).expect("owned BND image");
+        let (index, function) = super::bnd_epilogue::entry(&image);
+        let base = load(&built.dll).expect("owned BND native module");
+        let mut memory = OwnedMemory::new();
+        copy_module(&mut memory, base);
+        super::bnd_epilogue::check_layout(&memory, base, &function);
+        let stack = host_stack(1 << 20);
+        map_stack(&mut memory, &stack);
+        let facts = frame_facts(&memory, base, &function).expect("owned BND frame facts");
+        assert_eq!(facts.stack_allocation, 40);
+        assert_eq!(facts.integer_slot(3), Some(-8));
+        assert_eq!(facts.saved_integers.len(), 1);
+        assert!(facts.saved_xmm.is_empty() && facts.frame.is_none() && facts.handler.is_none());
+        let body =
+            frame_check::probe(&memory, base, &facts, &stack.stack).expect("owned body probe");
+        assert_eq!(body.pc, base + u64::from(function.begin) + 5);
+        let (pdata, _) = rdex::pe_image::mapped_data_directory(&memory, base, 3)
+            .expect("owned headers")
+            .expect("owned .pdata");
+        let entry_address = base + u64::from(pdata) + 12 * index as u64;
+        let unwind = rtl_virtual_unwind();
+        for &(offset, remaining, popped) in super::bnd_epilogue::PCS {
+            let mut probe = body.clone();
+            probe.pc = base + u64::from(function.begin + offset);
+            probe.context.rip = probe.pc;
+            probe.context.gpr[4] = probe.entry_rsp - remaining;
+            if popped {
+                probe.context.gpr[3] = frame_check::pattern_at(probe.entry_rsp - 8);
+            }
+            let mut remaining_facts = facts.clone();
+            remaining_facts.stack_allocation = remaining;
+            if popped {
+                remaining_facts.saved_integers.clear();
+            }
+            let host = host_unwind(unwind, base, entry_address, &probe);
+            let guest = virtual_unwind(
+                &memory,
+                base,
+                probe.pc,
+                &function,
+                &probe.context,
+                rdex::facts::HandlerType::None,
+            )
+            .expect("owned BND virtual_unwind");
+            assert_eq!(
+                frame_check::compare(
+                    &remaining_facts,
+                    &probe,
+                    &host.restored_from,
+                    &host.gpr,
+                    host.rip
+                ),
+                Verdict::Agrees,
+                "owned BND host/facts at +{offset}"
+            );
+            assert_eq!(
+                frame_check::compare(
+                    &remaining_facts,
+                    &probe,
+                    &guest.restored_from,
+                    &guest.context.gpr,
+                    guest.context.rip
+                ),
+                Verdict::Agrees,
+                "owned BND rdex/facts at +{offset}"
+            );
+            let mut expected = probe.context.gpr;
+            expected[3] = frame_check::pattern_at(probe.entry_rsp - 8);
+            expected[4] = probe.entry_rsp + 8;
+            assert_eq!(
+                host.gpr, expected,
+                "owned BND host final registers at +{offset}"
+            );
+            assert_eq!(
+                guest.context.gpr, expected,
+                "owned BND rdex final registers at +{offset}"
+            );
+            assert_eq!(guest.context.xmm, probe.context.xmm);
+            assert_eq!(host.handler, None);
+            assert_eq!(guest.handler, None);
+            assert_eq!(
+                guest.restored_from, host.restored_from,
+                "owned BND restore slots at +{offset}"
+            );
+        }
+        eprintln!(
+            "owned native BND frame-facts witness: body PCs +5,+6 and epilogue PCs +7,+11,+12 (f2 e9) agreed on both unwinders; RSP=entry+8, RIP=pattern(entry), RBX=pattern(entry-8)"
+        );
+    }
+
+    /// The control the judging by value owes on a real image: every far save
+    /// of `nvcpl.dll` agrees where the host read it, and the same frame eight
+    /// bytes up makes the host restore the register from the neighbouring
+    /// slot, which reads as a disagreement naming the register. So a far save
+    /// restored from the wrong slot could not pass as the right one.
+    #[test]
+    fn a_far_save_of_a_real_image_read_from_the_next_slot_disagrees() {
+        let unwind = rtl_virtual_unwind();
+        let host_stack = host_stack(8 << 20);
+        let strict = std::env::var(STRICT).as_deref() == Ok("1");
+        let path = Path::new("C:\\Windows\\System32").join("nvcpl.dll");
+        let Some(base) = path.is_file().then(|| load(&path)).flatten() else {
+            assert!(!strict, "{STRICT}=1 but nvcpl.dll is not on this host");
+            eprintln!("skipping nvcpl.dll: not on this host");
+            return;
+        };
+        let mut memory = OwnedMemory::new();
+        copy_module(&mut memory, base);
+        map_stack(&mut memory, &host_stack);
+        let table = read_pe_exception_directory_from_memory(&memory, base).expect(".pdata");
+        let (pdata_rva, _) = rdex::pe_image::mapped_data_directory(&memory, base, 3)
+            .expect("headers")
+            .expect("an exception directory");
+        let mut judged = 0usize;
+        for (index, function) in table.iter().enumerate() {
+            let Ok(facts) = frame_facts(&memory, base, function) else {
+                continue;
+            };
+            let far = frame_check::far_integer_saves(&memory, base, &facts);
+            if far.is_empty() {
+                continue;
+            }
+            let probe = frame_check::probe(&memory, base, &facts, &host_stack.stack)
+                .unwrap_or_else(|why| panic!("entry {index}: {why}"));
+            let entry_address = base + u64::from(pdata_rva) + 12 * index as u64;
+            let host = host_unwind(unwind, base, entry_address, &probe);
+            let (filled, by_value) =
+                frame_check::far_saves_by_value(&facts, &probe, &host.restored_from, &far);
+            assert_eq!(by_value, far.len(), "entry {index}");
+            assert_eq!(
+                frame_check::compare(&facts, &probe, &filled, &host.gpr, host.rip),
+                Verdict::Agrees,
+                "entry {index}"
+            );
+            let mut context = probe.context.clone();
+            context.gpr[4] += 8;
+            let moved = frame_check::Probe {
+                pc: probe.pc,
+                entry_rsp: probe.entry_rsp + 8,
+                context,
+            };
+            let next_slot = host_unwind(unwind, base, entry_address, &moved);
+            for register in &far {
+                let index_of = usize::from(*register);
+                let slot = facts
+                    .integer_slot(*register)
+                    .expect("a far save has a slot");
+                assert_eq!(
+                    next_slot.gpr[index_of],
+                    frame_check::pattern_value(probe.entry_rsp.wrapping_add_signed(slot) + 8),
+                    "entry {index}: the host read the next slot"
+                );
+                let mut wrong = host.gpr;
+                wrong[index_of] = next_slot.gpr[index_of];
+                let verdict = frame_check::compare(&facts, &probe, &filled, &wrong, host.rip);
+                assert!(
+                    matches!(&verdict, Verdict::Disagrees(why) if why.contains(&format!("register {register}"))),
+                    "entry {index}: {verdict:?}"
+                );
+                judged += 1;
+            }
+        }
+        assert_eq!(judged, 3, "the known case's three registers");
+    }
+
+    /// Every `PE0323` record of `quartz.dll` and `mfperfhelper.dll`, on the
+    /// real module: why the facts refuse, and that the unwinder need not.
+    ///
+    /// `frame_facts` has no answer to give. These functions move `Rsp` below
+    /// the frame in their bodies, and the host reads the saved XMM registers
+    /// off the body's `Rsp`, so their slots are no fixed distance from the
+    /// entry, which is what a slot is. That is pinned here by moving `Rsp` and
+    /// watching the XMM pointers follow it. `virtual_unwind` does have one,
+    /// the host's, and is held to it register for register.
+    #[test]
+    fn the_set_fpreg_records_refused_as_facts_unwind_as_the_host_unwinds_them() {
+        let unwind = rtl_virtual_unwind();
+        let host_stack = host_stack(8 << 20);
+        let entry_rsp = host_stack.stack.entry;
+        let strict = std::env::var(STRICT).as_deref() == Ok("1");
+        let mut compared = 0usize;
+        for name in ["quartz.dll", "mfperfhelper.dll"] {
+            let path = Path::new("C:\\Windows\\System32").join(name);
+            let Some(base) = path.is_file().then(|| load(&path)).flatten() else {
+                assert!(!strict, "{STRICT}=1 but {name} is not on this host");
+                eprintln!("skipping {name}: not on this host");
+                continue;
+            };
+            let mut memory = OwnedMemory::new();
+            copy_module(&mut memory, base);
+            map_stack(&mut memory, &host_stack);
+            let table = read_pe_exception_directory_from_memory(&memory, base).expect(".pdata");
+            let (pdata_rva, _) = rdex::pe_image::mapped_data_directory(&memory, base, 3)
+                .expect("headers")
+                .expect("an exception directory");
+            for (index, function) in table.iter().enumerate() {
+                if !frame_facts(&memory, base, function)
+                    .is_err_and(|error| error.code() == "PE0323")
+                {
+                    continue;
+                }
+                let info = read_unwind_info(&memory, base, function.unwind_info).expect("info");
+                // The frame `Rax` holds: the pushes and the allocation.
+                let frame: u64 = info
+                    .codes
+                    .iter()
+                    .map(|code| match *code {
+                        UnwindCode::PushNonvol { .. } => 8,
+                        UnwindCode::AllocSmall { size, .. }
+                        | UnwindCode::AllocLarge { size, .. } => u64::from(size),
+                        _ => 0,
+                    })
+                    .sum();
+                let saved_xmm: Vec<(u8, u32)> = info
+                    .codes
+                    .iter()
+                    .filter_map(|code| match *code {
+                        UnwindCode::SaveXmm128 { reg, disp, .. } => Some((reg, disp)),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!saved_xmm.is_empty(), "{name} entry {index}: {info:x?}");
+                let pc = base + u64::from(function.begin) + u64::from(info.size_of_prolog);
+                let rax = entry_rsp - frame;
+                for moved in [0u64, 0x100] {
+                    let mut context = rdex::facts::ThreadContext::new_x64(0x1234, 0);
+                    context.rip = pc;
+                    context.gpr = std::array::from_fn(frame_check::sentinel);
+                    context.xmm = std::array::from_fn(frame_check::xmm_sentinel);
+                    context.gpr[0] = rax;
+                    context.gpr[4] = rax - moved;
+                    context.rflags = 0x202;
+                    context.mxcsr = 0x1f80;
+                    let what = format!("{name} entry {index}, Rsp {moved:#x} below Rax");
+                    let probe = frame_check::Probe {
+                        pc,
+                        entry_rsp,
+                        context: context.clone(),
+                    };
+                    let entry_address = base + u64::from(pdata_rva) + 12 * index as u64;
+                    let host = host_unwind(unwind, base, entry_address, &probe);
+                    let ours = virtual_unwind(
+                        &memory,
+                        base,
+                        pc,
+                        function,
+                        &context,
+                        rdex::facts::HandlerType::None,
+                    )
+                    .unwrap_or_else(|error| panic!("{what}: ours refused: {error:#}"));
+                    assert_eq!(ours.context.gpr, host.gpr, "{what}");
+                    assert_eq!(ours.context.rip, host.rip, "{what}");
+                    assert_eq!(ours.restored_from, host.restored_from, "{what}");
+                    assert_eq!(host.gpr[4], entry_rsp + 8, "{what}: Rsp came from Rax");
+                    for (register, disp) in &saved_xmm {
+                        assert_eq!(
+                            host.restored_from.xmm[usize::from(*register)],
+                            Some(rax - moved + u64::from(*disp)),
+                            "{what}: xmm{register} is read off the body's Rsp"
+                        );
+                    }
+                    compared += 1;
+                }
+            }
+        }
+        eprintln!("PE0323 records against the host: {compared} frames compared");
+        assert!(
+            compared == 56 || !strict,
+            "{compared} frames compared, not the 28 records at two stack pointers each"
+        );
+    }
+
     /// Handler kinds by code held to the PDB's name on the named images
     /// whose PDB the gate guarantees (ntdll, kernelbase, combase; task
     /// FACADE4 M4), each kind the code gives floored on its own, so a shape
@@ -911,11 +1957,13 @@ mod oracle {
         (HandlerKind::GsHandlerCheck, 3_800),
         (HandlerKind::GsHandlerCheckSeh, 95),
     ];
-    /// Each "could not compare" reason's cap, from the measurement of
-    /// 2026-10-20 (94 records with no body pc outside an epilogue); a reason
-    /// not listed is capped at zero. The 4 machine frames that were a
-    /// bucket are compared since fix round 1 (review I1).
-    const CAPS_COULD_NOT: &[(&str, usize)] = &[("no body pc outside an epilogue", 110)];
+    /// Each "could not compare" reason's cap; a reason not listed is capped
+    /// at zero. Measured 2026-11-06 over the sweep [`FLOORS`] describes: 363
+    /// records with no body pc outside an epilogue (43 of them on the named
+    /// images), of 285,718, against 94 of 155,320 on 2026-10-20. The cap keeps
+    /// the headroom 110 gave 94. The 4 machine frames that were a bucket are
+    /// compared since fix round 1 (review I1).
+    const CAPS_COULD_NOT: &[(&str, usize)] = &[("no body pc outside an epilogue", 425)];
 
     /// `seh.c`'s functions, with the handler the source and `/GS` give them.
     const SEH_KINDS: &[(&str, HandlerKind)] = &[

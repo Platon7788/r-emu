@@ -78,9 +78,12 @@
 //!    immediate, or a function it calls or jumps to (a base class's
 //!    `QueryInterface`) meets (1) with IID_IUnknown among its constants.
 //!
-//! The body is read to its `RUNTIME_FUNCTION`'s end, or — a leaf — to its
-//! first return, and never past padding or an indirect jump. Rule (1)
-//! alone was not sound: a method that merely takes a REFIID compares one
+//! The body is read as reachable blocks, bounded by its `RUNTIME_FUNCTION`
+//! end (when one begins there), the section end, 1,024 bytes and 400
+//! instructions. Returns, `int3` padding and indirect jumps end a block;
+//! an in-bound direct branch can reach another block after return/padding.
+//! Blocks share the instruction budget: padding is never skipped blindly.
+//! Rule (1) alone was not sound: a method that merely takes a REFIID compares one
 //! too (`FindConnectionPoint`, `SetIID`, `GetClass`), and a run split at
 //! one was five false claims on `ole32.dll` and `combase.dll`. Two more
 //! rules place the vtable (fix round 2, reviews N-2 and N-3):
@@ -93,7 +96,11 @@
 //!    `call` clobbers all three, so a read after one is not an argument),
 //!    and slot 1 is no QI-shaped method — a run whose slot 1 takes
 //!    arguments is no COM vtable (thirteen false claims on
-//!    `twinapi.appcore.dll`, one on `combase.dll`, gone);
+//!    `twinapi.appcore.dll`, one on `combase.dll`, gone). A decoded local
+//!    return must also define `rax` (its low 32 bits carry the `ULONG`) or
+//!    call a helper that may supply the result. This rejects a missing
+//!    result; it does not prove a callee's return type or refuse an unread
+//!    tail forward;
 //! 4. a run is split wherever a slot starts a COM vtable — MSVC lays one
 //!    class's vtables back to back (1,198 of `combase.dll`'s 1,275
 //!    vftables directly follow another's last slot); where a delegating
@@ -211,10 +218,12 @@ use crate::pe_image::PeImage;
 use crate::rtti::{ClassId, PeRttiError, SymbolLookup, TypeInfo, VTableId};
 
 mod com;
+mod extent;
 mod jump;
 mod scan;
 
 pub use com::{KNOWN_INTERFACES, KnownInterface, known_interface};
+pub use extent::ExtentRanges;
 
 // ===========================================================================
 // The shapes
@@ -448,8 +457,9 @@ pub enum FunctionExtent {
     /// fragment chained to it with `UNW_FLAG_CHAININFO`, as `(begin, end)`
     /// VAs.
     Pdata {
-        /// The ranges.
-        ranges: Vec<(u64, u64)>,
+        /// The shared, immutable ranges in primary-first order. Construct
+        /// from a vector with `.into()`; clones share the membership index.
+        ranges: ExtentRanges,
     },
     /// `.pdata` vouches for nothing here (x86, which has none; an x64 leaf
     /// function, which has no `RUNTIME_FUNCTION`; a caller's range): the
@@ -468,10 +478,11 @@ pub enum FunctionExtent {
 }
 
 impl FunctionExtent {
-    /// Whether `va` lies inside the extent.
+    /// Whether `va` lies inside the extent, in logarithmic time in the
+    /// number of disjoint `.pdata` intervals (constant for a derived range).
     pub fn contains(&self, va: u64) -> bool {
         match self {
-            FunctionExtent::Pdata { ranges } => ranges.iter().any(|&(b, e)| va >= b && va < e),
+            FunctionExtent::Pdata { ranges } => ranges.contains_va(va),
             FunctionExtent::Derived { range, .. } => va >= range.0 && va < range.1,
         }
     }

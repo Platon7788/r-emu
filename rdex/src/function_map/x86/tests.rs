@@ -1796,6 +1796,28 @@ fn lab_decisions(
         out.rule.clone(),
     )
 }
+/// The consumer's rule (task X86-DUMP-BOUNDS fix 3): a row the trace calls
+/// bound is a cut, and a consumer without a trace learns of it from a
+/// `Degraded` diagnostic. Every fixture that goes through [`compare_lab`] is
+/// held to it.
+fn every_cut_is_degraded(out: &Output) {
+    let cuts: Vec<_> = out
+        .usage
+        .bounds
+        .iter()
+        .filter(|(_, row)| row.bound)
+        .map(|(&name, _)| name)
+        .collect();
+    let degraded = out
+        .diagnostics
+        .entries
+        .iter()
+        .any(|d| d.severity == crate::diagnostics::Severity::Degraded);
+    assert!(
+        cuts.is_empty() || degraded,
+        "cut at {cuts:?} with no Degraded diagnostic"
+    );
+}
 fn compare_lab(f: &Fixture, roots: &[u32], bytes: Option<u64>, scope: u64) -> Output {
     compare_lab_image(&f.image(true), roots, bytes, scope)
 }
@@ -1822,6 +1844,7 @@ fn compare_lab_image(image: &PeImage, roots: &[u32], bytes: Option<u64>, scope: 
         Rc::new(work),
         scope,
     );
+    every_cut_is_degraded(&out);
     let oracle = lab(image, roots, bytes, scope);
     assert_eq!(decisions(&out), lab_decisions(&oracle));
     assert_eq!(
@@ -2739,6 +2762,8 @@ fn shared_64_scope_records_and_1024_table_entries_match_lab() {
     }
     let out = compare_lab(&f, &[0x1000], None, 0);
     assert!(out.usage.bounds["jump_entries_per_table"].bound);
+    assert_eq!(out.usage.jump_table_cuts, 1);
+    assert_eq!(out.usage.jump_table_cut_starts, [0x3000]);
 }
 #[test]
 fn shared_round_64_cut_has_the_same_candidates_as_lab() {
@@ -2963,7 +2988,7 @@ fn the_calibrated_library_limits_are_applied_and_named() {
             small.relation_limit,
             small.entry_limit
         ),
-        (1_310_722, 1_114_114, 278_529)
+        (3_112_963, 18_513_938, 311_297)
     );
     let mut f = Fixture::new();
     f.branch(0x1000, 0xe8, 0x1200);
@@ -2971,34 +2996,43 @@ fn the_calibrated_library_limits_are_applied_and_named() {
     f.put(0x1200, &[0xc3]);
     let out = f.run(&[0x1000]);
     let byte_limit = Budget::for_image(&f.image(true)).byte_limit;
+    let backed = Backed::of(&f.image(true)).bytes;
     let summary = &out.diagnostics.by_code("PE0370")[0].message;
     for (name, limit) in [
         (
             "MAX_X86_DISCOVERY_VISITS",
-            crate::limits::x86_relative_limit(
+            crate::limits::x86_work_limit(
                 crate::limits::MAX_X86_DISCOVERY_VISITS,
                 crate::limits::X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES,
+                crate::limits::X86_DISCOVERY_VISITS_PER_64_HELD_BYTES,
                 byte_limit,
+                backed,
             ),
         ),
         (
             "MAX_X86_RELATION_VISITS",
-            crate::limits::x86_relative_limit(
+            crate::limits::x86_work_limit(
                 crate::limits::MAX_X86_RELATION_VISITS,
                 crate::limits::X86_RELATION_VISITS_PER_64_BUDGET_BYTES,
+                crate::limits::X86_RELATION_VISITS_PER_64_HELD_BYTES,
                 byte_limit,
+                backed,
             ),
         ),
         (
             "MAX_X86_RELATION_ENTRIES",
-            crate::limits::x86_relative_limit(
+            crate::limits::x86_work_limit(
                 crate::limits::MAX_X86_RELATION_ENTRIES,
                 crate::limits::X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
+                crate::limits::X86_RELATION_ENTRIES_PER_64_HELD_BYTES,
                 byte_limit,
+                backed,
             ),
         ),
     ] {
-        assert!(limit < 2 * byte_limit, "{name} follows the image: {limit}");
+        // The largest budget share is relation visits', 1130/64 < 18
+        // (task X86-DUMP-BOUNDS; every share was under 2 before).
+        assert!(limit < 18 * byte_limit, "{name} follows the image: {limit}");
         assert!(summary.contains(&format!("{name}={limit}:")), "{summary}");
         assert_eq!(
             out.usage
@@ -3973,7 +4007,8 @@ fn shared_block_image(targets: u32) -> PeImage {
 }
 
 /// Review H1 (r6b2): the instruction-work bound follows the image's decode
-/// budget, so the H1 shape stops at about 1.25 visits per budget byte with a
+/// budget, so the H1 shape stops at about 2.97 visits per budget byte (1.25
+/// until task X86-DUMP-BOUNDS) with a
 /// local, named cut, and what it retains is a small multiple of that budget
 /// rather than of the fixed 333M-visit ceiling (which would let this 196 KB
 /// code section retain about 4,000 * 32K visits * 17 B = 2.2 GB of bodies).
@@ -3986,7 +4021,7 @@ fn hostile_shared_block_retains_a_multiple_of_the_image_budget() {
     let work = Rc::new(Work::for_image(&image, byte_limit));
     // Checked before the run: with the fixed ceiling the run is 2.2 GB.
     assert!(
-        work.instruction_limit <= 2 * byte_limit,
+        work.instruction_limit <= 3 * byte_limit,
         "the visit limit {} follows the {byte_limit}-byte budget",
         work.instruction_limit
     );
@@ -4022,8 +4057,14 @@ fn hostile_shared_block_retains_a_multiple_of_the_image_budget() {
         peak as f64 / byte_limit as f64,
         trace.last().map(|t| t.decode)
     );
+    // 16 until task X86-DUMP-BOUNDS raised the visit share of the budget
+    // from 80/64 to 190/64, which real dump modules need and which this
+    // shape spends in full: 2,293,760 visits became 5,447,680. Retained rose
+    // less, 18,533,576 bytes (10.10 budgets) to 34,262,472 (18.67), measured
+    // 2026-11-03 and 2026-11-06. The figure is structural, not timed, so the
+    // bound is it plus 12%: room for a field, not for another share.
     assert!(
-        peak <= 16 * byte_limit,
+        peak <= 21 * byte_limit,
         "retained {peak} bytes for a {byte_limit}-byte budget"
     );
 }
@@ -4316,6 +4357,8 @@ fn every_invariant_site_is_a_named_local_cut_in_a_release_build() {
             .message
             .contains("local cut=true")
     );
+    assert!(!clean.usage.bounds["invariant_checks"].bound);
+    assert_eq!(clean.usage.bounds["invariant_checks"].used, 0);
     for site in Invariant::ALL {
         // EH4 is checked before each round; its injection corrupts the
         // targets themselves, so it is broken from round 2 on.
@@ -4329,6 +4372,10 @@ fn every_invariant_site_is_a_named_local_cut_in_a_release_build() {
             "{site:?}: {summary}"
         );
         assert!(summary.contains("local cut=true"), "{site:?}: {summary}");
+        // The structured rows are what a reader of cuts holds to, and no
+        // other row carries this cut (X86-DUMP-BOUNDS re-review MEDIUM 2).
+        let row = &out.usage.bounds["invariant_checks"];
+        assert!(row.bound && row.used == 1 && row.limit == 0, "{site:?}");
         assert!(
             out.diagnostics
                 .by_code("PE0115")
@@ -6980,6 +7027,84 @@ fn l1_b_a_dump_without_its_relocation_page_discovers_nothing() {
 /// slots. A third switch has no range check: its table is neither consumed
 /// nor followed. The shadow holds every round to the revision.
 #[test]
+fn dispatch_label_warning_ignores_a_start_with_an_independent_pointer() {
+    let mut f = Fixture::new();
+    f.data.resize(0x4000, 0);
+    // cmp eax,1023; ja default; mov edx,[eax*4+table]; jmp edx.
+    f.put(0x1000, &[0x3d, 0xff, 3, 0, 0, 0x77, 9, 0x8b, 0x14, 0x85]);
+    f.ptr(0x100a, 0x4000);
+    f.put(0x100e, &[0xff, 0xe2, 0xc3]);
+    for n in 0..1024 {
+        f.ptr(0x4000 + n * 4, 0x1400);
+    }
+    f.ptr(0x5000, 0x1500);
+    // An ordinary pointer object, separated from the marked suffix.
+    f.ptr(0x6000, 0x1500);
+    f.put(0x1400, &[0xc3]);
+    f.put(0x1500, &[0xc3]);
+    let out = f.run(&[0x1000]);
+    assert!(accepted(&out).contains(&0x1500));
+    assert!(
+        out.accepted
+            .contains(&(0x1500, Evidence::RelocatedPointer { site: 0x5000 }))
+    );
+    assert!(
+        out.accepted
+            .contains(&(0x1500, Evidence::RelocatedPointer { site: 0x6000 }))
+    );
+    assert!(
+        out.diagnostics.by_code("PE0377").is_empty(),
+        "an unmarked observed root independently supports this genuine function: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn dispatch_label_warning_covers_a_saturated_guarded_register_table() {
+    let mut f = Fixture::new();
+    f.data.resize(0x3000, 0);
+    // cmp eax,1023; ja default; mov edx,[eax*4+table]; jmp edx.
+    f.put(0x1000, &[0x3d, 0xff, 3, 0, 0, 0x77, 9, 0x8b, 0x14, 0x85]);
+    f.ptr(0x100a, 0x4000);
+    f.put(0x100e, &[0xff, 0xe2, 0xc3]);
+    for n in 0..1024 {
+        f.ptr(0x4000 + n * 4, 0x1400);
+    }
+    f.ptr(0x5000, 0x1500);
+    f.put(0x1400, &[0xc3]);
+    f.put(0x1500, &[0xc3]);
+    let out = f.run(&[0x1000]);
+    assert!(accepted(&out).contains(&0x1500));
+    assert!(
+        out.diagnostics
+            .by_code("PE0377")
+            .iter()
+            .any(|d| d.message.contains("1 start(s)")),
+        "the saturated register table leaves an accepted root in its following run: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn dispatch_label_warning_does_not_attribute_bad_slots_to_a_refused_guard() {
+    let mut f = Fixture::new();
+    // A valid bound of two, but the second slot does not point to code.
+    f.put(0x1000, &[0x83, 0xf8, 1, 0x77, 9, 0x8b, 0x04, 0x85]);
+    f.ptr(0x1008, 0x3100);
+    f.put(0x100c, &[0xff, 0xe0, 0xc3]);
+    f.ptr(0x3100, 0x1200);
+    f.ptr(0x3104, 0x9000);
+    f.put(0x1200, &[0xc3]);
+    let out = f.run(&[0x1000]);
+    assert!(accepted(&out).contains(&0x1200));
+    assert!(
+        out.diagnostics.by_code("PE0377").is_empty(),
+        "slot validation failed after a successful guard: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
 fn x86_nocf_a_register_switch_with_a_proven_bound_is_consumed_and_followed() {
     let mut f = Fixture::new();
     f.branch(0x1000, 0xe8, 0x1100);
@@ -7361,16 +7486,22 @@ fn x86_bounds_a_a_cancelled_guard_search_is_err_and_decodes_nothing_more() {
 /// production-only work bounds follow the executable bytes the image backs,
 /// not the code its headers declare. `.text` holds 0x400 bytes and declares
 /// 16 MiB, so the shared decode budget is `4 * 16 MiB + 1 MiB`, unchanged,
-/// while every work bound is taken over `20 * backed + 1.5 MiB`
-/// (`limits::x86_work_basis`). The control, an image that holds the code it
-/// declares, keeps the budget's limits.
+/// while every work bound is taken over the held basis `20 * backed +
+/// 1.5 MiB` (`limits::x86_held_basis`). The control, an image that holds
+/// the code it declares, gets the smaller of its budget and held terms
+/// (`limits::x86_work_limit`), and since task X86-DUMP-BOUNDS no limit of
+/// either image is below what M2's single `k`s over `min(budget, held)`
+/// gave.
 #[test]
 fn x86_bounds_m2_production_work_bounds_follow_the_backed_bytes() {
     use crate::limits::{
         MAX_X86_DISCOVERY_VISITS, MAX_X86_RELATION_ENTRIES, MAX_X86_RELATION_VISITS,
-        X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES, X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES,
-        X86_PROPOSALS_PER_64_BUDGET_BYTES, X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
-        X86_RELATION_VISITS_PER_64_BUDGET_BYTES, x86_relative_limit,
+        X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES, X86_DISCOVERY_VISITS_PER_64_HELD_BYTES,
+        X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES, X86_DISPATCH_SLOTS_PER_64_HELD_BYTES,
+        X86_PROPOSALS_PER_64_BUDGET_BYTES, X86_PROPOSALS_PER_64_HELD_BYTES,
+        X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES, X86_RELATION_ENTRIES_PER_64_HELD_BYTES,
+        X86_RELATION_VISITS_PER_64_BUDGET_BYTES, X86_RELATION_VISITS_PER_64_HELD_BYTES,
+        x86_held_basis, x86_relative_limit, x86_work_limit,
     };
     const DECLARED: u32 = 16 << 20;
     let limits = |work: &Work| {
@@ -7382,26 +7513,53 @@ fn x86_bounds_m2_production_work_bounds_follow_the_backed_bytes() {
             work.slot_limit,
         ]
     };
-    let over = |basis: u64| {
+    let rows = [
+        (
+            MAX_X86_DISCOVERY_VISITS,
+            X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES,
+            X86_DISCOVERY_VISITS_PER_64_HELD_BYTES,
+        ),
+        (
+            MAX_X86_RELATION_VISITS,
+            X86_RELATION_VISITS_PER_64_BUDGET_BYTES,
+            X86_RELATION_VISITS_PER_64_HELD_BYTES,
+        ),
+        (
+            MAX_X86_RELATION_ENTRIES,
+            X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
+            X86_RELATION_ENTRIES_PER_64_HELD_BYTES,
+        ),
+        (
+            u64::MAX,
+            X86_PROPOSALS_PER_64_BUDGET_BYTES,
+            X86_PROPOSALS_PER_64_HELD_BYTES,
+        ),
+        (
+            u64::MAX,
+            X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES,
+            X86_DISPATCH_SLOTS_PER_64_HELD_BYTES,
+        ),
+    ];
+    let held =
+        |backed: u64| rows.map(|(cap, _, k)| x86_relative_limit(cap, k, x86_held_basis(backed)));
+    let over = |byte_limit: u64, backed: u64| {
+        rows.map(|(cap, budget, held)| x86_work_limit(cap, budget, held, byte_limit, backed))
+    };
+    // M2's limits: one `k` per row over `min(budget, held)`, with M2's caps.
+    let m2 = |byte_limit: u64, backed: u64| {
+        let basis = byte_limit.min(x86_held_basis(backed));
         [
-            x86_relative_limit(
-                MAX_X86_DISCOVERY_VISITS,
-                X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES,
-                basis,
-            ),
-            x86_relative_limit(
-                MAX_X86_RELATION_VISITS,
-                X86_RELATION_VISITS_PER_64_BUDGET_BYTES,
-                basis,
-            ),
-            x86_relative_limit(
-                MAX_X86_RELATION_ENTRIES,
-                X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
-                basis,
-            ),
-            x86_relative_limit(u64::MAX, X86_PROPOSALS_PER_64_BUDGET_BYTES, basis),
-            x86_relative_limit(u64::MAX, X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES, basis),
+            x86_relative_limit(333_000_000, 80, basis),
+            x86_relative_limit(282_000_000, 68, basis),
+            x86_relative_limit(70_000_000, 17, basis),
+            x86_relative_limit(u64::MAX, 4, basis),
+            x86_relative_limit(u64::MAX, 1, basis),
         ]
+    };
+    let not_below_m2 = |work: &Work, byte_limit: u64| {
+        for (now, then) in limits(work).iter().zip(m2(byte_limit, work.backed.bytes)) {
+            assert!(*now >= then, "a limit fell below M2's: {now} < {then}");
+        }
     };
     let mut code = vec![0xcc; 0x400];
     code[0] = 0xc3;
@@ -7425,11 +7583,17 @@ fn x86_bounds_m2_production_work_bounds_follow_the_backed_bytes() {
     assert_eq!(work.backed.bytes, 0x400);
     assert_eq!(
         limits(&work),
-        over(20 * 0x400 + (3 << 19)),
+        held(0x400),
         "the work bounds follow the 0x400 backed bytes, not the declared 16 MiB"
     );
-    assert!(work.instruction_limit < over(budget.byte_limit)[0]);
+    assert_eq!(x86_held_basis(0x400), 20 * 0x400 + (3 << 19));
+    assert!(
+        work.instruction_limit
+            < x86_relative_limit(MAX_X86_DISCOVERY_VISITS, 80, budget.byte_limit)
+    );
     assert_eq!(work.instruction_limit, 25 * 0x400 + 1_966_080);
+    assert_eq!(work.relation_limit, 71 * 0x400 + 0x400 / 4 + 5_603_328);
+    not_below_m2(&work, budget.byte_limit);
     // The control: the same code, held as declared.
     let honest = test_image::build(
         false,
@@ -7443,7 +7607,8 @@ fn x86_bounds_m2_production_work_bounds_follow_the_backed_bytes() {
     let budget = Budget::for_image(&honest);
     let work = Work::for_image(&honest, budget.byte_limit);
     assert!(work.backed.bytes >= 0x400);
-    assert_eq!(limits(&work), over(budget.byte_limit));
+    assert_eq!(limits(&work), over(budget.byte_limit, work.backed.bytes));
+    not_below_m2(&work, budget.byte_limit);
 }
 
 /// Task X86-BOUNDS-M2 (adversarial review C, Low 1): the pre-read charges
@@ -7587,4 +7752,229 @@ fn x86_l1b_the_register_switch_pre_read_replay_is_charged_to_the_relation_bound(
     assert!(work.relation_cut.get() && work.cut.get());
     assert!(out.usage.bounds["relation_visits"].bound);
     assert_eq!(out.usage.bounds["promotion_rounds"].used, 0);
+}
+
+/// Task X86-DUMP-BOUNDS fix 3: the shared decode allowance can run out with
+/// every walk made, in an auxiliary decode or at a walk's last instruction,
+/// so the row `decode_bytes` is bound and no walk was refused. That is a cut
+/// too: `PE0115` says so, where before only `PE0370`'s figures showed it.
+#[test]
+fn a_decode_allowance_spent_with_every_walk_made_is_degraded() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0x90; 100]);
+    f.put(0x1264, &[0xc3]);
+    let mut quiet = 0;
+    for bytes in 15..200 {
+        let out = compare_lab(&f, &[0x1000], Some(bytes), 0);
+        let ceiling = out.diagnostics.by_code("PE0115");
+        if out.usage.bounds["decode_bytes"].bound
+            && ceiling
+                .iter()
+                .any(|d| d.message.contains(", 0 walk(s) not made"))
+        {
+            assert!(
+                ceiling[0]
+                    .message
+                    .contains("ran out with the work unfinished"),
+                "{}",
+                ceiling[0].message
+            );
+            quiet += 1;
+        }
+    }
+    assert!(quiet > 0, "no budget reached the case");
+}
+
+/// Task X86-DUMP-BOUNDS fix 3: an EH4 table has no count, so a read that
+/// reached the 64 records may be short, and the row says so. `PE0115` carries
+/// it to a consumer without a trace; `PE0372` stays a parser's refusal or the
+/// spent allowance.
+#[test]
+fn an_eh4_table_at_its_record_ceiling_is_degraded() {
+    let mut f = Fixture::new();
+    f.push(0x1000, 0x3000);
+    f.branch(0x1005, 0xe8, 0x1700);
+    f.branch(0x100a, 0xe8, 0x1400);
+    f.put(0x100f, &[0xc3]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.put(0x1400, &[0xc3]);
+    for n in 0..64 {
+        f.word(0x3010 + 12 * n, 0xffff_fffe);
+        f.ptr(0x3018 + 12 * n, 0x1400);
+    }
+    let out = compare_lab(&f, &[0x1000], None, 0);
+    assert!(out.usage.bounds["eh4_records_per_table"].bound);
+    let ceiling = &out.diagnostics.by_code("PE0115")[0].message;
+    assert!(
+        ceiling.contains("reached MAX_X86_SCOPE_RECORDS"),
+        "{ceiling}"
+    );
+}
+
+/// Fallback A+: the scale multiplies every work limit as a set, and leaves
+/// what bounds memory where it is. A scale of one, and of less, is the
+/// default.
+#[test]
+fn the_work_scale_multiplies_the_work_limits_and_no_memory_ceiling() {
+    let image = shared_block_image(4000);
+    let bytes = Budget::for_image(&image).byte_limit;
+    let rows = |w: &Work| {
+        [
+            w.instruction_limit,
+            w.relation_limit,
+            w.entry_limit,
+            w.proposal_limit,
+            w.slot_limit,
+        ]
+    };
+    let memory = |w: &Work| (w.held_limit, w.cache_entry_limit, w.cache_page_limit);
+    let plain = Work::for_image(&image, bytes);
+    for one in [0, 1] {
+        let same = Work::for_image(&image, bytes).scaled(one);
+        assert_eq!(
+            (rows(&same), memory(&same), same.scale),
+            (rows(&plain), memory(&plain), 1)
+        );
+    }
+    let scale = crate::limits::MAX_X86_WORK_SCALE;
+    let most = Work::for_image(&image, bytes).scaled(scale);
+    assert_eq!(rows(&most), rows(&plain).map(|l| l * u64::from(scale)));
+    assert_eq!(memory(&most), memory(&plain));
+}
+
+/// Task X86-DUMP-BOUNDS fix round 6, review finding 4: R4's pass answers a
+/// cancel by its own ask, past its stride, with no other site's ask to lean
+/// on: the probe says yes only when R4's stride asks. Without the pass's ask
+/// the build finishes uncancelled, whatever the other strides do.
+#[test]
+fn the_r4_pass_stops_on_its_own_ask_past_its_stride() {
+    let leaves = 4 * crate::cancel::PER_READ;
+    let mut f = Fixture::new();
+    for n in 0..leaves {
+        f.branch(0x1000 + 5 * n, 0xe8, 0x1800 + 2 * n);
+        f.put(0x1800 + 2 * n, &[0x90, 0xc3]);
+    }
+    f.put(0x1000 + 5 * leaves, &[0xc3]);
+    let image = f.image(true);
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = asked.clone();
+    let probe: crate::cancel::CancelProbe = std::sync::Arc::new(move || {
+        let own = r4::OWN_ASK.get();
+        if own {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        own
+    });
+    let checkpoint = Checkpoint::new(Some(&probe));
+    let mut budget = Budget::for_image(&image);
+    let work = Work::for_image(&image, budget.byte_limit);
+    drop(discover_with_work(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut budget,
+        &checkpoint,
+        false,
+        Rc::new(work),
+        0,
+    ));
+    assert!(checkpoint.was_cancelled(), "R4's stride never asked");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+/// Fallback A+: the SCC allowance is in the set. `pairs` mutual pairs spend
+/// it at the default, and a scaled run finishes what the default was cut at.
+#[test]
+fn a_scaled_run_goes_past_the_scc_allowance_and_a_cut_stays_degraded() {
+    let pairs = 25;
+    let mut f = Fixture::new();
+    for n in 0..pairs {
+        let at = 0x1400 + 16 * n;
+        f.branch(0x1000 + 10 * n, 0xe8, at);
+        f.branch(0x1005 + 10 * n, 0xe8, at + 8);
+        f.put(at, &[0x75, 6, 0xc3]);
+        f.put(at + 8, &[0x75, 0xf6, 0xc3]);
+    }
+    f.put(0x1000 + 10 * pairs, &[0xc3]);
+    let image = f.image(true);
+    let run = |scale| {
+        let mut budget = Budget::for_image(&image);
+        let work = Work::for_image(&image, budget.byte_limit).scaled(scale);
+        discover_with_work(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut budget,
+            &Checkpoint::never(),
+            false,
+            Rc::new(work),
+            0,
+        )
+    };
+    let default = run(1);
+    assert!(default.usage.bounds["scc_work"].bound);
+    every_cut_is_degraded(&default);
+    let message = &default.diagnostics.by_code("PE0115")[0].message;
+    assert!(message.contains("(32*(V+E+1)), cut=true"), "{message}");
+    let scaled = run(8);
+    assert_eq!(scaled.usage.work_scale, 8);
+    assert!(!scaled.usage.bounds["scc_work"].bound);
+    assert!(scaled.usage.bounds["scc_work"].used > default.usage.bounds["scc_work"].limit);
+    assert!(scaled.accepted.len() > default.accepted.len());
+    assert!(scaled.diagnostics.by_code("PE0115").is_empty());
+    let summary = &scaled.diagnostics.by_code("PE0370")[0].message;
+    assert!(summary.contains("caller work scale=8"), "{summary}");
+    assert!(
+        !default.diagnostics.by_code("PE0370")[0]
+            .message
+            .contains("work scale")
+    );
+}
+
+/// Fallback A+: the H1 shape at the maximum scale. It is cut at the default
+/// and runs to its end at the scale. Then the same run under a small
+/// retained-bytes ceiling: the scale does not lift it, the run refuses by
+/// name, and it holds no more than the ceiling.
+#[test]
+fn the_hostile_shared_block_at_the_maximum_scale_stops_at_the_retained_ceiling() {
+    let image = shared_block_image(200);
+    let scale = crate::limits::MAX_X86_WORK_SCALE;
+    let run = |work: Work| {
+        let work = Rc::new(work);
+        let out = discover_with_work(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        );
+        (out, work)
+    };
+    let bytes = Budget::for_image(&image).byte_limit;
+    let (out, default) = run(Work::for_image(&image, bytes));
+    assert!(default.instruction_cut.get());
+    every_cut_is_degraded(&out);
+    let (out, whole) = run(Work::for_image(&image, bytes).scaled(scale));
+    assert!(!whole.cut.get());
+    assert!(whole.instructions.get() > default.instruction_limit);
+    assert!(whole.instructions.get() < whole.instruction_limit);
+    assert!(out.usage.bounds["retained_bytes"].used <= whole.held_limit);
+    assert!(out.diagnostics.by_code("PE0115").is_empty());
+    let ceiling = whole.held_peak.get() / 2;
+    let (out, held) = run(Work {
+        held_limit: ceiling,
+        ..Work::for_image(&image, bytes).scaled(scale)
+    });
+    assert!(held.held_cut.get() && !held.instruction_cut.get());
+    let row = &out.usage.bounds["retained_bytes"];
+    assert!(row.bound && row.used <= ceiling && row.limit == ceiling);
+    every_cut_is_degraded(&out);
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(
+        summary.contains(&format!("MAX_X86_RETAINED_BYTES={ceiling}: peak"))
+            && summary.contains("caller work scale=64"),
+        "{summary}"
+    );
 }

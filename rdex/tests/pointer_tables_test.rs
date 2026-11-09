@@ -1943,6 +1943,296 @@ mod synthetic {
         );
     }
 
+    /// Removing the no-result guard must make this fail: a QI-shaped last
+    /// method followed by pointer/void methods is not an IUnknown triple.
+    /// Both alleged ULONG(this) slots must reject a decoded void return,
+    /// without restricting valid ULONG results to writes through EAX.
+    #[test]
+    fn a_void_method_cannot_supply_an_iunknown_reference_count() {
+        let iid_va = BASE + u64::from(RDATA_RVA) + 0x400;
+        let (code, labels) = assemble(|a| {
+            let mut qi = a.create_label();
+            let mut no = a.create_label();
+            let mut no_result = a.create_label();
+            let mut pointer_result = a.create_label();
+            let mut eax_result = a.create_label();
+            let mut rax_result = a.create_label();
+            let mut call_result = a.create_label();
+            let mut tail_result = a.create_label();
+            let mut end = a.create_label();
+            a.set_label(&mut qi)?;
+            for offset in [0, 8] {
+                a.mov(rax, qword_ptr(rdx + offset))?;
+                a.add_instruction(Instruction::with2(
+                    Code::Cmp_r64_rm64,
+                    iced_x86::Register::RAX,
+                    MemoryOperand::with_base_displ_size(
+                        iced_x86::Register::RIP,
+                        (iid_va + offset as u64) as i64,
+                        8,
+                    ),
+                )?)?;
+                a.jne(no)?;
+            }
+            a.mov(qword_ptr(r8), rcx)?;
+            a.xor(eax, eax)?;
+            a.ret()?;
+            a.set_label(&mut no)?;
+            a.mov(eax, 0x8000_4002u32)?;
+            a.ret()?;
+            a.set_label(&mut no_result)?;
+            a.ret()?;
+            a.set_label(&mut pointer_result)?;
+            lea_rip(a, iced_x86::Register::RAX, iid_va)?;
+            a.ret()?;
+            a.set_label(&mut eax_result)?;
+            a.mov(eax, 1)?;
+            a.ret()?;
+            a.set_label(&mut rax_result)?;
+            // The low 32 bits are a valid ULONG even with an RAX write.
+            a.mov(rax, 0x1_0000_0001u64)?;
+            a.ret()?;
+            a.set_label(&mut call_result)?;
+            a.sub(rsp, 0x28)?;
+            a.call(eax_result)?;
+            a.add(rsp, 0x28)?;
+            a.ret()?;
+            a.set_label(&mut tail_result)?;
+            a.sub(rcx, 8)?;
+            a.jmp(eax_result)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![
+                qi,
+                no_result,
+                pointer_result,
+                eax_result,
+                rax_result,
+                call_result,
+                tail_result,
+                end,
+            ])
+        });
+        let [
+            qi,
+            no_result,
+            pointer_result,
+            eax_result,
+            rax_result,
+            call_result,
+            tail_result,
+            _,
+        ] = labels[..]
+        else {
+            unreachable!()
+        };
+        let functions: Vec<_> = labels.windows(2).map(|w| (w[0], w[1])).collect();
+        let layouts = [
+            [qi, pointer_result, no_result, eax_result],
+            [qi, no_result, eax_result, eax_result],
+            [qi, eax_result, no_result, eax_result],
+            [qi, rax_result, eax_result, eax_result],
+            [qi, call_result, eax_result, eax_result],
+            [qi, tail_result, eax_result, eax_result],
+        ];
+        let mut rdata = vec![0u8; 0x900];
+        rdata[0x400..0x410].copy_from_slice(&IID_IUNKNOWN);
+        for (k, slots) in layouts.iter().enumerate() {
+            for (index, slot) in slots.iter().enumerate() {
+                write64(&mut rdata, 0x40 * k + 8 * index, *slot);
+            }
+        }
+        let pe = PeImage::load(&image(code, rdata, None, &functions)).unwrap();
+        for (door, tables) in every_door(&pe) {
+            for k in 0..layouts.len() {
+                let va = BASE + u64::from(RDATA_RVA) + 0x40 * k as u64;
+                let table = tables.iter().find(|t| t.va == va).unwrap();
+                if k < 3 {
+                    assert!(
+                        matches!(table.shape, TableShape::FnSlice { len: 4, .. }),
+                        "{door}: void method in case {k}: {:?}",
+                        table.shape
+                    );
+                } else {
+                    assert!(
+                        matches!(table.shape, TableShape::ComVTable { .. }),
+                        "{door}: valid count result in case {k}: {:?}",
+                        table.shape
+                    );
+                }
+            }
+        }
+    }
+
+    /// Stopping at the first padding byte loses the reachable IUnknown
+    /// block; skipping padding blindly accepts the unreachable control.
+    #[test]
+    fn only_a_reachable_iunknown_compare_after_padding_can_establish_com() {
+        for reachable in [true, false] {
+            let iid_va = BASE + u64::from(RDATA_RVA) + 0x400;
+            let ifoo_va = iid_va + 0x20;
+            let (code, labels) = assemble(|a| {
+                let mut entry = a.create_label();
+                let mut no = a.create_label();
+                let mut unknown = a.create_label();
+                let mut unknown_no = a.create_label();
+                let mut count = a.create_label();
+                let mut end = a.create_label();
+                a.set_label(&mut entry)?;
+                for offset in [0, 8] {
+                    a.mov(rax, qword_ptr(rdx + offset))?;
+                    a.add_instruction(Instruction::with2(
+                        Code::Cmp_r64_rm64,
+                        iced_x86::Register::RAX,
+                        MemoryOperand::with_base_displ_size(
+                            iced_x86::Register::RIP,
+                            (ifoo_va + offset as u64) as i64,
+                            8,
+                        ),
+                    )?)?;
+                    a.jne(if reachable { unknown } else { no })?;
+                }
+                a.xor(eax, eax)?;
+                a.ret()?;
+                a.set_label(&mut no)?;
+                a.mov(eax, 0x8000_4002u32)?;
+                a.ret()?;
+                a.int3()?;
+                a.set_label(&mut unknown)?;
+                for offset in [0, 8] {
+                    a.mov(rax, qword_ptr(rdx + offset))?;
+                    a.add_instruction(Instruction::with2(
+                        Code::Cmp_r64_rm64,
+                        iced_x86::Register::RAX,
+                        MemoryOperand::with_base_displ_size(
+                            iced_x86::Register::RIP,
+                            (iid_va + offset as u64) as i64,
+                            8,
+                        ),
+                    )?)?;
+                    a.jne(unknown_no)?;
+                }
+                a.xor(eax, eax)?;
+                a.ret()?;
+                a.set_label(&mut unknown_no)?;
+                a.mov(eax, 0x8000_4002u32)?;
+                a.ret()?;
+                a.set_label(&mut count)?;
+                a.mov(eax, 1)?;
+                a.ret()?;
+                a.set_label(&mut end)?;
+                a.nop()?;
+                Ok(vec![entry, count, end])
+            });
+            let [entry, count, end] = labels[..] else {
+                unreachable!()
+            };
+            let mut rdata = vec![0u8; 0x900];
+            rdata[0x400..0x410].copy_from_slice(&IID_IUNKNOWN);
+            rdata[0x420..0x430].copy_from_slice(&IFOO);
+            for (k, slot) in [entry, count, count, count].iter().enumerate() {
+                write64(&mut rdata, 8 * k, *slot);
+            }
+            // Padding and the cold compare are inside the SAME measured
+            // function extent. Only a direct edge makes that block code
+            // this QueryInterface can execute.
+            let pe =
+                PeImage::load(&image(code, rdata, None, &[(entry, count), (count, end)])).unwrap();
+            for (door, tables) in every_door(&pe) {
+                let table = tables
+                    .iter()
+                    .find(|t| t.va == BASE + u64::from(RDATA_RVA))
+                    .unwrap();
+                assert_eq!(
+                    matches!(table.shape, TableShape::ComVTable { .. }),
+                    reachable,
+                    "{door}: IUnknown block reachable={reachable}: {:?}",
+                    table.shape
+                );
+            }
+        }
+    }
+
+    /// The null-output fallthrough visits the shared compares first with
+    /// dummy values; a later edge carries actual IID halves to that join.
+    #[test]
+    fn a_qi_join_revisits_when_incoming_iid_evidence_changes() {
+        for loads_iid in [true, false] {
+            let iid_va = BASE + u64::from(RDATA_RVA) + 0x400;
+            let (code, labels) = assemble(|a| {
+                let mut entry = a.create_label();
+                let mut valid = a.create_label();
+                let mut join = a.create_label();
+                let mut no = a.create_label();
+                let mut count = a.create_label();
+                let mut end = a.create_label();
+                a.set_label(&mut entry)?;
+                a.test(r8, r8)?;
+                a.jne(valid)?;
+                a.xor(eax, eax)?;
+                a.xor(r9d, r9d)?;
+                a.jmp(join)?;
+                a.set_label(&mut valid)?;
+                if loads_iid {
+                    a.mov(rax, qword_ptr(rdx))?;
+                    a.mov(r9, qword_ptr(rdx + 8))?;
+                } else {
+                    a.xor(eax, eax)?;
+                    a.xor(r9d, r9d)?;
+                }
+                a.set_label(&mut join)?;
+                for (register, offset) in
+                    [(iced_x86::Register::RAX, 0u64), (iced_x86::Register::R9, 8)]
+                {
+                    a.add_instruction(Instruction::with2(
+                        Code::Cmp_r64_rm64,
+                        register,
+                        MemoryOperand::with_base_displ_size(
+                            iced_x86::Register::RIP,
+                            (iid_va + offset) as i64,
+                            8,
+                        ),
+                    )?)?;
+                    a.jne(no)?;
+                }
+                a.mov(qword_ptr(r8), rcx)?;
+                a.xor(eax, eax)?;
+                a.ret()?;
+                a.set_label(&mut no)?;
+                a.mov(eax, 0x8000_4002u32)?;
+                a.ret()?;
+                a.set_label(&mut count)?;
+                a.mov(eax, 1)?;
+                a.ret()?;
+                a.set_label(&mut end)?;
+                a.nop()?;
+                Ok(vec![entry, count, end])
+            });
+            let [entry, count, end] = labels[..] else {
+                unreachable!()
+            };
+            let mut rdata = vec![0u8; 0x900];
+            rdata[0x400..0x410].copy_from_slice(&IID_IUNKNOWN);
+            for (index, slot) in [entry, count, count, count].iter().enumerate() {
+                write64(&mut rdata, 8 * index, *slot);
+            }
+            let pe =
+                PeImage::load(&image(code, rdata, None, &[(entry, count), (count, end)])).unwrap();
+            for (door, tables) in every_door(&pe) {
+                let table = tables
+                    .iter()
+                    .find(|table| table.va == BASE + u64::from(RDATA_RVA))
+                    .unwrap();
+                assert_eq!(
+                    matches!(table.shape, TableShape::ComVTable { .. }),
+                    loads_iid,
+                    "{door}: join with real IID evidence={loads_iid}: {:?}",
+                    table.shape
+                );
+            }
+        }
+    }
+
     /// Given symbols (a PDB), a run ends where a symbol begins another
     /// object, and a COM vtable's slot list is its own: `SlotsBound::Symbols`
     /// (fix round 2, review N-3).
@@ -2241,7 +2531,7 @@ mod synthetic {
         assert_eq!(
             only_site(table).function,
             FunctionExtent::Pdata {
-                ranges: vec![(l[0], cold), (cold, l[2])]
+                ranges: vec![(l[0], cold), (cold, l[2])].into()
             },
             "the primary, then the fragment its indirect entry names"
         );
@@ -2658,7 +2948,7 @@ mod synthetic {
         assert_eq!(
             sites[0].function,
             FunctionExtent::Pdata {
-                ranges: vec![(l[0], l[2])]
+                ranges: vec![(l[0], l[2])].into()
             }
         );
     }
@@ -2692,7 +2982,7 @@ mod synthetic {
             .build();
         let pe = PeImage::load(&file).unwrap();
         let chain = FunctionExtent::Pdata {
-            ranges: vec![(l[2], l[2] + 1), (l[0], l[2])],
+            ranges: vec![(l[2], l[2] + 1), (l[0], l[2])].into(),
         };
         let extents = |tables: &[PtrTable]| -> Vec<FunctionExtent> {
             tables
@@ -2998,7 +3288,7 @@ mod synthetic {
         assert_eq!(
             sites[0].function,
             FunctionExtent::Pdata {
-                ranges: vec![(a_begin, a_end)]
+                ranges: vec![(a_begin, a_end)].into()
             }
         );
         assert!(

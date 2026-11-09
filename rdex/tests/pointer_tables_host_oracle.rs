@@ -233,7 +233,7 @@ fn check_jump_tables(
                 assert_eq!(
                     site.function,
                     FunctionExtent::Pdata {
-                        ranges: ranges.clone()
+                        ranges: ranges.clone().into()
                     },
                     "{label}: {:#x} read at {dispatch:#x}",
                     table.va
@@ -1211,13 +1211,119 @@ fn function_name(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
 }
 
+#[cfg(feature = "pdb-symbols")]
+/// The existing `Name_QueryInterface` convention, or three unscoped free
+/// functions with one nonempty prefix and the exact IUnknown suffixes.
+/// Unlike a slot-0 substring check, the latter requires all three names;
+/// a mangled C++ member (`@@U...`, `@@Q...`, etc.) is not a free function.
+fn c_style_iunknown_names(names: [Option<&str>; 3]) -> bool {
+    if names[0].is_some_and(|name| function_name(name).ends_with("_QueryInterface")) {
+        return true;
+    }
+    fn prefix<'a>(name: &'a str, method: &str) -> Option<&'a str> {
+        let name = if let Some(mangled) = name.strip_prefix('?') {
+            let (name, signature) = mangled.split_once("@@")?;
+            // `?Name@@Y...` is a global function, not a class method.
+            if name.contains('@') || !signature.starts_with('Y') {
+                return None;
+            }
+            name
+        } else {
+            if name.contains(':') {
+                return None;
+            }
+            name
+        };
+        name.strip_suffix(method)
+            .filter(|prefix| !prefix.is_empty())
+    }
+    let [Some(qi), Some(add_ref), Some(release)] = names else {
+        return false;
+    };
+    let Some(object) = prefix(qi, "QueryInterface") else {
+        return false;
+    };
+    prefix(add_ref, "AddRef") == Some(object) && prefix(release, "Release") == Some(object)
+}
+
+#[cfg(feature = "pdb-symbols")]
+#[test]
+fn c_style_iunknown_names_recognizes_a_prefix_consistent_free_function_triple() {
+    assert!(c_style_iunknown_names([
+        Some("?ECFQueryInterface@@YAJPEAUIClassFactory@@AEBU_GUID@@PEAPEAX@Z"),
+        Some("?ECFAddRef@@YAKPEAUIClassFactory@@@Z"),
+        Some("?ECFRelease@@YAKPEAUIClassFactory@@@Z"),
+    ]));
+    assert!(c_style_iunknown_names([
+        Some("FixtureQueryInterface"),
+        Some("FixtureAddRef"),
+        Some("FixtureRelease"),
+    ]));
+}
+
+#[cfg(feature = "pdb-symbols")]
+#[test]
+fn c_style_iunknown_names_rejects_members_and_mismatched_or_incomplete_triples() {
+    for names in [
+        [
+            Some("ECFQueryInterface"),
+            Some("OtherAddRef"),
+            Some("ECFRelease"),
+        ],
+        [
+            Some("ECFQueryInterface"),
+            Some("ECFAddRef"),
+            Some("OtherRelease"),
+        ],
+        [Some("ECFQueryInterface"), None, Some("ECFRelease")],
+        [Some("ECFQueryInterface"), Some("ECFAddRef"), None],
+        [
+            Some("ECFQueryInterfaceImpl"),
+            Some("ECFAddRef"),
+            Some("ECFRelease"),
+        ],
+        [Some("QueryInterface"), Some("AddRef"), Some("Release")],
+        [
+            Some("Class::ECFQueryInterface"),
+            Some("Class::ECFAddRef"),
+            Some("Class::ECFRelease"),
+        ],
+        [
+            Some("?ECFQueryInterface@Class@@UEAAJAEBU_GUID@@PEAPEAX@Z"),
+            Some("?ECFAddRef@Class@@UEAAKXZ"),
+            Some("?ECFRelease@Class@@UEAAKXZ"),
+        ],
+    ] {
+        assert!(!c_style_iunknown_names(names), "{names:?}");
+    }
+    for name in ["SerializableQueryInterface", "QueryInterfaceImpl"] {
+        assert!(!is_query_interface_name(name), "{name}");
+    }
+}
+
+#[cfg(feature = "pdb-symbols")]
+#[test]
+fn underscore_c_style_query_interface_names_keep_their_existing_rule() {
+    assert!(c_style_iunknown_names([
+        Some("Fixture_QueryInterface"),
+        None,
+        None
+    ]));
+    assert!(is_query_interface_name(
+        "?QueryInterface@Fixture@@UEAAJAEBU_GUID@@PEAPEAX@Z"
+    ));
+    assert!(is_query_interface_name("Fixture_QueryInterface"));
+}
+
 /// The COM rule held to the PDB (fix rounds 1 and 2, review I-4, N-2,
 /// N-3). Ground truth: a vftable public (`??_7…`) whose slot 0 the PDB
 /// names exactly a `QueryInterface` method is a COM vtable.
 ///
 /// * **Where a claim starts**: at a `??_7` vftable symbol whose slot 0 is a
 ///   `QueryInterface`; or — a C-style object's static vtable, which has no
-///   `??_7` — at a slot 0 named `Name_QueryInterface`; or at an address the
+///   `??_7` — at a slot 0 named `Name_QueryInterface`, or three unscoped
+///   free functions named `PrefixQueryInterface`, `PrefixAddRef` and
+///   `PrefixRelease` with the same nonempty prefix; or at an address the
 ///   PDB names nothing for, whose first three slots it names exactly
 ///   `QueryInterface`, `AddRef`, `Release` (a template's vftable whose
 ///   `??_7` the PDB does not carry). Slot 0 is exactly a QueryInterface —
@@ -1272,7 +1378,14 @@ const COM_FLOOR_COMBASE: usize = 178;
 #[cfg(feature = "pdb-symbols")]
 const COM_FLOOR_OLE32: usize = 102;
 #[cfg(feature = "pdb-symbols")]
-const COM_FLOOR_WINDOWSCODECS: usize = 381;
+// Re-measured 2026-11-08 after the reachable-block QI fix: 366 / 367.
+// All 802 decorated vftable names are stable across three PDB generations;
+// the same 579 QI-first names map to 382 -> 381 -> 367 distinct starts.
+// Nine original-to-live fold groups remove 15 addresses, not interfaces.
+// The helper-based ComWrapper remains outside the inline rule; the four
+// CCodecFactory starts lost at return/INT3 are recognized again. Pin the
+// measured starts exactly: one correct claim lost must still go red.
+const COM_FLOOR_WINDOWSCODECS: usize = 366;
 #[cfg(feature = "pdb-symbols")]
 const COM_FLOOR_EXPLORERFRAME: usize = 13;
 #[cfg(feature = "pdb-symbols")]
@@ -1371,8 +1484,12 @@ fn com_vtables_are_what_the_pdb_says_they_are() {
             };
             let slot0 = names.get(&table.slots[0]);
             let at_vftable = vftables.binary_search(&table.va).is_ok();
-            let c_object =
-                !at_vftable && slot0.is_some_and(|n| function_name(n).ends_with("_QueryInterface"));
+            let c_object = !at_vftable
+                && c_style_iunknown_names([
+                    slot0.map(String::as_str),
+                    names.get(&table.slots[1]).map(String::as_str),
+                    names.get(&table.slots[2]).map(String::as_str),
+                ]);
             // A C++ vtable whose `??_7` public the PDB does not carry (a
             // template's): no symbol at all where it starts, and its first
             // three slots named exactly QueryInterface, AddRef, Release.
@@ -1396,7 +1513,9 @@ fn com_vtables_are_what_the_pdb_says_they_are() {
             } else {
                 "vftable"
             };
-            if (named_qi(table.slots[0]) || inner) && (at_vftable || c_object || unnamed) {
+            if (named_qi(table.slots[0]) || inner || c_object)
+                && (at_vftable || c_object || unnamed)
+            {
                 return (None, kind);
             }
             (
@@ -1773,7 +1892,11 @@ const DLL_FLOORS: &[(&str, &[(&str, usize)])] = &[
     ("C:\\Windows\\System32\\netapi32.dll", &[]),
     (
         "C:\\Windows\\System32\\winhttp.dll",
-        &[("RvaFromImageBase", 8), ("ByteIndexed", 4)],
+        // HOST-26300, 2026-11-09, build 26300.9818: old RVA floor 8 -> 7.
+        // Unmodified 7b5485bb and batch both find 7 on identical bytes;
+        // historical attribution: two removed diagnostic switches. The
+        // byte-indexed floor stays 4, and no missing eighth is invented.
+        &[("RvaFromImageBase", 7), ("ByteIndexed", 4)],
     ),
     (
         "C:\\Windows\\System32\\esent.dll",

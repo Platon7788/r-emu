@@ -10,6 +10,10 @@
 //!   rebuilt PE) is a path in the passport, never memory. A v1 module maps
 //!   its file to the original `SizeOfImage`; the dumper's `.idata2` tail is
 //!   the producer's appendix, off the address space.
+//! * A schema-2 state capture's `memory64_ranges` name byte extents inside
+//!   a shared container, including file offsets and holes. Extents and
+//!   offsets are checked before mapping; container digests are computed.
+//!   These folders default to the offset-aware V3 key; V1/V2 stay fixed.
 //! * **A v1 header the dumper edited** is served visibly: `SizeOfImage` and
 //!   `NumberOfSections` restored from the folder's own evidence
 //!   (`Origin::Restored`: `.idata2`'s RVA, and one fewer section; held to
@@ -242,8 +246,7 @@ pub enum DumpFolderRefusal {
         /// The ceiling.
         limit: usize,
     },
-    /// Two v2 memory-map rows share an address: the map frames every origin
-    /// answer.
+    /// Two v2 memory-map rows or two Memory64 ranges share an address.
     #[non_exhaustive]
     RegionsOverlap {
         /// The lower row's base.
@@ -253,6 +256,12 @@ pub enum DumpFolderRefusal {
     },
     /// Not one byte is mapped.
     NothingCaptured,
+    /// Bytes are declared in a representation this reader cannot serve.
+    #[non_exhaustive]
+    UnsupportedCapture {
+        /// The unsupported representation.
+        shape: String,
+    },
     /// A kernel-driver capture (`PE0281`), deferred to a later track.
     #[non_exhaustive]
     KernelCapture {
@@ -334,11 +343,13 @@ impl std::fmt::Display for DumpFolderRefusal {
                 field,
                 expected,
                 line,
-            } => write!(
-                f,
-                "{code}: {} at line {line}: {field} is not {expected}",
-                path.display()
-            ),
+            } => {
+                write!(f, "{code}: {}", path.display())?;
+                if *line != 0 {
+                    write!(f, " at line {line}")?;
+                }
+                write!(f, ": {field} is not {expected}")
+            }
             DumpFolderRefusal::DuplicateKey {
                 path,
                 field,
@@ -377,10 +388,13 @@ impl std::fmt::Display for DumpFolderRefusal {
             }
             DumpFolderRefusal::RegionsOverlap { first, second } => write!(
                 f,
-                "{code}: the memory-map row at {second:#x} starts inside the row at {first:#x}"
+                "{code}: the capture extent at {second:#x} starts inside the extent at {first:#x}"
             ),
             DumpFolderRefusal::NothingCaptured => {
                 write!(f, "{code}: not one byte of the folder can be mapped")
+            }
+            DumpFolderRefusal::UnsupportedCapture { shape } => {
+                write!(f, "{code}: unsupported capture representation: {shape}")
             }
             DumpFolderRefusal::KernelCapture { evidence } => write!(
                 f,
@@ -430,12 +444,27 @@ impl DumpFolder {
     /// `PieceMemory::map`). Refuses the folder as a whole with `PE0280` /
     /// `PE0281`; every per-entry finding is in [`diagnostics`](Self::diagnostics).
     pub fn load(path: &Path, options: &ReadOptions) -> Result<DumpFolder, DumpFolderRefusal> {
-        let folder = folder_of(path)?;
-        let manifest_path = folder.join(MANIFEST);
-        if !manifest_path.is_file() {
-            return Err(no_manifest(&folder));
-        }
-        Self::load_with(&folder, None, options)
+        Self::load_with_diagnostics(path, options).0
+    }
+
+    /// Load a folder and retain every finding reached before success or refusal.
+    /// On success these are also available through [`Self::diagnostics`].
+    /// A failed parse reports unknown fields encountered before its failure;
+    /// it makes no claim about fields beyond that point.
+    pub fn load_with_diagnostics(
+        path: &Path,
+        options: &ReadOptions,
+    ) -> (Result<DumpFolder, DumpFolderRefusal>, Diagnostics) {
+        let mut diagnostics = Diagnostics::new();
+        let result = (|| {
+            let folder = folder_of(path)?;
+            let manifest_path = folder.join(MANIFEST);
+            if !manifest_path.is_file() {
+                return Err(no_manifest(&folder));
+            }
+            Self::load_with(&folder, None, options, &mut diagnostics)
+        })();
+        (result, diagnostics)
     }
 
     /// [`load`](Self::load) of `folder` with the dump manifest's bytes
@@ -448,21 +477,47 @@ impl DumpFolder {
         manifest: &[u8],
         options: &ReadOptions,
     ) -> Result<DumpFolder, DumpFolderRefusal> {
-        Self::load_with(folder, Some(manifest), options)
+        Self::load_with(folder, Some(manifest), options, &mut Diagnostics::new())
     }
 
     fn load_with(
         folder: &Path,
         bytes: Option<&[u8]>,
         options: &ReadOptions,
+        diagnostics: &mut Diagnostics,
+    ) -> Result<DumpFolder, DumpFolderRefusal> {
+        let cx = Cx::default();
+        let result = Self::load_inner(folder, bytes, options, &cx, diagnostics);
+        let mut unknown = findings::Findings::default();
+        for (path, count) in cx.unknown.borrow().iter() {
+            unknown.note(
+                DUMP_FOLDER_FIELD_UNKNOWN,
+                "a manifest field neither read, refused nor ignored by name",
+                format!("{path} ({count})"),
+            );
+        }
+        for note in unknown.into_diagnostics().iter() {
+            diagnostics.push(note.clone());
+        }
+        result.map(|mut loaded| {
+            loaded.diagnostics = diagnostics.clone();
+            loaded
+        })
+    }
+
+    fn load_inner(
+        folder: &Path,
+        bytes: Option<&[u8]>,
+        options: &ReadOptions,
+        cx: &Cx,
+        diagnostics: &mut Diagnostics,
     ) -> Result<DumpFolder, DumpFolderRefusal> {
         let checkpoint = options.checkpoint();
         let folder = folder.to_path_buf();
         let manifest_path = folder.join(MANIFEST);
-        let cx = Cx::default();
         let manifest: DumpManifest = match bytes {
-            Some(bytes) => manifest::read_bytes(bytes, "", &cx),
-            None => manifest::read_file(&manifest_path, "", &cx),
+            Some(bytes) => manifest::read_bytes(bytes, "", cx),
+            None => manifest::read_file(&manifest_path, "", cx),
         }
         .map_err(|f| refusal(&manifest_path, f))?;
         checkpoint.check()?;
@@ -481,52 +536,85 @@ impl DumpFolder {
             }
             Some(Ok(version)) => version as u32,
         };
-        if let Some(evidence) = kernel_evidence(&folder, &manifest) {
-            return Err(DumpFolderRefusal::KernelCapture { evidence });
-        }
-        if schema == 2 {
-            check_release(&folder, &manifest)?;
-        }
         let bitness = match manifest.process.as_ref().and_then(|p| p.bitness.clone()) {
             Some(Ok(b @ (32 | 64))) => b as u32,
-            _ => return Err(DumpFolderRefusal::BitnessUnknown),
+            _ => 0,
         };
         let mut loader = plan::Loader::new(&folder, bitness, &checkpoint);
-        producer_findings(&mut loader, &manifest, &cx);
-        // The builders take the manifest by value and move its rows into
-        // what they keep, so the parsed manifest is gone before the snapshot
-        // is built (review I4).
-        let built = if schema == 1 {
-            v1::build(&mut loader, manifest, &cx)?
-        } else {
-            v2::build(&mut loader, manifest)?
-        };
-        checkpoint.check()?;
-        bytes_read += loader.bytes_read + built.extra_bytes_read;
-        for (path, count) in cx.unknown.borrow().iter() {
-            loader.findings.note(
-                DUMP_FOLDER_FIELD_UNKNOWN,
-                "a manifest field neither read, refused nor ignored by name",
-                format!("{path} ({count})"),
-            );
-        }
-        if built.plan.pieces.is_empty() {
-            return Err(DumpFolderRefusal::NothingCaptured);
-        }
-        let diagnostics = std::mem::take(&mut loader.findings).into_diagnostics();
-        let legacy_input = Arc::new(built.legacy);
-        let key_inputs = KeyInputs {
-            folder: folder.clone(),
-            v1: Arc::new(move || legacy::plan(&legacy_input)),
-            v2: built.plan.key_v2.clone(),
-        };
-        Ok(DumpFolder {
-            passport: built.passport,
-            diagnostics,
-            plan: built.plan,
-            key_inputs,
-            bytes_read,
-        })
+        producer_findings(&mut loader, &manifest, cx);
+        let result = (|| {
+            if let Some(evidence) = kernel_evidence(&folder, &manifest) {
+                return Err(DumpFolderRefusal::KernelCapture { evidence });
+            }
+            if schema == 2 {
+                check_release(&folder, &manifest)?;
+            }
+            if bitness == 0 {
+                return Err(DumpFolderRefusal::BitnessUnknown);
+            }
+            if schema == 1 && !manifest.memory64_ranges.is_empty() {
+                return Err(DumpFolderRefusal::UnsupportedCapture {
+                    shape: "schema 1 with memory64_ranges (requires schema 2)".into(),
+                });
+            }
+            let container_without_ranges = manifest.memory64_ranges.is_empty()
+                && manifest
+                    .artifacts
+                    .iter()
+                    .any(|a| a.role.as_deref() == Some("minidump"));
+            let declared_sources = !manifest.memory64_ranges.is_empty()
+                || manifest
+                    .modules
+                    .iter()
+                    .flatten()
+                    .any(|m| m.capture_file.is_some() || m.file.is_some())
+                || manifest.main.as_ref().is_some_and(|m| m.file.is_some())
+                || manifest.sidecars.iter().any(|m| m.file.is_some())
+                || manifest
+                    .regions
+                    .iter()
+                    .flatten()
+                    .any(|r| r.file.is_some() || !r.capture_segments.is_empty());
+            // The builders take the manifest by value and move its rows into
+            // what they keep, so the parsed manifest is gone before the snapshot
+            // is built (review I4).
+            let built = if schema == 1 {
+                v1::build(&mut loader, manifest, cx)?
+            } else {
+                v2::build(&mut loader, manifest)?
+            };
+            checkpoint.check()?;
+            bytes_read += loader.bytes_read + built.extra_bytes_read;
+            if built.plan.pieces.is_empty() {
+                if container_without_ranges {
+                    return Err(DumpFolderRefusal::UnsupportedCapture {
+                        shape: "a minidump artifact without Memory64 ranges".into(),
+                    });
+                }
+                if declared_sources || loader.had_bytes {
+                    return Err(DumpFolderRefusal::UnsupportedCapture {
+                        shape: "declared capture sources yielding no usable pieces after file, row and hole rules".into(),
+                    });
+                }
+                return Err(DumpFolderRefusal::NothingCaptured);
+            }
+            let legacy_input = Arc::new(built.legacy);
+            let key_inputs = KeyInputs {
+                folder: folder.clone(),
+                v1: Arc::new(move || legacy::plan(&legacy_input)),
+                v2: built.plan.key_v2.clone(),
+                layout: built.plan.key_layout.clone(),
+            };
+            Ok(DumpFolder {
+                passport: built.passport,
+                diagnostics: Diagnostics::new(),
+                plan: built.plan,
+                key_inputs,
+                bytes_read,
+            })
+        })();
+        *diagnostics = std::mem::take(&mut loader.findings).into_diagnostics();
+        result
     }
 
     /// What the producer said of the capture.

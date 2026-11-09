@@ -192,7 +192,52 @@ pub fn seed_manifests() -> Vec<(&'static str, Vec<u8>)> {
         let all = bytes(value);
         all[..keep.min(all.len())].to_vec()
     };
+    let m64 = super::dump_folder_fixture::memory64().manifest;
+    let mut huge_count = m64.clone();
+    huge_count["memory64_ranges"] = serde_json::json!(u64::MAX);
+    let mut analysis_container = m64.clone();
+    analysis_container["artifacts"][0]["role"] = serde_json::json!("reconstructed");
+    let mut unlisted_container = m64.clone();
+    unlisted_container["artifacts"] = serde_json::json!([]);
+    let mut shared_digest = m64.clone();
+    shared_digest["modules"] = serde_json::json!([]);
+    shared_digest["regions"] = serde_json::json!([]);
+    shared_digest["artifacts"][0]["sha256"] = serde_json::json!("0".repeat(32_768));
+    shared_digest["memory64_ranges"] = serde_json::Value::Array((0..400).map(|i| {
+        serde_json::json!({"file":"state.bin","base":0x400000+i,"size":1,"file_offset":64+i})
+    }).collect());
+    let hostile = |field: &str, value: serde_json::Value| {
+        let mut m = m64.clone();
+        m["memory64_ranges"][0][field] = value;
+        bytes(&m)
+    };
     vec![
+        (
+            "refused_memory64_analysis_artifact.json",
+            bytes(&analysis_container),
+        ),
+        (
+            "refused_memory64_unlisted_artifact.json",
+            bytes(&unlisted_container),
+        ),
+        (
+            "refused_memory64_shared_digest.json",
+            serde_json::to_vec(&shared_digest).unwrap(),
+        ),
+        ("synthetic_memory64.json", bytes(&m64)),
+        ("refused_memory64_huge_count.json", bytes(&huge_count)),
+        (
+            "refused_memory64_past_end.json",
+            hostile("file_offset", serde_json::json!(65536)),
+        ),
+        (
+            "refused_memory64_wrapped_offset.json",
+            hostile("file_offset", serde_json::json!(u64::MAX)),
+        ),
+        (
+            "refused_memory64_overlap.json",
+            hostile("base", serde_json::json!("0x140000001")),
+        ),
         ("synthetic_v1.json", bytes(&v1().manifest)),
         ("refused_v1_wow64_skips_bitness.json", bytes(&wow64_skips)),
         ("synthetic_v2.json", bytes(&v2().manifest)),
@@ -222,6 +267,7 @@ pub fn folder() -> &'static Path {
         v1().write(&dir);
         v2_wow64().write(&dir);
         v2().write(&dir);
+        super::dump_folder_fixture::memory64().write(&dir);
         // The manifest is the input: none on disk, so nothing reads one.
         std::fs::remove_file(dir.join("dump_manifest.json")).expect("removing the fixed manifest");
         dir

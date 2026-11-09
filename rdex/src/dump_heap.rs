@@ -22,10 +22,10 @@
 //!   [`HeapRefusalReason`]). **A range the walker cannot prove is never
 //!   reported as busy or free.**
 //! - A heap is walked only with a layout table accepted for the `ntdll` the
-//!   dump recorded (its version resource, or its timestamp), and only when
+//!   dump recorded (TimeDateStamp + SizeOfImage + pointer width), and only when
 //!   the heap's own redundancy holds at that table's offsets. Any other
-//!   build is refused as [`HeapRefusalReason::UnknownLayout`], which names
-//!   the build; see `dump_heap/layout.rs`.
+//!   identity is refused as [`HeapRefusalReason::UnknownLayout`], which names
+//!   the stamp and image size; version text is diagnostic only. See `dump_heap/layout.rs`.
 //!
 //! # Which heaps
 //!
@@ -452,6 +452,10 @@ pub enum HeapRefusalReason {
         /// `ntdll`'s `TimeDateStamp` as the dump recorded it, when the dump
         /// lists an `ntdll` for the world.
         ntdll_timestamp: Option<u32>,
+        /// The listed ntdll's SizeOfImage. Together with TimeDateStamp it
+        /// names the refused binary identity; a version alone never selects.
+        #[cfg_attr(feature = "serde", serde(default))]
+        ntdll_size_of_image: Option<u32>,
     },
     /// More than one layout family validates on the heap.
     AmbiguousLayout,
@@ -579,26 +583,28 @@ impl fmt::Display for HeapRefusalReason {
                 minor,
                 build,
                 ntdll_timestamp,
+                ntdll_size_of_image,
             } => {
-                // Whether the dump recorded a version decides the wording
-                // (`0.0.0` stands for none), not whether it has a timestamp.
                 let recorded = (*major, *minor, *build) != (0, 0, 0);
-                let tail = "is a build no heap layout table of this build of rdex is accepted for";
-                return match (recorded, ntdll_timestamp) {
-                    (true, Some(stamp)) => write!(
+                if !recorded && ntdll_timestamp.is_none() && ntdll_size_of_image.is_none() {
+                    return write!(
                         f,
-                        "ntdll {major}.{minor}.{build} (TimeDateStamp {stamp:#010x}) {tail}"
-                    ),
-                    (true, None) => write!(f, "ntdll {major}.{minor}.{build} {tail}"),
-                    (false, Some(stamp)) => write!(
-                        f,
-                        "the dump recorded no version for ntdll, and its TimeDateStamp {stamp:#010x} is not one measured: it {tail}"
-                    ),
-                    (false, None) => write!(
-                        f,
-                        "the dump recorded no version and lists no ntdll for this world: no heap layout table of this build of rdex is accepted for it"
-                    ),
+                        "the dump recorded no version and lists no ntdll for this world: no measured heap layout identity"
+                    );
+                }
+                let version = if recorded {
+                    format!("ntdll {major}.{minor}.{build}")
+                } else {
+                    "the dump recorded no version for ntdll".to_string()
                 };
+                let stamp = ntdll_timestamp
+                    .map_or_else(|| "not recorded".to_string(), |v| format!("{v:#010x}"));
+                let size = ntdll_size_of_image
+                    .map_or_else(|| "not recorded".to_string(), |v| format!("{v:#x}"));
+                return write!(
+                    f,
+                    "{version} (TimeDateStamp {stamp}, SizeOfImage {size}) has no measured heap layout for this identity"
+                );
             }
             R::LimitReached { limit, reached } => {
                 return write!(f, "the ceiling {} was reached at {reached}", limit.name());
@@ -1331,7 +1337,7 @@ fn module_records(loader: &MinidumpLoader<'_>) -> Vec<ModuleRecord> {
 }
 
 /// `(path, version, timestamp)` of every module the dump lists, as the walk
-/// reads them for its build gate. **A test hook** for the host oracle,
+/// reads them for its identity gate (the fixed version is diagnostic). **A test hook** for the host oracle,
 /// `#[doc(hidden)]`, not in `rdex::facts`.
 #[doc(hidden)]
 pub fn module_identities(
@@ -1345,7 +1351,8 @@ pub fn module_identities(
 
 /// The same walk over captured regions given as `(start, bytes)`, a TEB
 /// and a module list `(path, base, size)` whose every module is taken to
-/// carry `version` (`major.minor.build.revision`) and no timestamp. **A test
+/// carry `version` (`major.minor.build.revision`) and `timestamp`. The listed
+/// size plus timestamp must name a measured binary at that width. **A test
 /// hook** for the `minidump_streams` fuzz target's heap branch (task K1),
 /// `#[doc(hidden)]`, not in `rdex::facts`: a later version may rename or
 /// remove it. Overlapping regions after the first are left out.
@@ -1355,10 +1362,11 @@ pub fn walk_regions(
     teb: Option<u64>,
     modules: &[(String, u64, u64)],
     version: [u16; 4],
+    timestamp: u32,
 ) -> DumpHeaps {
     let regions = mem::Regions::new(regions);
     let checkpoint = crate::cancel::Checkpoint::never();
-    let modules = records(modules, Some(version), None);
+    let modules = records(modules, Some(version), Some(timestamp));
     let tebs: Vec<u64> = teb.into_iter().collect();
     discover::walk_all(
         &regions,
@@ -1388,6 +1396,38 @@ pub(crate) fn records(
         .collect()
 }
 
+/// Synthetic fixtures carry an explicitly measured image identity even
+/// when only their PE prefix is captured. This helper is never production.
+#[cfg(test)]
+fn test_records(
+    bytes: &dyn mem::HeapBytes,
+    modules: &[(String, u64, u64)],
+    version: Option<[u16; 4]>,
+    timestamp: Option<u32>,
+) -> Vec<ModuleRecord> {
+    let r = mem::Reader::new(bytes, 8);
+    records(modules, version, timestamp)
+        .into_iter()
+        .map(|mut m| {
+            if m.path
+                .rsplit(['\\', '/'])
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case("ntdll.dll"))
+                && timestamp.is_none()
+            {
+                m.timestamp = m
+                    .base
+                    .checked_add(0x3c)
+                    .and_then(|at| r.u32(at))
+                    .and_then(|off| m.base.checked_add(u64::from(off)))
+                    .and_then(|pe| pe.checked_add(8))
+                    .and_then(|at| r.u32(at));
+            }
+            m
+        })
+        .collect()
+}
+
 /// The version every module of the unit tests carries: this host's
 /// `ntdll`.
 #[cfg(test)]
@@ -1404,7 +1444,7 @@ pub(crate) fn walk_bytes_with_limits(
 ) -> DumpHeaps {
     let checkpoint = crate::cancel::Checkpoint::never();
     let tebs: Vec<u64> = teb.into_iter().collect();
-    let modules = records(modules, Some(HOST_NTDLL), None);
+    let modules = test_records(bytes, modules, Some(HOST_NTDLL), None);
     discover::walk_all(bytes, &tebs, &modules, limits, &checkpoint).expect("no probe")
 }
 
@@ -1420,7 +1460,7 @@ pub(crate) fn walk_bytes_as(
     limits: &HeapWalkLimits,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<DumpHeaps, Cancelled> {
-    let modules = records(modules, version, timestamp);
+    let modules = test_records(bytes, modules, version, timestamp);
     discover::walk_all(bytes, tebs, &modules, limits, checkpoint)
 }
 
@@ -1463,4 +1503,25 @@ pub fn layout_fields(width: HeapWidth) -> Vec<(&'static str, &'static str, u64)>
         fields.extend(segment::fields());
     }
     fields
+}
+
+/// PDB-oracle hook for the exact listed ntdll identity. Unknown identities
+/// return None rather than a neighboring table. Not part of rdex::facts.
+#[doc(hidden)]
+pub fn layout_fields_for_ntdll(
+    width: HeapWidth,
+    timestamp: u32,
+    size_of_image: u32,
+) -> Option<Vec<(&'static str, &'static str, u64)>> {
+    let identity = layout::NtdllIdentity {
+        version: None,
+        timestamp: Some(timestamp),
+        size_of_image: Some(size_of_image),
+    };
+    let family = identity.family(width.pointer_bytes())?;
+    let mut fields = layout::fields(layout::table(family, width.pointer_bytes())?);
+    if width == HeapWidth::Bits64 {
+        fields.extend(segment::fields());
+    }
+    Some(fields)
 }

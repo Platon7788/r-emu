@@ -975,7 +975,7 @@ mod shim_oracle {
     const REACH_ROOM: u64 = 8 << 20;
 
     /// How many arenas the cases use (indices `0..ARENA_COUNT`).
-    const ARENA_COUNT: u64 = 23;
+    const ARENA_COUNT: u64 = 24;
 
     /// Set (to anything) in a run whose arenas must all take the host's
     /// placement: [`arena_span`] then occupies the preferred span itself
@@ -3321,6 +3321,80 @@ mod shim_oracle {
         eprintln!(
             "context oracle (RtlVirtualUnwind, fixtures): {probes} probes agreed with the host, the KNONVOLATILE_CONTEXT_POINTERS slots among them; {pinned} pinned by hand"
         );
+    }
+
+    /// A guest's `ContextPointers` through the shim is the host's for a
+    /// `UWOP_SAVE_NONVOL_FAR` too: no slot written for that register, though
+    /// `Unwound::restored_from` names it. A near save of the same register
+    /// writes its slot in either order, and the far save takes nothing back.
+    #[test]
+    fn a_far_integer_save_writes_no_pointer_through_the_shim_as_on_the_host() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let unwind = rtl_virtual_unwind();
+        let arena = Arena::new(23);
+        let mut guest = Guest::bare(&arena);
+        let stack_pointer = pattern_stack(&arena, &mut guest);
+        let base = arena.at(SYNTH);
+        fill_both(&arena, &mut guest, base, SYNTH_SIZE, 0);
+        put_both(&arena, &mut guest, base + 0x1000, &[0x90; 0x60]);
+        let far = |offset, reg| {
+            [
+                fx::code(offset, fx::UWOP_SAVE_NONVOL_FAR, reg),
+                fx::slot(0x2340),
+                fx::slot(0x0001),
+            ]
+        };
+        let near = |offset, reg| [fx::code(offset, fx::UWOP_SAVE_NONVOL, reg), fx::slot(0x10)];
+        let fixtures: [(&str, Vec<u16>, usize); 3] = [
+            ("far alone", far(5, fx::R12).to_vec(), 0),
+            (
+                "far, then near, in file order",
+                [&far(5, fx::R12)[..], &near(4, fx::R12)[..]].concat(),
+                1,
+            ),
+            (
+                "near, then far, in file order",
+                [&near(5, fx::R12)[..], &far(4, fx::R12)[..]].concat(),
+                1,
+            ),
+        ];
+        let target = guest.trampoline("RtlVirtualUnwind");
+        let thunk = arena.at(CODE);
+        guest.put(thunk, &forwarding_thunk_8(thunk, target));
+        for (index, (name, slots, filled)) in fixtures.iter().enumerate() {
+            let index = index as u32;
+            let info_rva = 0x2000 + 0x100 * index;
+            let begin = 0x1000 + 0x20 * index;
+            let info = fx::unwind_info(1, 0, 6, None, slots, Trailer::None);
+            put_both(&arena, &mut guest, base + u64::from(info_rva), &info);
+            let entry_rva = 0x3000 + 12 * u64::from(index);
+            put_both(
+                &arena,
+                &mut guest,
+                base + entry_rva,
+                &fx::runtime_function(begin, begin + 0x20, info_rva),
+            );
+            let answer = compare_probe(
+                &arena,
+                &mut guest,
+                unwind,
+                thunk,
+                0,
+                (base, base),
+                begin + 8,
+                (base + entry_rva, base + entry_rva),
+                stack_pointer,
+                name,
+            );
+            assert_eq!(
+                answer.filled_pointers().len(),
+                *filled,
+                "{name}: {:x?}",
+                answer.filled_pointers()
+            );
+        }
     }
 
     /// A `FunctionEntry` that does not contain `ControlPc`: the host trusts

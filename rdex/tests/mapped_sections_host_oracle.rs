@@ -40,6 +40,9 @@
 //! `tests/` is a separate crate, exempt from rdex's `deny(unsafe_code)`:
 //! the reference is this host's own image mapping.
 
+/// The sweep's rule: a file is in by its own name, not by its place.
+mod host_sample;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const STRICT: &str = "RDEX_REQUIRE_MAPPED_SECTIONS_ORACLE";
@@ -103,6 +106,8 @@ mod oracle {
         MappedSection, MemoryTrait, PeImage, Permission, mapped_headers, mapped_sections,
     };
     use remu64::memory::OwnedMemory;
+
+    use super::host_sample;
 
     #[allow(non_snake_case)]
     mod win32 {
@@ -437,15 +442,21 @@ mod oracle {
                 true,
             );
         }
-        // Every SWEEP_STEPth DLL by name (all of them took 155 s in a debug
-        // build, almost all of it in the image mappings), and every
-        // LOADER_STEPth of those also against PeImage::load in full.
+        // One DLL in SWEEP_MODULUS by a hash of its name, so a DLL a host
+        // gains or loses costs that DLL alone (all of them took 155 s in a
+        // debug build, almost all of it in the image mappings), and one in
+        // LOADER_MODULUS, a subset of those, also against PeImage::load in
+        // full.
         for (label, directory) in [
             ("System32 PE32+", "C:\\Windows\\System32"),
             ("SysWOW64 PE32", "C:\\Windows\\SysWOW64"),
         ] {
-            for (index, path) in dlls(directory).iter().step_by(SWEEP_STEP).enumerate() {
-                as_image(&mut tally, label, path, index % LOADER_STEP == 0);
+            for path in dlls(directory) {
+                let name = path.file_name().unwrap().to_string_lossy();
+                if host_sample::takes(&name, SWEEP_MODULUS) {
+                    let full_loader = host_sample::takes(&name, LOADER_MODULUS);
+                    as_image(&mut tally, label, &path, full_loader);
+                }
             }
         }
         let could_not: usize = tally.could_not.values().sum();
@@ -484,14 +495,15 @@ mod oracle {
         );
     }
 
-    /// Every how-manyth DLL the sweep maps, and every how-manyth of those is
-    /// also loaded in full.
-    const SWEEP_STEP: usize = 5;
-    const LOADER_STEP: usize = 10;
+    /// One DLL in how many the sweep maps, and one in how many is also loaded
+    /// in full: a multiple, so those are among the mapped.
+    const SWEEP_MODULUS: u64 = 5;
+    const LOADER_MODULUS: u64 = 50;
 
     /// The floors: measured 2026-10-20 on Windows 10.0.26200 over every DLL
     /// (3,181 System32, 2,075 SysWOW64, all compared, 33,381 sections),
-    /// then set below a fifth of that for the sweep.
+    /// then set below a fifth of that for the sweep. The sample by name took
+    /// 656 and 437 on 2026-11-06, 637 and 415 being a fifth.
     const FLOOR_SYSTEM32: usize = 600;
     const FLOOR_SYSWOW64: usize = 380;
     const CAP_DIVISOR: usize = 50;

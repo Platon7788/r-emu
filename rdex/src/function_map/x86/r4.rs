@@ -104,6 +104,23 @@ impl Entries {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only: the probe now running was asked by R4's own stride.
+    pub(super) static OWN_ASK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// One node of the pass, on the pass's own stride.
+#[inline]
+fn own_ask(asks: &mut Stride<'_, '_>) -> bool {
+    #[cfg(test)]
+    OWN_ASK.set(true);
+    let cancelled = asks.tick();
+    #[cfg(test)]
+    OWN_ASK.set(false);
+    cancelled
+}
+
 impl Engine<'_, '_, '_> {
     pub(super) fn r4(&mut self) {
         #[cfg(test)]
@@ -119,8 +136,20 @@ impl Engine<'_, '_, '_> {
 
     fn r4_pass(&mut self) {
         let mut linked = Vec::new();
+        if self.checkpoint.was_cancelled() {
+            return;
+        }
         self.entries.rows.resize(self.nodes.len(), Row::default());
+        // Its own stride: the engine's counts what the closed form below
+        // reproduces. A round's changed nodes can each decode here: without
+        // an ask this pass was 59 ms of chrome.dll's 623,178 nodes (task
+        // X86-DUMP-BOUNDS fix round 5).
+        let checkpoint = self.checkpoint;
+        let mut asks = checkpoint.stride(cancel::PER_READ);
         for id in self.nodes.drain(nodes::R4) {
+            if own_ask(&mut asks) {
+                return;
+            }
             let id = id as usize;
             let n = self.nodes.by_id(id);
             let member = n.accepted && !n.table;

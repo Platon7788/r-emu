@@ -15,6 +15,46 @@
       "label": "SysWOW64/ucrtbase.dll",
       "reason": "X86-FINISH: the gate's 400-function stride is drawn from FunctionMap's x86 starts, a population X86-RECALL and X86-FINALLY roughly doubled on SysWOW64; the sample's members changed, not the probe. The new members' violations were investigated: ntdll ExecuteHandler2@20 (a handler in no executable memory is now refused before any call), ucrtbase __EH_prolog (its ret returns 16 bytes below the entry's stack: not judged), kernel32 _RtlCaptureContext@4 (the shim's named 32-bit refusal). X86-REVIEWFIX (2026-10-31) tested that cause: the old sample (the stride over the map without x86 discovery, FACTS 29's population; offline selection mode, RDEX_PROBE_REACH_POPULATION=without-x86-discovery) measured with this probe reaches kernelbase 60.75% and ucrtbase 52.0%, exactly the baselines reset from, and the new sample 53.5% and 46.25%: the drop is the sample's, not the probe's.",
       "to": 46.25
+    },
+    {
+      "dated": "2026-11-09",
+      "from": 27.0,
+      "to": 22.75,
+      "key": "F4CDE3B963B0A1B415267C4BCD8A989A1",
+      "label": "System32/combase.dll",
+      "reason": "HOST-26300.9818 / ruling 6: unmodified 7b5485bb and this batch on the same authenticated live image give this exact 400-function-stride figure. The changed image/sample, not batch code, causes the old-record delta. Existing three-point per-image ratchet and all global floors/caps stay unchanged; no historical per-start loss list is claimed."
+    },
+    {
+      "dated": "2026-11-09",
+      "from": 50.0,
+      "to": 46.5,
+      "key": "28A0742F72791763DF2FDC30899FAA9B1",
+      "label": "System32/wintrust.dll",
+      "reason": "HOST-26300.9818 / ruling 6: unmodified 7b5485bb and this batch on the same authenticated live image give this exact 400-function-stride figure. The changed image/sample, not batch code, causes the old-record delta. Existing three-point per-image ratchet and all global floors/caps stay unchanged; no historical per-start loss list is claimed."
+    },
+    {
+      "dated": "2026-11-09",
+      "from": 39.25,
+      "to": 33.5,
+      "key": "ABA4004D6A14AA349888CB3024C7A7EF1",
+      "label": "System32/advapi32.dll",
+      "reason": "HOST-26300.9818 / ruling 6: unmodified 7b5485bb and this batch on the same authenticated live image give this exact 400-function-stride figure. The changed image/sample, not batch code, causes the old-record delta. Existing three-point per-image ratchet and all global floors/caps stay unchanged; no historical per-start loss list is claimed."
+    },
+    {
+      "dated": "2026-11-09",
+      "from": 53.5,
+      "to": 49.75,
+      "key": "63A0819749D6EF5C49981E67E30A41CE1",
+      "label": "SysWOW64/kernelbase.dll",
+      "reason": "HOST-26300.9818 / ruling 6: unmodified 7b5485bb and this batch on the same authenticated live image give this exact 400-function-stride figure. The changed image/sample, not batch code, causes the old-record delta. Existing three-point per-image ratchet and all global floors/caps stay unchanged; no historical per-start loss list is claimed."
+    },
+    {
+      "dated": "2026-11-09",
+      "from": 30.0,
+      "to": 24.25,
+      "key": "E0E86C4ACE895C4FC29303B82C1ACEE71",
+      "label": "SysWOW64/kernel32.dll",
+      "reason": "HOST-26300.9818 / ruling 6: unmodified 7b5485bb and this batch on the same authenticated live image give this exact 400-function-stride figure. The changed image/sample, not batch code, causes the old-record delta. Existing three-point per-image ratchet and all global floors/caps stay unchanged; no historical per-start loss list is claimed."
     }
   ],
   "cross_check_caps": {
@@ -5859,32 +5899,31 @@
         "width": "x64"
       },
       {
-        "baseline_reach_percent": 27.0,
         "bucket": "system",
         "columns": {
           "L-scratch +R22": {
             "crt_contract_calls": 0,
             "endings": {
-              "EngineStopped": 0,
-              "EnvironmentRefused": 1,
-              "FastFail": 3,
-              "GuestException": 2,
-              "Returned": 108,
+              "EngineStopped": 2,
+              "EnvironmentRefused": 0,
+              "FastFail": 4,
+              "GuestException": 0,
+              "Returned": 91,
               "ShimRefused": 38,
               "StackOutOfRange": 0,
               "StepLimit": 0,
               "StoppedAtUnboundSlot": 0,
-              "StoppedAtUnmodelledImport": 58,
-              "UnmappedAccess": 190,
+              "StoppedAtUnmodelledImport": 71,
+              "UnmappedAccess": 194,
               "UnsupportedInstruction": 0,
               "WorkLimit": 0
             },
             "frame_errors": 0,
-            "nested_runs": 79,
+            "nested_runs": 92,
             "pop_checks": 0,
             "pop_mismatches": 0,
             "pop_unjudged": 0,
-            "reach_percent": 27.0,
+            "reach_percent": 22.75,
             "refusals": {
               "AbiNotForWidth": 0,
               "Cancelled": 0,
@@ -5894,24 +5933,26 @@
               "LimitAboveCeiling": 0,
               "TooManyArguments": 0
             },
-            "returned": 108,
+            "returned": 91,
             "runs": 400,
-            "saved_checks": 226,
+            "saved_checks": 202,
             "saved_mismatches": 0,
             "saved_unjudged": 0,
             "typed_reasons": {
-              "HeapAlloc:UnknownHeapHandle": 32,
-              "HeapFree:UnknownHeapHandle": 4,
-              "SetEvent:UnknownObjectHandle": 1,
-              "WaitForSingleObjectEx:UnknownObjectHandle": 1
+              "EngineStopped:Hook": 1,
+              "EngineStopped:InvalidArgument": 1,
+              "HeapAlloc:UnknownHeapHandle": 30,
+              "HeapFree:UnknownHeapHandle": 6,
+              "LoadLibraryExA:ModuleNotInProcess": 2
             }
           }
         },
-        "functions": 12502,
-        "key": "CED1F2D36A033376DCF0CA4E23430E161",
+        "functions": 12616,
+        "key": "F4CDE3B963B0A1B415267C4BCD8A989A1",
         "label": "System32/combase.dll",
         "selected": 400,
-        "width": "x64"
+        "width": "x64",
+        "baseline_reach_percent": 22.75
       },
       {
         "baseline_reach_percent": 36.75,
@@ -5968,7 +6009,6 @@
         "width": "x64"
       },
       {
-        "baseline_reach_percent": 50.0,
         "bucket": "system",
         "columns": {
           "L-scratch +R22": {
@@ -5977,14 +6017,14 @@
               "EngineStopped": 0,
               "EnvironmentRefused": 0,
               "FastFail": 4,
-              "GuestException": 3,
-              "Returned": 200,
+              "GuestException": 2,
+              "Returned": 186,
               "ShimRefused": 15,
               "StackOutOfRange": 0,
               "StepLimit": 0,
               "StoppedAtUnboundSlot": 0,
-              "StoppedAtUnmodelledImport": 139,
-              "UnmappedAccess": 39,
+              "StoppedAtUnmodelledImport": 151,
+              "UnmappedAccess": 42,
               "UnsupportedInstruction": 0,
               "WorkLimit": 0
             },
@@ -5993,7 +6033,7 @@
             "pop_checks": 0,
             "pop_mismatches": 0,
             "pop_unjudged": 0,
-            "reach_percent": 50.0,
+            "reach_percent": 46.5,
             "refusals": {
               "AbiNotForWidth": 0,
               "Cancelled": 0,
@@ -6003,56 +6043,55 @@
               "LimitAboveCeiling": 0,
               "TooManyArguments": 0
             },
-            "returned": 200,
+            "returned": 186,
             "runs": 400,
-            "saved_checks": 456,
+            "saved_checks": 485,
             "saved_mismatches": 0,
             "saved_unjudged": 0,
             "typed_reasons": {
               "CloseHandle:UnknownObjectHandle": 2,
-              "HeapFree:NotALiveBlock": 1,
-              "LocalFree:NotALiveBlock": 2,
-              "ReleaseMutex:UnknownObjectHandle": 1,
+              "HeapFree:NotALiveBlock": 2,
+              "LocalFree:NotALiveBlock": 1,
               "WaitForMultipleObjectsEx:UnknownObjectHandle": 1,
-              "WaitForSingleObject:UnknownObjectHandle": 5,
+              "WaitForSingleObject:UnknownObjectHandle": 6,
               "WaitForSingleObjectEx:UnknownObjectHandle": 1,
               "free:NotALiveBlock": 2
             }
           }
         },
-        "functions": 1221,
-        "key": "F6D2ED90ED3161758C48614809532FDD1",
+        "functions": 1237,
+        "key": "28A0742F72791763DF2FDC30899FAA9B1",
         "label": "System32/wintrust.dll",
         "selected": 400,
-        "width": "x64"
+        "width": "x64",
+        "baseline_reach_percent": 46.5
       },
       {
-        "baseline_reach_percent": 39.25,
         "bucket": "system",
         "columns": {
           "L-scratch +R22": {
             "crt_contract_calls": 0,
             "endings": {
-              "EngineStopped": 1,
-              "EnvironmentRefused": 0,
-              "FastFail": 2,
-              "GuestException": 2,
-              "Returned": 157,
-              "ShimRefused": 13,
+              "EngineStopped": 0,
+              "EnvironmentRefused": 1,
+              "FastFail": 4,
+              "GuestException": 4,
+              "Returned": 134,
+              "ShimRefused": 15,
               "StackOutOfRange": 0,
               "StepLimit": 0,
               "StoppedAtUnboundSlot": 0,
-              "StoppedAtUnmodelledImport": 192,
-              "UnmappedAccess": 33,
+              "StoppedAtUnmodelledImport": 214,
+              "UnmappedAccess": 28,
               "UnsupportedInstruction": 0,
               "WorkLimit": 0
             },
             "frame_errors": 0,
-            "nested_runs": 1,
+            "nested_runs": 2,
             "pop_checks": 0,
             "pop_mismatches": 0,
             "pop_unjudged": 0,
-            "reach_percent": 39.25,
+            "reach_percent": 33.5,
             "refusals": {
               "AbiNotForWidth": 0,
               "Cancelled": 0,
@@ -6062,28 +6101,28 @@
               "LimitAboveCeiling": 0,
               "TooManyArguments": 0
             },
-            "returned": 157,
+            "returned": 134,
             "runs": 400,
-            "saved_checks": 456,
+            "saved_checks": 417,
             "saved_mismatches": 0,
             "saved_unjudged": 0,
             "typed_reasons": {
-              "CloseHandle:UnknownObjectHandle": 1,
+              "CloseHandle:UnknownObjectHandle": 2,
               "DuplicateHandle:ForeignProcess": 1,
-              "EngineStopped:InvalidArgument": 1,
-              "LoadLibraryExW:ModuleNotInProcess": 6,
-              "LocalFree:NotALiveBlock": 2,
+              "LoadLibraryExW:ModuleNotInProcess": 5,
+              "LoadLibraryW:ModuleNotInProcess": 1,
+              "LocalFree:NotALiveBlock": 4,
               "ReleaseMutex:UnknownObjectHandle": 1,
-              "SetEvent:UnknownObjectHandle": 1,
               "WaitForSingleObject:UnknownObjectHandle": 1
             }
           }
         },
-        "functions": 1285,
-        "key": "DB8A497EF0D3B74568168547146EEF4E1",
+        "functions": 1289,
+        "key": "ABA4004D6A14AA349888CB3024C7A7EF1",
         "label": "System32/advapi32.dll",
         "selected": 400,
-        "width": "x64"
+        "width": "x64",
+        "baseline_reach_percent": 33.5
       },
       {
         "baseline_reach_percent": 32.0,
@@ -6196,32 +6235,31 @@
         "width": "x86"
       },
       {
-        "baseline_reach_percent": 53.5,
         "bucket": "system",
         "columns": {
           "L-scratch +R22": {
             "crt_contract_calls": 22,
             "endings": {
-              "EngineStopped": 1,
+              "EngineStopped": 0,
               "EnvironmentRefused": 7,
-              "FastFail": 4,
+              "FastFail": 6,
               "GuestException": 1,
-              "Returned": 214,
-              "ShimRefused": 12,
+              "Returned": 199,
+              "ShimRefused": 10,
               "StackOutOfRange": 0,
-              "StepLimit": 0,
+              "StepLimit": 4,
               "StoppedAtUnboundSlot": 0,
-              "StoppedAtUnmodelledImport": 122,
-              "UnmappedAccess": 39,
+              "StoppedAtUnmodelledImport": 128,
+              "UnmappedAccess": 45,
               "UnsupportedInstruction": 0,
               "WorkLimit": 0
             },
             "frame_errors": 0,
-            "nested_runs": 2,
-            "pop_checks": 212,
+            "nested_runs": 0,
+            "pop_checks": 192,
             "pop_mismatches": 0,
-            "pop_unjudged": 2,
-            "reach_percent": 53.5,
+            "pop_unjudged": 7,
+            "reach_percent": 49.75,
             "refusals": {
               "AbiNotForWidth": 0,
               "Cancelled": 0,
@@ -6231,83 +6269,83 @@
               "LimitAboveCeiling": 0,
               "TooManyArguments": 0
             },
-            "returned": 214,
+            "returned": 199,
+            "runs": 400,
+            "saved_checks": 0,
+            "saved_mismatches": 0,
+            "saved_unjudged": 0,
+            "typed_reasons": {
+              "NtClose:UnknownObjectHandle": 1,
+              "RtlAllocateHeap:UnknownHeapHandle": 5,
+              "RtlFreeHeap:NotALiveBlock": 3,
+              "RtlFreeHeap:UnknownHeapHandle": 1
+            }
+          }
+        },
+        "functions": 7061,
+        "key": "63A0819749D6EF5C49981E67E30A41CE1",
+        "label": "SysWOW64/kernelbase.dll",
+        "selected": 400,
+        "width": "x86",
+        "baseline_reach_percent": 49.75
+      },
+      {
+        "bucket": "system",
+        "columns": {
+          "L-scratch +R22": {
+            "crt_contract_calls": 1,
+            "endings": {
+              "EngineStopped": 1,
+              "EnvironmentRefused": 5,
+              "FastFail": 0,
+              "GuestException": 2,
+              "Returned": 97,
+              "ShimRefused": 8,
+              "StackOutOfRange": 0,
+              "StepLimit": 0,
+              "StoppedAtUnboundSlot": 0,
+              "StoppedAtUnmodelledImport": 266,
+              "UnmappedAccess": 21,
+              "UnsupportedInstruction": 0,
+              "WorkLimit": 0
+            },
+            "frame_errors": 0,
+            "nested_runs": 2,
+            "pop_checks": 86,
+            "pop_mismatches": 0,
+            "pop_unjudged": 11,
+            "reach_percent": 24.25,
+            "refusals": {
+              "AbiNotForWidth": 0,
+              "Cancelled": 0,
+              "EntryNotExecutable": 0,
+              "EnvironmentNotReady": 0,
+              "FrameSetup": 0,
+              "LimitAboveCeiling": 0,
+              "TooManyArguments": 0
+            },
+            "returned": 97,
             "runs": 400,
             "saved_checks": 0,
             "saved_mismatches": 0,
             "saved_unjudged": 0,
             "typed_reasons": {
               "EngineStopped:Hook": 1,
-              "NtClose:UnknownObjectHandle": 1,
-              "RtlAllocateHeap:UnknownHeapHandle": 2,
-              "RtlFreeHeap:NotALiveBlock": 7,
-              "RtlFreeHeap:UnknownHeapHandle": 2
-            }
-          }
-        },
-        "functions": 6911,
-        "key": "F1C66E9E97248D7B790D3C19ECB0C1CE1",
-        "label": "SysWOW64/kernelbase.dll",
-        "selected": 400,
-        "width": "x86"
-      },
-      {
-        "baseline_reach_percent": 30.0,
-        "bucket": "system",
-        "columns": {
-          "L-scratch +R22": {
-            "crt_contract_calls": 0,
-            "endings": {
-              "EngineStopped": 3,
-              "EnvironmentRefused": 6,
-              "FastFail": 0,
-              "GuestException": 0,
-              "Returned": 120,
-              "ShimRefused": 7,
-              "StackOutOfRange": 0,
-              "StepLimit": 1,
-              "StoppedAtUnboundSlot": 0,
-              "StoppedAtUnmodelledImport": 242,
-              "UnmappedAccess": 21,
-              "UnsupportedInstruction": 0,
-              "WorkLimit": 0
-            },
-            "frame_errors": 0,
-            "nested_runs": 1,
-            "pop_checks": 109,
-            "pop_mismatches": 0,
-            "pop_unjudged": 11,
-            "reach_percent": 30.0,
-            "refusals": {
-              "AbiNotForWidth": 0,
-              "Cancelled": 0,
-              "EntryNotExecutable": 0,
-              "EnvironmentNotReady": 0,
-              "FrameSetup": 0,
-              "LimitAboveCeiling": 0,
-              "TooManyArguments": 0
-            },
-            "returned": 120,
-            "runs": 400,
-            "saved_checks": 0,
-            "saved_mismatches": 0,
-            "saved_unjudged": 0,
-            "typed_reasons": {
-              "EngineStopped:Hook": 3,
-              "FindResourceExW:ModuleNotInProcess": 1,
+              "GetHandleInformation:UnknownObjectHandle": 1,
+              "GlobalSize:NotALiveBlock": 1,
               "LoadLibraryExW:ModuleNotInProcess": 2,
-              "LocalFree:NotALiveBlock": 1,
-              "NtClose:UnknownObjectHandle": 1,
-              "SetHandleInformation:UnknownObjectHandle": 1,
+              "LoadLibraryW:ModuleNotInProcess": 2,
+              "RtlFreeHeap:NotALiveBlock": 1,
               "WaitForSingleObject:UnknownObjectHandle": 1
             }
           }
         },
-        "functions": 2612,
-        "key": "5CEA188621692D0AB69870A5C31168CF1",
+        "functions": 2666,
+        "key": "E0E86C4ACE895C4FC29303B82C1ACEE71",
         "label": "SysWOW64/kernel32.dll",
         "selected": 400,
-        "width": "x86"
+        "width": "x86",
+        "baseline_reach_percent": 24.25
       },
       {
         "baseline_reach_percent": 38.25,

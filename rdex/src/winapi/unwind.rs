@@ -208,7 +208,7 @@ use crate::pe_exception::{
     mapped_exception_directory, read_mapped_table,
 };
 use crate::syscall::{CallAbi, GuestEngine};
-use crate::unwind::{HandlerType, Unwound, virtual_unwind};
+use crate::unwind::{HandlerType, Traced, virtual_unwind_traced};
 
 use super::context::{self, GuestContext};
 use super::exceptions::{
@@ -565,7 +565,7 @@ pub fn rtl_virtual_unwind(call: &mut ApiCall<'_>) -> Result<u64> {
     }
 
     let context = context::read(&call.engine_ref().memory, context_record)?;
-    let unwound = virtual_unwind(
+    let traced = virtual_unwind_traced(
         &call.engine_ref().memory,
         image_base,
         control_pc,
@@ -578,6 +578,7 @@ pub fn rtl_virtual_unwind(call: &mut ApiCall<'_>) -> Result<u64> {
             "unwinding ControlPc {control_pc:#x} through the RUNTIME_FUNCTION at {function_entry:#x} ({entry:?}): {error:#}"
         ))
     })?;
+    let unwound = &traced.unwound;
 
     let memory = &mut call.engine().memory;
     context::write_registers(memory, context_record, &unwound.context)?;
@@ -588,7 +589,7 @@ pub fn rtl_virtual_unwind(call: &mut ApiCall<'_>) -> Result<u64> {
         memory.write_u64(handler_data_out, language_data)?;
     }
     if context_pointers != 0 {
-        write_context_pointers(memory, context_pointers, &unwound)?;
+        write_context_pointers(memory, context_pointers, &traced)?;
     }
     Ok(unwound.handler.unwrap_or(0))
 }
@@ -596,11 +597,14 @@ pub fn rtl_virtual_unwind(call: &mut ApiCall<'_>) -> Result<u64> {
 /// Fill the `KNONVOLATILE_CONTEXT_POINTERS` at `address` for the registers
 /// the unwind restored — `FloatingContext[16]` first, then
 /// `IntegerContext[16]` — and leave the other slots as they are, which is
-/// what the host does (measured; see [`crate::unwind::ContextPointers`]).
+/// what the host does (measured; see [`crate::unwind::ContextPointers`]). A
+/// `UWOP_SAVE_NONVOL_FAR` writes no slot here as there, though
+/// [`Unwound::restored_from`](crate::unwind::Unwound::restored_from) names one:
+/// the guest is the host's, the analyst gets the slot.
 fn write_context_pointers(
     memory: &mut dyn MemoryTrait,
     address: u64,
-    unwound: &Unwound,
+    traced: &Traced,
 ) -> Result<()> {
     let slot = |offset: u64| -> Result<u64> {
         address.checked_add(offset).ok_or_else(|| {
@@ -609,12 +613,12 @@ fn write_context_pointers(
             ))
         })
     };
-    for (index, restored) in unwound.restored_from.xmm.iter().enumerate() {
+    for (index, restored) in traced.unwound.restored_from.xmm.iter().enumerate() {
         if let Some(from) = restored {
             memory.write_u64(slot(index as u64 * 8)?, *from)?;
         }
     }
-    for (index, restored) in unwound.restored_from.integer.iter().enumerate() {
+    for (index, restored) in traced.host_integer.iter().enumerate() {
         if let Some(from) = restored {
             memory.write_u64(slot(CONTEXT_POINTERS_INTEGER + index as u64 * 8)?, *from)?;
         }

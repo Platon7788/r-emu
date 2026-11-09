@@ -761,6 +761,7 @@ pub(crate) fn build(
             regions: None,
             declared_peb: (None, None),
             key_v2,
+            key_layout: Vec::new(),
         },
         passport,
         legacy,

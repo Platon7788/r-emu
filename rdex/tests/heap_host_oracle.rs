@@ -585,10 +585,9 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path, writer
             );
         }
     }
-    // A WOW64 dump written by a 32-bit writer carries no 64-bit heap list:
-    // its 64-bit heaps come from PEB64.ProcessHeap and from the scan of
-    // region starts (measured: one of each on this host). Written by a
-    // 64-bit writer, it carries both lists.
+    // A 32-bit writer does not list the 64-bit ntdll identity. Its PEB64
+    // process heap must therefore be refused, never scanned using the x86
+    // ntdll's unrelated layout. A native64 writer supplies both identities.
     if width == HeapWidth::Bits32 {
         let of64 = |d: Discovery| {
             heaps
@@ -603,7 +602,27 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path, writer
             of64(Discovery::ProcessHeap),
         );
         let expected = match writer {
-            Writer::Same => scanned > 0 && from_peb == 1 && listed64 == 0,
+            Writer::Same => {
+                scanned == 0
+                    && from_peb == 1
+                    && listed64 == 0
+                    && heaps
+                        .heaps
+                        .iter()
+                        .filter(|h| h.width == HeapWidth::Bits64)
+                        .all(|h| h.blocks.is_empty() && h.layout.is_none())
+                    && heaps.refusals.iter().any(|(w, r)| {
+                        *w == HeapWidth::Bits64
+                            && matches!(
+                                r.reason,
+                                rdex::dump_heap::HeapRefusalReason::UnknownLayout {
+                                    ntdll_timestamp: None,
+                                    ntdll_size_of_image: None,
+                                    ..
+                                }
+                            )
+                    })
+            }
             Writer::Native64 => listed64 > 0 && from_peb == 0,
         };
         if !expected {
@@ -787,7 +806,12 @@ fn the_heap_layout_tables_are_this_hosts_ntdll_pdbs() {
             }
         }
         let mut checked = 0;
-        for (structure, field, offset) in rdex::dump_heap::layout_fields(width) {
+        let pe = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+        let stamp = u32::from_le_bytes(bytes[pe + 8..pe + 12].try_into().unwrap());
+        let size = u32::from_le_bytes(bytes[pe + 24 + 56..pe + 24 + 60].try_into().unwrap());
+        let fields = rdex::dump_heap::layout_fields_for_ntdll(width, stamp, size)
+            .expect("this host ntdll identity has a measured layout");
+        for (structure, field, offset) in fields {
             let index = *full
                 .get(structure)
                 .unwrap_or_else(|| panic!("{path}: the PDB has no {structure}"));

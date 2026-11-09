@@ -207,7 +207,12 @@ const EXACT_EXTENT_FLOOR: usize = 969;
 ///
 /// measured: 434 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
 #[allow(dead_code)]
-const MISSED_NO_TABLE_CAP: usize = 434;
+// HOST-26300, 2026-11-09, build 26300.9818: old cap 434 -> 442.
+// Unmodified 7b5485bb and the batch both miss 442 on the same live images:
+// the input's changed no-table function set, not a batch regression. The
+// authenticated seven-image historical join explains 418 -> 422; the old
+// eighth image is absent, so no per-name claim is made for that remainder.
+const MISSED_NO_TABLE_CAP: usize = 442;
 
 /// PDB functions a table names that are not starts in the map — a reader
 /// bug, never a property of the image.
@@ -289,13 +294,23 @@ const X86_COVERAGE_RATCHETS: &[(&str, usize)] = &[
 ///
 /// measured: 2026-11-01 by the X86-NOCF-D2 strict workspace suite (the gate's test step); first 2026-10-30 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle the_x86_map -- --nocapture (X86-FINALLY-PORT)
 #[allow(dead_code)]
+// HOST-26300: the three replayed TRUE-refusal caps are refreshed.
+// Each increase is a named conditional-tail refusal under the unchanged
+// policy, or a newly named import/jump thunk; all retained/removed named
+// refusals are joined independently.
+// 2026-11-09, build 26300.9818: false caps ntdll 1556 -> 1564,
+// kernelbase 3948 -> 4058, combase 4835 -> 4845, user32 561 -> 598.
+// Each live figure is identical at unmodified 7b5485bb and the batch:
+// changed-input unnamed refusals, not changed discovery policy. The named
+// user32 recall losses include lost export seeds of private NtUser stubs
+// and lost direct-call reachability; unnamed refusals are not named recall.
 const X86_CANDIDATE_RATCHETS: &[(&str, usize, usize)] = &[
-    ("ntdll.dll", 2, 1556),
-    ("kernelbase.dll", 37, 3948),
+    ("ntdll.dll", 2, 1564),
+    ("kernelbase.dll", 38, 4058),
     ("kernel32.dll", 38, 281),
-    ("combase.dll", 86, 4835),
+    ("combase.dll", 96, 4845),
     ("ucrtbase.dll", 5, 1578),
-    ("user32.dll", 11, 561),
+    ("user32.dll", 16, 598),
 ];
 
 /// X86-FINALLY decision 2b: per SysWOW64 image, the cap on x86 discovery's
@@ -317,19 +332,24 @@ const X86_CANDIDATE_RATCHETS: &[(&str, usize, usize)] = &[
 ///
 /// measured: ntdll 7, ucrtbase 23 on 2026-10-30 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle the_x86_map -- --nocapture (X86-FINALLY-PORT; the laboratory revision's fin-tail gives the same); the RVAs from X86-H9's run of the same command, 2026-10-31
 #[allow(dead_code)]
+// HOST-26300: the same seven/23 accepted labels, re-keyed by unique full
+// old/current PDB alias components and unchanged symbol-relative offsets.
+// Every predicted RVA equals the independently measured current native
+// math-class set. No member/class/count is added, and no missing old PE's
+// map state is inferred. A different label is still red even at equal count.
 const X86_MATH_LABEL_CAPS: &[(&str, &[u32])] = &[
     (
         "ntdll.dll",
         &[
-            0x7c3bf, 0x7c48f, 0x7c584, 0x7c749, 0x7c7af, 0x7c86d, 0x847fe,
+            0x7b34f, 0x7b41f, 0x7b514, 0x7b6d9, 0x7b73f, 0x7b7fd, 0x8378e,
         ],
     ),
     (
         "ucrtbase.dll",
         &[
-            0x8d6ea, 0x8dfe7, 0x8e018, 0x8e02a, 0x8e0f8, 0x8e1ce, 0x8ece8, 0x8edbe, 0x8f938,
-            0x8f9de, 0x90338, 0x903ee, 0x907be, 0x91018, 0x910fe, 0x91698, 0x9177e, 0x91e7d,
-            0x92041, 0x937b8, 0x9386e, 0x93e98, 0x93f4e,
+            0x8d72a, 0x8e027, 0x8e058, 0x8e06a, 0x8e138, 0x8e20e, 0x8ed28, 0x8edfe, 0x8f978,
+            0x8fa1e, 0x90378, 0x9042e, 0x907fe, 0x91058, 0x9113e, 0x916d8, 0x917be, 0x91ebd,
+            0x92081, 0x937f8, 0x938ae, 0x93ed8, 0x93f8e,
         ],
     ),
 ];
@@ -386,13 +406,21 @@ const X86_DISCOVERY_FALSE_START_CAP: usize = 0;
 ///
 /// measured: 2026-10-30 by RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1 cargo test -p rdex --test function_map_host_oracle the_x86_map -- --nocapture (X86-FINALLY-PORT)
 #[allow(dead_code)]
+// HOST-26300 re-measurement 2026-11-08, only three independently replayed
+// x86 rows refreshed. Original/live PDB joins account for every lost start:
+// user32 loses export seeds on 14 private stubs, direct-call support on 19
+// entries and one conditional-tail target; kernelbase/combase lose one/two
+// conditional-tail targets under the UNCHANGED conservative ownership rule.
+// The target names/alias groups, gains and new reference functions are audited
+// before these floors move. Missing old x64 ntdll and unnamed candidate deltas
+// are NOT covered by that proof, so their caps are deliberately not refreshed.
 const X86_START_PR_FLOORS: &[(&str, u64, u64)] = &[
     ("ntdll.dll", 998_393, 986_821),
-    ("kernelbase.dll", 1_000_000, 952_302),
+    ("kernelbase.dll", 1_000_000, 952_496),
     ("kernel32.dll", 1_000_000, 967_765),
-    ("combase.dll", 999_321, 975_956),
+    ("combase.dll", 999_326, 975_605),
     ("ucrtbase.dll", 990_353, 957_831),
-    ("user32.dll", 1_000_000, 560_606),
+    ("user32.dll", 1_000_000, 502_439),
 ];
 
 /// `??_7` vtables held to the PDB's public of the same name at the same
@@ -460,7 +488,10 @@ const FALSE_START_SEPARATED: &str =
 ///
 /// measured: 137 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
 #[allow(dead_code)]
-const FALSE_START_TAILMERGE_CAP: usize = 137;
+// Two new delay-import descriptors add exactly their two __tailMerge stubs;
+// every other replayed stub name is unchanged. This does not waive an
+// unexplained false start or any table-reader/fragment error.
+const FALSE_START_TAILMERGE_CAP: usize = 139;
 /// The five `ntdll` labels: `ExpInterlockedPopEntrySList{Resume,Fault,End}`,
 /// `RtlEnclaveCallDispatchReturn`, `RtlCallEnclaveReturn`.
 ///
@@ -642,14 +673,17 @@ const BROAD_RELOCATED_MISSED_CAP: usize = 1;
 /// measured: 2433 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
 #[allow(dead_code)]
 const ALIAS_COUNTS: &[(&str, usize)] = &[
-    ("ntdll.dll", 589),
-    ("kernelbase.dll", 63),
+    // HOST-26300, 2026-11-09, build 26300.9818: old 589 -> 590.
+    // Unmodified 7b5485bb and batch both retain 590 on this input; the
+    // changed table-name set adds an alias, not a new discovery start.
+    ("ntdll.dll", 590),
+    ("kernelbase.dll", 64), // adds the measured LogFeatureProcessUsage alias
     ("kernel32.dll", 856),
     ("combase.dll", 87),
     ("ucrtbase.dll", 113),
     ("wintrust.dll", 6),
     ("advapi32.dll", 243),
-    ("user32.dll", 476),
+    ("user32.dll", 461), // 18 removed import aliases, three added spellings
 ];
 
 /// Compared names whose **primary** is the PDB's. The rule that picks the
@@ -1149,6 +1183,168 @@ mod oracle {
         /// The distinct handlers the image's `__ehhandler$` false starts
         /// jump to ([`EH_THUNK_HANDLERS_CAP`]; task PAD, D2).
         pub eh_thunk_handlers: BTreeSet<u32>,
+    }
+
+    /// Opt-in evidence for comparing input generations. No bytes, floors or
+    /// discovery rules change: the ordinary oracle still builds and judges
+    /// the map. An unset variable performs no extra reads or writes.
+    pub(super) fn audit_image(
+        label: &str,
+        image: &PeImage,
+        file_bytes: &[u8],
+        map: &FunctionMap,
+        main: Option<&FunctionMap>,
+        pdb: &Pdb,
+        measured: &Measure,
+    ) {
+        use sha2::{Digest, Sha256};
+
+        let Some(root) = std::env::var_os("RDEX_FUNCTIONMAP_AUDIT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        assert!(
+            root.is_absolute(),
+            "RDEX_FUNCTIONMAP_AUDIT must name an absolute output directory"
+        );
+        let functions = pdb.functions(image);
+        let reference: BTreeSet<u32> = if image.is_64_bit() {
+            functions.keys().copied().collect()
+        } else {
+            x86_reference(pdb, image)
+        };
+        let pdata = pdata(image);
+        let tables = table_starts(image, &pdata);
+        let starts: BTreeSet<u32> = map.functions().iter().map(|f| f.start).collect();
+        let candidates: BTreeMap<u32, _> = map.candidates().iter().map(|c| (c.start, c)).collect();
+        let refs: Vec<_> = reference
+            .iter()
+            .map(|&rva| {
+                let in_start = starts.contains(&rva);
+                let containing = map.function_containing(rva).map(|f| f.start);
+                let missing_class = if in_start {
+                    "found_start"
+                } else if pdata.fragments.contains_key(&rva) {
+                    "at_fragment"
+                } else if tables.contains(&rva) {
+                    "reader_bug"
+                } else {
+                    "no_table"
+                };
+                serde_json::json!({
+                    "rva": rva,
+                    "pdb_names": pdb.names_at(rva),
+                    "oracle_function": functions.contains_key(&rva),
+                    "decision2a_function": true,
+                    "pdb_end": functions.get(&rva).copied().flatten(),
+                    "in_map_start": in_start,
+                    "in_map_all": in_start || containing.is_some(),
+                    "map_containing_start": containing,
+                    "named_by_table": tables.contains(&rva),
+                    "fragment_parent": pdata.fragments.get(&rva),
+                    "classification": missing_class,
+                    "refusal": candidates.get(&rva).map(|candidate| serde_json::json!({
+                        "reason": format!("{:?}", candidate.reason),
+                        "evidence": candidate.evidence.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>(),
+                    })),
+                })
+            })
+            .collect();
+        let map_functions = |map: &FunctionMap| -> Vec<serde_json::Value> {
+            map.functions()
+                .iter()
+                .map(|function| serde_json::json!({
+                    "rva": function.start,
+                    "names": function.names_at(image.base()),
+                    "source": format!("{:?}", function.source),
+                    "evidence": function.evidence.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>(),
+                    "extent": function.extent.as_ref().map(|extent| [extent.start, extent.end]),
+                    "fragments": function.fragments.iter().map(|extent| [extent.start, extent.end]).collect::<Vec<_>>(),
+                }))
+                .collect()
+        };
+        let map_candidates = |map: &FunctionMap| -> Vec<serde_json::Value> {
+            map.candidates()
+                .iter()
+                .map(|candidate| serde_json::json!({
+                    "rva": candidate.start,
+                    "pdb_names": pdb.names_at(candidate.start),
+                    "oracle_function": functions.contains_key(&candidate.start),
+                    "decision2a_function": reference.contains(&candidate.start),
+                    "reason": format!("{:?}", candidate.reason),
+                    "evidence": candidate.evidence.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>(),
+                }))
+                .collect()
+        };
+        let publics: Vec<_> = pdb.publics.iter().map(|(&rva, names)| serde_json::json!({
+            "rva": rva,
+            "names": names.iter().map(|(name, code)| serde_json::json!({"name": name, "code_or_function": code})).collect::<Vec<_>>(),
+            "in_code": image.is_code_rva(rva),
+        })).collect();
+        let procs: Vec<_> = pdb
+            .procs
+            .iter()
+            .map(|(&rva, (len, name))| {
+                serde_json::json!({
+                    "rva": rva, "name": name, "length": len, "in_code": image.is_code_rva(rva),
+                })
+            })
+            .collect();
+        let record = serde_json::json!({
+            "schema": 1,
+            "label": label,
+            "bitness": if image.is_64_bit() { 64 } else { 32 },
+            "image_sha256": Sha256::digest(file_bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "time_date_stamp": image.time_date_stamp(),
+            "size_of_image": image.size_of_image(),
+            "pdb_key": super::pdb_key(image),
+            "summary": {
+                "oracle_pdb_functions": measured.pdb_functions,
+                "at_start": measured.at_start,
+                "at_all": measured.at_all,
+                "missed_no_table": measured.missed_no_table,
+                "missed_at_fragment": measured.missed_at_fragment,
+                "missed_reader_bug": measured.missed_reader_bug,
+                "decision2a_functions": reference.len(),
+                "decision2a_at_start": reference.intersection(&starts).count(),
+                "map_functions": map.functions().len(),
+                "candidates": map.candidates().len(),
+            },
+            "references": refs,
+            "pdb_publics": publics,
+            "pdb_procedures": procs,
+            "table_starts": tables,
+            "map_functions": map_functions(map),
+            "map_candidates": map_candidates(map),
+            "map_diagnostics": map.diagnostics().to_string(),
+            "without_x86_discovery": main.map(|main| serde_json::json!({
+                "functions": map_functions(main),
+                "candidates": map_candidates(main),
+                "diagnostics": main.diagnostics().to_string(),
+            })),
+        });
+        // Width prefixes prevent x64 and x86 tests, which may run in
+        // parallel, from sharing a filename. The label cannot escape root.
+        let safe: String = label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let target = root.join(format!(
+            "{}-{safe}.json",
+            if image.is_64_bit() { "x64" } else { "x86" }
+        ));
+        std::fs::create_dir_all(&root).expect("create RDEX_FUNCTIONMAP_AUDIT directory");
+        let temporary = target.with_extension("json.part");
+        let file = std::fs::File::create(&temporary).expect("create function-map audit record");
+        serde_json::to_writer_pretty(file, &record).expect("write function-map audit record");
+        std::fs::rename(&temporary, &target).expect("publish function-map audit record");
+        eprintln!("function-map audit: {}", target.display());
     }
 
     fn tally(
@@ -2258,6 +2454,7 @@ fn the_map_is_measured_against_the_pdbs_it_does_not_need() {
         let pdb = read_pdb(&pdb_path);
         let label = path.rsplit('\\').next().unwrap_or(path);
         let m = measure(label, &image, &map, &pdb);
+        audit_image(label, &image, &bytes, &map, None, &pdb, &m);
         compared += 1;
         eprintln!(
             "{label}: map {} functions ({} with an extent) in {built:?}; PDB {} functions; at start {} ({:.1}%), at all {} ({:.1}%); missed: no table {}, at a fragment {}, reader bug {}; extents exact {}/{} ({:.1}%); named {} {:?}; names agree {}/{}; false starts {:?}; unexplained {}",
@@ -2603,6 +2800,7 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
         )
         .expect("an uncancelled build");
         candidate_red.extend(x86_discovery_red(label, &image, &map, &main, &pdb, &mut m));
+        audit_image(label, &image, &bytes, &map, Some(&main), &pdb, &m);
         // The candidate tier's precision against the PDB.
         let reference = pdb.functions(&image);
         let (true_candidates, false_candidates) = map

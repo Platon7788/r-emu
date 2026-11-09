@@ -224,6 +224,7 @@ pub(crate) struct KeyInputs {
     pub(crate) folder: PathBuf,
     pub(crate) v1: LegacySource,
     pub(crate) v2: Vec<KeyFile>,
+    pub(crate) layout: Vec<crate::piece_memory::Piece>,
 }
 
 impl std::fmt::Debug for KeyInputs {

@@ -296,6 +296,9 @@ struct R9Events {
     /// This walk's charged capacities of `targets` and `violations`.
     room: [usize; 2],
 }
+/// The starts the trace keeps of each kind of cut, long walks and cut jump
+/// tables: the count beside them is exact past this.
+const TRACED_CUT_STARTS: usize = 64;
 /// Entries the reused R9 lists keep between walks (X86-NOCF-PERF): 4 KiB
 /// of targets and 6 KiB of violations; a longer walk's excess is freed when
 /// it finishes.
@@ -931,12 +934,17 @@ fn grown(len: usize, capacity: usize) -> usize {
 }
 
 /// Independent limits for repeated instruction work and relation-entry visits.
-/// Values are calibrated from the complete development maximum, then multiplied
-/// by four, and follow the image's work basis (`Work::for_budget` over
-/// `limits::x86_work_basis`: the decode budget, or the same formula over the
-/// code the decode-cache allowance admits for the executable bytes the image
-/// backs, when that is smaller). No shared decode charge is changed by
+/// Values are calibrated from the measured maxima (the development rows,
+/// times four; the dump corpus, times two since task X86-DUMP-BOUNDS) and
+/// follow the image (`Work::for_basis`, `limits::x86_work_limit`: the
+/// smallest of a constant, a share of the decode budget and a share of the
+/// same formula over the code the decode-cache allowance admits for the
+/// executable bytes the image backs). No shared decode charge is changed by
 /// either guard.
+#[cfg(test)]
+#[cfg(rdex_x86_lab)]
+type RoundSeam = fn(&mut Engine<'_, '_, '_>, Option<&mut Vec<u32>>);
+
 #[cfg_attr(all(rdex_x86_lab, any(test, rdex_x86_validation)), derive(Clone))]
 struct Work {
     instructions: Cell<u64>,
@@ -988,9 +996,13 @@ struct Work {
     held_live: Cell<bool>,
     held_limit: u64,
     held_cut: Cell<bool>,
+    /// The call's cancel, once a build watches it (`watch`).
+    stopped: std::cell::OnceCell<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The first invariant check that failed (review M3): a local cut in a
     /// release build, never a panic of the host.
     invariant: Cell<Option<&'static str>>,
+    /// The caller's work scale ([`scaled`](Self::scaled)), one by default.
+    scale: u64,
     /// Preserve the frozen S2 accounting fixtures while sources are ported.
     #[cfg(test)]
     #[cfg(rdex_x86_lab)]
@@ -1003,6 +1015,12 @@ struct Work {
     #[cfg(test)]
     #[cfg(rdex_x86_lab)]
     cut_after_source_phase1: Option<usize>,
+    /// Test-only: called with the round queue before the first round and
+    /// with `None` after the last, so a hand-made state goes through the
+    /// real round loop and its way out is read.
+    #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
+    round_seam: Option<RoundSeam>,
     #[cfg(test)]
     #[cfg(rdex_x86_lab)]
     s3_shadow_rounds: Cell<usize>,
@@ -1039,7 +1057,9 @@ impl Work {
             held_live: Cell::new(true),
             held_limit: crate::limits::MAX_X86_RETAINED_BYTES,
             held_cut: Cell::new(false),
+            stopped: std::cell::OnceCell::new(),
             invariant: Cell::new(None),
+            scale: 1,
             #[cfg(test)]
             #[cfg(rdex_x86_lab)]
             s2_sources: false,
@@ -1053,18 +1073,31 @@ impl Work {
             cut_after_source_phase1: None,
             #[cfg(test)]
             #[cfg(rdex_x86_lab)]
+            round_seam: None,
+            #[cfg(test)]
+            #[cfg(rdex_x86_lab)]
             s3_shadow_rounds: Cell::new(0),
         }
     }
     /// Set what `kind` holds to `bytes` (C1 part 2), unless that would grow
     /// the counted sum past the ceiling: then a local cut, named in PE0370,
     /// and the old value stays, for the caller does not grow. A release is
-    /// always taken.
+    /// always taken, until the call is cancelled: then nothing is, and every
+    /// answer is no (`watch`). A cancelled build has no use for room, and
+    /// what it let go of may still be queued for the reaper, so the count
+    /// stands as it was and no caller has a cancel to pass on.
     ///
     /// Constant time, touching only `kind` (C1b part 1): while the counts
     /// still are the peak's (`held_live`), the peak's breakdown is read
     /// from them; it is copied only when a release first leaves that state.
     fn hold(&self, kind: Held, bytes: u64) -> bool {
+        if self
+            .stopped
+            .get()
+            .is_some_and(|stopped| stopped.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return false;
+        }
         let slot = &self.held[kind as usize];
         let now = slot.get();
         if bytes == now {
@@ -1094,6 +1127,13 @@ impl Work {
         }
         true
     }
+    /// Stop the counts at `checkpoint`'s cancel ([`hold`](Self::hold)). A
+    /// call with no probe has none to stop at.
+    fn watch(&self, checkpoint: &Checkpoint<'_>) {
+        if checkpoint.has_probe() {
+            let _ = self.stopped.set(checkpoint.stop_signal());
+        }
+    }
     /// A buffer of `kind` grows (C1b part 2): while it is copied, its old
     /// block and the new one are both held, `during`; then `after`. The
     /// ceiling and the peak see `during`; a refusal leaves the old value.
@@ -1113,20 +1153,20 @@ impl Work {
         at.each_ref().map(Cell::get)
     }
     /// The production limits for `image`, whose decode budget is
-    /// `byte_limit`: [`for_budget`](Self::for_budget) over the work basis,
-    /// and the decode-cache allowance, both over the executable bytes the
-    /// image backs. Task X86-BOUNDS-M2 (adversarial review C, Medium 2):
-    /// the work bounds follow `limits::x86_work_basis`, the smaller of the
-    /// decode budget and the same formula over the code the allowance can
-    /// admit for the backed bytes, so a file that declares far more code
-    /// than it holds gets the work bounds of what it holds (`25X +
-    /// 1,966,080` instruction visits for `X` backed bytes; the whole
-    /// statement is at `x86_work_basis`). The decode budget, shared with
-    /// the laboratory, is unchanged.
+    /// `byte_limit`: [`for_basis`](Self::for_basis) over the budget and the
+    /// executable bytes the image backs, and the decode-cache allowance over
+    /// those bytes. Task X86-BOUNDS-M2 (adversarial review C, Medium 2):
+    /// each work bound also follows `limits::x86_held_basis`, the same
+    /// formula over the code the allowance can admit for the backed bytes,
+    /// so a file that declares far more code than it holds gets the work
+    /// bounds of what it holds (`25X + 1,966,080` instruction visits for `X`
+    /// backed bytes; the whole statement is at `x86_held_basis`). Task
+    /// X86-DUMP-BOUNDS gave each term its own `k` (`limits::x86_work_limit`).
+    /// The decode budget, shared with the laboratory, is unchanged.
     fn for_image(image: &PeImage, byte_limit: u64) -> Self {
         use crate::limits::{
             MAX_X86_UNBACKED_DECODE_ENTRIES, MAX_X86_UNBACKED_DECODE_PAGES,
-            X86_DECODE_ENTRIES_PER_BACKED_BYTE, X86_DECODE_PAGES_PER_BACKED_PAGE, x86_work_basis,
+            X86_DECODE_ENTRIES_PER_BACKED_BYTE, X86_DECODE_PAGES_PER_BACKED_PAGE,
         };
         let backed = Backed::of(image);
         let entries = backed
@@ -1138,53 +1178,86 @@ impl Work {
             .div_ceil(256)
             .saturating_mul(X86_DECODE_PAGES_PER_BACKED_PAGE)
             .saturating_add(MAX_X86_UNBACKED_DECODE_PAGES);
-        let basis = x86_work_basis(byte_limit, backed.bytes);
+        let held = Some(backed.bytes);
         Self {
             cache_entry_limit: usize::try_from(entries).unwrap_or(usize::MAX),
             cache_page_limit: usize::try_from(pages).unwrap_or(usize::MAX),
             backed,
-            ..Self::for_budget(basis)
+            ..Self::for_basis(byte_limit, held)
         }
     }
     /// The limits for an image whose decode budget is `byte_limit` (review
-    /// H1): each constant, or `k * byte_limit` when that is smaller, so the
-    /// work and the storage it retains follow the image, not a fixed
-    /// per-image ceiling. See `limits::x86_relative_limit`.
+    /// H1), over the budget alone: each constant, or `k * byte_limit` when
+    /// that is smaller, so the work and the storage it retains follow the
+    /// image, not a fixed per-image ceiling. See `limits::x86_relative_limit`.
+    #[cfg(test)]
     fn for_budget(byte_limit: u64) -> Self {
+        Self::for_basis(byte_limit, None)
+    }
+    /// Each work limit over the decode budget `byte_limit` and, when given,
+    /// the `backed` executable bytes (`limits::x86_work_limit`): the
+    /// smallest of its constant, its budget term and its held term.
+    fn for_basis(byte_limit: u64, backed: Option<u64>) -> Self {
         use crate::limits::{
             MAX_X86_DISCOVERY_VISITS, MAX_X86_RELATION_ENTRIES, MAX_X86_RELATION_VISITS,
-            X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES, X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES,
-            X86_PROPOSALS_PER_64_BUDGET_BYTES, X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
-            X86_RELATION_VISITS_PER_64_BUDGET_BYTES, x86_relative_limit,
+            X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES, X86_DISCOVERY_VISITS_PER_64_HELD_BYTES,
+            X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES, X86_DISPATCH_SLOTS_PER_64_HELD_BYTES,
+            X86_PROPOSALS_PER_64_BUDGET_BYTES, X86_PROPOSALS_PER_64_HELD_BYTES,
+            X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES, X86_RELATION_ENTRIES_PER_64_HELD_BYTES,
+            X86_RELATION_VISITS_PER_64_BUDGET_BYTES, X86_RELATION_VISITS_PER_64_HELD_BYTES,
+            x86_relative_limit, x86_work_limit,
+        };
+        let limit = |cap: u64, budget: u64, held: u64| match backed {
+            Some(backed) => x86_work_limit(cap, budget, held, byte_limit, backed),
+            None => x86_relative_limit(cap, budget, byte_limit),
         };
         Self {
-            proposal_limit: x86_relative_limit(
+            proposal_limit: limit(
                 u64::MAX,
                 X86_PROPOSALS_PER_64_BUDGET_BYTES,
-                byte_limit,
+                X86_PROPOSALS_PER_64_HELD_BYTES,
             ),
-            slot_limit: x86_relative_limit(
+            slot_limit: limit(
                 u64::MAX,
                 X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES,
-                byte_limit,
+                X86_DISPATCH_SLOTS_PER_64_HELD_BYTES,
             ),
-            instruction_limit: x86_relative_limit(
+            instruction_limit: limit(
                 MAX_X86_DISCOVERY_VISITS,
                 X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES,
-                byte_limit,
+                X86_DISCOVERY_VISITS_PER_64_HELD_BYTES,
             ),
-            relation_limit: x86_relative_limit(
+            relation_limit: limit(
                 MAX_X86_RELATION_VISITS,
                 X86_RELATION_VISITS_PER_64_BUDGET_BYTES,
-                byte_limit,
+                X86_RELATION_VISITS_PER_64_HELD_BYTES,
             ),
-            entry_limit: x86_relative_limit(
+            entry_limit: limit(
                 MAX_X86_RELATION_ENTRIES,
                 X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
-                byte_limit,
+                X86_RELATION_ENTRIES_PER_64_HELD_BYTES,
             ),
             ..Self::new()
         }
+    }
+    /// These limits at the caller's work scale (`limits::MAX_X86_WORK_SCALE`
+    /// states the set): each work limit times `scale`, and through
+    /// `Graph::scc_scale` the SCC allowance. The retained-bytes ceiling and
+    /// the decode-cache allowance do not move: they bound memory, and a
+    /// scaled run refuses at them by name. A scale of one changes nothing.
+    fn scaled(mut self, scale: u32) -> Self {
+        let scale = u64::from(scale.max(1));
+        for limit in [
+            &mut self.instruction_limit,
+            &mut self.relation_limit,
+            &mut self.entry_limit,
+            &mut self.proposal_limit,
+            &mut self.slot_limit,
+        ] {
+            *limit = limit.saturating_mul(scale);
+        }
+        self.scale = scale;
+        self
     }
     /// Admit one more retained containment row: owner geometry, a chain
     /// row, a span or a conflict, what `MAX_X86_RELATION_ENTRIES` was
@@ -1636,8 +1709,9 @@ impl Sites {
                 }
             }
         }
-        self.outside.sort_unstable();
-        self.outside.dedup();
+        // One row for each relocated site outside the code. A cancel leaves
+        // them partial, and the cancel reaches the caller before they do.
+        levels::sort_dedup_ids_under(&mut self.outside, stride.checkpoint());
         self.count += self.outside.len() as u64;
     }
     fn stretch(&self, site: u32) -> Option<&(u32, u32, usize)> {
@@ -2150,6 +2224,9 @@ struct Engine<'a, 'c, 'p> {
     max_table: usize,
     /// Unique dispatch starts cut by the shared 1024-entry allowance.
     table_cuts: BTreeSet<u32>,
+    /// The first starts of the walks cut at `MAX_FUNCTION_DECODE_BYTES`, for
+    /// the trace.
+    long_walk_starts: Vec<u32>,
     /// Last judgement counts for support, containment and recheck.
     demotions: [usize; 3],
     /// At most four lowest demotion RVAs for PE0374.
@@ -2568,8 +2645,24 @@ impl<'a> Engine<'a, '_, '_> {
             return true;
         }
         let guard = match self.reg_switch(jmp_at) {
-            Ok(Some(guard)) => guard,
-            Ok(None) => return true,
+            Ok((Some(guard), _)) => guard,
+            Ok((None, false)) => return true,
+            Ok((None, true)) => {
+                if let (Some(op), Some(jmp), Some(table)) = (
+                    self.image.image().read_array::<3>(load_at as usize),
+                    self.image.image().read_array::<2>(jmp_at as usize),
+                    pointer(self.image, site),
+                ) && op[0] == 0x8b
+                    && op[1] & 0xc7 == 4
+                    && op[2] >> 6 == 2
+                    && op[2] & 7 == 5
+                    && (op[2] >> 3) & 7 != 4
+                    && (op[1] >> 3) & 7 == jmp[1] & 7
+                {
+                    self.mark_dispatch_run(table, table);
+                }
+                return true;
+            }
             Err(()) => return false,
         };
         for n in 0..guard.bound {
@@ -2579,6 +2672,11 @@ impl<'a> Engine<'a, '_, '_> {
             // In range: `reg_switch` read every one of these slots.
             let slot = guard.table + 4 * n as u32;
             self.publish_slot(slot);
+        }
+        if guard.bound == MAX_X86_JUMP_TABLE_ENTRIES
+            && let Some(from) = guard.table.checked_add(4 * guard.bound as u32)
+        {
+            self.mark_dispatch_run(guard.table, from);
         }
         true
     }
@@ -2609,7 +2707,9 @@ impl<'a> Engine<'a, '_, '_> {
     /// the dispatch-slot bound, the retained-bytes ceiling or the
     /// relation-visit bound refused, or a cancel stopped it: a named local
     /// cut.
-    fn reg_switch(&mut self, jmp_at: u32) -> Result<Option<reg_switch::Guard>, ()> {
+    // The second value distinguishes a guard refusal from a later slot
+    // validation failure, without decoding or scanning the guard again.
+    fn reg_switch(&mut self, jmp_at: u32) -> Result<(Option<reg_switch::Guard>, bool), ()> {
         let Some(guard) = reg_switch::guard(
             self.image,
             &self.reloc,
@@ -2618,14 +2718,14 @@ impl<'a> Engine<'a, '_, '_> {
             &mut self.stride,
         )?
         else {
-            return Ok(None);
+            return Ok((None, true));
         };
         for n in 0..guard.bound {
             if self.stride.tick() || !self.work.relation() {
                 return Err(());
             }
             let Some(slot) = guard.table.checked_add(4 * n as u32) else {
-                return Ok(None);
+                return Ok((None, false));
             };
             let target = match self.tables.get(&slot) {
                 Some(&target) => target,
@@ -2649,10 +2749,10 @@ impl<'a> Engine<'a, '_, '_> {
                 }
             };
             if target.is_none() {
-                return Ok(None);
+                return Ok((None, false));
             }
         }
-        Ok(Some(guard))
+        Ok((Some(guard), false))
     }
     /// One table of [`read_dispatch_tables`](Self::read_dispatch_tables):
     /// false when a bound or a cancel stopped it. Task X86-BOUNDS-M2
@@ -2663,6 +2763,7 @@ impl<'a> Engine<'a, '_, '_> {
     /// relation-visit bound sees. A refused unit is the named local cut
     /// (PE0370), and no round runs after it.
     fn read_table_early(&mut self, table: u32) -> bool {
+        let mut entries = 0;
         for n in 0..MAX_X86_JUMP_TABLE_ENTRIES {
             if self.stride.tick() || !self.work.relation() {
                 return false;
@@ -2694,6 +2795,7 @@ impl<'a> Engine<'a, '_, '_> {
             if target.is_none() {
                 break;
             }
+            entries += 1;
             // As the walk's first read publishes a slot (`dispatch`).
             if !s3p2_probe!("m9c") && self.table_slots.insert(slot) {
                 self.roots_dirty = true;
@@ -2705,6 +2807,11 @@ impl<'a> Engine<'a, '_, '_> {
                     self.data_generation += 1;
                 }
             }
+        }
+        if entries == MAX_X86_JUMP_TABLE_ENTRIES
+            && let Some(from) = table.checked_add(4 * entries as u32)
+        {
+            self.mark_dispatch_run(table, from);
         }
         true
     }
@@ -3021,8 +3128,9 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         // The ordered set's iteration order, without a tree.
-        referenced.sort_unstable();
-        referenced.dedup();
+        if !levels::sort_dedup_ids_under(&mut referenced, self.checkpoint) {
+            return;
+        }
         for table in referenced {
             if self.stride.tick() {
                 return;
@@ -3077,8 +3185,9 @@ impl<'a> Engine<'a, '_, '_> {
         // (clang-cl outlines a filter as a function). The read is not kept
         // in the scope cache, as the laboratory keeps none: that cache's keys
         // are what the anchored route reads as EH4 answers.
-        eh3.sort_unstable();
-        eh3.dedup();
+        if !levels::sort_dedup_ids_under(&mut eh3, self.checkpoint) {
+            return;
+        }
         for table in eh3 {
             if self.stride.tick() {
                 return;
@@ -3376,6 +3485,10 @@ impl<'a> Engine<'a, '_, '_> {
         self.proposals.len() + self.root_proposals.len()
     }
     fn refresh_owned_sources(&mut self, phase: u8) {
+        // A cancel seen before this pass: its lists are as long as the nodes.
+        if self.checkpoint.was_cancelled() {
+            return;
+        }
         let eligible_only = phase != 0;
         let clock = self.profile.clock();
         let work = usize::from(eligible_only);
@@ -3734,6 +3847,10 @@ impl<'a> Engine<'a, '_, '_> {
             }
             self.components = Components::default();
             self.work.hold(Held::Components, 0);
+            // That wait may have ended in a cancel, and a walk is growth.
+            if self.checkpoint.was_cancelled() {
+                return;
+            }
         }
         let mut body = bodies::Scalars::default();
         self.bodies.begin();
@@ -3854,6 +3971,9 @@ impl<'a> Engine<'a, '_, '_> {
                         self.budget.walks_not_made += 1;
                     } else {
                         self.budget.long_walks += 1;
+                        if self.long_walk_starts.len() < TRACED_CUT_STARTS {
+                            self.long_walk_starts.push(start);
+                        }
                     }
                     break;
                 }
@@ -4199,8 +4319,8 @@ impl<'a> Engine<'a, '_, '_> {
                                 (pointer(self.image, site), None)
                             } else if i.op0_kind() == OpKind::Register {
                                 match self.reg_switch(at) {
-                                    Ok(Some(g)) => (Some(g.table), Some(g.bound as u16)),
-                                    Ok(None) => (None, None),
+                                    Ok((Some(g), _)) => (Some(g.table), Some(g.bound as u16)),
+                                    Ok((None, _)) => (None, None),
                                     Err(()) => {
                                         body.cut = true;
                                         break;
@@ -4515,9 +4635,14 @@ impl<'a> Engine<'a, '_, '_> {
         self.profile.part("roots", &mut pc);
         self.refresh_owned_sources(0);
         self.profile.part("owned_all", &mut pc);
-        if !self
-            .judgement
-            .prepare(&self.nodes, &mut self.support, &mut self.stride)
+        // `tick` asks only every so often, so a pass entered after a cancel
+        // would run on: a pass that makes a list as long as the nodes is not
+        // entered. Here `prepare`; `demote` stops at its refresh, and the last
+        // refresh below stands before the next walks' list.
+        if self.checkpoint.was_cancelled()
+            || !self
+                .judgement
+                .prepare(&self.nodes, &mut self.support, &mut self.stride)
         {
             return Vec::new();
         }
@@ -4531,8 +4656,10 @@ impl<'a> Engine<'a, '_, '_> {
         // what this pass would restore, so only those two journals are read.
         let mut ids = self.nodes.drain(nodes::REASON);
         ids.extend(self.support.take_dirty());
-        ids.sort_unstable();
-        ids.dedup();
+        // A cancel leaves the list partial: the loop below has none to read.
+        if !levels::sort_dedup_ids_under(&mut ids, self.checkpoint) {
+            ids.clear();
+        }
         for id in ids {
             if self.stride.tick() {
                 break;
@@ -4673,12 +4800,14 @@ impl<'a> Engine<'a, '_, '_> {
         let phase_clock = self.round_profile.clock();
         // C1 finding 3: a refresh stopped part way (cancelled, or a named
         // cut) leaves the views half-refreshed: no walk is read from them.
-        if !self.views.refresh(
-            &mut self.nodes,
-            &mut self.stride,
-            &self.work,
-            Invariant::TableBitsNext,
-        ) {
+        if self.checkpoint.was_cancelled()
+            || !self.views.refresh(
+                &mut self.nodes,
+                &mut self.stride,
+                &self.work,
+                Invariant::TableBitsNext,
+            )
+        {
             return Vec::new();
         }
         let next = self.views.next.addresses(&self.nodes);
@@ -4723,12 +4852,14 @@ impl<'a> Engine<'a, '_, '_> {
         self.profile.part("support1", &mut pc);
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = self.round_profile.clock();
-        if !self.views.refresh(
-            &mut self.nodes,
-            &mut self.stride,
-            &self.work,
-            Invariant::TableBitsSelection,
-        ) {
+        if self.checkpoint.was_cancelled()
+            || !self.views.refresh(
+                &mut self.nodes,
+                &mut self.stride,
+                &self.work,
+                Invariant::TableBitsSelection,
+            )
+        {
             return;
         }
         let mut live = std::mem::take(&mut self.views.live);
@@ -4850,7 +4981,9 @@ impl<'a> Engine<'a, '_, '_> {
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         let phase_clock = self.round_profile.clock();
         for (&target, &owner) in &demoted {
-            if self.stride.tick() {
+            // A query asks on its own count, so one may have seen the cancel:
+            // this loop's `tick` would make a witness a target until it asks.
+            if self.stride.tick() || self.checkpoint.was_cancelled() {
                 self.relations = Some(retained_graph(graph));
                 return;
             }
@@ -5041,13 +5174,28 @@ fn reverse_walks(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-pub(super) fn discover_metadata(
+#[cfg(test)]
+#[cfg(rdex_x86_lab)]
+fn discover_metadata(
     image: &PeImage,
     known: &BTreeSet<u32>,
     budget: &mut Budget,
     checkpoint: &Checkpoint<'_>,
     metadata: &[super::DataSymbol],
     has_cf: bool,
+) -> Output {
+    discover_scaled(image, known, budget, checkpoint, metadata, has_cf, 1)
+}
+
+/// Discovery of `image` at the caller's `work_scale` (`Work::scaled`).
+pub(super) fn discover_scaled(
+    image: &PeImage,
+    known: &BTreeSet<u32>,
+    budget: &mut Budget,
+    checkpoint: &Checkpoint<'_>,
+    metadata: &[super::DataSymbol],
+    has_cf: bool,
+    work_scale: u32,
 ) -> Output {
     #[cfg(any(test, rdex_x86_order_probe))]
     let reverse = reverse_walks(std::env::var("RDEX_X86_REVERSE_WALKS").ok().as_deref());
@@ -5059,7 +5207,7 @@ pub(super) fn discover_metadata(
         budget,
         checkpoint,
         reverse,
-        Rc::new(Work::for_image(image, budget.byte_limit)),
+        Rc::new(Work::for_image(image, budget.byte_limit).scaled(work_scale)),
         0,
         metadata,
         has_cf,
@@ -5080,7 +5228,9 @@ fn discover_with_metadata(
 ) -> Output {
     let total_clock = std::env::var_os("RDEX_X86_PROFILE").map(|_| Instant::now());
     #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
-    let s3_shadow_enabled = validation::shadow_enabled();
+    let scale_is_default = work.scale == 1;
+    #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
+    let s3_shadow_enabled = validation::shadow_enabled() && scale_is_default;
     #[cfg(test)]
     #[cfg(rdex_x86_lab)]
     let s3_shadow_enabled = s3_shadow_enabled && work.s3_shadow;
@@ -5088,6 +5238,7 @@ fn discover_with_metadata(
     let mut s3_shadow = s3_shadow_enabled.then(|| {
         validation::s3::Shadow::new(image, known, budget, metadata, initial_scope, reverse)
     });
+    work.watch(checkpoint);
     round_probe(&work);
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
     let mut nodes = Nodes::default();
@@ -5184,7 +5335,7 @@ fn discover_with_metadata(
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         round_profile: validation::RoundProfile::new(),
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
-        validation_enabled: validation::shadow_enabled(),
+        validation_enabled: validation::shadow_enabled() && scale_is_default,
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         proposal_rvas: Vec::new(),
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
@@ -5255,6 +5406,7 @@ fn discover_with_metadata(
         rounds: 0,
         max_table: 0,
         table_cuts: BTreeSet::new(),
+        long_walk_starts: Vec::new(),
         demotions: [0; 3],
         demoted_examples: BTreeSet::new(),
         cycles: 0,
@@ -5302,6 +5454,7 @@ fn discover_with_metadata(
         // relocated `jmp [disp32 + index*4]` names is read before the first
         // round.
         e.read_dispatch_tables();
+        sources::order_root_sources(&mut e.root_proposals, checkpoint);
         e.profile.part("source_init", &mut clock);
     }
     // C1d part 3: the scan's interval ends here for the probe.
@@ -5330,6 +5483,11 @@ fn discover_with_metadata(
     #[cfg(rdex_x86_lab)]
     let mut proposals_seen: Vec<(u32, u32, bool)> = Vec::new();
     let mut converged = false;
+    #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
+    if let Some(seam) = e.work.round_seam {
+        seam(&mut e, Some(&mut pending));
+    }
     for round in 0..MAX_X86_PROMOTION_ROUNDS {
         // Review M3: checked in every build; broken, a local named cut. The
         // tests break it by corrupting the targets themselves.
@@ -5442,6 +5600,9 @@ fn discover_with_metadata(
                 e.round_profile.walks += 1;
             }
             e.walk_scheduled(at, &boundaries);
+            if checkpoint.was_cancelled() {
+                break;
+            }
             let mut pc = e.profile.clock();
             e.views.body_added(&mut e.nodes, at);
             e.judgement.pending.push(at);
@@ -5455,6 +5616,10 @@ fn discover_with_metadata(
             }
         }
         e.views.boundaries = boundaries;
+        // A cancel ends the round here: no judgement, nothing captured for one.
+        if checkpoint.was_cancelled() {
+            break;
+        }
         let duration = elapsed(clock);
         e.profile.walk += duration;
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
@@ -5476,20 +5641,24 @@ fn discover_with_metadata(
                 marks.push((slot, slot.saturating_add(4)));
             }
             e.data = super::discovery::merged_under(marks, checkpoint);
+            // A cancel in that merge: the node order and the judgement's
+            // lists are as long as the nodes, and the intervals are partial.
+            if checkpoint.was_cancelled() {
+                break;
+            }
             e.data_generation += 1;
             // Review L6: slots only accumulate, so the published data bytes
             // only grow (one pass over intervals just built).
             let bytes: u64 = e.data.iter().map(|&(lo, hi)| u64::from(hi - lo)).sum();
             #[cfg(test)]
             #[cfg(rdex_x86_lab)]
-            let superset = checkpoint.was_cancelled()
-                || previous.iter().all(|&(lo, hi)| {
-                    let i = e.data.partition_point(|r| r.0 <= lo);
-                    i > 0 && hi <= e.data[i - 1].1
-                });
+            let superset = previous.iter().all(|&(lo, hi)| {
+                let i = e.data.partition_point(|r| r.0 <= lo);
+                i > 0 && hi <= e.data[i - 1].1
+            });
             #[cfg(not(all(test, rdex_x86_lab)))]
             let superset = true;
-            let grew = (bytes >= e.data_bytes || checkpoint.was_cancelled()) && superset;
+            let grew = bytes >= e.data_bytes && superset;
             // Review M3: broken, a local named cut (the judgement below is
             // skipped and the last complete one kept).
             e.work.holds(grew, Invariant::DataMarksGrow);
@@ -5563,6 +5732,13 @@ fn discover_with_metadata(
             #[cfg(test)]
             #[cfg(rdex_x86_lab)]
             e.work.s3_shadow_rounds.set(shadow.checked());
+        }
+        // A cancel in the judgement, a wait in a cut sync's release included:
+        // nothing of this round is kept, so neither a rollback's lists, as long
+        // as the round and the bodies, nor the next round's publication.
+        if checkpoint.was_cancelled() {
+            checkpoint.release(source_rollback);
+            break;
         }
         if e.work.cut.get() {
             if let Some(saved) = source_rollback {
@@ -5660,6 +5836,11 @@ fn discover_with_metadata(
             break;
         }
     }
+    #[cfg(test)]
+    #[cfg(rdex_x86_lab)]
+    if let Some(seam) = e.work.round_seam {
+        seam(&mut e, None);
+    }
     round_probe(&e.work);
     e.rounds_cut = e.rounds == MAX_X86_PROMOTION_ROUNDS && !converged;
     // Id order: the mutable node iteration yields rows by id.
@@ -5694,7 +5875,7 @@ fn discover_with_metadata(
         graph.free_counted();
     }
     checkpoint.release(std::mem::take(&mut e.decoded));
-    if !e.work.cut.get() {
+    if !e.work.cut.get() && !checkpoint.was_cancelled() {
         e.refresh_owned_sources(3);
         #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
         if e.validation_enabled {
@@ -5713,8 +5894,10 @@ fn discover_with_metadata(
     let mut output_clock = e.profile.clock();
     let mut root_comparisons = 0u64;
     let mut reasons = BTreeMap::new();
+    let mut suspect_starts = 0usize;
+    let mut suspect_first = [0u32; 4];
     for (&at, n) in &e.nodes {
-        if e.stride.tick() {
+        if e.stride.tick() || checkpoint.was_cancelled() {
             break;
         }
         if n.table {
@@ -5741,6 +5924,10 @@ fn discover_with_metadata(
             }
             p.target < at
         });
+        let mut suspect_root = false;
+        // The existing per-root flags distinguish independent observed support;
+        // one unmarked pointer suffices to make run-only attribution false.
+        let mut unmarked_root = false;
         for p in e.root_proposals[begin..]
             .iter()
             .take_while(|p| p.target == at)
@@ -5748,7 +5935,9 @@ fn discover_with_metadata(
             if e.stride.tick() {
                 break;
             }
-            if p.observed {
+            if p.observed() {
+                suspect_root |= !p.forwarded() && p.suspect();
+                unmarked_root |= !p.forwarded() && !p.suspect();
                 evidence.push(p.evidence());
             }
         }
@@ -5785,6 +5974,17 @@ fn discover_with_metadata(
                 reason,
             });
         } else {
+            if suspect_root
+                && !unmarked_root
+                && evidence
+                    .iter()
+                    .all(|e| matches!(e, Evidence::RelocatedPointer { .. }))
+            {
+                if suspect_starts < suspect_first.len() {
+                    suspect_first[suspect_starts] = at;
+                }
+                suspect_starts += 1;
+            }
             out.accepted
                 .extend(evidence.into_iter().map(|evidence| (at, evidence)));
         }
@@ -5808,7 +6008,11 @@ fn discover_with_metadata(
         usage.validation_cycles = e.cycles;
         usage.validation_residue = e.validation_residue;
     }
-    usage.rules = out.rules.clone();
+    // A cancelled build's trace is never read, and this copy is as long as
+    // the rows the output got to.
+    if !checkpoint.was_cancelled() {
+        usage.rules = out.rules.clone();
+    }
     usage.scan_scope = e.scan_scope;
     usage.scope_visits = e.scope_visits;
     usage.l1_collisions = e.cache_collisions.len();
@@ -5906,6 +6110,14 @@ fn discover_with_metadata(
             e.rounds_cut,
         ),
         ("scc_work", e.scc_used, e.scc_limit, e.scc_cut),
+        // No check may fail, so its allowance is none: a failure is one used
+        // over a limit of zero, a local cut no other row names.
+        (
+            "invariant_checks",
+            u64::from(e.work.invariant.get().is_some()),
+            0,
+            e.work.invariant.get().is_some(),
+        ),
         (
             "retained_bytes",
             e.work.held_peak.get(),
@@ -5922,6 +6134,16 @@ fn discover_with_metadata(
     usage.auxiliary_visits = by_stage(&e.auxiliary_visits, &e.auxiliary_visits);
     usage.scan_spending = e.scan_spending.clone();
     usage.table_slot_reads = e.table_slot_reads;
+    usage.long_walks = e.budget.long_walks;
+    usage.long_walk_starts = e.long_walk_starts.clone();
+    usage.work_scale = e.work.scale as u32;
+    usage.jump_table_cuts = e.table_cuts.len();
+    usage.jump_table_cut_starts = e
+        .table_cuts
+        .iter()
+        .take(TRACED_CUT_STARTS)
+        .copied()
+        .collect();
     e.notes(&out, reasons, converged, scope_text, decoded_counts);
     // C1d part 3 (Codex P2-5): a probe boundary once the output is made,
     // while every structure it reads is still held (the node weight's `output`
@@ -5981,6 +6203,13 @@ fn discover_with_metadata(
             e.proposal_count()
         );
     }
+    if suspect_starts != 0 {
+        e.diagnostics.push(Refusal::degraded(
+            "x86 relocated dispatch labels",
+            format!("{suspect_starts} start(s), first RVAs {:x?}, accepted only from relocated pointers in a run following a dispatch table saturated at its limit or refused by reg_switch::guard; they may be case labels; their walks may be the only path to real callees, so they stay", &suspect_first[..suspect_starts.min(suspect_first.len())]),
+            diagnostics::X86_DISPATCH_LABEL_STARTS,
+        ));
+    }
     out.diagnostics = std::mem::take(&mut e.diagnostics);
     #[cfg(all(rdex_x86_lab, any(test, rdex_x86_validation)))]
     if let Some(shadow) = s3_shadow
@@ -6020,6 +6249,16 @@ fn discover_with_metadata(
         e.eh4,
         e.funclets,
         e.table_cuts,
+        // Task X86-DUMP-BOUNDS fix round 5: left to the end of this function
+        // these were the build's last stretch without an ask, 94 ms on
+        // chrome.dll, and they grow with the nodes.
+        e.views,
+        e.components,
+        e.support,
+        e.judgement,
+        e.entries,
+        e.tail_memo,
+        e.demotions,
     ));
     out
 }
@@ -6123,17 +6362,33 @@ impl Engine<'_, '_, '_> {
         // The decode cache's entries and pages, read before it was freed.
         (decoded_entries, decoded_pages): (usize, usize),
     ) {
+        // The row `decode_bytes` can be bound with every walk made: the
+        // allowance ran out in an auxiliary decode, or at a walk's last
+        // instruction with the next round's work still to do.
+        let decode_spent = self.decode_cut || (!converged && self.budget.left < 15);
+        // An EH4 table has no count: the read stops at the ceiling with
+        // nothing to say whether records follow, so it may be short. A table
+        // of exactly that many records reads the same, and is reported too.
+        let eh4_ceiling = self.peak_scope_table == crate::limits::MAX_X86_SCOPE_RECORDS;
         if self.budget.long_walks > 0
             || self.budget.walks_not_made > 0
             || self.budget.candidates_capped
             || self.work.cut.get()
             || self.scc_cut
+            || decode_spent
+            || eh4_ceiling
         {
+            let scc_share = match self.work.scale {
+                1 => "32*(V+E+1)".to_owned(),
+                scale => format!("{scale}*32*(V+E+1)"),
+            };
             self.diagnostics.push(Refusal::degraded("function discovery", format!(
-                "function discovery reached a ceiling: {} walk(s) cut at MAX_FUNCTION_DECODE_BYTES ({}), {} walk(s) not made or cut at image decode allowance {}; MAX_FUNCTION_CANDIDATES ({}){}; independent work bound reached={}; SCC work {}/{} (32*(V+E+1)), cut={}",
+                "function discovery reached a ceiling: {} walk(s) cut at MAX_FUNCTION_DECODE_BYTES ({}), {} walk(s) not made or cut at image decode allowance {}; MAX_FUNCTION_CANDIDATES ({}){}; independent work bound reached={}; SCC work {}/{} ({scc_share}), cut={}{}{}",
                 self.budget.long_walks, MAX_FUNCTION_DECODE_BYTES, self.budget.walks_not_made,
                 self.budget.byte_limit, self.budget.candidate_limit,
-                if self.budget.candidates_capped { " candidates held (including table roots) and the rest dropped" } else { " not reached" }, self.work.cut.get(),self.scc_used,self.scc_limit,self.scc_cut),
+                if self.budget.candidates_capped { " candidates held (including table roots) and the rest dropped" } else { " not reached" }, self.work.cut.get(),self.scc_used,self.scc_limit,self.scc_cut,
+                if decode_spent { "; the image decode allowance ran out with the work unfinished" } else { "" },
+                if eh4_ceiling { "; an anchored EH4 table reached MAX_X86_SCOPE_RECORDS, where its read stops" } else { "" }),
                 diagnostics::FUNCTION_DISCOVERY_CEILING));
         }
         let mut walk_bytes = 0u64;
@@ -6182,6 +6437,10 @@ impl Engine<'_, '_, '_> {
             self.work.held_at_peak(),
             self.work.invariant.get().unwrap_or("none")
         );
+        let work_note = match self.work.scale {
+            1 => work_note,
+            scale => format!("{work_note}; caller work scale={scale}, in every work limit above"),
+        };
         let Some(ScopeText {
             failing,
             failed,

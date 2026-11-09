@@ -97,6 +97,11 @@ use crate::pe_exports::{PeExport, PeExportTarget};
 use crate::pe_imports::{ImportName, PeImport, PeImportsError, ThunkWidth, walk_delay_imports};
 use crate::process_trait::ModuleInfo;
 
+mod shim;
+pub use shim::{
+    ImportRebuildContext, ShimRedirect, rebuild_imports_from_memory_with_context_typed,
+};
+
 /// The export tables of the loaded modules, by module base: `None` for a
 /// base the caller cannot read (headers not captured, say). Called once per
 /// module that owns a slot — from several threads under `parallel`, hence
@@ -245,6 +250,17 @@ pub enum PeImportsRebuildError {
     /// this way; `TooManySlots`, `Unreadable` and `AddressOverflow` stay for
     /// what the rebuild reads itself (an IAT range, a delay-load IAT slot).
     DelayDirectory(PeImportsError),
+    /// The original import declaration table was malformed or unreadable
+    /// while capturing shim evidence, never replaced by disk declarations.
+    ImportDirectory(PeImportsError),
+    /// Captured loader evidence could not be read unambiguously, or a
+    /// binding context was supplied for a different importer.
+    ShimEvidence {
+        /// The importer base.
+        base: u64,
+        /// Which evidence was missing or inconsistent.
+        reason: String,
+    },
     /// The resolved slots would copy more than [`MAX_IMPORT_NAME_BYTES`]
     /// bytes of names out of the export tables (task IMPNAME2): per slot in
     /// a loaded module, that module's file name, and, when an export lies at
@@ -332,6 +348,11 @@ impl fmt::Display for PeImportsRebuildError {
                 "the IAT candidate scan or the import rebuild was cancelled: the caller's probe answered true, and nothing it had read is returned",
             ),
             E::DelayDirectory(error) => write!(f, "{error}"),
+            E::ImportDirectory(error) => write!(f, "{error}"),
+            E::ShimEvidence { base, reason } => write!(
+                f,
+                "the shim-redirect evidence for the module mapped at {base:#x}: {reason}"
+            ),
             E::NameBytesAboveCeiling { base, bytes, cap } => write!(
                 f,
                 "the import address table (or delay-load IAT) slots of the module mapped at {base:#x} resolve to {bytes} bytes of names (each slot's library name and every export name at its address, counted once per slot), above MAX_IMPORT_NAME_BYTES ({cap}); the rebuild is refused rather than copied"
@@ -376,7 +397,9 @@ pub struct UnresolvedSlot {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RebuiltImports {
-    /// One per slot that resolved, in slot order.
+    /// One per slot that resolved, in slot order. A context-aware shim
+    /// redirect keeps its captured original declaration here, with the
+    /// redirect target reported separately in `shim_redirects`.
     pub imports: Vec<PeImport>,
     /// One per non-zero slot that did not, in slot order.
     pub unresolved: Vec<UnresolvedSlot>,
@@ -384,6 +407,15 @@ pub struct RebuiltImports {
     /// name: `(iat_rva, names sorted by ordinal)`. The import carries the
     /// first named export by ordinal; this is the rest.
     pub aliases: Vec<(u32, Vec<String>)>,
+    /// Slots with a captured original binding whose value lands in a
+    /// loader-reported shim module. Their preserved imports are in
+    /// `imports`, joined by `iat_rva`, and never in `unresolved`. Empty for
+    /// the IAT-only doors, which have no captured declaration/loader context.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub shim_redirects: Vec<ShimRedirect>,
 }
 
 impl RebuiltImports {

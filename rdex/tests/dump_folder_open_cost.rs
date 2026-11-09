@@ -25,6 +25,9 @@
 //! 512-byte read per region file passed the old byte-only cap). A
 //! synthetic folder whose region file is 32 MiB proves the cap is not met
 //! by the folder being small.
+//! A Memory64 container supplies a header read at each embedded module
+//! base. Those headers receive the same allowance as module files;
+//! container ranges and region files receive none.
 //!
 //! **Measured** 2026-10-19 on the 21 local corpus folders that open: beyond
 //! the manifests, 2.0–11.2 KiB and 9.0–11.1 read operations per module file
@@ -92,6 +95,7 @@ struct Open {
     counted: u64,
     modules: usize,
     module_files: u64,
+    embedded_headers: u64,
     region_files: u64,
     manifests: u64,
 }
@@ -102,11 +106,30 @@ fn file_len(path: &Path) -> u64 {
 
 /// One open: `load`, then `from_parts`, measured.
 fn open(folder: &Path) -> Open {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(folder.join("dump_manifest.json")).unwrap()).unwrap();
+    let has_memory64 = manifest["memory64_ranges"]
+        .as_array()
+        .is_some_and(|r| !r.is_empty());
     let options = ReadOptions::new();
     let (ops_before, before) = read_counters();
     let loaded =
         DumpFolder::load(folder, &options).unwrap_or_else(|r| panic!("{}: {r}", folder.display()));
     let counted = loaded.bytes_read_for_oracle();
+    let pieces = loaded.pieces_for_oracle();
+    let embedded_headers = loaded
+        .passport()
+        .modules
+        .iter()
+        .filter(|module| {
+            let at = pieces.partition_point(|piece| piece.0 <= module.base);
+            let mapped = at
+                .checked_sub(1)
+                .and_then(|i| pieces.get(i))
+                .is_some_and(|piece| module.base - piece.0 < piece.1);
+            has_memory64 && module.in_snapshot && module.captured_file.is_none() && mapped
+        })
+        .count() as u64;
     let module_files = loaded
         .passport()
         .modules
@@ -131,6 +154,7 @@ fn open(folder: &Path) -> Open {
         counted,
         modules: snapshot.modules().len(),
         module_files,
+        embedded_headers,
         region_files,
         manifests: file_len(&folder.join("dump_manifest.json"))
             + file_len(&folder.join("regions_manifest.json")),
@@ -139,11 +163,19 @@ fn open(folder: &Path) -> Open {
 
 /// `Err` naming the folder when `o` is past the floor or the cap.
 fn held(name: &str, o: &Open) -> Result<String, String> {
-    let cap = o.manifests + PER_MODULE_FILE * o.module_files + SLACK;
-    let ops_cap = o.manifests / (64 * 1024) + OPS_PER_MODULE_FILE * o.module_files + OPS_SLACK;
+    let header_sources = o.module_files + o.embedded_headers;
+    let cap = o.manifests + PER_MODULE_FILE * header_sources + SLACK;
+    let ops_cap = o.manifests / (64 * 1024) + OPS_PER_MODULE_FILE * header_sources + OPS_SLACK;
     let line = format!(
-        "{name}: read {} bytes in {} operations (rdex counted {} bytes), manifests {}, {} module(s), {} module file(s), {} region file(s), cap {cap} bytes and {ops_cap} operations",
-        o.read, o.ops, o.counted, o.manifests, o.modules, o.module_files, o.region_files
+        "{name}: read {} bytes in {} operations (rdex counted {} bytes), manifests {}, {} module(s), {} module file(s), {} embedded header(s), {} region file(s), cap {cap} bytes and {ops_cap} operations",
+        o.read,
+        o.ops,
+        o.counted,
+        o.manifests,
+        o.modules,
+        o.module_files,
+        o.embedded_headers,
+        o.region_files
     );
     if o.ops > ops_cap {
         return Err(format!(
@@ -208,7 +240,13 @@ fn an_open_reads_the_manifests_and_headers_and_maps_the_rest() {
         Some(big),
     );
     v2.write(&v2_dir);
-    for (name, folder) in [("synthetic v1", &v1_dir), ("synthetic v2", &v2_dir)] {
+    let m64_dir = dir("open-cost-memory64");
+    fixture::memory64().write(&m64_dir);
+    for (name, folder) in [
+        ("synthetic v1", &v1_dir),
+        ("synthetic v2", &v2_dir),
+        ("synthetic Memory64", &m64_dir),
+    ] {
         let o = open(folder);
         match held(name, &o) {
             Ok(line) => lines.push(line),

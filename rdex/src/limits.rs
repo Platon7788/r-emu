@@ -946,6 +946,23 @@ pub const MAX_DEMANGLED_LEN: usize = 65_536;
 /// Enforced by `call_stack.rs` (`walk`).
 pub const MAX_CALL_STACK_FRAMES: usize = 4096;
 
+/// How many `pop`s in a row `unwind::epilogue_at` reads at a pc before it
+/// refuses the bytes: 64.
+///
+/// The host's matcher has no such bound, and neither did this until task
+/// HOST-ORACLES fix 2: a run of `58` costs a read per byte, for every frame of
+/// every walk that lands in it, and a hostile image or dump chooses both the
+/// run and the frames. So 64 is a measured work policy and not a rule of the
+/// format: nothing stops a run popping one register twice, and the host unwinds
+/// a run of 65 (`virtual_unwind_host_oracle.rs`). What was measured is the
+/// longest run of `pop` encodings at any byte of `.pdata`-covered code in
+/// System32, 13 (`msftedit.dll`, all 3,180 DLLs, 2026-11-06). Past the ceiling
+/// this refuses where the host would go on, so it is a named difference and not
+/// a wrong frame.
+///
+/// Enforced by `unwind.rs` (`epilogue_at`).
+pub(crate) const MAX_EPILOGUE_POPS: usize = 64;
+
 /// How many stack slots a return-address scan reads above the frame it
 /// could not unwind, when the caller asked for a scan at all: 4,096 (32 KiB
 /// of stack at x64's eight bytes a slot).
@@ -1542,6 +1559,26 @@ pub const MAX_X86_SCOPE_RECORDS: u32 = 64;
 /// Discovery requires an unchanged round as its convergence witness.
 /// Sixty-four rounds preserve the measured experiment's work bound.
 pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
+/// The largest caller work scale x86 discovery takes
+/// ([`crate::function_map::FunctionMapOptions::with_x86_work_scale`]): 64.
+/// The scale multiplies, as a set, the work limits of `function_map/x86.rs`:
+/// instruction visits, relation visits, relation entries, proposals,
+/// dispatch-slot reads (each after its constant and its shares are taken,
+/// so the `MAX_`-style constants scale with them) and the SCC allowance.
+/// Everything that bounds memory or a shape stays what it is: the
+/// retained-bytes ceiling, the decode-cache allowance, the shared decode
+/// budget, [`MAX_FUNCTION_CANDIDATES`], [`MAX_FUNCTION_DECODE_BYTES`],
+/// [`MAX_X86_JUMP_TABLE_ENTRIES`], [`MAX_X86_SCOPE_RECORDS`] and
+/// [`MAX_X86_PROMOTION_ROUNDS`]. So a scaled run that would hold more refuses
+/// by name, and the memory statement below stays the bound.
+///
+/// `measured:` 2026-11-06. 64 is the largest scale anything was measured
+/// at: on the largest module of the dump corpus 64 times the work limits
+/// took 6,388 s on a loaded host and peaked at 2.55 GB, and the map was
+/// still cut, so more is hours per map for a caller who has no figure to
+/// plan by. Relation visits at the scale are at most 64 * 2,966,000,000,
+/// which fits a `u64` counter many times over.
+pub const MAX_X86_WORK_SCALE: u32 = 64;
 
 // -- x86 discovery: the memory statement (review P3 r6b; H1, M1 r6b2) -------
 //
@@ -1549,10 +1586,11 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // count, and the worst case as a multiple of B, the image's decode budget
 // (`4 * code + 1 MiB`, at most 256 MiB), and at the 256 MiB cap. X is the
 // executable bytes the image backs; below the cap X <= (B - 1 MiB) / 4. The
-// library-only bounds below the cap are V = 1.25 B instruction visits,
-// E = 0.265625 B relation entries, P = 0.0625 B proposals and S = B / 64
-// dispatch slot reads; at the cap they are the constants (V 333,000,000,
-// E 70,000,000) and P 16,777,216, S 4,194,304. C is MAX_FUNCTION_CANDIDATES
+// library-only bounds below the cap are V = 2.96875 B instruction visits,
+// E = 0.296875 B relation entries, P = 0.140625 B proposals and S = B / 64
+// dispatch slot reads (task X86-DUMP-BOUNDS; 1.25 B, 0.265625 B and
+// 0.0625 B before); at the cap they are the constants (V 465,000,000,
+// E 70,000,000) and P 37,748,736, S 4,194,304. C is MAX_FUNCTION_CANDIDATES
 // (1,048,576 nodes). For scale: the single-threaded chrome.dll x86 map
 // build, through a driver that builds the map and nothing else
 // (`examples/x86_map_peak.rs`), peaks at 2.64-2.66 GB private, read exactly
@@ -1578,7 +1616,7 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // - decode entry, 16 B (C1c), and its chain head, 4 B: 20 B, at most
 //   2 X + 65,536 (the decode-cache allowance; table roots and R4's start
 //   entries, at most one per node, come on top), with at most 15 ids per
-//   page unused: 10 B; at the cap also at most V + C, 6.7 GB (chrome.dll's X
+//   page unused: 10 B; at the cap also at most V + C, 9.3 GB (chrome.dll's X
 //   allows 5.3 GB, it holds 0.93 GB);
 // - decode page, about 0.53 KiB (its 200 B record, its 272 B place map and
 //   its index slot; C1c), at most 4 ceil(X / 256) + 1,024: 2.1 B, 8.3 B per
@@ -1589,11 +1627,11 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // - relocation bits, 1 bit per byte of X: 0.03 B; the relocation set, about
 //   16 B per HIGHLOW site of .reloc, follows the file's .reloc, not B;
 // - body arena, 12 B per owner run and 5 B per instruction start, each at
-//   most one per instruction visit, in fixed blocks (C1c): 17 V = 21.25 B;
-//   5.7 GB at the cap; and a 72 B record per walked node, counted per node
+//   most one per instruction visit, in fixed blocks (C1c): 17 V = 50.5 B;
+//   7.9 GB at the cap; and a 72 B record per walked node, counted per node
 //   below;
 // - proposals, 12 B each (C1c), and their support adjacency, 8 B per edge:
-//   20 P = 1.25 B; 0.34 GB at the cap;
+//   20 P = 2.8 B; 0.75 GB at the cap;
 // - dispatch cache, 16 B per distinct indirect jump visited (each is at least
 //   two backed bytes, so at most X / 2): 2 B; and about 32 B per slot read
 //   (the slot cache, the consumed-slot mark, its data interval): 0.5 B;
@@ -1615,16 +1653,21 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 //   target and collision met, and a scope anchor per anchoring instruction
 //   (C1c: one per visit before), all counted when made.
 //
-// Total: at most about 55 B + 0.45 GB below the cap; at the cap, for an
-// image backing chrome.dll's 131.8 MB of code, about 23 GB. Every structure
-// now follows the image, but the target of 9 B (2.3 GB at the cap) is not
-// met: each bound is four times the largest development row (chrome.dll,
-// which itself peaks at 7.6 B), so their sum is near 4 x 7.6 B before the
-// structural slack above (entries and pages per backed byte, run and start
-// rows per visit). Meeting 9 B would need margins near 1.2x over chrome.dll
-// on every counter, which its own padding variants already approach (6%
-// apart on visits). MAX_X86_RETAINED_BYTES, below, is what bounds the sum
-// absolutely.
+// Total: at most about 88 B + 0.45 GB below the cap; at the cap, for an
+// image backing chrome.dll's 131.8 MB of code, about 28 GB (55 B and 23 GB
+// until task X86-DUMP-BOUNDS raised V, E and P below the cap and V at it:
+// the body arena, the decode entries and the proposals follow them, and
+// the entry terms scale by 19/17; a caller's work scale multiplies V, E, P
+// and S, so these totals grow with it and MAX_X86_RETAINED_BYTES alone
+// bounds such a run). Every structure now follows the image,
+// but the target of 9 B (2.3 GB at the cap) is not met: each bound is four
+// times the largest development row (chrome.dll, which itself peaks at
+// 7.6 B) or twice the largest dump module, so their sum is well above 9 B
+// before the structural slack above (entries and pages per backed byte, run
+// and start rows per visit). Meeting 9 B would need margins near 1.2x over
+// chrome.dll on every counter, which its own padding variants already
+// approach (6% apart on visits). MAX_X86_RETAINED_BYTES, below, is what
+// bounds the sum absolutely.
 //
 // The absolute ceiling (task X86-RECALL C1 part 2, C1b part 2, C1c part 3):
 // every structure that grows with the input is counted where it grows, by
@@ -1643,14 +1686,71 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // before they are read (the image's runs counted first, the .reloc read
 // bounded by its declared size). A sync's staging lists are counted while
 // it runs; a rebuilt containment index's old one stays counted until it is
-// freed, on the discovery thread. The unbacked decode entries the
+// freed, or handed to the reaper as below. The unbacked decode entries the
 // allowance admits are charged only at RVAs the image does not back (C1
 // finding 2), so the cache holds at most 3 X + 65,536 entries, all inside
 // the ceiling. Worst case, whatever the input: MAX_X86_RETAINED_BYTES plus
-// X86_UNCOUNTED_BYTES, the constant term below. The IAT read validates names
-// without retaining them; its interval rows and sorting scratch are admitted
-// before allocation. A released index (a cut, the end of a build) is freed
-// by the reaper while nothing grows. Measured (C1d, `tests/x86_counted_bytes.rs`,
+// X86_UNCOUNTED_BYTES, the constant term below, with or without a probe. The
+// IAT read validates names without retaining them; its interval rows and
+// sorting scratch are admitted before allocation.
+//
+// Freed later is not freed. A call with a probe hands large blocks to the
+// reaper thread so that a free is not a stretch without an ask (task
+// X86-DUMP-BOUNDS fix round 5), and the growing thread goes on while they
+// wait. Four kinds leave a count that way while discovery still grows: a
+// list's old block (`cancel::grow_under`), a sync's staging lists (`HeavyList`),
+// a span level a merge replaced (`Spans::add`) and a whole index a replay gave
+// up (`Relations::release`). Each is settled **before** the count comes down:
+// `Checkpoint::settle_frees` waits, asking, until the reaper has freed what
+// this call handed it, and those bytes stay counted for as long as that
+// takes. No charge moves, so the admissions, the counters and their peaks are
+// those of a call that freed inline; only the time of the subtraction does,
+// and a cancel still lands, because the wait asks. So a free deferred during
+// growth is never memory the count does not see. A block under 1 MiB is
+// freed inline.
+//
+// A cancel is not accounted for: it ends allocation. From the ask that says
+// true every `Work::hold` answers no and moves nothing, a release included,
+// so what the reaper still holds stays counted, and nothing admitted through
+// a count is made. What no count admits stops by a plain check, because a
+// stride asks only every so often and a pass entered after a cancel would run
+// on. Each of these is passed by a cancel, unentered: a span merge's lists
+// (`Spans::add`, paid for by weight), the walk after a replay's release, the
+// round's other walks, the node order and everything after a data merge, each
+// refresh of the sources, `Judgement::prepare`, the support passes, R4, both
+// view refreshes of a judgement, so the selection's lists, the sync and the
+// next walks' list, the rollback of a cut round and the next publication, the
+// witness pass's next target, the output rows and the trace's copy of the
+// rules. Every population-sized list a cancelled round could reach is on that
+// list or behind a count; the rounds' path was read for them, and swept below.
+//
+// What still runs after a cancel, all of it transient or small: the residue
+// count, and any pass of relation queries that holds no such check, as far as
+// its next ask, making and freeing one list a query, a query stopping at its
+// own next ask; `Nodes::order` already entered, which has no ask and allocates
+// as it always does, since a cancel cannot land inside it; and the way out:
+// the output's empty lists, the trace, the diagnostics' text and the
+// graveyard's boxes. Measured on synthetic inputs: at **every** ask of three
+// shapes, a rise of at most 24,128 B in the live bytes (2,048 owners sharing
+// runs, 1,024 mutual pairs, 4,096 thunks beside a table; the same on the
+// 1,024 and the 2,048, so no list of the build), and with the reaper held back
+// 9,943 B handed out from a cancel in a wait, 6,430 B from one in a locally cut
+// sync's release (`a_cancel_in_the_data_merge_ends_allocation`,
+// `a_cancel_in_a_relation_query_ends_the_pass`,
+// `a_cancel_at_any_ask_ends_allocation`, `a_cancel_in_a_wait_ends_allocation`,
+// `a_cancel_in_a_cut_sync_s_release_ends_allocation`, 32 KiB each). Those
+// are shapes, not a proof over inputs, and no real module was swept. A panic
+// ends growth too, by unwinding: nothing waits and no probe is asked on the
+// way, and what a list held goes to the reaper as it drops.
+//
+// Three things stand outside the sentence above, and none grows the worst
+// case: what a cancelled or unwound call handed over outlives the call, and
+// its count, by as long as the reaper takes; the last of a build goes
+// unweighed too (`free_counted` and the engine's tail), once nothing in
+// discovery grows, where it can overlap only what the caller and the map's
+// own output hold; and a free returns a block to the allocator, which may
+// keep it. Measured
+// (C1d, `tests/x86_counted_bytes.rs`,
 // a counting allocator, at every boundary and per interval's peak): on
 // chrome.dll x86 the counted peak is 1.48 times the live one; on every
 // in-tree image, four host DLLs and four development rows the counted bytes
@@ -1704,7 +1804,15 @@ pub(crate) const X86_UNCOUNTED_BYTES: u64 = 4 << 20;
 /// up to a whole million, leaves a measured margin without changing shared
 /// decode charges. A cut preserves completed decisions and names unfinished
 /// work NotJudged (PE0370). Enforced by `function_map/x86.rs`.
-pub(crate) const MAX_X86_DISCOVERY_VISITS: u64 = 333_000_000;
+///
+/// Task X86-DUMP-BOUNDS: 333,000,000 until then. `measured:` 2026-11-03
+/// over the 32-bit modules of the local dump-folder corpus
+/// (`tests/x86_dump_headroom.rs`), with every x86 work limit lifted but not
+/// the SCC allowance, which stopped the largest module early (see
+/// [`MAX_X86_RELATION_VISITS`]): peak 232,433,482 visits, and 232,433,550 in
+/// the last sweep of the corpus. Twice that peak, the headroom rule's one
+/// half, rounded up to a whole million.
+pub(crate) const MAX_X86_DISCOVERY_VISITS: u64 = 465_000_000;
 /// Per-image relation-entry visits through implicit adjacency, dispatch
 /// slots and pushed funclet targets. `measured:` 2026-10-27 at commit
 /// 02b55dd2, over all 138 development x86 rows: peak 70,277,339 visits, on
@@ -1712,7 +1820,27 @@ pub(crate) const MAX_X86_DISCOVERY_VISITS: u64 = 333_000_000;
 /// up to a whole million, bounds repeated queries independently of decoded
 /// bytes. A cut is local and named (PE0370). Enforced by
 /// `function_map/x86.rs` and its `relations` module.
-pub(crate) const MAX_X86_RELATION_VISITS: u64 = 282_000_000;
+///
+/// Task X86-DUMP-BOUNDS: 282,000,000 until then. `measured:` 2026-11-03
+/// over the dump corpus, every x86 work limit lifted but not the SCC
+/// allowance: peak 1,482,953,296 visits, 27 per byte of that module's code.
+/// The units are the containment graph's queries during component selection
+/// (`cause`'s conflict loop, `incoming_from`'s pass over the live owners,
+/// `incoming`'s back links): an owner whose body many others overlap is
+/// asked about once per querying owner. Twice that peak, rounded up to a
+/// whole million.
+///
+/// Neither this peak nor [`MAX_X86_DISCOVERY_VISITS`]' is a finished build's
+/// (corrected 2026-11-06). The SCC allowance stops that one module after a
+/// few rounds, so both are a few rounds' work on it, and its map is
+/// incomplete. With the allowance lifted the module meets this limit one
+/// round later, and with 64 times these limits it was still cut on relation
+/// visits, after about 80 times the time on a loaded host. The largest
+/// relation figure of a build no SCC cut stopped is about 906 million, and
+/// that build is itself short by its jump-table cuts: see
+/// [`X86_RELATION_VISITS_PER_64_BUDGET_BYTES`].
+/// `tests/x86_dump_headroom.rs` has the argument.
+pub(crate) const MAX_X86_RELATION_VISITS: u64 = 2_966_000_000;
 /// Peak stored containment rows: owner geometry, chain rows, spans and
 /// conflicts (review M3: support storage and walk buffers are not counted;
 /// see the memory statement above). `measured:` 2026-10-27 at commit
@@ -1742,34 +1870,60 @@ pub(crate) const MAX_X86_RELATION_ENTRIES: u64 = 70_000_000;
 /// longer spend the 333M visits a 256 MiB budget earns.
 /// Enforced by `function_map/x86.rs` (`Work::for_budget`).
 ///
-/// Task X86-BOUNDS-M2 (adversarial review C, Medium 2): the `byte_limit`
-/// these limits are taken over is no longer the decode budget alone but
-/// [`x86_work_basis`], the smaller of it and the same formula over the
-/// code the decode cache can hold for the executable bytes the image
-/// backs. The shared decode budget itself is unchanged.
+/// Task X86-BOUNDS-M2 (adversarial review C, Medium 2): the limits are
+/// also taken over the code the image backs, so they follow the bytes
+/// present, not the code size the headers declare
+/// ([`x86_work_limit`]). The shared decode budget itself is unchanged.
 pub(crate) const fn x86_relative_limit(cap: u64, per_64: u64, byte_limit: u64) -> u64 {
     let relative = byte_limit.saturating_mul(per_64).div_ceil(64);
     if relative < cap { relative } else { cap }
 }
-/// The basis of x86 discovery's production-only work bounds (task
-/// X86-BOUNDS-M2, adversarial review C, Medium 2, remedy (a)):
-/// `min(byte_limit, X86_WORK_BYTES_PER_BACKED_BYTE * backed +
-/// X86_WORK_BASE_BYTES)`, where `byte_limit` is the shared decode budget
-/// (`4 * declared code + 1 MiB`, at most
-/// [`MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE`]) and `backed` the executable
-/// bytes the image holds (a file's raw data, a dump's captured pages; never
-/// declared zero fill), what the decode-cache allowance already follows.
-/// Every bound [`x86_relative_limit`] makes (instruction visits, relation
-/// visits, relation entries, proposals, dispatch-slot reads, and the
-/// lookahead row's `relation_limit / 1024`) is taken over this basis, so it
-/// follows the bytes present, not the code size the headers declare: a
-/// file of a few KB declaring 64 MiB of `.text` gets a small file's limits.
-/// Being a minimum, it never raises a limit.
+/// A production-only x86 work limit (tasks X86-BOUNDS-M2 and
+/// X86-DUMP-BOUNDS): the smallest of `cap`, `per_64_budget` 64ths of the
+/// shared decode budget `byte_limit`, and `per_64_held` 64ths of the held
+/// basis [`x86_held_basis`] of the `backed` executable bytes. Each term is
+/// rounded up to a whole unit. Every bound the trace calls production-only
+/// is made here: instruction visits, relation visits, relation entries,
+/// proposals, dispatch-slot reads, and through the relation limit the
+/// lookahead row's `relation_limit / 1024`. It never exceeds its
+/// budget-relative term, and it follows the bytes present: a file of a few
+/// KB declaring 64 MiB of `.text` gets a small file's limits.
 ///
-/// The second term is the decode budget's own formula, four times the code
-/// plus 1 MiB, over the code the decode cache can hold for `X` backed
-/// bytes: the `X` bytes themselves and at most `2X + 65,536` entries at
-/// unbacked RVAs (the allowance, [`X86_DECODE_ENTRIES_PER_BACKED_BYTE`] and
+/// The two `k`s of a row are separate since task X86-DUMP-BOUNDS. Until
+/// then one `k` was taken over `min(byte_limit, held)` (M2), the same as
+/// `min` over two terms with equal `k`s. On an image that holds the code it
+/// declares the held basis is about five times the budget, so the budget
+/// term binds there, and on real dump modules it bound at a work density
+/// the development rows never reached (the figures are at each `k`). The
+/// budget-relative `k`s were raised to cover those modules; the held `k`s
+/// stay what M2 set except relation visits', so a file that holds little
+/// code keeps M2's small limits, and the per-byte statement at
+/// [`x86_held_basis`] stays the bound whatever the sections declare.
+pub(crate) const fn x86_work_limit(
+    cap: u64,
+    per_64_budget: u64,
+    per_64_held: u64,
+    byte_limit: u64,
+    backed: u64,
+) -> u64 {
+    let budget = x86_relative_limit(cap, per_64_budget, byte_limit);
+    let held = x86_held_basis(backed)
+        .saturating_mul(per_64_held)
+        .div_ceil(64);
+    if held < budget { held } else { budget }
+}
+/// The held basis of x86 discovery's production-only work bounds (task
+/// X86-BOUNDS-M2, adversarial review C, Medium 2, remedy (a)):
+/// `X86_WORK_BYTES_PER_BACKED_BYTE * backed + X86_WORK_BASE_BYTES`, where
+/// `backed` is the executable bytes the image holds (a file's raw data, a
+/// dump's captured non-zero pages; never declared zero fill), what the
+/// decode-cache allowance already follows. Each bound takes its own `k` of
+/// it, in 64ths ([`x86_work_limit`]).
+///
+/// It is the decode budget's own formula, four times the code plus 1 MiB,
+/// over the code the decode cache can hold for `X` backed bytes: the `X`
+/// bytes themselves and at most `2X + 65,536` entries at unbacked RVAs (the
+/// allowance, [`X86_DECODE_ENTRIES_PER_BACKED_BYTE`] and
 /// [`MAX_X86_UNBACKED_DECODE_ENTRIES`]), each counted as a two-byte
 /// `add [eax],al` of zero fill: `4 * (X + 2 * (2X + 65,536)) + 1 MiB =
 /// 20X + 1,572,864`. So a packed image whose roots lie in the zero fill it
@@ -1783,8 +1937,9 @@ pub(crate) const fn x86_relative_limit(cap: u64, per_64: u64, byte_limit: u64) -
 /// the file's length, unless section headers map one raw range at several
 /// RVAs, when each mapping counts), whatever the sections declare, each
 /// figure rounded up to a whole unit:
-/// - instruction visits at most `80/64` of the basis, `25X + 1,966,080`;
-/// - relation visits at most `21.25X + 1,671,168`;
+/// - instruction visits at most `80/64` of the held basis, `25X + 1,966,080`;
+/// - relation visits at most `228/64` of it, `71.25X + 5,603,328` (task
+///   X86-DUMP-BOUNDS; `21.25X + 1,671,168` at M2);
 /// - retained relation entries at most `5.3125X + 417,792`;
 /// - proposals at most `1.25X + 98,304`;
 /// - dispatch-slot reads at most `0.3125X + 24,576`, and lookahead reads
@@ -1796,66 +1951,113 @@ pub(crate) const fn x86_relative_limit(cap: u64, per_64: u64, byte_limit: u64) -
 ///
 /// `measured:` 2026-11-02 (task X86-BOUNDS-M2) over the x86 equality sets
 /// (development 138, C2 40, D1 100, qjs 24, SysWOW64 6; the sixth set, G4,
-/// is x64 and has no x86 work bounds): on every row the basis is the decode
-/// budget, so every limit is what it was. The rows that declare the most
-/// code beyond what they back, `msvs_whatever_32_Od_gvim` and `_Od_vim`
-/// (both paddings: 2,818,560 backed bytes against 4,204,497 declared), have
-/// a second term over three times their budget. The largest ratio of any
-/// row's counter to its limit, after the change, is 0.372 (relation visits,
-/// `clang-cl-22_o1_qjs.exe`: 1,325,223 of 3,566,464, 0.316 before the
-/// pre-read took a relation unit per slot iteration); on chrome.dll it is
-/// 0.310 (instruction visits, random padding). Every row is within half of
-/// every limit. The rows and their figures are in the task's report.
+/// is x64 and has no x86 work bounds): on every row the held term is above
+/// the budget term, so every limit was what it had been. The rows that
+/// declare the most code beyond what they back, `msvs_whatever_32_Od_gvim`
+/// and `_Od_vim` (both paddings: 2,818,560 backed bytes against 4,204,497
+/// declared), have a held basis over three times their budget. The largest
+/// ratio of any row's counter to its limit, after M2, was 0.372 (relation
+/// visits, `clang-cl-22_o1_qjs.exe`: 1,325,223 of 3,566,464, 0.316 before
+/// the pre-read took a relation unit per slot iteration); on chrome.dll it
+/// was 0.310 (instruction visits, random padding). X86-DUMP-BOUNDS only
+/// raises limits, so no ratio there can rise.
+///
+/// `measured:` 2026-11-03 (task X86-DUMP-BOUNDS) over 2,574 32-bit modules
+/// of the local dump-folder corpus (`tests/x86_dump_headroom.rs`), with
+/// every work limit lifted: the largest `counter / held basis` is 0.3241
+/// instruction visits, 1.7771 relation visits, 0.0567 relation entries,
+/// 0.0131 proposals and 0.0011 dispatch-slot reads. Twice each, rounded up
+/// to a 64th, is at or under the held `k`s above.
 /// Enforced by `function_map/x86.rs` (`Work::for_image`).
-pub(crate) const fn x86_work_basis(byte_limit: u64, backed: u64) -> u64 {
-    let held = backed
+pub(crate) const fn x86_held_basis(backed: u64) -> u64 {
+    backed
         .saturating_mul(X86_WORK_BYTES_PER_BACKED_BYTE)
-        .saturating_add(X86_WORK_BASE_BYTES);
-    if held < byte_limit { held } else { byte_limit }
+        .saturating_add(X86_WORK_BASE_BYTES)
 }
 /// Work-basis bytes per backed executable byte: 20, the decode budget's
 /// four per code byte over the backed byte and the two two-byte zero-fill
-/// entries the allowance admits for it ([`x86_work_basis`]).
+/// entries the allowance admits for it ([`x86_held_basis`]).
 pub(crate) const X86_WORK_BYTES_PER_BACKED_BYTE: u64 =
     4 * (1 + 2 * X86_DECODE_ENTRIES_PER_BACKED_BYTE);
-/// The work basis's constant term: 1,572,864, the decode budget's 1 MiB
+/// The held basis's constant term: 1,572,864, the decode budget's 1 MiB
 /// floor and four times the 2 bytes of each of the allowance's 65,536
-/// unbacked entries ([`x86_work_basis`]).
+/// unbacked entries ([`x86_held_basis`]).
 pub(crate) const X86_WORK_BASE_BYTES: u64 = (1 << 20) + 4 * 2 * MAX_X86_UNBACKED_DECODE_ENTRIES;
-/// `k` for [`MAX_X86_DISCOVERY_VISITS`]: 80/64 = 1.25. `measured:`
-/// 2026-10-27 at commit 02b55dd2 (the stage-B calibration run, 138 rows):
-/// largest ratio 0.310009, 83,217,474 visits over a 268,435,456-byte budget,
-/// on `chromium/random-padding/x86/chrome.dll`; four times that is 1.2400.
-pub(crate) const X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES: u64 = 80;
-/// `k` for [`MAX_X86_RELATION_VISITS`]: 68/64 = 1.0625. `measured:`
-/// 2026-10-27 at commit 02b55dd2: largest ratio 0.261803, 70,277,339 visits
-/// over 268,435,456 bytes, on `chromium/random-padding/x86/chrome.dll`;
-/// four times that is 1.0472.
-pub(crate) const X86_RELATION_VISITS_PER_64_BUDGET_BYTES: u64 = 68;
-/// `k` for [`MAX_X86_RELATION_ENTRIES`]: 17/64 = 0.265625. `measured:`
-/// 2026-10-27 at commit 02b55dd2: largest ratio 0.064887, 17,417,993 entries
-/// over 268,435,456 bytes, on `chromium/random-padding/x86/chrome.dll`;
-/// four times that is 0.2595.
-pub(crate) const X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES: u64 = 17;
+/// `k` for [`MAX_X86_DISCOVERY_VISITS`] over the decode budget: 190/64 =
+/// 2.96875. `measured:` 2026-10-27 at commit 02b55dd2 (the stage-B
+/// calibration run, 138 rows): largest ratio 0.310009, 83,217,474 visits
+/// over a 268,435,456-byte budget, on `chromium/random-padding/x86/chrome.dll`;
+/// four times that is 1.2400, and the value was 80/64 until task
+/// X86-DUMP-BOUNDS. `measured:` 2026-11-03 over the dump corpus, every work
+/// limit lifted: largest ratio 1.4808, on a module with every code page
+/// captured; twice that, the headroom rule's one half, rounded up to a 64th.
+pub(crate) const X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES: u64 = 190;
+/// `k` for [`MAX_X86_DISCOVERY_VISITS`] over the held basis: 80/64, M2's
+/// (dump corpus: largest ratio 0.3241, see [`x86_held_basis`]).
+pub(crate) const X86_DISCOVERY_VISITS_PER_64_HELD_BYTES: u64 = 80;
+/// `k` for [`MAX_X86_RELATION_VISITS`] over the decode budget: 1130/64 =
+/// 17.65625. `measured:` 2026-10-27 at commit 02b55dd2: largest ratio
+/// 0.261803, 70,277,339 visits over 268,435,456 bytes, on
+/// `chromium/random-padding/x86/chrome.dll`; four times that is 1.0472, and
+/// the value was 68/64 until task X86-DUMP-BOUNDS. `measured:` 2026-11-03
+/// over the dump corpus, every work limit lifted: largest ratio 8.8222, on
+/// a module with every code page captured; twice that, rounded up to a 64th.
+///
+/// That ratio rests on a cut build (corrected 2026-11-06): the module's jump
+/// tables are cut at 1,024 entries, which stops their owners' walks, and
+/// about 10% of its functions are short. Its build with the tables read
+/// whole spends 951.4 million relation visits, 9.27 per budget byte and
+/// 0.5248 of the limit in force, so the clean half of margin would need
+/// about 1187/64. No map is wrong for it, and `tests/x86_dump_headroom.rs`
+/// goes red on a rise past one half, so a rule that lets those walks go on
+/// re-derives this share.
+pub(crate) const X86_RELATION_VISITS_PER_64_BUDGET_BYTES: u64 = 1130;
+/// `k` for [`MAX_X86_RELATION_VISITS`] over the held basis: 228/64 =
+/// 3.5625 (68/64 until task X86-DUMP-BOUNDS). `measured:` 2026-11-03 over
+/// the dump corpus, every work limit lifted: largest ratio 1.7771; twice
+/// that, rounded up to a 64th.
+pub(crate) const X86_RELATION_VISITS_PER_64_HELD_BYTES: u64 = 228;
+/// `k` for [`MAX_X86_RELATION_ENTRIES`] over the decode budget: 19/64 =
+/// 0.296875. `measured:` 2026-10-27 at commit 02b55dd2: largest ratio
+/// 0.064887, 17,417,993 entries over 268,435,456 bytes, on
+/// `chromium/random-padding/x86/chrome.dll`; four times that is 0.2595, and
+/// the value was 17/64 until task X86-DUMP-BOUNDS. `measured:` 2026-11-03
+/// over the dump corpus, every work limit lifted: largest ratio 0.1413, on
+/// a module about half of whose code pages are captured non-zero; twice
+/// that, rounded up to a 64th.
+pub(crate) const X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES: u64 = 19;
+/// `k` for [`MAX_X86_RELATION_ENTRIES`] over the held basis: 17/64, M2's
+/// (dump corpus: largest ratio 0.0567).
+pub(crate) const X86_RELATION_ENTRIES_PER_64_HELD_BYTES: u64 = 17;
 /// `k` for the stored DirectCall proposals, in 64ths of the decode budget:
-/// 4/64 = 0.0625, with no constant (review H1 r6b2: a proposal and its
+/// 9/64 = 0.140625, with no constant (review H1 r6b2: a proposal and its
 /// support edges hold 36 B, one per call visit, so the instruction-work
 /// bound alone would allow 45 B per budget byte). `measured:` 2026-10-27 on
 /// the 138 development rows (stage-B2 run, branch at 11fc0010 plus this
 /// change at non-binding values): largest ratio 0.014092, 3,782,782
 /// proposals over 268,435,456 bytes, on
-/// `chromium/random-padding/x86/chrome.dll`; four times that is 0.0564.
-/// A refused proposal is a local named cut (PE0370). Enforced by
-/// `function_map/x86.rs` (`propose`).
-pub(crate) const X86_PROPOSALS_PER_64_BUDGET_BYTES: u64 = 4;
+/// `chromium/random-padding/x86/chrome.dll`; four times that is 0.0564, and
+/// the value was 4/64 until task X86-DUMP-BOUNDS. `measured:` 2026-11-03
+/// over the dump corpus, every work limit lifted: largest ratio 0.0648;
+/// twice that, rounded up to a 64th. A refused proposal is a local named cut
+/// (PE0370). Enforced by `function_map/x86.rs` (`propose`).
+pub(crate) const X86_PROPOSALS_PER_64_BUDGET_BYTES: u64 = 9;
+/// `k` for the proposals over the held basis: 4/64, M2's (dump corpus:
+/// largest ratio 0.0131).
+pub(crate) const X86_PROPOSALS_PER_64_HELD_BYTES: u64 = 4;
 /// `k` for the dispatch slots read and cached, in 64ths of the decode
 /// budget: 1/64, with no constant. Each read holds a slot-cache entry and, for
 /// a code pointer, a consumed-slot mark and a data interval; the relation
 /// visit bound alone would allow one per visit. `measured:` 2026-10-27, same
 /// run: largest ratio 0.000708, 190,157 reads over 268,435,456 bytes, on
 /// `chromium/random-padding/x86/chrome.dll`; four times that is 0.0028,
-/// rounded up to a 64th. Enforced by `function_map/x86.rs` (`dispatch`).
+/// rounded up to a 64th. `measured:` 2026-11-03 over the dump corpus, every
+/// work limit lifted: largest ratio 0.0035, under half of it. Enforced by
+/// `function_map/x86.rs` (`dispatch`).
 pub(crate) const X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES: u64 = 1;
+/// `k` for the dispatch slots over the held basis: 1/64, M2's (dump corpus:
+/// largest ratio 0.0011).
+pub(crate) const X86_DISPATCH_SLOTS_PER_64_HELD_BYTES: u64 = 1;
 /// The decode-cache allowance (review M1, r6b2), separate from the shared
 /// decode budget, which follows declared section sizes and stays as the
 /// laboratory defines it: at most `2 * backed + 65,536` entries and
@@ -3082,6 +3284,7 @@ mod tests {
             "MAX_X86_JUMP_TABLE_ENTRIES",
             "MAX_X86_SCOPE_RECORDS",
             "MAX_X86_PROMOTION_ROUNDS",
+            "MAX_X86_WORK_SCALE",
             "MAX_X86_DISCOVERY_VISITS",
             "MAX_X86_RELATION_VISITS",
             "MAX_X86_RELATION_ENTRIES",

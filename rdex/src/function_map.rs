@@ -1279,7 +1279,9 @@ fn pdata_filler_notes(
 pub struct DiscoveryBound {
     /// Peak consumption in the named bound's units.
     pub used: u64,
-    /// The applied allowance, zero when no such operation was needed.
+    /// The applied allowance, zero when no such operation was needed. The
+    /// row `invariant_checks` is the exception: its zero is an allowance of
+    /// none, in every build, for no check may fail.
     pub limit: u64,
     /// Work was refused at this bound.
     pub bound: bool,
@@ -1314,6 +1316,20 @@ pub struct X86DiscoveryTrace {
     pub scan_spending: BTreeMap<&'static str, u64>,
     /// Actual dispatch-slot reads; overlapping starts and rounds share them.
     pub table_slot_reads: u64,
+    /// Walks cut at `MAX_FUNCTION_DECODE_BYTES`, the summary's `walk=`.
+    pub long_walks: usize,
+    /// The start RVAs of those walks in the order they were cut, the first
+    /// 64 of them.
+    pub long_walk_starts: Vec<u32>,
+    /// Jump tables cut at their 1,024 entries, each counted once however many
+    /// jumps read it; the row `jump_entries_per_table` says only that one was.
+    pub jump_table_cuts: usize,
+    /// The RVAs of those tables in ascending order, the first 64 of them.
+    pub jump_table_cut_starts: Vec<u32>,
+    /// The caller's work scale this build ran at, one by default
+    /// ([`FunctionMapOptions::with_x86_work_scale`]); [`bounds`](Self::bounds)
+    /// shows the limits after it.
+    pub work_scale: u32,
     /// Filled by the private validation build and the lib's own tests only,
     /// read through [`validation_fields`](Self::validation_fields); empty in
     /// every other build. Private and present in every build (task
@@ -1369,15 +1385,20 @@ pub struct FunctionMapOptions {
     cancel: Option<crate::cancel::HeldProbe>,
     x86_trace: bool,
     x86_discovery_off: bool,
+    /// The caller's work scale; zero, the derived default, is one.
+    x86_work_scale: u32,
 }
 
-/// What a build's x86 discovery does: whether its trace is kept, and
-/// whether it runs at all ([`FunctionMapOptions::without_x86_discovery`]).
-/// The doors without options take the default: discovery on, no trace.
+/// What a build's x86 discovery does: whether its trace is kept, whether it
+/// runs at all ([`FunctionMapOptions::without_x86_discovery`]) and the
+/// caller's work scale ([`FunctionMapOptions::with_x86_work_scale`]; zero,
+/// the derived default, is one). The doors without options take the default:
+/// discovery on, no trace, the limits as they are.
 #[derive(Clone, Copy, Default)]
 struct X86Build {
     trace: bool,
     off: bool,
+    work_scale: u32,
 }
 
 impl FunctionMapOptions {
@@ -1439,10 +1460,50 @@ impl FunctionMapOptions {
         !self.x86_discovery_off
     }
 
+    /// Let this build's x86 discovery spend `scale` times its work limits,
+    /// for a caller analysing off-line who can pay for a deeper map. `scale`
+    /// is held to `1..=`[`MAX_X86_WORK_SCALE`](crate::limits::MAX_X86_WORK_SCALE):
+    /// below it is one, above it is the maximum, and
+    /// [`x86_work_scale`](Self::x86_work_scale) says which was taken. Without
+    /// this call, and at a scale of one, the limits are the default's and the
+    /// map is the default's.
+    ///
+    /// It multiplies the work limits as a set: instruction visits, relation
+    /// visits, relation entries, proposals, dispatch-slot reads and the SCC
+    /// allowance. The retained-bytes ceiling, the decode-cache allowance, the
+    /// shared decode budget and the library's fixed shape ceilings do not
+    /// move, so a scaled run that would hold more refuses by name instead.
+    ///
+    /// **That ceiling bounds what discovery counts, not the process.** It is
+    /// a limit on discovery's counted retention, and discovery may hold 4 MiB
+    /// more that it does not count (`X86_UNCOUNTED_BYTES`). Whatever the
+    /// caller holds, the image's backing, the other maps of the build and
+    /// what the allocator keeps are outside both, so no whole-process bound
+    /// follows from either figure, at any scale.
+    ///
+    /// **The time is the caller's.** Work and wall grow with the scale: a
+    /// map that took a minute can take hours, so give such a build a probe
+    /// ([`with_cancel`](Self::with_cancel)). A scaled map can still be cut:
+    /// every cut is a `Degraded` diagnostic as at the default, and the
+    /// `PE0370` summary names the scale. A scaled map has other functions, so
+    /// another fingerprint; a cache of maps keys on the scale too. It changes
+    /// nothing on a PE32+ image or without x86 discovery.
+    pub fn with_x86_work_scale(mut self, scale: u32) -> Self {
+        self.x86_work_scale = scale.clamp(1, crate::limits::MAX_X86_WORK_SCALE);
+        self
+    }
+
+    /// The work scale x86 discovery runs at: one unless
+    /// [`with_x86_work_scale`](Self::with_x86_work_scale) asked for more.
+    pub fn x86_work_scale(&self) -> u32 {
+        self.x86_work_scale.max(1)
+    }
+
     fn x86(&self) -> X86Build {
         X86Build {
             trace: self.x86_trace,
             off: self.x86_discovery_off,
+            work_scale: self.x86_work_scale(),
         }
     }
 
@@ -1462,6 +1523,7 @@ impl std::fmt::Debug for FunctionMapOptions {
             )
             .field("x86_trace", &self.x86_trace)
             .field("x86_discovery", &!self.x86_discovery_off)
+            .field("x86_work_scale", &self.x86_work_scale())
             .finish()
     }
 }
@@ -2008,7 +2070,10 @@ impl FunctionMap {
         // --- Discovery (wave 6 task 11b): direct calls inside `.pdata`'s
         // extents and relocated code pointers on x64; structural direct-call
         // discovery and explicit candidate refusals on x86. See the module doc.
-        let mut x86_trace = X86DiscoveryTrace::default();
+        let mut x86_trace = X86DiscoveryTrace {
+            work_scale: x86.work_scale.max(1),
+            ..X86DiscoveryTrace::default()
+        };
         // Review L-f: the seed table (one row per pre-discovery start) is
         // built only for a caller that asked for the trace.
         if keep_trace && !image.is_64_bit() {
@@ -2655,6 +2720,9 @@ impl FunctionMap {
         let mut diagnostics = image.diagnostics().clone();
         diagnostics.entries.append(&mut map.diagnostics.entries);
         map.diagnostics = diagnostics;
+        // After the last ask, so a free here is a cancel that waits for the
+        // finished map, and it grows with the pages the image holds.
+        checkpoint.release(image);
         Ok(map)
     }
 
@@ -3357,8 +3425,15 @@ fn discover(
         }
     } else if let Some(trace) = x86_trace {
         let known: BTreeSet<u32> = b.starts.keys().copied().collect();
-        let found =
-            x86::discover_metadata(image, &known, &mut budget, checkpoint, &b.data, b.has_cf);
+        let found = x86::discover_scaled(
+            image,
+            &known,
+            &mut budget,
+            checkpoint,
+            &b.data,
+            b.has_cf,
+            trace.work_scale,
+        );
         let seeds = std::mem::take(&mut trace.seeds);
         *trace = found.usage;
         trace.seeds = seeds;
@@ -4210,6 +4285,7 @@ mod tests {
         let off = X86Build {
             trace: false,
             off: true,
+            work_scale: 1,
         };
         let build = |budget| {
             cancel::uncancelled(FunctionMap::of_parsed_with_budgets(

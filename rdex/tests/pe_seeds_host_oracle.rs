@@ -16,12 +16,13 @@
 //! only if the host walked the scope table this reader reads), and makes
 //! the guarded indirect call and the `longjmp`.
 //!
-//! **Shipped `System32` DLLs**, the second leg: the four the other PE oracles
-//! compare, plus `shlwapi.dll` and `dbghelp.dll` (the two of the sample that
-//! carry TLS callbacks — compared with the loaded module's array through the
-//! relocation delta) and `appverifUI.dll` (the one image on this host with
-//! real XFG hashes: 42 of its 45 CFG entries). Every CFG, EH-continuation
-//! and long-jump entry is held to a code section; every address-taken IAT
+//! **Shipped DLLs**, the second leg: the four the other PE oracles compare,
+//! plus `shlwapi.dll` and `dbghelp.dll` (the two of the sample that carry TLS
+//! callbacks — compared with the loaded module's array through the relocation
+//! delta), `appverifUI.dll`, and [`XFG_WITNESS`], the SDK's `dxil.dll`, which
+//! carries real XFG hashes (536 of its 544 CFG entries, 2026-11-06). Every
+//! CFG, EH-continuation and long-jump entry is held to a code section; every
+//! address-taken IAT
 //! entry to a data section; every `__C_specific_handler` scope table (the
 //! handler resolved through the import thunk to `ntdll`) to its function;
 //! and the seed count per kind to a dated floor.
@@ -39,8 +40,18 @@
 //!   (`winnt.h` 10.0.28000 calls the flag deprecated) and emit no
 //!   `FID_XFG` entry, no hash, and a plain `__guard_dispatch_icall_fptr`
 //!   call; the x86 linker refuses it (LNK1246). The XFG hash reader's real
-//!   leg is `appverifUI.dll`; the fixture pins the *absence*, so a compiler
+//!   leg is [`XFG_WITNESS`]; the fixture pins the *absence*, so a compiler
 //!   that starts emitting them again is a red this file names.
+//! - **No image Windows delivers to `System32` carries XFG hashes.** Measured
+//!   2026-11-06 over every x64 PE under `System32`: 14 set
+//!   `IMAGE_GUARD_XFG_ENABLED` (`ttdrecordcpu.dll`, `wuapi.dll` and
+//!   `SIHClient.exe` among them) and none has one `FID_XFG` entry, so the flag
+//!   alone is no witness. The `WinSxS` store still holds older builds with
+//!   hashes, but their versioned paths are superseded payload, not what runs.
+//!   `appverifUI.dll` was this leg's image until the SDK
+//!   update of 2026-11-04 replaced it with build 10.1.28000.2705, which has
+//!   no XFG; `dxil.dll` is the SDK's too and can change the same way, so a
+//!   witness that lost its hashes is a red that says so, not a skip.
 //! - **One stride for every Guard table**, from `GuardFlags` bits 28..31: 5
 //!   on every CFG image here (2,720 of 2,781 `System32` DLLs). Read at 4,
 //!   the EH-continuation table is garbage.
@@ -56,10 +67,10 @@
 //!   `GS_HANDLER_DATA` `0x45, 0x40, 0x20` at `/Od` and `/O2` — cookie offset
 //!   `0x40`, `EHandler`, `HasAlignment`, `AlignedBaseOffset 0x40`,
 //!   `Alignment 0x20` — the 12-byte shape.
-//! - **`appverifUI.dll` is optional** (fix round 1, L11): absent, the XFG
-//!   leg is a named skip in lenient mode and a failure under the strict
-//!   variable; every other reference module is a failure by name, on
-//!   purpose, as in the other PE oracles.
+//! - **`appverifUI.dll` and [`XFG_WITNESS`] are optional** (fix round 1,
+//!   L11): absent, each is a named skip in lenient mode and a failure under
+//!   the strict variable; every other reference module is a failure by name,
+//!   on purpose, as in the other PE oracles.
 //!
 //! # Host requirements
 //!
@@ -77,7 +88,8 @@ const REQUIRE_PE_SEEDS_ORACLE: &str = "RDEX_REQUIRE_PE_SEEDS_ORACLE";
 
 /// The shipped images of the second leg, every one in
 /// `structure_census.rs`'s `PE_SAMPLE`: the four the PE oracles share, the
-/// two with TLS callbacks, and the one with XFG hashes.
+/// two with TLS callbacks, and `appverifUI.dll`, a small CFG image that came
+/// here for its XFG hashes and keeps its place for its tables.
 const REFERENCE_MODULES: &[(&str, &str)] = &[
     ("C:\\Windows\\System32\\wintrust.dll", "wintrust.dll"),
     ("C:\\Windows\\System32\\netapi32.dll", "netapi32.dll"),
@@ -88,10 +100,37 @@ const REFERENCE_MODULES: &[(&str, &str)] = &[
     ("C:\\Windows\\System32\\appverifUI.dll", "appverifUI.dll"),
 ];
 
-/// Modules of [`REFERENCE_MODULES`] a host may lack: the XFG leg's
-/// `appverifUI.dll`. Absent, the leg is a named skip in lenient mode and a
+/// The image of the XFG leg: real `FID_XFG` entries, each with its hash. Not
+/// in [`REFERENCE_MODULES`], by choice: `structure_census.rs` could count it
+/// through `PE_SAMPLE_OPTIONAL`, and does not, so that its presence counts stay
+/// over the images Windows delivers rather than move with an SDK update. The
+/// cost is that a data directory only this image declares goes unclassified.
+const XFG_WITNESS: (&str, &str) = (
+    "C:\\Program Files (x86)\\Windows Kits\\10\\Redist\\D3D\\x64\\dxil.dll",
+    "dxil.dll",
+);
+
+/// Modules a host may lack, neither of them part of Windows: `appverifUI.dll`
+/// and [`XFG_WITNESS`]. Absent, each is a named skip in lenient mode and a
 /// failure under [`REQUIRE_PE_SEEDS_ORACLE`].
-const OPTIONAL_MODULES: &[&str] = &["appverifUI.dll"];
+const OPTIONAL_MODULES: &[&str] = &["appverifUI.dll", XFG_WITNESS.1];
+
+/// What an optional module that cannot be read costs: a failure naming it
+/// under the strict variable, a skip naming it otherwise. An argument rather
+/// than [`strict`] so both answers can be exercised on any host.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+fn optional_module_unread(strict: bool, module: &str, path: &str, error: &str) {
+    let lost = if module == XFG_WITNESS.1 {
+        "the XFG-hash leg of this oracle did not run"
+    } else {
+        "this image's tables were not compared"
+    };
+    assert!(
+        !strict,
+        "{REQUIRE_PE_SEEDS_ORACLE}=1 but `{path}` cannot be read ({error}): {lost}"
+    );
+    eprintln!("skipping {module}: cannot read `{path}` ({error}); {lost}");
+}
 
 /// How many tests here skipped for want of a Windows x86-64 host.
 static ORACLE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
@@ -133,6 +172,21 @@ fn strict_mode_panics_on_skip() {
         ORACLE_SKIPPED.load(Ordering::Relaxed) > before,
         "a strict-mode skip must still be counted before it panics"
     );
+}
+
+#[test]
+fn a_missing_xfg_witness_is_a_failure_by_name_under_the_strict_rule() {
+    let (path, module) = XFG_WITNESS;
+    let failure = std::panic::catch_unwind(|| optional_module_unread(true, module, path, "gone"))
+        .expect_err("strict mode must not skip the XFG witness");
+    let text = failure
+        .downcast_ref::<String>()
+        .expect("a formatted message");
+    assert!(
+        text.contains(path) && text.contains("XFG-hash leg"),
+        "the failure names neither the image nor the leg: {text}"
+    );
+    optional_module_unread(false, module, path, "gone");
 }
 
 #[test]
@@ -1279,10 +1333,12 @@ mod host {
     // Leg 2: the shipped DLLs
     // -----------------------------------------------------------------------
 
-    /// Per module: the seed counts measured on 2026-09-19, as floors —
+    /// Per module: the seed counts measured on 2026-09-19 (the XFG witness
+    /// on 2026-11-06), as floors —
     /// `(module, cfg, eh_continuation, tls, scope-handled functions)`.
     /// A Windows update that lowers one is a red that says so, and the
-    /// number moves with a date.
+    /// number moves with a date. `dxil.dll` has no function under
+    /// `__C_specific_handler`, so its scope floor is 0.
     const FLOORS: &[(&str, usize, usize, usize, usize)] = &[
         ("wintrust.dll", 390, 37, 0, 25),
         ("netapi32.dll", 41, 9, 0, 2),
@@ -1291,7 +1347,16 @@ mod host {
         ("shlwapi.dll", 772, 3, 2, 4),
         ("dbghelp.dll", 3135, 291, 2, 72),
         ("appverifUI.dll", 45, 12, 0, 3),
+        ("dxil.dll", 544, 47, 0, 0),
     ];
+
+    /// `FID_XFG` entries [`XFG_WITNESS`](crate::XFG_WITNESS) must carry:
+    /// measured 536 on 2026-11-06 (`cargo test -p rdex --test
+    /// pe_seeds_host_oracle -- --nocapture`), set about 7% below, as the
+    /// frame-facts floors are. The margin only shows once the `dxil.dll` row of
+    /// [`FLOORS`] gives way: that row sits at the measurement, as every row
+    /// does, so a smaller rebuild is red there first, and by name.
+    const FLOOR_XFG_HASHES: usize = 500;
 
     #[test]
     fn every_shipped_table_lands_in_code_and_the_tls_arrays_are_the_loaded_modules() {
@@ -1301,23 +1366,20 @@ mod host {
         let mut compared_entries = 0usize;
         let mut compared_scopes = 0usize;
         let mut summary = Vec::new();
-        for (path, module) in REFERENCE_MODULES {
+        for (path, module) in REFERENCE_MODULES.iter().chain([&crate::XFG_WITNESS]) {
             let file = match crate::host_files::read(path) {
                 Ok(file) => file,
                 Err(error) if crate::OPTIONAL_MODULES.contains(module) => {
-                    // The XFG leg's image ships with Application Verifier's
-                    // UI on client and server SKUs, but it is not part of
-                    // the loader's own set: absent, the leg is skipped by
-                    // name in lenient mode and is a failure under the strict
+                    // These two come with the Windows SDK, not with
+                    // Windows: absent, the image is skipped by name in
+                    // lenient mode and is a failure under the strict
                     // variable, like every other host-capability skip here
                     // (fix round 1, L11).
-                    assert!(
-                        !crate::strict(),
-                        "{}=1 but `{path}` cannot be read ({error}): the XFG-hash leg of this oracle did not run",
-                        crate::REQUIRE_PE_SEEDS_ORACLE
-                    );
-                    eprintln!(
-                        "skipping {module}: cannot read `{path}` ({error}); the XFG-hash leg did not run"
+                    crate::optional_module_unread(
+                        crate::strict(),
+                        module,
+                        path,
+                        &error.to_string(),
                     );
                     continue;
                 }
@@ -1429,7 +1491,9 @@ mod host {
                 format!("ntdll+{:#x}", target - ntdll)
             };
 
-            // XFG: appverifUI.dll's hashes are real; nobody else's flag is set.
+            // XFG: the witness's hashes are real; no System32 image here has
+            // a hash. `appverifUI.dll` is not pinned either way: which SDK
+            // built it decides, and `hashed == flagged` still holds it.
             let hashed = seeds
                 .iter()
                 .filter(|seed| {
@@ -1450,25 +1514,31 @@ mod host {
                 hashed, flagged,
                 "{module}: a hash exactly where the flag is"
             );
-            if *module == "appverifUI.dll" {
-                assert_ne!(flags & IMAGE_GUARD_XFG_ENABLED, 0);
-                assert!(
-                    flagged >= 40,
-                    "{module}: 42 XFG entries measured 2026-09-19, {flagged} now"
-                );
-                for seed in &seeds {
-                    if let EntryKind::GuardCfFunction {
-                        xfg_hash: Some(hash),
-                        ..
-                    } = seed.kind
-                    {
-                        assert!(
-                            hash != 0 && hash != 0xCCCC_CCCC_CCCC_CCCC,
-                            "{module}: {seed:x?}'s hash is padding, not a hash"
-                        );
-                    }
+            // On every module, so the check is back the day a later SDK
+            // gives `appverifUI.dll` its hashes again.
+            for seed in &seeds {
+                if let EntryKind::GuardCfFunction {
+                    xfg_hash: Some(hash),
+                    ..
+                } = seed.kind
+                {
+                    assert!(
+                        hash != 0 && hash != 0xCCCC_CCCC_CCCC_CCCC,
+                        "{module}: {seed:x?}'s hash is padding, not a hash"
+                    );
                 }
-            } else {
+            }
+            if *module == crate::XFG_WITNESS.1 {
+                assert_ne!(
+                    flags & IMAGE_GUARD_XFG_ENABLED,
+                    0,
+                    "{module}: IMAGE_GUARD_XFG_ENABLED is clear, so this image no longer witnesses the XFG hash reader; find another with real FID_XFG entries"
+                );
+                assert!(
+                    flagged >= FLOOR_XFG_HASHES,
+                    "{module}: {flagged} XFG entries, under the floor of {FLOOR_XFG_HASHES} (536 measured 2026-11-06); the XFG hash reader needs an image that has them"
+                );
+            } else if *module != "appverifUI.dll" {
                 assert_eq!(flagged, 0, "{module}: no XFG on this image (2026-09-19)");
             }
 
@@ -1536,12 +1606,12 @@ mod host {
             }
             let (scope_seed_list, findings) = scope_seeds(&image, &resolver).expect("reads");
             assert!(findings.is_empty(), "{module}: {findings}");
+            // That there are any is the floor's to say, per module, in (d).
             assert!(
-                handled > 0
-                    && scope_seed_list
-                        .iter()
-                        .all(|seed| image.is_code_rva(rva_of(&image, seed))),
-                "{module}: {handled} __C_specific_handler functions"
+                scope_seed_list
+                    .iter()
+                    .all(|seed| image.is_code_rva(rva_of(&image, seed))),
+                "{module}: {handled} __C_specific_handler functions, a scope seed outside code"
             );
 
             // (d) The counts against the dated floors.

@@ -711,6 +711,8 @@ pub struct Checked {
     pub asks: usize,
     pub cancelled: bool,
     pub usage: Usage,
+    /// The unchanged peak-memory oracle bound, for headroom reports.
+    pub peak_limit: u64,
     /// The bytes the doors may decode: [`pdata_bound`] and the caller's
     /// ranges.
     pub decode_bound: u64,
@@ -772,6 +774,7 @@ pub fn check(input: &PdataInput) -> Result<Checked, String> {
     checked.usage = usage;
     checked.cpu = cpu;
     let bound = peak_bound(&built, checked.decode_bound);
+    checked.peak_limit = bound;
     if usage.peak as u64 > bound {
         return Err(format!(
             "an image of SizeOfImage {} with {} .pdata entries and a decode bound of {} held {} bytes at its peak, above the bound of {bound} (8 per image byte, 64 per byte the doors may decode, 256 per entry and 2 MiB)",

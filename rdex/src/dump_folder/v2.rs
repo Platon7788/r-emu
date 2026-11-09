@@ -48,6 +48,9 @@ use crate::process_snapshot::{
 use crate::teb_worlds::TebWidth;
 use crate::thread_context::{ProcessArchitecture, ThreadContext};
 
+#[path = "memory64.rs"]
+mod memory64;
+
 fn num(value: &Num) -> Option<u64> {
     value.clone().and_then(Result::ok)
 }
@@ -260,6 +263,14 @@ pub(crate) fn build(
                     "a memory-map row of unknown state: left out of the map, its file not used",
                     format!("{base:#x}: {other:?}"),
                 );
+                if !m.memory64_ranges.is_empty() {
+                    rows.push(Row {
+                        base,
+                        end: base.saturating_add(size),
+                        state: RegionState::Free,
+                        rights: None,
+                    });
+                }
                 continue;
             }
         };
@@ -287,7 +298,9 @@ pub(crate) fn build(
             base,
             end: base.saturating_add(size),
             state,
-            rights: protect.and_then(protect_rights),
+            rights: protect
+                .and_then(protect_rights)
+                .or_else(|| r.protection.as_deref().and_then(protection_rights)),
         });
         map.push(row);
     }
@@ -300,11 +313,13 @@ pub(crate) fn build(
         });
     }
     let has_map = !rows.is_empty();
+    let (memory64_pieces, memory64_keys) = memory64::build(loader, &m, &rows)?;
 
     // ---- modules, first pass ----
     let mut cands: Vec<Cand> = Vec::new();
     let mut skipped: Vec<SkippedModule> = Vec::new();
     let mut skipped_parts: Vec<(u64, u64, String, usize)> = Vec::new();
+    let mut unsupported_shape = None;
     for (index, e) in entries.iter().enumerate() {
         loader.checkpoint.check()?;
         let name = e
@@ -336,7 +351,20 @@ pub(crate) fn build(
         };
         let status = e.status.as_deref().unwrap_or("ok");
         let file_name = e.capture_file.clone().or_else(|| e.file.clone());
-        if status == "skipped" || file_name.is_none() {
+        let embedded = base.and_then(|base| {
+            let at = memory64_pieces
+                .partition_point(|p| p.base <= base)
+                .checked_sub(1)?;
+            memory64_pieces.get(at).filter(|p| base - p.base < p.len)
+        });
+        if status == "skipped" && embedded.is_some() {
+            loader.findings.note(
+                DUMP_FOLDER_PRODUCER_FINDING,
+                "a producer-skipped module is served from captured container bytes",
+                name.clone(),
+            );
+        }
+        if (status == "skipped" || file_name.is_none()) && embedded.is_none() {
             let reason = e
                 .skip_reason
                 .clone()
@@ -362,27 +390,36 @@ pub(crate) fn build(
             loader.unsettled("a module with a file and no base or size: skipped", name);
             continue;
         };
-        let file_name = file_name.unwrap_or_default();
+        let no_file = file_name.is_none();
+        let file_name = file_name.as_deref().unwrap_or("");
         let role = roles
-            .get(file_name.as_str())
+            .get(file_name)
             .map(|(role, _)| *role)
             .or(e.file_role.as_deref());
         let passport_dialect = role.is_none();
         let mut file = None;
         let mut headers = None;
-        if e.layout.as_deref().is_some_and(|l| l != "memory") {
+        if no_file || status == "skipped" {
+            // No separate captured module file; use the container below.
+        } else if e.layout.as_deref().is_some_and(|l| l != "memory") {
+            if loader.paths.file(file_name).is_ok_and(|file| file.len > 0) {
+                unsupported_shape = Some("module files in file layout");
+            }
             loader.findings.degraded(
                 DUMP_FOLDER_FILE_UNUSABLE,
                 "a module written in file layout: listed with no bytes (remapping it by its section table would present the dumper's transform as memory)",
                 name.clone(),
             );
         } else if vex0r && role != Some("captured") {
+            if loader.paths.file(file_name).is_ok_and(|file| file.len > 0) {
+                unsupported_shape = Some("module files whose role is not captured");
+            }
             loader.findings.degraded(
                 DUMP_FOLDER_FILE_UNUSABLE,
                 "a module whose file's role is not `captured`: listed with no bytes",
                 format!("{name}: {role:?}"),
             );
-        } else if let Some(resolved) = loader.file(&file_name, "a module") {
+        } else if let Some(resolved) = loader.file(file_name, "a module") {
             if let Some((_, h)) = loader.head(&resolved.path) {
                 headers = h;
             }
@@ -390,13 +427,23 @@ pub(crate) fn build(
             // the file (task R42).
             let (len, _) = loader.governed_by_header(
                 "a module",
-                &file_name,
+                file_name,
                 &resolved.path,
                 num(&e.file_size),
                 resolved.len,
                 headers.as_ref().and_then(Headers::mapped_extent),
             )?;
             file = Some((resolved.path, len));
+        }
+        if file.is_none()
+            && let Some(piece) = embedded
+        {
+            let relative = base - piece.base;
+            if let Some((_, parsed)) =
+                loader.head_at(&piece.file, piece.offset + relative, piece.len - relative)
+            {
+                headers = parsed;
+            }
         }
         let header_world = headers
             .as_ref()
@@ -431,10 +478,22 @@ pub(crate) fn build(
     }
 
     // ---- the worlds ----
-    let captured_64 = cands
-        .iter()
-        .any(|c| c.file.is_some() && c.world == Some(TebWidth::Bits64));
-    let (architecture, width, worlds) = match (bitness, wow64, captured_64) {
+    let native_context = m
+        .capture
+        .as_ref()
+        .and_then(|c| c.context_arch.as_deref())
+        .is_some_and(|arch| matches!(arch, "x64" | "amd64"));
+    let captured_64 = native_context
+        || memory64_pieces.iter().any(|p| p.base + p.len > 1 << 32)
+        || cands.iter().any(|c| {
+            let at = memory64_pieces.partition_point(|p| p.base <= c.base);
+            let embedded = at
+                .checked_sub(1)
+                .and_then(|i| memory64_pieces.get(i))
+                .is_some_and(|p| c.base - p.base < p.len);
+            (c.file.is_some() || embedded) && c.world == Some(TebWidth::Bits64)
+        });
+    let (mut architecture, width, worlds) = match (bitness, wow64, captured_64) {
         (32, true, true) => (
             ProcessArchitecture::X86,
             AddressWidth::Bits64,
@@ -456,7 +515,26 @@ pub(crate) fn build(
             ProcessWorlds::Native,
         ),
     };
+    if let Some(arch) = m.capture.as_ref().and_then(|c| c.context_arch.as_deref()) {
+        architecture = match arch {
+            "x86" | "i386" if bitness == 32 => ProcessArchitecture::X86,
+            "x64" | "amd64" if width == AddressWidth::Bits64 => ProcessArchitecture::X64,
+            _ => {
+                return Err(DumpFolderRefusal::UnsupportedCapture {
+                    shape: format!("capture.context_arch {arch:?} for {bitness}-bit process"),
+                });
+            }
+        };
+    }
     let limit = width.limit();
+    if memory64_pieces
+        .iter()
+        .any(|p| u128::from(p.base) + u128::from(p.len) > limit)
+    {
+        return Err(DumpFolderRefusal::UnsupportedCapture {
+            shape: "Memory64 ranges outside the process address width".into(),
+        });
+    }
 
     // ---- observations ----
     let mut observed: BTreeMap<u64, Vec<&Observation>> = BTreeMap::new();
@@ -471,6 +549,11 @@ pub(crate) fn build(
     }
 
     // ---- modules, second pass ----
+    let has_memory64 = !memory64_pieces.is_empty();
+    let memory64_extents: Vec<_> = memory64_pieces
+        .iter()
+        .map(|p| (p.base, p.base + p.len))
+        .collect();
     let mut pieces: Vec<Piece> = Vec::new();
     let mut modules: Vec<ModulePart> = Vec::new();
     let mut folder_modules: Vec<FolderModule> = Vec::new();
@@ -566,7 +649,7 @@ pub(crate) fn build(
             }
         }
         if has_map {
-            let row = rows.partition_point(|r| r.base <= base);
+            let row = map.partition_point(|r| r.base <= base);
             let image_row = row
                 .checked_sub(1)
                 .map(|i| &map[i])
@@ -769,6 +852,10 @@ pub(crate) fn build(
     let mut sources: Vec<Source> = Vec::new();
     // A5 (review I1): by base, then file name (the findings' order; the
     // bytes' order is `place`'s).
+    // Captured module files keep their established precedence. Memory64
+    // fills their gaps before ordinary region files, so the module header
+    // used above describes the bytes served at that module's base.
+    pieces.extend(memory64_pieces);
     let mut ordered: Vec<&Region> = raw_rows.iter().collect();
     ordered.sort_by(|a, b| (num(&a.base), &a.file).cmp(&(num(&b.base), &b.file)));
     for r in ordered {
@@ -801,7 +888,11 @@ pub(crate) fn build(
         };
         let has_bytes = r.file.is_some() || !r.capture_segments.is_empty();
         if !has_bytes {
-            if state == Some("commit") {
+            let at = memory64_extents.partition_point(|p| p.1 <= base);
+            let embedded = memory64_extents
+                .get(at)
+                .is_some_and(|p| p.0 < base.saturating_add(size));
+            if state == Some("commit") && !(has_memory64 && embedded) {
                 let reason = r.skip_reason.as_deref().unwrap_or("(no reason)");
                 // One finding, counting the rows (findings aggregate),
                 // the producer's skip_reason in each example, never in the
@@ -962,19 +1053,46 @@ pub(crate) fn build(
     // refused (review N3).
     let region_files = place(loader, &mut pieces, sources);
     let pieces = disjoint(loader, pieces);
+    if pieces.is_empty()
+        && let Some(shape) = unsupported_shape
+    {
+        return Err(DumpFolderRefusal::UnsupportedCapture {
+            shape: shape.into(),
+        });
+    }
     // Keyed by the pieces' own paths, not a copy per piece (review I4).
     let mut mapped_of: HashMap<&std::path::Path, u64> = HashMap::new();
     for piece in &pieces {
         *mapped_of.entry(piece.file.as_path()).or_insert(0) += piece.len;
     }
+    let mut total = 0;
+    let mut prefix = vec![0u64];
+    for piece in &pieces {
+        total += piece.len;
+        prefix.push(total);
+    }
+    let before = |address: u64| {
+        let at = pieces.partition_point(|p| p.base + p.len <= address);
+        prefix[at]
+            + pieces
+                .get(at)
+                .map_or(0, |p| address.saturating_sub(p.base).min(p.len))
+    };
     for region in &mut folder_regions {
         let mut mapped = 0;
-        if let Some(file) = &region.file {
+        if has_memory64 {
+            let end = region.base.saturating_add(region.size);
+            mapped = before(end) - before(region.base);
+        } else if let Some(file) = &region.file {
             mapped += mapped_of.get(file.as_path()).copied().unwrap_or(0);
         }
         region.mapped = mapped;
     }
-    let mut key_v2 = Vec::new();
+    let mut key_v2: Vec<_> = memory64_keys
+        .into_iter()
+        .filter(|file| mapped_of.get(file.path.as_path()).copied().unwrap_or(0) > 0)
+        .collect();
+    let has_final_memory64 = !key_v2.is_empty();
     for (base, size, path, declared) in module_files.into_iter().chain(region_files) {
         if mapped_of.get(path.as_path()).copied().unwrap_or(0) > 0 {
             key_v2.push(KeyFile {
@@ -1118,6 +1236,11 @@ pub(crate) fn build(
         skipped_modules: skipped,
         regions: folder_regions,
     };
+    let key_layout = if has_final_memory64 {
+        pieces.clone()
+    } else {
+        Vec::new()
+    };
     Ok(Built {
         plan: Plan {
             architecture,
@@ -1129,6 +1252,7 @@ pub(crate) fn build(
             regions: has_map.then_some(map),
             declared_peb,
             key_v2,
+            key_layout,
         },
         passport,
         legacy,

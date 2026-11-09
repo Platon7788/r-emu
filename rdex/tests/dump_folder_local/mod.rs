@@ -23,6 +23,13 @@ use std::path::{Path, PathBuf};
 pub enum Kind {
     /// A folder that opens.
     Opens,
+    /// Opens fully, but has no independent VectRE recording yet.
+    OpensUnrecorded,
+    /// Opens through Memory64; the legacy recording plan cannot open it.
+    /// Independently checked against the minidump's Memory64List instead.
+    Memory64Unrecorded,
+    /// A producer staging directory containing metadata only.
+    Staging,
     /// A kernel capture: refused `PE0281`.
     Kernel,
     /// An empty placeholder beside its published sibling: `NoManifest`
@@ -43,9 +50,9 @@ pub struct Folder {
 /// The corpus and its records.
 ///
 /// `taxonomy.tsv` holds one directory per line, `<kind>\t<path>[\t<tags>]`,
-/// `kind` one of `opens`, `kernel`, `placeholder`, `tags` comma-separated;
-/// `#` starts a comment. A directory one or two levels under the root that
-/// it does not list holds no manifest: a container of others.
+/// `kind` one of `opens`, `opens-unrecorded`, `memory64-unrecorded`, `kernel`, `placeholder`,
+/// `staging`, `tags` comma-separated; `#` starts a comment. Every descendant
+/// directory is visited. An unlisted directory must hold no manifest.
 pub struct Local {
     pub root: PathBuf,
     pub records: PathBuf,
@@ -64,7 +71,16 @@ impl Local {
 
     /// The folders that open.
     pub fn opens(&self) -> Vec<&str> {
-        self.of(Kind::Opens)
+        self.folders
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    Kind::Opens | Kind::OpensUnrecorded | Kind::Memory64Unrecorded
+                )
+            })
+            .map(|f| f.path.as_str())
+            .collect()
     }
 
     /// The folders carrying `tag`.
@@ -135,6 +151,9 @@ pub fn local(required: bool, what: &str) -> Option<Local> {
         let mut cols = line.split('\t');
         let kind = match cols.next() {
             Some("opens") => Kind::Opens,
+            Some("opens-unrecorded") => Kind::OpensUnrecorded,
+            Some("memory64-unrecorded") => Kind::Memory64Unrecorded,
+            Some("staging") => Kind::Staging,
             Some("kernel") => Kind::Kernel,
             Some("placeholder") => Kind::Placeholder,
             other => panic!("{}:{}: kind {other:?}", taxonomy.display(), n + 1),
@@ -159,21 +178,66 @@ pub fn local(required: bool, what: &str) -> Option<Local> {
     })
 }
 
-/// Every directory one and two levels under `root`, `\`-separated.
+/// Every descendant directory, `\`-separated. Enumeration errors and links
+/// are explicit failures: neither an inaccessible subtree nor a cycle can
+/// make a corpus capture silently disappear.
 pub fn directories(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(root).unwrap().flatten() {
-        if !entry.path().is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        out.push(name.clone());
-        for inner in std::fs::read_dir(entry.path()).unwrap().flatten() {
-            if inner.path().is_dir() {
-                out.push(format!("{name}\\{}", inner.file_name().to_string_lossy()));
+    let mut pending = vec![(root.to_path_buf(), String::new())];
+    while let Some((path, prefix)) = pending.pop() {
+        for entry in std::fs::read_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        {
+            let entry = entry.unwrap();
+            let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                assert_eq!(
+                    meta.file_attributes() & 0x400,
+                    0,
+                    "corpus reparse point: {}",
+                    entry.path().display()
+                );
             }
+            assert!(
+                !meta.file_type().is_symlink(),
+                "corpus link: {}",
+                entry.path().display()
+            );
+            if !meta.is_dir() {
+                continue;
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .expect("UTF-8 corpus directory name");
+            let relative = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}\\{name}")
+            };
+            out.push(relative.clone());
+            pending.push((entry.path(), relative));
         }
     }
     out.sort();
     out
+}
+
+/// Staging may reserve an owner and empty directories, but no capture
+/// payload. A manifest or any other file requires explicit classification.
+pub fn staging_metadata_only(root: &Path) -> bool {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if !kind.is_file() || entry.file_name() != ".capture-owner" {
+                return false;
+            }
+        }
+    }
+    true
 }

@@ -382,7 +382,14 @@ pub enum FrameFactsError {
         /// The link.
         depth: usize,
     },
-    /// `PE0323`: `UWOP_SET_FPREG` in an info whose `FrameRegister` is zero.
+    /// `PE0323`: `UWOP_SET_FPREG` in an info whose `FrameRegister` is zero,
+    /// a hand-written `.setframe rax, 0` (14 functions each of `quartz.dll`
+    /// and `mfperfhelper.dll`). [`virtual_unwind`](crate::unwind::virtual_unwind)
+    /// unwinds such a frame as the host does, `Rsp` from `Rax`, but there
+    /// are no facts to state: the establisher frame stays the body's `Rsp`,
+    /// these functions move it, and the saves read off it, so a slot is no
+    /// fixed distance from the entry (measured,
+    /// `tests/frame_facts_host_oracle.rs`).
     SetFpregWithoutFrameRegister {
         /// The module's base.
         base: u64,

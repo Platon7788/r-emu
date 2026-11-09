@@ -59,9 +59,9 @@
 //! the loaded module), three address-taken functions in the CFG table, one
 //! `setjmp` return in the long-jump table, one address-taken import in the
 //! IAT-entry table, three EH continuations. The second leg is the shipped
-//! `System32` DLLs: `shlwapi.dll` and `dbghelp.dll` carry two TLS callbacks
-//! each, compared against the loaded module's array through the relocation
-//! delta; `appverifUI.dll` carries 42 real XFG hashes. And the scope tables
+//! DLLs: `shlwapi.dll` and `dbghelp.dll` carry two TLS callbacks each,
+//! compared against the loaded module's array through the relocation delta;
+//! the Windows SDK's `dxil.dll` carries 536 real XFG hashes. And the scope tables
 //! `seh.c`'s functions get are compared with the source's `__try` shapes and
 //! read by the same reader the exception dispatcher's shim uses.
 
@@ -423,7 +423,8 @@ pub(crate) fn push_checked(
 /// previous section's or the headers' last eight bytes as a hash (fix round
 /// 1, L1). Reads what is there and checks nothing else — the flag byte is
 /// what says whether the bytes are a hash (`IMAGE_GUARD_FLAG_FID_XFG`), and
-/// the caller asks only then. Measured on `appverifUI.dll` (42 entries): the
+/// the caller asks only then. Measured on the `appverifUI.dll` of 2026-09-19
+/// (42 entries; its later builds have none): the
 /// hash's **low byte** — the first of the eight in the file — is
 /// `0x71`..`0x7f` on every entry (`7148da56963ef185` on disk is
 /// `0x85f13e9656da4871`), the low bits the XFG scheme sets to mark a hash.

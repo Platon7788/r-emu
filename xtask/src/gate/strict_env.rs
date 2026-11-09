@@ -388,7 +388,8 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // owner's O5). `rdex/tests/dump_folder_corpus.rs`, `dump_folder_parity.rs`,
     // `dump_folder_open_cost.rs` and the real rows of
     // `dump_folder_states_test.rs` read the owner's read-only vex0r folders,
-    // a local corpus outside git (`RDEX_DUMP_FOLDER_CORPUS`), and the
+    // as does the off-line, `#[ignore]`d `x86_dump_headroom.rs` (task
+    // X86-TAILS), a local corpus outside git (`RDEX_DUMP_FOLDER_CORPUS`), and the
     // records made from them (`RDEX_DUMP_FOLDER_RECORDS`: the taxonomy and
     // VectRE's recorded vectors of 182338d7). The pre-flight refuses a host
     // without them by name (`XTASK_DUMP_FOLDER_CORPUS` is its seam); unset,

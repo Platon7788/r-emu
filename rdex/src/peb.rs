@@ -915,10 +915,22 @@ pub struct LdrEntry {
     /// `FullDllName`: the path the loader recorded.
     pub full_name: String,
     /// `Flags`, the `ULONG` right after `BaseDllName` (x64 `+0x68`, x86
-    /// `+0x34`). See [`LDR_FLAG_PROCESS_ATTACH_CALLED`] for the one bit
-    /// read.
+    /// `+0x34`). See [`LDR_FLAG_PROCESS_ATTACH_CALLED`] and
+    /// [`LDR_FLAG_SHIM_DLL`] for the bits interpreted by readers.
     pub flags: u32,
 }
+
+/// `LDR_DATA_TABLE_ENTRY.Flags` bit 8 (`ShimDll` in the public symbols):
+/// the loader marks its shim engine and the shim DLLs it loads with it.
+/// It is not bit 11 (`ShimEngineCalloutSent`), which reports a notification
+/// and does not identify a shim module.
+///
+/// Read from x64 and x86 ntdll PDB type records on 2026-11-08. Independently
+/// checked against the loader: `LdrpInitShimEngine` sets this bit on its
+/// engine's entry before storing its `DllBase` in `g_pShimEngineModule`;
+/// `LdrpLoadShimEngine` sets the same bit on shim DLL entries. The rebuild
+/// uses captured entry bytes, never a filename or a fixed target RVA.
+pub const LDR_FLAG_SHIM_DLL: u32 = 0x100;
 
 /// `LDR_DATA_TABLE_ENTRY.Flags` bit 19 (`ProcessAttachCalled` in the public
 /// symbols): set once the loader has run the image's initialisation. An

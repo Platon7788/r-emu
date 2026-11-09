@@ -473,6 +473,9 @@ fn ends_a_run(instruction: &Instruction) -> bool {
 pub(crate) struct Unit {
     pub codes: Vec<Code>,
     agree: [OnceCell<Option<u64>>; 16],
+    /// Code ranges in address order; `None` retains the general overlapping
+    /// range rule. The decoder's folded units have disjoint ranges.
+    boundary_order: OnceCell<Option<Vec<usize>>>,
 }
 
 impl Unit {
@@ -534,6 +537,7 @@ impl Unit {
         Unit {
             codes,
             agree: Default::default(),
+            boundary_order: OnceCell::new(),
         }
     }
 
@@ -547,7 +551,33 @@ impl Unit {
 
     /// Whether `va` is an instruction boundary of this unit's code.
     pub fn is_boundary(&self, va: u64) -> bool {
-        self.codes.iter().any(|c| c.holds(va) && c.is_boundary(va))
+        if self.codes.len() <= 1 {
+            return self
+                .codes
+                .first()
+                .is_some_and(|c| c.holds(va) && c.is_boundary(va));
+        }
+        let order = self.boundary_order.get_or_init(|| {
+            let mut order: Vec<_> = (0..self.codes.len())
+                .filter(|&i| !self.codes[i].insns.is_empty())
+                .collect();
+            order.sort_unstable_by_key(|&i| self.codes[i].insns[0].ip());
+            let disjoint = order.windows(2).all(|pair| {
+                self.codes[pair[0]].insns.last().unwrap().next_ip()
+                    <= self.codes[pair[1]].insns[0].ip()
+            });
+            disjoint.then_some(order)
+        });
+        match order {
+            Some(order) => {
+                let at = order.partition_point(|&i| self.codes[i].insns[0].ip() <= va);
+                at > 0 && {
+                    let code = &self.codes[order[at - 1]];
+                    code.holds(va) && code.is_boundary(va)
+                }
+            }
+            None => self.codes.iter().any(|c| c.holds(va) && c.is_boundary(va)),
+        }
     }
 
     /// Where the code says one function ends and the next begins: an
@@ -1480,6 +1510,8 @@ pub(crate) enum Extents<'x> {
 /// ranges in its plans and its check keys at once — 5.7 MB for a 90 KB
 /// image of 720 fragments and 450 dispatches (task FUZZ fix round 2, the
 /// `pointer_tables` target).
+/// Output sites now share the original ranges and membership/hash index too;
+/// cloning a site's extent no longer copies the ranges (PT-EXTENT-MEMORY).
 fn extent_of(
     module: &Module<'_>,
     extents: &Extents<'_>,
@@ -1492,7 +1524,7 @@ fn extent_of(
             return pdata_extent
                 .get_or_init(|| {
                     Arc::new(FunctionExtent::Pdata {
-                        ranges: ranges.clone(),
+                        ranges: ranges.clone().into(),
                     })
                 })
                 .clone();
@@ -1823,6 +1855,7 @@ fn finish_site(
         index,
         through_stub: stub.map(|(_, at)| at),
         base_inferred: load.base_inferred,
+        // The value clone shares its original ranges and membership/hash index.
         function: Arc::unwrap_or_clone(extent),
     };
     match existing {
@@ -1914,8 +1947,7 @@ fn describe(extent: &FunctionExtent) -> String {
                 .map(|(b, e)| format!("{b:#x}..{e:#x}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let low = ranges.iter().map(|r| r.0).min().unwrap_or(0);
-            let high = ranges.iter().map(|r| r.1).max().unwrap_or(0);
+            let (low, high) = ranges.span();
             format!(
                 "{named} and {} more of {} ranges, all within {low:#x}..{high:#x}",
                 ranges.len() - RANGES_NAMED,
@@ -2076,4 +2108,46 @@ fn report(
         SiteError::Fatal(error) => return Err(error),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_unit_boundaries_match_the_old_fragment_walk() {
+        let mut random = 0x8937_021b_44a1_627du64;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random
+        };
+        let never = Checkpoint::never();
+        for case in 0..64 {
+            let mut codes = Vec::new();
+            for i in 0..case {
+                let begin = if case % 2 == 0 { next() % 2048 } else { i * 32 };
+                let bytes = if i % 7 == 0 {
+                    &[][..]
+                } else {
+                    &[0x48, 0x83, 0xec, 0x28, 0x90, 0xc3][..]
+                };
+                codes.push(Code::decode(bytes, begin, true, &mut never.stride(1)));
+            }
+            codes.reverse();
+            let unit = Unit {
+                codes,
+                agree: Default::default(),
+                boundary_order: OnceCell::new(),
+            };
+            for va in (0..2056).chain([u64::MAX]) {
+                let old = unit
+                    .codes
+                    .iter()
+                    .any(|code| code.holds(va) && code.is_boundary(va));
+                assert_eq!(unit.is_boundary(va), old, "case {case}, VA {va}");
+            }
+        }
+    }
 }

@@ -216,6 +216,24 @@ fn is_compile_time_size(size: &str) -> bool {
 /// calls.
 const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
+        "cancel.rs",
+        "capacity - values.len()",
+        1,
+        "a short list grown to the capacity its one caller, the containment index's `list_room`, chose from the list's own length and admitted under the retained-bytes ceiling with its old and new blocks together; no PE-declared count",
+    ),
+    (
+        "cancel.rs",
+        "capacity",
+        1,
+        "a long list's new block beside the old one, at the capacity `list_room` chose from the list's own length and admitted under the retained-bytes ceiling with both blocks counted, so it is the same memory `reserve_exact` takes; no PE-declared count",
+    ),
+    (
+        "function_map/x86/levels.rs",
+        "spans.len()",
+        1,
+        "a level's prefix maximum, one u32 per span the level already holds, each span charged to the relation-entry bound when it was made; no PE-declared count",
+    ),
+    (
         "function_map/x86/source_rollback.rs",
         "n",
         4,
@@ -438,16 +456,16 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "cxx_records: the targets of one FuncInfo's records already read and kept (admitted from its header's counts, each held to its ceiling), handed to one walk step, a term of X86_UNCOUNTED_BYTES (C1d)",
     ),
     (
+        "function_map/x86/support.rs",
+        "dirty.len()",
+        1,
+        "candidates_under: room for the ids of a list already built and held, each a node's, at most the node cap; the extend it replaces grew by the same amount (X86-DUMP-BOUNDS fix round 6)",
+    ),
+    (
         "function_map/x86.rs",
         "self.word_count()",
         1,
         "Sites::fill: one bit per byte the image holds (an eighth of the bytes present), the size charged to the retained-bytes ceiling before it is made (C1 part 2)",
-    ),
-    (
-        "function_map/x86/relations.rs",
-        "capacity - list.len()",
-        1,
-        "a sync's staging list (rows, starts, spans or joined pairs it has already made from retained bodies) doubling, or grown to fit one retained owner's strong rows or spans, already counted from its body (C1c), charged to the retained-bytes ceiling first with its old and new blocks both held during the copy (C1b); no PE-declared count",
     ),
     (
         "function_map/x86/levels.rs",

@@ -88,10 +88,11 @@
 //! `/guard:xfg`, set `IMAGE_GUARD_XFG_ENABLED` (which `winnt.h` 10.0.28000
 //! marks *deprecated*) and emit **no** hash and no `FID_XFG` entry — the
 //! indirect call goes through `__guard_dispatch_icall_fptr`, not the XFG
-//! dispatch; the x86 linker refuses `/GUARD:XFG` outright (LNK1246). The
-//! one shipped image on this host that carries real hashes is
-//! `C:\Windows\System32\appverifUI.dll` (42 of 45 entries), and that is
-//! the oracle's second leg for them.
+//! dispatch; the x86 linker refuses `/GUARD:XFG` outright (LNK1246). No
+//! image Windows delivers to `System32` carries real hashes (measured
+//! 2026-11-06), so the oracle's second leg for them is the Windows SDK's
+//! `dxil.dll` (536 of 544 entries); `appverifUI.dll` held that place until
+//! the SDK build of 2026-11-04, which has none.
 //!
 //! # Offsets
 //!

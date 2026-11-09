@@ -80,6 +80,17 @@ fn recorded(local: &Local) -> BTreeMap<String, Recorded> {
         .filter(|l| !l.starts_with('#') && !l.is_empty())
     {
         let cols: Vec<&str> = line.split('\t').collect();
+        assert!(
+            !matches!(
+                local.kind_of(cols[1]),
+                Some(
+                    dump_folder_local::Kind::OpensUnrecorded
+                        | dump_folder_local::Kind::Memory64Unrecorded
+                )
+            ),
+            "{}: unrecorded folders must not acquire recordings from our own replay",
+            cols[1]
+        );
         let entry = out.entry(cols[1].to_string()).or_default();
         match cols[0] {
             "F" => entry.key = cols[3].to_string(),
@@ -131,7 +142,8 @@ fn v1_keys_and_vectres_entries_are_vectres_on_every_folder() {
     let Some(local) = corpus() else { return };
     let root = &local.root;
     let recorded = recorded(&local);
-    let listed = local.opens().len() + local.of(dump_folder_local::Kind::Kernel).len();
+    let listed = local.of(dump_folder_local::Kind::Opens).len()
+        + local.of(dump_folder_local::Kind::Kernel).len();
     assert_eq!(
         recorded.len(),
         listed,
@@ -532,7 +544,10 @@ fn v2_keys_are_pinned_and_differ_from_v1_only_by_declared_reasons() {
     }
     println!("{}", out.join("\n"));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert_eq!(out.len(), 2 + local.opens().len());
+    assert_eq!(
+        out.len(),
+        2 + local.of(dump_folder_local::Kind::Opens).len()
+    );
 }
 
 // ---------------------------------------------------------------------------

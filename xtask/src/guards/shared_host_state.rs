@@ -327,6 +327,11 @@ const REVIEWED_RENAMES: &[(&str, &str, &str)] = &[
         "std::fs::rename(&temporary, &path)",
         "replaces a one-line holder note, a file; a refusal leaves the old note",
     ),
+    (
+        "rdex/tests/function_map_host_oracle.rs",
+        "std::fs::rename(&temporary, &target).expect(\"publish function-map audit record\");",
+        "atomically replaces one closed per-run JSON audit file, not a staged build or executable cache; the shared host lock serializes runs and width-prefixed names separate parallel x64/x86 readers",
+    ),
 ];
 
 /// **No `rdex` test publishes with a rename of its own** (task

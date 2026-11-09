@@ -38,6 +38,19 @@ pub fn pattern_at(address: u64) -> u64 {
     address ^ PATTERN_KEY
 }
 
+/// What eight bytes at `address` read on the pattern, on the 8-byte grid or
+/// off it: an `ALLOC_LARGE` of any byte count, or a `SAVE_NONVOL_FAR` of any
+/// displacement, can put a slot between two pattern values, and the read
+/// takes the end of one and the start of the next.
+pub fn pattern_value(address: u64) -> u64 {
+    let shift = (address % 8) * 8;
+    let low = pattern_at(address - address % 8);
+    if shift == 0 {
+        return low;
+    }
+    low >> shift | pattern_at(address - address % 8 + 8) << (64 - shift)
+}
+
 /// The nonvolatile registers' starting values: recognisable, and not
 /// pattern values, so a register the unwind did not restore is told apart
 /// from one it restored from a slot.
@@ -220,9 +233,79 @@ pub fn probe(
     })
 }
 
+/// The integer registers `facts`' chain saves with `UWOP_SAVE_NONVOL_FAR`,
+/// read from the `UNWIND_INFO` bytes: the reader folds that op into
+/// `SaveNonvol`, and the form is what the host answers differently for.
+pub fn far_integer_saves(memory: &dyn MemoryTrait, base: u64, facts: &FrameFacts) -> Vec<u8> {
+    const UWOP_ALLOC_LARGE: u8 = 1;
+    const UWOP_SAVE_NONVOL: u8 = 4;
+    const UWOP_SAVE_NONVOL_FAR: u8 = 5;
+    const UWOP_EPILOG: u8 = 6;
+    const UWOP_SAVE_XMM128: u8 = 8;
+    const UWOP_SAVE_XMM128_FAR: u8 = 9;
+    let mut far = Vec::new();
+    for link in &facts.chain {
+        let info = base + u64::from(link.entry.unwind_info);
+        let mut header = [0u8; 4];
+        if memory.read(info, &mut header).is_err() {
+            continue;
+        }
+        let count = usize::from(header[2]);
+        let mut codes = vec![0u8; count * 2];
+        if memory.read(info + 4, &mut codes).is_err() {
+            continue;
+        }
+        let mut slot = 0;
+        while slot < count {
+            let (op, op_info) = (codes[slot * 2 + 1] & 0xf, codes[slot * 2 + 1] >> 4);
+            if op == UWOP_SAVE_NONVOL_FAR {
+                far.push(op_info);
+            }
+            slot += match op {
+                UWOP_ALLOC_LARGE if op_info == 0 => 2,
+                UWOP_ALLOC_LARGE | UWOP_SAVE_NONVOL_FAR | UWOP_SAVE_XMM128_FAR => 3,
+                UWOP_SAVE_NONVOL | UWOP_EPILOG | UWOP_SAVE_XMM128 => 2,
+                _ => 1,
+            };
+        }
+    }
+    far
+}
+
+/// The host's `restored_from` with the slot `facts` name written in for each
+/// register of `far` the host left empty, and how many there were.
+///
+/// `RtlVirtualUnwind` restores a `UWOP_SAVE_NONVOL_FAR` register and writes
+/// no `IntegerContext` pointer for it, though it writes one for every other
+/// save, `UWOP_SAVE_XMM128_FAR` included (measured 2026-11-06 on `nvcpl.dll`
+/// and on the fixture in `virtual_unwind_host_oracle.rs`). So the pointer
+/// cannot say where such a register came from, and what [`compare`] then
+/// judges it by is its value: the pattern read at the slot the facts name.
+/// Only a register with a far save and no pointer is touched, so a near save
+/// with no pointer stays a disagreement.
+pub fn far_saves_by_value(
+    facts: &FrameFacts,
+    probe: &Probe,
+    restored_from: &ContextPointers,
+    far: &[u8],
+) -> (ContextPointers, usize) {
+    let mut pointers = restored_from.clone();
+    let mut judged = 0;
+    for register in far {
+        let index = usize::from(*register);
+        if pointers.integer[index].is_none()
+            && let Some(slot) = facts.integer_slot(*register)
+        {
+            pointers.integer[index] = Some(probe.entry_rsp.wrapping_add_signed(slot));
+            judged += 1;
+        }
+    }
+    (pointers, judged)
+}
+
 /// Compare what an unwinder restored from `probe` with `facts`: the slot
-/// each register came from (`restored_from`), the values (an aligned slot's
-/// is [`pattern_at`] it), `Rsp` and `Rip`.
+/// each register came from (`restored_from`), the values (each slot's is
+/// [`pattern_value`] there), `Rsp` and `Rip`.
 pub fn compare(
     facts: &FrameFacts,
     probe: &Probe,
@@ -244,12 +327,8 @@ pub fn compare(
                 "register {register}: the facts say {expected:#x?}, the unwinder restored it from {actual:#x?}"
             ));
         }
-        // An aligned slot's value is the pattern's; a slot off the 8-byte
-        // grid (an `ALLOC_LARGE` of any byte count can put one there) reads
-        // two halves of neighbours, so only where it is from is compared.
         if let Some(slot) = expected
-            && slot % 8 == 0
-            && gpr[usize::from(register)] != pattern_at(slot)
+            && gpr[usize::from(register)] != pattern_value(slot)
         {
             return Verdict::Disagrees(format!(
                 "register {register}: restored from {slot:#x} but holds {:#x}, not the pattern's value there",

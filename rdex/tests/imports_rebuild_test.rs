@@ -1702,3 +1702,344 @@ mod host {
         );
     }
 }
+
+// ===========================================================================
+// Captured shim redirects (host-free, both thunk widths)
+// ===========================================================================
+
+mod shim_redirects {
+    use super::*;
+    use rdex::pe_imports_rebuild::{
+        ImportRebuildContext, PeImportsRebuildError, rebuild_imports_from_memory_with_context_typed,
+    };
+    use rdex::peb::LDR_FLAG_SHIM_DLL;
+    use rdex::{ProcessArchitecture, read_pe_imports_from_memory};
+    use remu64::Permission;
+
+    const IMPORTER: u64 = 0x30_0000;
+    const SHIM: u64 = 0x20_0000;
+    const PEB: u64 = 0x1_0000;
+    const LDR: u64 = 0x1_1000;
+    const ENTRY: u64 = 0x1_2000;
+    const SHIM_TARGET: u64 = SHIM + 0x1010;
+
+    struct Captured {
+        memory: Memory,
+        modules: Vec<ModuleInfo>,
+        imports: Vec<PeImport>,
+        iat: (u32, u32),
+        directory: u32,
+        architecture: ProcessArchitecture,
+    }
+
+    fn pointer(memory: &mut Memory, at: u64, value: u64, width: usize) {
+        memory
+            .write_code(at, &value.to_le_bytes()[..width])
+            .unwrap();
+    }
+
+    fn captured(width: usize, shim_name: &str, flags: u32) -> Captured {
+        let libraries = [
+            Library::new(
+                "original-a.dll",
+                &[Wanted::Name("KeepThisName"), Wanted::Ordinal(42)],
+            ),
+            Library::new("original-b.dll", &[Wanted::Name("OtherName")]),
+        ];
+        let blob = build_import_blob(RDATA_RVA, width as u32, &libraries);
+        let fixture = || {
+            if width == 8 {
+                Fixture::x64()
+            } else {
+                Fixture::x86()
+            }
+        };
+        let file = fixture()
+            .image_base(IMPORTER)
+            .section(Section::text(vec![0xc3; 0x40]))
+            .imports(&blob)
+            .section(Section::data(vec![0; 16]))
+            .directory(DIRECTORY_IAT, blob.iat_rva, blob.iat_size)
+            .build();
+        let shim_file = fixture()
+            .image_base(SHIM)
+            .section(Section::text(vec![0xc3; 0x40]))
+            .build();
+        let mut memory = Memory::new();
+        let image = map(&mut memory, &file, IMPORTER);
+        let shim = map(&mut memory, &shim_file, SHIM);
+        let imports = read_pe_imports(&image).unwrap();
+        assert_eq!(imports.len(), 3);
+        for import in &imports {
+            pointer(
+                &mut memory,
+                IMPORTER + u64::from(import.iat_rva),
+                SHIM_TARGET,
+                width,
+            );
+        }
+        // The context must read captured descriptors/INT, not `imports`
+        // above (the fixture file is an independent oracle only).
+        assert_eq!(
+            read_pe_imports_from_memory(&memory, IMPORTER).unwrap(),
+            imports
+        );
+        memory
+            .map(PEB, 0x4000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        let p = width as u64;
+        pointer(
+            &mut memory,
+            PEB + if width == 8 { 0x18 } else { 0xc },
+            LDR,
+            width,
+        );
+        let head = LDR + if width == 8 { 0x10 } else { 0xc };
+        for (at, value) in [
+            (head, ENTRY),
+            (head + p, ENTRY),
+            (ENTRY, head),
+            (ENTRY + p, head),
+        ] {
+            pointer(&mut memory, at, value, width);
+        }
+        pointer(&mut memory, ENTRY + 6 * p, SHIM, width);
+        memory
+            .write_u32(ENTRY + 8 * p, shim.size_of_image() as u32)
+            .unwrap();
+        memory.write_u32(ENTRY + 13 * p, flags).unwrap();
+        let name: Vec<u8> = shim_name
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        memory.write(ENTRY + 0x100, &name).unwrap();
+        for at in [ENTRY + 9 * p, ENTRY + 11 * p] {
+            memory.write_u16(at, name.len() as u16).unwrap();
+            pointer(&mut memory, at + p, ENTRY + 0x100, width);
+        }
+        Captured {
+            memory,
+            modules: vec![module(shim_name, &shim), module("importer.dll", &image)],
+            imports,
+            iat: (blob.iat_rva, blob.iat_size),
+            directory: RDATA_RVA,
+            architecture: if width == 8 {
+                ProcessArchitecture::X64
+            } else {
+                ProcessArchitecture::X86
+            },
+        }
+    }
+
+    fn context(fixture: &Captured) -> ImportRebuildContext {
+        ImportRebuildContext::capture(&fixture.memory, IMPORTER, PEB, fixture.architecture).unwrap()
+    }
+
+    fn rebuilt(fixture: &Captured, context: &ImportRebuildContext) -> rdex::RebuiltImports {
+        rebuild_imports_from_memory_with_context_typed(
+            &fixture.memory,
+            IMPORTER,
+            fixture.iat,
+            &fixture.modules,
+            &|_| Some(Vec::new()),
+            context,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_captured_shim_redirect_preserves_each_original_library_name_and_ordinal() {
+        for width in [4, 8] {
+            for shim_name in ["synthetic-shim.dll", "another-engine.dll"] {
+                let mut fixture = captured(width, shim_name, LDR_FLAG_SHIM_DLL);
+                let before = rebuild_imports_from_memory_typed(
+                    &fixture.memory,
+                    IMPORTER,
+                    fixture.iat,
+                    &fixture.modules,
+                    &|_| Some(Vec::new()),
+                )
+                .unwrap();
+                assert_eq!(before.unresolved.len(), 3, "the IAT-only rule stays strict");
+                assert!(before.shim_redirects.is_empty());
+                let context = context(&fixture);
+                // An analysis overlay can erase descriptors only AFTER the
+                // captured memory supplied the slot-to-INT relation.
+                fixture
+                    .memory
+                    .write_code(IMPORTER + u64::from(fixture.directory), &[0; 60])
+                    .unwrap();
+                let after = rebuilt(&fixture, &context);
+                assert!(after.unresolved.is_empty());
+                assert_eq!(after.imports, fixture.imports);
+                assert_eq!(after.shim_redirects.len(), 3);
+                for (import, redirect) in fixture.imports.iter().zip(&after.shim_redirects) {
+                    assert_eq!(redirect.iat_rva, import.iat_rva);
+                    assert_eq!(redirect.value, SHIM_TARGET);
+                    assert_eq!(redirect.shim_module, shim_name);
+                    assert_eq!(redirect.shim_base, SHIM);
+                    assert_eq!(redirect.shim_size, fixture.modules[0].size);
+                    assert_eq!(redirect.ldr_entry, ENTRY);
+                    assert_eq!(redirect.ldr_flags, LDR_FLAG_SHIM_DLL);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_module_name_or_callout_flag_does_not_excuse_an_unresolved_slot() {
+        for width in [4, 8] {
+            for flags in [0, 0x800] {
+                let fixture = captured(width, "apphelp.dll", flags);
+                let result = rebuilt(&fixture, &context(&fixture));
+                assert!(result.shim_redirects.is_empty());
+                assert_eq!(result.unresolved.len(), 3);
+                assert!(result.imports.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn missing_declarations_wrong_loader_owner_and_extent_disagreement_stay_unresolved() {
+        for width in [4, 8] {
+            let mut fixture = captured(width, "synthetic-shim.dll", LDR_FLAG_SHIM_DLL);
+            fixture
+                .memory
+                .write_code(IMPORTER + u64::from(fixture.directory), &[0; 60])
+                .unwrap();
+            let result = rebuilt(&fixture, &context(&fixture));
+            assert!(result.shim_redirects.is_empty());
+            assert_eq!(
+                result.unresolved.len(),
+                3,
+                "an incoming erased directory proves no binding"
+            );
+
+            let mut fixture = captured(width, "synthetic-shim.dll", LDR_FLAG_SHIM_DLL);
+            fixture
+                .memory
+                .write_code(IMPORTER + u64::from(fixture.directory), &0u32.to_le_bytes())
+                .unwrap();
+            let result = rebuilt(&fixture, &context(&fixture));
+            assert_eq!(result.shim_redirects.len(), 1);
+            assert_eq!(
+                result.unresolved.len(),
+                2,
+                "no INT means no binding for that descriptor"
+            );
+
+            let mut fixture = captured(width, "synthetic-shim.dll", LDR_FLAG_SHIM_DLL);
+            pointer(
+                &mut fixture.memory,
+                ENTRY + 6 * width as u64,
+                SHIM + 0x10_0000,
+                width,
+            );
+            let result = rebuilt(&fixture, &context(&fixture));
+            assert!(result.shim_redirects.is_empty());
+            assert_eq!(
+                result.unresolved.len(),
+                3,
+                "flags on another module do not count"
+            );
+
+            let mut fixture = captured(width, "synthetic-shim.dll", LDR_FLAG_SHIM_DLL);
+            let context = context(&fixture);
+            fixture.modules[0].size -= 1;
+            let result = rebuilt(&fixture, &context);
+            assert!(result.shim_redirects.is_empty());
+            assert_eq!(
+                result.unresolved.len(),
+                3,
+                "both captured extents must agree"
+            );
+        }
+    }
+
+    #[test]
+    fn a_context_cannot_name_another_slot_importer_or_changed_slot_value() {
+        for width in [4, 8] {
+            let mut fixture = captured(width, "synthetic-shim.dll", LDR_FLAG_SHIM_DLL);
+            let context = context(&fixture);
+            pointer(
+                &mut fixture.memory,
+                IMPORTER + u64::from(DATA_RVA),
+                SHIM_TARGET,
+                width,
+            );
+            let result = rebuild_imports_from_memory_with_context_typed(
+                &fixture.memory,
+                IMPORTER,
+                (DATA_RVA, width as u32),
+                &fixture.modules,
+                &|_| Some(Vec::new()),
+                &context,
+            )
+            .unwrap();
+            assert!(result.shim_redirects.is_empty());
+            assert_eq!(
+                result.unresolved.len(),
+                1,
+                "another slot has no captured declaration"
+            );
+
+            let slot = fixture.imports[0].iat_rva;
+            pointer(
+                &mut fixture.memory,
+                IMPORTER + u64::from(slot),
+                SHIM_TARGET + 8,
+                width,
+            );
+            let result = rebuilt(&fixture, &context);
+            assert_eq!(
+                result.unresolved.len(),
+                1,
+                "the context does not bless a substituted value"
+            );
+            assert_eq!(result.shim_redirects.len(), 2);
+
+            let other_base = IMPORTER + 0x10_0000;
+            let other_file = if width == 8 {
+                Fixture::x64()
+            } else {
+                Fixture::x86()
+            }
+            .image_base(other_base)
+            .section(Section::text(vec![0xc3; 0x40]))
+            .build();
+            map(&mut fixture.memory, &other_file, other_base);
+            let refusal = rebuild_imports_from_memory_with_context_typed(
+                &fixture.memory,
+                other_base,
+                fixture.iat,
+                &fixture.modules,
+                &|_| Some(Vec::new()),
+                &context,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                refusal,
+                PeImportsRebuildError::ShimEvidence { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_value_at_the_shim_extent_end_is_not_a_redirect() {
+        for width in [4, 8] {
+            let mut fixture = captured(width, "synthetic-shim.dll", LDR_FLAG_SHIM_DLL);
+            let end = SHIM + fixture.modules[0].size;
+            for import in &fixture.imports {
+                pointer(
+                    &mut fixture.memory,
+                    IMPORTER + u64::from(import.iat_rva),
+                    end,
+                    width,
+                );
+            }
+            let result = rebuilt(&fixture, &context(&fixture));
+            assert!(result.shim_redirects.is_empty());
+            assert_eq!(result.unresolved.len(), 3);
+        }
+    }
+}

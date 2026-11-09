@@ -2112,3 +2112,133 @@ fn the_tier_names_every_evidence_and_seed_kind_with_no_wildcard() {
         ["Evidence::Pdata is named 2 times, not once"]
     );
 }
+
+// ===========================================================================
+// Task X86-DUMP-BOUNDS fix 3, fallback A+: the caller's x86 work scale
+// ===========================================================================
+
+/// A PE32 file whose entry calls `targets` starts into one long block, each
+/// walked to its end: more instruction visits than the default allows from
+/// 200 starts, for 196 KB of code.
+fn shared_block_file(targets: u32) -> Vec<u8> {
+    let block = 0x2_0000u32;
+    let mut code = vec![0xCC; 0x3_0000];
+    for n in 0..targets {
+        let at = 0x1000 + 5 * n;
+        let index = (at - 0x1000) as usize;
+        code[index] = 0xE8;
+        code[index + 1..index + 5].copy_from_slice(&(block + 16 * n - at - 5).to_le_bytes());
+    }
+    code[(5 * targets) as usize] = 0xC3;
+    code[(block - 0x1000) as usize..(block - 0x1000 + 0x1_0000) as usize].fill(0x90);
+    code[(block - 0x1000 + 0x1_0000) as usize] = 0xC3;
+    // One block: page 0x3_0000, its 12 bytes, a HIGHLOW at 0x3_0000 and the
+    // padding entry. The fixture's fixed `.reloc` RVA lies inside this code.
+    let relocations = [0, 0, 3, 0, 12, 0, 0, 0, 0, 0x30, 0, 0];
+    let mut fixture = Fixture::x86()
+        .section(Section::text(code))
+        .section(Section::new(
+            ".reloc",
+            0x3_2000,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            relocations.to_vec(),
+        ))
+        .directory(DIRECTORY_BASERELOC, 0x3_2000, 12)
+        .size_of_image(0x3_3000);
+    fixture.entry_point = 0x1000;
+    fixture.build()
+}
+
+#[test]
+fn the_x86_work_scale_is_held_to_its_range_and_off_by_default() {
+    use rdex::function_map::FunctionMapOptions;
+    use rdex::limits::MAX_X86_WORK_SCALE;
+    assert_eq!(FunctionMapOptions::new().x86_work_scale(), 1);
+    for (asked, taken) in [
+        (0, 1),
+        (1, 1),
+        (4, 4),
+        (MAX_X86_WORK_SCALE, MAX_X86_WORK_SCALE),
+        (MAX_X86_WORK_SCALE + 1, MAX_X86_WORK_SCALE),
+        (u32::MAX, MAX_X86_WORK_SCALE),
+    ] {
+        let options = FunctionMapOptions::new().with_x86_work_scale(asked);
+        assert_eq!(options.x86_work_scale(), taken, "asked {asked}");
+    }
+    assert!(format!("{:?}", FunctionMapOptions::new()).contains("x86_work_scale: 1"));
+}
+
+/// Through the public door: a scale of one is no scale, row for row and
+/// diagnostic for diagnostic; a scaled run goes further than the default's
+/// cut, and says at what scale it ran; and the memory rows did not move.
+#[test]
+fn a_scaled_x86_map_goes_further_and_a_scale_of_one_is_the_default() {
+    use rdex::function_map::{CandidateReason, FunctionMap, FunctionMapOptions};
+    let file = shared_block_file(200);
+    let build = |options: FunctionMapOptions| {
+        FunctionMap::of_file_with(&file, &options.with_x86_discovery_trace()).expect("no probe")
+    };
+    let rows = |map: &FunctionMap| {
+        let trace = map.x86_discovery_trace().expect("asked for");
+        trace
+            .bounds
+            .iter()
+            .map(|(&name, row)| (name, row.used, row.limit, row.bound))
+            .collect::<Vec<_>>()
+    };
+    let plain = build(FunctionMapOptions::new());
+    let one = build(FunctionMapOptions::new().with_x86_work_scale(1));
+    assert_eq!(plain.fingerprint(), one.fingerprint());
+    assert_eq!(rows(&plain), rows(&one));
+    assert_eq!(
+        format!("{:?}", plain.diagnostics()),
+        format!("{:?}", one.diagnostics())
+    );
+    let trace = plain.x86_discovery_trace().unwrap();
+    assert_eq!(trace.work_scale, 1);
+    let visits = &trace.bounds["instruction_visits"];
+    assert!(visits.bound, "the fixture is cut at the default");
+    assert!(!plain.diagnostics().by_code("PE0115").is_empty());
+
+    let scaled = build(FunctionMapOptions::new().with_x86_work_scale(8));
+    let wide = scaled.x86_discovery_trace().unwrap();
+    assert_eq!(wide.work_scale, 8);
+    let further = &wide.bounds["instruction_visits"];
+    assert_eq!(further.limit, 8 * visits.limit);
+    assert!(!further.bound && further.used > visits.limit, "{further:?}");
+    let not_judged = |map: &FunctionMap| {
+        map.candidates()
+            .iter()
+            .filter(|c| matches!(c.reason, CandidateReason::NotJudged))
+            .count()
+    };
+    assert!(not_judged(&plain) > 0 && not_judged(&scaled) == 0);
+    assert!(scaled.diagnostics().by_code("PE0115").is_empty());
+    assert!(
+        scaled.diagnostics().by_code("PE0370")[0]
+            .message
+            .contains("caller work scale=8")
+    );
+    for name in [
+        "retained_bytes",
+        "unbacked_decode_entries",
+        "unbacked_decode_pages",
+        "decode_bytes",
+        "walk_bytes",
+        "candidates_including_roots",
+        "jump_entries_per_table",
+        "promotion_rounds",
+    ] {
+        assert_eq!(wide.bounds[name].limit, trace.bounds[name].limit, "{name}");
+    }
+    // Asked of a build that does not run discovery, it changes nothing.
+    let off = FunctionMapOptions::new()
+        .without_x86_discovery()
+        .with_x86_work_scale(2);
+    assert!(
+        FunctionMap::of_file_with(&file, &off)
+            .expect("no probe")
+            .x86_discovery_trace()
+            .is_none()
+    );
+}

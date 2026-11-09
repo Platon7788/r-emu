@@ -223,15 +223,19 @@ pub const ERROR_OUTOFMEMORY: u32 = 14;
 pub const ETW_REGISTRATIONS_PER_PROCESS: usize = 2047;
 
 /// How many registrations a guest's process is taken to hold before the
-/// guest makes its first: 18, what the oracle's child — a fresh process of
-/// the test binary, with only the DLLs it loads at start — holds (the table
-/// above), so a guest gets the 2,029 successes that process got.
+/// guest makes its first: 19, what the oracle's fresh child on 26300.9818
+/// holds, so a guest gets 2,028 successes. The earlier table above measured
+/// 18 registrations on the previous host.
+///
+/// Re-measured 2026-11-09 on 26300.9818: unmodified 7b5485bb and this batch
+/// both start with 19 (was 18); the 2,047-registration pool and every host
+/// response match. This is an input re-record, not a larger resource cap.
 ///
 /// A **declared divergence**: a dumped process held however many its DLLs
 /// had registered, and a minidump does not record that number, so no dump
 /// can say. A process that loaded more DLLs than a bare one holds more, and
 /// its guest code would see fewer successes than this gives it.
-pub const ETW_REGISTRATIONS_HELD_AT_START: usize = 18;
+pub const ETW_REGISTRATIONS_HELD_AT_START: usize = 19;
 
 /// Bytes of a `GUID`, which is what a `LPCGUID` parameter points at.
 pub const GUID_SIZE: u64 = 16;
@@ -615,7 +619,9 @@ mod tests {
     fn the_registration_pool_is_per_process_and_frees_one_for_one() {
         let mut providers = EtwProviders::new();
         let room = ETW_REGISTRATIONS_PER_PROCESS - ETW_REGISTRATIONS_HELD_AT_START;
-        assert_eq!(room, 2029, "the successes the oracle's child got");
+        // 2026-11-09 / 26300.9818: base7b and batch host children both
+        // start at 19, leaving exactly 2,028 successes in the unchanged pool.
+        assert_eq!(room, 2028, "the successes the oracle's child got");
         let handles: Vec<u64> = (0..room)
             .map(|i| providers.register([(i % 3) as u8; 16]).unwrap())
             .collect();

@@ -11,7 +11,7 @@ use super::mem::{HeapBytes, Reader};
 use super::nt::{self, HeapHead};
 use super::{
     Discovery, DumpHeaps, FrontEnd, Heap, HeapGap, HeapGapKind, HeapKind, HeapLimit, HeapRefusal,
-    HeapRefusalReason, HeapWalkLimits, HeapWidth, ModuleRecord,
+    HeapRefusalReason, HeapWalkLimits, HeapWidth, LayoutFamily, ModuleRecord,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
 use crate::limits::{MAX_HEAP_IMAGE_SECTIONS, MAX_USER_ADDRESS_32};
@@ -111,42 +111,27 @@ enum Candidate {
 /// Which heap is at `base` in a world of pointer size `ptr` (whose `ntdll`
 /// is a build a family is accepted for): a segment heap by its signature,
 /// an NT heap by the one layout family that validates.
-fn classify(bytes: &dyn HeapBytes, ptr: u64, base: u64) -> Candidate {
+fn classify(bytes: &dyn HeapBytes, ptr: u64, base: u64, family: LayoutFamily) -> Candidate {
     let r = Reader::new(bytes, ptr);
     let segment_at = SEGMENT_HEAP_SIGNATURE_AT[usize::from(ptr == 8)];
     if base.checked_add(segment_at).and_then(|at| r.u32(at)) == Some(SEGMENT_HEAP_SIGNATURE) {
         return Candidate::Segment;
     }
-    let mut found: Option<(&'static NtLayout, HeapHead)> = None;
-    let mut refused: Option<HeapRefusalReason> = None;
-    for family in layout::families(ptr) {
-        match nt::validate_heap(&r, family, base) {
-            Ok(head) => {
-                if found.is_some() {
-                    return Candidate::Refused(HeapRefusalReason::AmbiguousLayout);
-                }
-                found = Some((family, head));
-            }
-            // One family per width today: its own refusal. (When a width has
-            // several, the first family's refusal is kept; a heap no family
-            // validates on is that.)
-            Err(reason) => {
-                refused.get_or_insert(reason);
-            }
-        }
-    }
-    match found {
-        Some((family, head)) => Candidate::Nt(family, head),
-        None => Candidate::Refused(refused.unwrap_or(HeapRefusalReason::HeadInvalid)),
+    let Some(layout) = layout::table(family, ptr) else {
+        return Candidate::Refused(HeapRefusalReason::HeadInvalid);
+    };
+    match nt::validate_heap(&r, layout, base) {
+        Ok(head) => Candidate::Nt(layout, head),
+        Err(reason) => Candidate::Refused(reason),
     }
 }
 
 /// Whether `base` holds a heap that validates (either kind), or an NT heap
 /// whose head validates with headers that are not encoded (a heap, refused
 /// when walked).
-fn is_heap(bytes: &dyn HeapBytes, ptr: u64, base: u64) -> bool {
+fn is_heap(bytes: &dyn HeapBytes, ptr: u64, base: u64, family: LayoutFamily) -> bool {
     matches!(
-        classify(bytes, ptr, base),
+        classify(bytes, ptr, base, family),
         Candidate::Nt(..)
             | Candidate::Segment
             | Candidate::Refused(HeapRefusalReason::UnencodedHeap)
@@ -163,6 +148,7 @@ fn heap_list(
     ptr: u64,
     process_heap: u64,
     ntdll: Option<u64>,
+    family: LayoutFamily,
     limits: &HeapWalkLimits,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Result<Vec<u64>, HeapRefusalReason>, Cancelled> {
@@ -221,7 +207,9 @@ fn heap_list(
             let mut all_valid = true;
             for node in nodes {
                 match node.checked_add(2 * ptr).and_then(|at| r.ptr(at)) {
-                    Some(heap) if is_heap(bytes, ptr, heap) || heap_page_is_zero(&r, heap) => {
+                    Some(heap)
+                        if is_heap(bytes, ptr, heap, family) || heap_page_is_zero(&r, heap) =>
+                    {
                         heaps.push(heap)
                     }
                     _ => {
@@ -350,25 +338,30 @@ fn ntdll_of<'m>(
         .find(|m| machine(&r, m.base) == Some(wanted))
 }
 
-/// The identity of the world's `ntdll`: its own, else the other world's
-/// (one system ships both from one build), else a record whose machine the
-/// dump does not carry (its header not captured), else none. A record whose
-/// header names another machine (an ARM64 `ntdll`) is never taken: its
-/// build number says nothing about these tables (K1 fix round 2).
+/// The world's own machine is authoritative. An uncaptured header may
+/// use an exact measured tuple for that width; an explicitly different
+/// machine never authorizes this world's layout.
 fn identity_of(bytes: &dyn HeapBytes, modules: &[ModuleRecord], ptr: u64) -> NtdllIdentity {
-    let other = if ptr == 8 { 4 } else { 8 };
+    let identity = |m: &ModuleRecord| NtdllIdentity {
+        version: m.version,
+        timestamp: m.timestamp,
+        size_of_image: u32::try_from(m.size).ok(),
+    };
+    let r = Reader::new(bytes, ptr);
     ntdll_of(bytes, modules, ptr)
-        .or_else(|| ntdll_of(bytes, modules, other))
         .or_else(|| {
-            let r = Reader::new(bytes, ptr);
+            modules.iter().find(|m| {
+                is_ntdll(&m.path)
+                    && machine(&r, m.base).is_none()
+                    && identity(m).family(ptr).is_some()
+            })
+        })
+        .or_else(|| {
             modules
                 .iter()
                 .find(|m| is_ntdll(&m.path) && machine(&r, m.base).is_none())
         })
-        .map(|m| NtdllIdentity {
-            version: m.version,
-            timestamp: m.timestamp,
-        })
+        .map(identity)
         .unwrap_or_default()
 }
 
@@ -379,6 +372,7 @@ pub(crate) struct Walk<'a, 'p> {
     /// The blocks the walk may still report.
     pub budget: usize,
     pub claims: nt::Claims,
+    pub families: [Option<LayoutFamily>; 2],
 }
 
 impl Walk<'_, '_> {
@@ -412,38 +406,19 @@ pub(crate) fn walk_all(
             ));
         }
     }
+    let families = [4u64, 8].map(|ptr| identity_of(bytes, modules, ptr).family(ptr));
     let mut walk = Walk {
         limits,
         checkpoint,
         budget: limits.max_blocks(),
         claims: nt::Claims::default(),
+        families,
     };
     let mut seen: BTreeSet<(HeapWidth, u64)> = BTreeSet::new();
     // `(width, base, discovery, refused before any read)`.
     let mut found: Vec<(HeapWidth, u64, Discovery, Option<HeapRefusalReason>)> = Vec::new();
-    // Which widths' builds a family is accepted for: read from the module
-    // list, so a dump without a usable TEB is still scanned when its
-    // `ntdll` is known.
-    let accepted = [4u64, 8].map(|ptr| identity_of(bytes, modules, ptr).accepted());
-    // An accepted build at a revision the tables were not measured on is
-    // walked, and named once per ntdll.
-    let mut notes = crate::diagnostics::Diagnostics::new();
-    let mut noted: Vec<[u16; 4]> = Vec::new();
-    for ptr in [4u64, 8] {
-        if let Some(v) = identity_of(bytes, modules, ptr).unmeasured_revision()
-            && !noted.contains(&v)
-        {
-            noted.push(v);
-            notes.push(crate::diagnostics::Refusal::note(
-                "ntdll",
-                format!(
-                    "ntdll {}.{}.{}.{} is build {} at a revision the heap layout tables were not measured on; its heaps are walked with them, each head and block still proving itself",
-                    v[0], v[1], v[2], v[3], v[2]
-                ),
-                crate::diagnostics::HEAP_NTDLL_REVISION_UNMEASURED,
-            ));
-        }
-    }
+    // Unknown identities never authorize either structural walk or scan.
+    let notes = crate::diagnostics::Diagnostics::new();
     for world in &worlds {
         let ptr = world.width.pointer_bytes();
         let r = Reader::new(bytes, ptr);
@@ -464,7 +439,7 @@ pub(crate) fn walk_all(
             ));
             continue;
         };
-        if !identity.accepted() {
+        let Some(family) = identity.family(ptr) else {
             // Not a byte of this world's heaps is read as structure: the
             // build is refused by name, once for the world and on the heap
             // its PEB names.
@@ -479,8 +454,8 @@ pub(crate) fn walk_all(
                 ));
             }
             continue;
-        }
-        match heap_list(bytes, ptr, process_heap, ntdll, limits, checkpoint)? {
+        };
+        match heap_list(bytes, ptr, process_heap, ntdll, family, limits, checkpoint)? {
             Ok(heaps) => {
                 for heap in heaps {
                     if seen.insert((world.width, heap)) {
@@ -509,16 +484,16 @@ pub(crate) fn walk_all(
         }
         for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
             let ptr = width.pointer_bytes();
-            if !accepted[usize::from(ptr == 8)] {
+            let Some(family) = families[usize::from(ptr == 8)] else {
                 continue;
-            }
+            };
             if width == HeapWidth::Bits32 && start > MAX_USER_ADDRESS_32 {
                 continue;
             }
             if seen.contains(&(width, start)) {
                 continue;
             }
-            if is_heap(bytes, ptr, start) {
+            if is_heap(bytes, ptr, start, family) {
                 seen.insert((width, start));
                 found.push((width, start, Discovery::SignatureScan, None));
             }
@@ -653,7 +628,14 @@ fn walk_heap(
         });
         return Ok(heap);
     }
-    match classify(bytes, ptr, base) {
+    let Some(family) = walk.families[usize::from(ptr == 8)] else {
+        heap.refusals.push(HeapRefusal {
+            at: Some(base),
+            reason: NtdllIdentity::default().unknown(),
+        });
+        return Ok(heap);
+    };
+    match classify(bytes, ptr, base, family) {
         // Walked after every heap is classified: its keys are the world's.
         Candidate::Segment => heap.kind = HeapKind::Segment,
         Candidate::Refused(reason) => {

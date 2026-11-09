@@ -59,7 +59,8 @@
 //!
 //! # Host requirements
 //!
-//! **Windows on x86-64.** `RDEX_REQUIRE_VIRTUAL_UNWIND_ORACLE=1` turns the
+//! **Windows on x86-64**, plus clang/lld for the owned native BND fixture.
+//! `RDEX_REQUIRE_VIRTUAL_UNWIND_ORACLE=1` turns the
 //! skip into a failure, and `cargo xtask gate` sets it.
 //!
 //! # `unsafe`
@@ -70,6 +71,13 @@
 
 mod host_files;
 mod unwind_fixture;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "cxx_fixture/bnd_epilogue.rs"]
+mod bnd_epilogue;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "cxx_fixture/mod.rs"]
+mod cxx_fixture;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -945,11 +953,13 @@ mod oracle {
         // does not fail the gate by itself. The op-kind floor sits AT the
         // measurement: the seven are what the shipped sample reaches, and a
         // sample that stopped reaching one of them is a coverage loss to
-        // notice by name, not to absorb. The four the sample does not reach
-        // — SAVE_NONVOL_FAR, SAVE_XMM128_FAR and PUSH_MACHFRAME, which no
-        // user-mode image emits, and SPARE_CODE, which nothing emits — are
+        // notice by name, not to absorb. The four this sample does not reach
+        // — SAVE_NONVOL_FAR, SAVE_XMM128_FAR and PUSH_MACHFRAME, which these
+        // four images do not emit, and SPARE_CODE, which nothing emits — are
         // covered against the host by the fixture cases below (the first
-        // three) or refused by the reader by name (the last).
+        // three) or refused by the reader by name (the last). SAVE_NONVOL_FAR
+        // does ship: three records of `nvcpl.dll`, the only ones in System32
+        // (2026-11-06), which `frame_facts_host_oracle.rs` compares by name.
         assert!(
             functions >= 3_200,
             "only {functions} functions were compared; the sample is meant to carry over six thousand"
@@ -1457,6 +1467,638 @@ mod oracle {
             assert_eq!(frame.rip, slot_at(rsp + 8));
         }
     }
+
+    /// `RtlVirtualUnwind`'s `ContextPointers` for one frame, the address of
+    /// each slot it wrote: `FloatingContext[16]`, then `IntegerContext[16]`.
+    /// Everything else of the frame is the host's answer as [`host_unwind`]
+    /// gives it with the argument null.
+    fn host_context_pointers(
+        unwind: win32::RtlVirtualUnwind,
+        base: u64,
+        entry_address: u64,
+        context: &ThreadContext,
+    ) -> [u64; 32] {
+        let mut host = HostContext::from_thread_context(context);
+        let mut handler_data = HANDLER_DATA_SENTINEL;
+        let mut establisher_frame = 0u64;
+        let mut pointers = [0u64; 32];
+        // SAFETY: as in `host_unwind`, and `pointers` is the
+        // KNONVOLATILE_CONTEXT_POINTERS the call fills: 32 pointers.
+        unsafe {
+            unwind(
+                0,
+                base,
+                context.rip,
+                entry_address as *const u8,
+                host.0.as_mut_ptr(),
+                &mut handler_data,
+                &mut establisher_frame,
+                pointers.as_mut_ptr().cast(),
+            );
+        }
+        pointers
+    }
+
+    /// What `frame_facts_host_oracle.rs` rests its value comparison on: the
+    /// host restores a `UWOP_SAVE_NONVOL_FAR` register from its slot and
+    /// writes no pointer for it, while every other save gets one. If a Windows
+    /// update changes this, `frame_check::far_saves_by_value` no longer has a
+    /// reason to exist, and this goes red first. `Unwound::restored_from` names
+    /// the slot (`ContextPointers`' docs), so the two differ here and nowhere
+    /// else; a guest's `ContextPointers` does not (`unwind_host_oracle.rs`).
+    #[test]
+    fn the_host_writes_no_pointer_for_a_far_integer_save() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let unwind = rtl_virtual_unwind();
+        let mut image = Synthetic::new();
+        let rsp = image.rsp();
+        image.put(Synthetic::CODE, &[0x90; 0x20]);
+        let info = image.info(&fx::unwind_info(
+            1,
+            0,
+            6,
+            None,
+            &[
+                fx::code(6, fx::UWOP_SAVE_XMM128_FAR, 9),
+                fx::slot(0x3450),
+                fx::slot(0x0002),
+                fx::code(5, fx::UWOP_SAVE_NONVOL_FAR, fx::R12),
+                fx::slot(0x2340),
+                fx::slot(0x0001),
+                fx::code(4, fx::UWOP_SAVE_NONVOL, fx::R13),
+                fx::slot(0x10),
+                fx::code(3, fx::UWOP_SAVE_XMM128, 8),
+                fx::slot(0x10),
+                fx::code(1, fx::UWOP_PUSH_NONVOL, fx::RBX),
+            ],
+            Trailer::None,
+        ));
+        let entry = image.entry(Synthetic::CODE, Synthetic::CODE + 0x20, info);
+        let pc = Synthetic::CODE + 8;
+        let frame = image.compare(unwind, entry, pc, HANDLER_TYPES[0]);
+        assert_eq!(frame.gpr[12], slot_at(rsp + 0x12340), "r12 by value");
+
+        let start = starting_context(image.base, pc, rsp);
+        let pointers =
+            host_context_pointers(unwind, image.base, image.base + u64::from(entry.1), &start);
+        let mut expected = [0u64; 32];
+        expected[8] = rsp + 0x100;
+        expected[9] = rsp + 0x23450;
+        expected[16 + 3] = rsp;
+        expected[16 + 13] = rsp + 0x80;
+        assert_eq!(
+            pointers, expected,
+            "the host's pointers: r12 alone, the far integer save, has none"
+        );
+
+        let ours = virtual_unwind(
+            &image.memory,
+            image.base,
+            start.rip,
+            &entry.0,
+            &start,
+            HandlerType::None,
+        )
+        .unwrap();
+        assert_eq!(ours.restored_from.integer[12], Some(rsp + 0x12340));
+        for (index, pointer) in expected.iter().enumerate().skip(16) {
+            if index != 16 + 12 {
+                assert_eq!(
+                    ours.restored_from.integer[index - 16].unwrap_or(0),
+                    *pointer,
+                    "integer {}",
+                    index - 16
+                );
+            }
+        }
+        for (index, pointer) in expected.iter().enumerate().take(16) {
+            assert_eq!(
+                ours.restored_from.xmm[index].unwrap_or(0),
+                *pointer,
+                "xmm{index}"
+            );
+        }
+    }
+
+    /// `UWOP_SET_FPREG` in an info whose `FrameRegister` is zero, which a
+    /// hand-written `.setframe rax, 0` assembles to (`quartz.dll`,
+    /// `mfperfhelper.dll`). Past the code's offset the host takes `Rsp` from
+    /// `Rax` less `16 * FrameOffset`, and the establisher frame stays the
+    /// incoming `Rsp`, so a `SAVE_NONVOL` reads relative to that.
+    #[test]
+    fn set_fpreg_with_frame_register_zero_rebases_on_rax_as_the_host_does() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let unwind = rtl_virtual_unwind();
+        let mut image = Synthetic::new();
+        let rsp = image.rsp();
+        for (index, frame_offset) in [0u8, 3, 15].into_iter().enumerate() {
+            let code = Synthetic::CODE + 0x40 * index as u32;
+            image.put(code, &[0x90; 0x20]);
+            let mut info = fx::unwind_info(
+                1,
+                0,
+                4,
+                None,
+                &[
+                    fx::code(4, fx::UWOP_SET_FPREG, 0),
+                    fx::code(3, fx::UWOP_SAVE_NONVOL, fx::R13),
+                    fx::slot(2),
+                    fx::code(1, fx::UWOP_PUSH_NONVOL, fx::RBX),
+                ],
+                Trailer::None,
+            );
+            // `FrameRegister` stays zero; `FrameOffset` is the high nibble.
+            info[3] = frame_offset << 4;
+            let info = image.info(&info);
+            let entry = image.entry(code, code + 0x20, info);
+            for pc in code..code + 0x20 {
+                for rax in [rsp, rsp + 0x1000, rsp - 0x1000] {
+                    let mut start = starting_context(image.base, pc, rsp);
+                    start.gpr[0] = rax;
+                    let theirs = host_unwind(
+                        unwind,
+                        0,
+                        image.base,
+                        image.base + u64::from(entry.1),
+                        &start,
+                    );
+                    let ours = guest_unwind(
+                        &image.memory,
+                        HandlerType::None,
+                        image.base,
+                        &entry.0,
+                        &start,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("offset {frame_offset}, pc {pc:#x}: ours refused: {error:#}")
+                    });
+                    assert_eq!(ours, theirs, "offset {frame_offset}, pc {pc:#x}");
+                    assert_eq!(theirs.establisher_frame, rsp, "the incoming Rsp");
+                    if pc >= code + 4 {
+                        let base = rax - 16 * u64::from(frame_offset);
+                        assert_eq!(theirs.gpr[3], slot_at(base), "rbx off the rebased Rsp");
+                        assert_eq!(theirs.gpr[13], slot_at(rsp + 16), "r13 off the frame");
+                        assert_eq!(theirs.rip, slot_at(base + 8));
+                    }
+                }
+            }
+        }
+    }
+
+    /// One function of a `push rbx` prologue with the bytes under test at
+    /// `begin + 0x10`, and a second function right after it, so a jump can
+    /// land on each kind of target.
+    fn matcher_image(next: u32) -> (Synthetic, (PeRuntimeFunction, u32), u32) {
+        let mut image = Synthetic::new();
+        let function = Synthetic::CODE;
+        image.put(function, &[0x53]);
+        image.put(next, &[0xc3]);
+        let info = image.info(&fx::unwind_info(
+            1,
+            0,
+            1,
+            None,
+            &[fx::code(1, fx::UWOP_PUSH_NONVOL, fx::RBX)],
+            Trailer::None,
+        ));
+        let next_info = image.info(&fx::unwind_info(1, 0, 0, None, &[], Trailer::None));
+        let entry = image.entry(function, function + 0x40, info);
+        image.entry(next, next + 0x10, next_info);
+        image.make_module();
+        (image, entry, function + 0x10)
+    }
+
+    /// The `f2` before a jump, on its own, with its decision and its target
+    /// pinned. An older PlayReady build exposed this case; on the current
+    /// host the owned native fixture below carries it instead. The prefix counts in the
+    /// instruction's length, so at each distance around the function's edges
+    /// `f2 eb` and `f2 e9` decide one byte earlier than the bare jump does.
+    #[test]
+    fn a_bnd_jump_is_an_epilogue_where_the_bare_jump_is() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let unwind = rtl_virtual_unwind();
+        let (mut image, entry, pc) = matcher_image(Synthetic::CODE + 0x40);
+        let rsp = image.rsp();
+        let mut left = [0usize; 2];
+        for rel in -0x50i32..0x60 {
+            let forms: [(usize, Vec<u8>); 4] = [
+                (0, vec![0xf2, 0xeb, rel as i8 as u8]),
+                (1, [&[0xf2, 0xe9], &rel.to_le_bytes()[..]].concat()),
+                (0, vec![0x5b, 0xf2, 0xeb, rel as i8 as u8]),
+                (1, [&[0x5b, 0xf2, 0xe9], &rel.to_le_bytes()[..]].concat()),
+            ];
+            for (index, (wide, form)) in forms.into_iter().enumerate() {
+                let mut bytes = form.clone();
+                bytes.resize(12, 0xcc);
+                image.put(pc, &bytes);
+                let frame = image.compare(unwind, entry, pc, HANDLER_TYPES[0]);
+                let length = if wide == 1 { 6 } else { 3 };
+                let at = i64::from(pc) + i64::from(index >= 2) + length + i64::from(rel);
+                let inside = (i64::from(Synthetic::CODE) + 1..i64::from(Synthetic::CODE) + 0x40)
+                    .contains(&at);
+                if index < 2 {
+                    assert_eq!(
+                        frame.rip == slot_at(rsp),
+                        !inside,
+                        "{form:02x?}: an epilogue exactly when the target leaves the function"
+                    );
+                    left[wide] += usize::from(!inside);
+                } else {
+                    // After a `pop rbx`, either path reads rbx from [rsp];
+                    // the frames are compared above, by `compare`.
+                    assert_eq!(frame.gpr[3], slot_at(rsp), "{form:02x?}");
+                }
+            }
+        }
+        assert!(left[0] > 0 && left[1] > 0, "{left:?}");
+    }
+
+    /// Unlike the byte-level matcher matrix above, this witness uses an
+    /// owned DLL assembled and linked at test time with real .pdata/.xdata.
+    /// Body and explicit epilogue instruction PCs are never matcher-filtered.
+    /// Their starting states follow the owned push/sub/add/pop by hand; the
+    /// end state always restores RBX from entry-8 and returns through entry.
+    #[test]
+    fn owned_native_bnd_epilogue_unwinds_as_the_host_does() {
+        let Some(built) = super::bnd_epilogue::build("RDEX_REQUIRE_VIRTUAL_UNWIND_ORACLE") else {
+            return;
+        };
+        let image = PeImage::load(&built.bytes()).expect("owned BND image");
+        let (index, entry) = super::bnd_epilogue::entry(&image);
+        let path = built.dll.to_string_lossy();
+        let host_base = host_module(&path);
+        let (mut memory, guest_base) = guest_memory(&path, "owned BND fixture");
+        super::bnd_epilogue::check_layout(&memory, guest_base, &entry);
+        let stack = shared_stack(&mut memory, guest_base, image.size_of_image());
+        let entry_rsp = stack + (STACK_SIZE / 2) as u64;
+        let pdata = image.data_directory_rva(3).expect("owned .pdata");
+        let entry_address = host_base + u64::from(pdata) + index as u64 * 12;
+        let unwind = rtl_virtual_unwind();
+        for &(offset, remaining, popped) in super::bnd_epilogue::PCS {
+            let mut context =
+                starting_context(guest_base, entry.begin + offset, entry_rsp - remaining);
+            if popped {
+                context.gpr[3] = slot_at(entry_rsp - 8);
+            }
+            let mut expected = context.gpr;
+            expected[3] = slot_at(entry_rsp - 8);
+            expected[4] = entry_rsp + 8;
+            for (host_type, kind, name) in HANDLER_TYPES {
+                let mut host_context = context.clone();
+                host_context.rip = host_base + u64::from(entry.begin + offset);
+                let theirs =
+                    host_unwind(unwind, host_type, host_base, entry_address, &host_context);
+                let ours = guest_unwind(&memory, kind, guest_base, &entry, &context)
+                    .expect("owned BND virtual_unwind");
+                assert_eq!(
+                    theirs.gpr, expected,
+                    "owned BND host registers at +{offset} ({name})"
+                );
+                assert_eq!(
+                    theirs.rip,
+                    slot_at(entry_rsp),
+                    "owned BND host return address at +{offset}"
+                );
+                assert_eq!(theirs.xmm, context.xmm);
+                // No FrameRegister: the host reports incoming RSP, not the
+                // eventual return slot (that epilogue rule needs a frame
+                // register). The starting state above was stepped by hand.
+                assert_eq!(
+                    theirs.establisher_frame,
+                    entry_rsp - remaining,
+                    "owned BND host establisher at +{offset}"
+                );
+                assert_eq!(theirs.handler, None);
+                assert_eq!(theirs.language_data, None);
+                assert_eq!(
+                    ours, theirs,
+                    "owned native BND at +{offset} ({name}): rdex and host disagree"
+                );
+            }
+        }
+        eprintln!(
+            "owned native BND virtual_unwind witness: body PCs +5,+6 and epilogue PCs +7,+11,+12 (f2 e9), each x3 handler types agreed with RtlVirtualUnwind; RSP=entry+8, RIP=[entry], RBX=[entry-8]"
+        );
+    }
+
+    /// Whether the host took the bytes at `pc` as an epilogue, told by the
+    /// frame it answered and held to ours. An epilogue returns from
+    /// `epilogue_rip`'s slot, and a prologue replay from `replay_rip`'s: the
+    /// two are different slots, so the outcome cannot read as both.
+    fn taken_as_epilogue(
+        image: &mut Synthetic,
+        unwind: win32::RtlVirtualUnwind,
+        entry: (PeRuntimeFunction, u32),
+        pc: u32,
+        bytes: &[u8],
+        (epilogue_rip, replay_rip): (u64, u64),
+    ) -> bool {
+        let mut code = bytes.to_vec();
+        code.resize(32, 0xcc);
+        image.put(pc, &code);
+        let frame = image.compare(unwind, entry, pc, HANDLER_TYPES[0]);
+        assert!(
+            frame.rip == slot_at(epilogue_rip) || frame.rip == slot_at(replay_rip),
+            "{bytes:02x?}: the host returned from neither slot: {:#x}",
+            frame.rip
+        );
+        frame.rip == slot_at(epilogue_rip)
+    }
+
+    /// `f2` and the terminators after it, each with its verdict, built for an
+    /// instruction at `at`: `next` is another function, `inside` this one.
+    fn bnd_terminators(at: u32, next: u32, inside: u32) -> Vec<(Vec<u8>, bool)> {
+        let rel8 = |length: u32, to: u32| (i64::from(to) - i64::from(at + length)) as i8 as u8;
+        let rel32 =
+            |length: u32, to: u32| ((i64::from(to) - i64::from(at + length)) as i32).to_le_bytes();
+        vec![
+            (vec![0xc3], true),
+            (vec![0xf2, 0xc3], true),
+            (vec![0xf2, 0xc2, 8, 0], true),
+            (vec![0xf2, 0xf3, 0xc3], true),
+            (vec![0xf2, 0xeb, rel8(3, next)], true),
+            ([&[0xf2, 0xe9], &rel32(6, next)[..]].concat(), true),
+            (vec![0xf2, 0xff, 0x25, 0, 0, 0, 0], true),
+            (vec![0xf2, 0x48, 0xff, 0xe0], true),
+            (vec![0xf2, 0x4f, 0xff, 0xe3], true),
+            (vec![0xf2, 0xf2, 0xc3], false),
+            (vec![0xf2, 0xf3, 0xc2, 8, 0], false),
+            (vec![0xf2, 0xeb, rel8(3, inside)], false),
+            ([&[0xf2, 0xe9], &rel32(6, inside)[..]].concat(), false),
+            (vec![0xf2, 0x41, 0xff, 0xe3], false),
+            (vec![0xf2, 0xff, 0xe0], false),
+            (vec![0xf3, 0xeb, rel8(3, next)], false),
+            (vec![0xf3, 0xff, 0x25, 0, 0, 0, 0], false),
+        ]
+    }
+
+    /// The stack adjustment the sweep leaves out, before the terminators task
+    /// FRAME-FACTS-OUTSIDE added: `add rsp, imm32` with an immediate that
+    /// stays on the buffer, with and without a `pop`, and `add rsp, imm8` and
+    /// no adjustment beside them. An epilogue returns from above the
+    /// adjustment; a replay pops `rbx` and returns from `rsp + 8`.
+    #[test]
+    fn a_wide_add_rsp_before_a_bnd_terminator_is_judged_as_the_host_judges_it() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let unwind = rtl_virtual_unwind();
+        let next = Synthetic::CODE + 0x40;
+        let (mut image, entry, pc) = matcher_image(next);
+        let rsp = image.rsp();
+        let wide: u32 = 0x1230;
+        let add_imm32 = [&[0x48, 0x81, 0xc4], &wide.to_le_bytes()[..]].concat();
+        let heads: [(Vec<u8>, u64); 4] = [
+            (add_imm32.clone(), u64::from(wide)),
+            ([&add_imm32[..], &[0x5d]].concat(), u64::from(wide) + 8),
+            (vec![0x48, 0x83, 0xc4, 0x28], 0x28),
+            (vec![], 0),
+        ];
+        let mut compared = 0usize;
+        for (head, adjust) in heads {
+            let at = pc + head.len() as u32;
+            for (tail, epilogue) in bnd_terminators(at, next, Synthetic::CODE + 0x30) {
+                let bytes = [&head[..], &tail[..]].concat();
+                let taken = taken_as_epilogue(
+                    &mut image,
+                    unwind,
+                    entry,
+                    pc,
+                    &bytes,
+                    (rsp + adjust, rsp + 8),
+                );
+                assert_eq!(taken, epilogue, "{bytes:02x?}");
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 68);
+    }
+
+    /// The same terminators after `lea rsp, [rbp + disp32]`, the other wide
+    /// adjustment, in a function whose frame register is `rbp`.
+    #[test]
+    fn a_wide_lea_rsp_before_a_bnd_terminator_is_judged_as_the_host_judges_it() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let unwind = rtl_virtual_unwind();
+        let mut image = Synthetic::new();
+        let function = Synthetic::CODE;
+        let next = function + 0x40;
+        // push rbp (1); mov rbp, rsp (4).
+        image.put(function, &[0x55, 0x48, 0x8b, 0xec]);
+        image.put(next, &[0xc3]);
+        let info = image.info(&fx::unwind_info(
+            1,
+            0,
+            4,
+            Some((fx::RBP, 0)),
+            &[
+                fx::code(4, fx::UWOP_SET_FPREG, 0),
+                fx::code(1, fx::UWOP_PUSH_NONVOL, fx::RBP),
+            ],
+            Trailer::None,
+        ));
+        let next_info = image.info(&fx::unwind_info(1, 0, 0, None, &[], Trailer::None));
+        let entry = image.entry(function, next, info);
+        image.entry(next, next + 0x10, next_info);
+        image.make_module();
+        let pc = function + 0x10;
+        let rbp = image.rsp() + 2 * REGISTER_SPACING;
+        let disp: u32 = 0x1230;
+        let lea = [&[0x48, 0x8d, 0xa5], &disp.to_le_bytes()[..]].concat();
+        let at = pc + lea.len() as u32;
+        for (tail, epilogue) in bnd_terminators(at, next, function + 0x30) {
+            let bytes = [&lea[..], &tail[..]].concat();
+            let taken = taken_as_epilogue(
+                &mut image,
+                unwind,
+                entry,
+                pc,
+                &bytes,
+                (rbp + u64::from(disp), rbp + 8),
+            );
+            assert_eq!(taken, epilogue, "{bytes:02x?}");
+        }
+    }
+
+    /// The sweep leaves out every `REX 81 c4`, so what the host takes as the
+    /// wide form's prefix is measured here, with a safe immediate.
+    #[test]
+    fn only_rex_w_alone_opens_a_wide_add_rsp_as_on_the_host() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let unwind = rtl_virtual_unwind();
+        let (mut image, entry, pc) = matcher_image(Synthetic::CODE + 0x40);
+        let rsp = image.rsp();
+        for rex in 0x40u8..=0x4f {
+            let bytes = [rex, 0x81, 0xc4, 0x30, 0x12, 0, 0, 0xc3];
+            let taken = taken_as_epilogue(
+                &mut image,
+                unwind,
+                entry,
+                pc,
+                &bytes,
+                (rsp + 0x1230, rsp + 8),
+            );
+            assert_eq!(taken, rex == 0x48, "{bytes:02x?}");
+        }
+    }
+
+    /// The forms the sweep's default stride steps over, in every normal run:
+    /// `f2 ff 25`, `f2 4x ff` under each REX and across the `ff` group, and
+    /// the double prefixes.
+    #[test]
+    fn the_new_indirect_and_double_prefix_forms_are_measured_on_every_run() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let unwind = rtl_virtual_unwind();
+        let (mut image, entry, pc) = matcher_image(Synthetic::CODE + 0x40);
+        let rsp = image.rsp();
+        let slots = (rsp, rsp + 8);
+        for (bytes, epilogue) in [
+            (vec![0xf2, 0xff, 0x25, 0, 0, 0, 0], true),
+            (vec![0xf2, 0xff, 0x15, 0, 0, 0, 0], false),
+            (vec![0xf2, 0xf3, 0xc3], true),
+            (vec![0xf2, 0xf2, 0xc3], false),
+            (vec![0xf2, 0xf2, 0xc2, 8, 0], false),
+            (vec![0xf2, 0xf2, 0xff, 0x25, 0, 0, 0, 0], false),
+            (vec![0xf2, 0xf2, 0xf3, 0xc3], false),
+            (vec![0xf3, 0xf2, 0xc3], false),
+            (vec![0xf3, 0xf3, 0xc3], false),
+        ] {
+            let taken = taken_as_epilogue(&mut image, unwind, entry, pc, &bytes, slots);
+            assert_eq!(taken, epilogue, "{bytes:02x?}");
+        }
+        for rex in 0x40u8..=0x4f {
+            for modrm in [0xe0u8, 0xe3, 0x20, 0x25, 0x60, 0xa0, 0xd0, 0x28, 0xe8] {
+                let bytes = [0xf2, rex, 0xff, modrm, 0, 0, 0, 0];
+                let taken = taken_as_epilogue(&mut image, unwind, entry, pc, &bytes, slots);
+                let epilogue = rex & 0xf8 == 0x48 && modrm & 0x38 == 0x20;
+                assert_eq!(taken, epilogue, "{bytes:02x?}");
+            }
+        }
+    }
+
+    /// The ceiling on the pop scan is where this stops being the host: at 64
+    /// `pop`s the frames are one frame, at 65 the host goes on and ours refuses
+    /// by name (`MAX_EPILOGUE_POPS`).
+    #[test]
+    fn a_run_of_pops_is_the_hosts_to_the_ceiling_and_refused_past_it() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let unwind = rtl_virtual_unwind();
+        let (mut image, entry, pc) = matcher_image(Synthetic::CODE + 0x200);
+        let rsp = image.rsp();
+        let run = |pops: usize| [vec![0x5bu8; pops], vec![0xc3]].concat();
+        image.put(pc, &run(64));
+        let frame = image.compare(unwind, entry, pc, HANDLER_TYPES[0]);
+        assert_eq!(frame.rip, slot_at(rsp + 64 * 8));
+
+        image.put(pc, &run(65));
+        let context = starting_context(image.base, pc, rsp);
+        let theirs = host_unwind(
+            unwind,
+            HANDLER_TYPES[0].0,
+            image.base,
+            image.base + u64::from(entry.1),
+            &context,
+        );
+        assert_eq!(theirs.rip, slot_at(rsp + 65 * 8), "the host goes on");
+        let ours = guest_unwind(
+            &image.memory,
+            HANDLER_TYPES[0].1,
+            image.base,
+            &entry.0,
+            &context,
+        )
+        .expect_err("ours refuses");
+        assert!(
+            format!("{ours:#}").contains("MAX_EPILOGUE_POPS"),
+            "{ours:#}"
+        );
+    }
+
+    /// Every two-byte start of a pc, and every [`MATCHER_SWEEP_STRIDE`]th
+    /// three-byte one, against the host under five tails: a sample of what
+    /// `epilogue_at` can be asked. All 2^24 three-byte starts agreed on
+    /// 2026-11-06; `RDEX_MATCHER_SWEEP_STRIDE=1` runs them again. A wide
+    /// `add rsp` is left out, as it walks the host off its stack: the fixtures
+    /// above measure that form with a safe immediate, and the forms this stride
+    /// steps over, every run.
+    #[test]
+    fn the_bytes_at_a_pc_decide_an_epilogue_as_the_host_decides() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let unwind = rtl_virtual_unwind();
+        let (mut image, entry, pc) = matcher_image(Synthetic::CODE + 0x200);
+        let rsp = image.rsp();
+        let stride: usize = std::env::var("RDEX_MATCHER_SWEEP_STRIDE")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(MATCHER_SWEEP_STRIDE);
+        let mut compared = 0u64;
+        let mut wrong: Vec<String> = Vec::new();
+        let starts = (0..1u32 << 16)
+            .map(|two| two << 8)
+            .chain((0..1u32 << 24).step_by(stride));
+        for start in starts {
+            let head = [(start >> 16) as u8, (start >> 8) as u8, start as u8];
+            for tail in [0x7f, 0x00, 0xc3, 0x25, 0xe0] {
+                let mut code = [tail; 16];
+                code[..3].copy_from_slice(&head);
+                if code
+                    .windows(3)
+                    .any(|w| w[0] & 0xf0 == 0x40 && w[1] == 0x81 && w[2] == 0xc4)
+                {
+                    continue;
+                }
+                image.put(pc, &code);
+                let context = starting_context(image.base, pc, rsp);
+                let theirs = host_unwind(
+                    unwind,
+                    HANDLER_TYPES[0].0,
+                    image.base,
+                    image.base + u64::from(entry.1),
+                    &context,
+                );
+                let ours = guest_unwind(
+                    &image.memory,
+                    HANDLER_TYPES[0].1,
+                    image.base,
+                    &entry.0,
+                    &context,
+                );
+                compared += 1;
+                if ours.as_ref().ok() != Some(&theirs) {
+                    wrong.push(format!("{code:02x?}"));
+                }
+            }
+        }
+        eprintln!(
+            "virtual_unwind oracle (matcher sweep): {compared} byte sequences at a pc against the host, {} wrong",
+            wrong.len()
+        );
+        assert!(
+            wrong.is_empty(),
+            "{} byte sequences where ours and the host's differ, the first:\n{}",
+            wrong.len(),
+            wrong[..wrong.len().min(40)].join("\n")
+        );
+    }
+
+    /// One three-byte start in this many.
+    const MATCHER_SWEEP_STRIDE: usize = 257;
 
     /// Every branch of the version-1 epilogue matcher, on fixtures the host
     /// and the guest share byte for byte, probed at every byte: the two

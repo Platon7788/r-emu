@@ -226,23 +226,31 @@ impl Support {
                 list.push(p.owner_id);
             }
             self.edges += 1;
-            owners.push(owner);
+            owners.push(p.owner_id);
         }
-        owners.sort_unstable();
-        owners.dedup();
+        // One entry per proposal of the round, not per node.
+        if !levels::sort_dedup_ids_under(&mut owners, stride.checkpoint()) {
+            self.poisoned = true;
+            return false;
+        }
         for owner in owners {
             if stride.tick() {
                 self.poisoned = true;
                 return false;
             }
-            let targets = &mut self.outgoing[owner];
+            let targets = &mut self.outgoing[owner as usize];
             let before = targets.len();
             targets.sort_unstable();
             targets.dedup();
             self.edges -= before - targets.len();
         }
-        self.new_targets.sort_unstable();
-        self.new_targets.dedup();
+        let checkpoint = stride.checkpoint();
+        if !levels::sort_ids_under(&mut self.new_targets, |id| id as u32, checkpoint)
+            || !cancel::dedup_by_key_under(&mut self.new_targets, |&id| id, checkpoint)
+        {
+            self.poisoned = true;
+            return false;
+        }
         self.indexed = proposals.len();
         // Guard refusal reads the previous round's accepted owners and the
         // current consumed slots, before local judgement edits either node.
@@ -281,7 +289,8 @@ impl Support {
         examples: &mut BTreeSet<u32>,
         stride: &mut Stride<'_, '_>,
     ) -> usize {
-        if self.poisoned {
+        // A cancel seen before this pass: its lists are as long as the nodes.
+        if self.poisoned || stride.was_cancelled() {
             return 0;
         }
         let pass = self.pass;
@@ -303,9 +312,11 @@ impl Support {
             return 0;
         }
         let mut candidates = changed;
-        candidates.extend_from_slice(&cache.dirty);
-        candidates.sort_unstable_by_key(|&id| nodes.address(id as usize));
-        candidates.dedup();
+        let address = |id: u32| nodes.address(id as usize);
+        if !candidates_under(&mut candidates, &cache.dirty, address, stride.checkpoint()) {
+            self.poisoned = true;
+            return 0;
+        }
         let mut count = 0;
         self.demoted.clear();
         // A cancel below leaves the call inputs part refreshed: poisoned.
@@ -512,5 +523,149 @@ impl Reach {
             }
         }
         true
+    }
+}
+
+/// The nodes one pass of `apply` reads: `candidates` and `dirty` together, by
+/// address, each once; false on a cancel. Both can hold every node, so this
+/// is twice the node population. The one piece without an ask is the list's
+/// one growth; the copy, the sort and the dedup all ask, and the sort takes
+/// no second list.
+fn candidates_under(
+    candidates: &mut Vec<u32>,
+    dirty: &[u32],
+    address: impl Fn(u32) -> u32,
+    checkpoint: &Checkpoint<'_>,
+) -> bool {
+    candidates.reserve(dirty.len());
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    for piece in dirty.chunks(cancel::PER_ITEM as usize) {
+        if stride.tick_by(piece.len() as u32) {
+            return false;
+        }
+        candidates.extend_from_slice(piece);
+    }
+    levels::sort_ids_under(candidates, address, checkpoint)
+        && cancel::dedup_by_key_under(candidates, |&id| id, checkpoint)
+}
+
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+    use crate::cancel::{CancelProbe, PER_ITEM};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Fix round 7, review finding 1: a pass's lists are as long as the nodes
+    /// and admitted by nobody, so a cancel seen before it makes none. The
+    /// stride is long: what stops it is the cancel, not its next ask.
+    #[test]
+    fn a_pass_after_a_cancel_makes_no_lists() {
+        let probe: CancelProbe = Arc::new(|| true);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        assert!(checkpoint.poll());
+        let mut nodes = Nodes::default();
+        nodes.insert(0x1000, crate::function_map::x86::Node::default());
+        let mut support = Support::default();
+        let mut examples = BTreeSet::new();
+        let mut stride = checkpoint.stride(1 << 20);
+        assert_eq!(support.apply(&mut nodes, &mut examples, &mut stride), 0);
+        assert!(support.reach[0].input.is_empty());
+    }
+
+    fn address(id: u32) -> u32 {
+        0x0040_0000 + id.wrapping_mul(2_654_435_761) % 0x0200_0000 / 4 * 4 + id % 4
+    }
+
+    /// A probe that answers true from ask `from` on, and its count.
+    fn from_ask(from: usize) -> (CancelProbe, Arc<AtomicUsize>) {
+        let asks = Arc::new(AtomicUsize::new(0));
+        let seen = asks.clone();
+        let probe: CancelProbe = Arc::new(move || seen.fetch_add(1, Ordering::Relaxed) + 1 >= from);
+        (probe, asks)
+    }
+
+    /// Task X86-DUMP-BOUNDS fix round 6, review finding 2: what `apply` read
+    /// from `sort_unstable_by_key` and `dedup`, at the shape the review named
+    /// (every node changed and every node dirty), with a probe and without.
+    #[test]
+    fn the_candidates_are_the_standard_sort_s_at_twice_the_population() {
+        let n = 40 * PER_ITEM;
+        let all: Vec<u32> = (0..n).map(|i| i.wrapping_mul(7) % n).collect();
+        let mut want: Vec<u32> = all.iter().chain(&all).copied().collect();
+        want.sort_unstable_by_key(|&id| address(id));
+        want.dedup();
+        assert_eq!(want.len(), n as usize);
+        let (probe, asks) = from_ask(usize::MAX);
+        let mut got = all.clone();
+        assert!(candidates_under(
+            &mut got,
+            &all,
+            address,
+            &Checkpoint::new(Some(&probe))
+        ));
+        assert_eq!(got, want);
+        assert!(asks.load(Ordering::Relaxed) >= 2 * n as usize / PER_ITEM as usize);
+        let mut plain = all.clone();
+        assert!(candidates_under(
+            &mut plain,
+            &all,
+            address,
+            &Checkpoint::never()
+        ));
+        assert_eq!(plain, want);
+    }
+
+    /// Each of the three stops on its own, past its stride: a list too short
+    /// for the partition asks once to sort, so the asks before and after
+    /// that one are the copy's and the dedup's. A plain `extend_from_slice`
+    /// or a plain `dedup` in its place finishes, and goes red here.
+    #[test]
+    fn the_copy_the_sort_and_the_dedup_of_the_candidates_each_ask() {
+        let n = 4 * PER_ITEM;
+        let list: Vec<u32> = (0..n).collect();
+        let dirty: Vec<u32> = (n..2 * n).collect();
+        let (probe, asks) = from_ask(usize::MAX);
+        let mut whole = list.clone();
+        assert!(candidates_under(
+            &mut whole,
+            &dirty,
+            address,
+            &Checkpoint::new(Some(&probe))
+        ));
+        let total = asks.load(Ordering::Relaxed);
+        // Four pieces copied, one sort, eight strides of dedup.
+        assert_eq!(total, 4 + 1 + 8);
+        for (from, what) in [(2, "copy"), (5, "sort"), (6, "dedup"), (total, "dedup")] {
+            let (probe, asks) = from_ask(from);
+            let mut got = list.clone();
+            assert!(
+                !candidates_under(&mut got, &dirty, address, &Checkpoint::new(Some(&probe))),
+                "{what} did not stop at ask {from}"
+            );
+            assert_eq!(asks.load(Ordering::Relaxed), from, "{what}");
+        }
+    }
+
+    /// Fix round 6, review finding 4: the list of one.
+    #[test]
+    fn one_candidate_is_one_candidate() {
+        let (probe, _) = from_ask(usize::MAX);
+        let mut one = vec![5];
+        assert!(candidates_under(
+            &mut one,
+            &[],
+            address,
+            &Checkpoint::new(Some(&probe))
+        ));
+        assert_eq!(one, [5]);
+        let mut twice = vec![5];
+        assert!(candidates_under(
+            &mut twice,
+            &[5],
+            address,
+            &Checkpoint::new(Some(&probe))
+        ));
+        assert_eq!(twice, [5]);
     }
 }

@@ -28,11 +28,14 @@
 //! 2. **A version-1 epilogue is recognised by its bytes, not by any code.**
 //!    The host reads the instructions at the pc: an optional
 //!    `add rsp, imm8/imm32` or `lea rsp, [frame_register + disp8/disp32]`,
-//!    any number of `pop`s, then a return — `ret`, `ret imm16`, `f3 c3`,
-//!    `f2 c3` or `f2 c2`, but not `f3 c2` (measured; see `PREFIX_REPNE`) —
+//!    any number of `pop`s, then a return — `ret`, `ret imm16` or `f3 c3`,
+//!    but not `f3 c2` —
 //!    `jmp [rip + disp32]`, a REX.W-prefixed (`48`–`4f`, not `41`; measured)
 //!    indirect `jmp`, or a `jmp rel8/rel32` that leaves the function (or
-//!    re-enters it at its beginning). The pc need not be at an instruction
+//!    re-enters it at its beginning). One `f2` (`bnd`) may stand before any
+//!    of those, and counts in a jump's length (measured; see
+//!    `PREFIX_REPNE`). This is the host's matcher, which is wider than the
+//!    epilogue forms Microsoft documents. The pc need not be at an instruction
 //!    boundary: at `begin + 1` the host reads whatever bytes are there, and
 //!    so does this. If that is what the bytes say, the epilogue is
 //!    **emulated forward** — the adjustment applied, each `pop` performed,
@@ -57,7 +60,16 @@
 //!    pc's offset into the function is undone in that order: a push is
 //!    popped, an allocation is released, `SET_FPREG` rebases `Rsp` on the
 //!    frame register, a save is restored from the frame base, a machine
-//!    frame yields `Rip` and `Rsp` directly. At `begin` nothing has been
+//!    frame yields `Rip` and `Rsp` directly. `SET_FPREG` in an info whose
+//!    `FrameRegister` is zero, which a hand-written `.setframe rax, 0`
+//!    assembles to (14 functions each of `quartz.dll` and
+//!    `mfperfhelper.dll`), rebases `Rsp` on `Rax`, less `16 * FrameOffset`,
+//!    while step 1 reads the same zero as no frame register: the establisher
+//!    frame stays the incoming `Rsp`, and the saves read off that (measured
+//!    2026-11-06 on those images and on fixtures). That is the operation on
+//!    the context handed in, whatever `Rax` holds; whether a caller can believe
+//!    the frame is its own question, and `call_stack` and the dispatcher each
+//!    answer it (`Traced`). At `begin` nothing has been
 //!    pushed and nothing is replayed: `[Rsp]` is the return address. At
 //!    `begin + 1` exactly the codes with `CodeOffset <= 1` replay. A
 //!    chained info then continues into its primary's codes, all of them,
@@ -152,7 +164,7 @@ use remu64::memory::MemoryTrait;
 
 use crate::pe_exception::{
     PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER,
-    UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, lookup_runtime_function,
+    UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, far_integer_save_codes, lookup_runtime_function,
     read_pe_exception_directory_from_memory, read_unwind_info, resolve_indirect,
 };
 use crate::thread_context::ProcessArchitecture;
@@ -222,6 +234,14 @@ pub struct Unwound {
 /// them too**: each `pop` the host emulates forward writes the register's
 /// slot, which the brief's reading of the documentation did not say. The
 /// return address's pop writes nothing, and neither does a machine frame.
+///
+/// **The one place this says more than the host** (measured 2026-11-06 on
+/// `nvcpl.dll` and on a fixture, `tests/virtual_unwind_host_oracle.rs`): the
+/// host restores a `UWOP_SAVE_NONVOL_FAR` register and writes **no** integer
+/// pointer for it, though `UWOP_SAVE_XMM128_FAR` gets one. The reader folds
+/// the far form into [`UnwindCode::SaveNonvol`], so this names the slot there
+/// too, which is where the register did come from. A guest is told what the
+/// host tells it: `RtlVirtualUnwind`'s shim leaves that slot alone.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContextPointers {
     /// `IntegerContext[16]`, in encoding order (RAX = 0 … R15 = 15).
@@ -248,9 +268,12 @@ impl ContextPointers {
 /// chain a loop. Lives in the ceilings registry since wave 6 (D7);
 /// re-exported here because this is the path callers found it at.
 pub use crate::limits::MAX_CHAIN_DEPTH;
+use crate::limits::MAX_EPILOGUE_POPS;
 
 /// Index of RSP in [`ThreadContext::gpr`].
 const GPR_RSP: usize = 4;
+/// `Rax`, which is what `SET_FPREG` reads when `FrameRegister` is zero.
+const FRAME_REGISTER_ZERO: u8 = 0;
 /// How many GPRs a context has, for the message that names a register
 /// number out of range.
 const GPR_COUNT: usize = 16;
@@ -275,6 +298,131 @@ pub fn virtual_unwind(
     context: &ThreadContext,
     handler_type: HandlerType,
 ) -> Result<Unwound> {
+    virtual_unwind_traced(
+        memory,
+        image_base,
+        control_pc,
+        function,
+        context,
+        handler_type,
+    )
+    .map(|traced| traced.unwound)
+}
+
+/// What [`virtual_unwind`] answered, and what the answer rests on that
+/// [`Unwound`] has no field for: two callers need it and the rest of the
+/// world does not, so it stays in the crate.
+pub(crate) struct Traced {
+    /// The answer.
+    pub(crate) unwound: Unwound,
+    /// The first volatile register the answer was computed from: by
+    /// `SET_FPREG`, by a `lea rsp` off it, or as the frame a replayed save is
+    /// read from. On the context the unwinder was handed that is the host's
+    /// operation; to a stack walk past its first frame it is a value no
+    /// unwind restored ([`crate::call_stack`]).
+    pub(crate) volatile_read: Option<u8>,
+    /// The volatile register [`Unwound::establisher_frame`] was computed from.
+    /// Apart from `volatile_read`, because the two have different readers: a
+    /// stack walk never uses the establisher frame, so a frame that names such
+    /// a register and replays nothing off it still finds its caller, while a
+    /// dispatcher hands this value to a language handler and compares it to
+    /// `TargetFrame` ([`crate::winapi`]'s `exceptions`).
+    pub(crate) establisher_read: Option<u8>,
+    /// `ContextPointers.IntegerContext` as the host writes it: what
+    /// [`Unwound::restored_from`] says, less each `UWOP_SAVE_NONVOL_FAR`, for
+    /// which the host writes nothing ([`ContextPointers`]).
+    pub(crate) host_integer: [Option<u64>; 16],
+}
+
+/// `Rax`, `Rcx`, `Rdx` and `R8`..`R11`, by encoding number: the registers the
+/// Windows x64 calling convention lets a callee leave holding anything.
+fn is_volatile(register: u8) -> bool {
+    matches!(register, 0..=2 | 8..=11)
+}
+
+/// What one unwind noticed on its way, beside the context it changes.
+#[derive(Default)]
+struct Trace {
+    machine_frame: bool,
+    restored_from: ContextPointers,
+    /// The frame register the establisher frame was read from, when it was.
+    established_on: Option<u8>,
+    volatile_read: Option<u8>,
+    host_integer: [Option<u64>; 16],
+}
+
+impl Trace {
+    /// The answer has just been computed from `register`.
+    fn read_frame_register(&mut self, register: u8) {
+        if is_volatile(register) && self.volatile_read.is_none() {
+            self.volatile_read = Some(register);
+        }
+    }
+
+    /// The answer has just been read off the establisher frame.
+    fn read_establisher_frame(&mut self) {
+        if let Some(register) = self.established_on {
+            self.read_frame_register(register);
+        }
+    }
+
+    /// `reg` came from `address`, by any code but a far save.
+    fn restored_integer(&mut self, reg: u8, address: u64) {
+        self.restored_from.set_integer(reg, address);
+        if let Some(slot) = self.host_integer.get_mut(usize::from(reg)) {
+            *slot = Some(address);
+        }
+    }
+}
+
+/// A dependency reached before an unwind failed. Keeping it as typed
+/// error context lets a stack walk reject stale volatile registers even
+/// when the subsequent save/return-address read could not complete.
+#[derive(Debug)]
+pub(crate) struct VolatileFrameDependency {
+    pub(crate) register: u8,
+}
+
+impl std::fmt::Display for VolatileFrameDependency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unwind depends on volatile register {}", self.register)
+    }
+}
+
+/// [`virtual_unwind`], with what its answer rests on, including on error.
+pub(crate) fn virtual_unwind_traced(
+    memory: &dyn MemoryTrait,
+    image_base: u64,
+    control_pc: u64,
+    function: &PeRuntimeFunction,
+    context: &ThreadContext,
+    handler_type: HandlerType,
+) -> Result<Traced> {
+    let mut trace = Trace::default();
+    virtual_unwind_traced_inner(
+        memory,
+        image_base,
+        control_pc,
+        function,
+        context,
+        handler_type,
+        &mut trace,
+    )
+    .map_err(|error| match trace.volatile_read {
+        Some(register) => error.context(VolatileFrameDependency { register }),
+        None => error,
+    })
+}
+
+fn virtual_unwind_traced_inner(
+    memory: &dyn MemoryTrait,
+    image_base: u64,
+    control_pc: u64,
+    function: &PeRuntimeFunction,
+    context: &ThreadContext,
+    handler_type: HandlerType,
+    trace: &mut Trace,
+) -> Result<Traced> {
     if context.architecture() != ProcessArchitecture::X64 {
         bail!(
             "virtual_unwind was handed a {:?} context; x86 has no .pdata and its frames are unwound through the FS:[0] handler chain, not through RUNTIME_FUNCTIONs",
@@ -307,34 +455,43 @@ pub fn virtual_unwind(
     let info = read_unwind_info(memory, image_base, function.unwind_info)?;
     let mut unwound = context.clone();
 
-    let establisher_frame = establisher_frame(&info, prolog_offset, &unwound)?;
-    let mut restored_from = ContextPointers::default();
+    let (establisher_frame, established_on) = establisher_frame(&info, prolog_offset, &unwound)?;
+    trace.established_on = established_on;
 
     if let Some(epilogue) = epilogue_at(memory, image_base, control_pc, function, &info)? {
-        let establisher_frame =
-            emulate_epilogue(memory, &epilogue, &info, &mut unwound, &mut restored_from)?;
-        return Ok(Unwound {
-            context: unwound,
-            establisher_frame,
-            handler: None,
-            language_data: None,
-            restored_from,
+        let establisher_frame = emulate_epilogue(memory, &epilogue, &info, &mut unwound, trace)?;
+        let host_integer = trace.restored_from.integer;
+        return Ok(Traced {
+            unwound: Unwound {
+                context: unwound,
+                establisher_frame,
+                handler: None,
+                language_data: None,
+                restored_from: std::mem::take(&mut trace.restored_from),
+            },
+            volatile_read: trace.volatile_read,
+            // The frame here is the stack pointer at the `ret`, so it rests on
+            // a frame register only by the `lea rsp` that got it there, and
+            // with no frame register it is the incoming `Rsp`.
+            establisher_read: info.frame_register.and(trace.volatile_read),
+            host_integer,
         });
     }
 
-    let mut machine_frame = false;
     let mut current = info.clone();
+    let mut current_rva = function.unwind_info;
     let mut current_offset = prolog_offset;
     let mut depth = 0usize;
     loop {
         replay_prologue(
             memory,
+            image_base,
+            current_rva,
             &current,
             current_offset,
             establisher_frame,
             &mut unwound,
-            &mut machine_frame,
-            &mut restored_from,
+            trace,
         )?;
         let Some(parent) = current.chained else {
             break;
@@ -358,13 +515,14 @@ pub fn virtual_unwind(
         current = read_unwind_info(memory, image_base, parent.unwind_info).with_context(|| {
             format!("following the chain of RUNTIME_FUNCTION {function:?} at depth {depth}")
         })?;
+        current_rva = parent.unwind_info;
         // The primary's prologue ran to completion before the fragment was
         // reached: every one of its codes replays.
         current_offset = u32::MAX;
         depth += 1;
     }
 
-    if !machine_frame {
+    if !trace.machine_frame {
         let rsp = unwound.gpr[GPR_RSP];
         unwound.rip = memory
             .read_u64(rsp)
@@ -398,12 +556,17 @@ pub fn virtual_unwind(
         (None, None)
     };
 
-    Ok(Unwound {
-        context: unwound,
-        establisher_frame,
-        handler,
-        language_data,
-        restored_from,
+    Ok(Traced {
+        unwound: Unwound {
+            context: unwound,
+            establisher_frame,
+            handler,
+            language_data,
+            restored_from: std::mem::take(&mut trace.restored_from),
+        },
+        volatile_read: trace.volatile_read,
+        establisher_read: established_on.filter(|register| is_volatile(*register)),
+        host_integer: trace.host_integer,
     })
 }
 
@@ -430,15 +593,16 @@ fn gpr(context: &ThreadContext, register: u8) -> Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("register number {register} is not one of the sixteen GPRs"))
 }
 
-/// `EstablisherFrame`, by the host's rule — see the module docs, step 1.
+/// `EstablisherFrame`, by the host's rule — see the module docs, step 1 —
+/// and the frame register it came from, when it did.
 fn establisher_frame(
     info: &UnwindInfo,
     prolog_offset: u32,
     context: &ThreadContext,
-) -> Result<u64> {
+) -> Result<(u64, Option<u8>)> {
     let rsp = context.gpr[GPR_RSP];
     let Some((register, offset)) = info.frame_register else {
-        return Ok(rsp);
+        return Ok((rsp, None));
     };
     let established = prolog_offset >= u32::from(info.size_of_prolog)
         || info.flags & UNW_FLAG_CHAININFO != 0
@@ -455,28 +619,52 @@ fn establisher_frame(
             None => false,
         };
     if established {
-        frame_base(context, register, offset)
+        Ok((frame_base(context, register, offset)?, Some(register)))
     } else {
-        Ok(rsp)
+        Ok((rsp, None))
     }
 }
 
+/// `FrameOffset` of the `UNWIND_INFO` at `info_rva`, read from its byte: the
+/// reader keeps it only beside a `FrameRegister` that is not zero.
+fn frame_offset_at(memory: &dyn MemoryTrait, image_base: u64, info_rva: u32) -> Result<u8> {
+    let address = image_base
+        .checked_add(u64::from(info_rva))
+        .and_then(|info| info.checked_add(3))
+        .ok_or_else(|| anyhow::anyhow!("the UNWIND_INFO at RVA {info_rva:#x} is not an address"))?;
+    let byte = memory
+        .read_u8(address)
+        .with_context(|| format!("reading FrameOffset at {address:#x}"))?;
+    Ok(byte >> 4)
+}
+
 /// Undo the codes of `info` whose offset the pc has passed, in file order.
+#[allow(clippy::too_many_arguments)]
 fn replay_prologue(
     memory: &dyn MemoryTrait,
+    image_base: u64,
+    info_rva: u32,
     info: &UnwindInfo,
     prolog_offset: u32,
     frame_base_address: u64,
     context: &mut ThreadContext,
-    machine_frame: &mut bool,
-    restored_from: &mut ContextPointers,
+    trace: &mut Trace,
 ) -> Result<()> {
+    let far_saves = if info
+        .codes
+        .iter()
+        .any(|code| matches!(code, UnwindCode::SaveNonvol { .. }))
+    {
+        far_integer_save_codes(memory, image_base, info_rva)?
+    } else {
+        Vec::new()
+    };
     let at = |address: u64, what: &str| -> Result<u64> {
         memory
             .read_u64(address)
             .with_context(|| format!("reading {what} at {address:#x}"))
     };
-    for code in &info.codes {
+    for (index, code) in info.codes.iter().enumerate() {
         if u32::from(code.offset()) > prolog_offset {
             continue;
         }
@@ -487,7 +675,7 @@ fn replay_prologue(
                 *context.gpr.get_mut(usize::from(reg)).ok_or_else(|| {
                     anyhow::anyhow!("PUSH_NONVOL names register {reg}, not one of the sixteen")
                 })? = value;
-                restored_from.set_integer(reg, rsp);
+                trace.restored_integer(reg, rsp);
                 context.gpr[GPR_RSP] = rsp.checked_add(8).ok_or_else(|| {
                     anyhow::anyhow!("popping register {reg} from {rsp:#x} wraps the stack pointer")
                 })?;
@@ -500,14 +688,20 @@ fn replay_prologue(
                 })?;
             }
             UnwindCode::SetFpreg { .. } => {
-                let Some((register, offset)) = info.frame_register else {
-                    bail!(
-                        "an UNWIND_INFO carries SET_FPREG but declares no frame register (FrameRegister is 0)"
-                    );
+                // `FrameRegister` zero is `Rax` to this op, as it is not to
+                // the establisher frame (module docs, step 3).
+                let (register, offset) = match info.frame_register {
+                    Some(frame) => frame,
+                    None => (
+                        FRAME_REGISTER_ZERO,
+                        frame_offset_at(memory, image_base, info_rva)?,
+                    ),
                 };
+                trace.read_frame_register(register);
                 context.gpr[GPR_RSP] = frame_base(context, register, offset)?;
             }
             UnwindCode::SaveNonvol { reg, disp, .. } => {
+                trace.read_establisher_frame();
                 let address = frame_base_address.checked_add(u64::from(disp)).ok_or_else(|| {
                     anyhow::anyhow!("SAVE_NONVOL's slot at frame {frame_base_address:#x} + {disp:#x} is not an address")
                 })?;
@@ -515,9 +709,14 @@ fn replay_prologue(
                 *context.gpr.get_mut(usize::from(reg)).ok_or_else(|| {
                     anyhow::anyhow!("SAVE_NONVOL names register {reg}, not one of the sixteen")
                 })? = value;
-                restored_from.set_integer(reg, address);
+                if far_saves.contains(&index) {
+                    trace.restored_from.set_integer(reg, address);
+                } else {
+                    trace.restored_integer(reg, address);
+                }
             }
             UnwindCode::SaveXmm128 { reg, disp, .. } => {
+                trace.read_establisher_frame();
                 let address = frame_base_address.checked_add(u64::from(disp)).ok_or_else(|| {
                     anyhow::anyhow!("SAVE_XMM128's slot at frame {frame_base_address:#x} + {disp:#x} is not an address")
                 })?;
@@ -528,10 +727,10 @@ fn replay_prologue(
                 *context.xmm.get_mut(usize::from(reg)).ok_or_else(|| {
                     anyhow::anyhow!("SAVE_XMM128 names xmm{reg}, not one of the sixteen")
                 })? = u128::from_le_bytes(bytes);
-                restored_from.set_xmm(reg, address);
+                trace.restored_from.set_xmm(reg, address);
             }
             UnwindCode::PushMachframe { error_code, .. } => {
-                *machine_frame = true;
+                trace.machine_frame = true;
                 let skip = if error_code { 8 } else { 0 };
                 let return_address = rsp.checked_add(skip).ok_or_else(|| {
                     anyhow::anyhow!(
@@ -605,7 +804,8 @@ impl StackAdjust {
 
 /// How a byte-recognised epilogue ends — one variant per branch of the
 /// host's matcher, so the oracle can count which branches the shipped
-/// sample reaches.
+/// sample reaches. A `bnd` (`f2`) before a jump or before `f3 c3` has no
+/// variant: it answers as the form after it (`PREFIX_REPNE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Terminator {
     /// `c3`.
@@ -691,17 +891,23 @@ const OP_LEA: u8 = 0x8d;
 const OP_POP: u8 = 0x58;
 const OP_RET: u8 = 0xc3;
 const OP_RET_IMM16: u8 = 0xc2;
-/// `rep` (0xf3) and `repne`/`bnd` (0xf2) before a return. The matrix is
-/// **asymmetric and measured**: `f3 c3` (`rep ret`) is accepted, `f3 c2`
-/// is **not**; `f2 c3` and `f2 c2` (`bnd ret`, `bnd ret imm16`) are both
-/// accepted. `f2 c2` was first seen on `esent.dll`'s entry 812 at
+/// `rep` (0xf3) and `repne`/`bnd` (0xf2) before a terminator. The two are
+/// **not alike, and this is measured**: `f3` is part of one form, `f3 c3`
+/// (`rep ret`), and `f3 c2` is **not** accepted; `f2` is a prefix the host
+/// steps over, once, before reading the terminator, so it stands before
+/// every form: `f2 c3`, `f2 c2`, `f2 f3 c3`, `f2 eb`, `f2 e9`, `f2 ff 25`
+/// and `f2 48 ff /4` are all accepted, and a jump's target counts the prefix
+/// in its length. `f2 c2` was first seen on `esent.dll`'s entry 812 at
 /// `begin + 1` — one byte into a `call rel32` whose displacement happens
 /// to start `f2 c2` — where the host answered with the return address
-/// popped and nothing else; the other three cells were then pinned against
+/// popped and nothing else; the other return cells were then pinned against
 /// the host on fixture F1 at every byte
 /// (`tests/virtual_unwind_host_oracle.rs`, the terminator fixtures), and
 /// the first draft's inference that `f3 c2` would be accepted too was red
-/// there: the host replayed the prologue at that pc.
+/// there: the host replayed the prologue at that pc. The jumps came on
+/// 2026-11-06 from `Windows.Media.Protection.PlayReady.dll`'s entry 9087,
+/// which begins `f2 e9`, and the rule was then read off every three-byte
+/// start of a pc against the host (the matcher sweep, same file).
 const PREFIX_REP: u8 = 0xf3;
 const PREFIX_REPNE: u8 = 0xf2;
 const OP_JMP_REL8: u8 = 0xeb;
@@ -817,34 +1023,49 @@ pub fn epilogue_at(
         }
     }
 
-    // Any number of `pop reg`.
+    // Any number of `pop reg`, to the ceiling: the host's scan has none, and
+    // walks as far as the bytes do.
     let mut pops = Vec::new();
     loop {
         let b0 = bytes.at(next)?;
-        if b0 & 0xf8 == OP_POP {
-            pops.push(b0 & 7);
-            next += 1;
+        let pop = if b0 & 0xf8 == OP_POP {
+            (b0 & 7, 1)
         } else if is_rex(b0) && bytes.at(next + 1)? & 0xf8 == OP_POP {
-            pops.push(((b0 & 1) << 3) | (bytes.at(next + 1)? & 7));
-            next += 2;
+            (((b0 & 1) << 3) | (bytes.at(next + 1)? & 7), 2)
         } else {
             break;
+        };
+        if pops.len() == MAX_EPILOGUE_POPS {
+            bail!(
+                "the bytes at {control_pc:#x} are more than MAX_EPILOGUE_POPS ({MAX_EPILOGUE_POPS}) `pop`s in a row, a ceiling on this scan's work: the host walks on to whatever ends them, and this refuses by name"
+            );
         }
+        pops.push(pop.0);
+        next += pop.1;
+    }
+
+    // One `bnd` the host steps over, which a jump counts in its length.
+    let bnd = bytes.at(next)? == PREFIX_REPNE;
+    if bnd {
+        next += 1;
     }
 
     // Then a return or a jump that leaves the function.
     let b0 = bytes.at(next)?;
-    let is_return = |byte: u8| byte == OP_RET || byte == OP_RET_IMM16;
-    let terminator = if b0 == OP_RET {
-        Some(Terminator::Ret)
-    } else if b0 == OP_RET_IMM16 {
-        Some(Terminator::RetImm16)
-    } else if (b0 == PREFIX_REP && bytes.at(next + 1)? == OP_RET)
-        || (b0 == PREFIX_REPNE && is_return(bytes.at(next + 1)?))
-    {
+    let terminator = if b0 == OP_RET || b0 == OP_RET_IMM16 {
+        let imm16 = b0 == OP_RET_IMM16;
+        Some(match (bnd, imm16) {
+            (true, _) => Terminator::PrefixedRet {
+                prefix: PREFIX_REPNE,
+                imm16,
+            },
+            (false, false) => Terminator::Ret,
+            (false, true) => Terminator::RetImm16,
+        })
+    } else if b0 == PREFIX_REP && bytes.at(next + 1)? == OP_RET {
         Some(Terminator::PrefixedRet {
-            prefix: b0,
-            imm16: bytes.at(next + 1)? == OP_RET_IMM16,
+            prefix: PREFIX_REP,
+            imm16: false,
         })
     } else if b0 == OP_JMP_REL8 || b0 == OP_JMP_REL32 {
         let instruction = control_pc.checked_add(next).ok_or_else(|| {
@@ -1099,9 +1320,22 @@ fn emulate_epilogue(
     epilogue: &Epilogue,
     info: &UnwindInfo,
     context: &mut ThreadContext,
-    restored_from: &mut ContextPointers,
+    trace: &mut Trace,
 ) -> Result<u64> {
     let incoming_rsp = context.gpr[GPR_RSP];
+    // Record the dependency before arithmetic or a pop can fail. A stack
+    // walk past the captured context must name this stale volatile value
+    // even when emulating the epilogue never reaches its return.
+    if matches!(
+        epilogue,
+        Epilogue::Bytes {
+            adjust: StackAdjust::Lea { .. },
+            ..
+        }
+    ) {
+        trace.read_frame_register(info.frame_register.map_or(0, |(register, _)| register));
+    }
+    let restored_from = &mut trace.restored_from;
     let mut pop = |context: &mut ThreadContext, register: u8| -> Result<()> {
         let rsp = context.gpr[GPR_RSP];
         let value = memory.read_u64(rsp).with_context(|| {
@@ -1214,5 +1448,103 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("x86 has no .pdata"), "{error}");
+    }
+
+    /// Which volatile register each half of [`Traced`] names, on every way a
+    /// frame can touch its frame register: the two differ on a frame that names
+    /// one and replays nothing off it, and neither names an ordinary register or
+    /// a frame register the unwind never came to.
+    #[test]
+    fn the_two_dependencies_of_a_traced_unwind_are_kept_apart() {
+        use remu64::memory::{MemoryTrait, OwnedMemory, Permission};
+
+        const BASE: u64 = 0x1_0000_0000;
+        const FUNCTION: u32 = 0x1000;
+        const INFO: u32 = 0x2000;
+        const PRIMARY_INFO: u32 = 0x2100;
+        const STACK: u64 = 0x2_0000_0000;
+        const RCX: u8 = 1;
+        const RBX: u8 = 3;
+        let alloc = [4u8, 0x42];
+        let set_fpreg = [7u8, 0x03];
+        let framed = |register: u8| {
+            let mut info = vec![1, 7, 2, register];
+            info.extend_from_slice(&set_fpreg);
+            info.extend_from_slice(&alloc);
+            info
+        };
+        let chained = |register: u8| {
+            let mut info = vec![0x21, 0, 0, register];
+            for word in [0x0f00u32, 0x0f10, PRIMARY_INFO] {
+                info.extend_from_slice(&word.to_le_bytes());
+            }
+            info
+        };
+        let nops = [0x90u8; 16];
+        // Past the prologue, where the frame is established: an epilogue there
+        // still does not read the register unless it says so.
+        let add_rsp_ret = [
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+        ];
+        let lea_rsp_ret = [
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x48, 0x8d, 0x61, 0x20, 0xc3,
+        ];
+        // What it is, the info, the bytes at the function, the pc's offset, and
+        // the answer: `volatile_read`, `establisher_read`.
+        type Case<'a> = (&'a str, Vec<u8>, &'a [u8], u64, Option<u8>, Option<u8>);
+        let cases: [Case<'_>; 7] = [
+            ("no save, rcx", chained(RCX), &nops, 8, None, Some(RCX)),
+            ("no save, rbx", chained(RBX), &nops, 8, None, None),
+            (
+                "set_fpreg, rcx",
+                framed(RCX),
+                &nops,
+                8,
+                Some(RCX),
+                Some(RCX),
+            ),
+            ("set_fpreg, rbx", framed(RBX), &nops, 8, None, None),
+            ("before set_fpreg", framed(RCX), &nops, 0, None, None),
+            ("add rsp epilogue", framed(RCX), &add_rsp_ret, 8, None, None),
+            (
+                "lea rsp epilogue",
+                framed(RCX),
+                &lea_rsp_ret,
+                8,
+                Some(RCX),
+                Some(RCX),
+            ),
+        ];
+        for (what, info, code, offset, volatile_read, establisher_read) in cases {
+            let mut memory = OwnedMemory::new();
+            memory.map(BASE, 0x3000, Permission::ALL).unwrap();
+            memory.map(STACK, 0x1000, Permission::ALL).unwrap();
+            memory.write(BASE + u64::from(FUNCTION), code).unwrap();
+            memory.write(BASE + u64::from(INFO), &info).unwrap();
+            memory
+                .write(BASE + u64::from(PRIMARY_INFO), &[1, 4, 1, 0, 4, 0x42, 0, 0])
+                .unwrap();
+            let mut context = ThreadContext::new_x64(1, 0);
+            context.rip = BASE + u64::from(FUNCTION) + offset;
+            context.gpr[GPR_RSP] = STACK + 0x100;
+            context.gpr[usize::from(RCX)] = STACK + 0x200;
+            context.gpr[usize::from(RBX)] = STACK + 0x300;
+            let function = PeRuntimeFunction {
+                begin: FUNCTION,
+                end: FUNCTION + 0x10,
+                unwind_info: INFO,
+            };
+            let traced = virtual_unwind_traced(
+                &memory,
+                BASE,
+                context.rip,
+                &function,
+                &context,
+                HandlerType::None,
+            )
+            .unwrap_or_else(|error| panic!("{what}: {error:#}"));
+            assert_eq!(traced.volatile_read, volatile_read, "{what}");
+            assert_eq!(traced.establisher_read, establisher_read, "{what}");
+        }
     }
 }

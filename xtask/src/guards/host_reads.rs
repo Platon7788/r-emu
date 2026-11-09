@@ -14,9 +14,9 @@ const HELPER: &str = "rdex/tests/host_files/mod.rs";
 /// left out of a comparison: `(file, excerpt, why)`.
 const EXEMPT: &[(&str, &str, &str)] = &[
     (
-        "rdex/tests/dump_folder_corpus.rs",
-        "let Ok(disk) = std::fs::read(Path::new(system).join(&fm.name)) else {",
-        "this host's disk file of a v1 module: a module without one is not a disk-matched module, and the floor of 100 matched is what the comparison is held to (task ARCH-AUDIT-2a2)",
+        "rdex/tests/dump_folder_corpus/twins.rs",
+        "let text = match std::fs::read_to_string(&path) {",
+        "the local twin records: the error names the file and fails the required corpus or skips it as a whole; never an omitted comparison",
     ),
     (
         "rdex/tests/dump_folder_parity.rs",

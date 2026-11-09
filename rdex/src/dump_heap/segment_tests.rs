@@ -63,6 +63,7 @@ type Expected = Vec<(u64, Option<u64>, Option<u64>, BlockState)>;
 
 fn lay_out(model: &SegModel) -> (Synthetic, Expected) {
     let mut m = Synthetic::default();
+    super::tests::map_ntdll_identity(&mut m, 0x0000_7ff0_0000_0000, super::HeapWidth::Bits64);
     m.map(BASE, vec![0; 0x1000]);
     m.map(SEGMENT, vec![0; 0x10_0000]);
     let mut expected = Vec::new();
@@ -257,10 +258,9 @@ fn lay_out(model: &SegModel) -> (Synthetic, Expected) {
     (m, expected)
 }
 
-/// The module list every walk here is given: an `ntdll` (not mapped), so
-/// the build is this host's (`walk_bytes` gives every module its version).
+/// Exact original identity supplied by the explicitly mapped PE prefix.
 fn ntdll() -> Vec<(String, u64, u64)> {
-    vec![("ntdll.dll".to_string(), 0x0000_7ff0_0000_0000, 0x1000)]
+    vec![("ntdll.dll".to_string(), 0x0000_7ff0_0000_0000, 0x267000)]
 }
 
 fn walked(memory: &Synthetic) -> DumpHeaps {

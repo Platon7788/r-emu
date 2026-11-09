@@ -105,12 +105,17 @@ const REFERENCE_MODULES: &[&str] = symbol_store::X64_REFERENCE_MODULES;
 /// without `vectre.exe` (whose count moves with its builds).
 ///
 /// (ntdll 244, kernelbase 176, kernel32 129, combase 119, ucrtbase 526,
-/// wintrust 27, advapi32 187, user32 101, `seh.dll` 12 + 12 + 72, `cxx_eh`
+/// wintrust 27, advapi32 187, user32 98, `seh.dll` 12 + 12 + 72, `cxx_eh`
 /// 4.)
 ///
 /// measured: 1609 on 2026-09-22 by cargo test -p rdex --test pe_seh_host_oracle -- --nocapture
+/// measured: 1606 on 2026-11-07 by the same command, after the Windows update
+/// of that day: the new `user32.dll` build holds 98 scope tables, not 101,
+/// every one equal to `dumpbin`'s; every other module's count is unchanged.
 #[allow(dead_code)]
-const SCOPE_TABLES_COMPARED_FLOOR: usize = 1609;
+// Re-measured 2026-11-08 after reinstall: kernel32 has128 scope tables,
+// not129; all compared tables equal dumpbin, other module counts unchanged.
+const SCOPE_TABLES_COMPARED_FLOOR: usize = 1605;
 
 /// Handler groups `dumpbin` names as a kind without a scope table, each
 /// shown to fail the structural test — the no-false-positive half — over
