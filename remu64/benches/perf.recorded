@@ -740,7 +740,17 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 1fc7df6d151527fa 40
+engine-digest: 6abafaa2e4f7fd00 40
+note: Re-digested on 2026-11-16 (dependency bump + Rust 1.100) with a note,
+note: NOT a re-take, and this one does not claim the numbers held. Under
+note: remu64/src only cpu.rs changed: load_tag_word walks st_regs by iterator
+note: instead of index (clippy 1.100 needless_range_loop), on the x87 FLDENV/
+note: FRSTOR path no workload runs. What can move a figure is outside
+note: remu64/src: iced-x86 1.21 -> 1.22, the decoder decode_share measures,
+note: and rustc 1.100 codegen. Two `cargo xtask bench` runs that day were
+note: refused by the harness itself (another session was compiling), so
+note: nothing was measured. The idle-host re-take is owed for this tree and
+note: is the only evidence that may move or confirm the figures below.
 note: 2026-10-12 IDIV paired-minimum overflow fix: standard cargo xtask bench
 note: re-ran on the quiet host after checked_div replaced the panicking divide,
 note: with let Some/else constructing the error only on failure (PERFREG guard).

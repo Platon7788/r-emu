@@ -47,7 +47,7 @@ pub fn build(target: &str, label: &str) -> Result<PathBuf, String> {
     let directory = shared_tmp::staging(&cache)?;
     let exe = directory.join("peb_teb_witness.exe");
     let mut command = Command::new(tool.path());
-    for (k, v) in tool.env() {
+    for (k, v) in tool.get_envs() {
         command.env(k, v);
     }
     command.current_dir(&directory);

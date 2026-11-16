@@ -307,9 +307,9 @@ impl CodeIndex {
                     )
                 })
                 .fold(0u16, |mask, used| mask | gpr_bit(used.register()));
-            for bit in 0..16 {
+            for (bit, writers) in index.writers.iter_mut().enumerate() {
                 if mask & (1 << bit) != 0 {
-                    index.writers[bit].push(at);
+                    writers.push(at);
                 }
             }
             if instruction.is_jcc_short_or_near() {
@@ -1983,8 +1983,7 @@ pub(crate) fn analyse(
     let mut plans: Vec<Plan> = Vec::new();
     let pdata_extent = OnceCell::new();
     for (c, code) in unit.codes.iter().enumerate() {
-        for at in 0..code.insns.len() {
-            let site = &code.insns[at];
+        for (at, site) in code.insns.iter().enumerate() {
             // Weighed like the decode, by the instruction's length (fix
             // round 3, R2: one unit per instruction weighed the slice built
             // at every dispatch site a quarter of a decoded byte).

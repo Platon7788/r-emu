@@ -5359,8 +5359,8 @@ fn oracle_stub_observes_a_vector_effect() {
 
     let mut input = X86State::zeroed();
     input.gpr[state::RSP_INDEX] = oracle.stack_pointer();
-    for i in 0..16 {
-        input.xmm[i] = 0x1111_2222_3333_4444_5555_6666_7777_8888u128 + i as u128;
+    for (i, xmm) in input.xmm.iter_mut().enumerate() {
+        *xmm = 0x1111_2222_3333_4444_5555_6666_7777_8888u128 + i as u128;
     }
     let (out, _) = oracle.run(&input, &vec![0u8; STACK_HI - STACK_LO]);
 

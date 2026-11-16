@@ -3348,6 +3348,8 @@ mod identity_contract {
         for (width, stamp, size) in [
             (HeapWidth::Bits32, 0xd194_7208, 0x1c4000),
             (HeapWidth::Bits64, 0x6715_6ed3, 0x26c000),
+            (HeapWidth::Bits32, 0x1778_28de, 0x1c4000),
+            (HeapWidth::Bits64, 0xa2b8_4216, 0x26c000),
         ] {
             let laid = lay_out(&plain(width));
             let out = walk_identity(&laid, Some([10, 0, 26100, 9818]), Some(stamp), size);

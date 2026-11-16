@@ -44,8 +44,8 @@
 //!   PDB through `rustc-demangle`, and every `_Z` export of
 //!   `itanium_rtti.dll` through `cpp_demangle`, must equal its output
 //!   exactly — no normalisation; a spelling difference is a named, counted
-//!   entry in [`KNOWN_DISAGREEMENTS`] (today: the two construction vtables
-//!   `cpp_demangle` prints with its operands swapped; the two post-fixes in
+//!   entry in [`KNOWN_DISAGREEMENTS`] (empty since `cpp_demangle` 0.6.0
+//!   fixed the two swapped construction vtables; the two post-fixes in
 //!   `rdex::demangle::itanium` are what made the 17 thunk and 15 vtable
 //!   rows agree). Absent tool: a named skip, loud under the strict
 //!   variable.
@@ -127,22 +127,12 @@ const SAMPLE_MODULES: &[&str] = &[
 /// disagreement is red; a named one that no longer disagrees is reported
 /// so the list can shrink.
 const KNOWN_DISAGREEMENTS: &[(&str, &str)] = &[
-    // cpp_demangle 0.5.1 prints a construction vtable (`_ZTC <type> <offset>
-    // _ <base>`) as `<type>-in-<base>`; the Itanium ABI's reading, and what
-    // libiberty and llvm-cxxfilt print, is `<base>-in-<type>` — the vtable
-    // used while constructing the `Left` subobject of a `Diamond`. Found by
-    // the llvm-cxxfilt leg on the two construction vtables of the fixture's
-    // diamond. Not post-fixed: nothing in rdex names construction vtables
-    // yet, and a rewrite around `-in-` is a guess about names that could
-    // contain it.
-    (
-        "_ZTCN12rdex_fixture7DiamondE0_NS_4LeftE",
-        "cpp_demangle: construction vtable operands swapped (`Diamond-in-Left` for `Left-in-Diamond`)",
-    ),
-    (
-        "_ZTCN12rdex_fixture7DiamondE8_NS_5RightE",
-        "same construction-vtable defect",
-    ),
+    // Empty since 2026-11-16. The two rows it held were the diamond's
+    // construction vtables (`_ZTCN12rdex_fixture7DiamondE0_NS_4LeftE`,
+    // `_ZTCN12rdex_fixture7DiamondE8_NS_5RightE`), which `cpp_demangle`
+    // 0.5.1 printed with their operands swapped (`Diamond-in-Left` for
+    // `Left-in-Diamond`). 0.6.0 fixed the order upstream (#321); once
+    // re-vendored, this oracle reported both as no longer disagreeing.
 ];
 
 /// Floors on names compared per leg — measured 2026-09-19 and set below the

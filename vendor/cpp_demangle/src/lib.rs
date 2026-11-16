@@ -33,11 +33,12 @@
 #![allow(unknown_lints)]
 #![allow(clippy::inline_always)]
 #![allow(clippy::redundant_field_names)]
-// rdex: the lints upstream's 0.5.1 source trips under the workspace's
+// rdex: the lints upstream's 0.6.0 source trips under the workspace's
 // `clippy -D warnings`, allowed by name so the vendored source stays
 // upstream's line for line outside the budgets (README.md). Code rdex
 // adds is held to all of them.
 #![allow(
+    clippy::collapsible_match,
     clippy::explicit_auto_deref,
     clippy::from_over_into,
     clippy::get_first,
@@ -433,6 +434,8 @@ pub enum DemangleNodeType {
     NestedName,
     /// Entering a <special-name> production that is a vtable.
     VirtualTable,
+    /// Entering a <clone-suffix> production.
+    CloneSuffix,
     /// Additional values may be added in the future. Use a
     /// _ pattern for compatibility.
     __NonExhaustive,

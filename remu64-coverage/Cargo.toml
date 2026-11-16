@@ -14,4 +14,4 @@ publish = false
 # decoded with a different version, a disagreement about what an encoding *is*
 # could be reported as a disagreement about whether remu64 implements it.
 remu64 = { version = "0.1.0", path = "../remu64" }
-iced-x86 = "1.21.0"
+iced-x86 = "1.22.0"

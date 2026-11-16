@@ -1,6 +1,6 @@
 # rdex-cpp-demangle
 
-Vendored [cpp_demangle 0.5.1](https://crates.io/crates/cpp_demangle/0.5.1).
+Vendored [cpp_demangle 0.6.0](https://crates.io/crates/cpp_demangle/0.6.0) (re-vendored from 0.5.1 on 2026-11-16; `rdex.patch` applied without a rejected hunk).
 Upstream repository: <https://github.com/gimli-rs/cpp_demangle>.
 The upstream readme is `README.upstream.md` and the upstream manifest is
 `Cargo.toml.upstream`. The licence texts are `LICENSE-MIT` and
@@ -35,7 +35,7 @@ of service. Depending on the registry crate would drop the budget the moment
 a publish resolved the upstream name, so the package is renamed
 `rdex-cpp-demangle`. The library name stays `cpp_demangle`.
 
-## What changed from 0.5.1
+## What changed from 0.6.0
 
 No rendering change, and no parse or print change for a name within its
 budgets (measured, and held by `tests/upstream_equivalence.rs`, below).
@@ -68,7 +68,7 @@ budgets (measured, and held by `tests/upstream_equivalence.rs`, below).
   stays upstream's line for line outside the budgets.
 - **The visit budget** on printing, below.
 - `Cargo.toml` renames the package and adds the release as a
-  dev-dependency; `Cargo.toml.upstream` is the 0.5.1 manifest
+  dev-dependency; `Cargo.toml.upstream` is the 0.6.0 manifest
   (`Cargo.toml.orig` in the release) and `README.upstream.md` its README,
   both unchanged.
 
@@ -122,7 +122,7 @@ the crate as rdex uses it; `tests/step_budget.rs` pins the step budget.
 
 ## The patch, and how it is held
 
-This directory is the 0.5.1 release as crates.io ships it, with every change
+This directory is the 0.6.0 release as crates.io ships it, with every change
 rdex made to an upstream file in `rdex.patch` — a unified diff against the
 release (`src/ast.rs`, `src/error.rs`, `src/lib.rs`), every run of changed
 lines (maximal `-`/`+` lines between context lines) adding at least one
@@ -137,7 +137,7 @@ not exactly the release plus the patch, when a run of changes carries no
 has is dropped without being named here.
 
 `tests/upstream_equivalence.rs` demangles a real-name corpus with this crate
-and with the release (`cpp_demangle = "=0.5.1"`, a dev-dependency under its
+and with the release (`cpp_demangle = "=0.6.0"`, a dev-dependency under its
 own name, so `cargo deny` sees the original crate and RustSec advisories
 reach us) and requires the same answer for every name: the budgets change no
 answer a real name gets. The corpus, `upstream_equivalence.names`, is 1,603

@@ -1,4 +1,4 @@
-# Vendored `cpp_demangle` 0.5.1 with a parse step budget — see README.md for
+# Vendored `cpp_demangle` 0.6.0 with a parse step budget — see README.md for
 # why, and for every change made to the upstream source.
 #
 # The package is renamed so that it can never be mistaken for, or silently
@@ -10,12 +10,12 @@
 # renamed `rdex-undname` for the same reason.)
 [package]
 name = "rdex-cpp-demangle"
-version = "0.5.1"
+version = "0.6.0"
 authors = ["Nick Fitzgerald <fitzgen@gmail.com>", "Jim Blandy <jimb@red-bean.com>", "Kyle Huey <khuey@kylehuey.com>"]
 keywords = ["demangle", "symbolicate", "c-plus-plus", "itanium"]
 categories = ["development-tools::debugging", "development-tools::ffi"]
 license = "MIT OR Apache-2.0"
-description = "cpp_demangle 0.5.1, vendored by rdex with a parse step budget (see README)"
+description = "cpp_demangle 0.6.0, vendored by rdex with a parse step budget (see README)"
 repository = "https://github.com/gimli-rs/cpp_demangle"
 readme = "README.md"
 edition = "2018"
@@ -40,4 +40,4 @@ logging = ["std"]
 # upstream does (task FUZZ fix round 1, vendor hygiene). A dev-dependency, so
 # `cargo deny` sees the original crate and its RustSec advisories reach us.
 [dev-dependencies]
-cpp_demangle_upstream = { package = "cpp_demangle", version = "=0.5.1", default-features = false, features = ["std"] }
+cpp_demangle_upstream = { package = "cpp_demangle", version = "=0.6.0", default-features = false, features = ["std"] }

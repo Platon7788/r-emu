@@ -10,7 +10,7 @@
 name = "rdex-fuzz"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 publish = false
 
 [package.metadata]
@@ -25,17 +25,17 @@ rdex = { path = "..", default-features = false }
 # The pe_image oracle maps a dump of the image into an engine memory
 # (task FUZZ-F1 round 1).
 remu64 = { path = "../../remu64" }
-iced-x86 = "1.21"
+iced-x86 = "1.22"
 # The dump_folder_manifest oracle builds its fixed folder with the dump
 # folder's test fixture (task ARCH-AUDIT-2a2): manifests as JSON values,
 # declared digests as SHA-256. Both are rdex's own dependencies.
-serde_json = "1.0.151"
+serde_json = "1.0.154"
 # The pe_resources oracle hands the resource seam a read closure, whose
 # return type is rdex's `anyhow::Result` (task R40). Already rdex's own
 # dependency.
 anyhow = "1.0"
-sha2 = "0.11.0"
-object = { version = "0.40", default-features = false, features = [
+sha2 = "0.11.1"
+object = { version = "0.41", default-features = false, features = [
     "read_core",
     "pe",
     "std",
@@ -43,7 +43,7 @@ object = { version = "0.40", default-features = false, features = [
 
 [build-dependencies]
 # `build.rs` compiles `sancov_sections.c` on Windows MSVC (see there).
-cc = "1.6.0"
+cc = "1.11.2"
 
 [workspace]
 members = ["."]

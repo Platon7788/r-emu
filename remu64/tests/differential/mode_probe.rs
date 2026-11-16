@@ -558,8 +558,8 @@ fn seed(engine: &mut Engine<OwnedMemory>, rng_seed: u64, pointers: &Pointers) {
         let hi = ((rng.next_u64() as u128) << 64) | rng.next_u64() as u128;
         engine.cpu.ymm_regs[i as usize] = [lo, hi];
     }
-    for i in 0..8usize {
-        engine.cpu.k_regs[i] = rng.next_u64();
+    for k in engine.cpu.k_regs.iter_mut() {
+        *k = rng.next_u64();
     }
     // Every implicit pointer this instruction does not use still has to be
     // somewhere legal, because a random 64-bit value in RSP turns every stack

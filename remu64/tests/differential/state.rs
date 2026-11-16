@@ -513,8 +513,8 @@ fn relate_float_operands(rng: &mut Rng, state: &mut X86State, lanes: u32) {
 /// or packed IEEE-754 values.
 pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32, kind: LaneKind, wide: bool) -> X86State {
     let mut state = X86State::zeroed();
-    for i in 0..16 {
-        state.gpr[i] = gen_value(rng);
+    for gpr in state.gpr.iter_mut() {
+        *gpr = gen_value(rng);
     }
 
     // Five draws in sixteen relate RBX to RAX, the operand pair almost every
@@ -542,8 +542,8 @@ pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32, kind: LaneKind, wide: bool
         _ => {}
     }
 
-    for i in 0..16 {
-        state.xmm[i] = match kind {
+    for xmm in state.xmm.iter_mut() {
+        *xmm = match kind {
             LaneKind::Int => gen_xmm(rng, lanes),
             LaneKind::Float => gen_xmm_float(rng, lanes),
         };
@@ -575,8 +575,8 @@ pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32, kind: LaneKind, wide: bool
     // concerned, so the operand relations have to hold in the upper half too or
     // the upper half tests nothing the lower one did not.
     if wide {
-        for i in 0..16 {
-            state.ymm_hi[i] = match kind {
+        for ymm_hi in state.ymm_hi.iter_mut() {
+            *ymm_hi = match kind {
                 LaneKind::Int => gen_xmm(rng, lanes),
                 LaneKind::Float => gen_xmm_float(rng, lanes),
             };

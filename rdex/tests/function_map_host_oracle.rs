@@ -212,7 +212,12 @@ const EXACT_EXTENT_FLOOR: usize = 969;
 // the input's changed no-table function set, not a batch regression. The
 // authenticated seven-image historical join explains 418 -> 422; the old
 // eighth image is absent, so no per-name claim is made for that remainder.
-const MISSED_NO_TABLE_CAP: usize = 442;
+// KB5132061, 2026-11-16, build 26300.9974: 442 -> 444. Per image against the
+// 26300.9818 run: advapi32.dll 23 -> 25, the other seven unchanged (combase
+// 109, kernel32 62, kernelbase 31, ntdll 20, ucrtbase 30, user32 6, wintrust
+// 161). Unmodified 361562ca misses the same 444 on this host, so the input
+// moved, not rdex.
+const MISSED_NO_TABLE_CAP: usize = 444;
 
 /// PDB functions a table names that are not starts in the map — a reader
 /// bug, never a property of the image.
@@ -3183,11 +3188,16 @@ fn vectre_exe() -> Option<std::path::PathBuf> {
 /// (deterministic for a toolchain): start coverage per mille.
 ///
 /// measured: 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+///
+/// The Rust fixture's floor is the toolchain's as much as rdex's. Rust 1.100,
+/// 2026-11-16: 908 -> 907. The same tree (361562ca) compiles it into 268 of 295
+/// PDB functions at a start under rustc 1.99.0 (908) and 266 of 293 under
+/// 1.100.0 (907). The fixture moved, not the map.
 #[allow(dead_code)]
 const FIXTURE_COVERAGE_FLOORS: &[(&str, usize)] = &[
     ("itanium_rtti.dll clang-gnu -O0", 1000),
     ("itanium_rtti.dll clang-gnu -O2", 1000),
-    ("rdex_rust_fixture.dll rustc -O2", 908),
+    ("rdex_rust_fixture.dll rustc -O2", 907),
 ];
 
 /// The functions of `vectre.exe` its audit found only as data pointers,

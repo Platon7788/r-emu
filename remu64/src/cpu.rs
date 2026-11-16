@@ -822,11 +822,11 @@ impl FpuState {
     /// field is a different width, but it is this rule.
     pub fn load_tag_word(&mut self, stored: u16) {
         let mut rebuilt = 0u16;
-        for physical in 0..8usize {
+        for (physical, &reg) in self.st_regs.iter().enumerate() {
             let tag = if (stored >> (physical * 2)) & 0b11 == FPU_TAG_EMPTY {
                 FPU_TAG_EMPTY
             } else {
-                Self::tag_for(self.st_regs[physical])
+                Self::tag_for(reg)
             };
             rebuilt |= tag << (physical * 2);
         }

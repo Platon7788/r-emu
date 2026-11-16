@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 bitflags = "2.13"
@@ -22,7 +25,7 @@ bitflags = "2.13"
 # Because of that, no workspace build can notice a formatter or encoder call
 # added to `src`. The gate's `clippy-no-pdb` step therefore ends with
 # `cargo clippy -p remu64 --lib`, which builds this feature set as written.
-iced-x86 = { version = "1.21.0", default-features = false, features = [
+iced-x86 = { version = "1.22.0", default-features = false, features = [
     "std",
     "decoder",
     "instr_info",
@@ -32,7 +35,7 @@ iced-x86 = { version = "1.21.0", default-features = false, features = [
 # The differential oracle assembles the instruction under test and JITs the
 # stub that runs it on the host CPU. Same crate the emulator already decodes
 # with, so this adds a feature rather than a dependency.
-iced-x86 = { version = "1.21.0", features = ["code_asm"] }
+iced-x86 = { version = "1.22.0", features = ["code_asm"] }
 # `tests/memory_model_test.rs` runs the memory model against a reference model.
 # `default-features = false` drops `fork` and `timeout`, which exist to isolate
 # a test that may abort the process; nothing here can, and dropping them keeps
@@ -44,7 +47,7 @@ iced-x86 = { version = "1.21.0", features = ["code_asm"] }
 # shrinking run either way and visit indices in the same order, and nothing
 # here names `proptest::bits`. Dropping it removes bit-set 0.8 and a bit-vec
 # 0.8 from the dev build.
-proptest = { version = "1.11", default-features = false, features = ["std"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 # The benchmark harness. `default-features = false` drops `plotters` and
 # `rayon`: the first draws HTML reports nobody reads from a terminal, the second
 # parallelises criterion's own analysis of a run that takes seconds. Both are
@@ -74,3 +77,11 @@ harness = false
 name = "ratios"
 path = "benches/ratios.rs"
 harness = false
+
+# Deliberately empty: this workspace declares no `[workspace.lints]`, so there
+# is nothing to inherit, and `workspace = true` would not parse. Cargo 1.100's
+# `missing_lints_inheritance` nevertheless warns about this crate when another
+# workspace that does declare them (VectRE) builds it as a path dependency; an
+# empty table is the opt-out that lint documents. Crate lints stay as
+# attributes in `src/lib.rs`.
+[lints]

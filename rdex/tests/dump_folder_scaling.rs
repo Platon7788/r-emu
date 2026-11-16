@@ -290,7 +290,16 @@ fn load_is_linear_in_the_declared_counts_and_a_5_mb_manifest_is_refused_fast() {
     let five = manifest(32_768);
     assert!(five.len() > 5_000_000, "{} bytes", five.len());
     let rate = thread_clock::cycle_rate().expect("the cycle counter's rate");
-    let (cycles, refusal) = one_load(&folder, &five);
+    // The least of three, FLAKE-BUDGET's method as for the ratios above. A
+    // single load read 3.85 s on 2026-11-16, run beside the other suites
+    // inside api_census on a host compiling other projects, where alone it
+    // reads 1.8–2.2 s. The quadratic paths this bound exists for cost 13.76 s,
+    // so no least-of-three can hide them.
+    let (refusal, cycles) = {
+        let (first, refusal) = one_load(&folder, &five);
+        let rest = (0..2).map(|_| one_load(&folder, &five).0);
+        (refusal, rest.fold(first, u64::min))
+    };
     let cpu = Duration::from_secs_f64(cycles as f64 / rate);
     eprintln!(
         "a {}-byte manifest: {cpu:?} of this thread's CPU, then {refusal}",

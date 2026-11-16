@@ -804,10 +804,9 @@ impl Engine<'_, '_, '_> {
                 Some(Reason::JumpThunkTarget { .. })
             ) && (admitted || self.support.has_calls(id) || origin.is_none());
             if admitted || self.support.has_calls(id) || origin.is_some() {
-                for index in begin..end {
-                    let observed = self.root_proposals[index].admissible()
-                        || (keep_early && self.root_proposals[index].observed());
-                    self.root_proposals[index].set(Root::OBSERVED, observed);
+                for proposal in &mut self.root_proposals[begin..end] {
+                    let observed = proposal.admissible() || (keep_early && proposal.observed());
+                    proposal.set(Root::OBSERVED, observed);
                 }
             }
             begin = end;

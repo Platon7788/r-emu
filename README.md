@@ -4,7 +4,7 @@
 
 **A pure-Rust x86-64 CPU emulator with a Unicorn-Engine-like API.**
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.99-orange.svg)](https://www.rust-lang.org)
+[![MSRV](https://img.shields.io/badge/MSRV-1.100-orange.svg)](https://www.rust-lang.org)
 [![Edition](https://img.shields.io/badge/edition-2024-blue.svg)](https://doc.rust-lang.org/edition-guide/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](#license)
 [![Arch](https://img.shields.io/badge/target-x86--64-lightgrey.svg)](#)
@@ -357,8 +357,8 @@ accident* is what it exists to prevent.
 
 - **Toolchain is `stable`** (`rust-toolchain.toml`, which records why the exact pin was
   abandoned and what `stable` moving costs); the workspace MSRV is a separate number,
-  `rust-version = "1.99"`, the minimum supported compiler. The 2026-10-07 dependency
-  refresh was validated with Rust 1.99.0 stable.
+  `rust-version = "1.100"`, the minimum supported compiler. The 2026-11-16 dependency
+  refresh was built clippy-clean with Rust 1.100.0 stable.
 - **The full gate requires Windows x86-64** with the CPU features and compatibility-mode
   support checked by `preflight`; individual tests can skip host-dependent cases elsewhere.
   The host oracles also use the MSVC/Windows SDK and clang fixtures. An ordinary

@@ -19,7 +19,7 @@ readme = "README.md"
 keywords = ["demangle", "c-plus-plus", "msvc"]
 categories = ["development-tools::debugging"]
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 autobins = false
 autoexamples = false
 
@@ -33,8 +33,8 @@ name = "comparison"
 
 [dependencies]
 bitflags = { version = "2.13.2", default-features = false }
-bumpalo = { version = "3.20.3", features = ["collections", "std"], default-features = false }
-smallvec = { version = "1.16.2", default-features = false }
+bumpalo = { version = "3.20.4", features = ["collections", "std"], default-features = false }
+smallvec = { version = "1.16.5", default-features = false }
 thiserror = { version = "2.0.21", default-features = false }
 
 [dev-dependencies]

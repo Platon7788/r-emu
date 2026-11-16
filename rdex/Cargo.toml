@@ -10,7 +10,7 @@ license.workspace = true
 remu64 = { version = "0.1.0", path = "../remu64" }
 minidump = "0.27"
 anyhow = "1.0"
-iced-x86 = "1.21"
+iced-x86 = "1.22"
 # The `rdex` command-line binary (`src/main.rs`) and the `handler_trace`
 # example parse their arguments with this, and nothing in the library does.
 # It is therefore optional, behind the `cli` feature (default on): a consumer
@@ -47,7 +47,7 @@ pdb = { git = "https://github.com/trumank/pdb", rev = "7053e702967a70f87c7a1d659
 # workspace already has" section. Measured cost: one crate. `--no-default-features`
 # with these three features resolves to `object -> memchr 2.8.3`, and `memchr
 # 2.8.3` is already in the workspace lock.
-object = { version = "0.40", default-features = false, features = [
+object = { version = "0.41", default-features = false, features = [
     "read_core",
     "pe",
     "std",
@@ -64,7 +64,7 @@ rustc-demangle = "0.1.28"
 # `cpp_demangle` is vendored since task FUZZ (2026-09-27) with a parse step
 # budget: upstream bounds only the depth, and 67 bytes of nested template
 # arguments took seconds and 12 MB (vendor/cpp_demangle/README.md).
-cpp_demangle = { package = "rdex-cpp-demangle", version = "0.5.1", path = "../vendor/cpp_demangle", default-features = false, features = ["std"] }
+cpp_demangle = { package = "rdex-cpp-demangle", version = "0.6.0", path = "../vendor/cpp_demangle", default-features = false, features = ["std"] }
 # MSVC names: `rdex-undname`, rdex's hard fork of `undname` 2.1.2 (a Rust port of
 # LLVM's MicrosoftDemangle), synced to LLVM llvmorg-23.1.2 (task
 # DEMANGLE-UNDNAME, 2026-09-28). It replaced the vendored `msvc-demangler`
@@ -88,7 +88,7 @@ memmap2 = "0.9"
 # belongs to; these are the current 0.11 line (`cargo search`, 2026-09-19).
 md-5 = "0.11.0"
 sha1 = "0.11.0"
-sha2 = "0.11.0"
+sha2 = "0.11.1"
 # Per-section and per-module fan-out (D4), behind the `parallel` feature so a
 # consumer that wants one thread can have it: every result is sorted by VA
 # after the join, so the output is the same either way (pinned by test once a
@@ -110,7 +110,7 @@ rayon = { version = "1.12.0", optional = true }
 # as an `Arc<[String]>` (task P4 fix round 1), which serde serializes by
 # value; serde's own feature, no new crate.
 serde = { version = "1.0.229", default-features = false, features = ["std", "rc"] }
-serde_json = "1.0.151"
+serde_json = "1.0.154"
 
 [features]
 # On by default, because every existing caller expects PDB symbolication and a
@@ -151,19 +151,19 @@ oracle = []
 # Task R39: `build.rs` hashes rdex's sources and its path dependencies' into
 # `producer::PRODUCER_DIGEST` — the SHA-256 rdex already depends on, at the
 # same version, so the lock gains no crate.
-sha2 = "0.11.0"
+sha2 = "0.11.1"
 
 [dev-dependencies]
 # The Win64 ABI test hand-assembles the callee it calls. Same crate rdex
 # already decodes with, so this adds a feature rather than a dependency.
-iced-x86 = { version = "1.21", features = ["code_asm"] }
+iced-x86 = { version = "1.22", features = ["code_asm"] }
 # `tests/pe_parsers_never_panic.rs` (hardening wave 5, task 8) drives the
 # relocation walker, the export core and `PeImage::load` over arbitrary bytes
 # and structured mutations of real fixtures. Same crate and the same feature
 # choice as `remu64`'s memory-model test: `fork` and `timeout` dropped, since
 # a parser that aborts the process is the finding, not something to survive.
 # `bit-set` is left out for the reason `remu64/Cargo.toml` gives (task DEPS).
-proptest = { version = "1.11", default-features = false, features = ["std"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 # Task FUZZ: `tests/fuzz_regressions.rs` replays the `pointer_tables` fuzz
 # target's committed inputs, which are `arbitrary` byte strings, through the
 # same decoding the fuzz target (`rdex/fuzz/`) uses. The latest stable on
@@ -176,7 +176,7 @@ arbitrary = "1.5.0"
 # `cc::windows_registry::find_tool` reads the registry and the VS installer's
 # own records and hands back the compiler with `INCLUDE`/`LIB`/`PATH` set. Used
 # only for that discovery; the compile itself is our own `Command`.
-cc = "1.6.0"
+cc = "1.11.2"
 # Wave 6 (D4): `benches/readers.rs`. Same crate and the same feature choice as
 # `remu64`'s benches — `plotters` and criterion's own `rayon` dropped, because
 # both are build cost on every `cargo clippy --workspace --all-targets`.
@@ -298,3 +298,11 @@ harness = false
 name = "virtual_calls"
 path = "benches/virtual_calls.rs"
 harness = false
+
+# Deliberately empty: this workspace declares no `[workspace.lints]`, so there
+# is nothing to inherit, and `workspace = true` would not parse. Cargo 1.100's
+# `missing_lints_inheritance` nevertheless warns about this crate when another
+# workspace that does declare them (VectRE) builds it as a path dependency; an
+# empty table is the opt-out that lint documents. Crate lints stay as
+# attributes in `src/lib.rs`.
+[lints]

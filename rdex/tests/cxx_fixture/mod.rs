@@ -453,9 +453,8 @@ fn find_msvc(target: &str) -> Result<Compiler, Skip> {
     })?;
     let path = tool.path().to_path_buf();
     let env: Vec<_> = tool
-        .env()
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .get_envs()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
     let mut command = Command::new(&path);
     for (key, value) in &env {
@@ -541,7 +540,7 @@ fn find_msvc_toolset(target: &str, toolset: &str) -> Result<Compiler, Skip> {
         )));
     }
     let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
-    for (key, value) in tool.env() {
+    for (key, value) in tool.get_envs() {
         let mut paths = Vec::new();
         for entry in std::env::split_paths(value) {
             let moved = repoint(&entry);
@@ -571,7 +570,7 @@ fn find_msvc_toolset(target: &str, toolset: &str) -> Result<Compiler, Skip> {
         }
         let joined = std::env::join_paths(paths)
             .map_err(|error| refuse(format!("joining {}: {error}", key.to_string_lossy())))?;
-        env.push((key.clone(), joined));
+        env.push((key.to_owned(), joined));
     }
     let mut install_dir = chosen.clone().into_os_string();
     install_dir.push("\\");

@@ -347,8 +347,8 @@ impl Model {
                 addr, end
             )));
         }
-        for p in first..first + count {
-            self.overlay[p] = Some(OverlayPage {
+        for page in &mut self.overlay[first..first + count] {
+            *page = Some(OverlayPage {
                 perms,
                 data: vec![0; PS as usize],
             });
@@ -405,8 +405,8 @@ impl Model {
                 kind: AccessKind::Write,
             });
         }
-        for p in first..first + count {
-            self.overlay[p] = None;
+        for page in &mut self.overlay[first..first + count] {
+            *page = None;
         }
         Ok(None)
     }
@@ -423,10 +423,8 @@ impl Model {
                 kind: AccessKind::Write,
             });
         }
-        for p in first..first + count {
-            if let Some(ov) = &mut self.overlay[p] {
-                ov.perms = perms;
-            }
+        for ov in self.overlay[first..first + count].iter_mut().flatten() {
+            ov.perms = perms;
         }
         Ok(None)
     }

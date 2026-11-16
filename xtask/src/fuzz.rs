@@ -284,9 +284,7 @@ pub(crate) fn run_fuzz(args: &[String]) -> ExitCode {
     }
     let outcome = run_fuzz_with(command, &run, &home.join("artifacts"));
     match &outcome.banner {
-        Some(banner) => {
-            fail_with(banner, &outcome.detail, outcome.code);
-        }
+        Some(banner) => return fail_with(banner, &outcome.detail, outcome.code),
         None => eprintln!("\n{}", outcome.detail),
     }
     if outcome.code == 0 {

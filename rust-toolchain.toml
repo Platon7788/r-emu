@@ -17,8 +17,11 @@
 # number: it is a floor on what this code needs, not a statement about what is
 # installed here.
 #
-# The 2026-10-07 dependency refresh uses Rust 1.99.0 stable and raises the
-# workspace's minimum supported compiler to 1.99.
+# The 2026-11-16 dependency refresh uses Rust 1.100.0 stable and raises the
+# workspace's minimum supported compiler to 1.100 (it was 1.99 from the
+# 2026-10-07 refresh). Moving to 1.100 is exactly the cost described above:
+# its clippy turned 27 `needless_range_loop` sites, one ignored `ExitCode`
+# and one unused `[workspace.package]` field into gate failures.
 channel = "stable"
 components = ["rustfmt", "clippy"]
 profile = "default"

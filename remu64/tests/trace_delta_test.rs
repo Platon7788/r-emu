@@ -354,11 +354,11 @@ fn the_parsed_trace_reconstructs_every_state_the_engine_had() {
     );
 
     let mut fields = 0usize;
-    for i in 0..run.states.len() {
+    for (i, state) in run.states.iter().enumerate() {
         fields += compare_states(
             &format!("state before instruction {i}"),
             &trace.state_before(i),
-            &run.states[i],
+            state,
         );
     }
 

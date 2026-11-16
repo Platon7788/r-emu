@@ -750,8 +750,8 @@ fn run_imports(args: &[String]) -> Result<ExitCode, String> {
                     let next = intern.len() as u32;
                     needs.push(*intern.entry(key.clone()).or_insert(next));
                     let a = agg.entry(key).or_default();
-                    for bucket in d..=MAX_DEPTH {
-                        a.reached_by_depth[bucket] += 1;
+                    for reached in &mut a.reached_by_depth[d..=MAX_DEPTH] {
+                        *reached += 1;
                     }
                 }
             }

@@ -12,7 +12,9 @@
 //! Expanded tables: C031D45B0DA18A6E74D06ED6AB2DD9E11 /
 //! DBC4B3053C0F3189895B2BE009A0D2A41 (26200; PDB-derived only, no live walk),
 //! independently re-read from DC3DD41745DCA8311D7377D95BFAB28B1 /
-//! BBF11C25924C85EF02F22412E37C864D1 (live26300). Every NT, LFH and segment
+//! BBF11C25924C85EF02F22412E37C864D1 (live26300), and again from
+//! 44294CBD55E8CD67B3D56B689F03152D1 / 04AB4E4FD47CD467F0091C1529E97CA41
+//! (26300.9974, 2026-11-16: same tables, new identities). Every NT, LFH and segment
 //! field used below was compared in all six PDBs. Only _HEAP.sizeof used by
 //! the walker changed: x64 0x2c0->0x2c8; x86 0x258->0x260. The unconsumed
 //! _HEAP.TuningParameters also moved: x64 0x2b0->0x2b8, x86 0x250->0x254.
@@ -85,6 +87,24 @@ pub(crate) const ACCEPTED: &[Accepted] = &[
     Accepted {
         ptr: 8,
         timestamp: 0x6715_6ed3,
+        size_of_image: 0x26c000,
+        family: LayoutFamily::Nt26100Expanded,
+    },
+    // 26300.9974 (KB5132061, 2026-11-12): the live binaries of this host,
+    // wntdll 04AB4E4FD47CD467F0091C1529E97CA41 and ntdll
+    // 44294CBD55E8CD67B3D56B689F03152D1. Every consumed NT field, and for x64
+    // every segment-heap field, was compared against those PDBs by
+    // `the_heap_layout_tables_are_this_hosts_ntdll_pdbs`, and each witness heap
+    // was walked block for block against HeapWalk, on 2026-11-16.
+    Accepted {
+        ptr: 4,
+        timestamp: 0x1778_28de,
+        size_of_image: 0x1c4000,
+        family: LayoutFamily::Nt26100Expanded,
+    },
+    Accepted {
+        ptr: 8,
+        timestamp: 0xa2b8_4216,
         size_of_image: 0x26c000,
         family: LayoutFamily::Nt26100Expanded,
     },

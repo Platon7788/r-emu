@@ -191,15 +191,16 @@
  }
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -33,7 +33,27 @@
+@@ -33,7 +33,28 @@
  #![allow(unknown_lints)]
  #![allow(clippy::inline_always)]
  #![allow(clippy::redundant_field_names)]
-+// rdex: the lints upstream's 0.5.1 source trips under the workspace's
++// rdex: the lints upstream's 0.6.0 source trips under the workspace's
 +// `clippy -D warnings`, allowed by name so the vendored source stays
 +// upstream's line for line outside the budgets (README.md). Code rdex
 +// adds is held to all of them.
 +#![allow(
++    clippy::collapsible_match,
 +    clippy::explicit_auto_deref,
 +    clippy::from_over_into,
 +    clippy::get_first,
@@ -219,7 +220,7 @@
  
  #[cfg(feature = "alloc")]
  #[macro_use]
-@@ -58,11 +78,22 @@
+@@ -58,11 +79,22 @@
  use error::{Error, Result};
  use index_str::IndexStr;
  
@@ -242,7 +243,7 @@
  }
  
  impl ParseOptions {
-@@ -75,6 +106,42 @@
+@@ -75,6 +107,42 @@
          self.recursion_limit = Some(NonZeroU32::new(limit).expect("Recursion limit must be > 0"));
          self
      }
@@ -285,7 +286,7 @@
  }
  
  /// Options to control the demangling process.
-@@ -85,6 +152,8 @@
+@@ -85,6 +153,8 @@
      no_return_type: bool,
      hide_expression_literal_types: bool,
      recursion_limit: Option<NonZeroU32>,
@@ -294,7 +295,7 @@
  }
  
  impl DemangleOptions {
-@@ -122,8 +191,34 @@
+@@ -122,8 +192,34 @@
          self.recursion_limit = Some(NonZeroU32::new(limit).expect("Recursion limit must be > 0"));
          self
      }
@@ -329,7 +330,7 @@
  /// A `Symbol` which owns the underlying storage for the mangled name.
  pub type OwnedSymbol = Symbol<Vec<u8>>;
  
-@@ -216,10 +311,12 @@
+@@ -216,10 +312,12 @@
          let mut substitutions = subs::SubstitutionTable::new();
  
          let parsed = {
@@ -344,7 +345,7 @@
              debug_assert!(ctx.recursion_level() == 0);
  
              if tail.is_empty() {
-@@ -416,9 +513,11 @@
+@@ -418,9 +516,11 @@
      ) -> Result<(BorrowedSymbol<'a>, &'a [u8])> {
          let mut substitutions = subs::SubstitutionTable::new();
  

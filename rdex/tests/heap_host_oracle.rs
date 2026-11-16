@@ -177,7 +177,7 @@ fn build_in(
     let directory = shared_tmp::staging(&cache)?;
     let exe = directory.join("heap_witness.exe");
     let mut command = Command::new(tool.path());
-    for (k, v) in tool.env() {
+    for (k, v) in tool.get_envs() {
         command.env(k, v);
     }
     command.current_dir(&directory);
@@ -200,7 +200,7 @@ fn build_in(
         std::fs::write(&rc_file, format!("1 24 \"{quoted}\"\n")).map_err(|e| e.to_string())?;
         let res = directory.join("segment_heap.res");
         let mut rc = Command::new("rc.exe");
-        for (k, v) in tool.env() {
+        for (k, v) in tool.get_envs() {
             rc.env(k, v);
         }
         let status = rc
@@ -972,7 +972,7 @@ fn build_objects(target: &str, label: &str) -> Result<PathBuf, String> {
     let directory = shared_tmp::staging(&cache)?;
     let exe = directory.join("heap_witness.exe");
     let mut command = Command::new(tool.path());
-    for (k, v) in tool.env() {
+    for (k, v) in tool.get_envs() {
         command.env(k, v);
     }
     let output = command

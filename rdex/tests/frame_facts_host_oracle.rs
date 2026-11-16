@@ -240,6 +240,9 @@ struct KnownAnswer<'a> {
 // PlayReady is separately re-measured on this build and is a count witness
 // only: no compared BND-JMP epilogue remains. The owned native fixture below
 // carries the F2 E9 case, not an unrelated replacement .pdata index.
+// PlayReady re-identified 2026-11-16 after KB5132061 (26300.9974): TDS
+// e51ee70e -> 94f035b4, same SizeOfImage, new PDB key; every count re-read
+// from the log line and unchanged (12,615 / 11,789 / 826).
 const KNOWN_CASES: &[KnownCase] = &[
     KnownCase {
         name: "nvcpl.dll",
@@ -255,10 +258,10 @@ const KNOWN_CASES: &[KnownCase] = &[
     KnownCase {
         name: "Windows.Media.Protection.PlayReady.dll",
         identity: Some((
-            0xe51e_e70e,
+            0x94f0_35b4,
             0x6d_4000,
             "Windows.Media.Protection.PlayReady.pdb",
-            "17C6BF5C7335BC119FE30985135DC5F21",
+            "1224587C943228F02CFF8BC76A9AEB361",
         )),
         disagreements: &[],
         refusals: &[],

@@ -648,8 +648,8 @@ impl NativeOracle {
 
         unsafe {
             let in_ptr = self.data.offset(OFF_IN as isize) as *mut u64;
-            for i in 0..16 {
-                in_ptr.add(i).write(state.gpr[i]);
+            for (i, &gpr) in state.gpr.iter().enumerate() {
+                in_ptr.add(i).write(gpr);
             }
             // Belt and braces: never let a stray TF or IOPL bit reach POPFQ.
             in_ptr
@@ -664,8 +664,8 @@ impl NativeOracle {
                 }
             } else {
                 let xmm_in = self.data.offset(OFF_XMM_IN as isize) as *mut u128;
-                for i in 0..16 {
-                    xmm_in.add(i).write(state.xmm[i]);
+                for (i, &xmm) in state.xmm.iter().enumerate() {
+                    xmm_in.add(i).write(xmm);
                 }
             }
 
@@ -693,8 +693,8 @@ impl NativeOracle {
 
             let out_ptr = self.data.offset(OFF_OUT as isize) as *const u64;
             let mut out = X86State::zeroed();
-            for i in 0..16 {
-                out.gpr[i] = out_ptr.add(i).read();
+            for (i, gpr) in out.gpr.iter_mut().enumerate() {
+                *gpr = out_ptr.add(i).read();
             }
             out.rflags = out_ptr.add(OFF_RFLAGS as usize / 8).read();
 
@@ -706,8 +706,8 @@ impl NativeOracle {
                 }
             } else {
                 let xmm_out = self.data.offset(OFF_XMM_OUT as isize) as *const u128;
-                for i in 0..16 {
-                    out.xmm[i] = xmm_out.add(i).read();
+                for (i, xmm) in out.xmm.iter_mut().enumerate() {
+                    *xmm = xmm_out.add(i).read();
                 }
             }
 
@@ -1046,8 +1046,8 @@ impl Mode32Oracle {
 
         unsafe {
             let in_ptr = self.data.offset(OFF_IN as isize) as *mut u64;
-            for i in 0..8 {
-                in_ptr.add(i).write(state.gpr[i]);
+            for (i, &gpr) in state.gpr.iter().enumerate().take(8) {
+                in_ptr.add(i).write(gpr);
             }
             // Belt and braces, as in the 64-bit stub: never let a stray TF or
             // IOPL bit reach POPFD.
@@ -1056,8 +1056,8 @@ impl Mode32Oracle {
                 .write(RFLAGS_BASE | (state.rflags & STATE_FLAGS));
 
             let xmm_in = self.data.offset(OFF_XMM_IN as isize) as *mut u128;
-            for i in 0..8 {
-                xmm_in.add(i).write(state.xmm[i]);
+            for (i, &xmm) in state.xmm.iter().enumerate().take(8) {
+                xmm_in.add(i).write(xmm);
             }
 
             (self.data.offset(OFF_MXCSR_IN as isize) as *mut u32).write(state.mxcsr);
@@ -1098,14 +1098,14 @@ impl Mode32Oracle {
 
             let out_base = self.data.offset(OFF_OUT as isize);
             let mut out = X86State::zeroed();
-            for i in 0..8 {
-                out.gpr[i] = (out_base.add(i * 8) as *const u32).read() as u64;
+            for (i, gpr) in out.gpr.iter_mut().enumerate().take(8) {
+                *gpr = (out_base.add(i * 8) as *const u32).read() as u64;
             }
             out.rflags = (out_base.add(OFF_RFLAGS as usize) as *const u32).read() as u64;
 
             let xmm_out = self.data.offset(OFF_XMM_OUT as isize) as *const u128;
-            for i in 0..8 {
-                out.xmm[i] = xmm_out.add(i).read();
+            for (i, xmm) in out.xmm.iter_mut().enumerate().take(8) {
+                *xmm = xmm_out.add(i).read();
             }
             out.mxcsr = (self.data.offset(OFF_MXCSR_OUT as isize) as *const u32).read();
 
@@ -1129,9 +1129,9 @@ impl Mode32Oracle {
 /// hardware a *different* input than the one the case gave remu64, and the two
 /// would then agree about something nobody asked.
 fn assert_mode32_expressible(state: &X86State) {
-    for i in 0..8 {
+    for (i, &gpr) in state.gpr.iter().enumerate().take(8) {
         assert!(
-            state.gpr[i] <= u32::MAX as u64,
+            gpr <= u32::MAX as u64,
             "{} is {:#x}: a 32-bit excursion carries 32 bits of it, so a state \
              holding more is one the two engines would not share",
             super::state::GPR_NAMES[i],

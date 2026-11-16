@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// Both are dev-dependencies of their vendored crate under their own
 /// names (`tests/upstream_equivalence.rs`), so a workspace build has
 /// fetched them into the registry.
-const VENDORED: &[(&str, &str)] = &[("vendor/cpp_demangle", "cpp_demangle-0.5.1")];
+const VENDORED: &[(&str, &str)] = &[("vendor/cpp_demangle", "cpp_demangle-0.6.0")];
 
 /// Upstream files kept whole under another name: `(vendored, upstream)`.
 const VENDOR_UPSTREAM_COPIES: &[(&str, &str)] = &[

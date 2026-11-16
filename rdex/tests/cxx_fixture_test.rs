@@ -853,8 +853,20 @@ fn clang_cl_discovery_refuses_an_absent_override_and_another_major_by_name() {
             skip.reason
         ),
     }
+    // The PATH search is exercised on a PATH known to hold the pinned major:
+    // the override's own directory when the host names one, else the host's
+    // PATH. A host whose stock LLVM is another major sets the override, which
+    // is the documented answer; without this, the test would judge the order
+    // of the host's PATH rather than the search.
+    let search_path = std::env::var_os(cxx_fixture::CLANG_CL_OVERRIDE)
+        .and_then(|path| {
+            std::path::Path::new(&path)
+                .parent()
+                .map(|dir| dir.as_os_str().to_owned())
+        })
+        .or_else(|| std::env::var_os("PATH"));
     let pinned =
-        cxx_fixture::discover_clang_cl(None, std::env::var_os("PATH"), cxx_fixture::CLANG_CL_MAJOR);
+        cxx_fixture::discover_clang_cl(None, search_path.clone(), cxx_fixture::CLANG_CL_MAJOR);
     let (found, banner) = match pinned {
         Ok(found) => found,
         Err(skip) => {
@@ -865,7 +877,7 @@ fn clang_cl_discovery_refuses_an_absent_override_and_another_major_by_name() {
     assert!(banner.starts_with(cxx_fixture::CLANG_CL_MAJOR), "{banner}");
     // The same host asked for a major nobody has: the clang-cl found above
     // is named as another major, and refused.
-    match cxx_fixture::discover_clang_cl(None, std::env::var_os("PATH"), "clang version 99.") {
+    match cxx_fixture::discover_clang_cl(None, search_path, "clang version 99.") {
         Ok((path, banner)) => panic!("major 99 was found: {path:?} ({banner})"),
         Err(skip) => assert!(
             skip.reason.contains("only another major")

@@ -564,9 +564,9 @@ mod tests {
         assert_eq!(tc.gpr[8], 0x0808_0808_0808_0808);
         assert_eq!(tc.gpr[15], 0x0f0f_0f0f_0f0f_0f0f);
 
-        for i in 0..16 {
+        for (i, &xmm) in tc.xmm.iter().enumerate() {
             let expected = ((i as u128) + 1) * 0x0001_0002_0003_0004_0005_0006_0007_0008;
-            assert_eq!(tc.xmm[i], expected, "xmm{i}");
+            assert_eq!(xmm, expected, "xmm{i}");
         }
     }
 
@@ -579,9 +579,9 @@ mod tests {
         let ctx = MinidumpContext::from_raw(MinidumpRawContext::Amd64(raw));
         let tc = ThreadContext::from_minidump_context(1, 0, &ctx).unwrap();
 
-        for i in 0..16 {
+        for (i, &xmm) in tc.xmm.iter().enumerate() {
             let expected = ((i as u128) + 1) * 0x0001_0002_0003_0004_0005_0006_0007_0008;
-            assert_eq!(tc.xmm[i], expected, "xmm{i} must come from float_save");
+            assert_eq!(xmm, expected, "xmm{i} must come from float_save");
         }
     }
 

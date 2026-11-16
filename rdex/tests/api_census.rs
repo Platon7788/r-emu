@@ -303,21 +303,47 @@ const EXE_EXTENSION: Option<&str> = Some("exe");
 #[cfg(not(windows))]
 const EXE_EXTENSION: Option<&str> = None;
 
-/// The newest built binary for each named test target, from the directory this
-/// test binary is itself running out of.
+/// The directories a sibling test binary of this one can have been written to.
 ///
-/// **Newest** rather than "the one binary", because `target/debug/deps`
+/// Until cargo 1.100 every test binary of a profile shared
+/// `target/<profile>/deps`. Cargo 1.100's build-dir layout gives each its own
+/// `target/<profile>/build/<package>/<hash>/out`, so there the siblings are the
+/// `out` directories of every hash beside this binary's own. Both layouts are
+/// read, so the census holds on either side of the toolchain move.
+fn sibling_binary_dirs() -> Vec<PathBuf> {
+    let own = std::env::current_exe()
+        .expect("this test binary's own path")
+        .parent()
+        .expect("a test binary lives in a directory")
+        .to_path_buf();
+    let mut dirs = vec![own.clone()];
+    if own.file_name().and_then(|n| n.to_str()) == Some("out")
+        && let Some(package) = own.parent().and_then(Path::parent)
+        && let Ok(entries) = std::fs::read_dir(package)
+    {
+        for entry in entries.flatten() {
+            let out = entry.path().join("out");
+            if out != own && out.is_dir() {
+                dirs.push(out);
+            }
+        }
+    }
+    dirs
+}
+
+/// The newest built binary for each named test target, from the directories
+/// [`sibling_binary_dirs`] names.
+///
+/// **Newest** rather than "the one binary", because the build directory
 /// accumulates one executable per build hash and an old one left behind would
 /// otherwise be run in place of the tree under test.
 fn newest_sibling_binaries(stems: &[String]) -> (BTreeMap<String, PathBuf>, Vec<String>) {
-    let deps = std::env::current_exe()
-        .expect("this test binary's own path")
-        .parent()
-        .expect("a test binary lives in target/<profile>/deps")
-        .to_path_buf();
     let wanted: BTreeSet<&str> = stems.iter().map(String::as_str).collect();
     let mut best: BTreeMap<String, (std::time::SystemTime, PathBuf)> = BTreeMap::new();
-    if let Ok(entries) = std::fs::read_dir(&deps) {
+    for dir in sibling_binary_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != EXE_EXTENSION {

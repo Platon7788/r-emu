@@ -578,12 +578,9 @@ fn the_thread_context_round_trips_out_of_the_dump() {
     assert_eq!(ctx.mxcsr, MXCSR);
     assert_eq!(ctx.teb, TEB);
 
-    for i in 0..16 {
+    for (i, &xmm) in ctx.xmm.iter().enumerate() {
         let expected: u128 = 0xc0de_0000_0000_0000_0000_0000_0000_0000 | (i as u128 + 1);
-        assert_eq!(
-            ctx.xmm[i], expected,
-            "xmm{i} must come from the FXSAVE area"
-        );
+        assert_eq!(xmm, expected, "xmm{i} must come from the FXSAVE area");
     }
 
     // The main-thread shortcut must agree with the by-id lookup.

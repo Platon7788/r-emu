@@ -446,7 +446,11 @@ fn msvc_structured_here(name: &str) -> Result<msvc_signature::MsvcStructured, De
 ///
 /// Both are filed in `docs/VECTRE-REQUESTS-STATUS.md`; the RTTI and
 /// pointer-table readers name vtables and thunks, so they are corrected
-/// here rather than carried.
+/// here rather than carried. `cpp_demangle` 0.6.0 (re-vendored 2026-11-16)
+/// prints vtables, VTTs and thunks in libiberty's words itself (upstream
+/// #321), so on the vendored crate both post-fixes now find nothing to
+/// rewrite; they stay because removing them would let a regression in the
+/// crate reach rdex's names unseen.
 ///
 /// **Bounded** (task H1, G6-2, G6-3): a name longer than
 /// [`MAX_MANGLED_LENGTH`] is refused ([`DemangleError::TooLong`]); the

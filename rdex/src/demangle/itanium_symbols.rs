@@ -15,9 +15,11 @@
 //! (`N2fx4BaseE`, `7Diamond`, `i`, `PN2fx4BaseE`). No grammar is parsed
 //! here: [`crate::demangle::itanium`] (`cpp_demangle`) renders the names,
 //! and the construction-vtable text is composed from two already-rendered
-//! class names because `cpp_demangle` 0.5.1 prints its operands swapped
-//! (`Diamond-in-Left` for `Left-in-Diamond`; `tests/demangle_host_oracle.rs`
-//! names the two instances).
+//! class names because `cpp_demangle` 0.5.1 printed its operands swapped
+//! (`Diamond-in-Left` for `Left-in-Diamond`). 0.6.0, vendored since
+//! 2026-11-16, prints them in the ABI's order, and
+//! `tests/demangle_host_oracle.rs` no longer lists the two instances; the
+//! structural composition is kept, since it never depended on the crate.
 
 /// `_ZTI<type>`.
 pub fn typeinfo(type_encoding: &str) -> String {

@@ -4,7 +4,7 @@
 
 **Эмулятор процессора x86-64 на чистом Rust с API в стиле Unicorn Engine.**
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.99-orange.svg)](https://www.rust-lang.org)
+[![MSRV](https://img.shields.io/badge/MSRV-1.100-orange.svg)](https://www.rust-lang.org)
 [![Edition](https://img.shields.io/badge/edition-2024-blue.svg)](https://doc.rust-lang.org/edition-guide/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](#лицензия)
 [![Arch](https://img.shields.io/badge/target-x86--64-lightgrey.svg)](#)
@@ -364,8 +364,8 @@ PDB-ветки трёх оракулов `rdex` (`function_map_host_oracle.rs`, 
 
 - **Тулчейн — `stable`** (`rust-toolchain.toml`, где записано, почему точный пин был отменён
   и чего стоит движение `stable`); MSRV воркспейса — это отдельное число,
-  `rust-version = "1.99"`: минимальная поддерживаемая версия компилятора.
-  Обновление зависимостей 2026-10-07 проверено на Rust 1.99.0 stable.
+  `rust-version = "1.100"`: минимальная поддерживаемая версия компилятора.
+  Обновление зависимостей 2026-11-16 собрано без предупреждений clippy на Rust 1.100.0 stable.
 - **Полный gate требует Windows x86-64** с наборами команд CPU и режимом совместимости,
   которые проверяет `preflight`; отдельные тесты могут пропускать зависимые от хоста кейсы
   в других окружениях. Оракулы также используют фикстуры MSVC/Windows SDK и clang.

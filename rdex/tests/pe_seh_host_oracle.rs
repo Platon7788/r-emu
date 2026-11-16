@@ -166,9 +166,8 @@ mod oracle {
             .filter(|p| p.is_file())
             .ok_or_else(|| format!("no dumpbin.exe beside {}", tool.path().display()))?;
         let env = tool
-            .env()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
         Ok((path, env))
     }

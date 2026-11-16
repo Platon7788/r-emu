@@ -32,4 +32,4 @@ remu64 = { version = "0.1.0", path = "../remu64" }
 # Same crate and version the engine already decodes with, `code_asm` feature
 # only — the workspace already builds this exact dependency for `remu64`'s own
 # tests, so the dev tree gains no crate it did not have.
-iced-x86 = { version = "1.21.0", features = ["code_asm"] }
+iced-x86 = { version = "1.22.0", features = ["code_asm"] }
