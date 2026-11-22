@@ -175,8 +175,8 @@ fn a_budget_refusal_names_the_resource_the_limit_and_what_was_spent() {
 /// sources instead of asserted in a commit message. Task H2-E is what starts
 /// counting; until then the variant exists to be exported, and the only lines
 /// of engine or loader source allowed to mention it are the declaration, the
-/// Display pattern, and the controller pattern that forwards an existing
-/// refusal with its typed source. None constructs a runtime refusal.
+/// Display pattern, and the controller/nested-call patterns forwarding an
+/// existing refusal with its typed source. None constructs a runtime refusal.
 ///
 /// Doc comments are skipped, because the variant is referred to by name all
 /// over `error.rs` and `budget.rs` prose and that is the point of the prose. A
@@ -242,6 +242,10 @@ fn no_engine_or_loader_source_constructs_a_budget_refusal_yet() {
             (
                 "rdex/src/execution_controller.rs",
                 "e @ EmulatorError::BudgetExhausted { .. } => {",
+            ),
+            (
+                "rdex/src/winapi/exceptions.rs",
+                "Err(RunError::Engine(error @ EmulatorError::BudgetExhausted { .. })) => Err(error),",
             ),
         ],
         "H2-0 added no runtime constructor; only declaration, Display and exact typed forwarding patterns are allowed: {found:#?}"

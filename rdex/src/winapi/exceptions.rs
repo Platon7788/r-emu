@@ -3079,6 +3079,7 @@ impl WindowsEnvironment {
                 self.state.run_records.nested_error = Some(id);
                 Err(error)
             }
+            Err(RunError::Engine(error @ EmulatorError::BudgetExhausted { .. })) => Err(error),
             Err(RunError::Engine(error)) => {
                 let message = format!(
                     "{purpose} (guest-call depth {}) failed: {}",
