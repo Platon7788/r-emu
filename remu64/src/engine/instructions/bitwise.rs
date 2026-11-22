@@ -8,39 +8,39 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_xor(&mut self, inst: &Instruction) -> Result<()> {
         let dst_value = self.read_operand(inst, 0)?;
         let src_value = self.read_operand(inst, 1)?;
+        let size = self.logical_flag_size(inst)?;
         let result = dst_value ^ src_value;
 
         // Update flags (XOR is a logical operation)
-        self.update_flags_logical_iced(result, inst)?;
-
-        // Write result back to destination
         self.write_operand(inst, 0, result)?;
+        self.update_flags_logical_sized(result, size);
+
         Ok(())
     }
 
     pub(crate) fn execute_and(&mut self, inst: &Instruction) -> Result<()> {
         let dst_value = self.read_operand(inst, 0)?;
         let src_value = self.read_operand(inst, 1)?;
+        let size = self.logical_flag_size(inst)?;
         let result = dst_value & src_value;
 
         // Update flags (AND only affects flags, clears OF and CF)
-        self.update_flags_logical_iced(result, inst)?;
-
-        // Write result back to destination
         self.write_operand(inst, 0, result)?;
+        self.update_flags_logical_sized(result, size);
+
         Ok(())
     }
 
     pub(crate) fn execute_or(&mut self, inst: &Instruction) -> Result<()> {
         let dst_value = self.read_operand(inst, 0)?;
         let src_value = self.read_operand(inst, 1)?;
+        let size = self.logical_flag_size(inst)?;
         let result = dst_value | src_value;
 
         // Update flags (OR is a logical operation)
-        self.update_flags_logical_iced(result, inst)?;
-
-        // Write result back to destination
         self.write_operand(inst, 0, result)?;
+        self.update_flags_logical_sized(result, size);
+
         Ok(())
     }
 
@@ -50,7 +50,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // 0x1F for byte/word/dword operands and by 0x3F for qword
         // operands. Without the size-aware mask, `val as i16 >> 40`
         // in debug panics with "attempt to shift right with overflow".
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let size = self.logical_flag_size(inst)?;
         let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
         let shift_count = self.read_operand(inst, 1)? & count_mask;
 
@@ -81,7 +81,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Update flags (this clears CF, we'll set it properly below)
-        self.update_flags_logical_iced(result, inst)?;
+        self.write_operand(inst, 0, result)?;
+        self.update_flags_logical_sized(result, size);
 
         // CF = the last bit shifted out.
         //
@@ -112,15 +113,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // (since the MSB doesn't change for arithmetic right shift)
         }
 
-        // Write result back to destination
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 
     pub(crate) fn execute_shr(&mut self, inst: &Instruction) -> Result<()> {
         let dst_value = self.read_operand(inst, 0)?;
         // Intel SDM: shift count mask = 0x1F for <=32-bit, 0x3F for 64-bit.
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let size = self.logical_flag_size(inst)?;
         let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
         let shift_count = self.read_operand(inst, 1)? & count_mask;
 
@@ -155,7 +154,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Update flags (this clears CF, we'll set it properly below)
-        self.update_flags_logical_iced(result, inst)?;
+        self.write_operand(inst, 0, result)?;
+        self.update_flags_logical_sized(result, size);
 
         // CF = last bit shifted out (bit shift_count-1 of original value)
         if shift_count > 0 {
@@ -179,15 +179,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         }
 
-        // Write result back to destination
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 
     pub(crate) fn execute_shl(&mut self, inst: &Instruction) -> Result<()> {
         let dst_value = self.read_operand(inst, 0)?;
         // Intel SDM: shift count mask = 0x1F for <=32-bit, 0x3F for 64-bit.
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let size = self.logical_flag_size(inst)?;
         let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
         let shift_count = self.read_operand(inst, 1)? & count_mask;
 
@@ -222,7 +220,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Update flags (this clears CF, we'll set it properly below)
-        self.update_flags_logical_iced(result, inst)?;
+        self.write_operand(inst, 0, result)?;
+        self.update_flags_logical_sized(result, size);
 
         // CF = last bit shifted out. Once the count reaches the operand width
         // there is no such bit to name, and the SDM leaves CF undefined there,
@@ -244,8 +243,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         }
 
-        // Write result back to destination
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 
@@ -285,6 +282,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
+        self.write_operand(inst, 0, result)?;
+
         // Update flags: CF = LSB of result (the bit that rotated from MSB to LSB)
         // OF = MSB XOR CF (only defined for count=1)
         let cf = (result & 1) != 0;
@@ -296,8 +295,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.engine.cpu.rflags.set(Flags::OF, of);
         }
 
-        // Write result back to destination
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 
@@ -345,6 +342,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
+        self.write_operand(inst, 0, result)?;
+
         // Update flags: CF = MSB of result (the bit that rotated from LSB to MSB)
         // OF = MSB XOR (MSB-1) of result (only defined for count=1)
         let msb = (result >> (bit_count - 1)) & 1;
@@ -357,7 +356,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.engine.cpu.rflags.set(Flags::OF, of);
         }
 
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 
@@ -438,6 +436,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
+        self.write_operand(inst, 0, result)?;
+
         // Update CF
         if new_cf {
             self.engine.cpu.rflags.insert(Flags::CF);
@@ -456,7 +456,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         }
 
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 
@@ -535,6 +534,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
+        self.write_operand(inst, 0, result)?;
+
         // Update CF
         if new_cf {
             self.engine.cpu.rflags.insert(Flags::CF);
@@ -554,7 +555,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         }
 
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 

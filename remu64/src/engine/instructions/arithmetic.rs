@@ -432,10 +432,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_neg(&mut self, inst: &Instruction) -> Result<()> {
         // NEG: Two's complement negation
         let dst_value = self.read_operand(inst, 0)?;
+        let size = self.arithmetic_flag_size(inst)?;
         let result = (!dst_value).wrapping_add(1);
 
         // Update flags - NEG is like SUB 0, dst
-        self.update_flags_arithmetic_iced(0, dst_value, result, true, inst)?;
+        self.write_operand(inst, 0, result)?;
+        self.update_flags_arithmetic_sized(0, dst_value, result, true, size);
 
         // Special case: CF is always set unless operand was 0
         if dst_value == 0 {
@@ -444,8 +446,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.engine.cpu.rflags.insert(Flags::CF);
         }
 
-        // Write result back to destination
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 
@@ -459,14 +459,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             0u64
         };
 
+        let size = self.arithmetic_flag_size(inst)?;
         let result = dst_value.wrapping_sub(src_value).wrapping_sub(carry);
 
         // Update flags for ZF, SF, OF, PF using src_value (not src+carry to avoid overflow)
-        self.update_flags_arithmetic_iced(dst_value, src_value, result, true, inst)?;
+        self.write_operand(inst, 0, result)?;
+        self.update_flags_arithmetic_sized(dst_value, src_value, result, true, size);
 
         // Fix CF for SBB: borrow occurs if dst < src OR (dst == src AND carry != 0)
         // This avoids the overflow issue with src_value + carry
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
         let mask = match size {
             1 => 0xFF,
             2 => 0xFFFF,
@@ -483,8 +484,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.engine.cpu.rflags.remove(Flags::CF);
         }
 
-        // Write result back to destination
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 
@@ -500,14 +499,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = self.read_operand(inst, 1)?;
         let carry = u64::from(self.engine.cpu.rflags.contains(Flags::CF));
 
-        let result = dst_value.wrapping_add(src_value).wrapping_add(carry);
-
-        // ZF/SF/PF/AF are correct from the true operands and the true result.
-        // CF and OF from this call are overwritten below: it models a
-        // two-operand add and has no way to account for the incoming carry.
-        self.update_flags_arithmetic_iced(dst_value, src_value, result, false, inst)?;
-
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let size = self.arithmetic_flag_size(inst)?;
         let (mask, sign_bit): (u64, u64) = match size {
             1 => (0xFF, 0x80),
             2 => (0xFFFF, 0x8000),
@@ -521,6 +513,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
+        let result = dst_value.wrapping_add(src_value).wrapping_add(carry);
+
+        // ZF/SF/PF/AF are correct from the true operands and the true result.
+        // CF and OF from this call are overwritten below: it models a
+        // two-operand add and has no way to account for the incoming carry.
+        self.write_operand(inst, 0, result)?;
+        self.update_flags_arithmetic_sized(dst_value, src_value, result, false, size);
+
         let wide = (dst_value & mask) as u128 + (src_value & mask) as u128 + carry as u128;
         self.engine.cpu.rflags.set(Flags::CF, wide > mask as u128);
 
@@ -532,7 +532,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             .rflags
             .set(Flags::OF, dst_sign == src_sign && result_sign != dst_sign);
 
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 

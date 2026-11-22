@@ -141,6 +141,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
+        self.write_operand(inst, 0, result)?;
+
         // Update flags
         if cf {
             self.engine.cpu.rflags.insert(Flags::CF);
@@ -183,7 +185,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.engine.cpu.rflags.remove(Flags::PF);
         }
 
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 
@@ -262,6 +263,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
+        self.write_operand(inst, 0, result)?;
+
         // Update flags
         if cf {
             self.engine.cpu.rflags.insert(Flags::CF);
@@ -304,7 +307,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.engine.cpu.rflags.remove(Flags::PF);
         }
 
-        self.write_operand(inst, 0, result)?;
         Ok(())
     }
 

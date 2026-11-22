@@ -3885,21 +3885,34 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    fn update_flags_logical_iced(&mut self, result: u64, inst: &Instruction) -> Result<()> {
+    // Validate before a destination write; flag publication afterwards is infallible.
+    fn logical_flag_size(&self, inst: &Instruction) -> Result<usize> {
         let size = self.get_operand_size_from_instruction(inst, 0)?;
+        match size {
+            1 | 2 | 4 | 8 => Ok(size),
+            _ => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported size: {}",
+                size
+            ))),
+        }
+    }
 
+    fn update_flags_logical_iced(&mut self, result: u64, inst: &Instruction) -> Result<()> {
+        let size = self.logical_flag_size(inst)?;
+        self.update_flags_logical_sized(result, size);
+        Ok(())
+    }
+
+    // `size` was validated before the write. Preserve the existing formula and
+    // mutate only owned bits on the live, potentially hook-modified RFLAGS.
+    fn update_flags_logical_sized(&mut self, result: u64, size: usize) {
         // Mask result based on operand size
         let mask = match size {
             1 => 0xFF,
             2 => 0xFFFF,
             4 => 0xFFFFFFFF,
             8 => 0xFFFFFFFFFFFFFFFF,
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(format!(
-                    "Unsupported size: {}",
-                    size
-                )));
-            }
+            _ => unreachable!("validated logical flag width"),
         };
 
         let masked_result = result & mask;
@@ -3940,8 +3953,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             self.engine.cpu.rflags.remove(Flags::PF);
         }
-
-        Ok(())
     }
 
     fn read_operand(&mut self, inst: &Instruction, operand_idx: u32) -> Result<u64> {
