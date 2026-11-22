@@ -42,7 +42,7 @@
 
 use iced_x86::code_asm::*;
 use remu64::cpu::{CpuState, DescriptorTableRegister, SegmentDescriptor};
-use remu64::memory::MemoryTrait;
+use remu64::memory::{MemoryTrait, PermissionSpan};
 use remu64::{
     CowMemory, Engine, EngineMode, HookAction, HookManager, OwnedMemory, Permission,
     error::EmulatorError,
@@ -51,7 +51,7 @@ use remu64_protocol::{ProtocolMessage, RemoteMemory, write_message_to_stream};
 use std::io::{ErrorKind, Read};
 use std::marker::PhantomData;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -183,6 +183,8 @@ enum ReadPolicy {
 struct Peer {
     addr: SocketAddr,
     memory: Arc<Mutex<OwnedMemory>>,
+    // Counts decoded requests before answering them, including refusals.
+    requests: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -194,15 +196,24 @@ impl Peer {
         listener.set_nonblocking(true).unwrap();
 
         let memory = Arc::new(Mutex::new(memory));
+        let requests = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
         let thread_memory = Arc::clone(&memory);
+        let thread_requests = Arc::clone(&requests);
         let thread_stop = Arc::clone(&stop);
         let handle = thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        serve(stream, &thread_memory, &thread_stop, writes, reads);
+                        serve(
+                            stream,
+                            &thread_memory,
+                            &thread_stop,
+                            &thread_requests,
+                            writes,
+                            reads,
+                        );
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(1));
@@ -215,6 +226,7 @@ impl Peer {
         Self {
             addr,
             memory,
+            requests,
             stop,
             handle: Some(handle),
         }
@@ -295,6 +307,7 @@ fn serve(
     stream: TcpStream,
     memory: &Arc<Mutex<OwnedMemory>>,
     stop: &Arc<AtomicBool>,
+    requests: &AtomicUsize,
     writes: WritePolicy,
     reads: ReadPolicy,
 ) {
@@ -336,6 +349,7 @@ fn serve(
         let Ok(request) = ProtocolMessage::deserialize(&body) else {
             return;
         };
+        requests.fetch_add(1, Ordering::SeqCst);
 
         let response = match request {
             ProtocolMessage::ReadRequest { address, size } => {
@@ -911,8 +925,135 @@ fn a_cow_overlay_absorbs_the_stores_a_refusing_peer_will_not_take() {
     drop(peer);
 }
 
+#[test]
+fn permission_spans_follow_local_declarations_without_wire_requests() {
+    const NO_ACCESS: u64 = 0x2_0000;
+    let peer = Peer::new(
+        owned_backing(&[0xC3]),
+        WritePolicy::Refuse,
+        ReadPolicy::Honest,
+    );
+    let mut client = peer.client();
+    client
+        .declare_region(NO_ACCESS, PAGE, Permission::empty())
+        .unwrap();
+    let page = PAGE as u64;
+
+    for (at, wanted_end) in [
+        (CODE - 1, CODE),
+        (CODE + page, DATA),
+        (STACK + page, NO_ACCESS),
+        (NO_ACCESS + page, u64::MAX),
+        (u64::MAX - 1, u64::MAX),
+    ] {
+        let answer = client.permission_span(at);
+        assert!(
+            matches!(answer, PermissionSpan::Unmapped { end } if end == wanted_end),
+            "wrong gap at {at:#x}: {answer:?}"
+        );
+    }
+    for (at, wanted_end, wanted_permissions) in [
+        (CODE, CODE + page, Permission::ALL),
+        (CODE + page - 1, CODE + page, Permission::ALL),
+        (DATA + 17, STACK, Permission::READ | Permission::WRITE),
+        (STACK, STACK + page, Permission::READ | Permission::WRITE),
+        (NO_ACCESS, NO_ACCESS + page, Permission::empty()),
+    ] {
+        let answer = client.permission_span(at);
+        assert!(
+            matches!(answer, PermissionSpan::Mapped { end, permissions }
+                if end == wanted_end && permissions.bits() == wanted_permissions.bits()),
+            "wrong declaration at {at:#x}: {answer:?}"
+        );
+    }
+    assert!(matches!(
+        client.permission_span(u64::MAX),
+        PermissionSpan::Unknown
+    ));
+    assert!(client.undeclare_region(DATA));
+    assert!(
+        matches!(client.permission_span(DATA), PermissionSpan::Unmapped { end } if end == STACK)
+    );
+
+    // The ordinary read is an in-order wire marker. The peer counts every
+    // decoded request, including refusals that the client's counters omit.
+    assert_eq!(client.read_u8(CODE).unwrap(), 0xC3);
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(client.remote_reads(), 1);
+    assert_eq!(client.remote_writes(), 0);
+}
+
+#[test]
+fn a_cow_write_copies_the_remote_page_in_one_round_trip() {
+    let mut memory = owned_backing(&[0xC3]);
+    memory.write_u8(DATA + 1, 0xA5).unwrap();
+    let peer = Peer::new(memory, WritePolicy::Refuse, ReadPolicy::Honest);
+    let mut cow = CowMemory::new(peer.client());
+
+    cow.write_u8(DATA + 2, 0x5A).unwrap();
+    assert_eq!(cow.read_u8(DATA + 1).unwrap(), 0xA5, "retain peer data");
+    assert_eq!(cow.read_u8(DATA + 2).unwrap(), 0x5A, "store in the overlay");
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(cow.base().remote_reads(), 1);
+    assert_eq!(cow.base().bytes_fetched(), PAGE as u64);
+    assert_eq!(cow.base().remote_writes(), 0);
+    assert_eq!(peer.memory.lock().unwrap().read_u8(DATA + 2).unwrap(), 0);
+}
+
+#[test]
+fn a_peer_refusal_during_cow_copy_does_not_publish_an_overlay() {
+    // A caller may declare a range the peer cannot serve. A metadata proof
+    // preserves the declaration, not a promise that its bytes will arrive.
+    const DECLARED_ONLY: u64 = 0x2_0000;
+    let peer = Peer::new(
+        owned_backing(&[0xC3]),
+        WritePolicy::Refuse,
+        ReadPolicy::Honest,
+    );
+    let mut client = peer.client();
+    client
+        .declare_region(DECLARED_ONLY, PAGE, Permission::ALL)
+        .unwrap();
+    let mut cow = CowMemory::new(client);
+
+    let error = cow.write_u8(DECLARED_ONLY + 3, 0x5A).unwrap_err();
+    assert!(
+        matches!(&error, EmulatorError::InternalError(message) if message.contains("Read failed")),
+        "the peer's refusal, not a fabricated guest fault: {error}"
+    );
+    assert!(cow.overlay_regions().next().is_none());
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        cow.base().remote_reads(),
+        0,
+        "a refusal transferred no bytes"
+    );
+    assert_eq!(cow.base().bytes_fetched(), 0);
+    assert_eq!(cow.base().remote_writes(), 0);
+    assert_eq!(cow.base().poisoned(), None);
+}
+
 /// A declaration is checked, not trusted blindly: misaligned, empty,
 /// wrapping and overlapping declarations are rejected.
+#[test]
+fn a_short_response_during_remote_materialization_publishes_no_overlay() {
+    let code = program();
+    let peer = Peer::new(owned_backing(&code), WritePolicy::Refuse, ReadPolicy::Short);
+    let mut cow = CowMemory::new(peer.client());
+
+    assert!(matches!(
+        cow.write_u8(DATA, 0x91),
+        Err(EmulatorError::InternalError(_))
+    ));
+    assert!(cow.overlay_regions().next().is_none());
+    assert_eq!(cow.base().remote_reads(), 0, "no complete read succeeded");
+    assert!(
+        cow.base().poisoned().is_some(),
+        "the short peer response poisoned the link"
+    );
+    assert_eq!(cow.base().remote_writes(), 0);
+}
+
 #[test]
 fn declarations_are_validated() {
     let code = program();

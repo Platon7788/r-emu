@@ -17,9 +17,10 @@ use minidump::format::MemoryProtection;
 use minidump::{MinidumpMemoryInfoList, MmapMinidump, UnifiedMemory};
 use remu64::{
     AccessKind, EmulatorError, Permission, Result,
-    memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait},
+    memory::{MaterializedRun, MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch},
 };
 use std::cell::Cell;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 thread_local! {
@@ -827,8 +828,7 @@ impl<'a> MinidumpMemory<'a> {
 impl<'a> MemoryTrait for MinidumpMemory<'a> {
     /// A captured range is held to its end; between ranges nothing is
     /// mapped, up to the next one (task FUZZ-F1 round 1). One binary search.
-    fn stretch_at(&self, addr: u64) -> remu64::memory::Stretch {
-        use remu64::memory::Stretch;
+    fn stretch_at(&self, addr: u64) -> Stretch {
         let index = self.starts.partition_point(|&start| start <= addr);
         if let Some(region) = index.checked_sub(1).map(|i| &self.regions[i])
             && region.contains(addr)
@@ -908,6 +908,38 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
         ))
     }
 
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+        if let Some(region) = self.find_region(addr) {
+            let available = region.data.len() - region.offset(addr);
+            let Some(len) = NonZeroUsize::new(available.min(dst.len())) else {
+                return Ok(MaterializedRun::Unsupported);
+            };
+            // An immutable dump view has no alternate byte source; protection
+            // edits require &mut. Its normal read enforces the selected rights.
+            if !region.permissions.contains(Permission::READ) {
+                return Err(EmulatorError::PermissionDenied {
+                    address: addr,
+                    size: dst.len(),
+                    kind: AccessKind::Read,
+                });
+            }
+            self.read(addr, &mut dst[..len.get()])?;
+            Ok(MaterializedRun::Mapped {
+                len,
+                permissions: region.permissions,
+            })
+        } else if let Stretch::Absent { end } = self.stretch_at(addr) {
+            let max = usize::try_from(end.saturating_sub(addr)).unwrap_or(usize::MAX);
+            Ok(
+                NonZeroUsize::new(dst.len().min(max)).map_or(MaterializedRun::Unsupported, |len| {
+                    MaterializedRun::Unmapped { len }
+                }),
+            )
+        } else {
+            Ok(MaterializedRun::Unsupported)
+        }
+    }
+
     /// Re-protect `[addr, addr + size)`.
     ///
     /// Managing the map is not a guest access, so a miss is reported the way
@@ -957,8 +989,11 @@ impl<'a> MemoryTrait for &MinidumpMemory<'a> {
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         <MinidumpMemory>::find_region(self, addr)
     }
-    fn stretch_at(&self, addr: u64) -> remu64::memory::Stretch {
+    fn stretch_at(&self, addr: u64) -> Stretch {
         <MinidumpMemory>::stretch_at(self, addr)
+    }
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+        <MinidumpMemory>::materialize_run(self, addr, dst)
     }
     fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
         None
@@ -1048,6 +1083,20 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn borrowed_dump_materializes_one_permission_run() {
+        let bytes = fixture_bytes();
+        let memory = fixture(&bytes);
+        let view: &dyn MemoryTrait = &&memory;
+        let mut got = [0xcc; 4];
+        assert!(matches!(view.materialize_run(B - 2, &mut got).unwrap(),
+            MaterializedRun::Mapped { len, permissions }
+                if len.get() == 2 && permissions.bits() == (Permission::READ | Permission::EXEC).bits()));
+        assert_eq!(got, [byte_at(B - 2), byte_at(B - 1), 0xcc, 0xcc]);
+        assert!(matches!(view.materialize_run(C - 1, &mut got).unwrap(),
+            MaterializedRun::Unmapped { len } if len.get() == 1));
     }
 
     #[track_caller]

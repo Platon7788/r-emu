@@ -73,11 +73,14 @@ use crate::{
     write_message_to_stream,
 };
 use remu64::error::{AccessKind, EmulatorError, Result};
-use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Permission};
+use remu64::memory::{
+    MaterializedRun, MemoryRegionMut, MemoryRegionRef, MemoryTrait, Permission, PermissionSpan,
+};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 /// Page size the engine uses unless told otherwise.
@@ -490,6 +493,85 @@ impl<const PS: u64> MemoryTrait<PS> for RemoteMemory<PS> {
             });
         };
         Ok(decl.perms)
+    }
+
+    /// The caller's local map gives exact extents and rights, not byte
+    /// contents. No wire operation is needed; a later `read` still has to
+    /// get its bytes from the peer and can fail there.
+    fn permission_span(&self, addr: u64) -> PermissionSpan {
+        if let Some((start, decl)) = self.declared_containing(addr) {
+            // declare_region checked both the exclusive end and nonzero size.
+            return PermissionSpan::Mapped {
+                end: start + decl.size,
+                permissions: decl.perms,
+            };
+        }
+        let end = self
+            .declared
+            .range(addr..)
+            .next()
+            .map_or(u64::MAX, |(&start, _)| start);
+        if end > addr {
+            PermissionSpan::Unmapped { end }
+        } else {
+            // There is no representable exclusive end above u64::MAX.
+            PermissionSpan::Unknown
+        }
+    }
+
+    /// Select a local declaration and fetch this prefix from the same peer.
+    /// The declaration map cannot change through `&self`; no fallback source
+    /// or cached bytes can supply the result. The wire format is unchanged.
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+        if dst.is_empty() {
+            return Ok(MaterializedRun::Unsupported);
+        }
+        let end = addr.checked_add(dst.len() as u64).ok_or_else(|| {
+            EmulatorError::InvalidArgument(format!(
+                "remote materialization at {addr:#x} exceeds the address space"
+            ))
+        })?;
+        if let Some((start, declaration)) = self.declared_containing(addr) {
+            if !declaration.perms.contains(Permission::READ) {
+                return Err(EmulatorError::PermissionDenied {
+                    address: addr,
+                    size: dst.len(),
+                    kind: AccessKind::Read,
+                });
+            }
+            if !Permission::ALL.contains(declaration.perms) {
+                return Err(EmulatorError::InternalError(format!(
+                    "remote materialization at {addr:#x}: invalid declared rights {:?}",
+                    declaration.perms
+                )));
+            }
+            let boundary = (start + declaration.size).min(end);
+            let size = ((boundary - addr) as usize).min(MAX_READ_BYTES);
+            let len = NonZeroUsize::new(size).ok_or_else(|| {
+                EmulatorError::InternalError(format!(
+                    "remote materialization at {addr:#x}: declaration made no progress"
+                ))
+            })?;
+
+            // Preserve the actual peer read, including refusal, short response
+            // and poison detection. A declaration is not a byte cache.
+            self.read(addr, &mut dst[..size])?;
+            return Ok(MaterializedRun::Mapped {
+                len,
+                permissions: declaration.perms,
+            });
+        }
+        let boundary = self
+            .declared
+            .range(addr..)
+            .next()
+            .map_or(end, |(&start, _)| start.min(end));
+        let len = NonZeroUsize::new((boundary - addr) as usize).ok_or_else(|| {
+            EmulatorError::InternalError(format!(
+                "remote materialization at {addr:#x}: gap made no progress"
+            ))
+        })?;
+        Ok(MaterializedRun::Unmapped { len })
     }
 
     /// One `ReadRequest`, every time. See the module docs on why there is no

@@ -34,6 +34,7 @@ use crate::error::{AccessKind, EmulatorError, Result};
 use bitflags::bitflags;
 use std::{
     collections::BTreeMap,
+    num::NonZeroUsize,
     ops::Range,
     sync::{
         Arc,
@@ -41,8 +42,8 @@ use std::{
     },
 };
 
-/// "No hint yet." Region starts are page-aligned, so `u64::MAX` is never a
-/// start; it is the initial value of the one-slot `find_region` hints on
+/// "No hint yet." A nonempty region with a representable exclusive end
+/// cannot start at `u64::MAX`; this is the initial value of the one-slot hints on
 /// [`OwnedMemory`] and [`CowMemory`], and the only value they are ever set
 /// to that is not a real key.
 const NO_REGION: u64 = u64::MAX;
@@ -141,7 +142,7 @@ bitflags! {
     }
 }
 
-/// **IMPORTANT: Memory regions must be aligned to page boundaries.**
+/// Mapping operations are page-aligned; copy-on-write regions can be subpage runs.
 ///
 /// One contiguous run of guest bytes with a single [`Permission`]. Regions are
 /// split and merged as `map`/`unmap`/`protect` carve them up, so a caller must
@@ -156,7 +157,8 @@ pub struct MemoryRegion {
     /// share one permission set.
     pub permissions: Permission,
 }
-/// **IMPORTANT: Memory regions must be aligned to page boundaries.**
+/// Mapping operations are page-aligned; a backing may lend a shorter or
+/// unaligned run. Its permission set applies to every byte of the run.
 ///
 /// A borrowed [`MemoryRegion`], which is what
 /// [`MemoryTrait::find_region`] hands back so that an implementor whose bytes
@@ -184,7 +186,7 @@ pub struct MemoryRegionRef<'a> {
     /// The whole region's permissions.
     pub permissions: Permission,
 }
-/// **IMPORTANT: Memory regions must be aligned to page boundaries.**
+/// Like a borrowed region, this can represent a subpage run.
 ///
 /// The mutable counterpart of [`MemoryRegionRef`], returned by
 /// [`MemoryTrait::find_region_mut`]. Writing through `data` **bypasses
@@ -559,6 +561,132 @@ pub enum Stretch {
     },
 }
 
+/// An optional proof of mapping and protection from the queried address.
+///
+/// A known answer describes every byte in the half-open interval from that
+/// address to `end`. It requires `end` to be strictly greater than the query.
+/// It does not predict whether the backing can supply a later read.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default)]
+pub enum PermissionSpan {
+    /// The backing has no proof. Query one byte or use another operation.
+    #[default]
+    Unknown,
+    /// All bytes in the span are unmapped.
+    Unmapped {
+        /// Exclusive end of the unmapped run.
+        end: u64,
+    },
+    /// All bytes are mapped with these exact permissions, possibly none.
+    Mapped {
+        /// Exclusive end of the homogeneous run.
+        end: u64,
+        /// Permission bits for every byte in the run.
+        permissions: Permission,
+    },
+}
+
+impl PermissionSpan {
+    /// Ignore malformed or non-progressing hints and respect a nearer boundary.
+    fn clipped(self, addr: u64, limit: u64) -> Self {
+        match self {
+            Self::Mapped { end, permissions } if addr < end.min(limit) => Self::Mapped {
+                end: end.min(limit),
+                permissions,
+            },
+            Self::Unmapped { end } if addr < end.min(limit) => Self::Unmapped {
+                end: end.min(limit),
+            },
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// The result of reading a source-coupled prefix of a guest memory range.
+///
+/// Unlike [`PermissionSpan`], a mapped result proves that the bytes copied
+/// and the permissions came from the same selected source. The nonzero length
+/// cannot exceed the destination offered to [`MemoryTrait::materialize_run`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default)]
+pub enum MaterializedRun {
+    /// The backing cannot promise a source-coupled answer.
+    #[default]
+    Unsupported,
+    /// The selected prefix is genuinely unmapped; no bytes were supplied.
+    Unmapped {
+        /// Length of the unmapped prefix.
+        len: NonZeroUsize,
+    },
+    /// The selected prefix was read with these exact permissions.
+    Mapped {
+        /// Number of initialized bytes at the front of the destination.
+        len: NonZeroUsize,
+        /// The selected source's permissions, including READ.
+        permissions: Permission,
+    },
+}
+
+impl MaterializedRun {
+    fn checked(self, addr: u64, offered: usize) -> Result<Self> {
+        let len = match self {
+            Self::Unsupported => return Ok(self),
+            Self::Unmapped { len } => len,
+            Self::Mapped { len, permissions } => {
+                if !permissions.contains(Permission::READ) || !Permission::ALL.contains(permissions)
+                {
+                    return Err(EmulatorError::InternalError(format!(
+                        "materializing at {addr:#x}: backing returned bytes with invalid rights {permissions:?}"
+                    )));
+                }
+                len
+            }
+        };
+        if len.get() > offered {
+            return Err(EmulatorError::InternalError(format!(
+                "materializing at {addr:#x}: backing returned {} bytes for destination length {offered}",
+                len.get()
+            )));
+        }
+        Ok(self)
+    }
+}
+
+/// Select the representable nonempty prefix starting at `addr` and ending
+/// no later than the supplied source boundary.
+fn materialized_prefix(addr: u64, end: u64, offered: usize) -> Result<NonZeroUsize> {
+    NonZeroUsize::new(end.saturating_sub(addr).min(offered as u64) as usize).ok_or_else(|| {
+        EmulatorError::InternalError(format!(
+            "materializing at {addr:#x}: no progress toward the selected boundary {end:#x}"
+        ))
+    })
+}
+
+/// Read a region already selected in a stable local backing. The region
+/// lends its own bytes and rights, not a view that resolves again on read.
+fn materialize_local(
+    region: MemoryRegionRef<'_>,
+    addr: u64,
+    dst: &mut [u8],
+) -> Result<MaterializedRun> {
+    if !region.permissions.contains(Permission::READ) {
+        return Err(EmulatorError::PermissionDenied {
+            address: addr,
+            size: dst.len(),
+            kind: AccessKind::Read,
+        });
+    }
+    let len = materialized_prefix(addr, region.end(), dst.len())?;
+    let run = (MaterializedRun::Mapped {
+        len,
+        permissions: region.permissions,
+    })
+    .checked(addr, dst.len())?;
+    let offset = region.offset(addr);
+    dst[..len.get()].copy_from_slice(&region.data[offset..offset + len.get()]);
+    Ok(run)
+}
+
 /// A guest address space the engine can run against.
 ///
 /// # What an implementor actually has to write
@@ -655,6 +783,53 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     fn stretch_at(&self, addr: u64) -> Stretch {
         let _ = addr;
         Stretch::Unknown
+    }
+
+    /// Prove the exact mapping and permissions of a run beginning at `addr`
+    /// without reading its bytes. Returning [`PermissionSpan::Unknown`] is
+    /// always valid. A known result must advance past `addr` and agree with
+    /// [`Self::is_mapped`] and [`Self::permissions`] throughout the run.
+    ///
+    /// By default only a borrowed region proves permissions. An absent
+    /// stretch proves a gap, but a held or zero stretch does not prove rights.
+    fn permission_span(&self, addr: u64) -> PermissionSpan {
+        if let Some(region) = self.find_region(addr)
+            && region.address <= addr
+            && let Some(end) = region.address.checked_add(region.data.len() as u64)
+            && end > addr
+        {
+            return PermissionSpan::Mapped {
+                end,
+                permissions: region.permissions,
+            };
+        }
+        match self.stretch_at(addr) {
+            Stretch::Absent { end } if end > addr => PermissionSpan::Unmapped { end },
+            _ => PermissionSpan::Unknown,
+        }
+    }
+
+    /// Read one homogeneous prefix and return its exact permissions, both
+    /// from the same selected source. For a mapped result, initialize exactly
+    /// the returned prefix of `dst`; it must be readable. For a genuinely
+    /// unmapped prefix return [`MaterializedRun::Unmapped`], not fabricated
+    /// zero bytes. An empty destination returns [`MaterializedRun::Unsupported`].
+    ///
+    /// Keep the source selection fixed through the read. If that provider
+    /// cannot supply the bytes, propagate its actual error, or return a
+    /// diagnostic [`EmulatorError::InternalError`] when the selection can no
+    /// longer be justified. Do not pair a new provider's bytes with old
+    /// rights. An error does not describe any publishable bytes in `dst`.
+    ///
+    /// The default is [`MaterializedRun::Unsupported`]; separate calls to
+    /// [`Self::permission_span`] and [`Self::read`] cannot in general meet
+    /// this contract. Existing backings may leave this method alone for
+    /// ordinary reads. To serve as a writable CoW backing, implement this
+    /// method or wrap the backing in an adapter that can prove source
+    /// consistency. CoW refuses unsupported materialization in a named
+    /// `InternalError`, rather than silently changing guest bytes or rights.
+    fn materialize_run(&self, _addr: u64, _dst: &mut [u8]) -> Result<MaterializedRun> {
+        Ok(MaterializedRun::Unsupported)
     }
 
     /// Read `buf.len()` bytes starting at `addr`.
@@ -1052,6 +1227,24 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
         Stretch::Absent { end }
     }
 
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+        if dst.is_empty() {
+            return Ok(MaterializedRun::Unsupported);
+        }
+        let end = region_end(addr, dst.len(), "materialize_run")?;
+        if let Some(region) = self.find_region(addr) {
+            return materialize_local(region, addr, dst);
+        }
+        let boundary = self
+            .regions
+            .range(addr..)
+            .next()
+            .map_or(end, |(&start, _)| start.min(end));
+        Ok(MaterializedRun::Unmapped {
+            len: materialized_prefix(addr, boundary, dst.len())?,
+        })
+    }
+
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         let hint = self.last_hit.load(Relaxed);
         if hint != NO_REGION
@@ -1224,9 +1417,8 @@ pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// re-`map` put back answers with the region the overlay holds *now*.
     /// Nothing resets this on mutation, and nothing needs to, because
     /// overlay regions never overlap: `map` refuses an overlap with the
-    /// overlay and with the base, `copy_page` refuses to insert a page any
-    /// overlay region already covers (its own `range(..=page)` +
-    /// `contains` guard, not one it trusts its callers to have run), and
+    /// overlay and with the base; `copy_page` inserts all captured runs at
+    /// once and refuses to insert into a page the overlay already covers; and
     /// `unmap_range` and `protect_range` only carve a region into
     /// non-overlapping parts. A backing that let two regions overlap could
     /// not use this cache. The hint is consulted only *after* the Bloom
@@ -1246,6 +1438,11 @@ const FILTER_WORDS: usize = (FILTER_BITS / 64) as usize;
 impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// Wrap `base` with an empty overlay: every read still comes from the base,
     /// and nothing is copied until something is written.
+    ///
+    /// Copying a base page for a write, code patch, or protection change
+    /// requires [`MemoryTrait::materialize_run`] on the backing. A backing
+    /// that returns Unsupported still serves ordinary reads, but operations
+    /// requiring a copy return a diagnostic [`EmulatorError::InternalError`].
     pub fn new(base: T) -> Self {
         Self {
             base,
@@ -1341,125 +1538,140 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// reports a page as modified that is not. Comparing is the cheap answer
     /// and the reliable one; the page is present and readable either way.
     ///
-    /// The region *count* is a fact about the copying, not about the guest: a
-    /// write to two adjacent pages produces two regions and they are never
-    /// merged. `tests/memory_region_split_test.rs` asserts on it for exactly
-    /// that reason.
+    /// The region *count* is a fact about the copying, not about the guest.
+    /// Two separately materialized pages stay separate, and one page
+    /// can contain multiple runs when the base has holes or different rights.
+    /// `tests/memory_region_split_test.rs` pins the first case.
     pub fn overlay_regions(&self) -> impl Iterator<Item = &MemoryRegion> {
         self.overlay.values().map(|region| &**region)
     }
 
-    /// Bring the page containing `addr` into the overlay, copying it out of the
-    /// base.
-    ///
-    /// The faults raised here describe *this page copy*, not whatever access
-    /// asked for it: a page-sized [`AccessKind::Read`] at the page base. Any
-    /// caller servicing a guest access must therefore pass the error through
-    /// [`restate_fault`] - see [`CowMemory::write`].
-    ///
-    /// Two kinds of failure, and they route to different hooks. If the base
-    /// has nothing at this page, that is [`EmulatorError::UnmappedMemory`] and
-    /// `on_mem_fault` can repair it by mapping. If the base *has* the page but
-    /// will not let it be read, that is [`EmulatorError::PermissionDenied`] and
-    /// only `on_prot_fault` can repair it — mapping over a real base region
-    /// would shadow it with a fresh zeroed overlay at different permissions.
-    /// Telling the two apart is why presence is asked of
-    /// [`MemoryTrait::is_mapped`] and never of a read probe.
-    ///
-    /// A page the base will not hand over is *not* copied. There is no honest
-    /// way to fill it, so the fault is raised instead.
-    fn copy_page(&mut self, addr: u64) -> Result<()> {
-        let page_addr = addr & !(PS - 1);
-
-        // Already covered by *any* overlay region — not only one keyed at this
-        // page, but a larger `map`ped region running over it. This is the
-        // guard that keeps overlay regions non-overlapping, which the
-        // `last_hit` cache rests on; it lives here, not in the callers, so a
-        // new caller cannot skip it. (Every current caller runs the same
-        // check first to avoid the call; that is an optimisation, not the
-        // guarantee.)
-        let page_already_in_overlay = self
-            .overlay
+    /// Any overlay coverage in a page means that page is materialized. A
+    /// mapping covers whole pages; a copied page publishes all captured runs
+    /// together. In particular, a run may start after an unmapped page head.
+    fn overlay_has_page(&self, page_addr: u64, page_end: u64) -> bool {
+        self.overlay
             .range(..=page_addr)
             .next_back()
-            .is_some_and(|(_, region)| region.contains(page_addr));
-        if page_already_in_overlay {
+            .is_some_and(|(_, region)| region.contains(page_addr))
+            || self.overlay.range(page_addr..page_end).next().is_some()
+    }
+
+    /// Look for backing anywhere in the range without reading bytes.
+    /// Skip proven gaps. With no proof, a byte of any permission, even none,
+    /// is enough to refuse the overlay operation.
+    fn first_base_byte(&self, mut addr: u64, end: u64) -> Option<u64> {
+        while addr < end {
+            match self.base.permission_span(addr).clipped(addr, end) {
+                PermissionSpan::Unmapped { end } => addr = end,
+                PermissionSpan::Mapped { .. } => return Some(addr),
+                PermissionSpan::Unknown if self.base.is_mapped(addr) => return Some(addr),
+                PermissionSpan::Unknown => addr += 1,
+            }
+        }
+        None
+    }
+
+    /// Select and read each captured run of one page into private storage.
+    /// A later refusal leaves all runs unpublished. In particular, metadata
+    /// from an earlier permission query cannot label these bytes.
+    fn copy_page(&mut self, addr: u64) -> Result<()> {
+        let page_addr = addr & !(PS - 1);
+        // u64::MAX is the last representable exclusive end.
+        let page_end = page_addr.saturating_add(PS);
+        if self.overlay_has_page(page_addr, page_end) {
             return Ok(());
         }
-
-        // Presence, asked as a presence question. A read probe cannot answer
-        // it: it fails identically for "nothing here" and "here, but not
-        // readable", and treating the second as the first is what lets a
-        // consumer map over a live base region.
-        if !self.base.is_mapped(page_addr) {
-            return Err(EmulatorError::UnmappedMemory {
-                address: page_addr,
-                size: PS as usize,
-                kind: AccessKind::Read,
-            });
-        }
-
-        // Fast path: a fully-mapped, fully-readable page copies in a single
-        // call, which is the overwhelmingly common case. This read keeps its
-        // bytes — it is the copy, not a probe — so failing it only means
-        // falling back to the slower, more careful path below.
-        let mut page_data = vec![0u8; PS as usize];
-        let actual_size = if self.base.read(page_addr, &mut page_data).is_ok() {
-            PS as usize
-        } else {
-            // Short of the whole page. Measure how much of it the base *has*
-            // — a partially-backed page, e.g. a minidump region that ends
-            // mid-page — again by presence, so that a byte which is mapped but
-            // unreadable is not mistaken for the end of the region and
-            // silently dropped from the copy.
-            //
-            // Presence is still `is_mapped`, one probe per *region* rather than
-            // one per byte: after a probe answers yes, the base is asked how
-            // far the region under it runs and the next probe starts there.
-            // Partially-backed pages are the ordinary case at minidump region
-            // edges, so the byte-at-a-time version this replaced spent up to
-            // 4096 `BTreeMap` lookups on a page the loader hits constantly.
-            //
-            // The skip is an optimisation over the probe, never a substitute
-            // for it: a base whose `find_region` declines to answer (it may
-            // legitimately have no region map at all) falls back to advancing
-            // one byte, which is exactly the old loop. The answer is therefore
-            // the same for every base, including one whose page holds two
-            // adjacent regions — the seam is walked through, not stopped at,
-            // because the probe past it says the base still has these bytes.
-            let mut size = 0usize;
-            while (size as u64) < PS {
-                let probe = page_addr + size as u64;
-                if !self.base.is_mapped(probe) {
-                    break;
+        let size = usize::try_from(page_end - page_addr).map_err(|_| {
+            EmulatorError::InternalError(format!(
+                "materializing page at {page_addr:#x}: page size does not fit usize"
+            ))
+        })?;
+        let mut bytes = vec![0; size];
+        let mut runs: Vec<(usize, usize, Permission)> = Vec::new();
+        let mut offset = 0;
+        while offset < size {
+            let at = page_addr + offset as u64;
+            let dst = &mut bytes[offset..];
+            let run = self.base.materialize_run(at, dst)?.checked(at, dst.len())?;
+            match run {
+                MaterializedRun::Unsupported => {
+                    return Err(EmulatorError::InternalError(format!(
+                        "materializing CoW page at {page_addr:#x}: backing cannot couple bytes and rights at {at:#x}"
+                    )));
                 }
-                let reach = self
-                    .base
-                    .find_region(probe)
-                    .map(|region| (region.end() - probe) as usize)
-                    .unwrap_or(0)
-                    .max(1);
-                size = (size + reach).min(PS as usize);
+                MaterializedRun::Unmapped { len } => offset += len.get(),
+                MaterializedRun::Mapped { len, permissions } => {
+                    let end = offset + len.get();
+                    if offset == 0 && end == size {
+                        self.overlay_mut().insert(
+                            page_addr,
+                            Arc::new(MemoryRegion {
+                                address: page_addr,
+                                data: bytes,
+                                permissions,
+                            }),
+                        );
+                        self.bloom_insert(page_addr);
+                        return Ok(());
+                    }
+                    if let Some((_, previous_end, previous_permissions)) = runs.last_mut()
+                        && *previous_end == offset
+                        && previous_permissions.bits() == permissions.bits()
+                    {
+                        *previous_end = end;
+                    } else {
+                        runs.push((offset, end, permissions));
+                    }
+                    offset = end;
+                }
             }
-
-            // The base has these bytes. Insist on them: if it refuses, its
-            // `PermissionDenied` is the truthful answer and is passed straight
-            // through, so a guest access lands on `on_prot_fault`.
-            page_data.truncate(size);
-            self.base.read(page_addr, &mut page_data)?;
-            size
-        };
-
-        // Get permissions from the base memory
-        let perms = self.base.permissions(page_addr)?;
-
-        let mut cow_region = MemoryRegion::new(page_addr, actual_size, perms);
-        cow_region.data.copy_from_slice(&page_data);
-
-        self.overlay_mut().insert(page_addr, Arc::new(cow_region));
-        // Update bloom filter after successful page copy
+        }
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let regions: Vec<_> = runs
+            .into_iter()
+            .map(|(start, end, permissions)| {
+                Arc::new(MemoryRegion {
+                    address: page_addr + start as u64,
+                    data: bytes[start..end].to_vec(),
+                    permissions,
+                })
+            })
+            .collect();
+        let overlay = self.overlay_mut();
+        for region in regions {
+            overlay.insert(region.address, region);
+        }
         self.bloom_insert(page_addr);
         Ok(())
+    }
+
+    /// Locate the region through which an overlay write will commit, copying
+    /// the page if necessary. This does not check guest WRITE, so write_code
+    /// can use the same preparation without weakening guest stores.
+    fn prepare_write_region(&mut self, addr: u64, access_end: u64) -> Result<MemoryRegionMut<'_>> {
+        self.copy_page(addr)
+            .map_err(|e| restate_fault(e, addr, access_end, AccessKind::Write))?;
+        self.find_region_mut(addr)
+            .ok_or_else(|| EmulatorError::UnmappedMemory {
+                address: addr,
+                size: (access_end - addr) as usize,
+                kind: AccessKind::Write,
+            })
+    }
+
+    fn writable_region(&mut self, addr: u64, access_end: u64) -> Result<MemoryRegionMut<'_>> {
+        let region = self.prepare_write_region(addr, access_end)?;
+        if !region.permissions.contains(Permission::WRITE) {
+            return Err(EmulatorError::PermissionDenied {
+                address: addr,
+                size: (access_end - addr) as usize,
+                kind: AccessKind::Write,
+            });
+        }
+        Ok(region)
     }
 
     /// Bring every page in `[addr, end)` that is backed by `self.base` but not yet
@@ -1489,19 +1701,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     fn ensure_overlay_covers_base(&mut self, addr: u64, end: u64) -> Result<()> {
         let mut page_addr = addr & !(PS - 1);
         while page_addr < end {
-            let page_already_in_overlay = self
-                .overlay
-                .range(..=page_addr)
-                .next_back()
-                .is_some_and(|(_, region)| region.contains(page_addr));
-
-            if !page_already_in_overlay {
-                match self.copy_page(page_addr) {
-                    Ok(()) => {}
-                    Err(EmulatorError::UnmappedMemory { .. }) => {}
-                    Err(e) => return Err(e),
-                }
-            }
+            self.copy_page(page_addr)?;
 
             page_addr += PS;
         }
@@ -1548,6 +1748,46 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
             Stretch::Held { end } => Stretch::Held { end: end.min(next) },
             _ => Stretch::Unknown,
         }
+    }
+
+    /// An overlay region proves its own rights. Elsewhere the backing's
+    /// proof ends no later than the next overlay; it does not lend base bytes.
+    fn permission_span(&self, addr: u64) -> PermissionSpan {
+        if let Some((_, region)) = self.overlay.range(..=addr).next_back()
+            && region.contains(addr)
+        {
+            return PermissionSpan::Mapped {
+                end: region.end(),
+                permissions: region.permissions,
+            };
+        }
+        let limit = self
+            .overlay
+            .range(addr..)
+            .next()
+            .map_or(u64::MAX, |(&start, _)| start);
+        self.base.permission_span(addr).clipped(addr, limit)
+    }
+
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+        if dst.is_empty() {
+            return Ok(MaterializedRun::Unsupported);
+        }
+        let end = region_end(addr, dst.len(), "materialize_run")?;
+        if let Some((_, region)) = self.overlay.range(..=addr).next_back()
+            && region.contains(addr)
+        {
+            return materialize_local(MemoryRegion::as_ref(region), addr, dst);
+        }
+        let boundary = self
+            .overlay
+            .range(addr..)
+            .next()
+            .map_or(end, |(&start, _)| start.min(end));
+        let offered = materialized_prefix(addr, boundary, dst.len())?.get();
+        self.base
+            .materialize_run(addr, &mut dst[..offered])?
+            .checked(addr, offered)
     }
 
     /// Find a region in the CoW overlay only (optimization method).
@@ -1757,132 +1997,61 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     /// coarser than the general contract on
     /// [`MemoryTrait::write`] suggests.
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
-        let mut offset = 0;
-        let mut current_addr = addr;
         let access_end = region_end(addr, data.len(), "write")?;
-
-        // All-or-nothing, for the reason [`MemoryTrait::write`]'s doc gives and
-        // measured the same way: a store that cannot finish must not start.
-        // Here the check is per *page*, because that is the granule this
-        // overlay works in — a store that stays inside one page is served by
-        // one overlay region and is already atomic, and only a store that
-        // crosses a page can find the far side missing after committing the
-        // near one. The preparation is `copy_page` plus the same two refusals
-        // the commit loop makes, and `copy_page` is idempotent, so the loop
-        // below re-finds every page in the overlay and cannot fail where this
-        // succeeded.
-        if data.len() > 1 && (addr & !(PS - 1)) != ((access_end - 1) & !(PS - 1)) {
-            let mut probe = addr;
-            while probe < access_end {
-                let page_addr = probe & !(PS - 1);
-                self.copy_page(page_addr)
-                    .map_err(|e| restate_fault(e, probe, access_end, AccessKind::Write))?;
-                // `find_region_mut`, not `find_region`: the same lookup the
-                // commit loop below uses, for the reason
-                // [`MemoryTrait::write`] gives (re-review finding M-9).
-                let region =
-                    self.find_region_mut(probe)
-                        .ok_or_else(|| EmulatorError::UnmappedMemory {
-                            address: probe,
-                            size: (access_end - probe) as usize,
-                            kind: AccessKind::Write,
-                        })?;
-                if !region.permissions.contains(Permission::WRITE) {
-                    return Err(EmulatorError::PermissionDenied {
-                        address: probe,
-                        size: (access_end - probe) as usize,
-                        kind: AccessKind::Write,
-                    });
-                }
-                let available = (region.size() - region.offset(probe)) as u64;
-                probe += available.max(1);
-            }
+        if data.is_empty() {
+            return Ok(());
         }
 
-        while offset < data.len() {
-            let page_addr = current_addr & !(PS - 1);
-
-            // Check if page_addr is already covered by an existing overlay region
-            let page_already_in_overlay = self
-                .overlay
-                .range(..=page_addr)
-                .next_back()
-                .is_some_and(|(_, region)| region.contains(page_addr));
-
-            if !page_already_in_overlay {
-                self.copy_page(current_addr)
-                    .map_err(|e| restate_fault(e, current_addr, access_end, AccessKind::Write))?;
+        // A store that fits in one region needs only one lookup. Even a
+        // same-page store can otherwise cross a permission seam or a hole.
+        let mut probe = {
+            let region = self.writable_region(addr, access_end)?;
+            let offset = region.offset(addr);
+            if data.len() <= region.data.len() - offset {
+                region.data[offset..offset + data.len()].copy_from_slice(data);
+                return Ok(());
             }
+            region.end()
+        };
 
+        // Materialize and validate every destination region, including
+        // fragments of the same page, before committing any guest byte.
+        while probe < access_end {
+            probe = self.writable_region(probe, access_end)?.end();
+        }
+
+        let mut current_addr = addr;
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            // The preflight used the same mutable region lookup. Serialization
+            // through &mut self and a non-overlapping overlay mean nothing can
+            // invalidate it during this commit.
             let region = self.find_region_mut(current_addr).ok_or_else(|| {
-                EmulatorError::UnmappedMemory {
-                    address: current_addr,
-                    size: data.len() - offset,
-                    kind: AccessKind::Write,
-                }
+                EmulatorError::InternalError(format!(
+                    "prepared overlay write at {current_addr:#x} lost its region"
+                ))
             })?;
-
-            if !region.permissions.contains(Permission::WRITE) {
-                return Err(EmulatorError::PermissionDenied {
-                    address: current_addr,
-                    size: data.len() - offset,
-                    kind: AccessKind::Write,
-                });
-            }
-
-            let region_offset = region.offset(current_addr);
-            let available = region.size() - region_offset;
-            let to_copy = std::cmp::min(available, data.len() - offset);
-
-            region.data[region_offset..region_offset + to_copy]
-                .copy_from_slice(&data[offset..offset + to_copy]);
-
-            offset += to_copy;
-            current_addr += to_copy as u64;
+            let offset = region.offset(current_addr);
+            let size = (region.data.len() - offset).min(remaining.len());
+            region.data[offset..offset + size].copy_from_slice(&remaining[..size]);
+            remaining = &remaining[size..];
+            current_addr += size as u64;
         }
-
         Ok(())
     }
 
     fn write_code(&mut self, addr: u64, data: &[u8]) -> Result<()> {
-        let mut offset = 0;
-        let mut current_addr = addr;
         let access_end = region_end(addr, data.len(), "write_code")?;
-
-        while offset < data.len() {
-            let page_addr = current_addr & !(PS - 1);
-
-            // Check if page_addr is already covered by an existing overlay region
-            let page_already_in_overlay = self
-                .overlay
-                .range(..=page_addr)
-                .next_back()
-                .is_some_and(|(_, region)| region.contains(page_addr));
-
-            if !page_already_in_overlay {
-                self.copy_page(current_addr)
-                    .map_err(|e| restate_fault(e, current_addr, access_end, AccessKind::Write))?;
-            }
-
-            let region = self.find_region_mut(current_addr).ok_or_else(|| {
-                EmulatorError::UnmappedMemory {
-                    address: current_addr,
-                    size: data.len() - offset,
-                    kind: AccessKind::Write,
-                }
-            })?;
-
-            let region_offset = region.offset(current_addr);
-            let available = region.size() - region_offset;
-            let to_copy = std::cmp::min(available, data.len() - offset);
-
-            region.data[region_offset..region_offset + to_copy]
-                .copy_from_slice(&data[offset..offset + to_copy]);
-
-            offset += to_copy;
-            current_addr += to_copy as u64;
+        let mut current_addr = addr;
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            let region = self.prepare_write_region(current_addr, access_end)?;
+            let offset = region.offset(current_addr);
+            let size = (region.data.len() - offset).min(remaining.len());
+            region.data[offset..offset + size].copy_from_slice(&remaining[..size]);
+            remaining = &remaining[size..];
+            current_addr += size as u64;
         }
-
         Ok(())
     }
 
@@ -1900,22 +2069,13 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
             }
         }
 
-        // Check for overlap with base memory across every page in the range.
-        // Presence, not readability: a base region that is mapped without
-        // `READ` is still there, and a fresh overlay laid over it would shadow
-        // it - different contents, different permissions, and the real region
-        // unreachable. Base memory is itself page-granular, so one query per
-        // page is enough, but a fixed set of sample points (e.g.
-        // start/middle/end) can miss a base region that touches none of them.
-        let mut page_addr = addr;
-        while page_addr < end {
-            if self.base.is_mapped(page_addr) {
-                return Err(EmulatorError::InvalidArgument(format!(
-                    "Memory overlap with base at {:#x}-{:#x}",
-                    addr, end
-                )));
-            }
-            page_addr += PS;
+        // A base region can start inside a page and can be unreadable.
+        // Presence anywhere in the range is enough to refuse the overlay.
+        if self.first_base_byte(addr, end).is_some() {
+            return Err(EmulatorError::InvalidArgument(format!(
+                "Memory overlap with base at {:#x}-{:#x}",
+                addr, end
+            )));
         }
 
         let region = MemoryRegion::new(addr, size, perms);
@@ -1939,7 +2099,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     ///
     /// # Why a base-backed page is refused
     ///
-    /// If the base holds *any* page in the range, this returns
+    /// If the base holds *any* byte in the range, this returns
     /// [`EmulatorError::InvalidArgument`] and changes nothing.
     ///
     /// `CowMemory` can only edit its overlay; it has no way to edit or mask its
@@ -1982,12 +2142,9 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         assert_valid_region(addr, size, PS, "unmap");
         let end = region_end(addr, size, "unmap")?;
 
-        let mut page_addr = addr;
-        while page_addr < end {
-            if self.base.is_mapped(page_addr) {
-                return Err(EmulatorError::InvalidArgument(cow_unmap_refusal(page_addr)));
-            }
-            page_addr += PS;
+        if let Some(base_addr) = self.first_base_byte(addr, end) {
+            let page_addr = base_addr & !(PS - 1);
+            return Err(EmulatorError::InvalidArgument(cow_unmap_refusal(page_addr)));
         }
 
         unmap_range(self.overlay_mut(), addr, end)
@@ -2010,10 +2167,8 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     ///
     /// This is the case an `on_prot_fault` hook must plan for — see
     /// [`HookManager::on_prot_fault`](crate::hooks::HookManager::on_prot_fault)
-    /// for what a hook can do instead. It does not arise over an
-    /// [`OwnedMemory`] base, whose pages are always copyable, only over a base
-    /// that reports a mapped-but-unreadable page, such as a read-only
-    /// minidump backing.
+    /// for what a hook can do instead. This can arise over any base with a
+    /// mapped-but-unreadable region, including a minidump backing.
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         assert_valid_region(addr, size, PS, "protect");
         let end = region_end(addr, size, "protect")?;
@@ -2042,6 +2197,14 @@ impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + 'static> {
 
     fn stretch_at(&self, addr: u64) -> Stretch {
         (**self).stretch_at(addr)
+    }
+
+    fn permission_span(&self, addr: u64) -> PermissionSpan {
+        (**self).permission_span(addr)
+    }
+
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+        (**self).materialize_run(addr, dst)
     }
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
@@ -2099,6 +2262,14 @@ impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::rc::Rc<M> {
 
     fn stretch_at(&self, addr: u64) -> Stretch {
         (**self).stretch_at(addr)
+    }
+
+    fn permission_span(&self, addr: u64) -> PermissionSpan {
+        (**self).permission_span(addr)
+    }
+
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+        (**self).materialize_run(addr, dst)
     }
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
@@ -2169,6 +2340,14 @@ impl<const PS: u64> MemoryTrait<PS> for std::rc::Rc<dyn MemoryTrait<PS> + 'stati
 
     fn stretch_at(&self, addr: u64) -> Stretch {
         (**self).stretch_at(addr)
+    }
+
+    fn permission_span(&self, addr: u64) -> PermissionSpan {
+        (**self).permission_span(addr)
+    }
+
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+        (**self).materialize_run(addr, dst)
     }
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
@@ -2254,6 +2433,14 @@ impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::sync::Arc<M> {
         (**self).stretch_at(addr)
     }
 
+    fn permission_span(&self, addr: u64) -> PermissionSpan {
+        (**self).permission_span(addr)
+    }
+
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+        (**self).materialize_run(addr, dst)
+    }
+
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         (**self).read(addr, buf)
     }
@@ -2330,6 +2517,14 @@ impl<const PS: u64> MemoryTrait<PS>
         (**self).stretch_at(addr)
     }
 
+    fn permission_span(&self, addr: u64) -> PermissionSpan {
+        (**self).permission_span(addr)
+    }
+
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+        (**self).materialize_run(addr, dst)
+    }
+
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         (**self).read(addr, buf)
     }
@@ -2379,6 +2574,499 @@ impl<const PS: u64> MemoryTrait<PS>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Offers no stretch hint and can decline to lend bytes. Its individual
+    // permission and read answers still identify a ragged off-head mapping.
+    #[derive(Clone)]
+    struct SubpageBase {
+        region: MemoryRegion,
+        lend: bool,
+    }
+
+    impl MemoryTrait<16> for SubpageBase {
+        fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+            (self.lend && self.region.contains(addr)).then(|| self.region.as_ref())
+        }
+
+        fn find_region_mut(&mut self, _: u64) -> Option<MemoryRegionMut<'_>> {
+            None
+        }
+
+        fn permissions(&self, addr: u64) -> Result<Permission> {
+            if self.region.contains(addr) {
+                Ok(self.region.permissions)
+            } else {
+                Err(EmulatorError::UnmappedMemory {
+                    address: addr,
+                    size: 1,
+                    kind: AccessKind::Read,
+                })
+            }
+        }
+
+        fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+            if dst.is_empty() {
+                return Ok(MaterializedRun::Unsupported);
+            }
+            let end = region_end(addr, dst.len(), "materialize_run")?;
+            if self.region.contains(addr) {
+                let size = materialized_prefix(addr, self.region.end(), dst.len())?;
+                self.read(addr, &mut dst[..size.get()])?;
+                return Ok(MaterializedRun::Mapped {
+                    len: size,
+                    permissions: self.region.permissions,
+                });
+            }
+            let boundary = if addr < self.region.address {
+                self.region.address.min(end)
+            } else {
+                end
+            };
+            Ok(MaterializedRun::Unmapped {
+                len: materialized_prefix(addr, boundary, dst.len())?,
+            })
+        }
+
+        fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
+            let end = region_end(addr, buf.len(), "read")?;
+            for (i, byte) in buf.iter_mut().enumerate() {
+                let at = addr + i as u64;
+                let perms = self
+                    .permissions(at)
+                    .map_err(|error| restate_fault(error, at, end, AccessKind::Read))?;
+                if !perms.contains(Permission::READ) {
+                    return Err(EmulatorError::PermissionDenied {
+                        address: at,
+                        size: (end - at) as usize,
+                        kind: AccessKind::Read,
+                    });
+                }
+                *byte = self.region.data[self.region.offset(at)];
+            }
+            Ok(())
+        }
+
+        fn map(&mut self, _: u64, _: usize, _: Permission) -> Result<()> {
+            Err(EmulatorError::InvalidArgument(
+                "immutable test backing".into(),
+            ))
+        }
+
+        fn unmap(&mut self, _: u64, _: usize) -> Result<()> {
+            Err(EmulatorError::InvalidArgument(
+                "immutable test backing".into(),
+            ))
+        }
+
+        fn protect(&mut self, _: u64, _: usize, _: Permission) -> Result<()> {
+            Err(EmulatorError::InvalidArgument(
+                "immutable test backing".into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn cow_off_head_run_is_not_shadowed_reverted_or_repopulated() {
+        const PAGE: u64 = 0x1000;
+        const HELD: u64 = PAGE + 4;
+        for lend in [true, false] {
+            let mut region = MemoryRegion::new(HELD, 2, Permission::READ | Permission::WRITE);
+            region.data.copy_from_slice(&[1, 2]);
+            let mut cow = CowMemory::new(SubpageBase { region, lend });
+
+            assert!(matches!(
+                cow.map(PAGE, 16, Permission::ALL),
+                Err(EmulatorError::InvalidArgument(_))
+            ));
+            assert!(!cow.is_mapped(PAGE));
+            cow.protect(PAGE, 16, Permission::READ | Permission::WRITE)
+                .unwrap();
+            cow.write_u8(HELD, 3).unwrap();
+            assert!(matches!(
+                cow.unmap(PAGE, 16),
+                Err(EmulatorError::InvalidArgument(_))
+            ));
+            assert_eq!(cow.read_u8(HELD).unwrap(), 3);
+            let fork = cow.clone();
+
+            cow.protect(PAGE, 16, Permission::READ).unwrap();
+            assert!(!cow.is_mapped(PAGE));
+            assert!(matches!(
+                cow.write_u8(HELD, 4),
+                Err(EmulatorError::PermissionDenied { .. })
+            ));
+            cow.write_code(HELD + 1, &[5]).unwrap();
+            assert_eq!(cow.read_u8(HELD).unwrap(), 3);
+            assert_eq!(cow.read_u8(HELD + 1).unwrap(), 5);
+            assert_eq!(fork.read_u8(HELD + 1).unwrap(), 2);
+            assert_eq!(cow.overlay_regions().count(), 1);
+
+            cow.reset_to_base();
+            assert_eq!(cow.read_u8(HELD).unwrap(), 1);
+            assert_eq!(fork.read_u8(HELD).unwrap(), 3);
+        }
+    }
+
+    #[test]
+    fn cow_can_copy_the_last_representable_byte_without_wrapping_its_page_end() {
+        let address = u64::MAX - 1;
+        let region = MemoryRegion::new(address, 1, Permission::READ | Permission::WRITE);
+        let mut cow = CowMemory::new(SubpageBase {
+            region,
+            lend: false,
+        });
+        cow.write_u8(address, 9).unwrap();
+        assert_eq!(cow.read_u8(address).unwrap(), 9);
+        assert!(!cow.is_mapped(u64::MAX));
+    }
+
+    #[derive(Clone, Copy)]
+    enum MaterializeFault {
+        OversizeMapped,
+        OversizeGap,
+        UnreadableMapped,
+        UnknownRightsMapped,
+        ProviderError,
+    }
+
+    struct SpanProbe {
+        memory: OwnedMemory<16>,
+        materialize_fault: Option<MaterializeFault>,
+        malformed: bool,
+        refuse_read: bool,
+        queries: std::cell::Cell<usize>,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl SpanProbe {
+        fn new(malformed: bool, refuse_read: bool) -> Self {
+            let mut memory = OwnedMemory::<16>::new();
+            memory
+                .map(0x1000, 16, Permission::READ | Permission::WRITE)
+                .unwrap();
+            Self {
+                memory,
+                materialize_fault: None,
+                malformed,
+                refuse_read,
+                queries: std::cell::Cell::new(0),
+                reads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl MemoryTrait<16> for SpanProbe {
+        fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+            self.memory.find_region(addr)
+        }
+
+        fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
+            self.memory.find_region_mut(addr)
+        }
+
+        fn permissions(&self, addr: u64) -> Result<Permission> {
+            self.queries.set(self.queries.get() + 1);
+            self.memory.permissions(addr)
+        }
+
+        fn permission_span(&self, addr: u64) -> PermissionSpan {
+            if !self.malformed {
+                return self.memory.permission_span(addr);
+            }
+            if addr & 1 == 0 {
+                PermissionSpan::Mapped {
+                    end: addr,
+                    permissions: Permission::NONE,
+                }
+            } else {
+                PermissionSpan::Unmapped { end: addr - 1 }
+            }
+        }
+
+        fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> Result<MaterializedRun> {
+            if dst.is_empty() {
+                return Ok(MaterializedRun::Unsupported);
+            }
+            let mut end = region_end(addr, dst.len(), "materialize_run")?;
+            if let Some(fault) = self.materialize_fault {
+                if addr == 0x1000 {
+                    // The first half has been read successfully before the
+                    // second provider answer goes wrong.
+                    end = end.min(0x1008);
+                } else {
+                    let one = NonZeroUsize::MIN;
+                    let large = NonZeroUsize::new(dst.len() + 1).unwrap();
+                    return match fault {
+                        MaterializeFault::OversizeMapped => Ok(MaterializedRun::Mapped {
+                            len: large,
+                            permissions: Permission::READ,
+                        }),
+                        MaterializeFault::OversizeGap => {
+                            Ok(MaterializedRun::Unmapped { len: large })
+                        }
+                        MaterializeFault::UnreadableMapped => Ok(MaterializedRun::Mapped {
+                            len: one,
+                            permissions: Permission::WRITE,
+                        }),
+                        MaterializeFault::UnknownRightsMapped => Ok(MaterializedRun::Mapped {
+                            len: one,
+                            permissions: Permission::from_bits_retain(
+                                Permission::READ.bits() | 0x8000,
+                            ),
+                        }),
+                        MaterializeFault::ProviderError => Err(EmulatorError::InternalError(
+                            "test provider failed after its first run".into(),
+                        )),
+                    };
+                }
+            }
+            // The test wrapper owns a stable map, but its own reader can
+            // refuse. Selecting from the owned map must not bypass it.
+            match self.memory.permission_span(addr).clipped(addr, end) {
+                PermissionSpan::Mapped { end, permissions } => {
+                    let len = materialized_prefix(addr, end, dst.len())?;
+                    self.read(addr, &mut dst[..len.get()])?;
+                    Ok(MaterializedRun::Mapped { len, permissions })
+                }
+                PermissionSpan::Unmapped { end } => Ok(MaterializedRun::Unmapped {
+                    len: materialized_prefix(addr, end, dst.len())?,
+                }),
+                PermissionSpan::Unknown => Ok(MaterializedRun::Unsupported),
+            }
+        }
+
+        fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
+            self.reads.set(self.reads.get() + 1);
+            if self.refuse_read {
+                return Err(EmulatorError::PermissionDenied {
+                    address: addr,
+                    size: buf.len(),
+                    kind: AccessKind::Read,
+                });
+            }
+            self.memory.read(addr, buf)
+        }
+
+        fn map(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
+            self.memory.map(addr, size, perms)
+        }
+
+        fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
+            self.memory.unmap(addr, size)
+        }
+
+        fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
+            self.memory.protect(addr, size, perms)
+        }
+    }
+
+    #[test]
+    fn cow_permission_span_falls_back_on_nonadvancing_hints() {
+        let mut cow = CowMemory::new(SpanProbe::new(true, false));
+        assert!(matches!(
+            cow.permission_span(0x1000),
+            PermissionSpan::Unknown
+        ));
+        assert!(matches!(
+            cow.permission_span(0x1001),
+            PermissionSpan::Unknown
+        ));
+        assert!(matches!(
+            cow.map(0x1000, 16, Permission::ALL),
+            Err(EmulatorError::InvalidArgument(_))
+        ));
+        assert_eq!(cow.base().queries.get(), 1);
+        assert_eq!(cow.base().reads.get(), 0);
+        cow.base().queries.set(0);
+
+        cow.write_u8(0x1001, 7).unwrap();
+        // Copying no longer consults an independent permission hint at all.
+        assert_eq!(cow.base().queries.get(), 0);
+        assert_eq!(cow.base().reads.get(), 1);
+        assert_eq!(cow.read_u8(0x1001).unwrap(), 7);
+        assert_eq!(cow.overlay_regions().count(), 1);
+    }
+
+    #[test]
+    fn cow_permission_span_metadata_does_not_replace_the_backing_read() {
+        let mut cow = CowMemory::new(SpanProbe::new(false, true));
+        assert!(matches!(
+            cow.permission_span(0x1000),
+            PermissionSpan::Mapped { end: 0x1010, permissions }
+                if permissions.bits() == (Permission::READ | Permission::WRITE).bits()
+        ));
+        assert!(cow.find_region(0x1000).is_none());
+        assert!(matches!(
+            cow.write_u8(0x1002, 1),
+            Err(EmulatorError::PermissionDenied {
+                address: 0x1002,
+                size: 1,
+                kind: AccessKind::Write,
+            })
+        ));
+        assert_eq!(cow.base().reads.get(), 1);
+        assert_eq!(cow.overlay_regions().count(), 0);
+    }
+
+    #[test]
+    fn cow_permission_span_clips_the_base_at_an_overlay_and_follows_clone_reset() {
+        let mut base = OwnedMemory::<16>::new();
+        base.map(0x1000, 48, Permission::READ).unwrap();
+        let mut cow = CowMemory::new(Arc::new(base));
+        cow.protect(0x1010, 16, Permission::NONE).unwrap();
+        let snapshot = cow.clone();
+
+        assert!(matches!(
+            cow.permission_span(0x1000),
+            PermissionSpan::Mapped { end: 0x1010, permissions }
+                if permissions.bits() == Permission::READ.bits()
+        ));
+        assert!(cow.find_region(0x1000).is_none());
+        assert!(matches!(
+            cow.permission_span(0x1010),
+            PermissionSpan::Mapped { end: 0x1020, permissions }
+                if permissions.bits() == Permission::NONE.bits()
+        ));
+        assert!(cow.is_mapped(0x1010));
+
+        cow.reset_to_base();
+        assert!(matches!(
+            cow.permission_span(0x1000),
+            PermissionSpan::Mapped { end: 0x1030, permissions }
+                if permissions.bits() == Permission::READ.bits()
+        ));
+        assert!(matches!(
+            snapshot.permission_span(0x1000),
+            PermissionSpan::Mapped { end: 0x1010, .. }
+        ));
+        assert!(matches!(
+            snapshot.permission_span(0x1010),
+            PermissionSpan::Mapped { end: 0x1020, permissions }
+                if permissions.bits() == Permission::NONE.bits()
+        ));
+    }
+
+    #[test]
+    fn cow_permission_span_clips_a_proven_gap_at_the_next_overlay() {
+        let mut cow = CowMemory::new(OwnedMemory::<16>::new());
+        cow.map(0x1010, 16, Permission::NONE).unwrap();
+        assert!(matches!(
+            cow.permission_span(0x1000),
+            PermissionSpan::Unmapped { end: 0x1010 }
+        ));
+        cow.unmap(0x1010, 16).unwrap();
+        assert!(matches!(
+            cow.permission_span(0x1000),
+            PermissionSpan::Unmapped { end: u64::MAX }
+        ));
+    }
+
+    struct Uncoupled(OwnedMemory<16>);
+
+    impl MemoryTrait<16> for Uncoupled {
+        fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+            self.0.find_region(addr)
+        }
+        fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
+            self.0.find_region_mut(addr)
+        }
+        fn permissions(&self, addr: u64) -> Result<Permission> {
+            self.0.permissions(addr)
+        }
+        fn map(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
+            self.0.map(addr, size, perms)
+        }
+        fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
+            self.0.unmap(addr, size)
+        }
+        fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
+            self.0.protect(addr, size, perms)
+        }
+    }
+
+    #[test]
+    fn cow_materialization_without_an_explicit_capability_refuses_without_an_overlay() {
+        let mut owned = OwnedMemory::<16>::new();
+        owned
+            .map(0x1000, 16, Permission::READ | Permission::WRITE)
+            .unwrap();
+        owned.write_u8(0x1000, 7).unwrap();
+        let mut cow = CowMemory::new(Uncoupled(owned));
+        assert_eq!(cow.read_u8(0x1000).unwrap(), 7);
+        assert!(matches!(
+            cow.write_u8(0x1000, 9),
+            Err(EmulatorError::InternalError(text)) if text.contains("cannot couple bytes and rights")
+        ));
+        assert!(cow.overlay_regions().next().is_none());
+        assert_eq!(cow.read_u8(0x1000).unwrap(), 7);
+    }
+
+    #[test]
+    fn cow_materialization_discards_the_private_prefix_after_a_bad_answer_or_error() {
+        for (fault, message) in [
+            (
+                MaterializeFault::OversizeMapped,
+                "returned 9 bytes for destination length 8",
+            ),
+            (
+                MaterializeFault::OversizeGap,
+                "returned 9 bytes for destination length 8",
+            ),
+            (MaterializeFault::UnreadableMapped, "invalid rights"),
+            (MaterializeFault::UnknownRightsMapped, "invalid rights"),
+            (
+                MaterializeFault::ProviderError,
+                "test provider failed after its first run",
+            ),
+        ] {
+            let mut provider = SpanProbe::new(false, false);
+            provider.materialize_fault = Some(fault);
+            let mut cow = CowMemory::new(provider);
+            assert!(matches!(
+                cow.write_u8(0x1000, 0x12),
+                Err(EmulatorError::InternalError(text)) if text.contains(message)
+            ));
+            assert_eq!(cow.base().reads.get(), 1);
+            assert!(cow.overlay_regions().next().is_none());
+            assert_eq!(cow.read_u8(0x1000).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn nested_cow_materialization_clips_the_base_and_keeps_overlay_bytes_and_rights_together() {
+        let mut owned = OwnedMemory::<16>::new();
+        owned
+            .map(0x1000, 32, Permission::READ | Permission::WRITE)
+            .unwrap();
+        owned.write(0x1000, &[0x33; 32]).unwrap();
+        let mut inner = CowMemory::new(owned);
+        inner.protect(0x1010, 16, Permission::READ).unwrap();
+        inner.write_code(0x1010, &[0x7a]).unwrap();
+        let mut outer = CowMemory::new(inner);
+        let mut buf = [0xee; 16];
+        assert!(matches!(
+            outer.materialize_run(0x1008, &mut buf).unwrap(),
+            MaterializedRun::Mapped { len, permissions }
+                if len.get() == 8 && permissions.bits() == (Permission::READ | Permission::WRITE).bits()
+        ));
+        assert_eq!(&buf[..8], &[0x33; 8]);
+        assert_eq!(&buf[8..], &[0xee; 8]);
+        assert!(matches!(
+            outer.materialize_run(0x1010, &mut buf).unwrap(),
+            MaterializedRun::Mapped { len, permissions }
+                if len.get() == 16 && permissions.bits() == Permission::READ.bits()
+        ));
+        assert_eq!(buf[0], 0x7a);
+        assert!(matches!(
+            outer.write_u8(0x1010, 0x91),
+            Err(EmulatorError::PermissionDenied {
+                address: 0x1010,
+                size: 1,
+                kind: AccessKind::Write,
+            })
+        ));
+        assert_eq!(outer.read_u8(0x1010).unwrap(), 0x7a);
+    }
 
     fn create_base_memory() -> OwnedMemory {
         let mut memory = OwnedMemory::new();

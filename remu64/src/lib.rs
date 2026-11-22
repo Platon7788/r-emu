@@ -128,7 +128,9 @@ pub use hooks::{
     HookManager, PortInOutcome, SystemRegister, SystemRegisterOutcome, TscOutcome, TscRead,
     XcrOutcome,
 };
-pub use memory::{CowMemory, MemoryRegion, OwnedMemory, Permission};
+pub use memory::{
+    CowMemory, MaterializedRun, MemoryRegion, OwnedMemory, Permission, PermissionSpan,
+};
 pub use trace::{
     AccessDirection, DeltaRecorder, InstructionDelta, MemoryAccess, StateWrite, Trace,
 };

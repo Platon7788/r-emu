@@ -23,11 +23,9 @@
 //! - off the end of a short region, where the walk stops and has to report how
 //!   much of the access is still unsatisfied.
 //!
-//! `write` walks the access with the same loop — the difference between the two
-//! is one permission check — but it is a *separate* loop in the source, so
-//! nothing here covers it by covering `write_code`. One test below takes the
-//! `write` side of the shape whose fault payload only `write_code`'s was ever
-//! asserted for.
+//! Guest `write` validates the whole access before committing bytes. The
+//! final test keeps the same first-unavailable-byte diagnostic for both
+//! writers, but only `write_code` may commit a prefix before a later fault.
 //!
 //! # Two mutants of the mask that this file used to say no test could kill
 //!
@@ -57,6 +55,9 @@
 //! The lesson is narrower than "the argument was sloppy": it was an argument
 //! about the *code* checked against a fixture that could not have contradicted
 //! it, written into a doc comment where nothing re-ran it.
+
+#[path = "common/materialize.rs"]
+mod coupled_fixture;
 
 use remu64::memory::{
     CowMemory, MemoryRegion, MemoryRegionMut, MemoryRegionRef, MemoryTrait, OwnedMemory, Permission,
@@ -121,6 +122,14 @@ impl ShortBase {
 }
 
 impl MemoryTrait for ShortBase {
+    fn materialize_run(
+        &self,
+        address: u64,
+        data: &mut [u8],
+    ) -> remu64::Result<remu64::MaterializedRun> {
+        coupled_fixture::stable_fixture_run(self, &[&self.region], address, data)
+    }
+
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         self.region.contains(addr).then(|| self.region.as_ref())
     }
@@ -432,8 +441,7 @@ fn a_plain_write_off_the_end_of_a_short_region_reports_the_remaining_bytes() {
 
     assert_eq!(
         read_back(&memory, start, 8),
-        [0x3Bu8; 8],
-        "the bytes the short region could take must be there; the reported remainder counts \
-         from where the walk actually stopped"
+        [0u8; 8],
+        "a guest store that cannot finish must not commit its prefix"
     );
 }

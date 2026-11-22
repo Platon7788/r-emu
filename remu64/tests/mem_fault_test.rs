@@ -23,6 +23,9 @@
 //! consumer takes when it has already recorded why it cannot repair the fault
 //! and would rather hand its caller that record than an `Err`.
 
+#[path = "common/materialize.rs"]
+mod coupled_fixture;
+
 use remu64::hooks::HookManager;
 use remu64::{
     AccessKind, CowMemory, EmulatorError, Engine, EngineMode, FaultOutcome, OwnedMemory,
@@ -1590,6 +1593,14 @@ impl RaggedBase {
 }
 
 impl MemoryTrait for RaggedBase {
+    fn materialize_run(
+        &self,
+        address: u64,
+        data: &mut [u8],
+    ) -> remu64::Result<remu64::MaterializedRun> {
+        coupled_fixture::stable_fixture_run(self, &[&self.region], address, data)
+    }
+
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         if self.region.contains(addr) {
             Some(self.region.as_ref())
@@ -1848,6 +1859,19 @@ impl SplitPermBase {
 }
 
 impl MemoryTrait for SplitPermBase {
+    fn materialize_run(
+        &self,
+        address: u64,
+        data: &mut [u8],
+    ) -> remu64::Result<remu64::MaterializedRun> {
+        coupled_fixture::stable_fixture_run(
+            self,
+            &[&self.readable, &self.unreadable],
+            address,
+            data,
+        )
+    }
+
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         self.region_at(addr).map(|r| r.as_ref())
     }

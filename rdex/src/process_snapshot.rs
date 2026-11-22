@@ -26,10 +26,13 @@
 //! ([`DiskImageOutcome::SetAsideByLayout`], `PE0262`) and stands in for
 //! nothing.
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
 
 use minidump::{MinidumpMemoryInfoList, MinidumpThreadList, Module};
-use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
+use remu64::memory::{
+    MaterializedRun, MemoryRegionMut, MemoryRegionRef, MemoryTrait, PermissionSpan, Stretch,
+};
 use remu64::{AccessKind, EmulatorError, Permission};
 
 use crate::cancel::{Cancelled, Checkpoint, ReadOptions};
@@ -2773,6 +2776,27 @@ impl SnapshotMemory {
         &self.snapshot
     }
 
+    /// Rights for the file already selected by a resolver, independent of
+    /// storage chunks and of origin runs that can cross a section boundary.
+    fn selected_file_run(
+        &self,
+        index: usize,
+        addr: u64,
+    ) -> Option<(&PeImage, u32, u64, Permission)> {
+        let module = &self.snapshot.inner.modules[index];
+        let image = module.file.get()?.image.as_deref()?;
+        let rva = u32::try_from(addr.checked_sub(module.base)?).ok()?;
+        let end_rva = image
+            .sections()
+            .iter()
+            .flat_map(|section| [section.rva, section.end_rva()])
+            .filter(|&boundary| boundary > rva)
+            .map(u64::from)
+            .fold(image.image().len() as u64, u64::min);
+        let end = module.base.saturating_add(end_rva);
+        (end > addr).then(|| (image, rva, end, section_permissions(image, rva)))
+    }
+
     /// The region at `addr` the set accepts, cut at its span's end.
     fn region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         if addr >= self.below {
@@ -2919,6 +2943,164 @@ impl MemoryTrait for SnapshotMemory {
         None
     }
 
+    /// Prove a run without making the snapshot's lazy disk-image search.
+    fn permission_span(&self, addr: u64) -> PermissionSpan {
+        if addr == u64::MAX {
+            return PermissionSpan::Unknown;
+        }
+        if addr >= self.below {
+            return PermissionSpan::Unmapped { end: u64::MAX };
+        }
+        let resolved = self.snapshot.resolve(addr, Search::No);
+        let span = resolved.span;
+        let limit = span.end.min(self.below);
+        if limit <= addr || matches!(span.origin, Origin::FileNotSearchedYet) {
+            // A later ordinary lookup may search and find a backing file.
+            return PermissionSpan::Unknown;
+        }
+        if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) {
+            return PermissionSpan::Unmapped { end: limit };
+        }
+
+        let inner = &self.snapshot.inner;
+        match resolved.source {
+            Source::Captured | Source::Restored { .. } => {
+                match inner.captured_memory.permission_span(addr) {
+                    PermissionSpan::Mapped { end, permissions } if end > addr => {
+                        PermissionSpan::Mapped {
+                            end: end.min(limit),
+                            permissions,
+                        }
+                    }
+                    // A window failure may have become sticky since `resolve`
+                    // chose the capture. A new lookup might find file bytes.
+                    _ => PermissionSpan::Unknown,
+                }
+            }
+            Source::File(index) => self.selected_file_run(index, addr).map_or(
+                PermissionSpan::Unknown,
+                |(_, _, end, permissions)| PermissionSpan::Mapped {
+                    end: end.min(limit),
+                    permissions,
+                },
+            ),
+        }
+    }
+
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> remu64::Result<MaterializedRun> {
+        if dst.is_empty() || addr == u64::MAX {
+            return Ok(MaterializedRun::Unsupported);
+        }
+        let cap = dst.len();
+        let len_to = |end: u64| {
+            NonZeroUsize::new(
+                cap.min(usize::try_from(end.saturating_sub(addr)).unwrap_or(usize::MAX)),
+            )
+        };
+        if addr >= self.below {
+            let len = len_to(u64::MAX).expect("nonempty representable run");
+            return Ok(MaterializedRun::Unmapped { len });
+        }
+
+        // Select origin and provider once. Ordinary read resolves again on
+        // every call and may choose file bytes after a shared window failed.
+        let resolved = self.snapshot.resolve(addr, Search::Yes);
+        let span = resolved.span;
+        let limit = span.end.min(self.below);
+        let changed = |provider: &str| {
+            EmulatorError::InternalError(format!(
+                "could not materialize snapshot's selected {provider} source at {addr:#x}"
+            ))
+        };
+        let Some(wanted) = len_to(limit) else {
+            return Err(changed("origin"));
+        };
+        if matches!(span.origin, Origin::FileNotSearchedYet) {
+            return Err(changed("disk-image"));
+        }
+        if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) {
+            return Ok(MaterializedRun::Unmapped { len: wanted });
+        }
+        let read_rights = |permissions: Permission| {
+            if permissions.contains(Permission::READ) {
+                Ok(())
+            } else {
+                Err(EmulatorError::PermissionDenied {
+                    address: addr,
+                    size: cap,
+                    kind: AccessKind::Read,
+                })
+            }
+        };
+        let inner = &self.snapshot.inner;
+        match resolved.source {
+            Source::Captured => {
+                // The backing returns bytes and rights from one original piece
+                // or dump region. A sticky loss here is not a guest hole: the
+                // same logical address may now have an accepted file fallback.
+                match inner
+                    .captured_memory
+                    .materialize_run(addr, &mut dst[..wanted.get()])
+                {
+                    Ok(MaterializedRun::Mapped { len, permissions })
+                        if len <= wanted && permissions.contains(Permission::READ) =>
+                    {
+                        Ok(MaterializedRun::Mapped { len, permissions })
+                    }
+                    Ok(_) | Err(EmulatorError::UnmappedMemory { .. }) => Err(changed("captured")),
+                    Err(error) => Err(error),
+                }
+            }
+            Source::Restored { module, restore } => {
+                // Restoration bytes are immutable. A live captured run gives
+                // this selected restoration its rights, never its raw bytes.
+                let PermissionSpan::Mapped { end, permissions } =
+                    inner.captured_memory.permission_span(addr)
+                else {
+                    return Err(changed("restored"));
+                };
+                let module = &inner.modules[module];
+                let restore = &module.restores[restore];
+                let restore_start = module.base + u64::from(restore.rva);
+                let Some(bytes) = addr
+                    .checked_sub(restore_start)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|offset| restore.bytes.get(offset..))
+                else {
+                    return Err(changed("restored"));
+                };
+                let Some(len) = len_to(end.min(limit))
+                    .and_then(|len| NonZeroUsize::new(len.get().min(bytes.len())))
+                else {
+                    return Err(changed("restored"));
+                };
+                read_rights(permissions)?;
+                dst[..len.get()].copy_from_slice(&bytes[..len.get()]);
+                Ok(MaterializedRun::Mapped { len, permissions })
+            }
+            Source::File(index) => {
+                let (image, rva, end, permissions) = self
+                    .selected_file_run(index, addr)
+                    .ok_or_else(|| changed("file"))?;
+                let len = len_to(end.min(limit)).ok_or_else(|| changed("file"))?;
+                read_rights(permissions)?;
+                // Read the selected relocated image, not a fresh resolution
+                // and not zeros invented from an origin classification.
+                crate::byte_source::ByteSource::read_into(
+                    image,
+                    u64::from(rva),
+                    &mut dst[..len.get()],
+                )
+                .map_err(|error| {
+                    EmulatorError::InternalError(format!(
+                        "could not read snapshot's selected file at {addr:#x}: {error}"
+                    ))
+                })?;
+                Ok(MaterializedRun::Mapped { len, permissions })
+            }
+        }
+    }
+
     /// A captured byte's rights are its backing's (asked, not lent: fix
     /// round 2); a file byte's its section's.
     fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
@@ -2975,6 +3157,37 @@ const _: () = {
     assert_send_sync::<SnapshotMemory>();
 };
 
+#[test]
+fn a_permission_span_does_not_search_a_cold_module_file() {
+    let base = 0x30_0000;
+    let size = 0x2000;
+    let snapshot = ProcessSnapshot::from_parts(
+        SnapshotParts::new(ProcessArchitecture::X64, AddressWidth::Bits64)
+            .module(ModulePart::new(base, size, "cold.dll")),
+    )
+    .unwrap();
+    let view = snapshot.memory(OriginSet::IMAGE);
+    assert_eq!(
+        snapshot.origin_at_if_searched(base).origin,
+        Origin::FileNotSearchedYet
+    );
+    assert!(matches!(
+        view.permission_span(base),
+        PermissionSpan::Unknown
+    ));
+    assert_eq!(
+        snapshot.origin_at_if_searched(base).origin,
+        Origin::FileNotSearchedYet
+    );
+    assert!(
+        view.permissions(base).is_err(),
+        "ordinary lookup finds no usable file"
+    );
+    assert_eq!(snapshot.origin_at_if_searched(base).origin, Origin::NoFile);
+    assert!(matches!(view.permission_span(base),
+        PermissionSpan::Unmapped { end } if end == base + size));
+}
+
 /// The snapshot over pieces the safe backing reads (task ARCH-AUDIT-2a1 fix
 /// round 2): a backing that lends nothing, and one whose read failed.
 #[cfg(all(test, windows))]
@@ -3003,6 +3216,183 @@ mod windowed_tests {
         .unwrap()
     }
 
+    #[test]
+    fn coupled_snapshot_copy_refuses_a_capture_lost_after_selection() {
+        use crate::parsed_image::pe_fixture::{
+            Fixture, PREFERRED_BASE_64, SIZE_OF_HEADERS, Section, TEXT_RVA,
+        };
+        use remu64::CowMemory;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const PAGE: usize = 0x1000;
+        const CAPTURE_BYTE: u8 = 0xa5;
+        const FILE_BYTE: u8 = 0x6e;
+        const GUEST_BYTE: u8 = 0x3c;
+        const BASE: u64 = PREFERRED_BASE_64;
+        const TEXT: u64 = BASE + TEXT_RVA as u64;
+        const TARGET: u64 = TEXT + 0x20;
+        const NEIGHBOR: u64 = TARGET + 1;
+        const MISSING_WINDOW: u64 = TEXT + PAGE as u64;
+
+        // Reaching this hook means Snapshot selected its captured source: it
+        // calls here after resolution, immediately before reading that source.
+        struct FailAfterCaptureSelection {
+            capture: VmMemory,
+            switched: AtomicBool,
+        }
+        impl MemoryTrait for FailAfterCaptureSelection {
+            fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+                self.capture.find_region(addr)
+            }
+            fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
+                self.capture.find_region_mut(addr)
+            }
+            fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+                self.capture.permissions(addr)
+            }
+            fn stretch_at(&self, addr: u64) -> Stretch {
+                self.capture.stretch_at(addr)
+            }
+            fn permission_span(&self, addr: u64) -> PermissionSpan {
+                self.capture.permission_span(addr)
+            }
+            fn read(&self, addr: u64, dst: &mut [u8]) -> remu64::Result<()> {
+                self.capture.read(addr, dst)
+            }
+            fn materialize_run(
+                &self,
+                addr: u64,
+                dst: &mut [u8],
+            ) -> remu64::Result<MaterializedRun> {
+                if addr == TEXT && !self.switched.swap(true, Ordering::SeqCst) {
+                    assert!(matches!(self.capture.permission_span(addr),
+                        PermissionSpan::Mapped { end, permissions }
+                            if end >= MISSING_WINDOW
+                                && permissions.bits() == (Permission::READ | Permission::WRITE).bits()));
+                    assert!(matches!(self.capture.read_u8(MISSING_WINDOW),
+                        Err(EmulatorError::UnmappedMemory { address, .. }) if address == MISSING_WINDOW));
+                    assert!(!self.capture.is_mapped(TEXT));
+                }
+                self.capture.materialize_run(addr, dst)
+            }
+            fn map(&mut self, addr: u64, size: usize, perms: Permission) -> remu64::Result<()> {
+                self.capture.map(addr, size, perms)
+            }
+            fn unmap(&mut self, addr: u64, size: usize) -> remu64::Result<()> {
+                self.capture.unmap(addr, size)
+            }
+            fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> remu64::Result<()> {
+                self.capture.protect(addr, size, perms)
+            }
+        }
+
+        let (capture_path, dir) = file("cow-sticky-race.bin", 2 * PAGE);
+        let fallback_path = dir.join("fallback.dll");
+        let pe_bytes = Fixture::x64()
+            .host_loadable()
+            .section(Section::text(vec![FILE_BYTE; PAGE]))
+            .build();
+        let disk = PeImage::load(&pe_bytes).expect("the fixture's on-disk PE");
+        let size = u32::try_from(disk.size_of_image()).unwrap();
+        let timestamp = disk.time_date_stamp();
+        std::fs::write(&fallback_path, &pe_bytes).unwrap();
+        let mut captured_bytes = vec![CAPTURE_BYTE; 2 * PAGE];
+        let headers = SIZE_OF_HEADERS as usize;
+        captured_bytes[..headers].copy_from_slice(&pe_bytes[..headers]);
+        std::fs::write(&capture_path, captured_bytes).unwrap();
+
+        // Headers are in their own live piece. The text piece's first window
+        // really exists, the second one does not. The regular windowed read of
+        // the latter latches a real failure without truncating a live mapping.
+        let capture = PieceMemory::windowed_shape_for_tests(
+            vec![
+                Piece::new(BASE, PAGE as u64, &capture_path, 0, Permission::READ),
+                Piece::new(
+                    TEXT,
+                    2 * PAGE as u64,
+                    &capture_path,
+                    PAGE as u64,
+                    Permission::READ | Permission::WRITE,
+                ),
+            ],
+            &capture_path,
+            3 * PAGE as u64,
+            PAGE as u64,
+            2,
+        );
+        assert!(capture.find_region(TEXT).is_none());
+        let recorded = fallback_path.canonicalize().unwrap();
+        let module = ModulePart::new(BASE, u64::from(size), "fallback.dll")
+            .recorded_path(recorded.to_string_lossy().into_owned())
+            .identity(timestamp, Some(size), None);
+        let mut snapshot = ProcessSnapshot::from_parts(
+            SnapshotParts::new(ProcessArchitecture::X64, AddressWidth::Bits64)
+                .memory(capture)
+                .files(DiskImageOptions::new().nt_symbol_path(false))
+                .module(module),
+        )
+        .unwrap();
+        let hook = Arc::new(FailAfterCaptureSelection {
+            capture: Arc::clone(&snapshot.inner.captured_memory),
+            switched: AtomicBool::new(false),
+        });
+        Arc::get_mut(&mut snapshot.inner).unwrap().captured_memory = hook.clone();
+        snapshot.resolve_files(&ReadOptions::new()).unwrap();
+        let module = snapshot.module_at(BASE).unwrap();
+        assert!(
+            matches!(module.file_outcome_if_searched(), DiskImageOutcome::Found { path, .. }
+            if path == &recorded)
+        );
+        assert_eq!(
+            module.layout_checked(),
+            Some(LayoutCheck::AgainstCapturedHeaders)
+        );
+        let view = snapshot.memory(OriginSet::IMAGE_STATIC);
+        assert_eq!(snapshot.origin_at(TARGET).origin, Origin::Captured);
+        assert_eq!(view.read_u8(TARGET).unwrap(), CAPTURE_BYTE);
+        assert_eq!(
+            view.permissions(TARGET).unwrap().bits(),
+            (Permission::READ | Permission::WRITE).bits()
+        );
+
+        let mut cow = CowMemory::new(snapshot.vm_memory(OriginSet::IMAGE_STATIC));
+        let write = cow.write_u8(TARGET, GUEST_BYTE);
+        assert!(
+            hook.switched.load(Ordering::SeqCst),
+            "the selected provider was actually exercised"
+        );
+        assert!(
+            matches!(write, Err(EmulatorError::InternalError(ref why))
+            if why.contains("selected captured source")),
+            "not a guest-repairable fault or success: {write:?}"
+        );
+        assert!(
+            cow.overlay_regions().next().is_none(),
+            "a failed selected source must not publish bytes"
+        );
+        assert_eq!(snapshot.origin_at(TARGET).origin, Origin::FileInferred);
+        assert!(matches!(
+            snapshot.memory(OriginSet::CURRENT).read_u8(TARGET),
+            Err(EmulatorError::UnmappedMemory { .. })
+        ));
+        assert_eq!(view.read_u8(TARGET).unwrap(), FILE_BYTE);
+        let file_rights = (Permission::READ | Permission::EXEC).bits();
+        assert_eq!(view.permissions(TARGET).unwrap().bits(), file_rights);
+        assert_eq!(cow.read_u8(TARGET).unwrap(), FILE_BYTE);
+        assert_eq!(cow.read_u8(NEIGHBOR).unwrap(), FILE_BYTE);
+        assert_eq!(cow.permissions(TARGET).unwrap().bits(), file_rights);
+
+        // The next, fresh selection may copy the verified file coherently, but
+        // the guest store still cannot use the old capture's write permission.
+        assert!(matches!(cow.write_u8(TARGET, GUEST_BYTE),
+            Err(EmulatorError::PermissionDenied { address, .. }) if address == TARGET));
+        assert_eq!(cow.permissions(TARGET).unwrap().bits(), file_rights);
+        assert_eq!(cow.read_u8(TARGET).unwrap(), FILE_BYTE);
+        assert_eq!(cow.read_u8(NEIGHBOR).unwrap(), FILE_BYTE);
+        drop((cow, view, snapshot, hook));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A piece the windows read lends nothing, and the snapshot over it still
     /// reads it (`SnapshotMemory::read` asks the backing's `read`, not its
     /// `find_region`), with the piece's rights.
@@ -3011,7 +3401,16 @@ mod windowed_tests {
         let (path, dir) = file("lends-nothing.bin", 0x3000);
         let base = 0x30_0000u64;
         let memory = PieceMemory::windowed_shape_for_tests(
-            vec![Piece::new(base, 0x3000, &path, 0, Permission::READ)],
+            vec![
+                Piece::new(base, 0x17f0, &path, 0, Permission::READ),
+                Piece::new(
+                    base + 0x17f0,
+                    0x1810,
+                    &path,
+                    0x17f0,
+                    Permission::READ | Permission::EXEC,
+                ),
+            ],
             &path,
             0x3000,
             0x1000,
@@ -3020,17 +3419,113 @@ mod windowed_tests {
         assert!(memory.find_region(base).is_none(), "a windowed piece lent");
         let snapshot = snapshot_of(memory);
         let current = snapshot.memory(OriginSet::CURRENT);
+        assert!(
+            current.find_region(base).is_none(),
+            "windowed bytes are not lent"
+        );
+        assert!(matches!(current.permission_span(base + 0x8),
+            PermissionSpan::Mapped { end, permissions }
+                if end == base + 0x17f0 && permissions.bits() == Permission::READ.bits()));
+        assert!(matches!(current.permission_span(base + 0x17f0),
+            PermissionSpan::Mapped { end, permissions }
+                if end == base + 0x3000 && permissions.bits() == (Permission::READ | Permission::EXEC).bits()));
         let mut got = vec![0u8; 0x2ff0];
         current.read(base + 0x8, &mut got).unwrap();
         let want: Vec<u8> = (0x8..0x2ff8usize).map(|i| (i as u8) ^ 0x5A).collect();
         assert!(got == want, "the snapshot's bytes are not the file's");
         assert_eq!(
             current.permissions(base + 0x2fff).unwrap().bits(),
-            Permission::READ.bits()
+            (Permission::READ | Permission::EXEC).bits()
         );
         assert!(current.is_mapped(base));
         drop(current);
         drop(snapshot);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshot_permission_spans_respect_world_and_accepted_origin_boundaries() {
+        let (path, dir) = file("span-worlds.bin", 0x1000);
+        const WORLD_LIMIT: u64 = 1 << 32;
+        let base = WORLD_LIMIT - 0x40;
+        let rights = Permission::READ | Permission::WRITE;
+        let memory = PieceMemory::windowed_shape_for_tests(
+            vec![
+                Piece::new(base, 0x80, &path, 0, rights),
+                Piece::new(base + 0x80, 0x20, &path, 0x80, Permission::empty()),
+            ],
+            &path,
+            0x1000,
+            0x1000,
+            2,
+        );
+        let kind = ProducerEditKind::SizeOfImage;
+        let module = ModulePart::new(base, 0x20, "edit.dll")
+            .world(TebWidth::Bits32)
+            .edit(ProducerEdit::new(8, 8, kind))
+            .restore(8, PieceRef::bytes(vec![0xa1, 0xa2, 0xa3, 0xa4]), kind);
+        let snapshot = ProcessSnapshot::from_parts(
+            SnapshotParts::new(ProcessArchitecture::X86, AddressWidth::Bits64)
+                .worlds(ProcessWorlds::Wow64Both)
+                .memory(memory)
+                .module(module),
+        )
+        .unwrap();
+        let guest = snapshot.memory_in(TebWidth::Bits32, OriginSet::CURRENT);
+        let host = snapshot.memory_in(TebWidth::Bits64, OriginSet::CURRENT);
+        let image = snapshot.memory_in(TebWidth::Bits32, OriginSet::IMAGE);
+        let restored = base + 8;
+        let edit_tail = base + 12;
+        assert!(matches!(guest.permission_span(restored),
+            PermissionSpan::Unmapped { end } if end == edit_tail));
+        assert!(matches!(guest.permission_span(edit_tail),
+            PermissionSpan::Unmapped { end } if end == base + 16));
+        assert!(matches!(image.permission_span(restored),
+            PermissionSpan::Mapped { end, permissions } if end == edit_tail && permissions.bits() == rights.bits()));
+        assert!(matches!(image.permission_span(edit_tail),
+            PermissionSpan::Mapped { end, permissions } if end == base + 16 && permissions.bits() == rights.bits()));
+        assert!(matches!(
+            guest.read_u8(restored),
+            Err(EmulatorError::UnmappedMemory { .. })
+        ));
+        let mut material = [0xcc; 8];
+        assert!(
+            matches!(guest.materialize_run(restored, &mut material).unwrap(),
+            MaterializedRun::Unmapped { len } if len.get() == 4)
+        );
+        assert_eq!(material, [0xcc; 8]);
+        assert!(
+            matches!(image.materialize_run(restored, &mut material).unwrap(),
+            MaterializedRun::Mapped { len, permissions }
+                if len.get() == 4 && permissions.bits() == rights.bits())
+        );
+        assert_eq!(material, [0xa1, 0xa2, 0xa3, 0xa4, 0xcc, 0xcc, 0xcc, 0xcc]);
+        assert_eq!(image.read_u8(restored).unwrap(), 0xa1);
+        assert_eq!(image.read_u8(edit_tail).unwrap(), 0x0c ^ 0x5a);
+        assert!(matches!(guest.permission_span(WORLD_LIMIT - 1),
+            PermissionSpan::Mapped { end, permissions } if end == WORLD_LIMIT && permissions.bits() == rights.bits()));
+        assert!(matches!(
+            guest.permission_span(WORLD_LIMIT),
+            PermissionSpan::Unmapped { end: u64::MAX }
+        ));
+        assert!(matches!(
+            guest.permission_span(u64::MAX),
+            PermissionSpan::Unknown
+        ));
+        assert!(matches!(host.permission_span(WORLD_LIMIT),
+            PermissionSpan::Mapped { end, permissions } if end == base + 0x80 && permissions.bits() == rights.bits()));
+        assert!(matches!(
+            guest.read_u8(WORLD_LIMIT),
+            Err(EmulatorError::UnmappedMemory { .. })
+        ));
+        assert_eq!(host.read_u8(WORLD_LIMIT).unwrap(), 0x40 ^ 0x5a);
+        let denied = base + 0x80;
+        assert!(matches!(host.permission_span(denied),
+            PermissionSpan::Mapped { end, permissions } if end == base + 0xa0 && permissions.is_empty()));
+        assert!(host.is_mapped(denied));
+        assert!(matches!(host.read_u8(denied),
+            Err(EmulatorError::PermissionDenied { address, .. }) if address == denied));
+        drop((guest, host, image, snapshot));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3048,18 +3543,29 @@ mod windowed_tests {
             0x1_0000,
             4,
         );
-        let mut byte = [0u8; 1];
-        assert!(memory.read(base, &mut byte).is_err());
         let snapshot = snapshot_of(memory);
+        let current = snapshot.memory(OriginSet::CURRENT);
+        assert!(matches!(current.permission_span(base),
+            PermissionSpan::Mapped { end, permissions }
+                if end == base + 0x1000 && permissions.bits() == Permission::READ.bits()));
+        assert_eq!(
+            snapshot.origin_at_if_searched(base).origin,
+            Origin::Captured
+        );
+        let mut byte = [0u8; 1];
+        assert!(matches!(current.read(base, &mut byte),
+            Err(EmulatorError::UnmappedMemory { address, .. }) if address == base));
         let span = snapshot.origin_at(base);
         assert_ne!(
             span.origin,
             Origin::Captured,
             "{span:x?}: origin says Captured where every read fails"
         );
-        let current = snapshot.memory(OriginSet::CURRENT);
         assert!(current.read(base, &mut byte).is_err());
         assert!(matches!(current.stretch_at(base), Stretch::Absent { .. }));
+        assert!(matches!(current.permission_span(base),
+            PermissionSpan::Unmapped { end } if end == base + 0x1000));
+        assert!(!current.is_mapped(base));
         drop(current);
         drop(snapshot);
         let _ = std::fs::remove_dir_all(dir);

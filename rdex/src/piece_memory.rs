@@ -56,6 +56,7 @@
 mod window;
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -72,7 +73,9 @@ const WINDOW_PAGE: u64 = 4 << 10;
 /// retention of the per-miss buffers is the likely share, not measured).
 const WINDOW_COUNT: usize = 8192;
 
-use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
+use remu64::memory::{
+    MaterializedRun, MemoryRegionMut, MemoryRegionRef, MemoryTrait, PermissionSpan, Stretch,
+};
 use remu64::{AccessKind, EmulatorError, Permission};
 
 use crate::limits::MAX_SNAPSHOT_PIECES;
@@ -554,6 +557,76 @@ impl MemoryTrait for PieceMemory {
         Stretch::Absent {
             end: self.pieces.get(next).map_or(u64::MAX, |piece| piece.base),
         }
+    }
+
+    /// A piece has uniform recorded rights even if its bytes cannot be lent.
+    /// A failed window stays unmapped; proving this does not open or read it.
+    fn permission_span(&self, addr: u64) -> PermissionSpan {
+        let next = self.pieces.partition_point(|piece| piece.base <= addr);
+        if let Some(index) = next.checked_sub(1)
+            && addr < self.pieces[index].end()
+        {
+            let piece = &self.pieces[index];
+            let end = piece.end();
+            return if self.has_failed(index) {
+                PermissionSpan::Unmapped { end }
+            } else {
+                PermissionSpan::Mapped {
+                    end,
+                    permissions: piece.permissions,
+                }
+            };
+        }
+        let end = self.pieces.get(next).map_or(u64::MAX, |piece| piece.base);
+        if end > addr {
+            PermissionSpan::Unmapped { end }
+        } else {
+            PermissionSpan::Unknown
+        }
+    }
+
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> remu64::Result<MaterializedRun> {
+        let next = self.pieces.partition_point(|piece| piece.base <= addr);
+        let cap = dst.len();
+        let len_to = |end: u64| {
+            NonZeroUsize::new(
+                cap.min(usize::try_from(end.saturating_sub(addr)).unwrap_or(usize::MAX)),
+            )
+        };
+        if let Some(index) = next.checked_sub(1)
+            && addr < self.pieces[index].end()
+        {
+            let piece = &self.pieces[index];
+            let Some(len) = len_to(piece.end()) else {
+                return Ok(MaterializedRun::Unsupported);
+            };
+            if self.has_failed(index) {
+                return Ok(MaterializedRun::Unmapped { len });
+            }
+            if !piece.permissions.contains(Permission::READ) {
+                return Err(EmulatorError::PermissionDenied {
+                    address: addr,
+                    size: dst.len(),
+                    kind: AccessKind::Read,
+                });
+            }
+            // Pin the same index for both permissions and bytes. Failure of an
+            // already-selected window is a provider refusal, not a guest hole.
+            self.read_piece(index, addr - piece.base, &mut dst[..len.get()])
+                .map_err(|reason| {
+                    EmulatorError::InternalError(format!(
+                        "materializing selected snapshot piece at {addr:#x}: {reason}"
+                    ))
+                })?;
+            return Ok(MaterializedRun::Mapped {
+                len,
+                permissions: piece.permissions,
+            });
+        }
+        let end = self.pieces.get(next).map_or(u64::MAX, |piece| piece.base);
+        Ok(len_to(end).map_or(MaterializedRun::Unsupported, |len| {
+            MaterializedRun::Unmapped { len }
+        }))
     }
 
     fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
@@ -1101,6 +1174,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn windowed_piece_permission_spans_stop_at_subpage_edges() {
+        let (path, dir) = file("permission-spans.bin", 0x1000);
+        let base = 0x20_0040u64;
+        let memory = fallback(
+            vec![
+                Piece::new(base, 0x30, &path, 0x20, Permission::READ | Permission::EXEC),
+                Piece::new(base + 0x40, 0x10, &path, 0x80, Permission::empty()),
+            ],
+            &path,
+            0x1000,
+            window::Windows::new(0x1000, 2),
+        );
+        assert!(
+            memory.find_region(base).is_none(),
+            "windowed bytes are not lent"
+        );
+        assert!(matches!(memory.permission_span(base - 1),
+            PermissionSpan::Unmapped { end } if end == base));
+        assert!(matches!(memory.permission_span(base + 1),
+            PermissionSpan::Mapped { end, permissions }
+                if end == base + 0x30 && permissions.bits() == (Permission::READ | Permission::EXEC).bits()));
+        assert!(matches!(memory.permission_span(base + 0x30),
+            PermissionSpan::Unmapped { end } if end == base + 0x40));
+        let denied = base + 0x40;
+        assert!(matches!(memory.permission_span(denied),
+            PermissionSpan::Mapped { end, permissions } if end == base + 0x50 && permissions.is_empty()));
+        assert!(memory.is_mapped(denied));
+        let mut bytes = [0xcc; 0x40];
+        assert!(matches!(memory.materialize_run(base, &mut bytes).unwrap(),
+            MaterializedRun::Mapped { len, permissions }
+                if len.get() == 0x30 && permissions.bits() == (Permission::READ | Permission::EXEC).bits()));
+        assert_eq!(bytes[0], 0x20 ^ 0x5a);
+        assert_eq!(bytes[0x30..], [0xcc; 0x10]);
+        assert!(matches!(memory.materialize_run(denied, &mut bytes),
+            Err(EmulatorError::PermissionDenied { address, .. }) if address == denied));
+        assert_eq!(memory.read_u8(base).unwrap(), 0x20 ^ 0x5a);
+        assert!(matches!(memory.read_u8(denied),
+            Err(EmulatorError::PermissionDenied { address, .. }) if address == denied));
+        assert!(matches!(
+            memory.permission_span(u64::MAX),
+            PermissionSpan::Unknown
+        ));
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Review 2a1 A I7: a fallback piece whose read fails (here: the file
     /// ends before the piece does, as it would after a writer the volume did
     /// not hold off truncated it) is unreadable for good, and `stretch_at`
@@ -1115,12 +1235,28 @@ mod tests {
             0x1000,
             window::Windows::new(WINDOW_PAGE, WINDOW_COUNT),
         );
-        let mut byte = [0u8; 1];
-        assert!(memory.read(base, &mut byte).is_err());
+        assert!(matches!(memory.permission_span(base),
+            PermissionSpan::Mapped { end, permissions }
+                if end == base + 0x1000 && permissions.bits() == Permission::READ.bits()));
+        assert!(
+            memory.failed[0].get().is_none(),
+            "metadata must not read the short file"
+        );
+        let mut byte = [0xCC; 1];
+        assert!(matches!(memory.materialize_run(base, &mut byte),
+            Err(EmulatorError::InternalError(message)) if message.contains("file ends")));
+        assert_eq!(byte, [0xCC]);
+        assert!(matches!(memory.materialize_run(base, &mut byte).unwrap(),
+            MaterializedRun::Unmapped { len } if len.get() == 1));
+        assert!(matches!(memory.read(base, &mut byte),
+            Err(EmulatorError::UnmappedMemory { address, .. }) if address == base));
         assert_eq!(
             memory.stretch_at(base),
             Stretch::Absent { end: base + 0x1000 }
         );
+        assert!(matches!(memory.permission_span(base),
+            PermissionSpan::Unmapped { end } if end == base + 0x1000));
+        assert!(!memory.is_mapped(base));
         assert!(memory.permissions(base).is_err());
         assert!(memory.find_region(base + 0x10).is_none());
         let reason = memory.failed[0].get().cloned().unwrap();

@@ -92,6 +92,7 @@
 //! behave identically.
 
 use core::fmt;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -100,7 +101,7 @@ use object::LittleEndian as LE;
 use object::pe;
 use object::read::ReadRef;
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
-use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
+use remu64::memory::{MaterializedRun, MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
 use remu64::{AccessKind, EmulatorError, Permission};
 
 use crate::cancel::{self, Checkpoint, ReadOptions};
@@ -2793,6 +2794,28 @@ impl MemoryTrait for ImageMemory<'_> {
         }
     }
 
+    fn materialize_run(&self, addr: u64, dst: &mut [u8]) -> remu64::Result<MaterializedRun> {
+        let (end, mapped) = match self.stretch_at(addr) {
+            Stretch::Held { end } | Stretch::Zero { end } => (end, true),
+            Stretch::Absent { end } => (end, false),
+            _ => return Ok(MaterializedRun::Unsupported),
+        };
+        let max = usize::try_from(end.saturating_sub(addr)).unwrap_or(usize::MAX);
+        let Some(len) = NonZeroUsize::new(dst.len().min(max)) else {
+            return Ok(MaterializedRun::Unsupported);
+        };
+        if !mapped {
+            return Ok(MaterializedRun::Unmapped { len });
+        }
+        // The static image's only mapped permission is READ, independently
+        // of whether its selected region holds bytes or backed zero fill.
+        self.read(addr, &mut dst[..len.get()])?;
+        Ok(MaterializedRun::Mapped {
+            len,
+            permissions: Permission::READ,
+        })
+    }
+
     fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
         if self.contains(addr) && self.absent(addr - self.image.base()).is_ok() {
             Ok(Permission::READ)
@@ -4283,6 +4306,30 @@ fn checksum_matches_under(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_memory_materializes_real_bytes_and_backed_zero_fill() {
+        use crate::parsed_image::pe_fixture::{Fixture, Section, TEXT_RVA};
+
+        let file = Fixture::x64()
+            .section(Section::text(vec![0x5a; 0x200]))
+            .build();
+        let image = PeImage::load(&file).unwrap();
+        let view = image.as_memory();
+        let body = image.base() + u64::from(TEXT_RVA);
+        let mut bytes = [0xcc; 4];
+        for (at, expected) in [(body + 0x10, [0x5a; 4]), (body + 0x300, [0; 4])] {
+            assert!(matches!(view.materialize_run(at, &mut bytes).unwrap(),
+                MaterializedRun::Mapped { len, permissions }
+                    if len.get() == 4 && permissions.bits() == Permission::READ.bits()));
+            assert_eq!(bytes, expected);
+        }
+        assert!(
+            matches!(view.materialize_run(image.base() - 1, &mut bytes).unwrap(),
+            MaterializedRun::Unmapped { len } if len.get() == 1)
+        );
+        assert_eq!(bytes, [0; 4]);
+    }
 
     /// `IMAGE_SCN_MEM_EXECUTE` alone is `READ | EXEC`, and the reason is a fact
     /// about x86-64 paging rather than a convenience — see

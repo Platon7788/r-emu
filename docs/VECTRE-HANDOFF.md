@@ -3128,3 +3128,43 @@ or embedded in test code. Their contents, parsing, scope, and floors are unchang
 An absent/unread record names the file and fails under
 `RDEX_REQUIRE_DUMP_FOLDER_CORPUS=1`; otherwise the corpus follows its existing skip
 policy. The gate's local-record digest covers all three files.
+
+### CoW backing contract: coupled bytes and permissions
+
+`MemoryTrait::materialize_run(addr, dst)` is the copy-on-write backing door.
+It returns `MaterializedRun`: `Unsupported`, an `Unmapped` prefix, or a
+`Mapped` prefix with exact permissions. Prefix lengths are nonzero and must
+fit `dst`; a mapped success supplies readable bytes and their permissions
+from the **same selected source**. A hole is not a mapped `Permission::NONE`
+range, nor permission to fabricate zero bytes.
+
+`CowMemory` prepares a page privately before publishing its runs. A failed
+selected-provider read publishes none of that page. Ordinary guest writes
+still validate WRITE on the resulting overlay; `write_code` retains its
+explicit permission-bypassing loader/debugger contract. `permission_span`
+is a separate metadata hint, not a substitute for the provider's byte read.
+
+The bundled Owned, nested CoW, minidump, PE image, snapshot and remote-memory
+backings implement this door, as do the transparent Box/Rc/Arc adapters.
+Snapshot materialization pins one selected source. If captured data is lost
+after selection, it refuses that operation rather than combining file bytes
+with captured permissions. A new request can independently select the
+existing accepted file fallback. This does not pin a view forever or change
+the ordinary read/fallback policy. Restored bytes retain their documented
+captured-permission policy.
+
+**Custom backing migration.** The default method returns `Unsupported`.
+Adding the method is source-compatible, but a custom backing that formerly
+worked beneath CoW must opt in before an operation requiring a page copy
+can succeed. Ordinary reads remain available. Unsupported or malformed
+materialization is a diagnostic `EmulatorError::InternalError`, not a guest
+page fault to repair, and not budget exhaustion. Do not retry it as missing
+guest memory. A transparent wrapper can forward the capability only when
+that preserves its own read/refusal policy; a wrapper with extra read policy
+must enforce it in the coupled operation too. Do not implement this by
+separate permission/read queries over a changing source, or by bypassing a
+fallible reader with a borrowed slice.
+
+This contract is not a claim that all ISA, budget or Windows models are
+complete, that performance has been re-measured, or that an actual VectRE
+consumer smoke has passed. Those are separate readiness checkpoints.
