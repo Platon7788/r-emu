@@ -383,6 +383,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // If equal: ZF=1, destination = source
         // If not equal: ZF=0, AL/AX/EAX/RAX = destination
 
+        // Cache the read's linear address: the accumulator may alias its base.
+        let memory_addr = if inst.op_kind(0) == OpKind::Memory {
+            Some(self.effective_address(inst, 0)?)
+        } else {
+            None
+        };
         let dest_value = self.read_operand(inst, 0)?;
         let src_value = self.read_operand(inst, 1)?;
         let size = self.get_operand_size_from_instruction(inst, 0)?;
@@ -414,6 +420,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let masked_acc = acc_value & mask;
         let masked_dest = dest_value & mask;
+
+        if let Some(addr) = memory_addr {
+            // Both outcomes perform a destination write cycle. Width and all
+            // inputs are validated/captured before this fallible write; only
+            // then publish instruction-owned registers and arithmetic flags.
+            let equal = masked_acc == masked_dest;
+            let value = if equal { src_value & mask } else { masked_dest };
+            self.write_memory_sized(addr, value, size)?;
+            if !equal {
+                self.engine.cpu.try_write_reg(acc_reg, masked_dest)?;
+            }
+            let result = masked_acc.wrapping_sub(masked_dest);
+            self.update_flags_arithmetic_sized(masked_acc, masked_dest, result, true, size);
+            return Ok(());
+        }
 
         if masked_acc == masked_dest {
             // Values are equal: set ZF=1, store source in destination
@@ -1138,25 +1159,26 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Read the 128-bit value from memory
         let memory_value = self.read_memory_128(addr)?;
 
-        if comparand == memory_value {
-            // Values are equal: set ZF=1, store RCX:RBX to memory
-            self.engine.cpu.rflags.insert(Flags::ZF);
-
+        let equal = comparand == memory_value;
+        let value = if equal {
             let rbx = self.engine.cpu.read_reg(Register::RBX);
             let rcx = self.engine.cpu.read_reg(Register::RCX);
-            let new_value = ((rcx as u128) << 64) | (rbx as u128);
-
-            self.write_memory_128(addr, new_value)?;
+            ((rcx as u128) << 64) | (rbx as u128)
         } else {
-            // Values are not equal: set ZF=0, load memory into RDX:RAX
-            self.engine.cpu.rflags.remove(Flags::ZF);
-
-            let low_64 = (memory_value & 0xFFFFFFFFFFFFFFFF) as u64;
-            let high_64 = (memory_value >> 64) as u64;
-
-            self.engine.cpu.write_reg(Register::RAX, low_64);
-            self.engine.cpu.write_reg(Register::RDX, high_64);
+            memory_value
+        };
+        // A mismatch still writes the unchanged destination. Retain the existing
+        // full-width guest write; publish registers/ZF only after it succeeds.
+        self.write_memory_128(addr, value)?;
+        if !equal {
+            self.engine
+                .cpu
+                .write_reg(Register::RAX, memory_value as u64);
+            self.engine
+                .cpu
+                .write_reg(Register::RDX, (memory_value >> 64) as u64);
         }
+        self.engine.cpu.rflags.set(Flags::ZF, equal);
 
         // CMPXCHG16B only affects the ZF flag, no other flags are modified
         Ok(())

@@ -207,17 +207,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let matches = dest_low == self.engine.cpu.read_reg(Register::EAX)
             && dest_high == self.engine.cpu.read_reg(Register::EDX);
 
-        if matches {
-            self.engine.cpu.rflags.insert(Flags::ZF);
+        let value = if matches {
             let new_low = self.engine.cpu.read_reg(Register::EBX);
             let new_high = self.engine.cpu.read_reg(Register::ECX);
-            self.write_memory_sized(addr, new_low, 4)?;
-            self.write_memory_sized(addr + 4, new_high, 4)?;
+            (new_high << 32) | new_low
         } else {
-            self.engine.cpu.rflags.remove(Flags::ZF);
+            (dest_high << 32) | dest_low
+        };
+        // One whole-operand write lets the backing preflight the full span:
+        // an upper-page fault must not leave the lower half committed.
+        // A mismatch performs its required same-value write through this path.
+        self.write_memory_64(addr, value)?;
+        if !matches {
             self.engine.cpu.write_reg(Register::EAX, dest_low);
             self.engine.cpu.write_reg(Register::EDX, dest_high);
         }
+        self.engine.cpu.rflags.set(Flags::ZF, matches);
         Ok(())
     }
 

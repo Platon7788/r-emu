@@ -69,10 +69,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         inst: &Instruction,
         mem: BtMemoryWriteback,
         value: u64,
+        carry: bool,
     ) -> Result<()> {
         match mem {
-            Some((addr, size)) => self.write_memory_sized(addr, value, size),
-            None => self.write_operand(inst, 0, value),
+            Some((addr, size)) => {
+                self.write_memory_sized(addr, value, size)?;
+                self.engine.cpu.rflags.set(Flags::CF, carry);
+                Ok(())
+            }
+            None => {
+                // Preserve the register-only path's existing publication order.
+                self.engine.cpu.rflags.set(Flags::CF, carry);
+                self.write_operand(inst, 0, value)
+            }
         }
     }
 
@@ -88,10 +97,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // BTS: Bit Test and Set - Test bit and set it to 1
         let (bit_base, bit_pos, mem) = self.bt_operand(inst)?;
         let bit_value = (bit_base >> bit_pos) & 1;
-        self.engine.cpu.rflags.set(Flags::CF, bit_value != 0);
 
         let new_value = bit_base | (1u64 << bit_pos);
-        self.bt_write_back(inst, mem, new_value)?;
+        self.bt_write_back(inst, mem, new_value, bit_value != 0)?;
 
         Ok(())
     }
@@ -100,10 +108,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // BTR: Bit Test and Reset - Test bit and set it to 0
         let (bit_base, bit_pos, mem) = self.bt_operand(inst)?;
         let bit_value = (bit_base >> bit_pos) & 1;
-        self.engine.cpu.rflags.set(Flags::CF, bit_value != 0);
 
         let new_value = bit_base & !(1u64 << bit_pos);
-        self.bt_write_back(inst, mem, new_value)?;
+        self.bt_write_back(inst, mem, new_value, bit_value != 0)?;
 
         Ok(())
     }
@@ -112,10 +119,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // BTC: Bit Test and Complement - Test bit and flip it
         let (bit_base, bit_pos, mem) = self.bt_operand(inst)?;
         let bit_value = (bit_base >> bit_pos) & 1;
-        self.engine.cpu.rflags.set(Flags::CF, bit_value != 0);
 
         let new_value = bit_base ^ (1u64 << bit_pos);
-        self.bt_write_back(inst, mem, new_value)?;
+        self.bt_write_back(inst, mem, new_value, bit_value != 0)?;
 
         Ok(())
     }
