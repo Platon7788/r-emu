@@ -174,13 +174,14 @@ fn a_budget_refusal_names_the_resource_the_limit_and_what_was_spent() {
 /// This is the whole of H2-0's "no behaviour change" claim, checked against the
 /// sources instead of asserted in a commit message. Task H2-E is what starts
 /// counting; until then the variant exists to be exported, and the only lines
-/// of engine or loader source allowed to mention it are the one that declares
-/// it and the one that prints it.
+/// of engine or loader source allowed to mention it are the declaration, the
+/// Display pattern, and the controller pattern that forwards an existing
+/// refusal with its typed source. None constructs a runtime refusal.
 ///
 /// Doc comments are skipped, because the variant is referred to by name all
 /// over `error.rs` and `budget.rs` prose and that is the point of the prose. A
-/// construction is code, so it survives the filter and shows up as a third
-/// line.
+/// construction is code, so it survives the filter and adds an unexpected
+/// entry. The forwarding arm is allowed only at its exact path and shape.
 ///
 /// The injection that turns this red: add
 /// `let _ = EmulatorError::BudgetExhausted { resource: BudgetResource::Calls,
@@ -224,31 +225,27 @@ fn no_engine_or_loader_source_constructs_a_budget_refusal_yet() {
         }
     }
 
-    let shapes: Vec<&str> = found
+    let shapes: Vec<(&str, &str)> = found
         .iter()
         .map(|line| {
-            line.split_once(": ")
-                .map_or(line.as_str(), |(_, rest)| rest)
+            let (location, shape) = line.split_once(": ").expect("a recorded source line");
+            let (path, _) = location.rsplit_once(':').expect("a source line number");
+            (path, shape)
         })
         .collect();
 
     assert_eq!(
         shapes,
         vec![
-            // The declaration.
-            "BudgetExhausted {",
-            // The `Display` arm, which is a pattern and not a construction.
-            "EmulatorError::BudgetExhausted {",
+            ("remu64/src/error.rs", "BudgetExhausted {"),
+            ("remu64/src/error.rs", "EmulatorError::BudgetExhausted {"),
+            (
+                "rdex/src/execution_controller.rs",
+                "e @ EmulatorError::BudgetExhausted { .. } => {",
+            ),
         ],
-        "H2-0 added the variant and nothing that builds one. Every code line under remu64/src and rdex/src that mentions it: {found:#?}"
+        "H2-0 added no runtime constructor; only declaration, Display and exact typed forwarding patterns are allowed: {found:#?}"
     );
-
-    for line in &found {
-        assert!(
-            line.starts_with("remu64/src/error.rs:"),
-            "and both of them are in the file that declares the enum: {line}"
-        );
-    }
 }
 
 /// Every `.rs` file under `root`, recursively, in no particular order.

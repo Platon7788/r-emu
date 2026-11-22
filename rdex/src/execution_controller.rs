@@ -353,6 +353,10 @@ impl ExecutionController {
                 kind,
                 address
             ),
+            e @ EmulatorError::BudgetExhausted { .. } => {
+                let message = format!("Emulation error: {e}");
+                anyhow::Error::new(e).context(message)
+            }
             e => anyhow::anyhow!("Emulation error: {}", e),
         }
     }
