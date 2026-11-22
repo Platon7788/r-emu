@@ -659,8 +659,10 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// against the host wall clock, so a run bounded only by `timeout` is not
     /// reproducible** — the number of instructions executed before it fires
     /// varies with host speed and load. For a deterministic bound use `count`
-    /// (a maximum instruction count; `0` means unlimited), which depends only on
-    /// the guest program. `until` stops when execution reaches that address
+    /// (`0` means unlimited). A decoded instruction that runs or is skipped,
+    /// or a decode failure the invalid hook handles, uses one slot. A repeated
+    /// string instruction still uses one slot. The count is checked before
+    /// fetching the next instruction. `until` stops at the given address
     /// (`0` means no address stop).
     pub fn emu_start(&mut self, begin: u64, until: u64, timeout: u64, count: usize) -> Result<()> {
         let mut no_hooks = NoHooks;
@@ -1147,8 +1149,10 @@ where
 {
     user_hooks: &'a mut H,
     until_address: u64,
-    instruction_count: u64,
+    instruction_count: usize,
     max_instructions: usize,
+    // An execute-time invalid instruction already used a slot in on_code.
+    counted_this_step: bool,
     start_time: std::time::Instant,
     timeout_duration: Option<std::time::Duration>,
     _phantom: std::marker::PhantomData<M>,
@@ -1172,7 +1176,15 @@ where
             return Ok(HookAction::Stop);
         }
 
-        // Call user pre_code hook
+        // Stop before the user's hooks, permission checks, or decoding for
+        // an instruction that the remaining count does not allow.
+        if self.max_instructions != 0 {
+            if self.instruction_count >= self.max_instructions {
+                return Ok(HookAction::Stop);
+            }
+            self.counted_this_step = false;
+        }
+
         self.user_hooks.on_pre_code(engine, address)
     }
 
@@ -1182,21 +1194,11 @@ where
         address: u64,
         size: usize,
     ) -> Result<HookAction> {
-        // Check instruction count limit
-        if self.max_instructions > 0 && self.instruction_count >= self.max_instructions as u64 {
-            return Ok(HookAction::Stop);
-        }
-
-        // Call user hooks
         let user_action = self.user_hooks.on_code(engine, address, size)?;
-
-        // Increment instruction count only if we're not skipping/stopping
-        match user_action {
-            HookAction::Continue => self.instruction_count += 1,
-            HookAction::Skip => self.instruction_count += 1,
-            HookAction::Stop => {}
+        if self.max_instructions != 0 && user_action != HookAction::Stop {
+            self.instruction_count += 1;
+            self.counted_this_step = true;
         }
-
         Ok(user_action)
     }
 
@@ -1308,7 +1310,14 @@ where
         address: u64,
         size: usize,
     ) -> Result<FaultOutcome> {
-        self.user_hooks.on_invalid(engine, address, size)
+        let outcome = self.user_hooks.on_invalid(engine, address, size)?;
+        if self.max_instructions != 0 && !self.counted_this_step && outcome == FaultOutcome::Handled
+        {
+            // Decode-time handling advances the run without going through
+            // on_code. Execute-time handling has already used its slot.
+            self.instruction_count += 1;
+        }
+        Ok(outcome)
     }
 }
 
@@ -1337,6 +1346,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             until_address: until,
             instruction_count: 0,
             max_instructions: count,
+            counted_this_step: false,
             start_time: std::time::Instant::now(),
             timeout_duration,
             _phantom: std::marker::PhantomData,
@@ -1420,6 +1430,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 return Err(EmulatorError::InvalidInstruction(rip));
             }
             HookAction::Continue => {}
+        }
+        // A pre-code hook may request a clean stop and rewrite RIP. Honor
+        // that before checking permissions at the old, snapshotted address.
+        if self.engine.stop_requested {
+            return Ok(false);
         }
 
         // Check that we can execute at this address, giving the fault hooks a
