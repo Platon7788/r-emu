@@ -1,9 +1,9 @@
 use super::mask_to_width;
-use crate::engine::ExecutionContext;
+use crate::engine::{EngineMode, ExecutionContext};
 use crate::error::Result;
 use crate::memory::MemoryTrait;
 use crate::{Flags, HookManager, Register};
-use iced_x86::{Instruction, OpKind};
+use iced_x86::{Instruction, OpKind, Register as IcedRegister};
 
 /// The three string families whose repetition is unconditional: they run
 /// exactly the count they were given, with no data-dependent exit.
@@ -77,6 +77,25 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// String pointer (SI/ESI/RSI or DI/EDI/RDI) for this address size.
     fn string_ptr(&self, inst: &Instruction, reg: Register) -> u64 {
         mask_to_width(self.engine.cpu.read_reg(reg), self.string_addr_width(inst))
+    }
+
+    /// FS/GS may override the source only. Keep the address-size-truncated
+    /// offset for RSI write-back and add the base only for the actual read.
+    fn read_string_source(&mut self, inst: &Instruction, offset: u64, size: usize) -> Result<u64> {
+        let address = match inst.segment_prefix() {
+            segment @ (IcedRegister::FS | IcedRegister::GS)
+                if self.engine.mode != EngineMode::Mode16 =>
+            {
+                let linear = offset.wrapping_add(self.get_segment_base(segment)?);
+                if self.engine.mode == EngineMode::Mode32 {
+                    mask_to_width(linear, 4)
+                } else {
+                    linear
+                }
+            }
+            _ => offset,
+        };
+        self.read_memory_sized(address, size)
     }
 
     fn string_set_ptr(&mut self, inst: &Instruction, reg: Register, value: u64) {
@@ -233,7 +252,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             StringOp::Movs => {
                 let rsi = self.string_ptr(inst, Register::RSI);
                 let rdi = self.string_ptr(inst, Register::RDI);
-                let value = self.read_memory_sized(rsi, size)?;
+                let value = self.read_string_source(inst, rsi, size)?;
                 self.write_memory_sized(rdi, value, size)?;
                 self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(step));
                 self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(step));
@@ -245,7 +264,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             StringOp::Lods => {
                 let rsi = self.string_ptr(inst, Register::RSI);
-                let value = self.read_memory_sized(rsi, size)?;
+                let value = self.read_string_source(inst, rsi, size)?;
                 self.string_load_accumulator(size, value);
                 self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(step));
             }
@@ -579,7 +598,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             while self.string_count(inst) > 0 {
                 let rsi = self.string_ptr(inst, Register::RSI);
                 let rdi = self.string_ptr(inst, Register::RDI);
-                let byte1 = self.read_memory_sized(rsi, 1)? as u8;
+                let byte1 = self.read_string_source(inst, rsi, 1)? as u8;
                 let byte2 = self.read_memory_sized(rdi, 1)? as u8;
 
                 // Compare bytes
@@ -609,7 +628,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             while self.string_count(inst) > 0 {
                 let rsi = self.string_ptr(inst, Register::RSI);
                 let rdi = self.string_ptr(inst, Register::RDI);
-                let byte1 = self.read_memory_sized(rsi, 1)? as u8;
+                let byte1 = self.read_string_source(inst, rsi, 1)? as u8;
                 let byte2 = self.read_memory_sized(rdi, 1)? as u8;
 
                 // Compare bytes
@@ -638,7 +657,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // Single CMPSB
             let rsi = self.string_ptr(inst, Register::RSI);
             let rdi = self.string_ptr(inst, Register::RDI);
-            let byte1 = self.read_memory_sized(rsi, 1)? as u8;
+            let byte1 = self.read_string_source(inst, rsi, 1)? as u8;
             let byte2 = self.read_memory_sized(rdi, 1)? as u8;
 
             // Compare bytes
@@ -942,7 +961,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare words
-                let word1 = self.read_memory_sized(rsi, 2)? as u16;
+                let word1 = self.read_string_source(inst, rsi, 2)? as u16;
                 let word2 = self.read_memory_sized(rdi, 2)? as u16;
 
                 // Update flags
@@ -976,7 +995,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare words
-                let word1 = self.read_memory_sized(rsi, 2)? as u16;
+                let word1 = self.read_string_source(inst, rsi, 2)? as u16;
                 let word2 = self.read_memory_sized(rdi, 2)? as u16;
 
                 // Update flags
@@ -1009,7 +1028,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let rdi = self.string_ptr(inst, Register::RDI);
 
             // Compare words
-            let word1 = self.read_memory_sized(rsi, 2)? as u16;
+            let word1 = self.read_string_source(inst, rsi, 2)? as u16;
             let word2 = self.read_memory_sized(rdi, 2)? as u16;
 
             // Update flags
@@ -1040,7 +1059,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare dwords
-                let dword1 = self.read_memory_sized(rsi, 4)? as u32;
+                let dword1 = self.read_string_source(inst, rsi, 4)? as u32;
                 let dword2 = self.read_memory_sized(rdi, 4)? as u32;
 
                 // Update flags
@@ -1074,7 +1093,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare dwords
-                let dword1 = self.read_memory_sized(rsi, 4)? as u32;
+                let dword1 = self.read_string_source(inst, rsi, 4)? as u32;
                 let dword2 = self.read_memory_sized(rdi, 4)? as u32;
 
                 // Update flags
@@ -1107,7 +1126,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let rdi = self.string_ptr(inst, Register::RDI);
 
             // Compare dwords
-            let dword1 = self.read_memory_sized(rsi, 4)? as u32;
+            let dword1 = self.read_string_source(inst, rsi, 4)? as u32;
             let dword2 = self.read_memory_sized(rdi, 4)? as u32;
 
             // Update flags
@@ -1138,7 +1157,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare qwords
-                let qword1 = self.read_memory_sized(rsi, 8)?;
+                let qword1 = self.read_string_source(inst, rsi, 8)?;
                 let qword2 = self.read_memory_sized(rdi, 8)?;
 
                 // Update flags
@@ -1172,7 +1191,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare qwords
-                let qword1 = self.read_memory_sized(rsi, 8)?;
+                let qword1 = self.read_string_source(inst, rsi, 8)?;
                 let qword2 = self.read_memory_sized(rdi, 8)?;
 
                 // Update flags
@@ -1205,7 +1224,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let rdi = self.string_ptr(inst, Register::RDI);
 
             // Compare qwords
-            let qword1 = self.read_memory_sized(rsi, 8)?;
+            let qword1 = self.read_string_source(inst, rsi, 8)?;
             let qword2 = self.read_memory_sized(rdi, 8)?;
 
             // Update flags

@@ -3470,15 +3470,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// sequence is a named case in `tests/address_size_override_test.rs`
     /// rather than a sentence in a comment.
     ///
-    /// Segment bases are NOT truncated: Windows FS on x86 points at
-    /// TEB in the full 32-bit linear address space; GS on x64 uses
-    /// the whole 64-bit range.
-    fn effective_address(&mut self, inst: &Instruction, _operand_idx: u32) -> Result<u64> {
+    /// This yields the offset used by LEA, before any segment base is added.
+    fn effective_offset(&self, inst: &Instruction) -> Result<u64> {
         let mut addr;
 
         if inst.memory_base() == IcedRegister::RIP {
-            // iced-x86 already resolves RIP-relative to a full linear
-            // address, no need to add RIP separately.
+            // iced-x86 has already added RIP to the displacement.
             addr = inst.memory_displacement64();
         } else {
             addr = inst.memory_displacement64();
@@ -3505,12 +3502,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             addr &= (1u64 << addr_bits) - 1;
         }
 
-        if inst.has_segment_prefix() {
-            let segment = inst.segment_prefix();
-            addr = addr.wrapping_add(self.get_segment_base(segment)?);
-        }
-
         Ok(addr)
+    }
+
+    /// Translate a normal memory operand to a linear address. The segment
+    /// base is added after truncating the offset to its address width.
+    fn effective_address(&self, inst: &Instruction, _operand_idx: u32) -> Result<u64> {
+        let offset = self.effective_offset(inst)?;
+        if inst.has_segment_prefix() {
+            Ok(offset.wrapping_add(self.get_segment_base(inst.segment_prefix())?))
+        } else {
+            Ok(offset)
+        }
     }
 
     /// The alignment this encoding requires of its own memory operand's

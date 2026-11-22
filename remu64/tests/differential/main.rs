@@ -5554,3 +5554,5 @@ fn mode32_stub_runs_an_instruction_that_only_exists_in_32bit_mode() {
         );
     }
 }
+
+mod segment_override_regression;

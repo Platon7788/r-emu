@@ -235,10 +235,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_lea(&mut self, inst: &Instruction) -> Result<()> {
-        // LEA (Load Effective Address) calculates the memory address but doesn't actually access memory
-        let address = self.calculate_memory_address(inst, 1)?;
-        self.write_operand(inst, 0, address)?;
-        Ok(())
+        if inst.op_kind(1) != OpKind::Memory {
+            return Err(EmulatorError::UnsupportedInstruction(
+                "Expected memory operand for LEA".to_string(),
+            ));
+        }
+        // LEA returns an offset, never a segmented linear address.
+        let offset = self.effective_offset(inst)?;
+        self.write_operand(inst, 0, offset)
     }
 
     pub(crate) fn execute_pop(&mut self, inst: &Instruction) -> Result<()> {
