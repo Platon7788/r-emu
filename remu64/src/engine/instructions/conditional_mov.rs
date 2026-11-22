@@ -7,9 +7,10 @@ use iced_x86::Instruction;
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     /// Shared body for every CMOVcc.
     ///
-    /// Intel SDM Vol. 2 "CMOVcc": in 64-bit mode a 32-bit operand size always
-    /// writes the destination register and therefore always zeroes bits 63:32
-    /// — *including* when the condition is false and no move takes place.
+    /// Intel SDM Vol. 2 "CMOVcc": the condition selects the result, not whether
+    /// to read the source. A fault on a memory source leaves the destination
+    /// untouched. After a successful read, a 32-bit destination in 64-bit mode
+    /// zeroes bits 63:32 even when the condition is false.
     /// Skipping the write on a false condition leaves the old upper half in
     /// place, which is the wrong answer for the 32-bit form and easy to miss,
     /// because it only shows up when the register held something above 2^32
@@ -18,8 +19,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Writing the destination back to itself reproduces the architectural
     /// behaviour exactly, and is a no-op for the 16- and 64-bit forms.
     fn cmov(&mut self, inst: &Instruction, condition: bool) -> Result<()> {
+        let source = self.read_operand(inst, 1)?;
         let value = if condition {
-            self.read_operand(inst, 1)?
+            source
         } else {
             self.read_operand(inst, 0)?
         };

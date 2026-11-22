@@ -908,6 +908,110 @@ mod rep_state_at_a_fault {
         }
     }
 
+    /// A false CMOV condition suppresses the move, not the memory read. On
+    /// fault even the upper half of RAX survives; on success EAX writes back
+    /// and clears that half whether or not it took the source value.
+    #[test]
+    fn cmovcc_reads_its_memory_source_even_when_false() {
+        use crate::ZF;
+        use crate::state::{RAX_INDEX, RSI_INDEX, RSP_INDEX};
+        use iced_x86::code_asm::{dword_ptr, eax, rsi};
+
+        const ENTRY_RAX: u64 = 0xAABB_CCDD_1122_3344;
+        const SOURCE: u32 = 0x5566_7788;
+
+        let region = Guarded::new();
+        let mut page = seed_page();
+        page[..4].copy_from_slice(&SOURCE.to_le_bytes());
+        region.install(&page);
+
+        let bytes = crate::asm(|a| a.cmovne(eax, dword_ptr(rsi)));
+        let mut oracle = NativeOracle::new();
+        oracle.compile(&bytes, false).unwrap();
+        let stack = vec![0u8; STACK_HI - STACK_LO];
+
+        for (name, source, zf, expected) in [
+            ("false, unreadable source", region.end(), ZF, None),
+            (
+                "false, readable source",
+                region.mid(),
+                ZF,
+                Some(ENTRY_RAX & u64::from(u32::MAX)),
+            ),
+            (
+                "true, readable source",
+                region.mid(),
+                0,
+                Some(SOURCE.into()),
+            ),
+        ] {
+            let mut input = X86State::zeroed();
+            input.gpr[RAX_INDEX] = ENTRY_RAX;
+            input.gpr[RSI_INDEX] = source;
+            input.gpr[RSP_INDEX] = oracle.stack_pointer();
+            input.rflags = RFLAGS_BASE | zf;
+            let (host, _) = oracle.run(&input, &stack);
+
+            let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode64);
+            engine
+                .memory
+                .map(CODE, PAGE as usize, Permission::ALL)
+                .unwrap();
+            engine
+                .memory
+                .map(
+                    region.mid(),
+                    PAGE as usize,
+                    Permission::READ | Permission::WRITE,
+                )
+                .unwrap();
+            engine.memory.write(CODE, &bytes).unwrap();
+            engine.memory.write(region.mid(), &page).unwrap();
+            engine.reg_write(Register::RAX, ENTRY_RAX);
+            engine.reg_write(Register::RSI, source);
+            engine.reg_write(Register::RFLAGS, input.rflags);
+            let result = engine.emu_start(CODE, CODE + bytes.len() as u64, 0, 1);
+            let rax = engine.reg_read(Register::RAX);
+
+            if let Some(expected) = expected {
+                assert!(oracle.last_fault().is_none(), "{name}: host faulted");
+                assert_eq!(host.gpr[RAX_INDEX], expected, "{name}: host RAX");
+                result.unwrap_or_else(|error| panic!("{name}: remu64 faulted: {error}"));
+                assert_eq!(rax, host.gpr[RAX_INDEX], "{name}: remu64 RAX");
+            } else {
+                let fault = oracle
+                    .last_fault()
+                    .expect("the host skipped the source read");
+                assert_eq!(fault.code, 0xC000_0005);
+                assert_eq!(
+                    fault.access,
+                    Some(HostAccess {
+                        kind: 0,
+                        address: source
+                    })
+                );
+                assert_eq!(fault.rip, fault.address);
+                assert_eq!(
+                    u64::from(fault.eflags) & ZF,
+                    ZF,
+                    "{name}: CMOVNE must be false"
+                );
+                assert_eq!(fault.rax, ENTRY_RAX, "{name}: host fault must preserve RAX");
+                match result {
+                    Err(EmulatorError::UnmappedMemory {
+                        address,
+                        size: 4,
+                        kind: AccessKind::Read,
+                    }) => assert_eq!(address, source, "{name}: remu64 read address"),
+                    other => {
+                        panic!("{name}: expected a four-byte source read fault, got {other:?}")
+                    }
+                }
+                assert_eq!(rax, fault.rax, "{name}: remu64 RAX at fault");
+            }
+        }
+    }
+
     /// Which pointer the case aims at a guard page. `MovsSrc` and `Movs` are
     /// the same instruction: one faults on the load, the other on the store,
     /// and the pair is what says the two-pointer form leaves *both* pointers
