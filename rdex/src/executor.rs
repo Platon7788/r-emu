@@ -8,7 +8,9 @@
 //! Two entry points, because the two ABIs are not variations on each other.
 //! [`execute_function`](FunctionExecutor::execute_function) and its
 //! `_with_return` sibling build a Microsoft x64 frame via
-//! [`crate::fastcall`]; [`execute_win32_function`](FunctionExecutor::execute_win32_function)
+//! [`crate::fastcall`], except for their zero-argument, in-register x86
+//! compatibility path, which uses a 32-bit cdecl frame. Other x86 calls must
+//! name their ABI through [`execute_win32_function`](FunctionExecutor::execute_win32_function), which
 //! builds one of the four 32-bit frames via [`crate::win32_call`] and returns a
 //! [`Win32CallOutcome`], because at 32 bits *which register holds the answer*
 //! is a property of the callee's return type that the executor cannot know.
@@ -449,6 +451,11 @@ impl<'a> FunctionExecutor<'a> {
     /// Call `function_address` with `args`, for a callee that returns its value
     /// in a register.
     ///
+    /// At 32 bits this legacy entry accepts only an empty argument list and
+    /// builds the same frame as a zero-argument [`Abi::Cdecl32`] call. Arguments
+    /// (including `this`) require [`execute_win32_function`](Self::execute_win32_function)
+    /// with an explicit ABI rather than an inferred Win64 register assignment.
+    ///
     /// A callee returning an aggregate wider than a register needs
     /// [`execute_function_with_return`](Self::execute_function_with_return):
     /// Win64 gives such a call a hidden pointer argument, and calling it this
@@ -463,6 +470,11 @@ impl<'a> FunctionExecutor<'a> {
 
     /// Call `function_address` with `args`, stating how the callee returns.
     ///
+    /// The x86 compatibility path accepts only no arguments and
+    /// [`ReturnKind::InRegister`]. Hidden-pointer, register-pair and x87 returns
+    /// require [`execute_win32_function`](Self::execute_win32_function), whose
+    /// explicit ABI and [`Win32CallOutcome`] describe the 32-bit call boundary.
+    ///
     /// For [`ReturnKind::ViaHiddenPointer`] this allocates the return block in
     /// guest memory, passes its address as the hidden first argument, and
     /// leaves it addressable through
@@ -473,6 +485,27 @@ impl<'a> FunctionExecutor<'a> {
         args: Vec<ArgumentType>,
         return_kind: ReturnKind,
     ) -> Result<()> {
+        if self.vm_context.architecture() == ProcessArchitecture::X86 {
+            // No declared or hidden arguments: all four 32-bit conventions
+            // agree on this frame. Do not guess an ABI for anything else, and
+            // refuse before the Win64 marshaller can alter registers or memory.
+            if !args.is_empty() || return_kind != ReturnKind::InRegister {
+                bail!(
+                    "an x86 call with {} argument(s) and {return_kind:?} must use execute_win32_function with an explicit 32-bit Abi and Win32Argument values",
+                    args.len()
+                );
+            }
+            return self
+                .execute_win32_function_inner(
+                    function_address,
+                    Abi::Cdecl32,
+                    Vec::new(),
+                    return_kind,
+                    true,
+                )
+                .map(|_| ());
+        }
+
         // The sentinel's *width* is the guest's, not this file's: a 32-bit
         // callee's `ret` pops four bytes, so a 64-bit constant would arrive at
         // EIP as its own truncated low half and the run would never stop where
@@ -550,6 +583,20 @@ impl<'a> FunctionExecutor<'a> {
         args: Vec<Win32Argument>,
         return_kind: ReturnKind,
     ) -> Result<Win32CallOutcome> {
+        self.execute_win32_function_inner(function_address, abi, args, return_kind, false)
+    }
+
+    // Share the complete 32-bit call path, including metadata and ESP checks.
+    // Only the legacy entry prints a per-call trace summary; the explicit
+    // public entry has never printed one.
+    fn execute_win32_function_inner(
+        &mut self,
+        function_address: u64,
+        abi: Abi,
+        args: Vec<Win32Argument>,
+        return_kind: ReturnKind,
+        trace_summary: bool,
+    ) -> Result<Win32CallOutcome> {
         if self.vm_context.architecture() != ProcessArchitecture::X86 {
             return Err(anyhow!(
                 "execute_win32_function is the 32-bit path, but this executor's guest is {:?}: a \
@@ -601,6 +648,12 @@ impl<'a> FunctionExecutor<'a> {
             marshalled,
         };
         outcome.check_stack_discipline(abi)?;
+        if trace_summary && hooks.tracer.is_enabled() {
+            println!(
+                "\n[TRACE] Executed {} instructions",
+                hooks.instruction_count
+            );
+        }
         Ok(outcome)
     }
 
