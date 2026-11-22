@@ -146,9 +146,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
         let new_sp = mask_to_width(sp.wrapping_sub(stack_size as u64), sp_width);
-        self.write_stack_reg(Register::RSP, new_sp, sp_width);
-
         self.write_memory_sized(new_sp, value, stack_size)?;
+        self.write_stack_reg(Register::RSP, new_sp, sp_width);
         Ok(())
     }
 
@@ -252,13 +251,25 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
         let value = self.read_memory_sized(sp, stack_size)?;
 
-        // SP moves before the destination is written, so `pop [esp+8]`
-        // addresses off the post-increment ESP and `pop esp` keeps the popped
-        // value rather than the incremented one.
         let new_sp = mask_to_width(sp.wrapping_add(stack_size as u64), sp_width);
-        self.write_stack_reg(Register::RSP, new_sp, sp_width);
-
-        self.write_operand(inst, 0, value)?;
+        if inst.op_kind(0) == OpKind::Memory {
+            // A 16-bit stack update retains the upper backing-register bits;
+            // a 32-bit update zero-extends, exactly as write_stack_reg does.
+            let post_rsp = if sp_width == 2 {
+                (self.engine.cpu.read_reg(Register::RSP) & !0xFFFF) | new_sp
+            } else {
+                new_sp
+            };
+            let addr = self.pop_memory_address(inst, post_rsp)?;
+            let size = self.get_operand_size_from_instruction(inst, 0)?;
+            self.write_memory_sized(addr, value, size)?;
+            self.write_stack_reg(Register::RSP, new_sp, sp_width);
+        } else {
+            // Preserve register ordering: POP SP keeps the popped value, not
+            // the increment, including partial-register merge semantics.
+            self.write_stack_reg(Register::RSP, new_sp, sp_width);
+            self.write_operand(inst, 0, value)?;
+        }
         Ok(())
     }
 

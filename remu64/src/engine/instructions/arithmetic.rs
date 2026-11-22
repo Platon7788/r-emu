@@ -9,12 +9,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.read_operand(inst, 0)?;
         let src_value = self.read_operand(inst, 1)?;
         let result = dst_value.wrapping_sub(src_value);
+        let size = self.arithmetic_flag_size(inst)?;
 
-        // Update flags
-        self.update_flags_arithmetic_iced(dst_value, src_value, result, true, inst)?;
-
-        // Write result back to destination
+        // A refused store (including its repair callback) still sees entry flags.
         self.write_operand(inst, 0, result)?;
+        self.update_flags_arithmetic_sized(dst_value, src_value, result, true, size);
         Ok(())
     }
 
@@ -22,40 +21,39 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.read_operand(inst, 0)?;
         let src_value = self.read_operand(inst, 1)?;
         let result = dst_value.wrapping_add(src_value);
+        let size = self.arithmetic_flag_size(inst)?;
 
-        // Update flags
-        self.update_flags_arithmetic_iced(dst_value, src_value, result, false, inst)?;
-
-        // Write result back to destination
+        // A refused store (including its repair callback) still sees entry flags.
         self.write_operand(inst, 0, result)?;
+        self.update_flags_arithmetic_sized(dst_value, src_value, result, false, size);
         Ok(())
     }
 
     pub(crate) fn execute_inc(&mut self, inst: &Instruction) -> Result<()> {
         let dst_value = self.read_operand(inst, 0)?;
         let result = dst_value.wrapping_add(1);
+        let size = self.arithmetic_flag_size(inst)?;
 
-        // Update flags (INC doesn't affect CF - save and restore it)
-        let cf = self.engine.cpu.rflags.contains(Flags::CF);
-        self.update_flags_arithmetic_iced(dst_value, 1, result, false, inst)?;
-        self.engine.cpu.rflags.set(Flags::CF, cf);
-
-        // Write result back to destination
+        // A refused store (including its repair callback) still sees entry flags.
         self.write_operand(inst, 0, result)?;
+        // INC/DEC leave CF alone, including any change made by a write hook.
+        let cf = self.engine.cpu.rflags.contains(Flags::CF);
+        self.update_flags_arithmetic_sized(dst_value, 1, result, false, size);
+        self.engine.cpu.rflags.set(Flags::CF, cf);
         Ok(())
     }
 
     pub(crate) fn execute_dec(&mut self, inst: &Instruction) -> Result<()> {
         let dst_value = self.read_operand(inst, 0)?;
         let result = dst_value.wrapping_sub(1);
+        let size = self.arithmetic_flag_size(inst)?;
 
-        // Update flags (DEC doesn't affect CF - save and restore it)
-        let cf = self.engine.cpu.rflags.contains(Flags::CF);
-        self.update_flags_arithmetic_iced(dst_value, 1, result, true, inst)?;
-        self.engine.cpu.rflags.set(Flags::CF, cf);
-
-        // Write result back to destination
+        // A refused store (including its repair callback) still sees entry flags.
         self.write_operand(inst, 0, result)?;
+        // INC/DEC leave CF alone, including any change made by a write hook.
+        let cf = self.engine.cpu.rflags.contains(Flags::CF);
+        self.update_flags_arithmetic_sized(dst_value, 1, result, true, size);
+        self.engine.cpu.rflags.set(Flags::CF, cf);
         Ok(())
     }
 

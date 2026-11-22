@@ -3516,6 +3516,34 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
+    /// POP memory uses the incremented stack pointer to form its destination,
+    /// without publishing that pointer to hooks before the store succeeds.
+    fn pop_memory_address(&self, inst: &Instruction, post_rsp: u64) -> Result<u64> {
+        let mut offset = self.effective_offset(inst)?;
+        let base = match inst.memory_base() {
+            IcedRegister::SP => Some((Register::SP, post_rsp & 0xFFFF)),
+            IcedRegister::ESP => Some((Register::ESP, post_rsp & 0xFFFFFFFF)),
+            IcedRegister::RSP => Some((Register::RSP, post_rsp)),
+            _ => None,
+        };
+        if let Some((reg, post_base)) = base {
+            // SP cannot be an x86 index. Replace only its base contribution,
+            // then repeat address-width truncation before segment translation.
+            offset = offset
+                .wrapping_sub(self.engine.cpu.try_read_reg(reg)?)
+                .wrapping_add(post_base);
+            let addr_bits = address_size_bits(inst, self.engine.mode);
+            if addr_bits < 64 {
+                offset &= (1u64 << addr_bits) - 1;
+            }
+        }
+        if inst.has_segment_prefix() {
+            Ok(offset.wrapping_add(self.get_segment_base(inst.segment_prefix())?))
+        } else {
+            Ok(offset)
+        }
+    }
+
     /// The alignment this encoding requires of its own memory operand's
     /// address, or `None` where it permits any — **the type-2 / type-4 split,
     /// measured per encoding rather than read off a table.**
@@ -3737,6 +3765,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(addr)
     }
 
+    fn arithmetic_flag_size(&self, inst: &Instruction) -> Result<usize> {
+        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        match size {
+            1 | 2 | 4 | 8 => Ok(size),
+            _ => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported size: {}",
+                size
+            ))),
+        }
+    }
+
     fn update_flags_arithmetic_iced(
         &mut self,
         dst: u64,
@@ -3745,20 +3784,27 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         is_sub: bool,
         inst: &Instruction,
     ) -> Result<()> {
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let size = self.arithmetic_flag_size(inst)?;
+        self.update_flags_arithmetic_sized(dst, src, result, is_sub, size);
+        Ok(())
+    }
 
-        // Mask result based on operand size
+    // `size` was checked before the destination write. No fallible work remains
+    // when ADD/SUB/INC/DEC publish their arithmetic flags after that write.
+    fn update_flags_arithmetic_sized(
+        &mut self,
+        dst: u64,
+        src: u64,
+        result: u64,
+        is_sub: bool,
+        size: usize,
+    ) {
         let mask = match size {
             1 => 0xFF,
             2 => 0xFFFF,
             4 => 0xFFFFFFFF,
             8 => 0xFFFFFFFFFFFFFFFF,
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(format!(
-                    "Unsupported size: {}",
-                    size
-                )));
-            }
+            _ => unreachable!("validated arithmetic flag width"),
         };
 
         let masked_result = result & mask;
@@ -3837,8 +3883,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             self.engine.cpu.rflags.remove(Flags::PF);
         }
-
-        Ok(())
     }
 
     fn update_flags_logical_iced(&mut self, result: u64, inst: &Instruction) -> Result<()> {
