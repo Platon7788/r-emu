@@ -107,6 +107,23 @@ struct Block {
     committed: u64,
 }
 
+/// Placement without publishing ownership before fallible memory work.
+struct AllocationPlan {
+    address: u64,
+    committed: u64,
+    source: AllocationSource,
+}
+
+enum AllocationSource {
+    Free {
+        index: usize,
+        remainder: Option<(u64, u64)>,
+    },
+    Bump {
+        end: u64,
+    },
+}
+
 impl HeapAllocator {
     /// An allocator over `[base, base + size)`. Nothing is mapped until
     /// [`install`](Self::install).
@@ -228,30 +245,9 @@ impl HeapAllocator {
             return Ok(None);
         };
 
-        let (address, committed) = match self.take_free_block(want) {
-            Some(reused) => reused,
-            None => {
-                // Bump. `checked_add` rather than a bare `+` because `want`
-                // comes from the guest and a 2^64-ish request must fail, not
-                // wrap into a valid-looking address.
-                match self.brk.checked_add(want) {
-                    Some(end) if end <= self.base + self.size => {
-                        let address = self.brk;
-                        self.brk = end;
-                        (address, want)
-                    }
-                    _ => return Ok(None),
-                }
-            }
+        let Some(plan) = self.plan_allocation(want) else {
+            return Ok(None);
         };
-
-        self.live.insert(
-            address,
-            Block {
-                requested: bytes,
-                committed,
-            },
-        );
 
         if zero {
             // The whole committed block, not merely the requested prefix: the
@@ -260,15 +256,15 @@ impl HeapAllocator {
             // in them would make a `HEAP_ZERO_MEMORY` allocation's contents
             // depend on the allocator's rounding.
             if super::probe_work::is_active() {
-                super::crt::fill(engine, address, 0, committed)?;
+                super::crt::fill(engine, plan.address, 0, plan.committed)?;
             } else {
                 engine
                     .memory
-                    .write(address, &vec![0u8; committed as usize])?;
+                    .write(plan.address, &vec![0u8; plan.committed as usize])?;
             }
         }
 
-        Ok(Some(address))
+        Ok(Some(self.publish_allocation(plan, bytes)))
     }
 
     /// Resize the block at `address`, moving it if it has to grow past what it
@@ -319,7 +315,6 @@ impl HeapAllocator {
             // to be worth tracking, exactly as the splitter does on the way in.
             let remainder = block.committed - want;
             let committed = if remainder >= MIN_SPLIT_REMAINDER {
-                self.free.push((address + want, remainder));
                 want
             } else {
                 block.committed
@@ -339,6 +334,9 @@ impl HeapAllocator {
                     )?;
                 }
             }
+            if remainder >= MIN_SPLIT_REMAINDER {
+                self.free.push((address + want, remainder));
+            }
             self.live.insert(
                 address,
                 Block {
@@ -353,11 +351,14 @@ impl HeapAllocator {
             return Ok(None);
         }
 
-        // Allocate first, copy, and only then free: a failure at any point
-        // before the free leaves the guest exactly where it was.
-        let Some(moved) = self.allocate(engine, bytes, false)? else {
+        // Plan, copy, and zero before publishing the replacement or freeing
+        // the original. An error leaves allocation ownership unchanged. A
+        // completed copy can still have written unowned destination bytes
+        // before a later zeroing error; this is not a whole-memory rollback.
+        let Some(plan) = self.plan_allocation(want) else {
             return Ok(None);
         };
+        let moved = plan.address;
         let carried = block.requested.min(bytes);
         if carried > 0 {
             if super::probe_work::is_active() {
@@ -377,6 +378,7 @@ impl HeapAllocator {
                     .write(moved + carried, &vec![0u8; (bytes - carried) as usize])?;
             }
         }
+        self.publish_allocation(plan, bytes);
         self.free(address);
         Ok(Some(moved))
     }
@@ -397,25 +399,49 @@ impl HeapAllocator {
         }
     }
 
-    /// First-fit over the free list, splitting a block that is comfortably
-    /// larger than the request.
-    ///
-    /// Returns the address and the size actually committed to it, which is the
-    /// request when the block was split and the whole block when the remainder
-    /// was too small to be worth tracking. Recording the committed size rather
-    /// than the request is what stops the leftover bytes from leaking on the
-    /// next free.
-    fn take_free_block(&mut self, want: u64) -> Option<(u64, u64)> {
-        let index = self.free.iter().position(|&(_, size)| size >= want)?;
-        let (address, size) = self.free.swap_remove(index);
-
-        let remainder = size - want;
-        if remainder >= MIN_SPLIT_REMAINDER {
-            self.free.push((address + want, remainder));
-            Some((address, want))
+    /// First-fit placement, retaining the free list and break until success.
+    fn plan_allocation(&self, want: u64) -> Option<AllocationPlan> {
+        if let Some(index) = self.free.iter().position(|&(_, size)| size >= want) {
+            let (address, size) = self.free[index];
+            let remainder = size - want;
+            let split = remainder >= MIN_SPLIT_REMAINDER;
+            Some(AllocationPlan {
+                address,
+                committed: if split { want } else { size },
+                source: AllocationSource::Free {
+                    index,
+                    remainder: split.then_some((address + want, remainder)),
+                },
+            })
         } else {
-            Some((address, size))
+            let end = self.brk.checked_add(want)?;
+            (end <= self.base + self.size).then_some(AllocationPlan {
+                address: self.brk,
+                committed: want,
+                source: AllocationSource::Bump { end },
+            })
         }
+    }
+
+    /// Apply the unchanged plan only after its required memory work succeeds.
+    fn publish_allocation(&mut self, plan: AllocationPlan, requested: u64) -> u64 {
+        match plan.source {
+            AllocationSource::Free { index, remainder } => {
+                self.free.swap_remove(index);
+                if let Some(remainder) = remainder {
+                    self.free.push(remainder);
+                }
+            }
+            AllocationSource::Bump { end } => self.brk = end,
+        }
+        self.live.insert(
+            plan.address,
+            Block {
+                requested,
+                committed: plan.committed,
+            },
+        );
+        plan.address
     }
 }
 
@@ -779,3 +805,7 @@ mod tests {
         assert_eq!(heap.allocate(&mut engine, 16, false).unwrap(), None);
     }
 }
+
+#[cfg(all(test, feature = "oracle"))]
+#[path = "heap/work_scope_tests.rs"]
+mod work_scope_tests;
