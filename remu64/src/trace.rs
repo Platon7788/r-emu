@@ -830,14 +830,21 @@ impl<'a> Reader<'a> {
         for reg in &mut st_regs {
             *reg = self.f80(what)?;
         }
-        Ok(FpuState {
+        let fpu = FpuState {
             st_regs,
             top: self.u8(what)?,
             control_word: self.u16(what)?,
             status_word: self.u16(what)?,
             tag_word: self.u16(what)?,
             last_instruction_pointer: self.u64(what)?,
-        })
+        };
+        if fpu.top >= 8 {
+            return Err(invalid(format!(
+                "x87 TOP {} is outside 0..=7 while reading {what}",
+                fpu.top
+            )));
+        }
+        Ok(fpu)
     }
 
     fn cpu_state(&mut self) -> IoResult<CpuState> {
