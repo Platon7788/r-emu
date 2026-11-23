@@ -216,6 +216,18 @@ fn is_compile_time_size(size: &str) -> bool {
 /// calls.
 const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
+        "process_snapshot.rs",
+        "2 * PAGE",
+        1,
+        "coupled_snapshot_copy_refuses_a_capture_lost_after_selection's synthetic capture: PAGE is the local constant 0x1000, so exactly 8192 bytes, never a file-declared count",
+    ),
+    (
+        "winapi/heap/work_scope_tests.rs",
+        "size",
+        1,
+        "the oracle-only bytes readback helper: every caller supplies a literal, at most 4097 bytes, to inspect the fixed 64 KiB synthetic heap; not a hostile-input reader",
+    ),
+    (
         "cancel.rs",
         "capacity - values.len()",
         1,
@@ -993,9 +1005,9 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "winapi/heap.rs",
-        "committed as usize",
+        "plan.committed as usize",
         1,
-        "a block of the heap region placed at install (at most its size, mapped guest memory the engine holds)",
+        "the allocation plan's block: checked bump end within the installed heap, or a previously committed free block; the same region-sized legacy zero-fill formerly spelled committed",
     ),
     (
         "winapi/heap.rs",
