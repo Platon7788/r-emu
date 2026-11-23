@@ -248,9 +248,7 @@ fn bswap_refuses_a_16_bit_register_rather_than_inventing_an_answer() {
     );
 }
 
-// TODO fix
 #[test]
-#[ignore]
 fn test_direction_flag() {
     let mut emu = Engine::new(EngineMode::Mode64);
 
@@ -291,8 +289,13 @@ fn test_direction_flag() {
     emu.emu_start(0x2000, 0x2000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    // Check that string was copied backwards
+    // Backwards traversal copies D, C, B, A to descending addresses,
+    // preserving the original order when read from low to high addresses.
     let mut buf = [0u8; 4];
     emu.memory.read(0x1500, &mut buf).unwrap();
-    assert_eq!(&buf, b"DCBA");
+    assert_eq!(&buf, b"ABCD");
+    assert_eq!(emu.reg_read(Register::RSI), 0x0fff);
+    assert_eq!(emu.reg_read(Register::RDI), 0x14ff);
+    assert_eq!(emu.reg_read(Register::RCX), 0);
+    assert!(emu.flags_read().contains(remu64::Flags::DF));
 }
