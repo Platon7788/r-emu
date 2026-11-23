@@ -3728,7 +3728,10 @@ fn hand_written_census() -> &'static HandWritten {
 /// the budget vocabulary wave 6 task H2-0 added, raised with the commit that
 /// added the file rather than a commit or two later — which is the whole of
 /// what the paragraph above asks for.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 126;
+///
+/// **135, measured on 2026-11-23**: a source-bound re-run of all hand-written
+/// binaries; pin the observed population instead of allowing nine to disappear.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 135;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
@@ -3783,7 +3786,10 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 126;
 /// alone contributes were taken from the difference. Neither is a string
 /// encoding the oracle does not already cover, which is why
 /// `handwritten_unchecked` did not move for either.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1148;
+///
+/// **1,166, measured on 2026-11-23**: the same complete 135-binary census;
+/// pin the observed encodings instead of tolerating eighteen rows of silent loss.
+const HAND_WRITTEN_ROW_FLOOR: usize = 1166;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.
