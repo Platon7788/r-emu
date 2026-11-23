@@ -343,21 +343,25 @@ impl ExecutionController {
     /// kind and the address together, everything else its own `Display`.
     fn describe(error: EmulatorError) -> anyhow::Error {
         match crate::winapi::probe_assist::public_error(error) {
-            EmulatorError::UnmappedMemory {
+            e @ EmulatorError::UnmappedMemory {
                 address,
                 size,
                 kind,
-            } => anyhow::anyhow!(
-                "Attempted a {}-byte {} of an unmapped page at 0x{:x}",
-                size,
-                kind,
-                address
-            ),
+            } => {
+                let message = format!(
+                    "Attempted a {}-byte {} of an unmapped page at 0x{:x}",
+                    size, kind, address
+                );
+                anyhow::Error::new(e).context(message)
+            }
             e @ EmulatorError::BudgetExhausted { .. } => {
                 let message = format!("Emulation error: {e}");
                 anyhow::Error::new(e).context(message)
             }
-            e => anyhow::anyhow!("Emulation error: {}", e),
+            e => {
+                let message = format!("Emulation error: {e}");
+                anyhow::Error::new(e).context(message)
+            }
         }
     }
 
