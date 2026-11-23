@@ -2,6 +2,7 @@
 use super::probe_pop::{Catalog, Origin, Pop, Refused, Request};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use remu64::{Register, Result};
@@ -197,7 +198,7 @@ pub(crate) struct RunRecords {
     pub nested_unhandled: Option<super::exceptions::UnhandledException>,
     pub nested_error: Option<SourceErrorId>,
     pub unsupported_error: Option<SourceErrorId>,
-    next_error_id: u64,
+    pub unsupported_source: Option<Arc<remu64::EmulatorError>>,
     pub unsupported: Option<(Option<u64>, String, UnsupportedInstructionKind)>,
     pub handler_registration: Option<HandlerRegistration>,
     pub handler_role: Option<HandlerRole>,
@@ -211,19 +212,30 @@ pub(crate) struct RunRecords {
 }
 
 /// Identity carried in the existing engine HookError envelope. Matching
-/// parses this explicit field, never the error's Display text. A sequence
-/// belongs to one run's records, keeping repeated probe reports deterministic.
+/// parses this explicit field, never the error's Display text. Allocation is
+/// process-wide, so idle resets, other environments and restored snapshots
+/// cannot reissue a retained token. Public diagnostics strip this envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SourceErrorId(u64);
 
 const ERROR_ID_PREFIX: &str = "[rdex-source:";
+static LAST_ERROR_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Zero is the invalid sentinel. Exhaustion leaves the allocator at MAX and
+/// retains the ordinary unpromoted error, rather than wrapping or panicking.
+fn allocate_error_id(last: &AtomicU64) -> Option<SourceErrorId> {
+    last.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
+        .map(|id| SourceErrorId(id + 1))
+}
 
 pub(crate) fn source_error_id(error: &remu64::EmulatorError) -> Option<SourceErrorId> {
     let remu64::EmulatorError::HookError(raw) = error else {
         return None;
     };
     let (id, _) = raw.strip_prefix(ERROR_ID_PREFIX)?.split_once("] ")?;
-    Some(SourceErrorId(id.parse().ok()?))
+    let id = id.parse().ok()?;
+    (id != 0).then_some(SourceErrorId(id))
 }
 
 pub(crate) fn source_error_message(error: &remu64::EmulatorError) -> String {
@@ -255,25 +267,120 @@ pub(crate) fn public_error(error: remu64::EmulatorError) -> remu64::EmulatorErro
 
 impl SourceErrorId {
     pub(crate) fn wrap(self, message: impl fmt::Display) -> remu64::EmulatorError {
+        if self.0 == 0 {
+            return remu64::EmulatorError::HookError(message.to_string());
+        }
         remu64::EmulatorError::HookError(format!("{ERROR_ID_PREFIX}{}] {message}", self.0))
     }
 }
 
 impl RunRecords {
     pub(crate) fn reset_error_ids(&mut self) {
-        self.next_error_id = 0;
+        self.nested_error = None;
+        self.unsupported_error = None;
+        self.unsupported_source = None;
     }
     pub(crate) fn tag_error(
         &mut self,
         error: remu64::EmulatorError,
     ) -> (remu64::EmulatorError, SourceErrorId) {
-        self.next_error_id += 1;
-        let id = SourceErrorId(self.next_error_id);
+        let id = allocate_error_id(&LAST_ERROR_ID).unwrap_or(SourceErrorId(0));
         let message = match error {
             remu64::EmulatorError::HookError(raw) => raw,
             other => other.to_string(),
         };
         (id.wrap(message), id)
+    }
+
+    /// Only the owned controller's terminal Engine error may select a cause.
+    /// Diagnostic tuples and equal messages are not evidence of ownership.
+    pub(crate) fn terminal_source(&self, error: &remu64::EmulatorError) -> Option<anyhow::Error> {
+        let id = source_error_id(error)?;
+        match (
+            self.nested_error == Some(id),
+            self.unsupported_error == Some(id),
+        ) {
+            (true, false) => self.nested_unhandled.clone().map(anyhow::Error::new),
+            (false, true) => {
+                let source = self.unsupported_source.as_deref()?;
+                let instruction = unsupported_instruction(source)?;
+                if self.unsupported.as_ref() != Some(&instruction) {
+                    return None;
+                }
+                Some(anyhow::Error::new(copy_source_error(source)))
+            }
+            // Missing, stale or inconsistent records must not invent a cause.
+            _ => None,
+        }
+    }
+}
+
+/// Re-materialize a concrete owned source without a public Clone trait, an
+/// Arc-rooted anyhow error or a unique-ownership requirement. The exhaustive
+/// match and struct initializers make new variants/fields a compile-time task.
+fn copy_source_error(error: &remu64::EmulatorError) -> remu64::EmulatorError {
+    use remu64::EmulatorError as E;
+    match error {
+        E::UnmappedMemory {
+            address,
+            size,
+            kind,
+        } => E::UnmappedMemory {
+            address: *address,
+            size: *size,
+            kind: *kind,
+        },
+        E::PermissionDenied {
+            address,
+            size,
+            kind,
+        } => E::PermissionDenied {
+            address: *address,
+            size: *size,
+            kind: *kind,
+        },
+        E::InvalidInstruction(address) => E::InvalidInstruction(*address),
+        E::UnsupportedInstruction(text) => E::UnsupportedInstruction(text.clone()),
+        E::FaultsInUserMode(text) => E::FaultsInUserMode(text.clone()),
+        E::InvalidRegister(text) => E::InvalidRegister(text.clone()),
+        E::EmulationStopped => E::EmulationStopped,
+        E::HookError(text) => E::HookError(text.clone()),
+        E::InvalidArgument(text) => E::InvalidArgument(text.clone()),
+        E::DivisionByZero => E::DivisionByZero,
+        E::InvalidOperand => E::InvalidOperand,
+        E::UnsupportedOperandType => E::UnsupportedOperandType,
+        E::InvalidOpcode => E::InvalidOpcode,
+        E::UnalignedMemoryAccess(address) => E::UnalignedMemoryAccess(*address),
+        E::InternalError(text) => E::InternalError(text.clone()),
+        E::FarTransferChangesCodeWidth(detail) => {
+            E::FarTransferChangesCodeWidth(Box::new(remu64::FarTransferDetail {
+                address: detail.address,
+                instruction: detail.instruction.clone(),
+                from_selector: detail.from_selector,
+                to_selector: detail.to_selector,
+                target: detail.target,
+                from_width: detail.from_width,
+                to_width: detail.to_width,
+            }))
+        }
+        E::FarReturnToOuterPrivilege(detail) => {
+            E::FarReturnToOuterPrivilege(Box::new(remu64::FarReturnDetail {
+                address: detail.address,
+                instruction: detail.instruction.clone(),
+                from_selector: detail.from_selector,
+                to_selector: detail.to_selector,
+                target: detail.target,
+            }))
+        }
+        E::BudgetExhausted {
+            resource,
+            limit,
+            spent,
+        } => E::BudgetExhausted {
+            resource: *resource,
+            limit: *limit,
+            spent: *spent,
+        },
     }
 }
 
@@ -723,3 +830,270 @@ pub(crate) const RETURNS_EDX_EAX: &[&str] = &[
     "_ALLSHR",
     "_AULLSHR",
 ];
+
+#[cfg(test)]
+mod nested_typed_source_identity_tests {
+    use super::{RunRecords, source_error_id};
+    use remu64::EmulatorError;
+
+    #[test]
+    fn an_idle_reset_does_not_reissue_a_previous_error_identity() {
+        let mut records = RunRecords::default();
+        let (old_error, old_id) =
+            records.tag_error(EmulatorError::HookError("same message".into()));
+        assert_eq!(source_error_id(&old_error), Some(old_id));
+        records.reset_error_ids();
+        let (new_error, new_id) =
+            records.tag_error(EmulatorError::HookError("same message".into()));
+        assert_eq!(source_error_id(&new_error), Some(new_id));
+        assert_ne!(
+            old_id, new_id,
+            "a new run must not alias a retained old token"
+        );
+    }
+
+    #[test]
+    fn separate_record_owners_do_not_issue_the_same_error_identity() {
+        let mut first = RunRecords::default();
+        let mut second = RunRecords::default();
+        let (_, first_id) = first.tag_error(EmulatorError::HookError("same message".into()));
+        let (_, second_id) = second.tag_error(EmulatorError::HookError("same message".into()));
+        assert_ne!(
+            first_id, second_id,
+            "separate environments must not alias tokens"
+        );
+    }
+
+    #[test]
+    fn a_cloned_record_snapshot_does_not_replay_a_future_error_identity() {
+        let mut original = RunRecords::default();
+        let _ = original.tag_error(EmulatorError::HookError("before snapshot".into()));
+        let mut restored = original.clone();
+        let (_, first_id) = original.tag_error(EmulatorError::HookError("after snapshot".into()));
+        let (_, replay_id) = restored.tag_error(EmulatorError::HookError("after snapshot".into()));
+        assert_ne!(
+            first_id, replay_id,
+            "snapshot clones must not rewind identity allocation"
+        );
+    }
+}
+
+#[cfg(test)]
+mod nested_typed_payload_tests {
+    use super::*;
+    use remu64::{
+        AccessKind, BudgetResource, EmulatorError as E, EngineMode, FarReturnDetail,
+        FarTransferDetail,
+    };
+
+    fn far_transfer(width: Option<EngineMode>) -> E {
+        E::FarTransferChangesCodeWidth(Box::new(FarTransferDetail {
+            address: 0x1234,
+            instruction: "Jmp_ptr1632".into(),
+            from_selector: 0x23,
+            to_selector: 0x33,
+            target: 0xdead_beef,
+            from_width: EngineMode::Mode32,
+            to_width: width,
+        }))
+    }
+
+    fn far_return() -> E {
+        E::FarReturnToOuterPrivilege(Box::new(FarReturnDetail {
+            address: 0x5678,
+            instruction: "Retfq_imm16".into(),
+            from_selector: 0x10,
+            to_selector: 0x33,
+            target: 0xfedc_ba98_7654_3210,
+        }))
+    }
+
+    fn unsupported(error: E) -> (RunRecords, E) {
+        let mut records = RunRecords {
+            unsupported: unsupported_instruction(&error),
+            unsupported_source: Some(Arc::new(error)),
+            ..RunRecords::default()
+        };
+        let (wrapped, id) = records.tag_error(E::HookError("legacy outer diagnostic".into()));
+        records.unsupported_error = Some(id);
+        (records, wrapped)
+    }
+
+    #[test]
+    fn a_checked_local_allocator_never_wraps_or_reissues_the_last_identity() {
+        let last = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(allocate_error_id(&last), Some(SourceErrorId(u64::MAX)));
+        assert_eq!(allocate_error_id(&last), None);
+        assert_eq!(allocate_error_id(&last), None);
+        assert_eq!(last.load(Ordering::Relaxed), u64::MAX);
+        let empty = AtomicU64::new(0);
+        assert_eq!(allocate_error_id(&empty), Some(SourceErrorId(1)));
+    }
+
+    #[test]
+    fn exhaustion_sentinel_is_untagged_unpromoted_and_keeps_the_message() {
+        let (mut records, _) = unsupported(E::UnsupportedInstruction("Emms".into()));
+        records.unsupported_error = Some(SourceErrorId(0));
+        let error = SourceErrorId(0).wrap("legacy diagnostic");
+        assert_eq!(error.to_string(), "Hook error: legacy diagnostic");
+        assert_eq!(source_error_id(&error), None);
+        assert!(records.terminal_source(&error).is_none());
+        assert_eq!(
+            public_error(error).to_string(),
+            "Hook error: legacy diagnostic"
+        );
+        assert_eq!(
+            source_error_id(&E::HookError("[rdex-source:0] forged".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn every_engine_variant_and_payload_is_copied_without_a_public_clone_trait() {
+        let errors = [
+            E::UnmappedMemory {
+                address: 17,
+                size: 29,
+                kind: AccessKind::Fetch,
+            },
+            E::PermissionDenied {
+                address: 31,
+                size: 43,
+                kind: AccessKind::Write,
+            },
+            E::InvalidInstruction(47),
+            E::UnsupportedInstruction("Emms".into()),
+            E::FaultsInUserMode("privileged".into()),
+            E::InvalidRegister("XMM0".into()),
+            E::EmulationStopped,
+            E::HookError("consumer".into()),
+            E::InvalidArgument("argument".into()),
+            E::DivisionByZero,
+            E::InvalidOperand,
+            E::UnsupportedOperandType,
+            E::InvalidOpcode,
+            E::UnalignedMemoryAccess(53),
+            E::InternalError("invariant".into()),
+            far_transfer(Some(EngineMode::Mode64)),
+            far_return(),
+            E::BudgetExhausted {
+                resource: BudgetResource::HostMemory,
+                limit: 59,
+                spent: 61,
+            },
+        ];
+        assert_eq!(errors.len(), 18);
+        for error in errors {
+            let copy = copy_source_error(&error);
+            assert_eq!(
+                std::mem::discriminant(&copy),
+                std::mem::discriminant(&error)
+            );
+            assert_eq!(format!("{copy:?}"), format!("{error:?}"));
+            assert_eq!(copy.to_string(), error.to_string());
+        }
+    }
+
+    #[test]
+    fn all_four_unsupported_families_survive_shared_snapshot_ownership() {
+        for error in [
+            E::UnsupportedInstruction("Emms".into()),
+            far_transfer(None),
+            far_transfer(Some(EngineMode::Mode64)),
+            far_return(),
+            E::UnsupportedOperandType,
+        ] {
+            let expected = format!("{error:?}");
+            let (original, wrapped) = unsupported(error);
+            let snapshot = original.clone();
+            assert_eq!(
+                Arc::strong_count(original.unsupported_source.as_ref().unwrap()),
+                2
+            );
+            for records in [&original, &snapshot] {
+                let source = records.terminal_source(&wrapped).unwrap();
+                let concrete = source
+                    .downcast_ref::<E>()
+                    .expect("concrete error, not Arc root");
+                assert_eq!(format!("{concrete:?}"), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn complete_nested_exception_is_materialized_as_the_existing_public_type() {
+        use super::super::exceptions::{ExceptionRecord, UnhandledException};
+        let original = UnhandledException {
+            record: ExceptionRecord {
+                code: 0xc0000005,
+                flags: 2,
+                address: 0x1234,
+                information: vec![0, 0x300000],
+                chained: 0x9876,
+            },
+            frames: vec![],
+            ending: "bounded walk".into(),
+            depth: 3,
+            engine_error: Some("read hole".into()),
+        };
+        let mut records = RunRecords::default();
+        let (wrapped, id) = records.tag_error(E::HookError("nested exception diagnostic".into()));
+        records.nested_unhandled = Some(original.clone());
+        records.nested_error = Some(id);
+        let snapshot = records.clone();
+        for r in [&records, &snapshot] {
+            let source = r.terminal_source(&wrapped).unwrap();
+            assert_eq!(source.downcast_ref::<UnhandledException>(), Some(&original));
+        }
+    }
+
+    #[test]
+    fn equal_text_unrelated_errors_and_other_owners_do_not_select_a_source() {
+        let (records, wrapped) = unsupported(E::UnsupportedInstruction("Emms".into()));
+        let mut other = RunRecords::default();
+        let (unrelated, _) = other.tag_error(E::HookError("legacy outer diagnostic".into()));
+        for error in [
+            E::HookError("legacy outer diagnostic".into()),
+            unrelated,
+            E::UnsupportedInstruction("Emms".into()),
+            E::BudgetExhausted {
+                resource: BudgetResource::WallTime,
+                limit: 1,
+                spent: 2,
+            },
+        ] {
+            assert!(records.terminal_source(&error).is_none());
+        }
+        assert!(other.terminal_source(&wrapped).is_none());
+    }
+
+    #[test]
+    fn idle_reset_discards_payload_and_does_not_promote_a_retained_token() {
+        let (mut records, old) = unsupported(E::UnsupportedInstruction("Emms".into()));
+        records.reset_error_ids();
+        assert!(records.unsupported_source.is_none());
+        assert!(records.terminal_source(&old).is_none());
+        let (_, new_id) = records.tag_error(E::HookError("legacy outer diagnostic".into()));
+        assert_ne!(Some(new_id), source_error_id(&old));
+    }
+
+    #[test]
+    fn absent_wrong_class_or_ambiguous_records_fail_closed() {
+        let (mut records, wrapped) = unsupported(E::UnsupportedInstruction("Emms".into()));
+        records.unsupported = None;
+        assert!(records.terminal_source(&wrapped).is_none());
+        records.unsupported = unsupported_instruction(&E::UnsupportedOperandType);
+        assert!(records.terminal_source(&wrapped).is_none());
+        records.unsupported = unsupported_instruction(&E::UnsupportedInstruction("Emms".into()));
+        records.nested_error = records.unsupported_error;
+        assert!(records.terminal_source(&wrapped).is_none());
+        records.nested_error = None;
+        records.unsupported_source = None;
+        assert!(records.terminal_source(&wrapped).is_none());
+        records.unsupported_source = Some(Arc::new(E::HookError("not unsupported".into())));
+        assert!(records.terminal_source(&wrapped).is_none());
+        records.unsupported_error = None;
+        records.nested_error = source_error_id(&wrapped);
+        assert!(records.terminal_source(&wrapped).is_none());
+    }
+}

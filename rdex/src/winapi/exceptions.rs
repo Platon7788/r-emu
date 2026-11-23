@@ -3090,6 +3090,7 @@ impl WindowsEnvironment {
                 let records = &mut self.state.run_records;
                 if let Some(instruction) = super::probe_assist::unsupported_instruction(&error) {
                     records.unsupported = Some(instruction);
+                    records.unsupported_source = Some(std::sync::Arc::new(error));
                     let (wrapped, id) = records.tag_error(EmulatorError::HookError(message));
                     records.unsupported_error = Some(id);
                     return Err(wrapped);

@@ -400,6 +400,10 @@ impl ExecutionController {
             return Self::execute_with_hooks(engine, start_address, end_address, hooks);
         };
         let result = environment.run_guest(engine, hooks, start_address, end_address, "the run");
+        let source = match &result {
+            Err(RunError::Engine(error)) => environment.state().run_records.terminal_source(error),
+            _ => None,
+        };
         hooks.environment = Some(environment);
         match result {
             Ok(_) => Ok(()),
@@ -407,7 +411,13 @@ impl ExecutionController {
                 Err(anyhow::Error::new(GuestCallFailed { no_model }))
             }
             Err(RunError::Unhandled(unhandled)) => Err(anyhow::Error::new(*unhandled)),
-            Err(RunError::Engine(error)) => Err(Self::describe(error)),
+            Err(RunError::Engine(error)) => {
+                let described = Self::describe(error);
+                Err(match source {
+                    Some(source) => source.context(described.to_string()),
+                    None => described,
+                })
+            }
         }
     }
 
