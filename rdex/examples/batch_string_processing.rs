@@ -1,6 +1,12 @@
-use anyhow::Result;
+//! Win64 consumer example for the dump-specific function address below.
+//! The example trusts neither the pointer nor the Num/Max fields returned by
+//! guest code. The per-string cap is example policy, not a VM memory budget.
+//!
+//! Offline synthetic PE smoke test (no external dump required):
+//! `cargo test -p rdex --no-default-features --example batch_string_processing`
+use anyhow::{Result, ensure};
 use rdex::{ArgumentType, DumpExec};
-use remu64::memory::MemoryTrait as _;
+use remu64::memory::MemoryTrait;
 use std::env;
 
 /// Example showing efficient batch processing of thousands of strings
@@ -56,29 +62,123 @@ fn process_single_string(
     let function_address = 0x7ff70fb37f20;
     executor.execute_function(function_address, args)?;
 
-    let mut fstring_data = [0u8; 16];
-    executor
-        .vm_context
-        .engine
-        .memory
-        .read(fstring_addr, &mut fstring_data)?;
+    read_guest_string(&executor.vm_context.engine.memory, fstring_addr)
+}
 
-    let data_ptr = u64::from_le_bytes(fstring_data[0..8].try_into().unwrap());
-    let length = i32::from_le_bytes(fstring_data[8..12].try_into().unwrap());
+// Win64 layout: Data (u64), Num and Max (signed i32 counts in UTF-16 units).
+// Decode exactly Num units as before; do not guess whether a NUL is a terminator.
+fn read_guest_string(memory: &impl MemoryTrait, descriptor: u64) -> Result<String> {
+    const MAX_UNITS: usize = 64 * 1024;
+    let mut header = [0; 16];
+    memory.read(descriptor, &mut header)?;
+    let ptr = u64::from_le_bytes(header[..8].try_into()?);
+    let num = i32::from_le_bytes(header[8..12].try_into()?);
+    let max = i32::from_le_bytes(header[12..].try_into()?);
+    ensure!(
+        num >= 0 && num <= max,
+        "invalid FString counts: Num={num}, Max={max}"
+    );
+    ensure!(ptr != 0 || max == 0, "null FString data with Max={max}");
+    let units = num as usize;
+    ensure!(
+        units <= MAX_UNITS,
+        "FString length {units} exceeds limit {MAX_UNITS}"
+    );
+    if units == 0 {
+        return Ok(String::new());
+    }
+    // The policy bound makes the multiplication and allocation independent of
+    // the guest's claimed capacity. Only read the initialized prefix.
+    let mut bytes = vec![0; units * 2];
+    memory.read(ptr, &mut bytes)?;
+    let units = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair));
+    Ok(char::decode_utf16(units).collect::<Result<String, _>>()?)
+}
+#[cfg(test)]
+#[path = "../tests/pe_fixture/mod.rs"]
+mod pe_fixture;
 
-    if data_ptr != 0 && length > 0 {
-        let mut wide_char_data = vec![0u8; length as usize * 2];
-        executor
-            .vm_context
-            .engine
-            .memory
-            .read(data_ptr, &mut wide_char_data)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pe_fixture::{Fixture, Section};
 
-        let (pairs, _) = wide_char_data.as_chunks::<2>();
-        let wide_chars: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+    // A Win64 leaf called via the same public FunctionExecutor as the dump path.
+    // Copy the two input i32s into Num/Max and return a fixed guest buffer in Data.
+    // No OS service or external dump is involved.
+    const BASE: u64 = 0x7ff7_0fb3_0000;
+    const TEXT: u32 = 0x7000;
+    const PAYLOAD: u64 = BASE + 0x7f80;
 
-        return Ok(String::from_utf16(&wide_chars)?);
+    fn pe(data_ptr: u64, units: &[u16]) -> rdex::PeProcess {
+        let mut text = vec![0; 0x1000];
+        let mut code = vec![0x48, 0xb8]; // mov rax, data_ptr
+        code.extend(data_ptr.to_le_bytes());
+        code.extend([
+            0x48, 0x89, 0x02, 0x48, 0x8b, 0x01, 0x48, 0x89, 0x42, 8, 0xc3,
+        ]);
+        text[0xf20..0xf20 + code.len()].copy_from_slice(&code);
+        for (out, value) in text[0xf80..].chunks_exact_mut(2).zip(units) {
+            out.copy_from_slice(&value.to_le_bytes());
+        }
+        let mut section = Section::text(text);
+        section.rva = TEXT;
+        let file = Fixture::x64()
+            .image_base(BASE)
+            .size_of_image(0x8000)
+            .section(section)
+            .build();
+        rdex::PeProcess::from_bytes("bounded-string.dll", &file).unwrap()
     }
 
-    Ok(String::new())
+    #[test]
+    fn a_win64_consumer_validates_the_descriptor_before_reading_the_payload() {
+        let process = pe(PAYLOAD, &[0x41, 0xd83d, 0xde42, 0x42]);
+        let mut executor = rdex::FunctionExecutor::new(&process).unwrap();
+        for input in [(-1, 4), (4, 3), (0, -1)] {
+            assert!(
+                process_single_string(&mut executor, input).is_err(),
+                "accepted {input:?}"
+            );
+            executor.reset_for_reuse().unwrap();
+        }
+        assert_eq!(
+            process_single_string(&mut executor, (4, 4)).unwrap(),
+            "A\u{1f642}B"
+        );
+    }
+
+    #[test]
+    fn null_is_empty_only_for_an_empty_unallocated_descriptor() {
+        let process = pe(0, &[]);
+        let mut executor = rdex::FunctionExecutor::new(&process).unwrap();
+        assert_eq!(process_single_string(&mut executor, (0, 0)).unwrap(), "");
+        executor.reset_for_reuse().unwrap();
+        assert!(process_single_string(&mut executor, (1, 1)).is_err());
+    }
+    #[test]
+    fn out_of_policy_length_is_refused_before_an_unmapped_read() {
+        let process = pe(1, &[]);
+        let mut executor = rdex::FunctionExecutor::new(&process).unwrap();
+        let err = process_single_string(&mut executor, (65_537, 65_537)).unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err:#}");
+    }
+    #[test]
+    fn a_bounded_descriptor_still_requires_mapped_valid_utf16() {
+        let process = pe(1, &[]);
+        let mut executor = rdex::FunctionExecutor::new(&process).unwrap();
+        assert!(
+            process_single_string(&mut executor, (1, 1))
+                .unwrap_err()
+                .downcast_ref::<remu64::EmulatorError>()
+                .is_some()
+        );
+        let process = pe(PAYLOAD, &[0xd800]);
+        let mut executor = rdex::FunctionExecutor::new(&process).unwrap();
+        assert!(process_single_string(&mut executor, (1, 1)).is_err());
+    }
 }
