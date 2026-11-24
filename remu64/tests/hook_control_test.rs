@@ -1024,32 +1024,19 @@ mod rep_checkpoint_regressions {
         }
     }
 
-    impl HookManager<OwnedMemory> for RcCheckpointHooks {
-        fn on_pre_code(
-            &mut self,
-            _: &mut Engine<OwnedMemory>,
-            address: u64,
-        ) -> remu64::Result<HookAction> {
+    impl<M: MemoryTrait> HookManager<M> for RcCheckpointHooks {
+        fn on_pre_code(&mut self, _: &mut Engine<M>, address: u64) -> remu64::Result<HookAction> {
             Ok(if address == self.until {
                 HookAction::Stop
             } else {
                 HookAction::Continue
             })
         }
-        fn on_code(
-            &mut self,
-            _: &mut Engine<OwnedMemory>,
-            _: u64,
-            _: usize,
-        ) -> remu64::Result<HookAction> {
+        fn on_code(&mut self, _: &mut Engine<M>, _: u64, _: usize) -> remu64::Result<HookAction> {
             self.codes += 1;
             Ok(HookAction::Continue)
         }
-        fn on_rep_iteration(
-            &mut self,
-            _: &Engine<OwnedMemory>,
-            address: u64,
-        ) -> remu64::Result<HookAction> {
+        fn on_rep_iteration(&mut self, _: &Engine<M>, address: u64) -> remu64::Result<HookAction> {
             assert_eq!(address, RC_CODE);
             self.checkpoints += 1;
             Ok(if self.checkpoints > self.stop_after {
@@ -1058,21 +1045,11 @@ mod rep_checkpoint_regressions {
                 HookAction::Continue
             })
         }
-        fn on_mem_read(
-            &mut self,
-            _: &mut Engine<OwnedMemory>,
-            _: u64,
-            _: usize,
-        ) -> remu64::Result<()> {
+        fn on_mem_read(&mut self, _: &mut Engine<M>, _: u64, _: usize) -> remu64::Result<()> {
             self.reads += 1;
             Ok(())
         }
-        fn on_mem_write(
-            &mut self,
-            _: &mut Engine<OwnedMemory>,
-            _: u64,
-            _: &[u8],
-        ) -> remu64::Result<()> {
+        fn on_mem_write(&mut self, _: &mut Engine<M>, _: u64, _: &[u8]) -> remu64::Result<()> {
             self.writes += 1;
             Ok(())
         }
@@ -1296,6 +1273,81 @@ mod rep_checkpoint_regressions {
         let mut bytes = [0; 8];
         e.memory.read(RC_DEST + 0xffc, &mut bytes).unwrap();
         assert_eq!(bytes, [0x2b; 8]);
+    }
+
+    #[test]
+    fn paused_rep_forks_resume_independently_across_a_page_fault() {
+        use remu64::{CowMemory, EmulatorError};
+        use std::sync::Arc;
+
+        const DST: u64 = RC_DEST + 0xffe;
+        const NEXT_PAGE: u64 = DST + 2;
+        const END: u64 = RC_CODE + 2;
+        let seed = rc_engine(&[0xf3, 0xa4], false);
+        let mut memory = seed.memory;
+        memory.write(RC_SOURCE, &[1, 2, 3, 4]).unwrap();
+        let snapshot = Arc::new(memory);
+        let mut first = Engine::new_memory(EngineMode::Mode64, CowMemory::new(snapshot.clone()));
+        first.reg_write(Register::RSI, RC_SOURCE);
+        first.reg_write(Register::RDI, DST);
+        first.reg_write(Register::RCX, 4);
+        let state = |e: &Engine<CowMemory<Arc<OwnedMemory>>>| {
+            [Register::RIP, Register::RCX, Register::RSI, Register::RDI].map(|reg| e.reg_read(reg))
+        };
+        let mut pause = rc_checkpoints(1, END);
+        first
+            .emu_start_with_hooks(RC_CODE, END, 0, 1, &mut pause)
+            .unwrap();
+        assert_eq!((pause.reads, pause.writes), (1, 1));
+        assert_eq!(state(&first), [RC_CODE, 3, RC_SOURCE + 1, DST + 1]);
+        let mut second = first.clone();
+
+        // Poison byte zero in both children: replaying the committed prefix
+        // after either the pause or the fault would now produce different bytes.
+        for (child, payload) in [(&mut first, [99, 2, 3, 4]), (&mut second, [88, 5, 6, 7])] {
+            child.memory.write(RC_SOURCE, &payload).unwrap();
+            let ip = child.reg_read(Register::RIP);
+            assert!(matches!(
+                child.emu_start(ip, END, 0, 1),
+                Err(EmulatorError::UnmappedMemory {
+                    address: NEXT_PAGE,
+                    ..
+                })
+            ));
+            assert_eq!(state(child), [RC_CODE, 2, RC_SOURCE + 2, NEXT_PAGE]);
+            let mut prefix = [0; 2];
+            child.memory.read(DST, &mut prefix).unwrap();
+            assert_eq!(prefix, [1, payload[1]]);
+        }
+
+        let finish = |child: &mut Engine<CowMemory<Arc<OwnedMemory>>>, expected| {
+            child
+                .memory
+                .map(NEXT_PAGE, 0x1000, Permission::READ | Permission::WRITE)
+                .unwrap();
+            child.memory.write(RC_SOURCE + 1, &[0xee]).unwrap();
+            child
+                .emu_start(child.reg_read(Register::RIP), END, 0, 1)
+                .unwrap();
+            assert_eq!(state(child), [END, 0, RC_SOURCE + 4, DST + 4]);
+            let mut result = [0; 4];
+            child.memory.read(DST, &mut result).unwrap();
+            assert_eq!(result, expected);
+        };
+        finish(&mut first, [1u8, 2, 3, 4]);
+        assert_eq!(state(&second), [RC_CODE, 2, RC_SOURCE + 2, NEXT_PAGE]);
+        assert!(!second.memory.is_mapped(NEXT_PAGE));
+        finish(&mut second, [1u8, 5, 6, 7]);
+        let mut first_result = [0; 4];
+        first.memory.read(DST, &mut first_result).unwrap();
+        assert_eq!(first_result, [1, 2, 3, 4]);
+        let mut original = [0xff; 2];
+        snapshot.read(DST, &mut original).unwrap();
+        assert_eq!(original, [0, 0]);
+        assert!(!snapshot.is_mapped(NEXT_PAGE));
+        let mut original_source = [0; 4];
+        snapshot.read(RC_SOURCE, &mut original_source).unwrap();
+        assert_eq!(original_source, [1, 2, 3, 4]);
     }
 
     struct RcSlowCheckpoint {
