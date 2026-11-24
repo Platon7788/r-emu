@@ -678,12 +678,13 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.emu_start_with_hooks(begin, until, timeout, count, &mut no_hooks)
     }
 
-    /// Low-level execution function that simply resumes from current state
-    /// - Does NOT modify RIP/instruction pointer
-    /// - Does NOT handle timeouts or instruction limits
-    /// - Does NOT reset any state
-    /// - Simply executes instructions until hook returns Stop
-    /// - Returns Ok(()) on normal completion, Err on execution error
+    /// Execute from the current instruction pointer. Clears the stop flag on
+    /// entry but does not reset guest registers or memory. A previous call's
+    /// address stop, timeout and instruction count are **not** inherited.
+    /// Supply your own stopping hook, or use
+    /// [`emu_start_with_hooks`](Self::emu_start_with_hooks) with the current RIP
+    /// and fresh bounds. A normal stop returns `Ok(())`, an execution error
+    /// returns `Err`.
     pub fn emu_resume_with_hooks<H: HookManager<M, PS>>(&mut self, hooks: &mut H) -> Result<()> {
         self.stop_requested = false;
         ExecutionContext {

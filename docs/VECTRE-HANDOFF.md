@@ -1856,6 +1856,25 @@ DivisionByZero, EmulationStopped, HookError(String)}`. `FaultsInUserMode` is
 "real hardware would raise here" — surface it as such; `UnsupportedInstruction`
 is "remu64 has no handler" — a gap, report it upstream with the bytes.
 
+**Selecting a bound for an engine run.** A nonzero `count` limits instruction
+admissions in **one** `emu_start[_with_hooks]` call, not completed work.
+A skipped instruction or a handled decode failure spends one slot. An
+instruction admitted in the last slot can still return a fault. On exhaustion
+the engine returns `Ok(())` without calling the next pre-code hook or fetching
+the next instruction; that return is not proof that the requested address was
+reached. Zero disables the count bound.
+
+A whole `REP` uses one slot. To cap element attempts across calls, keep an
+allowance in the same hook object and check it in `on_rep_iteration` **before**
+each element: stop at zero, otherwise debit one and continue. This counts
+attempts, not successful writes, and does not bound other instructions or host
+callbacks. A cooperative pause leaves RIP at the repeat and RCX at the remaining
+count. Restart with the saved RIP, a fresh instruction bound and the same hook;
+restarting alone does not replenish the caller's allowance.
+`emu_resume_with_hooks` instead resumes **without** the prior count, deadline or
+address stop. See the executable cases in
+[`execution_count_test.rs`](../remu64/tests/execution_count_test.rs).
+
 **What a fault leaves behind, when the faulting instruction is a repeated
 string one (wave 6 task H2-R, 2026-09-22).** `REP`/`REPE`/`REPNE` on
 `MOVS`/`STOS`/`LODS`/`SCAS`/`CMPS` is **restartable**, and after an `Err` the

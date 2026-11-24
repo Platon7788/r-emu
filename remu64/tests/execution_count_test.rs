@@ -66,6 +66,8 @@ struct Spy {
     stop_at: Option<u64>,
     redirect_and_stop_at: Option<(u64, u64)>,
     handle_invalid: bool,
+    skip_at: Option<u64>,
+    repair_read_at: Option<u64>,
 }
 
 impl HookManager<ObservedMemory> for Spy {
@@ -104,17 +106,27 @@ impl HookManager<ObservedMemory> for Spy {
         size: usize,
     ) -> Result<HookAction> {
         self.events.push(Event::Code(address, size));
-        Ok(HookAction::Continue)
+        Ok(if self.skip_at == Some(address) {
+            HookAction::Skip
+        } else {
+            HookAction::Continue
+        })
     }
 
     fn on_mem_fault(
         &mut self,
-        _: &mut Engine<ObservedMemory>,
+        engine: &mut Engine<ObservedMemory>,
         kind: AccessKind,
         address: u64,
         size: usize,
     ) -> Result<FaultOutcome> {
         self.events.push(Event::MemoryFault(kind, address, size));
+        if kind == AccessKind::Read && self.repair_read_at == Some(address) {
+            self.repair_read_at = None;
+            engine.memory.map(address, 0x1000, Permission::ALL)?;
+            engine.memory.write(address, &0x1234u64.to_le_bytes())?;
+            return Ok(FaultOutcome::Handled);
+        }
         Ok(FaultOutcome::Declined)
     }
 
@@ -290,4 +302,239 @@ fn a_handled_execute_invalid_does_not_consume_a_second_legacy_count_slot() {
             Event::Code(PAGE + 2, 1),
         ]
     );
+}
+
+#[test]
+fn embedding_count_skip_spends_the_last_slot_without_fetching_the_next_page() {
+    let mut e = engine();
+    let ip = FIRST_UNMAPPED - 2;
+    e.memory.write_code(ip, &[0xff, 0xc0]).unwrap(); // inc eax
+    e.reg_write(Register::RAX, 17);
+    let mut spy = Spy {
+        skip_at: Some(ip),
+        ..Spy::default()
+    };
+
+    e.emu_start_with_hooks(ip, 0, 0, 1, &mut spy).unwrap();
+
+    assert_eq!(e.reg_read(Register::RAX), 17);
+    assert_eq!(e.reg_read(Register::RIP), FIRST_UNMAPPED);
+    assert_eq!(
+        spy.events,
+        [Event::PreCode(ip), Event::Fetch(ip, 2), Event::Code(ip, 2)]
+    );
+    assert!(
+        !e.memory
+            .permission_queries
+            .borrow()
+            .contains(&FIRST_UNMAPPED)
+    );
+}
+
+#[test]
+fn embedding_count_does_not_mask_a_last_slot_fault_or_redispatch_a_repair() {
+    const DATA: u64 = 0x3000;
+    for (count, repair) in [(0, false), (1, false), (1, true)] {
+        let mut e = engine();
+        let ip = FIRST_UNMAPPED - 3;
+        e.memory.write_code(ip, &[0x48, 0x8b, 0x03]).unwrap(); // mov rax,[rbx]
+        e.reg_write(Register::RBX, DATA);
+        let mut spy = Spy {
+            repair_read_at: repair.then_some(DATA),
+            ..Spy::default()
+        };
+        let result = e.emu_start_with_hooks(ip, 0, 0, count, &mut spy);
+        if repair {
+            result.unwrap();
+            assert_eq!(e.reg_read(Register::RAX), 0x1234);
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(remu64::EmulatorError::UnmappedMemory {
+                        address: DATA,
+                        size: 8,
+                        kind: AccessKind::Read
+                    })
+                ),
+                "{result:?}"
+            );
+            assert_eq!(e.reg_read(Register::RAX), 0);
+        }
+        assert_eq!(e.reg_read(Register::RIP), FIRST_UNMAPPED);
+        assert_eq!(
+            spy.events,
+            [
+                Event::PreCode(ip),
+                Event::Fetch(ip, 3),
+                Event::Code(ip, 3),
+                Event::MemoryFault(AccessKind::Read, DATA, 8)
+            ]
+        );
+    }
+}
+
+#[test]
+fn embedding_count_rep_allowance_belongs_to_the_caller_across_starts() {
+    // Charge admission to an element, not retirement. A fault after this
+    // callback would still spend this caller-owned allowance.
+    struct Allowance {
+        left: usize,
+        writes: Vec<u64>,
+    }
+    impl HookManager<ObservedMemory> for Allowance {
+        fn on_rep_iteration(&mut self, _: &Engine<ObservedMemory>, _: u64) -> Result<HookAction> {
+            Ok(if let Some(left) = self.left.checked_sub(1) {
+                self.left = left;
+                HookAction::Continue
+            } else {
+                HookAction::Stop
+            })
+        }
+        fn on_mem_write(
+            &mut self,
+            _: &mut Engine<ObservedMemory>,
+            addr: u64,
+            _: &[u8],
+        ) -> Result<()> {
+            self.writes.push(addr);
+            Ok(())
+        }
+    }
+
+    let mut e = engine();
+    let ip = FIRST_UNMAPPED - 2;
+    e.memory.write_code(ip, &[0xf3, 0xaa]).unwrap(); // rep stosb
+    e.reg_write(Register::RIP, ip);
+    e.reg_write(Register::RDI, PAGE);
+    e.reg_write(Register::RCX, 3);
+    e.reg_write(Register::AL, 0x5a);
+    let mut meter = Allowance {
+        left: 2,
+        writes: Vec::new(),
+    };
+    for (grant, completed) in [(0, 2u64), (0, 2), (1, 3)] {
+        meter.left += grant;
+        let resume = e.reg_read(Register::RIP);
+        e.emu_start_with_hooks(resume, 0, 0, 1, &mut meter).unwrap();
+        assert_eq!(meter.left, 0);
+        assert_eq!(e.reg_read(Register::RCX), 3 - completed);
+        assert_eq!(e.reg_read(Register::RDI), PAGE + completed);
+        assert_eq!(e.stop_requested(), completed < 3);
+        assert_eq!(
+            e.reg_read(Register::RIP),
+            if completed < 3 { ip } else { FIRST_UNMAPPED }
+        );
+        assert_eq!(meter.writes, (PAGE..PAGE + completed).collect::<Vec<_>>());
+        let mut bytes = [0; 4];
+        e.memory.read(PAGE, &mut bytes).unwrap();
+        assert_eq!(
+            bytes,
+            if completed == 2 {
+                [0x5a, 0x5a, 0, 0]
+            } else {
+                [0x5a, 0x5a, 0x5a, 0]
+            }
+        );
+        assert!(
+            !e.memory
+                .permission_queries
+                .borrow()
+                .contains(&FIRST_UNMAPPED)
+        );
+    }
+}
+
+#[test]
+fn embedding_count_bounded_restart_and_raw_resume_have_different_limits() {
+    let mut e = engine();
+    e.memory.write_code(PAGE, &[0x90; 4]).unwrap();
+    let mut spy = Spy {
+        stop_at: Some(PAGE + 4),
+        ..Spy::default()
+    };
+    for i in 0..2 {
+        e.emu_start_with_hooks(PAGE + i, 0, 0, 1, &mut spy).unwrap();
+        assert_eq!(e.reg_read(Register::RIP), PAGE + i + 1);
+    }
+    e.emu_resume_with_hooks(&mut spy).unwrap();
+    assert_eq!(e.reg_read(Register::RIP), PAGE + 4);
+    let dispatched: Vec<_> = spy
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Code(ip, _) => Some(*ip),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dispatched, [PAGE, PAGE + 1, PAGE + 2, PAGE + 3]);
+    assert_eq!(spy.events.last(), Some(&Event::PreCode(PAGE + 4)));
+}
+
+#[test]
+fn embedding_count_one_slot_can_load_three_rep_elements() {
+    let mut e = engine();
+    let ip = FIRST_UNMAPPED - 2;
+    e.memory.write_code(ip, &[0xf3, 0xac]).unwrap(); // rep lodsb
+    e.memory.write(PAGE, &[0x7f, 0x80, 0xaa]).unwrap();
+    e.reg_write(Register::RSI, PAGE);
+    e.reg_write(Register::RCX, 3);
+    let mut spy = Spy::default();
+    e.emu_start_with_hooks(ip, 0, 0, 1, &mut spy).unwrap();
+    assert_eq!(e.reg_read(Register::RCX), 0);
+    assert_eq!(e.reg_read(Register::RSI), PAGE + 3);
+    assert_eq!(e.reg_read(Register::AL), 0xaa);
+    assert_eq!(e.reg_read(Register::RIP), FIRST_UNMAPPED);
+    assert_eq!(
+        spy.events,
+        [Event::PreCode(ip), Event::Fetch(ip, 2), Event::Code(ip, 2)]
+    );
+    assert!(
+        !e.memory
+            .permission_queries
+            .borrow()
+            .contains(&FIRST_UNMAPPED)
+    );
+}
+
+#[test]
+fn embedding_count_repaired_rep_restarts_only_the_faulting_suffix() {
+    let mut e = engine();
+    const DATA: u64 = 0x3000;
+    const NEXT: u64 = DATA + 0x1000;
+    e.memory.map(DATA, 0x1000, Permission::ALL).unwrap();
+    let ip = FIRST_UNMAPPED - 2;
+    e.memory.write_code(ip, &[0xf3, 0xaa]).unwrap(); // rep stosb
+    e.reg_write(Register::RDI, NEXT - 2);
+    e.reg_write(Register::RCX, 4);
+    e.reg_write(Register::AL, 0x5a);
+    let result = e.emu_start(ip, 0, 0, 1);
+    assert!(
+        matches!(
+            result,
+            Err(remu64::EmulatorError::UnmappedMemory {
+                address: NEXT,
+                size: 1,
+                kind: AccessKind::Write
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(e.reg_read(Register::RIP), ip);
+    assert_eq!(e.reg_read(Register::RCX), 2);
+    assert_eq!(e.reg_read(Register::RDI), NEXT);
+    let mut prefix = [0; 2];
+    e.memory.read(NEXT - 2, &mut prefix).unwrap();
+    assert_eq!(prefix, [0x5a; 2]);
+
+    // Mark the committed prefix to make a replay observable.
+    e.memory.write(NEXT - 2, &[1, 2]).unwrap();
+    e.memory.map(NEXT, 0x1000, Permission::ALL).unwrap();
+    e.emu_start(e.reg_read(Register::RIP), 0, 0, 1).unwrap();
+    assert_eq!(e.reg_read(Register::RIP), FIRST_UNMAPPED);
+    assert_eq!(e.reg_read(Register::RDI), NEXT + 2);
+    assert_eq!(e.reg_read(Register::RCX), 0);
+    let mut bytes = [0; 5];
+    e.memory.read(NEXT - 2, &mut bytes).unwrap();
+    assert_eq!(bytes, [1, 2, 0x5a, 0x5a, 0]);
 }
