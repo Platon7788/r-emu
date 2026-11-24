@@ -3731,7 +3731,9 @@ fn hand_written_census() -> &'static HandWritten {
 ///
 /// **135, measured on 2026-11-23**: a source-bound re-run of all hand-written
 /// binaries; pin the observed population instead of allowing nine to disappear.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 135;
+/// **136, measured on 2026-11-24**: `tests/trace_fpu_top_regression.rs` pins
+/// trace TOP validation; it adds a binary, not an instruction encoding.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 136;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
@@ -5266,4 +5268,19 @@ fn rdex_host_checked() -> BTreeSet<(String, String, String)> {
         path.display()
     );
     lines
+}
+
+#[cfg(test)]
+mod floor_maintenance_tests {
+    use super::{HAND_WRITTEN_BINARY_FLOOR, hand_written_targets};
+
+    #[test]
+    fn the_static_binary_floor_has_no_source_population_slack() {
+        let targets = hand_written_targets();
+        assert!(
+            HAND_WRITTEN_BINARY_FLOOR >= targets.len(),
+            "HAND_WRITTEN_BINARY_FLOOR ({HAND_WRITTEN_BINARY_FLOOR}) is weaker than the eligible source population ({}); run the complete strict census and raise the floor with the added test binary",
+            targets.len()
+        );
+    }
 }
