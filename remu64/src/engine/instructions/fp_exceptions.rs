@@ -350,8 +350,7 @@ fn round_rne(m: u128, prec: u32, sticky: bool) -> (u128, u32) {
 /// or **toward** it, with `sticky` saying there is more below it.
 ///
 /// The directed companion to [`round_rne`], with the same `(rounded, dropped)`
-/// contract. Only [`fma_flags`] reaches it — see [`result_flags_under`] for why
-/// that family and no other.
+/// contract. Used for directed sums and for the FMA exception calculation.
 fn round_directed(m: u128, prec: u32, sticky: bool, away: bool) -> (u128, u32) {
     let b = bits(m);
     if b <= prec {
@@ -517,8 +516,9 @@ fn result_flags<T: SseFloat>(ex: Exact) -> u32 {
 /// down to it under round-to-nearest and does not overflow, and rounds up to an
 /// infinity under round-away and does.
 ///
-/// Only the FMA family calls this, and the reason is in the module note: the
-/// other families compute their values with Rust `f32`/`f64` arithmetic, which
+/// The FMA family calls this for flags alone. Directed addition and subtraction
+/// compute flags while packing the actual rounded value in [`directed_sum`]. The
+/// remaining mode-blind arithmetic families compute their values with Rust `f32`/`f64` arithmetic, which
 /// is round-to-nearest whatever the guest's `MXCSR` says, so a mode-aware flag
 /// beside a mode-blind value would be one right answer beside one wrong one.
 /// `fma::fma_lane` is the exception — it brackets the exact result and picks a
@@ -951,7 +951,7 @@ fn is_integral(fin: Fin) -> bool {
 // from the multiply alone, and `(1+e)*(1+e)+-2^-104` would report `PE`. The
 // hardware reports neither.
 
-/// How wide a window [`exact_fma`] keeps around the exact sum.
+/// How wide a window [`exact_sum`] keeps around the exact sum.
 ///
 /// Chosen so that the aligned terms and their sum stay inside an `i128`: each
 /// retained term is under `2^ALIGN_WINDOW` and there are two of them. It is
@@ -967,24 +967,11 @@ fn is_integral(fin: Fin) -> bool {
 /// answer.
 const ALIGN_WINDOW: i32 = 120;
 
-/// One term of the exact sum: a magnitude, a sign, and the exponent of its
-/// lowest bit.
-#[derive(Clone, Copy)]
-struct Term {
-    mant: u128,
-    exp: i32,
-    neg: bool,
-}
-
-/// The exact value of `±(a·b) ± c`, as a magnitude and an exponent with a
-/// sticky bit — the same [`Exact`] the two-operand rules produce, so that
-/// [`result_flags_under`] can ask the same three questions of it — plus the
-/// sign, which the directed rounding modes need and the magnitude does not
-/// carry.
-///
-/// Both terms must be non-zero and finite.
-fn exact_fma(product: Term, addend: Term) -> (Exact, bool) {
-    let top = |t: Term| t.exp + bits(t.mant) as i32 - 1;
+/// Exact sum of two nonzero finite signed terms (including a full-width
+/// significand product in the FMA path). The tail is kept on the correct
+/// side of the result even when two terms with very different exponents subtract.
+fn exact_sum(product: Fin, addend: Fin) -> (Exact, bool) {
+    let top = |t: Fin| t.exp + bits(t.mant) as i32 - 1;
     let highest = top(product).max(top(addend));
     let base = product
         .exp
@@ -1101,12 +1088,12 @@ pub(crate) fn fma_flags<T: SseFloat>(
         return flags;
     }
 
-    let product = Term {
+    let product = Fin {
         mant: a.fin.mant * b.fin.mant,
         exp: a.fin.exp + b.fin.exp,
         neg: product_neg,
     };
-    let c_term = Term {
+    let c_term = Fin {
         mant: c.fin.mant,
         exp: c.fin.exp,
         neg: addend_neg,
@@ -1132,7 +1119,7 @@ pub(crate) fn fma_flags<T: SseFloat>(
             },
             product.neg,
         ),
-        _ => exact_fma(product, c_term),
+        _ => exact_sum(product, c_term),
     };
     flags | result_flags_under::<T>(exact, neg, mode)
 }
@@ -1147,14 +1134,115 @@ pub(crate) fn fma_flags<T: SseFloat>(
 // to name the same operation, and the ADC carry-out story in
 // `tests/differential/main.rs` is what happens when a rule has two encodings.
 
+/// Add two finite numbers under a directed rounding mode. Gradual underflow
+/// requires no extra rounding: a sum of inputs on the subnormal grid stays
+/// on that grid. Nonfinite operands go through the existing x86 NaN and
+/// exception-priority path without changing the sign of a source NaN.
+fn directed_sum<T: SseFloat>(
+    flags: &FpFlags,
+    x: T,
+    y: T,
+    mode: RoundingMode,
+    subtract: bool,
+) -> Option<T> {
+    let a = classify(x);
+    let b = classify(y);
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    if a.subnormal || b.subnormal {
+        flags.raise(DE);
+    }
+    let a = a.fin;
+    let mut b = b.fin;
+    b.neg ^= subtract;
+    let sign_bit = 1_u128 << (T::LANE_BITS - 1);
+    let zero = |negative: bool| T::from_lane(if negative { sign_bit } else { 0 });
+    if a.mant == 0 && b.mant == 0 {
+        return Some(zero(if a.neg == b.neg {
+            a.neg
+        } else {
+            mode == RoundingMode::Down
+        }));
+    }
+    if a.mant == 0 {
+        return Some(T::from_lane(
+            y.to_lane() ^ if subtract { sign_bit } else { 0 },
+        ));
+    }
+    if b.mant == 0 {
+        return Some(x);
+    }
+
+    let (ex, negative) = exact_sum(a, b);
+    if ex.mant == 0 {
+        return Some(zero(mode == RoundingMode::Down));
+    }
+    // A sticky sum fills (at worst, all but one bit of) ALIGN_WINDOW:
+    // cancellation large enough to make a short significand is exact.
+    debug_assert!(!ex.sticky || bits(ex.mant) > T::PREC);
+    let away = matches!(
+        (mode, negative),
+        (RoundingMode::Up, false) | (RoundingMode::Down, true)
+    );
+    let (q, drop) = round_directed(ex.mant, T::PREC, ex.sticky, away);
+    let exp = ex.exp + drop as i32;
+    let width = bits(q);
+    let msb = exp + width as i32 - 1;
+    let magnitude = if msb > T::EMAX {
+        flags.raise(OE | PE);
+        let inf = sign_bit - (1 << T::MANT_BITS);
+        if away { inf } else { inf - 1 }
+    } else {
+        if ex.sticky || !representable::<T>(ex.mant, ex.exp) {
+            flags.raise(PE);
+        }
+        if msb < T::EMIN {
+            q << (exp - T::MIN_SUB_EXP)
+        } else {
+            // Rounding can add a carry bit. Otherwise restore the implicit
+            // leading one to its canonical position before dropping it.
+            let sig = if width > T::PREC {
+                q >> 1
+            } else {
+                q << (T::PREC - width)
+            };
+            (((msb + T::EXP_BIAS) as u128) << T::MANT_BITS) | (sig - (1 << T::MANT_BITS))
+        }
+    };
+    Some(T::from_lane(
+        magnitude | if negative { sign_bit } else { 0 },
+    ))
+}
+
 /// One lane of an addition, and its exceptions.
-pub(crate) fn flagged_add<T: SseFloat + Add<Output = T>>(flags: &FpFlags, x: T, y: T) -> T {
+pub(crate) fn flagged_add<T: SseFloat + Add<Output = T>>(
+    flags: &FpFlags,
+    mode: RoundingMode,
+    x: T,
+    y: T,
+) -> T {
+    if mode != RoundingMode::Nearest
+        && let Some(v) = directed_sum(flags, x, y, mode, false)
+    {
+        return v;
+    }
     flags.raise(binary_flags(FpOp::Add, x, y));
     sse_binary(x, y, |p, q| p + q)
 }
 
 /// One lane of a subtraction, and its exceptions.
-pub(crate) fn flagged_sub<T: SseFloat + Sub<Output = T>>(flags: &FpFlags, x: T, y: T) -> T {
+pub(crate) fn flagged_sub<T: SseFloat + Sub<Output = T>>(
+    flags: &FpFlags,
+    mode: RoundingMode,
+    x: T,
+    y: T,
+) -> T {
+    if mode != RoundingMode::Nearest
+        && let Some(v) = directed_sum(flags, x, y, mode, true)
+    {
+        return v;
+    }
     flags.raise(binary_flags(FpOp::Sub, x, y));
     sse_binary(x, y, |p, q| p - q)
 }

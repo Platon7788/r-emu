@@ -74,3 +74,45 @@ fn ldmxcsr_drops_the_reserved_upper_bits() {
     run(&mut engine, &LDMXCSR_RDI, 1);
     assert_eq!(engine.cpu.mxcsr, 0x0000_5F80);
 }
+
+#[test]
+fn scalar_add_obeys_guest_rounding_and_keeps_unwritten_lanes() {
+    // Expected low lane and newly raised sticky bits in RC order: nearest,
+    // down, up, toward zero. Values are binary32 encodings, not host sums.
+    const P: u32 = 0x3f80_0000;
+    const N: u32 = 0xbf80_0000;
+    const HALF_ULP: u32 = 0x3380_0000;
+    const MAX: u32 = 0x7f7f_ffff;
+    const INF: u32 = 0x7f80_0000;
+    let rows = [
+        (P, HALF_ULP, [P, P, P + 1, P], [32; 4]),
+        (N, HALF_ULP | (1 << 31), [N, N + 1, N, N], [32; 4]),
+        (P, N, [0, 1 << 31, 0, 0], [0; 4]),
+        (1 << 31, 1 << 31, [1 << 31; 4], [0; 4]),
+        // A tiny positive addend to MAX overflows only when rounding up.
+        (MAX, 1, [MAX, MAX, INF, MAX], [34, 34, 42, 34]),
+        (MAX, MAX, [INF, MAX, INF, MAX], [40; 4]),
+        // Exact cancellation across the normal/subnormal boundary.
+        (0x0080_0000, 0x807f_ffff, [1; 4], [2; 4]),
+        // Borrow below a power of two, with an exponent gap > 128.
+        (P, 0x8000_0001, [P, P - 1, P, P - 1], [34; 4]),
+    ];
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    e.memory.write(0x1000, &[0xf3, 0x0f, 0x58, 0xc1]).unwrap(); // addss xmm0,xmm1
+    let upper = 0xa55a_a55a_1357_2468_89ab_cdef_0000_0000_u128;
+    for (a, b, results, flags) in rows {
+        for rc in 0..4 {
+            let csr = 0x1f81 | (rc as u32) << 13; // preserve a prior invalid flag
+            e.cpu.mxcsr = csr;
+            e.ymm_write(Register::YMM0, [upper | a as u128, !upper]);
+            e.xmm_write(Register::XMM1, b as u128);
+            e.emu_start(0x1000, 0, 0, 1).unwrap();
+            assert_eq!(
+                (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                ([upper | results[rc] as u128, !upper], csr | flags[rc]),
+                "a={a:08x} b={b:08x} rc={rc}"
+            );
+        }
+    }
+}

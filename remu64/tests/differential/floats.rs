@@ -7,7 +7,7 @@
 //! pinned. The first is now solved and the second was wrong.
 //!
 //! **MXCSR** is transferred — see `MXCSR_DEFAULT` in `state.rs` — and pinned to
-//! round-to-nearest-even with denormals intact for every case but one family.
+//! round-to-nearest-even with denormals intact unless the operation models RC.
 //! Pinned rather than varied because remu64's ordinary floating point is Rust
 //! `f32`/`f64` arithmetic, which on this target compiles to the very SSE
 //! instructions under test and therefore inherits whatever mode the *host
@@ -17,7 +17,8 @@
 //! results depending on whatever else in the process last touched MXCSR, and
 //! `compare` checks per run that the mode came back as installed.
 //!
-//! The exception is the square roots, which derive their directed result from
+//! Addition and subtraction now use the exact signed sum for directed rounding.
+//! Another exception is the square roots, which derive their directed result from
 //! the nearest one arithmetically and so genuinely honour the emulated MXCSR.
 //! Those run under all four rounding modes; see `square_roots_under_directed_
 //! rounding` and `Case::rounding`, which sets out why the exception is a
@@ -1379,4 +1380,46 @@ fn conversions_to_integer() {
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
+}
+
+/// Compare result bits and sticky flags with the host instruction, with RC set
+/// only for the reference execution. The emulated control comes from guest state.
+#[test]
+fn additions_and_subtractions_under_directed_rounding() {
+    let mut cases = Vec::new();
+    for (rc_name, rc) in [("down", 1), ("up", 2), ("zero", 3)] {
+        for (name, lanes, bytes) in [
+            ("addss", 32, asm(|a| a.addss(xmm0, xmm1))),
+            ("subsd", 64, asm(|a| a.subsd(xmm0, xmm1))),
+            ("addpd", 64, asm(|a| a.addpd(xmm0, xmm1))),
+            ("hsubps", 32, asm(|a| a.hsubps(xmm0, xmm1))),
+            ("addsubpd", 64, asm(|a| a.addsubpd(xmm0, xmm1))),
+        ] {
+            cases.push(Case::float(format!("{name} rc={rc_name}"), lanes, bytes).rounding(rc));
+        }
+    }
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+#[test]
+fn vex_additions_and_subtractions_under_directed_rounding() {
+    let mut cases = Vec::new();
+    for (rc_name, rc) in [("down", 1), ("up", 2), ("zero", 3)] {
+        for (name, lanes, bytes) in [
+            ("vsubss", 32, asm(|a| a.vsubss(xmm0, xmm1, xmm2))),
+            ("vaddsd", 64, asm(|a| a.vaddsd(xmm0, xmm1, xmm2))),
+            ("vaddps", 32, asm(|a| a.vaddps(ymm0, ymm1, ymm2))),
+            ("vhaddpd", 64, asm(|a| a.vhaddpd(ymm0, ymm1, ymm2))),
+            ("vaddsubps", 32, asm(|a| a.vaddsubps(ymm0, ymm1, ymm2))),
+        ] {
+            cases.push(
+                Case::float(format!("{name} rc={rc_name}"), lanes, bytes)
+                    .wide()
+                    .rounding(rc),
+            );
+        }
+    }
+    crate::avx::run(cases);
 }
