@@ -8,21 +8,11 @@
 //!
 //! **MXCSR** is transferred — see `MXCSR_DEFAULT` in `state.rs` — and pinned to
 //! round-to-nearest-even with denormals intact unless the operation models RC.
-//! Pinned rather than varied because remu64's ordinary floating point is Rust
-//! `f32`/`f64` arithmetic, which on this target compiles to the very SSE
-//! instructions under test and therefore inherits whatever mode the *host
-//! process* is in rather than the emulated MXCSR. Varying the mode for those
-//! would report a divergence on every draw and teach the reader to ignore this
-//! file. What transferring it buys is the opposite of exotic: it stops the
-//! results depending on whatever else in the process last touched MXCSR, and
-//! `compare` checks per run that the mode came back as installed.
-//!
-//! Addition, subtraction and multiplication round exact finite results in directed modes.
-//! Another exception is the square roots, which derive their directed result from
-//! the nearest one arithmetically and so genuinely honour the emulated MXCSR.
-//! Those run under all four rounding modes; see `square_roots_under_directed_
-//! rounding` and `Case::rounding`, which sets out why the exception is a
-//! property of those four instructions rather than a hole in the rule.
+//! The base arithmetic cases run at the default setting. Separate cases
+//! install each directed mode for finite add, subtract, multiply, divide
+//! and square root. The emulator reads guest MXCSR; the hardware runner
+//! installs the same control word for the reference instruction. Compare
+//! destination bits and sticky flags, not just the control word read back.
 //!
 //! **NaN payloads are pinned**, and precisely. SDM Vol. 1 §4.8.3.5 gives the
 //! rules for SSE, and they are not "some NaN":
@@ -1472,6 +1462,63 @@ fn vex_products_under_directed_rounding() {
             ("vmulsd", 64, asm(|a| a.vmulsd(xmm0, xmm1, xmm2))),
             ("vmulps", 32, asm(|a| a.vmulps(ymm0, ymm1, ymm2))),
             ("vmulpd", 64, asm(|a| a.vmulpd(ymm0, ymm1, ymm2))),
+        ] {
+            cases.push(
+                Case::float(format!("{label} rc={name}"), lanes, bytes)
+                    .wide()
+                    .rounding(rc),
+            );
+        }
+    }
+    crate::avx::run(cases);
+}
+
+#[test]
+fn quotients_under_directed_rounding() {
+    let mut cases = Vec::new();
+    for (name, rc) in [("down", 1), ("up", 2), ("zero", 3)] {
+        for (label, lanes, bytes) in [
+            ("divss", 32, asm(|a| a.divss(xmm0, xmm1))),
+            ("divsd", 64, asm(|a| a.divsd(xmm0, xmm1))),
+            ("divps", 32, asm(|a| a.divps(xmm0, xmm1))),
+            ("divpd", 64, asm(|a| a.divpd(xmm0, xmm1))),
+        ] {
+            cases.push(Case::float(format!("{label} rc={name}"), lanes, bytes).rounding(rc));
+        }
+        // Keep a random sign and two fraction bits around twice MIN_NORMAL.
+        // Enforce divisors 2 (exact and half-subnormal steps) and 3 (sticky remainder).
+        for divisor in [0x4000_0000_0000_0000u64, 0x4008_0000_0000_0000] {
+            let bytes = asm(|a| {
+                a.mov(rax, 0x8000_0000_0000_0003u64)?;
+                a.movq(xmm1, rax)?;
+                a.andpd(xmm0, xmm1)?;
+                a.mov(rax, 0x001f_ffff_ffff_fffcu64)?;
+                a.movq(xmm1, rax)?;
+                a.orpd(xmm0, xmm1)?;
+                a.mov(rax, divisor)?;
+                a.movq(xmm1, rax)?;
+                a.divsd(xmm0, xmm1)
+            });
+            cases.push(
+                Case::float(format!("divsd tiny rhs={divisor:x} rc={name}"), 64, bytes)
+                    .rounding(rc),
+            );
+        }
+    }
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+#[test]
+fn vex_quotients_under_directed_rounding() {
+    let mut cases = Vec::new();
+    for (name, rc) in [("down", 1), ("up", 2), ("zero", 3)] {
+        for (label, lanes, bytes) in [
+            ("vdivss", 32, asm(|a| a.vdivss(xmm0, xmm1, xmm2))),
+            ("vdivsd", 64, asm(|a| a.vdivsd(xmm0, xmm1, xmm2))),
+            ("vdivps", 32, asm(|a| a.vdivps(ymm0, ymm1, ymm2))),
+            ("vdivpd", 64, asm(|a| a.vdivpd(ymm0, ymm1, ymm2))),
         ] {
             cases.push(
                 Case::float(format!("{label} rc={name}"), lanes, bytes)

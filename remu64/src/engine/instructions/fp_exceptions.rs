@@ -63,6 +63,11 @@
 //!   is measured, in `tests/mxcsr_sticky_probe.rs`, because it is the rule an
 //!   implementation is most likely to get backwards.
 //!
+//! For finite SSE/AVX addition, subtraction, multiplication and division,
+//! directed rounding packs the result and its sticky flags together using
+//! the guest MXCSR. Division retains the integer remainder until rounding;
+//! rounding a host quotient first would lose that information.
+//!
 //! # What is deliberately not modelled
 //!
 //! * **Unmasked exceptions.** A real processor with `OM` clear raises `#XM`
@@ -74,13 +79,6 @@
 //!   the flags, and the engine's arithmetic does not implement either, so
 //!   modelling their effect on the flags alone would be a second wrong answer
 //!   rather than a first right one.
-//! * **Directed rounding for the four arithmetic operations.** [`round_rne`] is
-//!   round-to-nearest-even, which is what `OE` and `UE` are decided under. The
-//!   engine's own add, subtract, multiply and divide are Rust `f32`/`f64`
-//!   arithmetic and are therefore round-to-nearest too, so the two agree; a
-//!   directed mode would need both to change together. `PE` is not affected —
-//!   a result is representable or it is not, whichever way a mode would have
-//!   rounded it.
 //! * **Directed rounding for the conversions, with one exception.** The same
 //!   limit reaches [`convert_float_flags`] and [`int_to_float_flags`], which
 //!   decide `OE` and `UE` through the same [`round_rne`]: under `RC = 01` a
@@ -410,6 +408,22 @@ fn exact_product(a: Fin, b: Fin) -> Exact {
     }
 }
 
+/// Finite, nonzero operands only. Normalizing *both* significands, including
+/// subnormals, puts their ratio strictly between 1/2 and 2. Scaling it by
+/// 2^64 retains at least 64 significant bits, more than either destination's
+/// precision. The remainder is the sticky bit for everything below them.
+fn exact_quotient<T: SseFloat>(a: Fin, b: Fin) -> Exact {
+    let s1 = T::PREC - bits(a.mant);
+    let s2 = T::PREC - bits(b.mant);
+    let num = (a.mant << s1) << 64;
+    let den = b.mant << s2;
+    Exact {
+        mant: num / den,
+        exp: (a.exp - s1 as i32) - (b.exp - s2 as i32) - 64,
+        sticky: !num.is_multiple_of(den),
+    }
+}
+
 /// The exact result of a two-operand operation on two finite non-zero operands.
 ///
 /// `None` means "the operands are [`FAR_APART`]": the result is the larger
@@ -438,23 +452,7 @@ fn exact_binary<T: SseFloat>(op: FpOp, a: Fin, b: Fin) -> Option<Exact> {
                 sticky: false,
             })
         }
-        FpOp::Div => {
-            // Normalise both significands to exactly `PREC` bits so the
-            // quotient's magnitude is known in advance: with `1 <= n1/n2 < 2`
-            // shifted to `[1/2, 2)`, `n1 << 64 / n2` always lands in
-            // `[2^63, 2^65)` and so carries at least `PREC + 10` bits, which is
-            // more than enough to round with.
-            let s1 = T::PREC - bits(a.mant);
-            let s2 = T::PREC - bits(b.mant);
-            let n1 = a.mant << s1;
-            let n2 = b.mant << s2;
-            let num = n1 << 64;
-            Some(Exact {
-                mant: num / n2,
-                exp: (a.exp - s1 as i32) - (b.exp - s2 as i32) - 64,
-                sticky: !num.is_multiple_of(n2),
-            })
-        }
+        FpOp::Div => Some(exact_quotient::<T>(a, b)),
     }
 }
 
@@ -1183,6 +1181,7 @@ fn pack_directed<T: SseFloat>(flags: &FpFlags, ex: Exact, negative: bool, mode: 
     let sign_bit = 1_u128 << (T::LANE_BITS - 1);
     // A sticky sum fills (at worst, all but one bit of) ALIGN_WINDOW:
     // cancellation large enough to make a short significand is exact.
+    // A quotient also has guard bits by construction; a product has no tail.
     debug_assert!(!ex.sticky || bits(ex.mant) > T::PREC);
     let away = matches!(
         (mode, negative),
@@ -1254,6 +1253,26 @@ pub(crate) fn flagged_sub<T: SseFloat + Sub<Output = T>>(
     sse_binary(x, y, |p, q| p - q)
 }
 
+/// A finite product or quotient has XOR sign, including signed zero. The
+/// caller handles nonfinite inputs and a zero divisor first: in particular
+/// a denormal divided by zero raises ZE alone, not DE followed by ZE.
+fn pack_mul_div<T: SseFloat>(
+    flags: &FpFlags,
+    mode: RoundingMode,
+    a: Operand,
+    b: Operand,
+    magnitude: impl FnOnce(Fin, Fin) -> Exact,
+) -> T {
+    if a.subnormal || b.subnormal {
+        flags.raise(DE);
+    }
+    let negative = a.fin.neg ^ b.fin.neg;
+    if a.is_zero() || b.is_zero() {
+        return T::from_lane(u128::from(negative) << (T::LANE_BITS - 1));
+    }
+    pack_directed::<T>(flags, magnitude(a.fin, b.fin), negative, mode)
+}
+
 /// One lane of a multiplication, and its exceptions.
 pub(crate) fn flagged_mul<T: SseFloat + Mul<Output = T>>(
     flags: &FpFlags,
@@ -1265,14 +1284,7 @@ pub(crate) fn flagged_mul<T: SseFloat + Mul<Output = T>>(
         let a = classify(x);
         let b = classify(y);
         if a.is_finite() && b.is_finite() {
-            if a.subnormal || b.subnormal {
-                flags.raise(DE);
-            }
-            let negative = a.fin.neg ^ b.fin.neg;
-            if a.is_zero() || b.is_zero() {
-                return T::from_lane(u128::from(negative) << (T::LANE_BITS - 1));
-            }
-            return pack_directed::<T>(flags, exact_product(a.fin, b.fin), negative, mode);
+            return pack_mul_div::<T>(flags, mode, a, b, exact_product);
         }
     }
     // Nonfinite operands keep x86 NaN precedence and invalid-operation rules.
@@ -1281,7 +1293,19 @@ pub(crate) fn flagged_mul<T: SseFloat + Mul<Output = T>>(
 }
 
 /// One lane of a division, and its exceptions.
-pub(crate) fn flagged_div<T: SseFloat + Div<Output = T>>(flags: &FpFlags, x: T, y: T) -> T {
+pub(crate) fn flagged_div<T: SseFloat + Div<Output = T>>(
+    flags: &FpFlags,
+    mode: RoundingMode,
+    x: T,
+    y: T,
+) -> T {
+    if mode != RoundingMode::Nearest {
+        let a = classify(x);
+        let b = classify(y);
+        if a.is_finite() && b.is_finite() && !b.is_zero() {
+            return pack_mul_div::<T>(flags, mode, a, b, exact_quotient::<T>);
+        }
+    }
     flags.raise(binary_flags(FpOp::Div, x, y));
     sse_binary(x, y, |p, q| p / q)
 }

@@ -169,9 +169,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vdivps(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
         let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VDIVPS", |a, b| {
-            map_packed(a, b, |x: f32, y| flagged_div(&flags, x, y))
+            map_packed(a, b, |x: f32, y| flagged_div(&flags, mode, x, y))
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
@@ -208,9 +209,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vdivpd(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
         let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VDIVPD", |a, b| {
-            map_packed(a, b, |x: f64, y| flagged_div(&flags, x, y))
+            map_packed(a, b, |x: f64, y| flagged_div(&flags, mode, x, y))
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
@@ -311,8 +313,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vdivss(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
         let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VDIVSS", |a: f32, b| flagged_div(&flags, a, b))?;
+        self.execute_vex_scalar_float(inst, "VDIVSS", |a: f32, b| flagged_div(&flags, mode, a, b))?;
         self.raise_mxcsr(flags.take());
         Ok(())
     }
@@ -342,8 +345,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vdivsd(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
         let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VDIVSD", |a: f64, b| flagged_div(&flags, a, b))?;
+        self.execute_vex_scalar_float(inst, "VDIVSD", |a: f64, b| flagged_div(&flags, mode, a, b))?;
         self.raise_mxcsr(flags.take());
         Ok(())
     }

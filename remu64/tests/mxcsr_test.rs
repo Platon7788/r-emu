@@ -190,3 +190,79 @@ fn scalar_products_round_on_the_subnormal_grid_and_report_tininess() {
         }
     }
 }
+
+#[test]
+fn scalar_division_obeys_mxcsr_for_recurring_tiny_and_exceptional_results() {
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    for (prefix, fraction, bias, sign, third_lo, third_nearest) in [
+        (0xf3, 23, 127_u64, 1_u64 << 31, 0x3eaa_aaaa, 0x3eaa_aaab),
+        (
+            0xf2,
+            52,
+            1023,
+            1_u64 << 63,
+            0x3fd5_5555_5555_5555,
+            0x3fd5_5555_5555_5555,
+        ),
+    ] {
+        let min = 1 << fraction;
+        let one = bias << fraction;
+        let two = one + min;
+        let three = two + (min >> 1);
+        let inf = sign - min;
+        let qnan = inf | (min >> 1);
+        let hi = third_lo + 1;
+        let rows = [
+            // Adjacent encodings of 1/3. Nearest selects a different side
+            // at the two precisions; directed rounding follows the sign.
+            (one, three, [third_nearest, third_lo, hi, third_lo], [32; 4]),
+            (
+                sign | one,
+                three,
+                [
+                    sign | third_nearest,
+                    sign | hi,
+                    sign | third_lo,
+                    sign | third_lo,
+                ],
+                [32; 4],
+            ),
+            (min, two, [min / 2; 4], [0; 4]),
+            (1, two, [0, 0, 1, 0], [50; 4]),
+            (sign | 1, two, [sign, sign | 1, sign, sign], [50; 4]),
+            (min, inf - 1, [0, 0, 1, 0], [48; 4]),
+            // Half a subnormal step below MIN_NORMAL is tiny before final
+            // packing, including in modes that return a normal result.
+            (2 * min - 1, two, [min, min - 1, min, min - 1], [48; 4]),
+            (1, 1, [one; 4], [2; 4]),
+            (inf - 1, 1, [inf, inf - 1, inf, inf - 1], [42; 4]),
+            (1, sign, [sign | inf; 4], [4; 4]), // denormal / -0: ZE, not DE | ZE
+            (0, 0, [sign | qnan; 4], [1; 4]),
+            (inf, inf, [sign | qnan; 4], [1; 4]),
+            (inf, sign, [sign | inf; 4], [0; 4]),
+            (0, sign | 1, [sign; 4], [2; 4]),
+            (qnan | 42, 1, [qnan | 42; 4], [0; 4]),
+            (inf | 42, 1, [qnan | 42; 4], [1; 4]),
+        ];
+        let pc = if prefix == 0xf3 { 0x1000 } else { 0x1010 };
+        e.memory.write(pc, &[prefix, 0x0f, 0x5e, 0xc1]).unwrap();
+        let upper = 0xa55a_a55a_1357_2468_89ab_cdef_1234_5678_u128 & !(u128::from(sign) * 2 - 1);
+        for (a, b, want, flags) in rows {
+            for rc in 0..4 {
+                for prior in [0, 0x3f] {
+                    let initial = 0x1f80 | (rc as u32) << 13 | prior;
+                    e.cpu.mxcsr = initial;
+                    e.ymm_write(Register::YMM0, [upper | u128::from(a), !upper]);
+                    e.xmm_write(Register::XMM1, u128::from(b));
+                    e.emu_start(pc, 0, 0, 1).unwrap();
+                    assert_eq!(
+                        (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                        ([upper | u128::from(want[rc]), !upper], initial | flags[rc]),
+                        "div fraction={fraction} a={a:x} b={b:x} rc={rc}"
+                    );
+                }
+            }
+        }
+    }
+}
