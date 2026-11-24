@@ -116,3 +116,77 @@ fn scalar_add_obeys_guest_rounding_and_keeps_unwritten_lanes() {
         }
     }
 }
+
+#[test]
+fn scalar_products_round_on_the_subnormal_grid_and_report_tininess() {
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    for (bytes, mant, bias, sign) in [
+        (0xf3, 23, 127_u64, 1_u64 << 31),
+        (0xf2, 52, 1023, 1_u64 << 63),
+    ] {
+        let one = bias << mant;
+        let half = one - (1 << mant);
+        let min = 1 << mant;
+        let inf = sign - min;
+        let max = inf - 1;
+        // Positive finite encodings and RC order nearest, down, up, zero.
+        // (1+ulp)^2 lies strictly between 1+2ulp and 1+3ulp.
+        let rows = [
+            (
+                one + 1,
+                one + 1,
+                [one + 2, one + 2, one + 3, one + 2],
+                [32; 4],
+            ),
+            (
+                sign | (one + 1),
+                one + 1,
+                [
+                    sign | (one + 2),
+                    sign | (one + 3),
+                    sign | (one + 2),
+                    sign | (one + 2),
+                ],
+                [32; 4],
+            ),
+            (min, half, [min / 2; 4], [0; 4]),
+            (1, half, [0, 0, 1, 0], [50; 4]),
+            (sign | 1, half, [sign, sign | 1, sign, sign], [50; 4]),
+            (min, min, [0, 0, 1, 0], [48; 4]),
+            // Half a subnormal step below MIN_NORMAL: tiny at full precision
+            // even when final rounding on the subnormal grid produces min.
+            (min, one - 1, [min, min - 1, min, min - 1], [48; 4]),
+            // Much closer to MIN_NORMAL: only inward rounding is tiny.
+            (
+                min + 1,
+                one - 2,
+                [min, min - 1, min, min - 1],
+                [32, 48, 32, 48],
+            ),
+            (max, one + min, [inf, max, inf, max], [40; 4]),
+            (sign, one, [sign; 4], [0; 4]),
+            (1, sign, [sign; 4], [2; 4]),
+        ];
+        // Separate addresses: this checks MULSS and MULSD rather than
+        // relying on the code cache noticing an edited prefix.
+        let pc = if mant == 23 { 0x1000 } else { 0x1010 };
+        e.memory.write(pc, &[bytes, 0x0f, 0x59, 0xc1]).unwrap();
+        let mask = u128::from(sign) * 2 - 1;
+        let upper = 0xa55a_a55a_1357_2468_89ab_cdef_1234_5678_u128 & !mask;
+        for (a, b, want, flags) in rows {
+            for rc in 0..4 {
+                let initial = 0x1f81 | (rc as u32) << 13;
+                e.cpu.mxcsr = initial;
+                e.ymm_write(Register::YMM0, [upper | u128::from(a), !upper]);
+                e.xmm_write(Register::XMM1, u128::from(b));
+                e.emu_start(pc, 0, 0, 1).unwrap();
+                assert_eq!(
+                    (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                    ([upper | u128::from(want[rc]), !upper], initial | flags[rc]),
+                    "mul mant={mant} a={a:x} b={b:x} rc={rc}"
+                );
+            }
+        }
+    }
+}

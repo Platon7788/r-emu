@@ -17,7 +17,7 @@
 //! results depending on whatever else in the process last touched MXCSR, and
 //! `compare` checks per run that the mode came back as installed.
 //!
-//! Addition and subtraction now use the exact signed sum for directed rounding.
+//! Addition, subtraction and multiplication round exact finite results in directed modes.
 //! Another exception is the square roots, which derive their directed result from
 //! the nearest one arithmetically and so genuinely honour the emulated MXCSR.
 //! Those run under all four rounding modes; see `square_roots_under_directed_
@@ -1416,6 +1416,65 @@ fn vex_additions_and_subtractions_under_directed_rounding() {
         ] {
             cases.push(
                 Case::float(format!("{name} rc={rc_name}"), lanes, bytes)
+                    .wide()
+                    .rounding(rc),
+            );
+        }
+    }
+    crate::avx::run(cases);
+}
+
+#[test]
+fn products_under_directed_rounding() {
+    let mut cases = Vec::new();
+    for (name, rc) in [("down", 1), ("up", 2), ("zero", 3)] {
+        for (label, lanes, bytes) in [
+            ("mulss", 32, asm(|a| a.mulss(xmm0, xmm1))),
+            ("mulsd", 64, asm(|a| a.mulsd(xmm0, xmm1))),
+            ("mulps", 32, asm(|a| a.mulps(xmm0, xmm1))),
+            ("mulpd", 64, asm(|a| a.mulpd(xmm0, xmm1))),
+        ] {
+            cases.push(Case::float(format!("{label} rc={name}"), lanes, bytes).rounding(rc));
+        }
+        // Random FP patterns almost never land just below MIN_NORMAL. Two
+        // products can round to the same output yet have different UE bits.
+        // Keep the draw's sign and lowest significand bit, so both the
+        // operands and the result vary while staying on that boundary.
+        for rhs in [0x3fef_ffff_ffff_ffffu64, 0x3fef_ffff_ffff_fffe] {
+            let bytes = asm(|a| {
+                a.mov(rax, 0x8000_0000_0000_0001u64)?;
+                a.movq(xmm1, rax)?;
+                a.andpd(xmm0, xmm1)?;
+                a.mov(rax, 0x0010_0000_0000_0000u64)?;
+                a.movq(xmm1, rax)?;
+                a.orpd(xmm0, xmm1)?;
+                a.mov(rax, rhs)?;
+                a.movq(xmm1, rax)?;
+                a.mulsd(xmm0, xmm1)
+            });
+            cases.push(
+                Case::float(format!("mulsd min-normal rhs={rhs:x} rc={name}"), 64, bytes)
+                    .rounding(rc),
+            );
+        }
+    }
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+#[test]
+fn vex_products_under_directed_rounding() {
+    let mut cases = Vec::new();
+    for (name, rc) in [("down", 1), ("up", 2), ("zero", 3)] {
+        for (label, lanes, bytes) in [
+            ("vmulss", 32, asm(|a| a.vmulss(xmm0, xmm1, xmm2))),
+            ("vmulsd", 64, asm(|a| a.vmulsd(xmm0, xmm1, xmm2))),
+            ("vmulps", 32, asm(|a| a.vmulps(ymm0, ymm1, ymm2))),
+            ("vmulpd", 64, asm(|a| a.vmulpd(ymm0, ymm1, ymm2))),
+        ] {
+            cases.push(
+                Case::float(format!("{label} rc={name}"), lanes, bytes)
                     .wide()
                     .rounding(rc),
             );
