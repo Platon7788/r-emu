@@ -119,7 +119,7 @@ pub type ExportsOf<'a> = dyn Fn(u64) -> Option<Vec<PeExport>> + Sync + 'a;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeImportsRebuildError {
     /// The module's headers could not be read as a PE's —
-    /// [`mapped_headers`]'s sentence.
+    /// [`mapped_headers`](crate::pe_image::mapped_headers)'s sentence.
     Headers {
         /// The module base.
         base: u64,
@@ -1466,7 +1466,7 @@ pub struct ImportDirectoryBuilder {
 
 impl ImportDirectoryBuilder {
     /// A builder for `width`-wide thunks — `ThunkWidth::of(&image)`, or the
-    /// width [`mapped_headers`] reports.
+    /// width [`mapped_headers`](crate::pe_image::mapped_headers) reports.
     pub fn new(width: ThunkWidth) -> Self {
         ImportDirectoryBuilder {
             imports: Vec::new(),

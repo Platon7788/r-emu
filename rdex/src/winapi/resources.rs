@@ -27,8 +27,8 @@
 //! # The language a `FindResourceW` asks for
 //!
 //! Windows substitutes the calling thread's UI language and then the user's;
-//! this environment has neither, so [`WinEnvState::resource_languages`] carries
-//! an invented pair — `en-US` twice, [`EMULATED_RESOURCE_LANGUAGES`] — and the
+//! this environment has neither, so [`WinEnvState::resource_languages`](crate::WinEnvState#structfield.resource_languages) carries
+//! an invented pair — `en-US` twice, [`EMULATED_RESOURCE_LANGUAGES`](crate::pe_resources::EMULATED_RESOURCE_LANGUAGES) — and the
 //! fallback order from there is the one the host was measured to follow. See
 //! [`crate::pe_resources::language_fallback`] for the order and the
 //! measurement.

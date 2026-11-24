@@ -29,7 +29,7 @@
 //! executable section ([`PeImage::is_code_rva`], one bit test on the page
 //! bitmap built at load), and an address-taken IAT entry must lie inside
 //! the image. One that does not is **dropped and named** — a
-//! [`Severity::Degraded`] `PE0018` entry in the [`Diagnostics`] beside the
+//! [`Severity::Degraded`](crate::Severity::Degraded) `PE0018` entry in the [`Diagnostics`] beside the
 //! list, never a silent omission and never a seed the consumer would
 //! disassemble as garbage. An export that names data (an exported table,
 //! `seeds_dispatch_table` in the fixture) is not a seed and not a finding:
@@ -223,7 +223,7 @@ pub fn entry_points(image: &PeImage) -> Result<Vec<Seed>> {
 
 /// [`entry_points`] with the findings: every table entry dropped for
 /// lying outside a code section (or, for an IAT entry, outside the image)
-/// is a `PE0018` [`Severity::Degraded`] entry naming the table and the
+/// is a `PE0018` [`Severity::Degraded`](crate::Severity::Degraded) entry naming the table and the
 /// address. A table a reader refuses (over its ceiling, outside the image)
 /// is an error, never a shorter list.
 pub fn entry_points_with_diagnostics(image: &PeImage) -> Result<(Vec<Seed>, Diagnostics)> {

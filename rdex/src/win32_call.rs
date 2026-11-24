@@ -1,16 +1,12 @@
 //! Outbound marshalling for the four 32-bit Windows calling conventions.
 //!
-//! # Why this is a sibling of [`setup_fastcall`] and not a generalisation of it
+//! # A separate frame builder for Win32
 //!
-//! [`CallingConvention::setup_fastcall`] is the only marshaller in this crate
-//! with a hardware oracle behind it (`rdex/tests/win64_abi_oracle.rs`), and its
-//! header records why that matters: it once shipped four independent bugs, and
-//! the suite written to prove the fix contained a test that checked the
-//! *call-site* stack slot rather than the *callee-entry* one and passed anyway.
-//! Rewriting it into a table-driven marshaller that also serves an unproven
-//! 32-bit path would put the proven half at risk to save duplicating three
-//! dozen lines. So this file duplicates them, and the two are checked
-//! separately.
+//! [`CallingConvention::setup_fastcall`](crate::CallingConvention::setup_fastcall)
+//! builds a Microsoft x64 frame. Win32 instead assigns 4-byte slots, may use
+//! ECX and EDX for arguments, and may require the callee to pop stack arguments.
+//! The two paths have separate host oracles: `tests/win32_abi_oracle.rs` and
+//! `tests/win64_abi_oracle.rs` compare calls for their respective ABIs.
 //!
 //! What the two do share is [`ReturnKind`] — deliberately, because the sharing
 //! is what makes Win64 **reject** [`ReturnKind::InRegisterPair`] and
@@ -309,8 +305,10 @@ pub struct MarshalledWin32Call {
 /// `this`, so an ineligible first argument is a refusal rather than a slide.
 ///
 /// A [`ReturnKind::ViaHiddenPointer`] return allocates its block in the stack
-/// data area and puts the address where [`Abi::hidden_return_pointer_place`]
-/// says, ahead of every declared argument.
+/// data area. In all four supported conventions its address occupies the first
+/// stack argument slot (just above the return address); it does not consume
+/// a register argument. [`MarshalledWin32Call::return_slot`](MarshalledWin32Call#structfield.return_slot)
+/// records the address for read-back.
 pub fn setup_win32_call(
     vm_context: &mut VMContext,
     abi: Abi,
@@ -658,8 +656,7 @@ mod tests {
         }
     }
 
-    /// The hidden return pointer is in a different place in each convention,
-    /// and each one moves the declared arguments differently.
+    /// The hidden pointer takes the first stack slot; declared register arguments keep their places.
     #[test]
     fn the_hidden_return_pointer_sits_where_the_convention_puts_it() {
         // Fastcall: the pointer does **not** take ECX. Both declared arguments

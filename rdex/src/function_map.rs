@@ -15,7 +15,7 @@
 //!
 //! | evidence | gives | read by |
 //! |---|---|---|
-//! | `.pdata` (x64) | the **extent** `Begin..End` of every function that unwinds, and its chained fragments ([`UNW_FLAG_CHAININFO`], `RUNTIME_FUNCTION_INDIRECT`) joined to their primary. The **start** is `Begin` unless `Begin` is inside the `int3` alignment filler between functions, when it is the first byte after that filler and the extent is left as read ("A `BeginAddress` in the filler", below) | [`read_pe_exception_directory`](crate::pe_exception::read_pe_exception_directory), [`chain_parent`], [`discovery::pdata_start`] |
+//! | `.pdata` (x64) | the **extent** `Begin..End` of every function that unwinds, and its chained fragments ([`UNW_FLAG_CHAININFO`](crate::pe_exception::UNW_FLAG_CHAININFO), `RUNTIME_FUNCTION_INDIRECT`) joined to their primary. The **start** is `Begin` unless `Begin` is inside the `int3` alignment filler between functions, when it is the first byte after that filler and the extent is left as read ("A `BeginAddress` in the filler", below) | [`read_pe_exception_directory`](crate::pe_exception::read_pe_exception_directory), [`chain_parent`](crate::pe_exception::chain_parent), [`discovery::pdata_start`] |
 //! | the entry point, TLS callbacks | starts, named by the header ([`Name::HeaderDerived`], [`Name::TlsCallback`]) | [`PeImage::entry_point_rva`], [`PeImage::tls_callbacks`] |
 //! | Guard CF function table | a start per address-taken function | [`read_guard_table`] |
 //! | SafeSEH table (x86) | starts — the one list x86 has, where there is no `.pdata` | [`read_se_handler_table`] |
@@ -243,7 +243,7 @@
 //!
 //! Every table above is read through the crate's one reader for it, with
 //! that reader's ceilings and refusals. A table a reader refuses is left
-//! out of the map and named — a `PE0091` [`Severity::Degraded`] entry
+//! out of the map and named — a `PE0091` [`Severity::Degraded`](crate::Severity::Degraded) entry
 //! quoting the refusal — and the map is built from the rest: a sample
 //! whose export directory is hostile still gets its `.pdata` extents. The
 //! map is bounded by the ceilings of the readers it is built from

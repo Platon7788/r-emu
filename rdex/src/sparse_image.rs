@@ -24,22 +24,21 @@
 //! sector. So a range the size of a section is, as a rule, **not** one run
 //! of stored bytes, and a reader of a whole section reads it in pieces.
 //!
-//! * **A range of any size, for a scan** — [`chunks`](SparseImage::chunks):
-//!   the range in address order as [`Chunk::Held`] (borrowed stored bytes) and
-//!   [`Chunk::Zero`] (a length of zero fill). It allocates nothing and a
-//!   stretch of zero fill is one piece, so a scan — strings, pointer slots, a
-//!   page map — costs what the image holds, whatever the range declares.
-//! * **A few bytes at an RVA** — [`read_into`](SparseImage::read_into) a
-//!   buffer the caller holds (a pointer, a header, an instruction window),
-//!   zeros where nothing is stored; or [`read_u16`](SparseImage::read_u16) /
-//!   [`read_u32`](SparseImage::read_u32) / [`read_u64`](SparseImage::read_u64).
-//! * **A range as one borrowed slice** — [`slice`](SparseImage::slice): only
-//!   when the range lies inside one run of stored bytes, or wholly in zero
-//!   fill of at most [`ZERO_CHUNK`] bytes. It is `None` for a range that runs
-//!   from a section's raw data into its zero fill (its `.bss` tail, or the
-//!   alignment tail every section has) and for one that crosses from one run
-//!   into the next (the end of `.text` and the start of `.rdata`): a caller
-//!   that must see such a range reads it with `chunks` or `read_into`.
+//! Use the [`ByteSource`] implementation on [`PeImage`](crate::PeImage) for
+//! the mapped view. It distinguishes zero fill from unmapped, truncated, or
+//! uncaptured data. [`SparseImage::runs`] iterates just the stored bytes.
+//!
+//! * **Scan a range** with [`ByteSource::chunks`]. Each [`Chunk`] identifies
+//!   either held bytes or a length of zero fill or missing data; a large
+//!   zero-filled range need not be materialized.
+//! * **Copy into caller storage** with [`ByteSource::read_into`]. Zero fill
+//!   supplies zeros; a gap is an error. To read a word from the sparse image
+//!   itself use [`SparseImage::read_u16`], [`SparseImage::read_u32`], or
+//!   [`SparseImage::read_u64`].
+//! * **Borrow one contiguous range** with [`ByteSource::slice`]. If the range
+//!   cannot be lent as one slice (for example, it crosses from stored bytes
+//!   into zero fill), it returns a [`SliceGap`](crate::byte_source::SliceGap).
+//!   Use chunks or read into a buffer when borrowing is not required.
 //! * **A bounded range, borrowed when it can be** — [`get`](SparseImage::get),
 //!   assembled into a buffer of the range's length otherwise. The caller bounds
 //!   the range; a range the file declares is read with `chunks`.

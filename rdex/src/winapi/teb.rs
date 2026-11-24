@@ -10,7 +10,7 @@
 //! reading `TEB+0x68` returns a number, the guest branches on it, and nothing
 //! anywhere reports a problem. The whole of Stage 6.3 is that failure class,
 //! and this module is where it is removed: the offsets become a function of
-//! [`ProcessArchitecture`], and a caller that has not said which architecture
+//! [`ProcessArchitecture`](crate::ProcessArchitecture), and a caller that has not said which architecture
 //! it means cannot reach one.
 //!
 //! # The numbers are measured, not tabulated

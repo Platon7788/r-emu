@@ -6,20 +6,20 @@
 //! [`PeImage`] maps and relocates; it does not bind. The reason is stated in its
 //! own header and repeated here because it decides the shape of this module: an
 //! import resolves to a *trampoline address*, and the trampoline region does not
-//! exist until [`WindowsEnvironment::install`] has probed the guest address
+//! exist until [`WindowsEnvironment::install`](crate::WindowsEnvironment::install) has probed the guest address
 //! space for somewhere to put it. So binding is
-//! [`FunctionExecutor::bind_pe_imports`], run **after**
-//! [`install_windows_environment`](FunctionExecutor::install_windows_environment),
+//! [`FunctionExecutor::bind_pe_imports`](crate::FunctionExecutor::bind_pe_imports), run **after**
+//! [`install_windows_environment`](crate::FunctionExecutor::install_windows_environment),
 //! and there is no ordering in which `PeProcess::open` could have done it.
 //!
 //! # Every import gets a trampoline, including the ones with no shim
 //!
 //! This is the load-bearing decision, and it is the one `winapi/loader.rs`
 //! already argues for `LoadLibraryA` and `GetProcAddress`. An import this layer
-//! does not implement is [`declare`](WindowsEnvironment::declare)d: it gets a
+//! does not implement is [`declare`](crate::WindowsEnvironment::declare)d: it gets a
 //! real, non-null, callable address with no handler behind it. The load
 //! therefore succeeds, and the failure — when it comes — comes at the **call
-//! site**, from [`WindowsEnvironment::on_interrupt`], naming the API.
+//! site**, from [`WindowsEnvironment::on_interrupt`](crate::WindowsEnvironment::on_interrupt), naming the API.
 //!
 //! The alternative, leaving the IAT slot at whatever the file put there or
 //! zeroing it, is worse in a way that is easy to underrate. A guest that calls
@@ -40,7 +40,7 @@
 //!
 //! Relocations are applied into the image [`PeProcess`](crate::PeProcess) owns,
 //! *before* the memory is handed out, because
-//! [`reset_for_reuse`](FunctionExecutor::reset_for_reuse) resets the CoW overlay
+//! [`reset_for_reuse`](crate::FunctionExecutor::reset_for_reuse) resets the CoW overlay
 //! to the base and an unrelocated image is silently wrong.
 //!
 //! The IAT is written the other way round — through the engine, into the
@@ -83,7 +83,7 @@
 //!   stale here, because the addresses in it name a `kernel32` this process does
 //!   not have. The IAT is rewritten from the name table regardless.
 //! - **Delay-load** imports are enumerated by [`read_pe_delay_imports`]. Binding
-//!   them into the IAT is optional via [`FunctionExecutor::bind_pe_delay_imports`]:
+//!   them into the IAT is optional via [`FunctionExecutor::bind_pe_delay_imports`](crate::FunctionExecutor::bind_pe_delay_imports):
 //!   real Windows fills those slots lazily through a helper that calls
 //!   `LoadLibrary`/`GetProcAddress`, and that path still works here. Eager bind
 //!   is for analysis hosts and images that expect every delay slot to be live
@@ -139,7 +139,7 @@ use crate::pe_image::{ImageSource, PeImage};
 ///    already-generic [`ImportThunkList::next`](object::read::pe::ImportThunkList::next);
 /// 2. **which bit is the ordinal flag** — bit 63 at 64-bit, bit **31** at
 ///    32-bit — which comes free from the same dispatch, because
-///    `object`'s [`ImageThunkData`] implementations encode it;
+///    `object`'s [`ImageThunkData`](object::read::pe::ImageThunkData) implementations encode it;
 /// 3. **how many bytes the store writes**, and therefore whether a given
 ///    trampoline address may be stored at all.
 ///
@@ -148,7 +148,7 @@ use crate::pe_image::{ImageSource, PeImage};
 /// the *only* defence, and it meant a PE32 image could not be bound at all,
 /// because the trampoline band was above 4 GiB. Stage 6.2 built the 32-bit band
 /// and X6 made [`PeProcess`](crate::PeProcess) report `X86`, so
-/// [`WindowsEnvironment::from_process`] now places the trampolines at
+/// [`WindowsEnvironment::from_process`](crate::WindowsEnvironment::from_process) now places the trampolines at
 /// `0x7040_0000` for a 32-bit guest and every slot fits by construction. **The
 /// refusal stays**, because a loud backstop for an invariant is not redundant
 /// with the invariant — it is what turns a future band that moved into a
@@ -305,7 +305,7 @@ pub struct BoundImport {
     pub implemented: bool,
 }
 
-/// What [`FunctionExecutor::bind_pe_imports`] did.
+/// What [`FunctionExecutor::bind_pe_imports`](crate::FunctionExecutor::bind_pe_imports) did.
 #[derive(Clone, Debug, Default)]
 pub struct ImportBinding {
     pub(crate) entries: Vec<BoundImport>,

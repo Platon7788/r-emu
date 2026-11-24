@@ -1,5 +1,5 @@
 //! The known-interface table, and the code-derived rule that recognises a
-//! `QueryInterface` (see [`crate::pointer_tables`] for the rule and its measurement).
+//! `QueryInterface` (see [`crate::pointer_tables`](mod@crate::pointer_tables) for the rule and its measurement).
 //!
 //! Each row is an interface the Windows SDK declares with
 //! `MIDL_INTERFACE("…")`, its IID in `GUID` byte order, and its method names
@@ -48,7 +48,7 @@ const IUNKNOWN: &[&str] = &["QueryInterface", "AddRef", "Release"];
 /// constant is one of these carries the name; any other IID a
 /// `QueryInterface` compares is reported with `interface: None`. The table
 /// names IIDs — it is not the COM rule, which is code-derived (the module
-/// doc of [`crate::pointer_tables`]).
+/// doc of [`crate::pointer_tables`](mod@crate::pointer_tables)).
 pub const KNOWN_INTERFACES: &[KnownInterface] = &[
     KnownInterface {
         name: "IUnknown",
@@ -370,7 +370,7 @@ pub(crate) struct QueryInterface {
 
 /// Whether the function `slot` points at answers `QueryInterface` by
 /// comparing its second argument's two 8-byte halves against IID constants
-/// (x64 only; see the module doc of [`crate::pointer_tables`]). `None` for
+/// (x64 only; see the module doc of [`crate::pointer_tables`](mod@crate::pointer_tables)). `None` for
 /// anything else — which includes every WRL `QueryInterface` that answers
 /// through a helper call.
 /// The function a vtable slot reaches through `this`-adjusting thunks

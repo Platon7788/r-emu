@@ -137,7 +137,7 @@
 //!
 //! # The unwinder, guest-visible (hardening wave 5, task 2)
 //!
-//! Wave 5's task 1 built [`virtual_unwind`] and compared it with the host's
+//! Wave 5's task 1 built [`virtual_unwind`](crate::unwind::virtual_unwind) and compared it with the host's
 //! `RtlVirtualUnwind` frame for frame; the four shims below are how a guest
 //! reaches it, each compared with the host's own export in
 //! `tests/unwind_host_oracle.rs` — the shim called through its trampoline

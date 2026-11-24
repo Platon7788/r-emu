@@ -8,7 +8,7 @@
 //!
 //! # Relocations are applied before the memory is handed out
 //!
-//! [`PeImage`] relocates into its own image (a [`SparseImage`](crate::pe_image::SparseImage) since task FUZZ-F1), and [`create_memory`] copies
+//! [`PeImage`] relocates into its own image (a [`SparseImage`](crate::pe_image::SparseImage) since task FUZZ-F1), and [`create_memory`](crate::ProcessTrait::create_memory) copies
 //! that image into a fresh [`OwnedMemory`]. The engine then wraps that in a
 //! [`CowMemory`](remu64::memory::CowMemory), so every guest write lands in the
 //! overlay and the relocated image is the *base*.

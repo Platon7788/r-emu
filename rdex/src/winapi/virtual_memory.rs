@@ -186,7 +186,7 @@ pub use crate::address_space::DEFAULT_VIRTUAL_BASE;
 /// [`AddressSpaceLayout`](crate::AddressSpaceLayout).
 const DEFAULT_SEARCH_SPAN: u64 = DEFAULT_HEAP_BASE - DEFAULT_VIRTUAL_BASE;
 
-/// How far [`query`] will walk looking for the end of a region. Lives in the
+/// How far [`virtual_query`] will walk looking for the end of a region. Lives in the
 /// ceilings registry since wave 6 (D7); re-exported here.
 pub use crate::limits::MAX_REGION_SCAN_BYTES;
 

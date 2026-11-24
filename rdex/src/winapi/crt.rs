@@ -212,7 +212,7 @@ pub const ERANGE: u64 = 34;
 /// Each store stops at the next page boundary, so a fill that runs off the end
 /// of a mapping writes every byte below the boundary and then faults — which is
 /// what `rep stosb` does, and what this stopped doing when
-/// [`MemoryTrait::write`] became all-or-nothing.
+/// [`MemoryTrait::write`](remu64::memory::MemoryTrait::write) became all-or-nothing.
 pub fn fill(engine: &mut GuestEngine, destination: u64, value: u8, count: u64) -> Result<()> {
     let block = [value; CHUNK];
     let mut done = 0u64;

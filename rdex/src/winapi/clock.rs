@@ -6,7 +6,7 @@
 //! the place where it is easiest to be *plausibly* wrong, so the rule is
 //! stated once, here:
 //!
-//! # They answer from [`CpuState::tsc`], never from the host clock
+//! # They answer from [`CpuState::tsc`](remu64::CpuState#structfield.tsc), never from the host clock
 //!
 //! `remu64/src/cpu.rs` already argued this for `RDTSC` and the argument
 //! transfers without modification: the TSC is *"deliberately a counter rather
@@ -165,7 +165,7 @@ pub fn get_tick_count_64(call: &mut ApiCall<'_>) -> Result<u64> {
 /// Sleeping the *host* thread would burn real seconds of an analysis run to
 /// simulate a delay nothing is waiting for, and it would still not make the
 /// guest's own `GetTickCount` move — the counter these clocks read from is
-/// [`CpuState::tsc`](remu64::cpu::CpuState), and only advancing it makes a
+/// [`CpuState::tsc`](remu64::CpuState#structfield.tsc), and only advancing it makes a
 /// `Sleep(500)` observable to the code that asked for it. So the whole
 /// requested interval is added to the TSC and the call returns immediately: a
 /// guest that sleeps and then measures sees the delay it asked for, and the run

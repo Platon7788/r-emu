@@ -858,7 +858,7 @@ pub struct Landing {
     pub context: GuestContext,
 }
 
-/// The dispatcher's state, kept in [`WinEnvState::exceptions`].
+/// The dispatcher's state, kept in [`WinEnvState::exceptions`](crate::WinEnvState#structfield.exceptions).
 ///
 /// Every field but the unhandled filter is crate-private since wave 6 task
 /// H2-C (a declared break): the loops own them, and the doors below read

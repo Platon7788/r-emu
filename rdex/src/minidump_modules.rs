@@ -18,7 +18,7 @@
 //!   written — never for `.data`, `.bss` or the IAT, whose file bytes are not
 //!   the process's.
 //! - **Call stacks** ([`MinidumpLoader::call_stack_of`] and its siblings):
-//!   [`crate::call_stack`] over that view, bounded by the thread's own stack
+//!   [`crate::call_stack()`] over that view, bounded by the thread's own stack
 //!   descriptor.
 //! - **Hidden modules** ([`MinidumpLoader::hidden_modules`]): five kinds of
 //!   evidence that an image is in the process without being in the list a
@@ -619,7 +619,7 @@ impl MinidumpLoader<'_> {
     /// `MiniDumpNormal` dump's modules are unwound from their files, with the
     /// dump's dynamic function tables, bounded by the thread's stack. Never
     /// scans; the last frame names why the walk ended. See
-    /// [`crate::call_stack`].
+    /// [`crate::call_stack()`].
     pub fn call_stack_of(&self, thread_id: u32, max_frames: usize) -> Result<Vec<Frame>> {
         self.call_stack_of_with(thread_id, &CallStackOptions::new(max_frames))
     }
