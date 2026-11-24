@@ -5,7 +5,7 @@
 //! guard is `deny` rather than `forbid`.
 #![deny(unsafe_code)]
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use rdex::pe_symbolizer::PeSymbolizer;
 use rdex::{ArgumentType, DumpExec, FName, FString};
@@ -34,8 +34,125 @@ struct Cli {
     function_address: Option<String>,
 
     /// Function arguments in format: 42, ptr:0x7ff000000, 3.14, fname:123,456, fstring:max_size[:initial_text], etc.
+    /// FString capacity and initial length are in UTF-16 code units; the combined
+    /// input capacity and combined output length are each limited to 65536 units.
     #[arg(trailing_var_arg = true)]
     args: Vec<String>,
+}
+
+// CLI policy, not a change to the guest ABI or the library's memory limits.
+// Input counts writable capacity; output counts initialized UTF-16 code units.
+const CLI_FSTRING_UNITS: usize = 64 * 1024;
+
+fn parse_fstring(spec: &str, remaining_units: usize) -> Result<FString> {
+    let (capacity, text) = spec.split_once(':').unwrap_or((spec, ""));
+    let capacity = capacity
+        .parse::<usize>()
+        .context("invalid FString capacity")?;
+    anyhow::ensure!(
+        capacity <= remaining_units,
+        "FString capacity {capacity} exceeds remaining CLI limit {remaining_units}"
+    );
+    let mut data = Vec::with_capacity(capacity);
+    for unit in text.encode_utf16() {
+        anyhow::ensure!(
+            data.len() < capacity,
+            "initial text exceeds FString capacity {capacity} UTF-16 units"
+        );
+        data.push(unit);
+    }
+    let num = data.len() as i32;
+    // Win64 marshals data.len(), not Vec::capacity() or the guest's Max.
+    data.resize(capacity, 0);
+    Ok(FString {
+        data: (capacity != 0).then_some(data),
+        num,
+        max: capacity as i32,
+    })
+}
+
+fn parse_arguments(args: &[String]) -> Result<Vec<ArgumentType>> {
+    let mut function_args = Vec::new();
+    let mut remaining_units = CLI_FSTRING_UNITS;
+    for arg in args {
+        if let Some(rest) = arg.strip_prefix("ptr:0x") {
+            let ptr_value = u64::from_str_radix(rest, 16)
+                .map_err(|_| anyhow::anyhow!("Invalid pointer argument: {}", arg))?;
+            function_args.push(ArgumentType::Pointer(ptr_value));
+        } else if let Some(rest) = arg.strip_prefix("ptr:") {
+            let ptr_value = rest
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("Invalid pointer argument: {}", arg))?;
+            function_args.push(ArgumentType::Pointer(ptr_value));
+        } else if let Some(rest) = arg.strip_prefix("fname:") {
+            let parts: Vec<&str> = rest.split(',').collect();
+            if parts.len() != 2 {
+                return Err(anyhow::anyhow!(
+                    "FName format should be 'fname:comparison_index,value': {}",
+                    arg
+                ));
+            }
+            let comparison_index = parts[0]
+                .parse::<i32>()
+                .map_err(|_| anyhow::anyhow!("Invalid comparison_index in FName: {}", parts[0]))?;
+            let value = parts[1]
+                .parse::<i32>()
+                .map_err(|_| anyhow::anyhow!("Invalid value in FName: {}", parts[1]))?;
+            function_args.push(ArgumentType::FName(FName {
+                comparison_index,
+                value,
+            }));
+        } else if let Some(rest) = arg.strip_prefix("fstring:") {
+            let value = parse_fstring(rest, remaining_units)?;
+            remaining_units -= value.max as usize;
+            function_args.push(ArgumentType::FString(value));
+        } else if arg.contains('.') {
+            let float_value = arg
+                .parse::<f64>()
+                .map_err(|_| anyhow::anyhow!("Invalid float argument: {}", arg))?;
+            function_args.push(ArgumentType::Float(float_value));
+        } else {
+            let int_value = arg
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("Invalid integer argument: {}", arg))?;
+            function_args.push(ArgumentType::Integer(int_value));
+        }
+    }
+
+    Ok(function_args)
+}
+
+fn execute_and_read_outputs(
+    executor: &mut rdex::FunctionExecutor<'_>,
+    address: u64,
+    args: Vec<ArgumentType>,
+) -> Result<(u64, Vec<FString>)> {
+    executor
+        .execute_function(address, args)
+        .context("function execution failed")?;
+    let outputs = executor
+        .read_fstring_outputs_bounded(CLI_FSTRING_UNITS)
+        .context("failed to read FString outputs")?;
+    Ok((executor.get_return_value(), outputs))
+}
+
+fn write_string_data(out: &mut impl std::io::Write, data: Option<&[u16]>) -> std::io::Result<()> {
+    // None from bounded read-back means zero initialized units, not necessarily
+    // a null guest pointer. Quote debug-style so control characters stay data.
+    let units = data.unwrap_or_default();
+    match String::from_utf16(units) {
+        Ok(text) => writeln!(out, "    data: {text:?}"),
+        Err(_) => {
+            write!(out, "    data (raw): [")?;
+            for (index, unit) in units.iter().enumerate() {
+                if index != 0 {
+                    write!(out, ", ")?;
+                }
+                write!(out, "{unit:04x}")?;
+            }
+            writeln!(out, "]")
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -68,67 +185,7 @@ fn main() -> Result<()> {
     }
     .map_err(|_| anyhow::anyhow!("Invalid function address: {}", function_address_str))?;
 
-    let mut function_args = Vec::new();
-    for arg in &cli.args {
-        if let Some(rest) = arg.strip_prefix("ptr:0x") {
-            let ptr_value = u64::from_str_radix(rest, 16)
-                .map_err(|_| anyhow::anyhow!("Invalid pointer argument: {}", arg))?;
-            function_args.push(ArgumentType::Pointer(ptr_value));
-        } else if let Some(rest) = arg.strip_prefix("ptr:") {
-            let ptr_value = rest
-                .parse::<u64>()
-                .map_err(|_| anyhow::anyhow!("Invalid pointer argument: {}", arg))?;
-            function_args.push(ArgumentType::Pointer(ptr_value));
-        } else if let Some(rest) = arg.strip_prefix("fname:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if parts.len() != 2 {
-                return Err(anyhow::anyhow!(
-                    "FName format should be 'fname:comparison_index,value': {}",
-                    arg
-                ));
-            }
-            let comparison_index = parts[0]
-                .parse::<i32>()
-                .map_err(|_| anyhow::anyhow!("Invalid comparison_index in FName: {}", parts[0]))?;
-            let value = parts[1]
-                .parse::<i32>()
-                .map_err(|_| anyhow::anyhow!("Invalid value in FName: {}", parts[1]))?;
-            function_args.push(ArgumentType::FName(FName {
-                comparison_index,
-                value,
-            }));
-        } else if let Some(rest) = arg.strip_prefix("fstring:") {
-            let parts: Vec<&str> = rest.splitn(2, ':').collect();
-            let max_size = parts[0]
-                .parse::<i32>()
-                .map_err(|_| anyhow::anyhow!("Invalid max_size in FString: {}", parts[0]))?;
-
-            let (data, num) = if parts.len() > 1 && !parts[1].is_empty() {
-                // Convert UTF-8 string to UTF-16
-                let utf16_data: Vec<u16> = parts[1].encode_utf16().collect();
-                let num = utf16_data.len() as i32;
-                (Some(utf16_data), num)
-            } else {
-                (None, 0)
-            };
-
-            function_args.push(ArgumentType::FString(FString {
-                data,
-                num,
-                max: max_size,
-            }));
-        } else if arg.contains('.') {
-            let float_value = arg
-                .parse::<f64>()
-                .map_err(|_| anyhow::anyhow!("Invalid float argument: {}", arg))?;
-            function_args.push(ArgumentType::Float(float_value));
-        } else {
-            let int_value = arg
-                .parse::<u64>()
-                .map_err(|_| anyhow::anyhow!("Invalid integer argument: {}", arg))?;
-            function_args.push(ArgumentType::Integer(int_value));
-        }
-    }
+    let function_args = parse_arguments(&cli.args)?;
 
     println!("Creating function executor...");
     // Always use PE symbolizer - it won't do anything if tracing is disabled
@@ -152,47 +209,139 @@ fn main() -> Result<()> {
         function_args.len()
     );
 
-    match executor.execute_function(function_address, function_args) {
-        Ok(_) => {
-            let return_value = executor.get_return_value();
-            println!("Function executed successfully!");
-            println!("Return value: 0x{:x} ({})", return_value, return_value);
-
-            // Display FString outputs
-            match executor.read_fstring_outputs() {
-                Ok(fstrings) => {
-                    if !fstrings.is_empty() {
-                        println!("\nFString outputs:");
-                        for (i, fstring) in fstrings.iter().enumerate() {
-                            println!("  FString[{}]:", i);
-                            println!("    num: {}", fstring.num);
-                            println!("    max: {}", fstring.max);
-                            if let Some(ref data) = fstring.data {
-                                // Convert UTF-16 to UTF-8 for display
-                                match String::from_utf16(data) {
-                                    Ok(text) => println!("    data: \"{}\"", text),
-                                    Err(_) => {
-                                        let hex_data: Vec<String> =
-                                            data.iter().map(|&x| format!("{:04x}", x)).collect();
-                                        println!("    data (raw): [{}]", hex_data.join(", "));
-                                    }
-                                }
-                            } else {
-                                println!("    data: null");
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Failed to read FString outputs: {}", e);
-                }
-            }
+    let (return_value, fstrings) =
+        execute_and_read_outputs(&mut executor, function_address, function_args)?;
+    println!("Function executed successfully!");
+    println!("Return value: 0x{:x} ({})", return_value, return_value);
+    if !fstrings.is_empty() {
+        println!("\nFString outputs:");
+        for (i, fstring) in fstrings.iter().enumerate() {
+            println!("  FString[{}]:", i);
+            println!("    num: {}", fstring.num);
+            println!("    max: {}", fstring.max);
+            write_string_data(&mut std::io::stdout().lock(), fstring.data.as_deref())?;
         }
-        Err(e) => {
-            eprintln!("Function execution failed: {}", e);
-            std::process::exit(1);
+    }
+    Ok(())
+}
+
+// CLI regression fixtures
+#[cfg(test)]
+mod parser_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Vec<ArgumentType>> {
+        parse_arguments(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn empty_and_initialized_strings_back_every_advertised_unit() {
+        let args = parse(&["fstring:3", "fstring:5:🙂:Z", "fstring:0:"]).unwrap();
+        let [
+            ArgumentType::FString(empty),
+            ArgumentType::FString(text),
+            ArgumentType::FString(null),
+        ] = args.as_slice()
+        else {
+            panic!("expected strings")
+        };
+        assert_eq!(
+            (empty.num, empty.max, empty.data.as_deref()),
+            (0, 3, Some(&[0; 3][..]))
+        );
+        assert_eq!((text.num, text.max), (4, 5));
+        assert_eq!(text.data.as_deref(), Some(&[0xd83d, 0xde42, 58, 90, 0][..]));
+        assert!(null.data.is_none());
+    }
+
+    #[test]
+    fn invalid_capacities_or_initializers_are_not_silently_accepted() {
+        for spec in [
+            "fstring:-1",
+            "fstring:0:A",
+            "fstring:1:🙂",
+            "fstring:65537",
+            "fstring:bad",
+        ] {
+            assert!(parse(&[spec]).is_err(), "accepted {spec}");
         }
     }
 
-    Ok(())
+    #[test]
+    fn capacity_is_shared_only_by_strings_in_the_same_call() {
+        assert!(parse(&["fstring:65535", "ptr:0x10", "fstring:2"]).is_err());
+        let exact = parse(&["fstring:65535", "42", "fstring:1:X"]).unwrap();
+        assert!(matches!(exact[1], ArgumentType::Integer(42)));
+        assert!(parse(&["fstring:65536"]).is_ok());
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/pe_fixture/mod.rs"]
+mod pe_fixture;
+
+#[cfg(test)]
+mod call_tests {
+    use super::*;
+    use pe_fixture::{Fixture, PREFERRED_BASE_64, Section, TEXT_RVA};
+
+    fn execute(code: &[u8], arg: &str) -> Result<(u64, Vec<FString>)> {
+        let pe = Fixture::x64().section(Section::text(code.to_vec())).build();
+        let process = rdex::PeProcess::from_bytes("cli-string.dll", &pe)?;
+        let mut executor = rdex::FunctionExecutor::new(&process)?;
+        execute_and_read_outputs(
+            &mut executor,
+            PREFERRED_BASE_64 + u64::from(TEXT_RVA),
+            parse_arguments(&[arg.to_owned()])?,
+        )
+    }
+
+    #[test]
+    fn guest_can_fill_the_last_reserved_unit_of_an_empty_or_initialized_output() {
+        // Read Data from RCX, store 'Z' at unit 2, set Num=3, return 42.
+        let leaf = [
+            0x48, 0x8b, 0x01, 0x66, 0xc7, 0x40, 0x04, 0x5a, 0, 0xc7, 0x41, 0x08, 3, 0, 0, 0, 0xb8,
+            42, 0, 0, 0, 0xc3,
+        ];
+        for (arg, expected) in [
+            ("fstring:3", [0, 0, 90]),
+            ("fstring:3:🙂", [0xd83d, 0xde42, 90]),
+        ] {
+            let (value, outputs) = execute(&leaf, arg).unwrap();
+            assert_eq!(value, 42);
+            let [s] = outputs.as_slice() else {
+                panic!("expected one output")
+            };
+            assert_eq!((s.num, s.max), (3, 3));
+            assert_eq!(s.data.as_deref(), Some(&expected[..]));
+        }
+    }
+
+    #[test]
+    fn a_returned_oversize_header_is_a_cli_error_not_a_successful_call_result() {
+        // A callee may replace the descriptor: admission of the input is
+        // not a bound on output. Return Num=Max=65537 without touching Data.
+        let leaf = [0xc7, 0x41, 8, 1, 0, 1, 0, 0xc7, 0x41, 12, 1, 0, 1, 0, 0xc3];
+        let err = execute(&leaf, "fstring:1").unwrap_err();
+        assert_eq!(err.to_string(), "failed to read FString outputs");
+        assert!(err.root_cause().to_string().contains("limit"));
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::write_string_data;
+
+    #[test]
+    fn empty_control_and_nonunicode_outputs_are_unambiguous() {
+        for (data, expected) in [
+            (None, "    data: \"\"\n"),
+            (Some(&[10, 34][..]), "    data: \"\\n\\\"\"\n"),
+            (Some(&[0xd800, 0][..]), "    data (raw): [d800, 0000]\n"),
+        ] {
+            let mut out = Vec::new();
+            write_string_data(&mut out, data).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+        }
+    }
 }
