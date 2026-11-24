@@ -231,6 +231,26 @@ fixed, changing the fifth from 16 to 17 must change the unsigned result from
 address. The check does not require the optional probe oracle, PDB symbols, or
 the CLI; it does not test cancellation, timeouts or general DLL compatibility.
 
+**One-command embedding acceptance (Windows x64, MSVC, Python 3.8+).**
+From the repository root with the locked Cargo dependencies available offline:
+
+```powershell
+python rdex/tests/embedding_pack/run.py --features minimal > minimal-receipt.json
+# Check $LASTEXITCODE before accepting the receipt. Repeat for the default feature set:
+python rdex/tests/embedding_pack/run.py --features default > default-receipt.json
+```
+
+Each invocation builds the standalone example and both integration binaries together,
+then runs them under the host lock. Exit zero and JSON `accepted: true` require
+named cases for normal returns, wrong machine/export, import error, failed frame
+read-back and isolated reuse, evidence of the actual compiler-built DLL (no silent
+skip), and all four expected standalone results. The receipt records the commit,
+tracked worktree status, linked library and executable identities, fixture SHA-256,
+resolved features, commands and runtime diagnostics. Compare receipts from clean
+tracked trees at the same commit when handing off a candidate. The pack neither
+changes VectRE nor enables a runtime mode that needs undoing. It does not certify
+cancellation, arbitrary PE/dump handling, speed, or the full release gate.
+
 **Read-back after a failed call.** Check the execution result first. Once a
 new frame starts marshalling, a failure in setup, guest execution or the Win32
 stack-discipline check leaves no aggregate return slot and no output strings.
