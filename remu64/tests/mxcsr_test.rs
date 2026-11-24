@@ -266,3 +266,53 @@ fn scalar_division_obeys_mxcsr_for_recurring_tiny_and_exceptional_results() {
         }
     }
 }
+
+#[test]
+fn narrowing_sets_flags_for_the_same_rounding_mode_as_the_value() {
+    let max = f32::MAX.to_bits();
+    let min = f32::MIN_POSITIVE.to_bits();
+    let inf = f32::INFINITY.to_bits();
+    let max64 = f64::from(f32::MAX).to_bits();
+    let min64 = f64::from(f32::MIN_POSITIVE).to_bits();
+    let two128 = 1151_u64 << 52;
+    // Positive magnitude: expected output and new flags by nearest/down/up/zero.
+    // For negative inputs, downward and upward exchange roles.
+    let rows = [
+        (max64 + 1, [max, max, inf, max], [32, 32, 40, 32]),
+        (two128 - 1, [inf, max, inf, max], [40, 32, 40, 32]),
+        (two128, [inf, max, inf, max], [40; 4]),
+        (max64, [max; 4], [0; 4]),
+        (min64 - 1, [min, min - 1, min, min - 1], [32, 48, 32, 48]),
+        // Half a subnormal step below MIN_NORMAL: tiny at full precision
+        // even when the final rounded f32 is normal.
+        (min64 - (1 << 29), [min, min - 1, min, min - 1], [48; 4]),
+        (f64::from(f32::from_bits(1)).to_bits(), [1; 4], [0; 4]),
+        (1, [0, 0, 1, 0], [50; 4]), // f64 denormal operand, tiny and inexact
+        (0, [0; 4], [0; 4]),
+        (f64::INFINITY.to_bits(), [inf; 4], [0; 4]),
+    ];
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    e.memory.write(0x1000, &[0xf2, 0x0f, 0x5a, 0xc1]).unwrap(); // cvtsd2ss xmm0,xmm1
+    let upper = 0x1234_5678_9abc_def0_a55a_a55a_0000_0000u128;
+    for (src, bits, flags) in rows {
+        for negative in [false, true] {
+            for rc in 0..4usize {
+                let dir = if negative { [0, 2, 1, 3][rc] } else { rc };
+                for prior in [0, 4] {
+                    let initial = 0x1f80 | ((rc as u32) << 13) | prior;
+                    e.cpu.mxcsr = initial;
+                    e.ymm_write(Register::YMM0, [upper, !upper]);
+                    e.xmm_write(Register::XMM1, u128::from(src | u64::from(negative) << 63));
+                    e.emu_start(0x1000, 0, 0, 1).unwrap();
+                    let want = bits[dir] | u32::from(negative) << 31;
+                    assert_eq!(
+                        (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                        ([upper | u128::from(want), !upper], initial | flags[dir]),
+                        "narrow src={src:x} negative={negative} rc={rc}"
+                    );
+                }
+            }
+        }
+    }
+}

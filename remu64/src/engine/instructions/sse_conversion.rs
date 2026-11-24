@@ -20,7 +20,8 @@
 //! cases, a second place for them to be *differently* wrong.
 
 use super::fp_exceptions::{
-    FpFlags, convert_float_flags, flagged_float_to_int, flagged_round, int_to_float_flags,
+    FpFlags, flagged_float_to_int, flagged_round, int_to_float_flags, narrow_with_flags,
+    widen_with_flags,
 };
 use super::sse_arithmetic::map_lanes;
 use super::{RoundingMode, SseFloat};
@@ -331,8 +332,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let flags = FpFlags::new();
         self.convert_packed(inst, "CVTPS2PD", 32, 64, vex, |v| {
             let lane = f32::from_bits(v as u32);
-            flags.raise(convert_float_flags::<f32, f64>(lane));
-            f64::from(lane).to_bits()
+            let (value, raised) = widen_with_flags(lane);
+            flags.raise(raised);
+            value.to_bits()
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
@@ -346,8 +348,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let flags = FpFlags::new();
         self.convert_packed(inst, "CVTPD2PS", 64, 32, vex, |v| {
             let lane = f64::from_bits(v);
-            flags.raise(convert_float_flags::<f64, f32>(lane));
-            u64::from(mode.narrow_f64_to_f32(lane).to_bits())
+            let (value, raised) = narrow_with_flags(lane, mode);
+            flags.raise(raised);
+            u64::from(value.to_bits())
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
@@ -514,8 +517,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let op = Self::scalar_source_index(inst);
         let src = self.sse_scalar_source(inst, op, 32, "CVTSS2SD")?;
         let lane = f32::from_bits(src as u32);
-        self.raise_mxcsr(convert_float_flags::<f32, f64>(lane));
-        let value = f64::from(lane);
+        let (value, raised) = widen_with_flags(lane);
+        self.raise_mxcsr(raised);
         self.write_scalar_lane(inst, 64, u128::from(value.to_bits()), vex)
     }
 
@@ -525,8 +528,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src = self.sse_scalar_source(inst, op, 64, "CVTSD2SS")?;
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
         let lane = f64::from_bits(src as u64);
-        self.raise_mxcsr(convert_float_flags::<f64, f32>(lane));
-        let value = mode.narrow_f64_to_f32(lane);
+        let (value, raised) = narrow_with_flags(lane, mode);
+        self.raise_mxcsr(raised);
         self.write_scalar_lane(inst, 32, u128::from(value.to_bits()), vex)
     }
 

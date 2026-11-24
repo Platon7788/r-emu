@@ -1529,3 +1529,56 @@ fn vex_quotients_under_directed_rounding() {
     }
     crate::avx::run(cases);
 }
+
+// Concentrate the hardware draws where the exponent after rounding can
+// differ between modes. Keep each input lane's sign and lowest bit random;
+// one lane is at/just above f32::MAX and the other just below MIN_POSITIVE.
+fn narrowing_boundary_cases(vex: bool) -> Vec<Case> {
+    let mut cases = Vec::new();
+    let max = f64::from(f32::MAX).to_bits();
+    let small = f64::from(f32::MIN_POSITIVE).to_bits() - 2;
+    for (rc_name, rc) in [("nearest", 0), ("down", 1), ("up", 2), ("zero", 3)] {
+        for (boundary, lo, hi) in [("max", max, small), ("min", small, max)] {
+            for packed in [false, true] {
+                let bytes = asm(|a| {
+                    a.mov(rax, 0x8000_0000_0000_0001u64)?;
+                    a.movq(xmm2, rax)?;
+                    a.punpcklqdq(xmm2, xmm2)?;
+                    a.andpd(xmm1, xmm2)?;
+                    a.mov(rax, lo)?;
+                    a.movq(xmm2, rax)?;
+                    a.mov(rax, hi)?;
+                    a.movq(xmm3, rax)?;
+                    a.punpcklqdq(xmm2, xmm3)?;
+                    a.orpd(xmm1, xmm2)?;
+                    match (vex, packed) {
+                        (false, false) => a.cvtsd2ss(xmm0, xmm1),
+                        (false, true) => a.cvtpd2ps(xmm0, xmm1),
+                        (true, false) => a.vcvtsd2ss(xmm0, xmm0, xmm1),
+                        (true, true) => a.vcvtpd2ps(xmm0, ymm1),
+                    }
+                });
+                let label = format!(
+                    "{}{} {boundary} rc={rc_name}",
+                    if vex { "v" } else { "" },
+                    if packed { "cvtpd2ps" } else { "cvtsd2ss" }
+                );
+                let case = Case::float(label, 64, bytes).rounding(rc);
+                cases.push(if vex { case.wide() } else { case });
+            }
+        }
+    }
+    cases
+}
+
+#[test]
+fn narrowing_value_and_flags_at_the_range_boundaries() {
+    let mut h = Harness::new();
+    h.run_all(narrowing_boundary_cases(false));
+    h.finish();
+}
+
+#[test]
+fn vex_narrowing_value_and_flags_at_the_range_boundaries() {
+    crate::avx::run(narrowing_boundary_cases(true));
+}
