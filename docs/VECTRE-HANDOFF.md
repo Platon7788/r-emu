@@ -1962,6 +1962,22 @@ bits, and both entire 4 KiB pages. Other flag bits are not a comparison
 criterion. These are functional checks, not host CPU oracles, workload coverage
 claims, or speed measurements: the captured peer DLL uses the debug CRT.
 
+**Before comparing benchmark times**, validate the actual workload generators:
+`cargo test -p remu64 --test bench_shape_contract` checks the jump, page and
+counter boundaries; `cargo run -p remu64 --example verify_bench_shapes` checks
+two consecutive full passes of each engine workload, without a timer. The
+`ratios` profile uses 3,000,000 instruction slots per pass. Criterion uses
+100,000 for the hot and straight loops and 1,000,000 for the cold line.
+A jump costs one slot. Each pass starts at 0x1000 with the same engine, not
+with reset registers or a newly allocated cache. The cold line visits each
+address once **within** a pass and revisits those addresses on subsequent
+passes. All GPRs, flags, terminal RIP, code and padding are checked.
+The example emits one JSON object per checked pass. These sizes pin the
+profiles at commit `27a7e052`; revalidate their counts when the harness changes.
+This is a remu64 correctness check; it is not an observed Unicorn result.
+Decode, fetch, buffer-building and permission microbenchmarks do not execute a
+guest program and are not peer instruction-throughput rows.
+
 ### 1.6 Opening a dumper folder (`rdex::dump_folder::DumpFolder`; task ARCH-AUDIT-2a2, 2026-10-19, facts version 24, published)
 
 A vex0r folder — manifest v1, or v2 as vex0r 0.1.0 writes it, or your
