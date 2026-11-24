@@ -260,6 +260,19 @@ in the corresponding integer registers; only tail floats widen to double. Do not
 add the hidden return pointer yourself. This does not infer unknown signatures
 or select a Win32 ABI. See the [Microsoft x64 ABI](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention#varargs).
 
+**Win64 scalar result registers.** `get_return_value()` reads raw RAX, not
+a result selected from a signature. After checking a call's outcome, use
+`let regs = exec.win64_scalar_registers()?;` for a snapshot. Read `regs.rax`
+for an integer/pointer and `regs.xmm0_f32()` or `regs.xmm0_f64()` for a
+declared C `float` or `double`. This works with fixed and variadic calls;
+the register view does not prove that the call returned or that an output
+is valid after an error. For x86 use `Win32CallOutcome`, not this view.
+
+The CLI defaults to the raw integer register. For a known Win64 floating
+result, for example, run `rdex --return-format f64 sample.dmp 0x140001000`.
+Floating modes print the decimal value and its exact bits; they do not change
+argument types. See the [Microsoft x64 return-value convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention#return-values).
+
 **Read-back after a failed call.** Check the execution result first. Once a
 new frame starts marshalling, a failure in setup, guest execution or the Win32
 stack-discipline check leaves no aggregate return slot and no output strings.

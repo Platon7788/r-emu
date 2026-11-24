@@ -32,6 +32,28 @@ use anyhow::{Context, Result, anyhow, bail};
 use remu64::Register;
 use remu64::memory::MemoryTrait as _;
 
+/// An owned snapshot of the two register locations used for ordinary Win64
+/// scalar results. The prototype determines which view is meaningful.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Win64ScalarRegisters {
+    /// Raw RAX (e.g. an integer or pointer, not a floating-point return).
+    pub rax: u64,
+    /// Low 64 bits of XMM0, without a floating-point conversion.
+    pub xmm0_low64: u64,
+}
+
+impl Win64ScalarRegisters {
+    /// Interpret only the low 32 bits as the declared C `float`.
+    pub fn xmm0_f32(self) -> f32 {
+        f32::from_bits(self.xmm0_low64 as u32)
+    }
+
+    /// Interpret the low 64 bits as the declared C `double`.
+    pub fn xmm0_f64(self) -> f64 {
+        f64::from_bits(self.xmm0_low64)
+    }
+}
+
 /// What a 32-bit call left behind, captured the instant the callee returned.
 ///
 /// The three return registers are read *before* anything else touches the
@@ -702,6 +724,22 @@ impl<'a> FunctionExecutor<'a> {
     /// promised.
     pub fn get_return_value(&self) -> u64 {
         self.vm_context.engine.reg_read(Register::RAX)
+    }
+
+    /// Snapshot the current Win64 scalar return registers without changing the VM.
+    /// After a successful fixed or variadic call, select the field or floating
+    /// view that matches the declared result. Like [`Self::get_return_value`],
+    /// this is register inspection, **not** evidence that a callee returned:
+    /// after a guest error these are diagnostic registers, not a return value.
+    /// An x86 guest uses a different ABI (see [`Win32CallOutcome`]).
+    pub fn win64_scalar_registers(&self) -> Result<Win64ScalarRegisters> {
+        if self.vm_context.architecture() != ProcessArchitecture::X64 {
+            bail!("Win64 scalar registers require an x64 process");
+        }
+        Ok(Win64ScalarRegisters {
+            rax: self.get_return_value(),
+            xmm0_low64: self.vm_context.engine.xmm_read(Register::XMM0) as u64,
+        })
     }
 
     /// Guest address of the block the last call returned its aggregate into, or

@@ -6,7 +6,7 @@
 #![deny(unsafe_code)]
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use rdex::pe_symbolizer::PeSymbolizer;
 use rdex::{ArgumentType, DumpExec, FName, FString};
 
@@ -26,6 +26,10 @@ struct Cli {
     /// List all modules found in the minidump
     #[arg(long)]
     list_modules: bool,
+
+    /// Register view to print: raw RAX/EAX (default), or Win64 XMM0 as f32/f64.
+    #[arg(long, value_enum, default_value_t = ReturnFormat::Raw)]
+    return_format: ReturnFormat,
 
     /// Path to the minidump file
     minidump_path: String,
@@ -122,18 +126,55 @@ fn parse_arguments(args: &[String]) -> Result<Vec<ArgumentType>> {
     Ok(function_args)
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ReturnFormat {
+    Raw,
+    F32,
+    F64,
+}
+
+#[derive(Debug)]
+enum RegisterValue {
+    Raw(u64),
+    F32(f32),
+    F64(f64),
+}
+
+impl std::fmt::Display for RegisterValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Raw(value) => write!(f, "Raw return register: 0x{value:x} ({value})"),
+            Self::F32(value) => write!(f, "XMM0 as f32: {value} (bits 0x{:08x})", value.to_bits()),
+            Self::F64(value) => write!(f, "XMM0 as f64: {value} (bits 0x{:016x})", value.to_bits()),
+        }
+    }
+}
+
 fn execute_and_read_outputs(
     executor: &mut rdex::FunctionExecutor<'_>,
     address: u64,
     args: Vec<ArgumentType>,
-) -> Result<(u64, Vec<FString>)> {
+    format: ReturnFormat,
+) -> Result<(RegisterValue, Vec<FString>)> {
+    if !matches!(format, ReturnFormat::Raw)
+        && executor.vm_context.architecture() != rdex::ProcessArchitecture::X64
+    {
+        anyhow::bail!(
+            "--return-format f32/f64 requires a Win64 process; Win32 floating returns use x87 ST(0)"
+        );
+    }
     executor
         .execute_function(address, args)
         .context("function execution failed")?;
     let outputs = executor
         .read_fstring_outputs_bounded(CLI_FSTRING_UNITS)
         .context("failed to read FString outputs")?;
-    Ok((executor.get_return_value(), outputs))
+    let value = match format {
+        ReturnFormat::Raw => RegisterValue::Raw(executor.get_return_value()),
+        ReturnFormat::F32 => RegisterValue::F32(executor.win64_scalar_registers()?.xmm0_f32()),
+        ReturnFormat::F64 => RegisterValue::F64(executor.win64_scalar_registers()?.xmm0_f64()),
+    };
+    Ok((value, outputs))
 }
 
 fn write_string_data(out: &mut impl std::io::Write, data: Option<&[u16]>) -> std::io::Result<()> {
@@ -209,10 +250,14 @@ fn main() -> Result<()> {
         function_args.len()
     );
 
-    let (return_value, fstrings) =
-        execute_and_read_outputs(&mut executor, function_address, function_args)?;
-    println!("Function executed successfully!");
-    println!("Return value: 0x{:x} ({})", return_value, return_value);
+    let (return_value, fstrings) = execute_and_read_outputs(
+        &mut executor,
+        function_address,
+        function_args,
+        cli.return_format,
+    )?;
+    println!("Execution finished.");
+    println!("{return_value}");
     if !fstrings.is_empty() {
         println!("\nFString outputs:");
         for (i, fstring) in fstrings.iter().enumerate() {
@@ -285,7 +330,7 @@ mod call_tests {
     use super::*;
     use pe_fixture::{Fixture, PREFERRED_BASE_64, Section, TEXT_RVA};
 
-    fn execute(code: &[u8], arg: &str) -> Result<(u64, Vec<FString>)> {
+    fn execute(code: &[u8], arg: &str) -> Result<(RegisterValue, Vec<FString>)> {
         let pe = Fixture::x64().section(Section::text(code.to_vec())).build();
         let process = rdex::PeProcess::from_bytes("cli-string.dll", &pe)?;
         let mut executor = rdex::FunctionExecutor::new(&process)?;
@@ -293,6 +338,7 @@ mod call_tests {
             &mut executor,
             PREFERRED_BASE_64 + u64::from(TEXT_RVA),
             parse_arguments(&[arg.to_owned()])?,
+            ReturnFormat::Raw,
         )
     }
 
@@ -308,13 +354,36 @@ mod call_tests {
             ("fstring:3:🙂", [0xd83d, 0xde42, 90]),
         ] {
             let (value, outputs) = execute(&leaf, arg).unwrap();
-            assert_eq!(value, 42);
+            assert!(matches!(value, RegisterValue::Raw(42)));
             let [s] = outputs.as_slice() else {
                 panic!("expected one output")
             };
             assert_eq!((s.num, s.max), (3, 3));
             assert_eq!(s.data.as_deref(), Some(&expected[..]));
         }
+    }
+
+    #[test]
+    fn win32_float_selection_is_rejected_before_entering_the_guest() {
+        let pe = rdex::PeProcess::from_bytes(
+            "x86.dll",
+            &Fixture::x86().section(Section::text(vec![0xc3])).build(),
+        )
+        .unwrap();
+        let mut e = rdex::FunctionExecutor::new(&pe).unwrap();
+        let before = e.vm_context.engine.reg_read(remu64::Register::RIP);
+        let err = execute_and_read_outputs(
+            &mut e,
+            pe.base() + u64::from(TEXT_RVA),
+            vec![],
+            ReturnFormat::F32,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("requires a Win64 process"),
+            "{err}"
+        );
+        assert_eq!(e.vm_context.engine.reg_read(remu64::Register::RIP), before);
     }
 
     #[test]

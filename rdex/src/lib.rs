@@ -199,7 +199,7 @@ pub use address_space::{
 };
 pub use diagnostics::{Diagnostics, Refusal, Severity};
 pub use execution_controller::{ExecutionController, ExecutionHooks};
-pub use executor::{FunctionExecutor, Win32CallOutcome};
+pub use executor::{FunctionExecutor, Win32CallOutcome, Win64ScalarRegisters};
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
 pub use minidump_loader::{ExceptionRecord, MinidumpLoader, ThreadInfo, TokenInfo, Wow64View};
 pub use minidump_memory::{
