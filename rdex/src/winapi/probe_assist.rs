@@ -842,33 +842,14 @@ mod nested_typed_source_identity_tests {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/nested_source_errors.rs"]
+mod nested_source_errors;
+
+#[cfg(test)]
 mod nested_typed_payload_tests {
+    use super::nested_source_errors::{far_return, far_transfer, source_error_variants};
     use super::*;
-    use remu64::{EmulatorError as E, EngineMode, FarReturnDetail, FarTransferDetail};
-
-    include!("../../tests/support/nested_source_errors.rs");
-
-    fn far_transfer(width: Option<EngineMode>) -> E {
-        E::FarTransferChangesCodeWidth(Box::new(FarTransferDetail {
-            address: 0x1234,
-            instruction: "Jmp_ptr1632".into(),
-            from_selector: 0x23,
-            to_selector: 0x33,
-            target: 0xdead_beef,
-            from_width: EngineMode::Mode32,
-            to_width: width,
-        }))
-    }
-
-    fn far_return() -> E {
-        E::FarReturnToOuterPrivilege(Box::new(FarReturnDetail {
-            address: 0x5678,
-            instruction: "Retfq_imm16".into(),
-            from_selector: 0x10,
-            to_selector: 0x33,
-            target: 0xfedc_ba98_7654_3210,
-        }))
-    }
+    use remu64::{EmulatorError as E, EngineMode};
 
     fn unsupported(error: E) -> (RunRecords, E) {
         let mut records = RunRecords {

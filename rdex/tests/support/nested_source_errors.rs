@@ -1,7 +1,32 @@
 // Synthetic engine-error inputs for the private, test-only admission matrix.
-// Included by probe_assist's cfg(test) module; not a production constructor.
-fn source_error_variants() -> [E; 18] {
-    use remu64::{AccessKind, BudgetResource};
+// Loaded by probe_assist as a cfg(test) module, not a production constructor.
+use remu64::{
+    AccessKind, BudgetResource, EmulatorError as E, EngineMode, FarReturnDetail, FarTransferDetail,
+};
+
+pub(super) fn far_transfer(width: Option<EngineMode>) -> E {
+    E::FarTransferChangesCodeWidth(Box::new(FarTransferDetail {
+        address: 0x1234,
+        instruction: "Jmp_ptr1632".into(),
+        from_selector: 0x23,
+        to_selector: 0x33,
+        target: 0xdead_beef,
+        from_width: EngineMode::Mode32,
+        to_width: width,
+    }))
+}
+
+pub(super) fn far_return() -> E {
+    E::FarReturnToOuterPrivilege(Box::new(FarReturnDetail {
+        address: 0x5678,
+        instruction: "Retfq_imm16".into(),
+        from_selector: 0x10,
+        to_selector: 0x33,
+        target: 0xfedc_ba98_7654_3210,
+    }))
+}
+
+pub(super) fn source_error_variants() -> [E; 18] {
     [
         E::UnmappedMemory {
             address: 17,
