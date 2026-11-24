@@ -132,6 +132,7 @@ fn engine_with(code: &[u8]) -> Engine<OwnedMemory> {
 /// serialization — and sampled at the same hook, which is the one thing it must
 /// share for the comparison to be about the same instants.
 struct Witness {
+    pause_rep_at: Option<u64>,
     recorder: DeltaRecorder,
     states: Vec<CpuState>,
     accesses: Vec<Vec<(AccessDirection, u64, Vec<u8>)>>,
@@ -140,6 +141,7 @@ struct Witness {
 impl Witness {
     fn new() -> Self {
         Self {
+            pause_rep_at: None,
             recorder: DeltaRecorder::new(),
             states: Vec::new(),
             accesses: Vec::new(),
@@ -157,6 +159,20 @@ impl HookManager<OwnedMemory> for Witness {
         self.states.push(engine.cpu.clone());
         self.accesses.push(Vec::new());
         self.recorder.on_code(engine, address, size)
+    }
+
+    fn on_rep_iteration(
+        &mut self,
+        engine: &Engine<OwnedMemory>,
+        _: u64,
+    ) -> remu64::Result<HookAction> {
+        Ok(
+            if self.pause_rep_at == Some(engine.reg_read(remu64::Register::RCX)) {
+                HookAction::Stop
+            } else {
+                HookAction::Continue
+            },
+        )
     }
 
     fn on_mem_post_read(
@@ -214,10 +230,23 @@ fn run_and_reparse(name: &str) -> Run {
         recorder,
         mut states,
         accesses,
+        ..
     } = witness;
     states.push(engine.context_save());
 
     let trace = recorder.finish(&engine.context_save());
+    let (parsed, bytes) = disk_round_trip(name, trace);
+    Run {
+        trace: parsed,
+        bytes,
+        states,
+        accesses,
+        pristine,
+        engine,
+    }
+}
+
+fn disk_round_trip(name: &str, trace: Trace) -> (Trace, usize) {
     let bytes = trace.to_bytes().expect("serializes");
 
     // Through an actual file, because "an export" is the deliverable and an
@@ -231,14 +260,7 @@ fn run_and_reparse(name: &str) -> Run {
 
     let parsed = Trace::from_bytes(&read_back).expect("parses");
 
-    Run {
-        trace: parsed,
-        bytes: bytes.len(),
-        states,
-        accesses,
-        pristine,
-        engine,
-    }
+    (parsed, bytes.len())
 }
 
 // ---------------------------------------------------------------------------
@@ -783,5 +805,98 @@ fn what_the_format_costs_on_a_longer_run() {
     assert!(
         per_instruction < 120.0,
         "tripwire, not a target: {per_instruction:.1} bytes/instruction is several times what this format was measured at"
+    );
+}
+
+#[test]
+fn rep_trace_separates_pause_fault_and_resume_at_the_same_rip() {
+    use remu64::Register::{RCX, RDI, RIP, RSI};
+
+    const DST: u64 = STACK + 0xffe;
+    const HOLE: u64 = DST + 2;
+    let mut e = engine_with(&[0xf3, 0xa4]); // rep movsb
+    e.memory.write(DATA, &[11, 22, 33, 44]).unwrap();
+    for (reg, value) in [(RIP, CODE), (RCX, 4), (RSI, DATA), (RDI, DST)] {
+        e.reg_write(reg, value);
+    }
+    let initial = e.context_save();
+    let mut w = Witness::new();
+    w.pause_rep_at = Some(3);
+    let run = |e: &mut Engine<OwnedMemory>, w: &mut Witness| {
+        e.emu_start_with_hooks(e.reg_read(RIP), CODE + 2, 0, 1, w)
+    };
+    let progress = |e: &Engine<OwnedMemory>| [RIP, RCX, RSI, RDI].map(|r| e.reg_read(r));
+
+    run(&mut e, &mut w).unwrap();
+    let paused = e.context_save();
+    assert_eq!(progress(&e), [CODE, 3, DATA + 1, DST + 1]);
+    let mut prefix = [0; 2];
+    e.memory.read(DST, &mut prefix).unwrap();
+    assert_eq!(prefix, [11, 0]);
+
+    w.pause_rep_at = None;
+    assert!(matches!(
+        run(&mut e, &mut w),
+        Err(remu64::EmulatorError::UnmappedMemory { address: HOLE, .. })
+    ));
+    let faulted = e.context_save();
+    assert_eq!(progress(&e), [CODE, 2, DATA + 2, HOLE]);
+    e.memory.read(DST, &mut prefix).unwrap();
+    assert_eq!(prefix, [11, 22]);
+    assert!(!e.memory.is_mapped(HOLE));
+
+    e.memory
+        .map(HOLE, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    // Distinguish the refused write from the successful retry at the same address.
+    e.memory.write(DATA + 2, &[55]).unwrap();
+    run(&mut e, &mut w).unwrap();
+    assert_eq!(progress(&e), [CODE + 2, 0, DATA + 4, DST + 4]);
+    let mut landed = [0; 4];
+    e.memory.read(DST, &mut landed).unwrap();
+    assert_eq!(landed, [11, 22, 55, 44]);
+
+    let finished = e.context_save();
+    let (trace, _) = disk_round_trip("rep-restart", w.recorder.finish(&finished));
+    assert_eq!(trace.unattributed_accesses, 0);
+    assert_eq!(trace.deltas.len(), 3);
+    let access_pair = |i: u64, value: u8| {
+        [
+            MemoryAccess {
+                direction: AccessDirection::Read,
+                address: DATA + i,
+                data: vec![value],
+            },
+            MemoryAccess {
+                direction: AccessDirection::Write,
+                address: DST + i,
+                data: vec![value],
+            },
+        ]
+    };
+    let expected = [
+        access_pair(0, 11).to_vec(),
+        [access_pair(1, 22), access_pair(2, 33)].concat(),
+        [access_pair(2, 55), access_pair(3, 44)].concat(),
+    ];
+    for (i, (delta, accesses)) in trace.deltas.iter().zip(expected).enumerate() {
+        assert_eq!((delta.index, delta.rip, delta.length), (i as u64, CODE, 2));
+        assert_eq!(
+            delta.accesses, accesses,
+            "access order or attribution in attempt {i}"
+        );
+    }
+    for (i, state) in [&initial, &paused, &faulted, &finished]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            compare_states("restart boundary", &trace.state_before(i), state),
+            CPU_STATE_FIELDS
+        );
+    }
+    assert_eq!(
+        compare_states("final replay", &trace.replay(), &finished),
+        CPU_STATE_FIELDS
     );
 }
