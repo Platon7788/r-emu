@@ -1034,3 +1034,76 @@ fn an_unaligned_teb_base_is_refused_here_rather_than_asserted_inside_map() {
         .to_string();
     assert!(error.contains("page-aligned"), "{error}");
 }
+
+/// Runnable consumer smoke linked from docs/VECTRE-HANDOFF.md. Only the
+/// fixture builder is test infrastructure; all interaction with the PE is
+/// through the public PeProcess and FunctionExecutor APIs.
+#[test]
+fn embedding_reset_after_refused_readback_drops_all_frame_outputs() -> anyhow::Result<()> {
+    use rdex::{ArgumentType, FString, ReturnKind};
+
+    // Win64 leaf: return {old_marker, new_marker} through the hidden RCX
+    // pointer, store new_marker in .data, and leave the FString (RDX) alone.
+    // The caller supplies the marker address in R8 and its new value in R9.
+    let code = [
+        0x48, 0x89, 0xc8, // mov rax, rcx
+        0x4d, 0x8b, 0x10, // mov r10, [r8]
+        0x4c, 0x89, 0x10, // mov [rax], r10
+        0x4c, 0x89, 0x48, 0x08, // mov [rax+8], r9
+        0x4d, 0x89, 0x08, // mov [r8], r9
+        0xc3, // ret
+    ];
+    let seed = 17_u64;
+    let file = Fixture::x64()
+        .section(Section::text(code.to_vec()))
+        .section(Section::data(seed.to_le_bytes().to_vec()))
+        .build();
+    let pe = PeProcess::from_bytes("embedding-smoke.dll", &file)?;
+    let mut exec = FunctionExecutor::new(&pe)?;
+    let call = |exec: &mut FunctionExecutor<'_>, text: &[u16], marker: u64| -> anyhow::Result<()> {
+        let len = i32::try_from(text.len())?;
+        let args = vec![
+            ArgumentType::FString(FString {
+                data: Some(text.to_vec()),
+                num: len,
+                max: len,
+            }),
+            ArgumentType::Pointer(pe.base() + u64::from(DATA_RVA)),
+            ArgumentType::Integer(marker),
+        ];
+        exec.execute_function_with_return(
+            pe.base() + u64::from(TEXT_RVA),
+            args,
+            ReturnKind::ViaHiddenPointer { size: 16 },
+        )
+    };
+    let aggregate = |a: u64, b: u64| [a.to_le_bytes(), b.to_le_bytes()].concat();
+
+    call(&mut exec, &[65, 66], 91)?;
+    assert_eq!(exec.return_slot(), Some(exec.get_return_value()));
+    assert_eq!(exec.read_return_struct()?, aggregate(seed, 91));
+    // A read-back policy refusal is not an execution failure or an implicit reset.
+    let err = exec.read_fstring_outputs_bounded(1).unwrap_err();
+    assert!(err.to_string().contains("limit"), "{err:#}");
+    assert_eq!(exec.read_return_struct()?, aggregate(seed, 91));
+
+    exec.reset_for_reuse()?;
+    // Check BEFORE making another call: a new frame could reuse the same address.
+    assert!(exec.read_fstring_outputs_bounded(0)?.is_empty());
+    let stale = exec.read_return_struct();
+    assert!(
+        exec.return_slot().is_none() && stale.is_err(),
+        "reset still exposes the old aggregate: slot={:?}, readback={stale:?}",
+        exec.return_slot()
+    );
+
+    call(&mut exec, &[90], 43)?;
+    // The callee saw the image's original marker, not the first call's 91.
+    assert_eq!(exec.read_return_struct()?, aggregate(seed, 43));
+    let strings = exec.read_fstring_outputs_bounded(1)?;
+    let [s] = strings.as_slice() else {
+        panic!("expected only the second call's output")
+    };
+    assert_eq!(s.data.as_deref(), Some(&[90][..]));
+    Ok(())
+}

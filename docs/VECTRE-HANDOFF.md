@@ -184,12 +184,31 @@ that writes (the dump stays as recorded, writes land in the overlay).
 
 ### 1.3 Running a function out of a dump or a PE (`rdex::FunctionExecutor`)
 
+**Repeatable Win64 embedding smoke (no dump or external project needed).**
+The [public consumer test](../rdex/tests/pe_process_test.rs) constructs a PE in
+memory and calls it twice with one executor. Build first, then run the named
+case under the repo's host lock, from the repo root:
+
+```text
+cargo test --locked -p rdex --no-default-features --test pe_process_test --no-run
+cargo xtask host-lock -- cargo test --locked -p rdex --no-default-features --test pe_process_test embedding_reset_after_refused_readback_drops_all_frame_outputs -- --exact
+```
+
+A successful call does not guarantee its outputs fit your policy. Here
+`read_fstring_outputs_bounded(1)` refuses two initialized UTF-16 units;
+that refusal does not undo the call. Copy any needed result **before**
+`reset_for_reuse()?`. After reset, `return_slot()` is `None`, aggregate
+read-back fails, and the previous output-string list is empty. The next call
+sees the original PE data and produces only its own results. This tests
+call-frame output and copy-on-write isolation, not a full CPU register reset,
+timeout policy, minidump compatibility, or throughput.
+
 ```rust
 let process: &dyn ProcessTrait = &loader;          // or &PeProcess::open(path)?
 let mut exec = FunctionExecutor::new(process)?;
 exec.install_windows_environment()?;               // 185 shims (the api census prints the live count): heap, TLS/FLS, CS/SRW, events, LoadLibrary/GetProcAddress, VirtualAlloc/Protect/Query, CRT malloc/memcpy, RtlLookupFunctionEntry, FindResource*/LoadResource/SizeofResource/LockResource/FreeResource, the unwinder (RtlVirtualUnwind/RtlUnwindEx/RtlCaptureContext/RtlRestoreContext), the exception dispatcher's surface (AddVectoredExceptionHandler, RaiseException, SetUnhandledExceptionFilter, __C_specific_handler…); seeds the object table from loader.handles()
 exec.enable_zero_fill_from_process();              // pages the dump did not capture read as zero instead of faulting — see declined_pages()/synthesized_pages()
-exec.execute_function(va, vec![ArgumentType::Integer(..), ArgumentType::String(..)])?;
+exec.execute_function(va, vec![ArgumentType::Integer(..), ArgumentType::FString(..)])?;
 exec.get_return_value(); exec.read_return_struct()?; exec.read_fstring_outputs()?;
 exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcall/x64), `Win32CallOutcome`
 ```

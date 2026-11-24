@@ -671,7 +671,7 @@ impl<'a> FunctionExecutor<'a> {
     }
 
     /// Guest address of the block the last call returned its aggregate into, or
-    /// `None` if that call returned in a register.
+    /// `None` before a call, after reset, or if the call returned in a register.
     ///
     /// Win64 also requires the callee to hand this same address back in RAX, so
     /// a caller that wants to check the callee honoured the contract can
@@ -683,13 +683,13 @@ impl<'a> FunctionExecutor<'a> {
     /// Read back the aggregate the last call returned through its hidden
     /// pointer.
     ///
-    /// Errors when the last call returned in a register — there is no block to
+    /// Errors after reset or when no current call returned an aggregate — there is no block to
     /// read, and answering with an empty vector would let a caller that got the
     /// [`ReturnKind`] wrong carry on believing it read a return value.
     pub fn read_return_struct(&self) -> Result<Vec<u8>> {
         let (address, size) = self.return_slot.ok_or_else(|| {
             anyhow!(
-                "the last call returned in a register, so there is no return block to read; \
+                "there is no current aggregate return block to read; \
                  pass ReturnKind::ViaHiddenPointer to execute_function_with_return for a \
                  callee that returns an aggregate"
             )
@@ -778,11 +778,13 @@ impl<'a> FunctionExecutor<'a> {
     /// are no longer mapped and a heap whose blocks no longer exist.
     pub fn reset_for_reuse(&mut self) -> Result<()> {
         self.vm_context.engine.memory.reset_to_base();
-        self.setup_stack()?;
+        // These addresses and services belonged to the discarded overlay.
+        // Invalidate them before the fallible stack rebuild.
+        self.return_slot = None;
         self.fstring_addresses.clear();
         self.environment = None;
         self.zero_fill.clear();
-        Ok(())
+        self.setup_stack()
     }
 
     /// Push raw bytes to the stack and return a pointer to them
