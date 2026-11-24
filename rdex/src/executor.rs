@@ -513,6 +513,7 @@ impl<'a> FunctionExecutor<'a> {
         // an x64 guest is the same constant this line used to hold.
         let return_address = self.vm_context.layout.return_sentinel();
 
+        self.clear_frame_outputs();
         let marshalled = CallingConvention::setup_fastcall(
             &mut self.vm_context,
             args,
@@ -520,11 +521,6 @@ impl<'a> FunctionExecutor<'a> {
             return_kind,
         )?;
 
-        self.fstring_addresses = marshalled.fstring_addresses;
-        self.return_slot = match (marshalled.return_slot, return_kind) {
-            (Some(address), ReturnKind::ViaHiddenPointer { size }) => Some((address, size)),
-            _ => None,
-        };
         self.vm_context
             .engine
             .reg_write(Register::RIP, function_address);
@@ -553,6 +549,11 @@ impl<'a> FunctionExecutor<'a> {
             );
         }
 
+        self.fstring_addresses = marshalled.fstring_addresses;
+        self.return_slot = match (marshalled.return_slot, return_kind) {
+            (Some(address), ReturnKind::ViaHiddenPointer { size }) => Some((address, size)),
+            _ => None,
+        };
         Ok(())
     }
 
@@ -607,17 +608,10 @@ impl<'a> FunctionExecutor<'a> {
         }
 
         let return_address = self.vm_context.layout.return_sentinel();
+        self.clear_frame_outputs();
         let marshalled =
             setup_win32_call(&mut self.vm_context, abi, args, return_address, return_kind)?;
 
-        // A 32-bit call marshals nothing by reference, so any FString
-        // addresses left over from an earlier call on this executor are stale
-        // and must not read back as this call's outputs.
-        self.fstring_addresses.clear();
-        self.return_slot = match (marshalled.return_slot, return_kind) {
-            (Some(address), ReturnKind::ViaHiddenPointer { size }) => Some((address, size)),
-            _ => None,
-        };
         self.vm_context
             .engine
             .reg_write(Register::RIP, function_address);
@@ -654,7 +648,18 @@ impl<'a> FunctionExecutor<'a> {
                 hooks.instruction_count
             );
         }
+        self.return_slot = match (outcome.marshalled.return_slot, return_kind) {
+            (Some(address), ReturnKind::ViaHiddenPointer { size }) => Some((address, size)),
+            _ => None,
+        };
         Ok(outcome)
+    }
+
+    // A new frame may reuse the storage of the last completed call, even
+    // when marshalling itself fails. Keep addresses private until success.
+    fn clear_frame_outputs(&mut self) {
+        self.return_slot = None;
+        self.fstring_addresses.clear();
     }
 
     /// RAX as the last call left it — the Win64 return value.
@@ -671,7 +676,10 @@ impl<'a> FunctionExecutor<'a> {
     }
 
     /// Guest address of the block the last call returned its aggregate into, or
-    /// `None` before a call, after reset, or if the call returned in a register.
+    /// `None` before a call, after reset, on a register return, or when a call
+    /// that entered marshalling failed. A wrong-entry refusal before frame
+    /// preparation leaves the previous call's outputs alone. Registers and
+    /// guest memory are not rolled back on error.
     ///
     /// Win64 also requires the callee to hand this same address back in RAX, so
     /// a caller that wants to check the callee honoured the contract can
@@ -683,7 +691,7 @@ impl<'a> FunctionExecutor<'a> {
     /// Read back the aggregate the last call returned through its hidden
     /// pointer.
     ///
-    /// Errors after reset or when no current call returned an aggregate — there is no block to
+    /// Errors when no completed frame has an aggregate — there is no block to
     /// read, and answering with an empty vector would let a caller that got the
     /// [`ReturnKind`] wrong carry on believing it read a return value.
     pub fn read_return_struct(&self) -> Result<Vec<u8>> {
@@ -736,7 +744,7 @@ impl<'a> FunctionExecutor<'a> {
     /// where each header landed, and the callee wrote through the header's
     /// data pointer, so the edited characters are only reachable by going back
     /// to the guest. The results are in argument order, and a call with no
-    /// `FString` arguments yields an empty vector.
+    /// `FString` arguments yields an empty vector, as does a failed frame.
     /// Use [`Self::read_fstring_outputs_bounded`] to limit guest-controlled output.
     pub fn read_fstring_outputs(&mut self) -> Result<Vec<FString>> {
         let mut outputs = Vec::new();
@@ -780,8 +788,7 @@ impl<'a> FunctionExecutor<'a> {
         self.vm_context.engine.memory.reset_to_base();
         // These addresses and services belonged to the discarded overlay.
         // Invalidate them before the fallible stack rebuild.
-        self.return_slot = None;
-        self.fstring_addresses.clear();
+        self.clear_frame_outputs();
         self.environment = None;
         self.zero_fill.clear();
         self.setup_stack()

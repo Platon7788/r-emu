@@ -1107,3 +1107,132 @@ fn embedding_reset_after_refused_readback_drops_all_frame_outputs() -> anyhow::R
     assert_eq!(s.data.as_deref(), Some(&[90][..]));
     Ok(())
 }
+
+fn readback_pe64_string() -> rdex::ArgumentType {
+    rdex::ArgumentType::FString(rdex::FString {
+        data: Some(vec![65]),
+        num: 1,
+        max: 1,
+    })
+}
+
+#[test]
+fn readback_failed_win64_call_does_not_publish_partial_outputs() -> anyhow::Result<()> {
+    use rdex::{Abi, ReturnKind};
+    use remu64::{EmulatorError, Register};
+    // First leaf returns an aggregate. The second writes a diagnostic byte
+    // to its hidden block and then attempts integer division by zero.
+    let good = [0xc6, 0x01, 0x41, 0x48, 0x89, 0xc8, 0xc3]; // mov byte [rcx],41; mov rax,rcx; ret
+    let bad = [0xc6, 0x01, 0x42, 0x31, 0xd2, 0xf7, 0xf2]; // mov byte [rcx],42; xor edx,edx; div edx
+    let pe = PeProcess::from_bytes(
+        "readback.dll",
+        &Fixture::x64()
+            .section(Section::text([good, bad].concat()))
+            .build(),
+    )?;
+    let start = pe.base() + u64::from(TEXT_RVA);
+    let kind = ReturnKind::ViaHiddenPointer { size: 16 };
+    let mut e = FunctionExecutor::new(&pe)?;
+    e.execute_function_with_return(start, vec![readback_pe64_string()], kind)?;
+    let original = e.read_return_struct()?;
+    assert_eq!(original[0], 0x41);
+    assert_eq!(e.read_fstring_outputs_bounded(1)?[0].data, Some(vec![65]));
+    // Wrong-width entry is refused before marshalling; the completed frame is intact.
+    assert!(
+        e.execute_win32_function(start, Abi::Cdecl32, vec![], kind)
+            .is_err()
+    );
+    assert_eq!(e.read_return_struct()?, original);
+    e.reset_call_stack();
+    let err = e
+        .execute_function_with_return(
+            start + good.len() as u64,
+            vec![readback_pe64_string()],
+            kind,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<EmulatorError>(),
+            Some(EmulatorError::DivisionByZero)
+        ),
+        "{err:#}"
+    );
+    let mut byte = [0];
+    e.vm_context
+        .engine
+        .memory
+        .read(e.vm_context.engine.reg_read(Register::RCX), &mut byte)?;
+    assert_eq!(
+        byte,
+        [0x42],
+        "the failed frame must remain available to diagnostics"
+    );
+    let slot = e.return_slot();
+    let aggregate = e.read_return_struct();
+    let strings = e.read_fstring_outputs_bounded(1)?;
+    assert!(
+        slot.is_none()
+            && aggregate.is_err()
+            && strings.is_empty()
+            && e.read_fstring_outputs()?.is_empty(),
+        "failed call published slot={slot:?}, aggregate={aggregate:?}, strings={}",
+        strings.len()
+    );
+    e.reset_call_stack();
+    e.execute_function_with_return(start, vec![readback_pe64_string()], kind)?;
+    assert_eq!(e.read_return_struct()?, original);
+    assert_eq!(e.read_fstring_outputs_bounded(1)?[0].data, Some(vec![65]));
+    Ok(())
+}
+
+fn check_failed_win32_readback(
+    abi: rdex::Abi,
+    args: Vec<rdex::Win32Argument>,
+) -> anyhow::Result<()> {
+    use rdex::{Abi, ReturnKind};
+    let pe = PeProcess::from_bytes(
+        "readback32.dll",
+        &Fixture::x86()
+            .section(Section::text(
+                vec![0x8b, 0x44, 0x24, 0x04, 0xc6, 0x00, 0x31, 0xc3], // eax=[esp+4]; byte [eax]=31; ret
+            ))
+            .build(),
+    )?;
+    let start = pe.base() + u64::from(TEXT_RVA);
+    let mut e = FunctionExecutor::new(&pe)?;
+    let kind = ReturnKind::ViaHiddenPointer { size: 12 };
+    e.execute_win32_function(start, Abi::Cdecl32, vec![], kind)?;
+    assert_eq!(e.read_return_struct()?[0], 0x31);
+    e.reset_call_stack();
+    // Plain RET is wrong for stdcall with a hidden stack argument. For
+    // thiscall setup refuses a floating 'this' after allocating the block.
+    let error = e
+        .execute_win32_function(start, abi, args, kind)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains(if abi == Abi::Stdcall32 {
+            "ESP"
+        } else {
+            "__thiscall"
+        }),
+        "{error:#}"
+    );
+    assert!(
+        e.return_slot().is_none() && e.read_return_struct().is_err(),
+        "{abi:?} error published slot={:?} readback={:?}",
+        e.return_slot(),
+        e.read_return_struct()
+    );
+    Ok(())
+}
+
+#[test]
+fn readback_win32_stack_discipline_failure_has_no_aggregate() -> anyhow::Result<()> {
+    check_failed_win32_readback(rdex::Abi::Stdcall32, vec![])
+}
+
+#[test]
+fn readback_win32_marshalling_failure_has_no_previous_aggregate() -> anyhow::Result<()> {
+    check_failed_win32_readback(rdex::Abi::Thiscall32, vec![rdex::Win32Argument::Float(1.0)])
+}

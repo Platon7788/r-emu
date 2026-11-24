@@ -231,6 +231,14 @@ fixed, changing the fifth from 16 to 17 must change the unsigned result from
 address. The check does not require the optional probe oracle, PDB symbols, or
 the CLI; it does not test cancellation, timeouts or general DLL compatibility.
 
+**Read-back after a failed call.** Check the execution result first. Once a
+new frame starts marshalling, a failure in setup, guest execution or the Win32
+stack-discipline check leaves no aggregate return slot and no output strings.
+Guest registers and memory remain available for diagnosis; bytes written by
+the failed call are not committed return values. A refusal before frame setup
+(for example, using the Win32 entry on a Win64 process) does not replace the
+previous completed frame.
+
 - Architecture follows the dump: a 32-bit dump runs in `EngineMode::Mode32`
   (WOW64 dumps: `load_native_view_of_wow64` / `wow64_view()` if you need the 64-bit side).
 - `ExecutionController::execute_with_hooks(..)` is the entry when you need your
