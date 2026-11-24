@@ -251,6 +251,15 @@ tracked trees at the same commit when handing off a candidate. The pack neither
 changes VectRE nor enables a runtime mode that needs undoing. It does not certify
 cancellation, arbitrary PE/dump handling, speed, or the full release gate.
 
+**Win64 ellipsis arguments.** Use `execute_win64_variadic_function(va, named, tail, return_kind)`
+for a known variadic prototype. For example, for `score(float head, int tag, ...)`
+pass `[Float32(1.25), Integer(3)]` as named arguments and
+`[Float32(2.5), Float(-3.5), Float32(4.25)]` as the tail (both lists are vectors).
+Unlike `execute_function_with_return`, this duplicates floating register arguments
+in the corresponding integer registers; only tail floats widen to double. Do not
+add the hidden return pointer yourself. This does not infer unknown signatures
+or select a Win32 ABI. See the [Microsoft x64 ABI](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention#varargs).
+
 **Read-back after a failed call.** Check the execution result first. Once a
 new frame starts marshalling, a failure in setup, guest execution or the Win32
 stack-discipline check leaves no aggregate return slot and no output strings.

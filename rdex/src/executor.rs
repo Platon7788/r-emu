@@ -16,7 +16,7 @@
 //! is a property of the callee's return type that the executor cannot know.
 
 use crate::execution_controller::{ExecutionController, ExecutionHooks};
-use crate::fastcall::{ArgumentType, CallingConvention, FString, ReturnKind};
+use crate::fastcall::{ArgumentType, CallingConvention, FString, ReturnKind, Win64Arguments};
 use crate::pe_image::PeImage;
 use crate::pe_imports::{
     BoundImport, ImportBinding, PeImport, ThunkWidth, read_pe_delay_imports, read_pe_imports,
@@ -506,15 +506,44 @@ impl<'a> FunctionExecutor<'a> {
                 .map(|_| ());
         }
 
-        // The sentinel's *width* is the guest's, not this file's: a 32-bit
-        // callee's `ret` pops four bytes, so a 64-bit constant would arrive at
-        // EIP as its own truncated low half and the run would never stop where
-        // it was told to. See `AddressSpaceLayout::return_sentinel`, which for
-        // an x64 guest is the same constant this line used to hold.
+        self.execute_win64_frame(function_address, Win64Arguments::Fixed(args), return_kind)
+    }
+
+    /// Call a prototyped Microsoft x64 variadic function. Pass the declared
+    /// parameters in `named` and only the ellipsis arguments in `tail`.
+    /// Floating register arguments are copied to both register banks; a
+    /// [`Float32`](ArgumentType::Float32) in the tail is promoted to double,
+    /// including when it spills to the stack. Supply integer arguments with
+    /// the signedness/value required by the C prototype and default promotions.
+    /// Hidden return pointers are inserted by `return_kind`, not by the caller.
+    /// Rejects an x86 process before changing the current frame.
+    pub fn execute_win64_variadic_function(
+        &mut self,
+        function_address: u64,
+        named: Vec<ArgumentType>,
+        tail: Vec<ArgumentType>,
+        return_kind: ReturnKind,
+    ) -> Result<()> {
+        if self.vm_context.architecture() != ProcessArchitecture::X64 {
+            bail!("execute_win64_variadic_function requires a Win64 process");
+        }
+        self.execute_win64_frame(
+            function_address,
+            Win64Arguments::Variadic { named, tail },
+            return_kind,
+        )
+    }
+
+    fn execute_win64_frame(
+        &mut self,
+        function_address: u64,
+        args: Win64Arguments,
+        return_kind: ReturnKind,
+    ) -> Result<()> {
         let return_address = self.vm_context.layout.return_sentinel();
 
         self.clear_frame_outputs();
-        let marshalled = CallingConvention::setup_fastcall(
+        let marshalled = CallingConvention::setup_win64_frame(
             &mut self.vm_context,
             args,
             return_address,

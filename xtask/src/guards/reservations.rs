@@ -770,9 +770,9 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "fastcall.rs",
-        "args.len() + 1",
+        "named.len() + tail.len() + 1",
         1,
-        "the caller's arguments, and the return slot",
+        "the lengths of the caller-owned named and ellipsis vectors, plus the hidden return slot",
     ),
     (
         "fastcall.rs",
@@ -1095,6 +1095,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "data.len() * 2",
         1,
         "two boundaries per data symbol already held",
+    ),
+    (
+        "main.rs",
+        "capacity",
+        2,
+        "CLI FString buffer reserve and zero-fill; both use the capacity checked against the remaining shared 65536 UTF-16 unit budget before allocation",
     ),
     (
         "minidump_memory.rs",

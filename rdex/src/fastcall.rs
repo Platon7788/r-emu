@@ -281,6 +281,15 @@ impl ArgumentSlot {
     }
 }
 
+/// The caller supplies the prototype; value types alone do not identify an ellipsis.
+pub(crate) enum Win64Arguments {
+    Fixed(Vec<ArgumentType>),
+    Variadic {
+        named: Vec<ArgumentType>,
+        tail: Vec<ArgumentType>,
+    },
+}
+
 /// Namespace for the Microsoft x64 convention: its register tables, its frame
 /// constants, and the two functions that build and unpick a call.
 ///
@@ -299,7 +308,7 @@ impl CallingConvention {
 
     /// The Microsoft x64 floating-point argument registers, indexed by the
     /// argument's *position* — XMM`i` pairs with the integer register at the
-    /// same index, and the pair is never both used.
+    /// same index. Variadic calls write floating arguments to both.
     pub const SSE_REGISTERS: [Register; 4] = [
         Register::XMM0,
         Register::XMM1,
@@ -391,26 +400,38 @@ impl CallingConvention {
     /// compromise — it writes the low half of an `f64` mantissa where the
     /// callee's `movss` reads.
     ///
-    /// **Varargs limitation.** When the callee is variadic the ABI also
-    /// requires each floating-point argument to be duplicated into the integer
-    /// register at the same position, because the callee cannot know the caller
-    /// passed a `double`. We are handed a value list, not the callee's
-    /// signature, so we cannot tell a variadic callee from a fixed one and do
-    /// not duplicate. Calling a variadic function with a `Float` argument will
-    /// therefore see garbage in the corresponding integer register; pass the
-    /// bit pattern as an `Integer` if you need that.
+    /// This is the fixed-prototype path. For a Win64 ellipsis use
+    /// [`crate::FunctionExecutor::execute_win64_variadic_function`].
     pub fn setup_fastcall(
         vm_context: &mut VMContext,
         args: Vec<ArgumentType>,
         return_address: u64,
         return_kind: ReturnKind,
     ) -> Result<MarshalledCall> {
+        Self::setup_win64_frame(
+            vm_context,
+            Win64Arguments::Fixed(args),
+            return_address,
+            return_kind,
+        )
+    }
+
+    pub(crate) fn setup_win64_frame(
+        vm_context: &mut VMContext,
+        args: Win64Arguments,
+        return_address: u64,
+        return_kind: ReturnKind,
+    ) -> Result<MarshalledCall> {
+        let (named, tail, variadic) = match args {
+            Win64Arguments::Fixed(args) => (args, Vec::new(), false),
+            Win64Arguments::Variadic { named, tail } => (named, tail, true),
+        };
         let mut struct_addresses = Vec::new();
         let mut fstring_addresses = Vec::new();
 
         // Marshal the by-reference arguments into the data area first, while
         // RSP is still above the frame we are about to carve out.
-        let mut slots = Vec::with_capacity(args.len() + 1);
+        let mut slots = Vec::with_capacity(named.len() + tail.len() + 1);
 
         // A return block, when there is one, is allocated in that same data
         // area and becomes argument zero. Prepending it here rather than
@@ -442,7 +463,12 @@ impl CallingConvention {
             ),
         };
 
-        for arg in args.into_iter() {
+        // The C default promotion applies after the ellipsis boundary only.
+        let promoted = tail.into_iter().map(|arg| match arg {
+            ArgumentType::Float32(v) => ArgumentType::Float(f64::from(v)),
+            other => other,
+        });
+        for arg in named.into_iter().chain(promoted) {
             slots.push(match arg {
                 ArgumentType::Integer(val) | ArgumentType::Pointer(val) => ArgumentSlot::Int(val),
                 ArgumentType::Float(val) => ArgumentSlot::Float(val),
@@ -481,17 +507,15 @@ impl CallingConvention {
                     ArgumentSlot::Int(value) => {
                         vm_context.engine.reg_write(integer_register, value)
                     }
-                    ArgumentSlot::Float(value) => vm_context
-                        .engine
-                        .xmm_write(Self::SSE_REGISTERS[index], value.to_bits() as u128),
-                    // A `float` defines only the low 4 bytes of the register.
-                    // The rest is written as zero rather than left alone: the
-                    // ABI leaves it undefined, so no callee may read it, and a
-                    // deterministic register is one a differential oracle can
-                    // compare.
-                    ArgumentSlot::Float32(value) => vm_context
-                        .engine
-                        .xmm_write(Self::SSE_REGISTERS[index], value.to_bits() as u128),
+                    ArgumentSlot::Float(_) | ArgumentSlot::Float32(_) => {
+                        let bits = slot.to_bits();
+                        vm_context
+                            .engine
+                            .xmm_write(Self::SSE_REGISTERS[index], u128::from(bits));
+                        if variadic {
+                            vm_context.engine.reg_write(integer_register, bits);
+                        }
+                    }
                 },
                 // Stack argument: 8 bytes at [RSP + 0x28 + 8*(i-4)].
                 None => {
