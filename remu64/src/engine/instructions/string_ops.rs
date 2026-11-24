@@ -1,6 +1,7 @@
 use super::mask_to_width;
 use crate::engine::{EngineMode, ExecutionContext};
-use crate::error::Result;
+use crate::error::{EmulatorError, Result};
+use crate::hooks::HookAction;
 use crate::memory::MemoryTrait;
 use crate::{Flags, HookManager, Register};
 use iced_x86::{Instruction, OpKind, Register as IcedRegister};
@@ -22,6 +23,24 @@ enum StringOp {
 }
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    /// Pause only between elements; an element's memory/register commit stays
+    /// indivisible. Do not inspect the legacy stop flag here: it intentionally
+    /// finishes the whole instruction. This checkpoint is the opt-in lane.
+    fn string_rep_checkpoint(&mut self, inst: &Instruction) -> Result<()> {
+        let result = match self.hooks.on_rep_iteration(self.engine, inst.ip()) {
+            Ok(HookAction::Continue) => Ok(()),
+            Ok(HookAction::Stop) => Err(self.hook_requested_stop()),
+            Ok(HookAction::Skip) => Err(EmulatorError::InvalidArgument(
+                "on_rep_iteration cannot skip a repeat element".to_string(),
+            )),
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            self.engine.cpu.rip = inst.ip();
+        }
+        result
+    }
+
     /// Address-size attribute of a string instruction, in bytes: which slice of
     /// RCX repeats and which slice of RSI/RDI addresses.
     ///
@@ -347,6 +366,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         );
 
         while remaining > 0 {
+            if repeated {
+                self.string_rep_checkpoint(inst)?;
+            }
             if let Err(error) = self.string_element(inst, op, size, step, store) {
                 if repeated {
                     // The iterations that completed stand, the count names
@@ -517,6 +539,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if inst.has_repne_prefix() {
             // REPNE SCASB: Repeat while not equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rdi = self.string_ptr(inst, Register::RDI);
                 let byte = self.read_memory_sized(rdi, 1)? as u8;
 
@@ -544,6 +567,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else if inst.has_rep_prefix() {
             // REPE SCASB: Repeat while equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rdi = self.string_ptr(inst, Register::RDI);
                 let byte = self.read_memory_sized(rdi, 1)? as u8;
 
@@ -596,6 +620,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if inst.has_repne_prefix() {
             // REPNE CMPSB: Repeat while not equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rsi = self.string_ptr(inst, Register::RSI);
                 let rdi = self.string_ptr(inst, Register::RDI);
                 let byte1 = self.read_string_source(inst, rsi, 1)? as u8;
@@ -626,6 +651,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else if inst.has_rep_prefix() {
             // REPE CMPSB: Repeat while equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rsi = self.string_ptr(inst, Register::RSI);
                 let rdi = self.string_ptr(inst, Register::RDI);
                 let byte1 = self.read_string_source(inst, rsi, 1)? as u8;
@@ -686,6 +712,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if inst.has_repne_prefix() {
             // REPNE SCASW: Repeat while not equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare AX with word at [RDI]
@@ -717,6 +744,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else if inst.has_rep_prefix() {
             // REPE SCASW: Repeat while equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare AX with word at [RDI]
@@ -777,6 +805,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if inst.has_repne_prefix() {
             // REPNE SCASD: Repeat while not equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare EAX with dword at [RDI]
@@ -808,6 +837,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else if inst.has_rep_prefix() {
             // REPE SCASD: Repeat while equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare EAX with dword at [RDI]
@@ -868,6 +898,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if inst.has_repne_prefix() {
             // REPNE SCASQ: Repeat while not equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare RAX with qword at [RDI]
@@ -899,6 +930,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else if inst.has_rep_prefix() {
             // REPE SCASQ: Repeat while equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rdi = self.string_ptr(inst, Register::RDI);
 
                 // Compare RAX with qword at [RDI]
@@ -957,6 +989,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if inst.has_repne_prefix() {
             // REPNE CMPSW: Repeat while not equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rsi = self.string_ptr(inst, Register::RSI);
                 let rdi = self.string_ptr(inst, Register::RDI);
 
@@ -991,6 +1024,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else if inst.has_rep_prefix() {
             // REPE CMPSW: Repeat while equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rsi = self.string_ptr(inst, Register::RSI);
                 let rdi = self.string_ptr(inst, Register::RDI);
 
@@ -1055,6 +1089,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if inst.has_repne_prefix() {
             // REPNE CMPSD: Repeat while not equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rsi = self.string_ptr(inst, Register::RSI);
                 let rdi = self.string_ptr(inst, Register::RDI);
 
@@ -1089,6 +1124,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else if inst.has_rep_prefix() {
             // REPE CMPSD: Repeat while equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rsi = self.string_ptr(inst, Register::RSI);
                 let rdi = self.string_ptr(inst, Register::RDI);
 
@@ -1153,6 +1189,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if inst.has_repne_prefix() {
             // REPNE CMPSQ: Repeat while not equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rsi = self.string_ptr(inst, Register::RSI);
                 let rdi = self.string_ptr(inst, Register::RDI);
 
@@ -1187,6 +1224,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else if inst.has_rep_prefix() {
             // REPE CMPSQ: Repeat while equal and RCX > 0
             while self.string_count(inst) > 0 {
+                self.string_rep_checkpoint(inst)?;
                 let rsi = self.string_ptr(inst, Register::RSI);
                 let rdi = self.string_ptr(inst, Register::RDI);
 

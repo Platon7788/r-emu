@@ -675,7 +675,7 @@ pub struct FpuState {
     /// each precision regime by its exact bytes, so this stays a checked fact
     /// rather than a paragraph.
     pub st_regs: [F80; 8],
-    /// Top of stack pointer (0-7), ST(0) = st_regs[top]
+    /// Top of stack pointer (0-7), `ST(0) = st_regs[top]`
     pub top: u8,
     /// FPU control word
     pub control_word: u16,

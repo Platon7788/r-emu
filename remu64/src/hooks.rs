@@ -29,7 +29,8 @@ use crate::{DEFAULT_PAGE_SIZE, Engine};
 
 /// What an execution-watching hook decided about the instruction it was shown.
 ///
-/// Returned by [`HookManager::on_pre_code`] and [`HookManager::on_code`] only.
+/// Returned by [`HookManager::on_pre_code`], [`HookManager::on_code`] and
+/// [`HookManager::on_rep_iteration`].
 /// The hooks that are handed a *failure* answer with [`FaultOutcome`] instead,
 /// because declining a failure and halting on it are different intentions that
 /// this three-way cannot express.
@@ -321,8 +322,8 @@ pub enum XcrOutcome {
 ///
 /// # Steering emulation from a hook
 ///
-/// Every hook receives `&mut Engine`, so *all* of them — not just the two that
-/// return a [`HookAction`] — can ask the run to **stop**. Only some of them can
+/// Mutable hooks receive `&mut Engine`, so all of them — not just the ones
+/// returning a [`HookAction`] — can ask the run to **stop**. Only some can
 /// **redirect** it, and five of them say so through their return value instead
 /// (see [below](#handled-declined-or-stop)).
 ///
@@ -344,6 +345,12 @@ pub enum XcrOutcome {
 /// entry to a run, so resuming with the same hooks re-runs the fetch that
 /// stopped you and stops again at the same address. See [`Engine::emu_stop`]
 /// for that and for why a `REP` string operation counts as one instruction.
+///
+/// [`on_rep_iteration`](Self::on_rep_iteration) is the read-only exception:
+/// return `Stop` to pause between completed string elements. Its default is
+/// `Continue`, preserving the legacy mutable-hook stop behaviour above. A
+/// separately enabled REP checkpoint or deadline can still pause a repeat;
+/// no individual memory element is torn in half.
 ///
 /// ### Handled, declined, or stop
 ///
@@ -584,6 +591,29 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         size: usize,
     ) -> Result<HookAction> {
         let _ = (engine, address, size);
+        Ok(HookAction::Continue)
+    }
+
+    /// A read-only checkpoint before the next element of a REP string operation.
+    ///
+    /// Unlike `on_code`, this may run many times for one instruction. It is
+    /// not called for a zero repeat count or an unrepeated string operation,
+    /// and does not consume another instruction-count slot. `address` is the
+    /// original instruction pointer; the engine has already advanced its RIP
+    /// internally. Address-size entry normalization has already happened.
+    ///
+    /// `Stop` pauses before the next element, retaining completed elements,
+    /// pointers and remaining count, and restores RIP to the REP instruction.
+    /// Conditional SCAS/CMPS restore their entry flags as on a restartable
+    /// fault. The stop flag is set; disarm the hook before resuming. `Skip`
+    /// is rejected as an invalid argument, rather than dropping guest work.
+    ///
+    /// The immutable engine prevents a callback from invalidating loop-local
+    /// registers. A consumer can inspect progress or poll a cancellation token.
+    /// The default preserves existing hooks. High-level `emu_start` also
+    /// checks its nonzero timeout here; zero does not read the clock here.
+    fn on_rep_iteration(&mut self, engine: &Engine<M, PS>, address: u64) -> Result<HookAction> {
+        let _ = (engine, address);
         Ok(HookAction::Continue)
     }
 
@@ -999,7 +1029,7 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// is no table walk anywhere in the engine, and `LAR`/`LSL`/`VERR`/`VERW`/
     /// `STR`, the instructions that would need one, are refused rather than
     /// answered from a fiction (see
-    /// [`DescriptorTableRegister`](crate::cpu::DescriptorTableRegister)). Zero
+    /// [`DescriptorTableRegister`]). Zero
     /// is the honest answer to "where is a table I do not have".
     ///
     /// It is also, measured, the single loudest of the five machine-identity

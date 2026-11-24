@@ -585,15 +585,15 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
 
     /// What `XGETBV` answers with **no hook installed**, index and all.
     ///
-    /// `Ok(`[`XCR0`]`)` for `xcr == 0` — the invented `0x7` of the three state
+    /// `Ok(XCR0)` for `xcr == 0` — the invented `0x7` of the three state
     /// components this engine holds, the same constant `CPUID` leaf `0x0D`
     /// enumerates and the `XSAVE` family masks against. `Err` for every other
     /// index, and it is the very `FaultsInUserMode` a
-    /// [`XcrOutcome::Declined`](crate::XcrOutcome::Declined) raises, so a hook
+    /// [`XcrOutcome::Declined`] raises, so a hook
     /// can call this and `?` it to reproduce the engine's refusal exactly.
     ///
     /// It lives here rather than beside [`Engine::tsc_default`] for one
-    /// reason: [`XCR0`]'s value is load-bearing in three places in this file
+    /// reason: `XCR0`'s value is load-bearing in three places in this file
     /// and reading it from a fourth file would be the second copy the constant
     /// exists to prevent.
     ///

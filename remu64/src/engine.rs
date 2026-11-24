@@ -284,12 +284,14 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     ///
     /// # A REP string operation is one instruction
     ///
-    /// remu64 runs the entire repeat inside a single `execute_instruction`,
-    /// unlike Unicorn, which can stop mid-`REP`. So `emu_stop()` from an
+    /// The legacy stop flag still finishes the current instruction. So
+    /// `emu_stop()` from an
     /// `on_mem_write` hook on the first iteration of
     /// `rep stosb` with `RCX = 0x1000_0000` still runs all 268M iterations
-    /// before the engine looks at the flag. Bound such a run with `count`
-    /// or `timeout`, not with a hook.
+    /// before the engine looks at the flag. For an opt-in pause between
+    /// completed elements, use [`HookManager::on_rep_iteration`]. A nonzero
+    /// `emu_start` timeout is also checked at those boundaries. `count`
+    /// continues to count the REP as one instruction, not one per element.
     pub fn emu_stop(&mut self) {
         self.stop_requested = true;
     }
@@ -298,6 +300,8 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// and cleared only at the entry of a run, so after a run that a stop ended
     /// this still reports `true` — which is how a caller tells "the hooks
     /// stopped it" from "it reached `until`".
+    /// A cooperative REP pause, including an in-flight timeout, also sets it;
+    /// this flag alone does not identify the stop reason or prove completion.
     pub fn stop_requested(&self) -> bool {
         self.stop_requested
     }
@@ -311,7 +315,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// not the host clock, deliberately, so that a trace which branches on the
     /// TSC takes the same path every run.
     ///
-    /// Public so that a [`HookManager::on_rdtsc`](crate::HookManager::on_rdtsc)
+    /// Public so that a [`HookManager::on_rdtsc`]
     /// can build its answer on the engine's rather than re-deriving it, and so
     /// that a test can pin the default by value without going through an
     /// instruction. Calling it advances the counter, so calling it from a hook
@@ -329,7 +333,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// Public for [`HookManager::on_descriptor_table_read`]'s sake, on
     /// [`cpuid_default`](Self::cpuid_default)'s pattern: a hook that wants to
     /// change the base but keep the limit starts here rather than reaching into
-    /// [`CpuState`](crate::CpuState) itself, and a test can pin the default by
+    /// [`CpuState`] itself, and a test can pin the default by
     /// value without executing a store and reading memory back.
     ///
     /// The default is zeroed, which is the honest answer for an engine with no
@@ -599,7 +603,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// transfer runs only if this model names the target segment at the
     /// engine's own width, or names nothing for it and it is the segment
     /// already in CS. Otherwise it is refused as
-    /// [`EmulatorError::FarTransferChangesCodeWidth`](crate::EmulatorError::FarTransferChangesCodeWidth)
+    /// [`EmulatorError::FarTransferChangesCodeWidth`]
     /// — both when the model names another width (switching is not
     /// implemented) and when it names nothing (the engine cannot show the
     /// width is unchanged). The current segment is checked too: an engine left
@@ -621,7 +625,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// (`CS(RPL) <- CPL`, SDM Vol. 2, JMP/CALL). A `RETF` whose popped RPL is
     /// below the CPL faults (`#GP`), and one above it — a return to an outer
     /// privilege level — is refused as
-    /// [`EmulatorError::FarReturnToOuterPrivilege`](crate::EmulatorError::FarReturnToOuterPrivilege).
+    /// [`EmulatorError::FarReturnToOuterPrivilege`].
     /// `Mode16` is this engine's flat 16-bit mode, not protected mode: it has
     /// no RPL, and its selectors match exactly.
     pub fn set_code_segment_width(&mut self, selector: u16, width: EngineMode) {
@@ -664,6 +668,11 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// string instruction still uses one slot. The count is checked before
     /// fetching the next instruction. `until` stops at the given address
     /// (`0` means no address stop).
+    ///
+    /// A nonzero timeout is also checked between REP string elements. It is
+    /// cooperative: an element or callback already in flight is not preempted.
+    /// A paused repeat retains its remaining count and instruction pointer;
+    /// resuming with a new run does not inherit the previous run's deadline.
     pub fn emu_start(&mut self, begin: u64, until: u64, timeout: u64, count: usize) -> Result<()> {
         let mut no_hooks = NoHooks;
         self.emu_start_with_hooks(begin, until, timeout, count, &mut no_hooks)
@@ -1158,6 +1167,13 @@ where
     _phantom: std::marker::PhantomData<M>,
 }
 
+impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> OrchestratingHooks<'_, H, M, PS> {
+    fn timed_out(&self) -> bool {
+        self.timeout_duration
+            .is_some_and(|timeout| self.start_time.elapsed() > timeout)
+    }
+}
+
 impl<'a, H, M, const PS: u64> HookManager<M, PS> for OrchestratingHooks<'a, H, M, PS>
 where
     H: HookManager<M, PS>,
@@ -1170,9 +1186,7 @@ where
         }
 
         // Check timeout condition
-        if let Some(timeout) = self.timeout_duration
-            && self.start_time.elapsed() > timeout
-        {
+        if self.timed_out() {
             return Ok(HookAction::Stop);
         }
 
@@ -1200,6 +1214,18 @@ where
             self.counted_this_step = true;
         }
         Ok(user_action)
+    }
+
+    fn on_rep_iteration(&mut self, engine: &Engine<M, PS>, address: u64) -> Result<HookAction> {
+        if self.timed_out() {
+            return Ok(HookAction::Stop);
+        }
+        let action = self.user_hooks.on_rep_iteration(engine, address)?;
+        if action == HookAction::Continue && self.timed_out() {
+            Ok(HookAction::Stop)
+        } else {
+            Ok(action)
+        }
     }
 
     fn on_fetch(&mut self, engine: &mut Engine<M, PS>, address: u64, size: usize) -> Result<()> {

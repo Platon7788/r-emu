@@ -1,4 +1,4 @@
-//! Every hook can steer emulation, not just the two that return a
+//! Every hook can steer emulation, not just the code hooks returning a
 //! `HookAction`.
 //!
 //! Before this, `on_mem_read`/`on_mem_write`/`on_fetch`/`on_interrupt` returned
@@ -772,4 +772,675 @@ fn a_nonzero_timeout_ends_a_run_that_would_otherwise_never_finish() {
         rip == CODE || rip == CODE + 3,
         "the loop never leaves its own two instructions, so nothing but the timeout can have ended the run — RIP was {rip:#x}"
     );
+}
+
+// Cooperative REP checkpoints and deadline/restart regressions.
+mod rep_checkpoint_regressions {
+    use remu64::hooks::{HookAction, HookManager};
+    use remu64::memory::MemoryTrait;
+    use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register};
+
+    const RC_CODE: u64 = 0x1000;
+    const RC_SOURCE: u64 = 0x4000;
+    const RC_DEST: u64 = 0x6000;
+    const RC_COUNT: u64 = 8;
+
+    fn rc_engine(code: &[u8], equal: bool) -> Engine<OwnedMemory> {
+        let mut e = Engine::new(EngineMode::Mode64);
+        for address in [RC_CODE, RC_SOURCE, RC_DEST] {
+            e.memory.map(address, 0x1000, Permission::ALL).unwrap();
+        }
+        e.memory.write(RC_CODE, code).unwrap();
+        e.memory.write(RC_SOURCE, &[0x2b; 64]).unwrap();
+        e.memory
+            .write(RC_DEST, &[if equal { 0x2b } else { 0x9d }; 64])
+            .unwrap();
+        e.reg_write(Register::RAX, 0x2b2b_2b2b_2b2b_2b2b);
+        e.reg_write(Register::RCX, RC_COUNT);
+        e.reg_write(Register::RSI, RC_SOURCE);
+        e.reg_write(Register::RDI, RC_DEST);
+        e.reg_write(Register::RIP, RC_CODE);
+        e
+    }
+
+    fn rc_view(e: &Engine<OwnedMemory>) -> (Vec<u64>, Vec<u8>, Vec<u8>) {
+        let mut regs = [
+            Register::RAX,
+            Register::RCX,
+            Register::RSI,
+            Register::RDI,
+            Register::RIP,
+        ]
+        .map(|reg| e.reg_read(reg))
+        .to_vec();
+        regs.push(e.cpu.rflags.bits());
+        let mut source = vec![0; 64];
+        let mut dest = vec![0; 64];
+        e.memory.read(RC_SOURCE, &mut source).unwrap();
+        e.memory.read(RC_DEST, &mut dest).unwrap();
+        (regs, source, dest)
+    }
+
+    #[derive(Default)]
+    struct RcExpireInsideCode {
+        entered: bool,
+    }
+
+    impl HookManager<OwnedMemory> for RcExpireInsideCode {
+        fn on_code(
+            &mut self,
+            _: &mut Engine<OwnedMemory>,
+            _: u64,
+            _: usize,
+        ) -> remu64::Result<HookAction> {
+            self.entered = true;
+            std::thread::sleep(std::time::Duration::from_millis(175));
+            Ok(HookAction::Continue)
+        }
+    }
+
+    #[test]
+    fn timeout_checkpoint_preserves_rep_state_and_resumes() {
+        let mut inflight = 0;
+        for repeat in [0xf3, 0xf2] {
+            for opcode in [0xa4, 0xaa, 0xac, 0xae, 0xa6] {
+                for width in [1, 2, 4, 8] {
+                    let mut code = vec![repeat];
+                    match width {
+                        2 => code.push(0x66),
+                        8 => code.push(0x48),
+                        _ => {}
+                    }
+                    code.push(opcode + u8::from(width != 1));
+                    let equal = repeat == 0xf3;
+                    let mut e = rc_engine(&code, equal);
+                    let mut reference = rc_engine(&code, equal);
+                    let untouched = rc_view(&e);
+                    let mut hook = RcExpireInsideCode::default();
+                    e.emu_start_with_hooks(
+                        RC_CODE,
+                        RC_CODE + code.len() as u64,
+                        150_000,
+                        1,
+                        &mut hook,
+                    )
+                    .expect("a deadline is a clean stop");
+                    inflight += usize::from(hook.entered);
+                    assert_eq!(
+                        e.reg_read(Register::RIP),
+                        RC_CODE,
+                        "timeout must leave unfinished REP on its instruction; code={code:02x?}"
+                    );
+                    assert_eq!(
+                        e.reg_read(Register::RCX),
+                        RC_COUNT,
+                        "expired timeout must not run the remaining repeat"
+                    );
+                    assert_eq!(
+                        rc_view(&e),
+                        untouched,
+                        "no element was admitted after the deadline"
+                    );
+                    e.emu_start(RC_CODE, RC_CODE + code.len() as u64, 0, 1)
+                        .unwrap();
+                    reference
+                        .emu_start(RC_CODE, RC_CODE + code.len() as u64, 0, 1)
+                        .unwrap();
+                    assert_eq!(
+                        rc_view(&e),
+                        rc_view(&reference),
+                        "resuming must equal an uninterrupted run; code={code:02x?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            inflight > 0,
+            "HOST STARVATION: no run admitted the instruction before its timeout; no in-flight deadline claim is established"
+        );
+    }
+
+    #[derive(Default)]
+    struct RcLegacyStop {
+        writes: usize,
+    }
+
+    impl HookManager<OwnedMemory> for RcLegacyStop {
+        fn on_mem_write(
+            &mut self,
+            e: &mut Engine<OwnedMemory>,
+            _: u64,
+            _: &[u8],
+        ) -> remu64::Result<()> {
+            self.writes += 1;
+            if self.writes == 1 {
+                e.emu_stop();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn legacy_emu_stop_keeps_whole_rep_instruction() {
+        let mut e = rc_engine(&[0xf3, 0xaa], false);
+        let mut hook = RcLegacyStop::default();
+        e.emu_start_with_hooks(RC_CODE, 0, 0, 1, &mut hook).unwrap();
+        assert_eq!(
+            hook.writes, RC_COUNT as usize,
+            "legacy emu_stop remains instruction-boundary, not a new per-element stop"
+        );
+        assert_eq!(e.reg_read(Register::RCX), 0);
+        assert_eq!(e.reg_read(Register::RIP), RC_CODE + 2);
+        assert!(e.stop_requested());
+    }
+
+    #[test]
+    fn zero_timeout_does_not_pause_repeats() {
+        let code = [0xf3, 0xaa];
+        let mut e = rc_engine(&code, false);
+        let mut hook = RcExpireInsideCode::default();
+        e.emu_start_with_hooks(RC_CODE, RC_CODE + 2, 0, 1, &mut hook)
+            .unwrap();
+        assert!(hook.entered);
+        assert_eq!(e.reg_read(Register::RCX), 0);
+        assert_eq!(e.reg_read(Register::RIP), RC_CODE + 2);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct RcCase {
+        mode: EngineMode,
+        address_override: bool,
+        width: usize,
+        repeat: u8,
+        opcode: u8,
+        backwards: bool,
+    }
+
+    fn rc_case_engine(case: RcCase) -> (Engine<OwnedMemory>, Vec<u8>) {
+        let mut code = vec![case.repeat];
+        if case.address_override {
+            code.push(0x67);
+        }
+        if (case.width == 2 && case.mode != EngineMode::Mode16)
+            || (case.width == 4 && case.mode == EngineMode::Mode16)
+        {
+            code.push(0x66);
+        }
+        if case.width == 8 {
+            code.push(0x48);
+        }
+        code.push(case.opcode + u8::from(case.width != 1));
+        let equal = matches!(case.opcode, 0xae | 0xa6) && case.repeat == 0xf3;
+        let mut e = Engine::new(case.mode);
+        for address in [RC_CODE, RC_SOURCE, RC_DEST] {
+            e.memory.map(address, 0x1000, Permission::ALL).unwrap();
+        }
+        e.memory.write(RC_CODE, &code).unwrap();
+        e.memory.write(RC_SOURCE, &[0x2b; 64]).unwrap();
+        e.memory
+            .write(RC_DEST, &[if equal { 0x2b } else { 0x9d }; 64])
+            .unwrap();
+        let offset = if case.backwards {
+            (RC_COUNT - 1) * case.width as u64
+        } else {
+            0
+        };
+        e.reg_write(Register::RIP, RC_CODE);
+        e.reg_write(
+            Register::RAX,
+            if case.opcode == 0xac {
+                0x9a9a_9a9a_9a9a_9a9a
+            } else {
+                0x2b2b_2b2b_2b2b_2b2b
+            },
+        );
+        e.reg_write(Register::RCX, RC_COUNT);
+        e.reg_write(Register::RSI, RC_SOURCE + offset);
+        e.reg_write(Register::RDI, RC_DEST + offset);
+        e.cpu.rflags.insert(remu64::Flags::CF | remu64::Flags::OF);
+        if case.backwards {
+            e.cpu.rflags.insert(remu64::Flags::DF);
+        }
+        (e, code)
+    }
+
+    struct RcCheckpointHooks {
+        stop_after: usize,
+        until: u64,
+        checkpoints: usize,
+        codes: usize,
+        reads: usize,
+        writes: usize,
+    }
+
+    fn rc_checkpoints(stop_after: usize, until: u64) -> RcCheckpointHooks {
+        RcCheckpointHooks {
+            stop_after,
+            until,
+            checkpoints: 0,
+            codes: 0,
+            reads: 0,
+            writes: 0,
+        }
+    }
+
+    impl HookManager<OwnedMemory> for RcCheckpointHooks {
+        fn on_pre_code(
+            &mut self,
+            _: &mut Engine<OwnedMemory>,
+            address: u64,
+        ) -> remu64::Result<HookAction> {
+            Ok(if address == self.until {
+                HookAction::Stop
+            } else {
+                HookAction::Continue
+            })
+        }
+        fn on_code(
+            &mut self,
+            _: &mut Engine<OwnedMemory>,
+            _: u64,
+            _: usize,
+        ) -> remu64::Result<HookAction> {
+            self.codes += 1;
+            Ok(HookAction::Continue)
+        }
+        fn on_rep_iteration(
+            &mut self,
+            _: &Engine<OwnedMemory>,
+            address: u64,
+        ) -> remu64::Result<HookAction> {
+            assert_eq!(address, RC_CODE);
+            self.checkpoints += 1;
+            Ok(if self.checkpoints > self.stop_after {
+                HookAction::Stop
+            } else {
+                HookAction::Continue
+            })
+        }
+        fn on_mem_read(
+            &mut self,
+            _: &mut Engine<OwnedMemory>,
+            _: u64,
+            _: usize,
+        ) -> remu64::Result<()> {
+            self.reads += 1;
+            Ok(())
+        }
+        fn on_mem_write(
+            &mut self,
+            _: &mut Engine<OwnedMemory>,
+            _: u64,
+            _: &[u8],
+        ) -> remu64::Result<()> {
+            self.writes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cooperative_checkpoint_matrix_preserves_partial_state_and_exact_resume() {
+        let mut rows = 0;
+        for mode in [EngineMode::Mode16, EngineMode::Mode32, EngineMode::Mode64] {
+            for address_override in [false, true] {
+                for width in [1, 2, 4, 8] {
+                    if width == 8 && mode != EngineMode::Mode64 {
+                        continue;
+                    }
+                    for repeat in [0xf3, 0xf2] {
+                        for opcode in [0xa4, 0xaa, 0xac, 0xae, 0xa6] {
+                            for backwards in [false, true] {
+                                let case = RcCase {
+                                    mode,
+                                    address_override,
+                                    width,
+                                    repeat,
+                                    opcode,
+                                    backwards,
+                                };
+                                let (mut e, code) = rc_case_engine(case);
+                                let (mut reference, _) = rc_case_engine(case);
+                                let entry_flags = e.cpu.rflags.bits();
+                                let mut hooks = rc_checkpoints(3, RC_CODE + code.len() as u64);
+                                e.emu_start_with_hooks(RC_CODE, hooks.until, 0, 1, &mut hooks)
+                                    .unwrap();
+                                assert_eq!(hooks.checkpoints, 4, "{case:?}");
+                                assert_eq!(hooks.codes, 1, "{case:?}");
+                                assert_eq!(e.reg_read(Register::RIP), RC_CODE, "{case:?}");
+                                assert_eq!(e.reg_read(Register::RCX), RC_COUNT - 3, "{case:?}");
+                                assert_eq!(e.cpu.rflags.bits(), entry_flags, "{case:?}");
+                                assert!(e.stop_requested(), "{case:?}");
+                                let reads = match opcode {
+                                    0xaa => 0,
+                                    0xa6 => 6,
+                                    _ => 3,
+                                };
+                                let writes = if matches!(opcode, 0xa4 | 0xaa) { 3 } else { 0 };
+                                assert_eq!(
+                                    (hooks.reads, hooks.writes),
+                                    (reads, writes),
+                                    "{case:?}"
+                                );
+                                if writes != 0 {
+                                    let mut bytes = vec![0; RC_COUNT as usize * width];
+                                    e.memory.read(RC_DEST, &mut bytes).unwrap();
+                                    for i in 0..RC_COUNT as usize {
+                                        let written = if backwards {
+                                            i >= RC_COUNT as usize - 3
+                                        } else {
+                                            i < 3
+                                        };
+                                        assert!(
+                                            bytes[i * width..(i + 1) * width]
+                                                .iter()
+                                                .all(|b| *b == if written { 0x2b } else { 0x9d }),
+                                            "{case:?}, element{i}"
+                                        );
+                                    }
+                                }
+                                let mut resume = rc_checkpoints(usize::MAX, hooks.until);
+                                e.emu_resume_with_hooks(&mut resume).unwrap();
+                                reference.emu_start(RC_CODE, hooks.until, 0, 1).unwrap();
+                                assert_eq!(rc_view(&e), rc_view(&reference), "{case:?}");
+                                assert!(!e.stop_requested(), "{case:?}");
+                                rows += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 400);
+    }
+
+    #[test]
+    fn checkpoint_does_not_add_instruction_slots_or_run_for_nonrep() {
+        let mut e = rc_engine(&[0xf3, 0xa4, 0x90], false);
+        let mut hooks = rc_checkpoints(usize::MAX, RC_CODE + 3);
+        e.emu_start_with_hooks(RC_CODE, RC_CODE + 3, 0, 2, &mut hooks)
+            .unwrap();
+        assert_eq!((hooks.checkpoints, hooks.codes), (8, 2));
+        assert_eq!(e.reg_read(Register::RIP), RC_CODE + 3);
+        let mut e = rc_engine(&[0xa4], false);
+        let mut hooks = rc_checkpoints(0, RC_CODE + 1);
+        e.emu_start_with_hooks(RC_CODE, RC_CODE + 1, 0, 1, &mut hooks)
+            .unwrap();
+        assert_eq!(
+            (hooks.checkpoints, hooks.codes, hooks.reads, hooks.writes),
+            (0, 1, 1, 1)
+        );
+        assert_eq!(e.reg_read(Register::RCX), RC_COUNT);
+    }
+
+    #[test]
+    fn zero_count_skips_checkpoint_but_keeps_address32_entry_normalization() {
+        let mut e = rc_engine(&[0xf3, 0x67, 0xa4], false);
+        e.reg_write(Register::RCX, 0xaaaa_bbbb_0000_0000);
+        e.reg_write(Register::RSI, 0x1111_2222_0000_4000);
+        e.reg_write(Register::RDI, 0x3333_4444_0000_6000);
+        let mut hooks = rc_checkpoints(0, RC_CODE + 3);
+        e.emu_start_with_hooks(RC_CODE, RC_CODE + 3, 0, 1, &mut hooks)
+            .unwrap();
+        assert_eq!((hooks.checkpoints, hooks.reads, hooks.writes), (0, 0, 0));
+        assert_eq!(
+            (
+                e.reg_read(Register::RCX),
+                e.reg_read(Register::RSI),
+                e.reg_read(Register::RDI)
+            ),
+            (0, RC_SOURCE, RC_DEST)
+        );
+        assert_eq!(e.reg_read(Register::RIP), RC_CODE + 3);
+    }
+
+    #[test]
+    fn conditional_completion_does_not_invent_a_pause_at_the_next_element() {
+        for (repeat, equal) in [(0xf2, true), (0xf3, false)] {
+            for opcode in [0xae, 0xa6] {
+                let mut e = rc_engine(&[repeat, opcode], equal);
+                let mut hooks = rc_checkpoints(1, RC_CODE + 2);
+                e.emu_start_with_hooks(RC_CODE, RC_CODE + 2, 0, 1, &mut hooks)
+                    .unwrap();
+                assert_eq!(hooks.checkpoints, 1);
+                assert_eq!(e.reg_read(Register::RCX), RC_COUNT - 1);
+                assert_eq!(e.reg_read(Register::RIP), RC_CODE + 2);
+                assert!(!e.stop_requested());
+            }
+        }
+    }
+
+    struct RcInvalidCheckpoint {
+        error: bool,
+    }
+    impl HookManager<OwnedMemory> for RcInvalidCheckpoint {
+        fn on_rep_iteration(
+            &mut self,
+            _: &Engine<OwnedMemory>,
+            _: u64,
+        ) -> remu64::Result<HookAction> {
+            if self.error {
+                Err(remu64::EmulatorError::InvalidArgument(
+                    "checkpoint refusal".into(),
+                ))
+            } else {
+                Ok(HookAction::Skip)
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_skip_and_callback_error_do_not_drop_repeat_work() {
+        for error in [false, true] {
+            let mut e = rc_engine(&[0xf3, 0xa4], false);
+            let unchanged = rc_view(&e);
+            let err = e
+                .emu_start_with_hooks(
+                    RC_CODE,
+                    RC_CODE + 2,
+                    0,
+                    1,
+                    &mut RcInvalidCheckpoint { error },
+                )
+                .unwrap_err();
+            match err {
+                remu64::EmulatorError::InvalidArgument(message) => {
+                    assert!(message.contains(if error {
+                        "checkpoint refusal"
+                    } else {
+                        "on_rep_iteration"
+                    }))
+                }
+                other => panic!("callback failure was replaced: {other:?}"),
+            }
+            assert_eq!(rc_view(&e), unchanged);
+            assert!(!e.stop_requested());
+        }
+    }
+
+    #[test]
+    fn paused_rep_can_fault_be_repaired_and_resume_without_replaying_elements() {
+        let mut e = rc_engine(&[0xf3, 0xa4], false);
+        e.reg_write(Register::RDI, RC_DEST + 0xffc);
+        let mut hooks = rc_checkpoints(3, RC_CODE + 2);
+        e.emu_start_with_hooks(RC_CODE, RC_CODE + 2, 0, 1, &mut hooks)
+            .unwrap();
+        let err = e.emu_start(RC_CODE, RC_CODE + 2, 0, 1).unwrap_err();
+        assert!(matches!(
+            err,
+            remu64::EmulatorError::UnmappedMemory {
+                address: 0x7000,
+                ..
+            }
+        ));
+        assert_eq!(
+            (
+                e.reg_read(Register::RIP),
+                e.reg_read(Register::RCX),
+                e.reg_read(Register::RSI),
+                e.reg_read(Register::RDI)
+            ),
+            (RC_CODE, 4, RC_SOURCE + 4, RC_DEST + 0x1000)
+        );
+        e.memory
+            .map(RC_DEST + 0x1000, 0x1000, Permission::ALL)
+            .unwrap();
+        e.emu_start(RC_CODE, RC_CODE + 2, 0, 1).unwrap();
+        assert_eq!(
+            (
+                e.reg_read(Register::RCX),
+                e.reg_read(Register::RSI),
+                e.reg_read(Register::RDI)
+            ),
+            (0, RC_SOURCE + 8, RC_DEST + 0x1004)
+        );
+        let mut bytes = [0; 8];
+        e.memory.read(RC_DEST + 0xffc, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x2b; 8]);
+    }
+
+    struct RcSlowCheckpoint {
+        calls: usize,
+    }
+    impl HookManager<OwnedMemory> for RcSlowCheckpoint {
+        fn on_rep_iteration(
+            &mut self,
+            _: &Engine<OwnedMemory>,
+            _: u64,
+        ) -> remu64::Result<HookAction> {
+            self.calls += 1;
+            std::thread::sleep(std::time::Duration::from_millis(175));
+            Ok(HookAction::Continue)
+        }
+    }
+
+    #[test]
+    fn checkpoint_can_pause_before_any_element_without_a_memory_access() {
+        let mut e = rc_engine(&[0xf3, 0xa4], false);
+        let unchanged = rc_view(&e);
+        let mut hooks = rc_checkpoints(0, RC_CODE + 2);
+        e.emu_start_with_hooks(RC_CODE, RC_CODE + 2, 0, 1, &mut hooks)
+            .unwrap();
+        assert_eq!(
+            (hooks.checkpoints, hooks.codes, hooks.reads, hooks.writes),
+            (1, 1, 0, 0)
+        );
+        assert_eq!(rc_view(&e), unchanged);
+        assert!(e.stop_requested());
+    }
+
+    #[test]
+    fn zero_timeout_allows_slow_checkpoint_callbacks_to_complete_the_repeat() {
+        let mut e = rc_engine(&[0xf3, 0xa4], false);
+        let mut hooks = RcSlowCheckpoint { calls: 0 };
+        e.emu_start_with_hooks(RC_CODE, RC_CODE + 2, 0, 1, &mut hooks)
+            .unwrap();
+        assert_eq!(hooks.calls, RC_COUNT as usize);
+        assert_eq!(
+            (e.reg_read(Register::RCX), e.reg_read(Register::RIP)),
+            (0, RC_CODE + 2)
+        );
+    }
+
+    #[test]
+    fn deadline_is_rechecked_after_the_checkpoint_callback_returns() {
+        let mut entered = false;
+        for _ in 0..3 {
+            let mut e = rc_engine(&[0xf3, 0xa4], false);
+            let unchanged = rc_view(&e);
+            let mut hooks = RcSlowCheckpoint { calls: 0 };
+            e.emu_start_with_hooks(RC_CODE, RC_CODE + 2, 150_000, 1, &mut hooks)
+                .unwrap();
+            assert_eq!(rc_view(&e), unchanged);
+            if hooks.calls == 1 {
+                entered = true;
+                break;
+            }
+        }
+        assert!(
+            entered,
+            "HOST STARVATION prevented all checkpoint callbacks"
+        );
+    }
+
+    #[test]
+    fn cancellation_token_can_stop_a_rep_from_another_rust_thread() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        struct CancelHooks {
+            token: Arc<AtomicBool>,
+            writes: usize,
+            request: mpsc::Sender<()>,
+            ack: mpsc::Receiver<()>,
+        }
+        impl HookManager<OwnedMemory> for CancelHooks {
+            fn on_rep_iteration(
+                &mut self,
+                _: &Engine<OwnedMemory>,
+                _: u64,
+            ) -> remu64::Result<HookAction> {
+                Ok(if self.token.load(Ordering::Acquire) {
+                    HookAction::Stop
+                } else {
+                    HookAction::Continue
+                })
+            }
+            fn on_mem_write(
+                &mut self,
+                _: &mut Engine<OwnedMemory>,
+                _: u64,
+                _: &[u8],
+            ) -> remu64::Result<()> {
+                self.writes += 1;
+                if self.writes == 3 {
+                    self.request.send(()).unwrap();
+                    self.ack
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .expect("cancel worker must acknowledge");
+                }
+                Ok(())
+            }
+        }
+        let token = Arc::new(AtomicBool::new(false));
+        let remote = token.clone();
+        let (request, receive) = mpsc::channel();
+        let (acknowledge, ack) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            receive.recv_timeout(std::time::Duration::from_secs(10))?;
+            remote.store(true, Ordering::Release);
+            acknowledge.send(()).unwrap();
+            Ok::<(), mpsc::RecvTimeoutError>(())
+        });
+        let mut e = rc_engine(&[0xf3, 0xaa], false);
+        let mut hooks = CancelHooks {
+            token,
+            writes: 0,
+            request,
+            ack,
+        };
+        let result = e.emu_start_with_hooks(RC_CODE, RC_CODE + 2, 0, 1, &mut hooks);
+        worker.join().unwrap().unwrap();
+        result.unwrap();
+        assert_eq!(
+            (
+                hooks.writes,
+                e.reg_read(Register::RCX),
+                e.reg_read(Register::RIP)
+            ),
+            (3, RC_COUNT - 3, RC_CODE)
+        );
+        hooks.token.store(false, Ordering::Release);
+        e.emu_start_with_hooks(RC_CODE, RC_CODE + 2, 0, 1, &mut hooks)
+            .unwrap();
+        assert_eq!(
+            (
+                hooks.writes,
+                e.reg_read(Register::RCX),
+                e.reg_read(Register::RIP)
+            ),
+            (8, 0, RC_CODE + 2)
+        );
+    }
 }

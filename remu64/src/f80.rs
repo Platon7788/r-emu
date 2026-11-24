@@ -32,7 +32,7 @@
 //!
 //! The arithmetic is exact-then-round: every operation forms the infinitely
 //! precise result in a 128-bit significand with a sticky bit underneath it and
-//! hands that to [`round_core`], which is the *only* place a rounding decision
+//! hands that to `round_core`, which is the *only* place a rounding decision
 //! is made. One encoding of the rule, for the same reason the rest of this crate
 //! keeps one.
 
@@ -51,7 +51,7 @@ const EMAX: i32 = 16383;
 /// The `PartialEq` is bit-for-bit and therefore **not** IEEE equality: `+0.0`
 /// and `-0.0` are different values here, and a NaN equals itself. That is what
 /// register state wants — `FXSAVE` writes these bits — and comparisons that mean
-/// the *numeric* relation go through [`F80::partial_cmp_ieee`], which is what
+/// the *numeric* relation go through `F80::partial_cmp_ieee`, which is what
 /// `FCOM` and friends call.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct F80 {
@@ -86,7 +86,7 @@ impl From<f64> for F80 {
     }
 }
 
-/// `FCHS`, and the operand flip inside [`sub`] — a sign-bit toggle, defined for
+/// `FCHS`, and the operand flip inside `sub` — a sign-bit toggle, defined for
 /// every encoding including the NaNs and the unsupported ones, since it looks at
 /// nothing else.
 impl std::ops::Neg for F80 {
@@ -524,7 +524,7 @@ impl F80 {
     /// still compute in `f64` (the transcendentals, `FPREM`) use on their way in
     /// and out, and what `Debug` prints.
     ///
-    /// For a store, use [`to_ieee_bits`](Self::to_ieee_bits), which honors the
+    /// For a store, use `to_ieee_bits`, which honors the
     /// control word's rounding mode.
     pub fn to_f64(self) -> f64 {
         f64::from_bits(self.to_ieee_bits(11, 52, RoundingMode::Nearest))
