@@ -213,6 +213,24 @@ exec.get_return_value(); exec.read_return_struct()?; exec.read_fstring_outputs()
 exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcall/x64), `Win32CallOutcome`
 ```
 
+**Reproduce a compiler-built Win64 call without VectRE.** On a Windows host
+with the MSVC x64 tools, set `RDEX_REQUIRE_PROBE_ORACLE=1` and run
+`cargo test -p rdex --no-default-features --test compiled_win64_consumer -- --nocapture`.
+The test builds or reuses the repository's optimized `probe_fns.c` DLL and
+prints its path. To run the standalone consumer on precisely that file:
+
+```text
+cargo run -p rdex --no-default-features --example compiled_win64_calls -- "<printed DLL path>"
+```
+
+This example is for the trusted test DLL only. It opens the file as a
+`PeProcess`, not with the host's DLL loader. One `FunctionExecutor` calls two
+named exports, resetting its frame between calls. With the first four integers
+fixed, changing the fifth from 16 to 17 must change the unsigned result from
+331 to 344. Each result requires both a successful call and RIP at the return
+address. The check does not require the optional probe oracle, PDB symbols, or
+the CLI; it does not test cancellation, timeouts or general DLL compatibility.
+
 - Architecture follows the dump: a 32-bit dump runs in `EngineMode::Mode32`
   (WOW64 dumps: `load_native_view_of_wow64` / `wow64_view()` if you need the 64-bit side).
 - `ExecutionController::execute_with_hooks(..)` is the entry when you need your
