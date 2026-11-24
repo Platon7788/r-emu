@@ -1951,6 +1951,17 @@ refused as `EmulatorError::FarReturnToOuterPrivilege` (it would also pop
   `set_code_segment_width(sel, engine.mode())`, or gets the refusal.
 - Step 2 — executing the switch, with a host oracle — is queued with H2.
 
+**Reproducing the Unicorn state comparison.** Run
+`cargo test -p remu64 --test unicorn_state_fixtures`. This uses only the public
+engine API and the [four pinned inputs and expected states](../remu64/tests/fixtures/unicorn-2.1.4-state.tsv).
+The reference is a prior Unicorn 2.1.4 AMD64 run (original fixture SHA-256
+`43224646e0e597ae6df14bac5a5eec34f7449b369241bdd5419fce445d7746c9`).
+For scalar multiply, a bounded loop, a store/load and a backward repeated copy,
+require a successful return at the exact end, all 16 GPRs, the declared RFLAGS
+bits, and both entire 4 KiB pages. Other flag bits are not a comparison
+criterion. These are functional checks, not host CPU oracles, workload coverage
+claims, or speed measurements: the captured peer DLL uses the debug CRT.
+
 ### 1.6 Opening a dumper folder (`rdex::dump_folder::DumpFolder`; task ARCH-AUDIT-2a2, 2026-10-19, facts version 24, published)
 
 A vex0r folder — manifest v1, or v2 as vex0r 0.1.0 writes it, or your

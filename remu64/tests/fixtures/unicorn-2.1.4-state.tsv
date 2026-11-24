@@ -1,0 +1,12 @@
+# Unicorn 2.1.4 AMD64 functional states, not benchmark samples.
+# Archived peer stdout SHA-256: 85b46a6a9daa60b06b3d8fc3c37420780bc154474e3ab4b3d991c81c55daed5d
+# Peer DLL SHA-256: 5f9b76f745c8c6a247ff9ba874163467dcdb12056da9bb034ead39cb12c17ed3 (debug CRT; functional only).
+# Mode64, code 0x10000 RX, data 0x20000 RW; zero-filled 4096-byte pages.
+# No hooks or timeout. Count fuse 100000 (decimal); every run returns OK at end.
+# All numbers below are hex. GPR order: RAX RBX RCX RDX RSI RDI RBP RSP R8..R15.
+# Data pages are complete independently zero-filled images; offset:hex patches, or -.
+# id  code  initial_rflags  initial_gprs  initial_data  end  flags_mask  expected_masked_flags  expected_gprs  expected_data
+scalar_imul	b80100000083c002486bc007	202	0,0,0,0,0,0,0,20f00,0,0,0,0,0,0,0,0	-	1000c	801	0	15,0,0,0,0,0,0,20f00,0,0,0,0,0,0,0,0	-
+bounded_scalar_loop	b9e803000031c083c003ffc975f9	202	0,0,0,0,0,0,0,20f00,0,0,0,0,0,0,0,0	-	1000e	8d5	44	bb8,0,0,0,0,0,0,20f00,0,0,0,0,0,0,0,0	-
+memory_roundtrip	48bf000102000000000048b88877665544332211488907488b1f	ed7	0,0,0,0,0,0,0,20f00,0,0,0,0,0,0,0,0	-	1001a	cd5	cd5	1122334455667788,1122334455667788,0,0,0,20100,0,20f00,0,0,0,0,0,0,0,0	100:8877665544332211
+backwards_rep_movsb	fdf3a4fc	ad7	0,0,8,0,20107,20207,0,20f00,0,0,0,0,0,0,0,0	100:4142434445464748	10004	cd5	8d5	0,0,0,0,200ff,201ff,0,20f00,0,0,0,0,0,0,0,0	100:4142434445464748,200:4142434445464748
