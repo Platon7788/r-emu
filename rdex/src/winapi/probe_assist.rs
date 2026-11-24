@@ -307,7 +307,7 @@ impl RunRecords {
                 if self.unsupported.as_ref() != Some(&instruction) {
                     return None;
                 }
-                Some(anyhow::Error::new(copy_source_error(source)))
+                copy_unsupported_source_error(source).map(anyhow::Error::new)
             }
             // Missing, stale or inconsistent records must not invent a cause.
             _ => None,
@@ -315,43 +315,14 @@ impl RunRecords {
     }
 }
 
-/// Re-materialize a concrete owned source without a public Clone trait, an
-/// Arc-rooted anyhow error or a unique-ownership requirement. The exhaustive
-/// match and struct initializers make new variants/fields a compile-time task.
-fn copy_source_error(error: &remu64::EmulatorError) -> remu64::EmulatorError {
+/// Materialize only the unsupported families captured by this boundary, without
+/// a public Clone trait, an Arc-rooted error or unique ownership. Other engine
+/// errors keep their existing routes; they must not acquire a source here.
+fn copy_unsupported_source_error(error: &remu64::EmulatorError) -> Option<remu64::EmulatorError> {
     use remu64::EmulatorError as E;
-    match error {
-        E::UnmappedMemory {
-            address,
-            size,
-            kind,
-        } => E::UnmappedMemory {
-            address: *address,
-            size: *size,
-            kind: *kind,
-        },
-        E::PermissionDenied {
-            address,
-            size,
-            kind,
-        } => E::PermissionDenied {
-            address: *address,
-            size: *size,
-            kind: *kind,
-        },
-        E::InvalidInstruction(address) => E::InvalidInstruction(*address),
+    Some(match error {
         E::UnsupportedInstruction(text) => E::UnsupportedInstruction(text.clone()),
-        E::FaultsInUserMode(text) => E::FaultsInUserMode(text.clone()),
-        E::InvalidRegister(text) => E::InvalidRegister(text.clone()),
-        E::EmulationStopped => E::EmulationStopped,
-        E::HookError(text) => E::HookError(text.clone()),
-        E::InvalidArgument(text) => E::InvalidArgument(text.clone()),
-        E::DivisionByZero => E::DivisionByZero,
-        E::InvalidOperand => E::InvalidOperand,
         E::UnsupportedOperandType => E::UnsupportedOperandType,
-        E::InvalidOpcode => E::InvalidOpcode,
-        E::UnalignedMemoryAccess(address) => E::UnalignedMemoryAccess(*address),
-        E::InternalError(text) => E::InternalError(text.clone()),
         E::FarTransferChangesCodeWidth(detail) => {
             E::FarTransferChangesCodeWidth(Box::new(remu64::FarTransferDetail {
                 address: detail.address,
@@ -372,16 +343,8 @@ fn copy_source_error(error: &remu64::EmulatorError) -> remu64::EmulatorError {
                 target: detail.target,
             }))
         }
-        E::BudgetExhausted {
-            resource,
-            limit,
-            spent,
-        } => E::BudgetExhausted {
-            resource: *resource,
-            limit: *limit,
-            spent: *spent,
-        },
-    }
+        _ => return None,
+    })
 }
 
 /// Why a shim cannot model the input supplied by the guest.
@@ -881,10 +844,9 @@ mod nested_typed_source_identity_tests {
 #[cfg(test)]
 mod nested_typed_payload_tests {
     use super::*;
-    use remu64::{
-        AccessKind, BudgetResource, EmulatorError as E, EngineMode, FarReturnDetail,
-        FarTransferDetail,
-    };
+    use remu64::{EmulatorError as E, EngineMode, FarReturnDetail, FarTransferDetail};
+
+    include!("../../tests/support/nested_source_errors.rs");
 
     fn far_transfer(width: Option<EngineMode>) -> E {
         E::FarTransferChangesCodeWidth(Box::new(FarTransferDetail {
@@ -949,48 +911,36 @@ mod nested_typed_payload_tests {
     }
 
     #[test]
-    fn every_engine_variant_and_payload_is_copied_without_a_public_clone_trait() {
-        let errors = [
-            E::UnmappedMemory {
-                address: 17,
-                size: 29,
-                kind: AccessKind::Fetch,
-            },
-            E::PermissionDenied {
-                address: 31,
-                size: 43,
-                kind: AccessKind::Write,
-            },
-            E::InvalidInstruction(47),
-            E::UnsupportedInstruction("Emms".into()),
-            E::FaultsInUserMode("privileged".into()),
-            E::InvalidRegister("XMM0".into()),
-            E::EmulationStopped,
-            E::HookError("consumer".into()),
-            E::InvalidArgument("argument".into()),
-            E::DivisionByZero,
-            E::InvalidOperand,
-            E::UnsupportedOperandType,
-            E::InvalidOpcode,
-            E::UnalignedMemoryAccess(53),
-            E::InternalError("invariant".into()),
-            far_transfer(Some(EngineMode::Mode64)),
-            far_return(),
-            E::BudgetExhausted {
-                resource: BudgetResource::HostMemory,
-                limit: 59,
-                spent: 61,
-            },
-        ];
+    fn every_engine_variant_is_admitted_only_by_the_four_supported_families() {
+        let errors = source_error_variants();
         assert_eq!(errors.len(), 18);
-        for error in errors {
-            let copy = copy_source_error(&error);
+        for (index, error) in errors.into_iter().enumerate() {
+            // Independent fixture positions, not the production classifier.
+            let admitted = matches!(index, 3 | 11 | 15 | 16);
+            let copy = copy_unsupported_source_error(&error);
+            assert_eq!(copy.is_some(), admitted, "variant {index}: {error:?}");
+            if let Some(copy) = copy {
+                assert_eq!(
+                    std::mem::discriminant(&copy),
+                    std::mem::discriminant(&error)
+                );
+                assert_eq!(format!("{copy:?}"), format!("{error:?}"));
+                assert_eq!(copy.to_string(), error.to_string());
+            }
+            let expected = format!("{error:?}");
+            let (records, wrapped) = unsupported(error);
+            let source = records.terminal_source(&wrapped);
             assert_eq!(
-                std::mem::discriminant(&copy),
-                std::mem::discriminant(&error)
+                source.is_some(),
+                admitted,
+                "terminal variant {index}: {expected}"
             );
-            assert_eq!(format!("{copy:?}"), format!("{error:?}"));
-            assert_eq!(copy.to_string(), error.to_string());
+            if let Some(source) = source {
+                assert_eq!(
+                    format!("{:?}", source.downcast_ref::<E>().unwrap()),
+                    expected
+                );
+            }
         }
     }
 
@@ -1052,16 +1002,10 @@ mod nested_typed_payload_tests {
         let (records, wrapped) = unsupported(E::UnsupportedInstruction("Emms".into()));
         let mut other = RunRecords::default();
         let (unrelated, _) = other.tag_error(E::HookError("legacy outer diagnostic".into()));
-        for error in [
-            E::HookError("legacy outer diagnostic".into()),
-            unrelated,
-            E::UnsupportedInstruction("Emms".into()),
-            E::BudgetExhausted {
-                resource: BudgetResource::WallTime,
-                limit: 1,
-                spent: 2,
-            },
-        ] {
+        for error in [E::HookError("legacy outer diagnostic".into()), unrelated]
+            .into_iter()
+            .chain(source_error_variants())
+        {
             assert!(records.terminal_source(&error).is_none());
         }
         assert!(other.terminal_source(&wrapped).is_none());

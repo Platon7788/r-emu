@@ -1,9 +1,9 @@
 //! Deterministic public regressions for nested error causes and next-call recovery.
 use rdex::execution_controller::GuestCallFailed;
-use rdex::winapi::{NoModel, UnhandledException};
+use rdex::winapi::{NoModel, ShimAbi, UnhandledException};
 use rdex::{FunctionExecutor, PeProcess, ProcessArchitecture, ProcessTrait};
 use remu64::memory::MemoryTrait;
-use remu64::{EmulatorError, EngineMode, Register};
+use remu64::{BudgetResource, EmulatorError, EngineMode, Register};
 const BASE: u64 = 0x1_4000_0000;
 const ENTRY: u32 = 0x1000;
 const HANDLER: u32 = 0x1080;
@@ -401,4 +401,118 @@ fn nested_access_violation_keeps_its_record_after_a_new_call() {
 #[test]
 fn nested_missing_model_keeps_its_type_after_a_new_call() {
     run_case(Case::Missing);
+}
+
+// Synthetic shim errors test forwarding, not budget spending or enforcement.
+fn run_budget_case(nested: bool) {
+    for resource in [
+        BudgetResource::Instructions,
+        BudgetResource::WallTime,
+        BudgetResource::Calls,
+        BudgetResource::HostMemory,
+    ] {
+        let mut bytes = fixture(if nested { Case::Missing } else { Case::Direct });
+        if !nested {
+            let mut entry = Code::new(ENTRY);
+            entry.op(&[0x48, 0x83, 0xec, 0x28]);
+            entry.rip(&[0xff, 0x15], IAT_MISSING, &[]);
+            entry.op(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+            entry.install(&mut bytes, HANDLER);
+        }
+        let process = PeProcess::from_bytes("synthetic-budget.bin", &bytes)
+            .expect("deterministic budget forwarding PE32+");
+        let pristine = source_image(&process);
+        let mut x = FunctionExecutor::new(&process).expect("fixture executor");
+        x.enable_tracing(false);
+        x.install_windows_environment()
+            .expect("Windows environment");
+        x.environment
+            .as_mut()
+            .expect("installed environment")
+            .register(MISSING, ShimAbi::X64Only, move |_| {
+                Err(EmulatorError::BudgetExhausted {
+                    resource,
+                    limit: 59,
+                    spent: 61,
+                })
+            })
+            .expect("synthetic refusal shim");
+        assert_eq!(
+            x.bind_pe_imports(process.image())
+                .expect("fixture imports")
+                .len(),
+            3
+        );
+        let error = x
+            .execute_function(BASE + ENTRY as u64, vec![])
+            .expect_err("synthetic budget refusal must not be treated as success");
+        let expected = format!(
+            "Emulation error: {}",
+            EmulatorError::BudgetExhausted {
+                resource,
+                limit: 59,
+                spent: 61
+            }
+        );
+        assert_eq!(error.to_string(), expected);
+        selected_controls(&x);
+        assert_eq!(word(&x, ENTRIES), u32::from(nested));
+        assert_eq!(word(&x, BP), u32::from(nested));
+        assert_eq!(word(&x, AV), 0);
+        assert_eq!(word(&x, REMOVED), u32::from(nested));
+        assert_eq!(word(&x, TARGET_ENTERED), u32::from(nested));
+        assert_eq!(word(&x, POSITIVE_MARKER), 0);
+        for marker in [MAIN_AFTER, TARGET_AFTER] {
+            assert_eq!(
+                x.vm_context
+                    .engine
+                    .memory
+                    .read_u8(BASE + marker as u64)
+                    .unwrap(),
+                0
+            );
+        }
+        x.reset_call_stack();
+        x.execute_function(BASE + POSITIVE as u64, vec![])
+            .expect("same-executor new call after synthetic refusal");
+        assert_eq!(x.get_return_value(), 42);
+        let entry_sp = x
+            .vm_context
+            .engine
+            .memory
+            .read_u64(BASE + POSITIVE_ENTRY_SP as u64)
+            .unwrap();
+        assert_eq!(x.vm_context.engine.reg_read(Register::RSP), entry_sp + 8);
+        assert_eq!(
+            x.vm_context.engine.reg_read(Register::RIP),
+            x.vm_context.layout.return_sentinel()
+        );
+        assert!(!x.vm_context.engine.stop_requested());
+        assert_eq!(word(&x, POSITIVE_MARKER), 0x4e45_5743);
+        assert_eq!(word(&x, ENTRIES), u32::from(nested));
+        selected_controls(&x);
+        assert_eq!(source_image(&process), pristine);
+        assert_eq!(error.to_string(), expected);
+        assert!(
+            matches!(
+                error.downcast_ref::<EmulatorError>(),
+                Some(EmulatorError::BudgetExhausted { resource: r, limit: 59, spent: 61 }) if *r == resource
+            ),
+            "original synthetic refusal lost: {error:?}"
+        );
+        assert!(error.chain().any(|source| matches!(
+            source.downcast_ref::<EmulatorError>(),
+            Some(EmulatorError::BudgetExhausted { resource: r, limit: 59, spent: 61 }) if *r == resource
+        )));
+    }
+}
+
+#[test]
+fn direct_synthetic_budget_keeps_every_resource_and_recovers() {
+    run_budget_case(false);
+}
+
+#[test]
+fn nested_synthetic_budget_keeps_every_resource_and_recovers() {
+    run_budget_case(true);
 }
