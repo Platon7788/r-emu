@@ -28,9 +28,8 @@
 //! deliberately: `float_lane` draws quiet NaNs with payloads and signalling
 //! NaNs, and `relate_float_operands` builds the operand pairs — equal,
 //! sign-inverted, one side zero — that make the invalid operations happen.
-//! Nothing here is scoped around. The one thing that genuinely is not pinned is
-//! the *sticky exception flags* MXCSR accumulates, and those are excluded by
-//! name rather than by silence.
+//! The oracle also compares the six sticky MXCSR flags unless a case has an
+//! explicit exemption in the sticky-flag ledger (see `mxcsr_sticky.rs`).
 //!
 //! # Coverage, precisely
 //!
@@ -1581,4 +1580,109 @@ fn narrowing_value_and_flags_at_the_range_boundaries() {
 #[test]
 fn vex_narrowing_value_and_flags_at_the_range_boundaries() {
     crate::avx::run(narrowing_boundary_cases(true));
+}
+
+// Pin the discontinuities instead of waiting for the random float generator
+// to hit a neighbour of a perfect square or the last subnormal. The reference
+// executes exactly the bytes given to the emulator and captures all MXCSR bits.
+fn compare_sqrt_boundaries(bytes: &[u8], width: u32, wide: bool) {
+    use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
+    use crate::state::{RSP_INDEX, X86State};
+
+    let (normal, four, max, snan) = if width == 32 {
+        (0x0080_0000u64, 0x4080_0000, 0x7f7f_ffff, 0x7f80_0042)
+    } else {
+        (
+            0x0010_0000_0000_0000,
+            0x4010_0000_0000_0000,
+            0x7fef_ffff_ffff_ffff,
+            0x7ff0_0000_0000_0042,
+        )
+    };
+    let sign = 1 << (width - 1);
+    let mut oracle = NativeOracle::new();
+    oracle.compile(bytes, wide).unwrap();
+    let stack = vec![0; STACK_HI - STACK_LO];
+    let mut input = X86State::zeroed();
+    input.gpr[RSP_INDEX] = oracle.stack_pointer();
+    input.xmm[0] = 0x0123_4567_89ab_cdef_1020_3040_5060_7080;
+    input.ymm_hi[0] = !input.xmm[0];
+    input.xmm[1] = !input.xmm[0]; // distinct merge source for VEX scalar
+    // Each uniform row isolates the flags of one operand. The mixed row
+    // distinguishes packed flag accumulation from scalar low-lane execution.
+    let pack = |lanes: [u64; 4]| {
+        (0..128 / width).fold(0u128, |v, i| {
+            v | (u128::from(lanes[i as usize]) << (i * width))
+        })
+    };
+    let uniform = [
+        0,
+        sign,
+        1,
+        2,
+        3,
+        normal - 1,
+        normal,
+        normal + 1,
+        four - 1,
+        four,
+        four + 1,
+        max,
+        max + 1,
+        sign | 1,
+        snan,
+    ];
+    for (lo, hi) in uniform
+        .map(|v| ([v; 4], [v; 4]))
+        .into_iter()
+        .chain([([four, snan, 1, sign | 1], [3, normal - 1, max, sign])])
+    {
+        input.xmm[2] = pack(lo);
+        input.ymm_hi[2] = pack(hi);
+        for rc in 0..4 {
+            for prior in [0, 4] {
+                input.mxcsr = 0x1f80 | (rc << 13) | prior;
+                let (hw, _) = oracle.run(&input, &stack);
+                assert!(oracle.last_fault().is_none());
+                let (cpu, _, end) =
+                    crate::remu::run(bytes, &input, oracle.data_base(), &stack, wide).unwrap();
+                assert_eq!(end, crate::remu::CODE_BASE + bytes.len() as u64);
+                assert_eq!(
+                    (cpu.xmm[0], wide.then_some(cpu.ymm_hi[0]), cpu.mxcsr),
+                    (hw.xmm[0], wide.then_some(hw.ymm_hi[0]), hw.mxcsr),
+                    "sqrt {bytes:02x?} bits={width} lo={lo:x?} hi={hi:x?} mxcsr={:x}",
+                    input.mxcsr
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sqrt_boundary_sse_against_hardware() {
+    for (width, bytes) in [
+        (32, asm(|a| a.sqrtss(xmm0, xmm2))),
+        (64, asm(|a| a.sqrtsd(xmm0, xmm2))),
+        (32, asm(|a| a.sqrtps(xmm0, xmm2))),
+        (64, asm(|a| a.sqrtpd(xmm0, xmm2))),
+    ] {
+        compare_sqrt_boundaries(&bytes, width, false);
+    }
+}
+
+#[test]
+fn sqrt_boundary_vex_against_hardware() {
+    if !crate::avx::host_has_avx() {
+        return;
+    }
+    for (width, bytes) in [
+        (32, asm(|a| a.vsqrtss(xmm0, xmm1, xmm2))),
+        (64, asm(|a| a.vsqrtsd(xmm0, xmm1, xmm2))),
+        (32, asm(|a| a.vsqrtps(xmm0, xmm2))),
+        (64, asm(|a| a.vsqrtpd(xmm0, xmm2))),
+        (32, asm(|a| a.vsqrtps(ymm0, ymm2))),
+        (64, asm(|a| a.vsqrtpd(ymm0, ymm2))),
+    ] {
+        compare_sqrt_boundaries(&bytes, width, true);
+    }
 }

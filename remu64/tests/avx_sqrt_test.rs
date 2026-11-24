@@ -322,3 +322,48 @@ fn test_vsqrtpd_special_values() {
     assert_eq!(result0, 0.0);
     assert!(result1.is_infinite() && result1.is_sign_positive());
 }
+
+/// sqrt(MAX) is below the next power of two by just over half a result ulp.
+/// No mode overflows. The following exact sqrt must retain the precision flag.
+#[test]
+fn sqrt_boundary_max_finite_and_sticky_precision() {
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    for (bytes, largest, exact_four, exact_two, below, above) in [
+        (
+            [0xf3, 0x0f, 0x51, 0xc1],
+            0x7f7f_ffffu64,
+            0x4080_0000,
+            0x4000_0000u64,
+            0x5f7f_ffffu64,
+            0x5f80_0000u64,
+        ),
+        (
+            [0xf2, 0x0f, 0x51, 0xc1],
+            0x7fef_ffff_ffff_ffff,
+            0x4010_0000_0000_0000,
+            0x4000_0000_0000_0000,
+            0x5fef_ffff_ffff_ffff,
+            0x5ff0_0000_0000_0000,
+        ),
+    ] {
+        e.memory.write_code(0x1000, &bytes).unwrap();
+        for rc in 0..4 {
+            let initial = 0x1f80 | (rc << 13) | 4; // an unrelated sticky ZE
+            e.cpu.mxcsr = initial;
+            e.xmm_write(Register::XMM0, 0);
+            for (bits, expected) in [
+                (largest, if rc == 2 { above } else { below }),
+                (exact_four, exact_two),
+            ] {
+                e.xmm_write(Register::XMM1, u128::from(bits));
+                e.emu_start(0x1000, 0, 0, 1).unwrap();
+                assert_eq!(
+                    (e.xmm_read(Register::XMM0), e.cpu.mxcsr),
+                    (u128::from(expected), initial | 0x20),
+                    "src={bits:x}, rc={rc}"
+                );
+            }
+        }
+    }
+}
