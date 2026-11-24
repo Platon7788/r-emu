@@ -4,7 +4,7 @@
 //!
 //! Offline synthetic PE smoke test (no external dump required):
 //! `cargo test -p rdex --no-default-features --example batch_string_processing`
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use rdex::{ArgumentType, DumpExec};
 use remu64::memory::MemoryTrait;
 use std::env;
@@ -69,34 +69,10 @@ fn process_single_string(
 // Decode exactly Num units as before; do not guess whether a NUL is a terminator.
 fn read_guest_string(memory: &impl MemoryTrait, descriptor: u64) -> Result<String> {
     const MAX_UNITS: usize = 64 * 1024;
-    let mut header = [0; 16];
-    memory.read(descriptor, &mut header)?;
-    let ptr = u64::from_le_bytes(header[..8].try_into()?);
-    let num = i32::from_le_bytes(header[8..12].try_into()?);
-    let max = i32::from_le_bytes(header[12..].try_into()?);
-    ensure!(
-        num >= 0 && num <= max,
-        "invalid FString counts: Num={num}, Max={max}"
-    );
-    ensure!(ptr != 0 || max == 0, "null FString data with Max={max}");
-    let units = num as usize;
-    ensure!(
-        units <= MAX_UNITS,
-        "FString length {units} exceeds limit {MAX_UNITS}"
-    );
-    if units == 0 {
-        return Ok(String::new());
-    }
-    // The policy bound makes the multiplication and allocation independent of
-    // the guest's claimed capacity. Only read the initialized prefix.
-    let mut bytes = vec![0; units * 2];
-    memory.read(ptr, &mut bytes)?;
-    let units = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair));
-    Ok(char::decode_utf16(units).collect::<Result<String, _>>()?)
+    let output = rdex::FString::read_bounded(memory, descriptor, MAX_UNITS)?;
+    Ok(String::from_utf16(
+        output.data.as_deref().unwrap_or_default(),
+    )?)
 }
 #[cfg(test)]
 #[path = "../tests/pe_fixture/mod.rs"]

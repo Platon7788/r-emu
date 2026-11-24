@@ -66,6 +66,70 @@ pub struct FString {
     pub max: i32,
 }
 
+impl FString {
+    /// Read a Win64 header and at most `max_units` initialized UTF-16 code units.
+    ///
+    /// Rejects negative counts, `num > max`, a null pointer with nonzero
+    /// capacity, and wrapping address ranges. Capacity is not an allocation
+    /// request. Empty strings yield `data: None`, even with reserved capacity.
+    /// Nonempty strings are returned verbatim, including NULs and unpaired
+    /// surrogates; decoding and terminator handling belong to the caller.
+    pub fn read_bounded(memory: &impl MemoryTrait, address: u64, max_units: usize) -> Result<Self> {
+        let mut header = [0; 16];
+        anyhow::ensure!(
+            address.checked_add(15).is_some(),
+            "FString header address overflow"
+        );
+        memory.read(address, &mut header)?;
+        let ptr = u64::from_le_bytes(header[..8].try_into()?);
+        let num = i32::from_le_bytes(header[8..12].try_into()?);
+        let max = i32::from_le_bytes(header[12..].try_into()?);
+        anyhow::ensure!(
+            num >= 0 && num <= max,
+            "invalid FString counts: Num={num}, Max={max}"
+        );
+        anyhow::ensure!(ptr != 0 || max == 0, "null FString data with Max={max}");
+        let units = num as usize;
+        anyhow::ensure!(
+            units <= max_units,
+            "FString length {units} exceeds limit {max_units}"
+        );
+        if units == 0 {
+            return Ok(Self {
+                data: None,
+                num,
+                max,
+            });
+        }
+        anyhow::ensure!(
+            ptr.checked_add(num as u64 * 2 - 1).is_some(),
+            "FString payload address overflow"
+        );
+        // Read before growing the result: an unmapped first chunk should not
+        // make the host reserve space for the whole claimed string.
+        let mut data = Vec::new();
+        let mut scratch = [0; 512];
+        while data.len() < units {
+            let count = (units - data.len()).min(scratch.len() / 2);
+            let bytes = &mut scratch[..2 * count];
+            memory.read(ptr + data.len() as u64 * 2, bytes)?;
+            data.try_reserve(count)?;
+            data.extend(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes(*b)),
+            );
+        }
+        Ok(Self {
+            data: Some(data),
+            num,
+            max,
+        })
+    }
+}
+
 /// One argument, tagged with the fact about it that the ABI needs and the
 /// value alone cannot carry.
 ///
@@ -460,6 +524,8 @@ impl CallingConvention {
     /// pointer are the same "no characters to read". `num` and `max` are
     /// reported as the callee left them either way, which is where a caller
     /// that needs to tell them apart should look.
+    ///
+    /// For a guest-controlled header, prefer [`FString::read_bounded`].
     pub fn read_fstring_output<M: MemoryTrait>(
         engine: &mut Engine<M>,
         fstring_addr: u64,

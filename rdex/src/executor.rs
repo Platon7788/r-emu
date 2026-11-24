@@ -737,6 +737,7 @@ impl<'a> FunctionExecutor<'a> {
     /// data pointer, so the edited characters are only reachable by going back
     /// to the guest. The results are in argument order, and a call with no
     /// `FString` arguments yields an empty vector.
+    /// Use [`Self::read_fstring_outputs_bounded`] to limit guest-controlled output.
     pub fn read_fstring_outputs(&mut self) -> Result<Vec<FString>> {
         let mut outputs = Vec::new();
         for &addr in &self.fstring_addresses {
@@ -746,6 +747,23 @@ impl<'a> FunctionExecutor<'a> {
             )?);
         }
         Ok(outputs)
+    }
+
+    /// Read the last call's Win64 `FString` outputs in argument order, or
+    /// return an error without returning a partial list. `max_total_units` is
+    /// shared across outputs and counts initialized UTF-16 code units, not
+    /// bytes, capacity, or Unicode scalar values. See [`FString::read_bounded`].
+    pub fn read_fstring_outputs_bounded(&self, max_total_units: usize) -> Result<Vec<FString>> {
+        let mut remaining = max_total_units;
+        self.fstring_addresses
+            .iter()
+            .map(|&address| {
+                let output =
+                    FString::read_bounded(&self.vm_context.engine.memory, address, remaining)?;
+                remaining -= output.num as usize;
+                Ok(output)
+            })
+            .collect()
     }
 
     /// Reset the VM state for reuse while keeping the base minidump memory

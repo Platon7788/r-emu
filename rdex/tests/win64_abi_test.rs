@@ -643,3 +643,83 @@ fn an_fstring_with_no_characters_comes_back_with_no_buffer() {
     );
     assert_eq!(outputs[0].num, 0);
 }
+
+#[test]
+fn bounded_outputs_share_a_unit_budget_and_preserve_raw_units() {
+    let arg = |data: Vec<u16>, num| {
+        ArgumentType::FString(FString {
+            data: Some(data),
+            num,
+            max: 4096,
+        })
+    };
+    let mut first: Vec<u16> = (0..257).collect();
+    first[256] = 0xd800;
+    let second = vec![0xde42, 0, 0x42];
+    let args = vec![
+        arg(first.clone(), 257),
+        arg(vec![42], 0),
+        arg(second.clone(), 3),
+    ];
+    let executor = call_with(&[0xc3], args);
+    assert!(
+        executor
+            .read_fstring_outputs_bounded(259)
+            .unwrap_err()
+            .to_string()
+            .contains("limit")
+    );
+    let outputs = executor.read_fstring_outputs_bounded(260).unwrap();
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(outputs[0].data.as_ref(), Some(&first));
+    assert_eq!((outputs[1].num, outputs[1].max), (0, 4096));
+    assert!(outputs[1].data.is_none());
+    assert_eq!(outputs[2].data.as_ref(), Some(&second));
+}
+
+#[test]
+fn bounded_header_rejects_invalid_ranges_before_payload_access() {
+    let mut memory = OwnedMemory::new();
+    memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    let mut check = |ptr: u64, num: i32, max: i32, limit| {
+        memory
+            .write(
+                CODE,
+                &[
+                    &ptr.to_le_bytes()[..],
+                    &num.to_le_bytes(),
+                    &max.to_le_bytes(),
+                ]
+                .concat(),
+            )
+            .unwrap();
+        FString::read_bounded(&memory, CODE, limit)
+    };
+    for (ptr, num, max, msg) in [
+        (1, -1, 0, "counts"),
+        (1, 2, 1, "counts"),
+        (0, 0, 1, "null"),
+        (u64::MAX, 1, 1, "overflow"),
+    ] {
+        assert!(
+            check(ptr, num, max, 2)
+                .unwrap_err()
+                .to_string()
+                .contains(msg)
+        );
+    }
+    assert!(check(1, 2, 2, 1).unwrap_err().to_string().contains("limit"));
+    assert!(
+        check(1, 2, 2, 2)
+            .unwrap_err()
+            .downcast_ref::<remu64::EmulatorError>()
+            .is_some()
+    );
+    assert!(check(0, 0, 0, 0).unwrap().data.is_none());
+    assert!(
+        FString::read_bounded(&memory, u64::MAX, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("overflow")
+    );
+}
