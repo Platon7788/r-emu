@@ -900,3 +900,49 @@ fn rep_trace_separates_pause_fault_and_resume_at_the_same_rip() {
         CPU_STATE_FIELDS
     );
 }
+
+#[test]
+fn trace_reader_validates_record_identity_not_rip_uniqueness() {
+    fn encoded(records: &[(u64, u8)]) -> Vec<u8> {
+        Trace {
+            mode: EngineMode::Mode64,
+            initial: CpuState::new(),
+            deltas: records
+                .iter()
+                .map(|&(index, length)| InstructionDelta {
+                    index,
+                    rip: CODE,
+                    length,
+                    writes: vec![],
+                    accesses: vec![],
+                })
+                .collect(),
+            unattributed_accesses: 0,
+        }
+        .to_bytes()
+        .unwrap()
+    }
+    for records in [&[][..], &[(0, 1), (1, 15)][..]] {
+        let trace = Trace::from_bytes(&encoded(records)).unwrap();
+        assert_eq!(trace.deltas.len(), records.len());
+        for (delta, &(index, length)) in trace.deltas.iter().zip(records) {
+            assert_eq!(
+                (delta.index, delta.rip, delta.length),
+                (index, CODE, length)
+            );
+        }
+    }
+    for (records, reason) in [
+        (vec![(1, 1)], "ordinal"),
+        (vec![(0, 2), (0, 2)], "ordinal"),
+        (vec![(0, 2), (2, 2)], "ordinal"),
+        (vec![(0, 0)], "length"),
+        (vec![(0, 16)], "length"),
+    ] {
+        let Err(error) = Trace::from_bytes(&encoded(&records)) else {
+            panic!("impossible record accepted: {records:?}");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains(reason), "{records:?}: {error}");
+    }
+}

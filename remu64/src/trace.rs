@@ -1007,7 +1007,9 @@ impl Trace {
     ///
     /// Refuses a wrong magic, an unknown version, an unknown record or field
     /// tag, a short read anywhere, and a trailer whose instruction count does
-    /// not match the records that preceded it.
+    /// not match the records that preceded it. Instruction ordinals must be
+    /// consecutive from zero and encoded lengths must be 1–15 bytes. Repeated
+    /// instruction addresses (loops and restarted instructions) are valid.
     pub fn from_bytes(data: &[u8]) -> IoResult<Trace> {
         let mut r = Reader::new(data);
 
@@ -1044,6 +1046,15 @@ impl Trace {
             let index = r.u64("instruction index")?;
             let rip = r.u64("instruction rip")?;
             let length = r.u8("instruction length")?;
+            if index != deltas.len() as u64 {
+                return Err(invalid(format!(
+                    "instruction ordinal {index}, expected {}",
+                    deltas.len()
+                )));
+            }
+            if !(1..=15).contains(&length) {
+                return Err(invalid(format!("invalid x86 instruction length {length}")));
+            }
 
             let write_count = r.u32("write count")? as usize;
             let mut writes = Vec::with_capacity(write_count.min(1024));
