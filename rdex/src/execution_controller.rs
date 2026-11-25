@@ -411,6 +411,7 @@ impl ExecutionController {
                 Err(anyhow::Error::new(GuestCallFailed { no_model }))
             }
             Err(RunError::Unhandled(unhandled)) => Err(anyhow::Error::new(*unhandled)),
+            Err(RunError::UnhandledWithFrameEvidence(report)) => Err(report.into_error()),
             Err(RunError::Engine(error)) => {
                 let described = Self::describe(error);
                 Err(match source {

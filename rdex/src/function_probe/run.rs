@@ -1085,7 +1085,7 @@ impl<'p> EnvState<'p> {
                 reason: refusal.reason,
             }
         } else if let Some(unhandled) = records.nested_unhandled.as_ref().filter(|_| matches!(&outcome, Err(RunError::Engine(error)) if records.nested_error.is_some() && records.nested_error == crate::winapi::probe_assist::source_error_id(error))) {
-            ending_of_unhandled(unhandled, engine)
+            ending_of_unhandled(unhandled.exception(), engine)
         } else if let Some((at, mnemonic, kind)) = records.unsupported.as_ref().filter(|_| matches!(&outcome, Err(RunError::Engine(error)) if records.unsupported_error.is_some() && records.unsupported_error == crate::winapi::probe_assist::source_error_id(error))) {
             ProbeEnding::UnsupportedInstruction {
                 at: at.unwrap_or(work.site.get()),
@@ -1095,6 +1095,7 @@ impl<'p> EnvState<'p> {
         } else {
             match outcome {
                 Err(RunError::Unhandled(unhandled)) => ending_of_unhandled(&unhandled, engine),
+                Err(RunError::UnhandledWithFrameEvidence(report)) => ending_of_unhandled(report.exception(), engine),
                 Err(RunError::Engine(error))
                     if crate::winapi::probe_assist::unsupported_instruction(&error).is_some() =>
                 {

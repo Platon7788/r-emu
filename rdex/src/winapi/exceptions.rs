@@ -688,6 +688,10 @@ const REGISTER_NAMES: [&str; 16] = [
     "r14", "r15",
 ];
 
+mod report;
+use report::FrameOrigins;
+pub use report::{DetailedDispatch, DetailedUnhandledException, ReportedFrame};
+
 /// One frame the dispatcher walked, as [`Dispatch::Unhandled`] reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -699,15 +703,9 @@ pub struct Frame {
     /// The frame's establisher frame, or `Rsp` for a leaf. On a frame with no
     /// handler that took it from a volatile register, what the context held:
     /// nothing was called with it, and it is a record and no more.
-    /// [`establisher_read`](Self::establisher_read) says which this is.
+    /// A raw frame does not record provenance. Use [`ReportedFrame::establisher_read`]
+    /// before treating a reported value as a recovered frame.
     pub establisher_frame: u64,
-    /// The volatile register `establisher_frame` was taken from, by encoding
-    /// number, as in `WalkStop::VolatileFrameRegister`. `Some` means the value
-    /// is untrusted: the host's dispatcher does not read that register from the
-    /// context, so it is no recovered frame. Only a frame with no handler can
-    /// carry it, because the search ends before reporting one that has a
-    /// handler to call with the value. `None` for every other frame.
-    pub establisher_read: Option<u8>,
     /// The guest address of the `RUNTIME_FUNCTION` the frame was unwound
     /// with; `None` for a leaf.
     pub function_entry: Option<u64>,
@@ -725,6 +723,12 @@ pub struct Frame {
 
 impl fmt::Display for Frame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_origin(f, None)
+    }
+}
+
+impl Frame {
+    fn fmt_with_origin(&self, f: &mut fmt::Formatter<'_>, origin: Option<u8>) -> fmt::Result {
         if let Some(registration) = self.registration {
             write!(
                 f,
@@ -751,7 +755,7 @@ impl fmt::Display for Frame {
                     ", RUNTIME_FUNCTION at {entry:#x}, establisher {:#x}",
                     self.establisher_frame
                 )?;
-                if let Some(register) = self.establisher_read {
+                if let Some(register) = origin {
                     let name = REGISTER_NAMES
                         .get(usize::from(register))
                         .copied()
@@ -906,15 +910,13 @@ pub struct ExceptionState {
     /// stays here for the caller to read, and the next run clears it.
     ///
     /// The door is [`WindowsEnvironment::take_unhandled_exception`].
-    pub(crate) last_unhandled: Option<UnhandledException>,
+    pub(crate) last_unhandled: Option<DetailedUnhandledException>,
     /// Whether an `int3` outside the trampoline page is left alone — the
     /// behaviour before the dispatcher existed — instead of raised as
     /// `STATUS_BREAKPOINT`. Off by default.
     ///
     /// The door is [`WindowsEnvironment::keep_int3_as_no_op`].
     pub(crate) int3_is_no_op: bool,
-    /// How the last unhandled walk ended, for the error that reports it.
-    last_ending: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1060,7 +1062,9 @@ impl ExceptionState {
     /// — [`WindowsEnvironment::take_unhandled_exception`] is the door that
     /// takes it.
     pub fn last_unhandled(&self) -> Option<&UnhandledException> {
-        self.last_unhandled.as_ref()
+        self.last_unhandled
+            .as_ref()
+            .map(DetailedUnhandledException::exception)
     }
 
     /// **Test door.** Plant `landing` as if a loop had produced it, so the
@@ -1664,6 +1668,8 @@ pub enum RunError {
     NoModel(super::NoModel),
     /// A guest exception nothing handled.
     Unhandled(Box<UnhandledException>),
+    /// An unhandled exception whose frames carry additional provenance.
+    UnhandledWithFrameEvidence(Box<DetailedUnhandledException>),
     /// The engine's error, not a guest exception.
     Engine(EmulatorError),
 }
@@ -1673,6 +1679,7 @@ impl fmt::Display for RunError {
         match self {
             RunError::NoModel(record) => record.fmt(f),
             RunError::Unhandled(unhandled) => unhandled.fmt(f),
+            RunError::UnhandledWithFrameEvidence(report) => report.fmt(f),
             RunError::Engine(error) => {
                 f.write_str(&super::probe_assist::source_error_message(error))
             }
@@ -2008,6 +2015,19 @@ impl WindowsEnvironment {
         record: ExceptionRecord,
         context: ThreadContext,
     ) -> Result<Dispatch> {
+        self.dispatch_exception_detailed(engine, rest, record, context)
+            .map(DetailedDispatch::into_legacy)
+    }
+
+    /// Dispatch as [`Self::dispatch_exception`], retaining typed per-frame evidence.
+    /// Use this entry point when interpreting establisher values in an unhandled walk.
+    pub fn dispatch_exception_detailed(
+        &mut self,
+        engine: &mut GuestEngine,
+        rest: &mut GuestHooks<'_>,
+        record: ExceptionRecord,
+        context: ThreadContext,
+    ) -> Result<DetailedDispatch> {
         self.dispatch(
             engine,
             rest,
@@ -2041,7 +2061,7 @@ impl WindowsEnvironment {
         record: ExceptionRecord,
         context: ThreadContext,
         context_flags: u32,
-    ) -> Result<Dispatch> {
+    ) -> Result<DetailedDispatch> {
         let nesting = self.state.exceptions.dispatch_nesting;
         if nesting >= MAX_DISPATCH_NESTING {
             return Err(EmulatorError::HookError(format!(
@@ -2069,7 +2089,7 @@ impl WindowsEnvironment {
         mut record: ExceptionRecord,
         context: ThreadContext,
         context_flags: u32,
-    ) -> Result<Dispatch> {
+    ) -> Result<DetailedDispatch> {
         if self.is_x86() {
             return self.dispatch_x86(engine, rest, record, context, context_flags);
         }
@@ -2088,6 +2108,7 @@ impl WindowsEnvironment {
 
         // 3. The frame walk.
         let mut frames = Vec::new();
+        let mut origins = FrameOrigins::default();
         let mut current = context.clone();
         let frame_context_at = {
             let mut stack = GuestStack::below(engine)?;
@@ -2178,7 +2199,6 @@ impl WindowsEnvironment {
                         pc,
                         rsp: current.rsp(),
                         establisher_frame: unwound.establisher_frame,
-                        establisher_read,
                         function_entry: Some(address),
                         handler: unwound.handler,
                         disposition: None,
@@ -2289,6 +2309,7 @@ impl WindowsEnvironment {
                             CallOutcome::Landed(landing) => return self.land(engine, &landing),
                         }
                     }
+                    origins.record(frames.len(), establisher_read);
                     frames.push(frame);
                     current = unwound.context;
                 }
@@ -2308,7 +2329,6 @@ impl WindowsEnvironment {
                         pc,
                         rsp,
                         establisher_frame: rsp,
-                        establisher_read: None,
                         function_entry: None,
                         handler: None,
                         disposition: None,
@@ -2337,8 +2357,18 @@ impl WindowsEnvironment {
             return Ok(outcome);
         }
 
-        self.state.exceptions.last_ending = ending;
-        Ok(Dispatch::Unhandled(record, frames))
+        Ok(DetailedDispatch::Unhandled(Box::new(
+            DetailedUnhandledException::new(
+                UnhandledException {
+                    record,
+                    frames,
+                    ending,
+                    depth: self.state.exceptions.depth,
+                    engine_error: None,
+                },
+                origins,
+            ),
+        )))
     }
 
     /// The 32-bit dispatch: the module docs' four steps over the `FS:[0]`
@@ -2351,7 +2381,7 @@ impl WindowsEnvironment {
         mut record: ExceptionRecord,
         context: ThreadContext,
         context_flags: u32,
-    ) -> Result<Dispatch> {
+    ) -> Result<DetailedDispatch> {
         // 1. The guest's structures, 2. the vectored handlers.
         let structures = self.push_structures(engine, &record, &context, context_flags)?;
         if let Some(outcome) = self.run_vectored(
@@ -2411,7 +2441,6 @@ impl WindowsEnvironment {
                 pc: context.rip,
                 rsp: next,
                 establisher_frame: frame,
-                establisher_read: None,
                 function_entry: None,
                 handler: Some(handler),
                 disposition: None,
@@ -2521,8 +2550,18 @@ impl WindowsEnvironment {
             return Ok(outcome);
         }
 
-        self.state.exceptions.last_ending = ending;
-        Ok(Dispatch::Unhandled(record, frames))
+        Ok(DetailedDispatch::Unhandled(Box::new(
+            DetailedUnhandledException::new(
+                UnhandledException {
+                    record,
+                    frames,
+                    ending,
+                    depth: self.state.exceptions.depth,
+                    engine_error: None,
+                },
+                FrameOrigins::default(),
+            ),
+        )))
     }
 
     /// Step 1 of a dispatch: the guest's structures, below the fault — or
@@ -2640,7 +2679,7 @@ impl WindowsEnvironment {
         record: &ExceptionRecord,
         pointers_at: u64,
         context_at: u64,
-    ) -> Result<Option<Dispatch>> {
+    ) -> Result<Option<DetailedDispatch>> {
         // A cursor over the live list, not a copy of it: the host's own
         // answer (O-V, see `VectoredList`), and O(log n) per handler called
         // where the copy was O(n) per fault.
@@ -2702,7 +2741,7 @@ impl WindowsEnvironment {
         record: &ExceptionRecord,
         structures: &Structures,
         ending: &mut String,
-    ) -> Result<Option<Dispatch>> {
+    ) -> Result<Option<DetailedDispatch>> {
         let filter = self.state.exceptions.unhandled_filter;
         if filter == 0 {
             return Ok(None);
@@ -2780,7 +2819,7 @@ impl WindowsEnvironment {
         record: &ExceptionRecord,
         record_at: u64,
         context_at: u64,
-    ) -> Result<Dispatch> {
+    ) -> Result<DetailedDispatch> {
         if record.flags & EXCEPTION_NONCONTINUABLE != 0 {
             let x86 = self.is_x86();
             let mut nested = ExceptionRecord::new(
@@ -2803,18 +2842,26 @@ impl WindowsEnvironment {
     }
 
     /// Load the context a handler left at `context_at` and continue there.
-    fn continue_at(&mut self, engine: &mut GuestEngine, context_at: u64) -> Result<Dispatch> {
+    fn continue_at(
+        &mut self,
+        engine: &mut GuestEngine,
+        context_at: u64,
+    ) -> Result<DetailedDispatch> {
         let context = self.read_context(engine, context_at)?;
         self.apply_context(engine, &context)?;
-        Ok(Dispatch::Continued)
+        Ok(DetailedDispatch::Continued)
     }
 
     /// Continue in a context an unwind landed in.
-    fn land(&mut self, engine: &mut GuestEngine, landing: &GuestContext) -> Result<Dispatch> {
+    fn land(
+        &mut self,
+        engine: &mut GuestEngine,
+        landing: &GuestContext,
+    ) -> Result<DetailedDispatch> {
         if self.state.exceptions.landing.is_none() {
             self.apply_context(engine, landing)?;
         }
-        Ok(Dispatch::Unwound {
+        Ok(DetailedDispatch::Unwound {
             target_rip: landing.registers.rip,
             target_rsp: landing.registers.rsp(),
         })
@@ -3064,20 +3111,14 @@ impl WindowsEnvironment {
                 self.state.run_records.no_model = Some(record);
                 Err(EmulatorError::HookError(message))
             }
-            Err(RunError::Unhandled(unhandled)) => {
-                let error = EmulatorError::HookError(format!(
-                    "nested exception at guest-call depth {}: {purpose} raised {} while {}; nothing in that run handled it: {unhandled}",
-                    depth + 1,
-                    unhandled.record,
-                    while_dispatching.map_or_else(
-                        || "being called".to_string(),
-                        |record| format!("dispatching {record}")
-                    )
-                ));
-                let (error, id) = self.state.run_records.tag_error(error);
-                self.state.run_records.nested_unhandled = Some((*unhandled).clone());
-                self.state.run_records.nested_error = Some(id);
-                Err(error)
+            Err(RunError::Unhandled(unhandled)) => Err(self.nested_exception_error(
+                DetailedUnhandledException::from(*unhandled),
+                depth,
+                purpose,
+                while_dispatching,
+            )),
+            Err(RunError::UnhandledWithFrameEvidence(unhandled)) => {
+                Err(self.nested_exception_error(*unhandled, depth, purpose, while_dispatching))
             }
             Err(RunError::Engine(error @ EmulatorError::BudgetExhausted { .. })) => Err(error),
             Err(RunError::Engine(error)) => {
@@ -3101,6 +3142,27 @@ impl WindowsEnvironment {
                 })
             }
         }
+    }
+    fn nested_exception_error(
+        &mut self,
+        unhandled: DetailedUnhandledException,
+        depth: usize,
+        purpose: &str,
+        while_dispatching: Option<&ExceptionRecord>,
+    ) -> EmulatorError {
+        let error = EmulatorError::HookError(format!(
+            "nested exception at guest-call depth {}: {purpose} raised {} while {}; nothing in that run handled it: {unhandled}",
+            depth + 1,
+            unhandled.exception().record,
+            while_dispatching.map_or_else(
+                || "being called".to_string(),
+                |record| format!("dispatching {record}")
+            )
+        ));
+        let (error, id) = self.state.run_records.tag_error(error);
+        self.state.run_records.nested_unhandled = Some(unhandled);
+        self.state.run_records.nested_error = Some(id);
+        error
     }
 
     /// Own a run of the engine from `start` until `until`: the engine's
@@ -3237,7 +3299,7 @@ impl WindowsEnvironment {
                     // dispatched inside a hook, which could only return a
                     // string: the typed record it left is this run's error.
                     if let Some(unhandled) = self.state.exceptions.last_unhandled.take() {
-                        return Err(RunError::Unhandled(Box::new(unhandled)));
+                        return Err(Box::new(unhandled).into_run_error());
                     }
                     if self.is_run_sentinel(rip) && !matches!(error, EmulatorError::HookError(_)) {
                         return Err(RunError::Engine(EmulatorError::HookError(format!(
@@ -3277,7 +3339,7 @@ impl WindowsEnvironment {
             };
             let outcome = self.dispatch(engine, rest, record, context, context_flags)?;
             match outcome {
-                Dispatch::Continued | Dispatch::Unwound { .. } => {
+                DetailedDispatch::Continued | DetailedDispatch::Unwound { .. } => {
                     if let Some(landing) = self.state.exceptions.landing.take() {
                         if landing.depth < self.state.exceptions.depth {
                             self.state.exceptions.landing = Some(landing);
@@ -3287,30 +3349,11 @@ impl WindowsEnvironment {
                     }
                     start = engine.try_reg_read(Register::RIP)?;
                 }
-                Dispatch::Unhandled(record, frames) => {
-                    return Err(RunError::Unhandled(Box::new(self.unhandled(
-                        record,
-                        frames,
-                        engine_error,
-                    ))));
+                DetailedDispatch::Unhandled(mut report) => {
+                    report.exception.engine_error = engine_error;
+                    return Err(report.into_run_error());
                 }
             }
-        }
-    }
-
-    /// The typed error for an exception nothing handled.
-    fn unhandled(
-        &mut self,
-        record: ExceptionRecord,
-        frames: Vec<Frame>,
-        engine_error: Option<String>,
-    ) -> UnhandledException {
-        UnhandledException {
-            record,
-            frames,
-            ending: std::mem::take(&mut self.state.exceptions.last_ending),
-            depth: self.state.exceptions.depth,
-            engine_error,
         }
     }
 
@@ -3336,8 +3379,8 @@ impl WindowsEnvironment {
         context_flags: u32,
     ) -> Result<()> {
         match self.dispatch(engine, rest, record, context, context_flags)? {
-            Dispatch::Continued => Ok(()),
-            Dispatch::Unwound {
+            DetailedDispatch::Continued => Ok(()),
+            DetailedDispatch::Unwound {
                 target_rip,
                 target_rsp,
             } => {
@@ -3361,10 +3404,9 @@ impl WindowsEnvironment {
                 engine.emu_stop();
                 Ok(())
             }
-            Dispatch::Unhandled(record, frames) => {
-                let unhandled = self.unhandled(record, frames, None);
+            DetailedDispatch::Unhandled(unhandled) => {
                 let message = unhandled.to_string();
-                self.state.exceptions.last_unhandled = Some(unhandled);
+                self.state.exceptions.last_unhandled = Some(*unhandled);
                 Err(EmulatorError::HookError(message))
             }
         }
@@ -3376,6 +3418,12 @@ impl WindowsEnvironment {
     /// `ExecutionController::execute_guest` reports it as the run's own
     /// error instead and leaves nothing here.
     pub fn take_unhandled_exception(&mut self) -> Option<UnhandledException> {
+        self.take_unhandled_exception_detailed()
+            .map(DetailedUnhandledException::into_exception)
+    }
+
+    /// Take the same one-shot plain-hooks report, without projecting away frame evidence.
+    pub fn take_unhandled_exception_detailed(&mut self) -> Option<DetailedUnhandledException> {
         self.state.exceptions.last_unhandled.take()
     }
 

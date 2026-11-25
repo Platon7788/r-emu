@@ -155,3 +155,146 @@ fn published_unknown_layout_is_exhaustively_constructible_and_matchable() {
     );
     assert_eq!(reason.code(), "PE0140");
 }
+
+#[test]
+fn published_exception_frame_is_constructible_and_exhaustively_matchable() {
+    use rdex::winapi::{Dispatch, ExceptionRecord, Frame, UnhandledException};
+    let frame = Frame {
+        pc: 11,
+        rsp: 12,
+        establisher_frame: 13,
+        function_entry: Some(14),
+        handler: None,
+        disposition: None,
+        registration: None,
+    };
+    let record = ExceptionRecord::new(1, 0, 11);
+    let Dispatch::Unhandled(record, frames) = Dispatch::Unhandled(record, vec![frame]) else {
+        unreachable!()
+    };
+    let report = UnhandledException {
+        record,
+        frames,
+        depth: 0,
+        ending: String::new(),
+        engine_error: None,
+    };
+    let Frame {
+        pc,
+        rsp,
+        establisher_frame,
+        function_entry,
+        handler,
+        disposition,
+        registration,
+    } = &report.frames[0];
+    assert_eq!(
+        (
+            *pc,
+            *rsp,
+            *establisher_frame,
+            *function_entry,
+            *handler,
+            *disposition,
+            *registration
+        ),
+        (11, 12, 13, Some(14), None, None, None)
+    );
+}
+
+mod frame_reporting {
+    use super::pe_fixture;
+    use rdex::tracer::InstructionTracer;
+    use rdex::winapi::{DetailedDispatch, Dispatch, ExceptionRecord, context};
+    use rdex::{
+        CallingConvention, ExecutionController, ExecutionHooks, FunctionExecutor, PeProcess,
+        ReturnKind,
+    };
+    fn image() -> PeProcess {
+        let bytes = pe_fixture::Fixture::x64()
+            .section(pe_fixture::Section::text(vec![0xcc, 0xc3]))
+            .build();
+        PeProcess::from_bytes("report-boundary.dll", &bytes).unwrap()
+    }
+    fn prepare(pe: &PeProcess) -> FunctionExecutor<'_> {
+        let mut e = FunctionExecutor::new(pe).unwrap();
+        e.install_windows_environment().unwrap();
+        let sentinel = e.vm_context.layout.return_sentinel();
+        CallingConvention::setup_fastcall(
+            &mut e.vm_context,
+            vec![],
+            sentinel,
+            ReturnKind::InRegister,
+        )
+        .unwrap();
+        e
+    }
+    #[test]
+    fn both_plain_hook_readers_take_the_same_report_exactly_once() {
+        let pe = image();
+        let start = pe.base() + u64::from(pe_fixture::TEXT_RVA);
+        for detailed in [true, false] {
+            let mut e = prepare(&pe);
+            let end = e.vm_context.layout.return_sentinel();
+            let mut tracer = InstructionTracer::new(false);
+            let mut hooks = ExecutionHooks::new(&pe, &mut tracer, None)
+                .with_environment(e.environment.as_mut().unwrap());
+            assert!(
+                ExecutionController::execute_with_hooks(
+                    &mut e.vm_context.engine,
+                    start,
+                    end,
+                    &mut hooks
+                )
+                .is_err()
+            );
+            let env = e.windows_environment().unwrap();
+            if detailed {
+                let seen = env.take_unhandled_exception_detailed().unwrap();
+                assert_eq!(seen.exception().record.code, 0x80000003);
+                assert_eq!(seen.frames().len(), seen.exception().frames.len());
+                assert!(seen.frames().all(|frame| frame.establisher_read.is_none()));
+            } else {
+                assert_eq!(
+                    env.take_unhandled_exception().unwrap().record.code,
+                    0x80000003
+                );
+            }
+            assert!(
+                env.take_unhandled_exception().is_none()
+                    && env.take_unhandled_exception_detailed().is_none()
+            );
+        }
+    }
+    #[test]
+    fn direct_detailed_and_legacy_dispatch_agree_on_an_authored_leaf() {
+        let pe = image();
+        let start = pe.base() + u64::from(pe_fixture::TEXT_RVA);
+        let run = |detailed: bool| {
+            let mut e = prepare(&pe);
+            let mut ctx = context::capture(&e.vm_context.engine).unwrap();
+            ctx.rip = start;
+            let mut tracer = InstructionTracer::new(false);
+            let mut rest = ExecutionHooks::new(&pe, &mut tracer, None);
+            let env = e.environment.as_mut().unwrap();
+            let record = ExceptionRecord::new(0x80000003, 0, start);
+            if detailed {
+                let result = env
+                    .dispatch_exception_detailed(&mut e.vm_context.engine, &mut rest, record, ctx)
+                    .unwrap();
+                let DetailedDispatch::Unhandled(walk) = &result else {
+                    panic!("unexpected handled walk")
+                };
+                assert!(walk.frames().next().is_some());
+                assert!(walk.frames().all(|f| f.establisher_read.is_none()));
+                result.into_legacy()
+            } else {
+                env.dispatch_exception(&mut e.vm_context.engine, &mut rest, record, ctx)
+                    .unwrap()
+            }
+        };
+        let legacy = run(false);
+        assert!(matches!(&legacy,Dispatch::Unhandled(rec,_) if rec.code==0x80000003));
+        assert_eq!(legacy, run(true));
+    }
+}

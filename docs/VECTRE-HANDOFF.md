@@ -314,6 +314,15 @@ failures and a successful instruction on a synthetic PE.
 
 With an installed Windows environment, a guest access violation can instead
 be an `rdex::winapi::UnhandledException`: inspect its exception record.
+For frame trust information, use `UnhandledException::reported_frames(&error)`.
+Each view pairs the raw frame with the volatile register it read, if any; a marked
+establisher value is what the guest context held, not a recovered frame. Direct
+dispatch and plain-hook consumers can use `dispatch_exception_detailed` and
+`take_unhandled_exception_detailed` respectively. The original seven-field
+`Frame`, `Dispatch::Unhandled(record, frames)`, and typed error downcast remain
+available. Unlike the interim `Frame.establisher_read` field recorded in the
+historical release notes, the extra evidence travels with its walk, not the raw frame.
+
 For an `EmulatorError::BudgetExhausted`, match `resource` against
 `rdex::BudgetResource::{Instructions, WallTime, Calls, HostMemory}`. Its
 `limit` and `spent` are in the units of that resource. The acceptance cases

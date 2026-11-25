@@ -1872,17 +1872,15 @@ mod oracle {
             .unwrap_or_else(|| panic!("the run's error is not an UnhandledException: {error:#}"));
         let report = unhandled.to_string();
         let in_range = |pc: u64, begin: u64, end: u64| (begin..end).contains(&pc);
-        let marked = unhandled
-            .frames
-            .iter()
-            .find(|frame| in_range(frame.pc, framed.fragment, framed.body.end))
+        let marked = UnhandledException::reported_frames(&error)
+            .expect("typed unhandled walk")
+            .find(|frame| in_range(frame.frame.pc, framed.fragment, framed.body.end))
             .unwrap_or_else(|| panic!("the search reached the fragment: {report}"));
-        let beyond = unhandled
-            .frames
-            .iter()
-            .find(|frame| in_range(frame.pc, caller.function, caller.end))
+        let beyond = UnhandledException::reported_frames(&error)
+            .expect("typed unhandled walk")
+            .find(|frame| in_range(frame.frame.pc, caller.function, caller.end))
             .unwrap_or_else(|| panic!("the search went through the fragment: {report}"));
-        assert_eq!(marked.establisher_frame, STALE_RCX, "{report}");
+        assert_eq!(marked.frame.establisher_frame, STALE_RCX, "{report}");
         assert_eq!(
             marked.establisher_read,
             Some(1),

@@ -267,8 +267,8 @@ pub use environment::{
 };
 pub use etw::{ERROR_WMI_INSTANCE_NOT_FOUND, EtwProviders, FIRST_REGISTRATION_HANDLE};
 pub use exceptions::{
-    Dispatch, ExceptionRecord, ExceptionState, Frame, GuestHooks, Landing, MAX_GUEST_CALL_DEPTH,
-    UnhandledException,
+    DetailedDispatch, DetailedUnhandledException, Dispatch, ExceptionRecord, ExceptionState, Frame,
+    GuestHooks, Landing, MAX_GUEST_CALL_DEPTH, ReportedFrame, UnhandledException,
 };
 use exceptions::{Invoked, NoRest, REENTRANT_NAMES, Reentrant};
 pub(crate) mod probe_assist;

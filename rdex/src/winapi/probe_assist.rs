@@ -195,7 +195,7 @@ impl std::error::Error for NoModel {}
 #[derive(Clone, Default)]
 pub(crate) struct RunRecords {
     pub shim_refusal: Option<ShimRefusal>,
-    pub nested_unhandled: Option<super::exceptions::UnhandledException>,
+    pub nested_unhandled: Option<super::exceptions::DetailedUnhandledException>,
     pub nested_error: Option<SourceErrorId>,
     pub unsupported_error: Option<SourceErrorId>,
     pub unsupported_source: Option<Arc<remu64::EmulatorError>>,
@@ -300,7 +300,10 @@ impl RunRecords {
             self.nested_error == Some(id),
             self.unsupported_error == Some(id),
         ) {
-            (true, false) => self.nested_unhandled.clone().map(anyhow::Error::new),
+            (true, false) => self
+                .nested_unhandled
+                .clone()
+                .map(super::exceptions::DetailedUnhandledException::into_error),
             (false, true) => {
                 let source = self.unsupported_source.as_deref()?;
                 let instruction = unsupported_instruction(source)?;
@@ -969,7 +972,7 @@ mod nested_typed_payload_tests {
         };
         let mut records = RunRecords::default();
         let (wrapped, id) = records.tag_error(E::HookError("nested exception diagnostic".into()));
-        records.nested_unhandled = Some(original.clone());
+        records.nested_unhandled = Some(original.clone().into());
         records.nested_error = Some(id);
         let snapshot = records.clone();
         for r in [&records, &snapshot] {
