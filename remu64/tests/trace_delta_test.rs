@@ -149,10 +149,10 @@ impl Witness {
     }
 }
 
-impl HookManager<OwnedMemory> for Witness {
+impl<M: MemoryTrait> HookManager<M> for Witness {
     fn on_code(
         &mut self,
-        engine: &mut Engine<OwnedMemory>,
+        engine: &mut Engine<M>,
         address: u64,
         size: usize,
     ) -> remu64::Result<HookAction> {
@@ -161,11 +161,7 @@ impl HookManager<OwnedMemory> for Witness {
         self.recorder.on_code(engine, address, size)
     }
 
-    fn on_rep_iteration(
-        &mut self,
-        engine: &Engine<OwnedMemory>,
-        _: u64,
-    ) -> remu64::Result<HookAction> {
+    fn on_rep_iteration(&mut self, engine: &Engine<M>, _: u64) -> remu64::Result<HookAction> {
         Ok(
             if self.pause_rep_at == Some(engine.reg_read(remu64::Register::RCX)) {
                 HookAction::Stop
@@ -177,7 +173,7 @@ impl HookManager<OwnedMemory> for Witness {
 
     fn on_mem_post_read(
         &mut self,
-        engine: &mut Engine<OwnedMemory>,
+        engine: &mut Engine<M>,
         address: u64,
         data: &[u8],
     ) -> remu64::Result<()> {
@@ -190,7 +186,7 @@ impl HookManager<OwnedMemory> for Witness {
 
     fn on_mem_write(
         &mut self,
-        engine: &mut Engine<OwnedMemory>,
+        engine: &mut Engine<M>,
         address: u64,
         data: &[u8],
     ) -> remu64::Result<()> {
@@ -238,7 +234,7 @@ fn run_and_reparse(name: &str) -> Run {
     let (parsed, bytes) = disk_round_trip(name, trace);
     Run {
         trace: parsed,
-        bytes,
+        bytes: bytes.len(),
         states,
         accesses,
         pristine,
@@ -246,7 +242,7 @@ fn run_and_reparse(name: &str) -> Run {
     }
 }
 
-fn disk_round_trip(name: &str, trace: Trace) -> (Trace, usize) {
+fn disk_round_trip(name: &str, trace: Trace) -> (Trace, Vec<u8>) {
     let bytes = trace.to_bytes().expect("serializes");
 
     // Through an actual file, because "an export" is the deliverable and an
@@ -260,7 +256,7 @@ fn disk_round_trip(name: &str, trace: Trace) -> (Trace, usize) {
 
     let parsed = Trace::from_bytes(&read_back).expect("parses");
 
-    (parsed, bytes.len())
+    (parsed, read_back)
 }
 
 // ---------------------------------------------------------------------------
@@ -810,11 +806,31 @@ fn what_the_format_costs_on_a_longer_run() {
 
 #[test]
 fn rep_trace_separates_pause_fault_and_resume_at_the_same_rip() {
+    use remu64::{CowMemory, EngineMode, memory::MemoryTrait};
+    use std::sync::Arc;
+
+    let mem = || engine_with(&[0xf3, 0xa4]).memory;
+    let owned = run_rep_trace(Engine::new_memory(EngineMode::Mode64, mem()), "owned");
+    // Match the type-erased, shared base used by the embedding runtime.
+    let base: Arc<dyn MemoryTrait + Send + Sync> = Arc::new(mem());
+    let cow = run_rep_trace(
+        Engine::new_memory(EngineMode::Mode64, CowMemory::new(base.clone())),
+        "cow",
+    );
+    assert_eq!(owned, cow, "serialized traces depend on the memory backing");
+    let mut original = [0xff; 2];
+    base.read(STACK + 0xffe, &mut original).unwrap();
+    assert_eq!(original, [0; 2]);
+    assert!(!base.is_mapped(STACK + 0x1000));
+}
+
+fn run_rep_trace<M: MemoryTrait>(mut e: Engine<M>, backing: &str) -> Vec<u8> {
     use remu64::Register::{RCX, RDI, RIP, RSI};
+    use remu64::RunStop;
 
     const DST: u64 = STACK + 0xffe;
     const HOLE: u64 = DST + 2;
-    let mut e = engine_with(&[0xf3, 0xa4]); // rep movsb
+    e.reg_write(remu64::Register::RSP, STACK + 0x800);
     e.memory.write(DATA, &[11, 22, 33, 44]).unwrap();
     for (reg, value) in [(RIP, CODE), (RCX, 4), (RSI, DATA), (RDI, DST)] {
         e.reg_write(reg, value);
@@ -822,12 +838,12 @@ fn rep_trace_separates_pause_fault_and_resume_at_the_same_rip() {
     let initial = e.context_save();
     let mut w = Witness::new();
     w.pause_rep_at = Some(3);
-    let run = |e: &mut Engine<OwnedMemory>, w: &mut Witness| {
-        e.emu_start_with_hooks(e.reg_read(RIP), CODE + 2, 0, 1, w)
+    let run = |e: &mut Engine<M>, w: &mut Witness| {
+        e.emu_start_with_reason(e.reg_read(RIP), CODE + 2, 0, 1, w)
     };
-    let progress = |e: &Engine<OwnedMemory>| [RIP, RCX, RSI, RDI].map(|r| e.reg_read(r));
+    let progress = |e: &Engine<M>| [RIP, RCX, RSI, RDI].map(|r| e.reg_read(r));
 
-    run(&mut e, &mut w).unwrap();
+    assert_eq!(run(&mut e, &mut w).unwrap(), RunStop::Stopped);
     let paused = e.context_save();
     assert_eq!(progress(&e), [CODE, 3, DATA + 1, DST + 1]);
     let mut prefix = [0; 2];
@@ -850,14 +866,17 @@ fn rep_trace_separates_pause_fault_and_resume_at_the_same_rip() {
         .unwrap();
     // Distinguish the refused write from the successful retry at the same address.
     e.memory.write(DATA + 2, &[55]).unwrap();
-    run(&mut e, &mut w).unwrap();
+    assert_eq!(run(&mut e, &mut w).unwrap(), RunStop::Until);
     assert_eq!(progress(&e), [CODE + 2, 0, DATA + 4, DST + 4]);
     let mut landed = [0; 4];
     e.memory.read(DST, &mut landed).unwrap();
     assert_eq!(landed, [11, 22, 55, 44]);
 
     let finished = e.context_save();
-    let (trace, _) = disk_round_trip("rep-restart", w.recorder.finish(&finished));
+    let (trace, wire_bytes) = disk_round_trip(
+        &format!("rep-restart-{backing}"),
+        w.recorder.finish_for_engine(&e),
+    );
     assert_eq!(trace.unattributed_accesses, 0);
     assert_eq!(trace.deltas.len(), 3);
     let access_pair = |i: u64, value: u8| {
@@ -899,7 +918,11 @@ fn rep_trace_separates_pause_fault_and_resume_at_the_same_rip() {
         compare_states("final replay", &trace.replay(), &finished),
         CPU_STATE_FIELDS
     );
+    wire_bytes
 }
+
+#[path = "common/empty_trace_mode.rs"]
+mod empty_trace_mode;
 
 #[test]
 fn trace_reader_validates_record_identity_not_rip_uniqueness() {

@@ -2097,6 +2097,16 @@ DivisionByZero, EmulationStopped, HookError(String)}`. `FaultsInUserMode` is
 "real hardware would raise here" — surface it as such; `UnsupportedInstruction`
 is "remu64 has no handler" — a gap, report it upstream with the bytes.
 
+**Exporting a stopped run.** Use `recorder.finish_for_engine(&engine)`
+before editing or restoring CPU state. A stop at the entry address or a
+fetch error before decode has no instruction records, but still has a real
+16-, 32- or 64-bit mode and a final CPU snapshot. The older
+`finish(&snapshot)` cannot infer that mode and defaults to 64 bits when no
+instruction was observed. A write in a trace is an *attempt*, not proof that
+the backing committed it. A repaired and restarted REP can have multiple
+records at the same RIP. Cooperative cancellation does not interrupt a
+memory backend or host callback that has not returned.
+
 **Selecting a bound for an engine run.** A nonzero `count` limits instruction
 admissions in **one** `emu_start[_with_hooks]` call, not completed work.
 A skipped instruction or a handled decode failure spends one slot. An

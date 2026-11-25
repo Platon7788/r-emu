@@ -572,7 +572,23 @@ impl DeltaRecorder {
         self.deltas.len()
     }
 
+    /// Finish against the engine that ran with this recorder. Prefer this when
+    /// the run can stop or fault before its first instruction: even an empty
+    /// trace then carries the correct decoding mode as well as the final CPU
+    /// snapshot. No instruction or access is synthesized.
+    pub fn finish_for_engine<M: MemoryTrait<PS>, const PS: u64>(
+        mut self,
+        engine: &Engine<M, PS>,
+    ) -> Trace {
+        self.mode.get_or_insert(engine.mode());
+        self.finish(&engine.cpu)
+    }
+
     /// Close the run against the state it ended in and hand back the trace.
+    ///
+    /// A CPU snapshot alone does not identify the decoding mode. For backward
+    /// compatibility an empty recorder finished this way uses `Mode64`. Use
+    /// [`Self::finish_for_engine`] if an empty trace must identify its mode.
     ///
     /// `final_state` is the engine's `context_save()` after the run returned.
     /// It has to be passed in rather than taken from a stored engine reference
@@ -580,10 +596,7 @@ impl DeltaRecorder {
     pub fn finish(mut self, final_state: &CpuState) -> Trace {
         self.close_pending(final_state);
         Trace {
-            // A run that executed nothing has no mode to report and no state to
-            // be a delta from. `Mode64` and the final state are the only
-            // answers available; the trace is empty, so nothing reads them, and
-            // a test that cares asserts on `deltas.len()` instead.
+            // Only the snapshot-only API can lack a mode here.
             mode: self.mode.unwrap_or(EngineMode::Mode64),
             initial: self.initial.unwrap_or_else(|| final_state.clone()),
             deltas: self.deltas,
