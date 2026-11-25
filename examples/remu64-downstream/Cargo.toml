@@ -8,7 +8,7 @@ publish = false
 [workspace]
 resolver = "3"
 
-[dev-dependencies]
+[dependencies]
 remu64 = { path = "../../remu64" }
 
 # Run the very same public-only fixture as the engine's normal SSE test
@@ -20,3 +20,7 @@ path = "../../remu64/tests/common/forked_calls.rs"
 [[test]]
 name = "peer_state"
 path = "../../remu64/tests/unicorn_state_fixtures.rs"
+
+[[test]]
+name = "mxcsr_profile"
+path = "../../remu64/tests/common/mxcsr_profile.rs"

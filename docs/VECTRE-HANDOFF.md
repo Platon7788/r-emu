@@ -380,6 +380,24 @@ C/C++ compiler required by the fixture):
 `cargo test --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --test forked_calls`.
 The same fixture runs in the normal `sse_test` suite.
 
+**Running with a checked SIMD profile from a separate Cargo project.** The
+downstream package uses `remu64` as a normal path dependency with its own
+lockfile. To see the three outcomes a caller must distinguish, run:
+
+```powershell
+cargo +stable run --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --example checked_run
+cargo +stable test --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --test mxcsr_profile
+```
+
+The example reports a completed addition (`eax=42`), refuses the same addition
+after an unmasking `LDMXCSR` (`rip=0x1003`, unchanged `eax=41`), then reports
+an unmapped instruction fetch at `0x2000` as an engine failure, not a profile
+refusal. It never masks the guest's controls to obtain an answer. The tests
+reuse the workspace's guest-state fixtures without its dev dependencies.
+The core crate declares no Cargo features: enabling or disabling dependency
+defaults currently resolves the same core feature set. This is distinct from
+the minimal and default **rdex** profiles in the embedding pack.
+
 **Pre-timing peer coverage.** Four historical Unicorn 2.1.4 scalar rows
 include raw RFLAGS; the state check now also compares IF and DF without
 treating IMUL's undefined arithmetic flags as portable. Those captures do
