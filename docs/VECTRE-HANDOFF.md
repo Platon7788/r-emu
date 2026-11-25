@@ -380,6 +380,17 @@ C/C++ compiler required by the fixture):
 `cargo test --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --test forked_calls`.
 The same fixture runs in the normal `sse_test` suite.
 
+**Pre-timing peer coverage.** Four historical Unicorn 2.1.4 scalar rows
+include raw RFLAGS; the state check now also compares IF and DF without
+treating IMUL's undefined arithmetic flags as portable. Those captures do
+**not** contain XMM or MXCSR. Eight additional MULSD/DIVSD rows check full
+legacy destination and source preservation, sticky flags and rounding in
+remu64; on x86-64, native SSE2 independently checks both XMM registers and
+MXCSR. These eight rows have **no measured Unicorn result** and are not
+eligible for a matching-work speed comparison. Run the standalone fixture
+without VectRE or timing:
+`cargo test --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --test peer_state -- --nocapture`.
+
 **Native x64 caller's floating-point environment (MSVC).** Guest MXCSR is
 `engine.cpu.mxcsr`; it is not the MXCSR of the calling thread. Do not load
 a guest MXCSR into the host thread. Rust expects the default host rounding,

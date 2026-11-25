@@ -16,3 +16,7 @@ remu64 = { path = "../../remu64" }
 [[test]]
 name = "forked_calls"
 path = "../../remu64/tests/common/forked_calls.rs"
+
+[[test]]
+name = "peer_state"
+path = "../../remu64/tests/unicorn_state_fixtures.rs"

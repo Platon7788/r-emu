@@ -1,0 +1,7 @@
+# Measured final RFLAGS from four original Unicorn 2.1.4 scalar rows.
+# Source: phase2/UNICORN.stdout SHA-256 85b46a6a9daa60b06b3d8fc3c37420780bc154474e3ab4b3d991c81c55daed5d
+# row id | raw peer RFLAGS in hex. This is not an XMM/MXCSR trace.
+scalar_imul	202
+bounded_scalar_loop	246
+memory_roundtrip	ed7
+backwards_rep_movsb	ad7

@@ -62,6 +62,11 @@ fn check_page(e: &Engine<remu64::OwnedMemory>, id: &str, base: u64, expected: &[
 // needs neither a Unicorn installation nor a particular host CPU.
 #[test]
 fn current_engine_matches_frozen_unicorn_states() {
+    // Unlike the narrower masks on the original frozen rows, the archived
+    // raw RFLAGS also expose IF on all four rows and DF on the scalar ones.
+    let mut raw_flags = include_str!("fixtures/unicorn-2.1.4-preserved-flags.tsv")
+        .lines()
+        .filter(|s| !s.starts_with('#') && !s.is_empty());
     let mut ids = Vec::new();
     for row in include_str!("fixtures/unicorn-2.1.4-state.tsv")
         .lines()
@@ -112,11 +117,24 @@ fn current_engine_matches_frozen_unicorn_states() {
             hex(want_flags),
             "{id}: defined flags"
         );
+        let (peer_id, raw) = raw_flags
+            .next()
+            .expect("one measured status per row")
+            .split_once('\t')
+            .expect("id and raw flags");
+        assert_eq!(peer_id, id);
+        let mask = hex(mask) | 0x600; // IF and DF; IMUL's undefined flags stay excluded
+        assert_eq!(
+            e.reg_read(Register::RFLAGS) & mask,
+            hex(raw) & mask,
+            "{id}: measured status and control flags"
+        );
         let mut code_page = [0; PAGE];
         code_page[..code.len()].copy_from_slice(&code);
         check_page(&e, id, CODE, &code_page);
         check_page(&e, id, DATA, &page(want_data));
     }
+    assert!(raw_flags.next().is_none());
     assert_eq!(
         ids,
         [
@@ -127,3 +145,6 @@ fn current_engine_matches_frozen_unicorn_states() {
         ]
     );
 }
+
+#[path = "common/fp_state_rows.rs"]
+mod fp_state_rows;
