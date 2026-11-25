@@ -538,3 +538,6 @@ fn embedding_count_repaired_rep_restarts_only_the_faulting_suffix() {
     e.memory.read(NEXT - 2, &mut bytes).unwrap();
     assert_eq!(bytes, [1, 2, 0x5a, 0x5a, 0]);
 }
+
+#[path = "common/run_stop.rs"]
+mod run_stop;

@@ -2105,6 +2105,15 @@ the engine returns `Ok(())` without calling the next pre-code hook or fetching
 the next instruction; that return is not proof that the requested address was
 reached. Zero disables the count bound.
 
+When the distinction matters, use `engine.emu_start_with_reason(begin, until,
+timeout, count, &mut hooks)`. It returns `Result<RunStop>`: `Until`,
+`InstructionLimit`, `Timeout`, or `Stopped` (e.g. a hook requested a pause).
+Only the first means the address check actually fired. A last-slot fault
+remains an error. At the same pre-fetch check the order is address, deadline,
+then count; a hook stop already in flight need not reach that check. Read RIP
+and registers from the engine after the call. This does not implement a
+persistent work budget or impose a deadline on arbitrary host callbacks.
+
 A whole `REP` uses one slot. To cap element attempts across calls, keep an
 allowance in the same hook object and check it in `on_rep_iteration` **before**
 each element: stop at zero, otherwise debit one and continue. This counts

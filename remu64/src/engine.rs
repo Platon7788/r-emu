@@ -145,6 +145,23 @@ fn segment_key(mode: EngineMode, selector: u16) -> u16 {
     }
 }
 
+/// Why a bounded start ended without an execution error.
+///
+/// This describes the condition the engine actually observed, not a guess
+/// from the final RIP. It does not certify completion of a guest function.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStop {
+    /// The next instruction address equalled the nonzero `until` address.
+    Until,
+    /// The per-call instruction admission limit was exhausted.
+    InstructionLimit,
+    /// The cooperative wall-clock deadline was observed to have expired.
+    Timeout,
+    /// Execution stopped independently of the three bounds (e.g. a hook).
+    Stopped,
+}
+
 /// One emulated processor and the address space it runs in.
 ///
 /// `M` is the memory backing and `PS` its page size; see
@@ -744,6 +761,23 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         count: usize,
         hooks: &mut H,
     ) -> Result<()> {
+        self.emu_start_with_reason(begin, until, timeout, count, hooks)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::emu_start_with_hooks`], but reports the observed clean
+    /// stop. Pass [`crate::hooks::NoHooks`] for an uninstrumented run.
+    /// At the same instruction boundary, `until` wins over timeout, then
+    /// count. A prior stop request need not reach that boundary check.
+    /// Execution errors propagate unchanged. No reason persists across runs.
+    pub fn emu_start_with_reason<H: HookManager<M, PS>>(
+        &mut self,
+        begin: u64,
+        until: u64,
+        timeout: u64,
+        count: usize,
+        hooks: &mut H,
+    ) -> Result<RunStop> {
         self.stop_requested = false;
         ExecutionContext {
             engine: self,
@@ -1189,6 +1223,7 @@ where
     until_address: u64,
     instruction_count: usize,
     max_instructions: usize,
+    stop: RunStop,
     // An execute-time invalid instruction already used a slot in on_code.
     counted_this_step: bool,
     start_time: std::time::Instant,
@@ -1197,9 +1232,16 @@ where
 }
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> OrchestratingHooks<'_, H, M, PS> {
-    fn timed_out(&self) -> bool {
-        self.timeout_duration
-            .is_some_and(|timeout| self.start_time.elapsed() > timeout)
+    fn stop_if_timed_out(&mut self) -> bool {
+        if self
+            .timeout_duration
+            .is_some_and(|t| self.start_time.elapsed() > t)
+        {
+            self.stop = RunStop::Timeout;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1211,11 +1253,12 @@ where
     fn on_pre_code(&mut self, engine: &mut Engine<M, PS>, address: u64) -> Result<HookAction> {
         // Check until address condition before any decoding/memory access
         if self.until_address != 0 && address == self.until_address {
+            self.stop = RunStop::Until;
             return Ok(HookAction::Stop);
         }
 
         // Check timeout condition
-        if self.timed_out() {
+        if self.stop_if_timed_out() {
             return Ok(HookAction::Stop);
         }
 
@@ -1223,6 +1266,7 @@ where
         // an instruction that the remaining count does not allow.
         if self.max_instructions != 0 {
             if self.instruction_count >= self.max_instructions {
+                self.stop = RunStop::InstructionLimit;
                 return Ok(HookAction::Stop);
             }
             self.counted_this_step = false;
@@ -1246,11 +1290,11 @@ where
     }
 
     fn on_rep_iteration(&mut self, engine: &Engine<M, PS>, address: u64) -> Result<HookAction> {
-        if self.timed_out() {
+        if self.stop_if_timed_out() {
             return Ok(HookAction::Stop);
         }
         let action = self.user_hooks.on_rep_iteration(engine, address)?;
-        if action == HookAction::Continue && self.timed_out() {
+        if action == HookAction::Continue && self.stop_if_timed_out() {
             Ok(HookAction::Stop)
         } else {
             Ok(action)
@@ -1385,7 +1429,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     /// Start emulation with custom hooks
-    fn emu_start(&mut self, begin: u64, until: u64, timeout: u64, count: usize) -> Result<()> {
+    fn emu_start(&mut self, begin: u64, until: u64, timeout: u64, count: usize) -> Result<RunStop> {
         // Set initial RIP
         self.engine.cpu.rip = begin;
 
@@ -1401,6 +1445,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             until_address: until,
             instruction_count: 0,
             max_instructions: count,
+            stop: RunStop::Stopped,
             counted_this_step: false,
             start_time: std::time::Instant::now(),
             timeout_duration,
@@ -1412,7 +1457,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             engine: self.engine,
             hooks: &mut orchestrating_hooks,
         }
-        .emu_resume()
+        .emu_resume()?;
+        Ok(orchestrating_hooks.stop)
     }
 
     /// Ask a hook that answered a fault with `Stop` to be obeyed.

@@ -120,7 +120,7 @@ pub mod trace;
 
 pub use budget::{Budget, BudgetResource, BudgetSpent};
 pub use cpu::{CpuState, Flags, Register};
-pub use engine::{Engine, EngineMode};
+pub use engine::{Engine, EngineMode, RunStop};
 pub use error::{AccessKind, EmulatorError, FarReturnDetail, FarTransferDetail, Result};
 pub use f80::{Class, F80};
 pub use hooks::{
