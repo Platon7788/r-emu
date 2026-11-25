@@ -6,7 +6,7 @@ from pathlib import Path, PureWindowsPath
 import re
 
 from hook_rows import checked_memory_hooks
-from run import (HOOK_SOURCE, CASES, CONTROLLER_CASES, CORE_MANIFEST, FORK_ARGS, FORK_SOURCE, REP_ARGS, SCHEMA, SOURCES,
+from run import (BUDGET_SOURCE, checked_resource_budget, HOOK_SOURCE, CASES, CONTROLLER_CASES, CORE_MANIFEST, FORK_ARGS, FORK_SOURCE, REP_ARGS, SCHEMA, SOURCES,
                  checked_cases, checked_downstream, checked_fork_reset, checked_rep_trace,
                  checked_returns, checked_snapshot, checked_win32)
 
@@ -153,6 +153,21 @@ def profile(j, name, commit):
     hook_counts = checked_memory_hooks(output([hook["executable"]]))
     require(hook_counts == hook["events"], "incorrect memory hook summary")
 
+    budget = j["resource_budget"]
+    exe = PureWindowsPath(budget["executable"])
+    require([b for a, b in zip(external, external[1:]) if a == "--example"].count("resource_budget") == 1,
+            "expected one downstream resource-budget example build")
+    require(PureWindowsPath(budget["source"]) == root / BUDGET_SOURCE and
+            budget["package_id"] == client["package_id"] and budget["library"] == client["rdex"],
+            "wrong resource-budget source, package or library")
+    require(exe.is_absolute() and exe.name == "resource_budget.exe" and exe not in
+            {PureWindowsPath(j[k]["executable"]) for k in ("controller_causes", "downstream", "win32", "snapshot")},
+            "wrong resource-budget executable")
+    result = checked_resource_budget(output([budget["executable"]]))
+    # Python equality otherwise considers true and 1 equivalent.
+    require(json.dumps(result, sort_keys=True) == json.dumps(budget["witness"], sort_keys=True),
+            "resource-budget summary differs from launched example")
+    fixtures["resource_budget_pe"] = result["fixture_sha256"]
     typed = j["controller_causes"]
     out = output([typed["executable"], "--test-threads=1", "--color", "never"])
     require(checked_cases(out, CONTROLLER_CASES) == typed["passed"], "inconsistent controller cases")
@@ -165,7 +180,8 @@ def profile(j, name, commit):
         check(out)
     return {"features": features, "tests": {k: len(v) for k, v in j["passed"].items()},
             "controller_tests": len(typed["passed"]), "core_rep_trace": core["witness"],
-            "core_fork_reset": fork["witness"], "core_memory_hooks": hook_counts}, (rustc, sources, fixtures)
+            "core_fork_reset": fork["witness"], "core_memory_hooks": hook_counts,
+            "resource_budget": result}, (rustc, sources, fixtures)
 
 
 def verify(commit, minimal, default):

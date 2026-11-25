@@ -366,7 +366,24 @@ Resetting the first child's memory restores the backing value 1 and output
 sentinel 0x55aa, not the fork point or its CPU state. The sibling and parent
 retain their values. Both execution orders must appear in `core_fork_reset`.
 
-The schema-10 receipt requires downstream writer routing, restoration and error recovery, and includes the eight checked standalone memory-hook runs described below and records the commit, tracked worktree status, executable and
+The schema-11 pack runs an additional example whose only library dependency is
+`rdex`. Its authored PE has a read-only input image and a writable guest data
+section. An instruction refusal at 1 leaves the executor usable. A failed
+four-limit replacement keeps the old policy and spend; increasing the limit to
+3, clearing it and running again yields cumulative counts 3, 3 and 5. A
+separate executor warms the stack and then attempts the first guest data-page
+write with its host-byte ceiling set to current usage. One instruction retires
+before the actual allocation refusal. Resetting the stack cannot revive this
+worker. A fresh executor reads the original 7 and can write and read back 42.
+The receipt pins the example, its linked library and the exact PE bytes; the
+pair checker verifies both executions rather than trusting a pass count. Run
+this case alone with:
+
+```powershell
+cargo +stable run --offline --locked --manifest-path examples/rdex-downstream/Cargo.toml --example resource_budget
+```
+
+The receipt also requires downstream writer routing, restoration and error recovery, and includes the eight checked standalone memory-hook runs described below and records the commit, tracked worktree status, executable and
 library identities, fixture and lockfile hashes, features and diagnostics. Before handing off a candidate, check both receipts together
 against the full commit you intend to ship. Run this from the repository root:
 

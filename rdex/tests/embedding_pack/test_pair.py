@@ -114,6 +114,25 @@ def exercise(minimal, default):
                                    if line != f"test {case} ... ok")
 
     reject("missing trace writer recovery", omit_sink_recovery)
+    def budget_step(j):
+        return next(s for s in j["steps"] if s["command"][1:] == ["host-lock", "--", j["resource_budget"]["executable"]])
+
+    reject("pre-budget schema", lambda j: j.update(schema=10))
+    reject("no budget section", lambda j: j.pop("resource_budget"))
+    reject("no budget build", lambda j: next(s["command"] for s in j["steps"] if "resource_budget" in s["command"]).remove("resource_budget"))
+    reject("budget example never ran", lambda j: j["steps"].remove(budget_step(j)))
+    reject("duplicated budget launch", lambda j: j["steps"].insert(-2, budget_step(j)))
+    reject("budget library substituted", lambda j: j["resource_budget"].update(library=j["core_rep_trace"]["library"]))
+    reject("budget source substituted", lambda j: j["resource_budget"].update(source=j["core_rep_trace"]["source"]))
+    def both(j, before, after, **summary):
+        s = budget_step(j)
+        s["stdout"] = s["stdout"].replace(before, after)
+        j["resource_budget"]["witness"].update(summary)
+
+    reject("fabricated unbounded counter", lambda j: both(j, "final=5", "final=2", retired=[1, 3, 3, 2]))
+    reject("terminal worker retried", lambda j: both(j, "reset_refused=true", "reset_refused=false"))
+    reject("foreign fixture substituted", lambda j: both(j, "fixture.hex=4d", "fixture.hex=4e"))
+    reject("boolean rather than one retirement", lambda j: j["resource_budget"]["witness"].update(retired_prefix=True))
     print(f"1 real pair accepted; {checks} invalid pairs rejected")
 
 

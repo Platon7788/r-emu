@@ -33,7 +33,10 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
-SCHEMA = 10
+SCHEMA = 11
+BUDGET_SOURCE = "examples/rdex-downstream/examples/resource_budget.rs"
+# The two-section synthetic PE is part of the contract, not a path supplied by the caller.
+BUDGET_PE_SHA256 = "06cc2473611419a7910da546c24e0fb97f572dc1355f771e6f71db55a8e9115f"
 CORE_MANIFEST = "examples/remu64-downstream/Cargo.toml"
 REP_CASE = "rep_trace_separates_pause_fault_and_resume_at_the_same_rip"
 CORE_FLAGS = ["--exact", "--test-threads=1", "--color", "never", "--nocapture"]
@@ -43,6 +46,7 @@ FORK_SOURCE = "remu64/tests/common/forked_calls.rs"
 FORK_ARGS = [FORK_CASE, *CORE_FLAGS]
 HOOK_SOURCE = "examples/remu64-downstream/examples/memory_hooks.rs"
 SOURCES = (
+    BUDGET_SOURCE,
     HOOK_SOURCE,
     "remu64/tests/common/memory_hook_workload.rs",
     "rdex/tests/embedding_pack/hook_rows.py",
@@ -82,6 +86,25 @@ CONTROLLER_CASES = (
     "downstream::trace_output::executor_routes_and_restores_trace_without_changing_mode_or_counter",
     "downstream::trace_output::executor_reports_trace_write_error_and_reuses_a_working_sink",
 )
+
+
+def checked_resource_budget(stdout):
+    rows = stdout.splitlines()
+    if len(rows) != 3:
+        raise ValueError("expected fixture and two resource-budget execution rows")
+    fixture = re.fullmatch(r"fixture\.hex=([0-9a-f]{4096})", rows[0])
+    if not fixture or hashlib.sha256(bytes.fromhex(fixture[1])).hexdigest() != BUDGET_PE_SHA256:
+        raise ValueError("incorrect resource-budget PE bytes")
+    if rows[1] != "instructions limit=1 spent=1 ready=true atomic=true raised=3 cleared=3 final=5":
+        raise ValueError("incorrect instruction-budget recovery or policy transition")
+    # The payload gauge depends on the backing, not a fixed memory-size policy.
+    # Require a real, nonzero u64 and a refusal at that exact gauge.
+    host = re.fullmatch(r"host limit=([1-9][0-9]{0,19}) spent=([1-9][0-9]{0,19}) "
+                        r"retired_prefix=1 terminal=true reset_refused=true fresh=7 written=42", rows[2])
+    if not host or host[1] != host[2] or int(host[1]) >= 1 << 64:
+        raise ValueError("incorrect host-budget refusal or worker disposition")
+    return dict(fixture_sha256=BUDGET_PE_SHA256, host_bytes=int(host[1]), retired=[1, 3, 3, 5],
+                retired_prefix=1, fresh_read=7, fresh_written=42)
 
 
 def checked_cases(output, required):
@@ -262,7 +285,7 @@ def execute(profile, report):
     checked_returns(proc.stdout)
     opts = ["--features", "rdex-defaults"] if profile == "default" else []
     external = cargo("--bin", CONSUMER, "--example", "snapshot_origins", "--example", "win32_calls",
-                     "--test", "controller_causes", "--manifest-path", manifest, "--target-dir", target_dir, *opts)
+                     "--example", "resource_budget", "--test", "controller_causes", "--manifest-path", manifest, "--target-dir", target_dir, *opts)
     linked = artifact(external, "rdex", "lib")
     if linked["package_id"] != lib["package_id"] or sorted(linked["features"]) != features:
         raise ValueError("different rdex package or features in the downstream build")
@@ -302,6 +325,15 @@ def execute(profile, report):
     proc = command([runner, "host-lock", "--", win32_program, pin(report["win32_fixture"])])
     checked_win32(proc.stdout)
     report["win32"] = dict(executable=str(win32_program), stdout=proc.stdout)
+    budget = artifact(external, "resource_budget", "example")
+    if (budget["package_id"] != consumer_id or budget["profile"]["test"]
+            or Path(budget["target"]["src_path"]).resolve() != root / BUDGET_SOURCE):
+        raise ValueError("wrong standalone resource-budget artifact")
+    budget_program = pin(budget["executable"])
+    proc = command([runner, "host-lock", "--", budget_program])
+    report["resource_budget"] = dict(source=str(pin(root / BUDGET_SOURCE)), executable=str(budget_program),
+                                     package_id=consumer_id, library=str(pin(rlibs[0])),
+                                     witness=checked_resource_budget(proc.stdout))
     causes = artifact(external, "controller_causes", "test")
     if causes["package_id"] != consumer_id or not causes["profile"]["test"]:
         raise ValueError("expected the independent consumer's controller tests")
