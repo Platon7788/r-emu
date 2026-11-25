@@ -659,3 +659,11 @@ mod trace_visit;
 
 #[path = "common/trace_write.rs"]
 mod trace_write;
+
+#[path = "common/memory_hook_workload.rs"]
+mod memory_hook_workload;
+
+#[test]
+fn passive_memory_hooks_preserve_state_across_pause_and_toggle() {
+    memory_hook_workload::verify(std::io::sink()).unwrap();
+}

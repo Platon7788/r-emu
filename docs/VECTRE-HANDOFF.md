@@ -316,7 +316,7 @@ Resetting the first child's memory restores the backing value 1 and output
 sentinel 0x55aa, not the fork point or its CPU state. The sibling and parent
 retain their values. Both execution orders must appear in `core_fork_reset`.
 
-The schema-8 receipt records the commit, tracked worktree status, executable and
+The schema-9 receipt includes the eight checked standalone memory-hook runs described below and records the commit, tracked worktree status, executable and
 library identities, fixture and lockfile hashes, features and diagnostics. Before handing off a candidate, check both receipts together
 against the full commit you intend to ship. Run this from the repository root:
 
@@ -324,7 +324,7 @@ against the full commit you intend to ship. Run this from the repository root:
 python rdex/tests/embedding_pack/pair.py --commit (git rev-parse HEAD) minimal-receipt.json default-receipt.json
 ```
 
-Require exit zero and `accepted: true`. Schema-7 and older receipts lack the fork/reset witness; regenerate both profiles for this check. Keep both original JSON files: the pair
+Require exit zero and `accepted: true`. Schema-8 and older receipts lack the memory-hook toggle witness; regenerate both profiles for this check. Keep both original JSON files: the pair
 result identifies their exact bytes. The checker reads the receipts offline;
 it does not open their recorded paths or run any recorded command. It compares
 the compiler, source and compiled fixture hashes, and checks named executed
@@ -2352,6 +2352,22 @@ registers, flags or memory between passes. Compare all GPRs in `gpr_order`,
 RIP and RFLAGS and require every mapped byte (including padding) unchanged
 after each pass. No guest outside these arithmetic fixtures is needed. This
 receipt alone is not a Unicorn observation and cannot admit timing.
+
+**Memory and data hooks, without timing.** Run
+`cargo +stable run --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --example memory_hooks`.
+The public client transforms 32 unaligned dwords in a bounded 256-instruction
+load/add/store loop. It checks all mapped bytes (including untouched padding),
+all GPRs, flags and final RIP. The same guest runs on owned and copy-on-write
+memory with observation disabled, enabled, or switched after the first store.
+The switch is a count-limited stop and a fresh start at the reported RIP, not
+mid-instruction replacement of a callback. Each of the eight JSONL rows records
+the final GPRs (RAX,RBX,RCX,RDX,RSI,RDI,RBP,RSP,R8..R15), RIP, flags and the
+32 destination words read back after execution, the split RIP (or null), and
+the actual ordered `[phase,address,width,value]` events. Values are little-endian
+dwords; a read attempt has no value. A write event is intent; the fixture also
+checks the committed destination. This is local equivalence, not a measurement
+of hook overhead or a Unicorn result.
+
 
 
 ### 1.6 Opening a dumper folder (`rdex::dump_folder::DumpFolder`; task ARCH-AUDIT-2a2, 2026-10-19, facts version 24, published)

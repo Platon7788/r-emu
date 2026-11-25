@@ -8,6 +8,8 @@ import re
 import subprocess
 import sys
 
+from hook_rows import checked_memory_hooks
+
 COMPILED = "compiled_win64_consumer"
 PE = "pe_process_test"
 EXAMPLE = "compiled_win64_calls"
@@ -31,7 +33,7 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
-SCHEMA = 8
+SCHEMA = 9
 CORE_MANIFEST = "examples/remu64-downstream/Cargo.toml"
 REP_CASE = "rep_trace_separates_pause_fault_and_resume_at_the_same_rip"
 CORE_FLAGS = ["--exact", "--test-threads=1", "--color", "never", "--nocapture"]
@@ -39,7 +41,11 @@ REP_ARGS = [REP_CASE, *CORE_FLAGS]
 FORK_CASE = "forks_inherit_current_overlay_but_not_each_others_results"
 FORK_SOURCE = "remu64/tests/common/forked_calls.rs"
 FORK_ARGS = [FORK_CASE, *CORE_FLAGS]
+HOOK_SOURCE = "examples/remu64-downstream/examples/memory_hooks.rs"
 SOURCES = (
+    HOOK_SOURCE,
+    "remu64/tests/common/memory_hook_workload.rs",
+    "rdex/tests/embedding_pack/hook_rows.py",
     FORK_SOURCE,
     CORE_MANIFEST,
     "examples/remu64-downstream/Cargo.lock",
@@ -302,7 +308,8 @@ def execute(profile, report):
     # This is a separate, core-only consumer: no rdex or workspace dev dependencies.
     core_manifest = root / CORE_MANIFEST
     core_id = isolated_package(metadata(core_manifest), core_manifest.parent, root / "remu64", defaults=True)
-    core_build = cargo("--test", "rep_restart", "--test", "forked_calls", "--manifest-path", core_manifest, "--target-dir", target_dir)
+    core_build = cargo("--test", "rep_restart", "--test", "forked_calls", "--example", "memory_hooks",
+                       "--manifest-path", core_manifest, "--target-dir", target_dir)
     core_lib = artifact(core_build, "remu64", "lib")
     workspace_core = artifact(rows, "remu64", "lib")
     if (core_lib["package_id"] != workspace_core["package_id"]
@@ -328,6 +335,15 @@ def execute(profile, report):
                            library=str(pin(libs[0])), dependency=core_lib["package_id"],
                            executable=str(program), passed=checked_cases(proc.stdout, [args[0]]),
                            witness=check(proc.stderr))
+    hook = artifact(core_build, "memory_hooks", "example")
+    if (hook["package_id"] != core_id or hook["profile"]["test"]
+            or Path(hook["target"]["src_path"]).resolve() != root / HOOK_SOURCE):
+        raise ValueError("wrong standalone memory hook example")
+    program = pin(hook["executable"])
+    proc = command([runner, "host-lock", "--", program])
+    report["core_memory_hooks"] = dict(executable=str(program), source=str(pin(root / HOOK_SOURCE)),
+                                       library=str(pin(libs[0])), package_id=core_id,
+                                       events=checked_memory_hooks(proc.stdout))
     for path in list(pins):
         pin(path)
     if command(["git", "rev-parse", "HEAD"]).stdout.strip() != head:

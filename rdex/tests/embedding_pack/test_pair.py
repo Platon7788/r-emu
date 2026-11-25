@@ -1,6 +1,7 @@
 """Exercise the pair checker against real embedding pack receipts and corrupt copies."""
 import argparse
 import copy
+import json
 from pathlib import Path
 
 from pair import load, verify
@@ -82,6 +83,26 @@ def exercise(minimal, default):
     reject("wrong fork source", lambda j: j["core_fork_reset"].update(source=j["core_rep_trace"]["source"]))
     reject("wrong fork library", lambda j: j["core_fork_reset"].update(library=j["downstream"]["rdex"]))
     reject("reused REP executable", lambda j: j["core_fork_reset"].update(executable=j["core_rep_trace"]["executable"]))
+    def hook_step(j):
+        return next(s for s in j["steps"] if j["core_memory_hooks"]["executable"] in s["command"])
+
+    def damage_hook_row(j, index, damage):
+        step = hook_step(j)
+        rows = step["stdout"].splitlines()
+        row = json.loads(rows[index])
+        damage(row)
+        rows[index] = json.dumps(row)
+        step["stdout"] = "\n".join(rows)
+
+    reject("no observer toggle witness", lambda j: j.pop("core_memory_hooks"))
+    reject("unexecuted hook example", lambda j: j["steps"].remove(hook_step(j)))
+    reject("missing example build", lambda j: next(s["command"] for s in j["steps"]
+           if "memory_hooks" in s["command"]).remove("memory_hooks"))
+    reject("read/write order swapped", lambda j: damage_hook_row(j, 2, lambda r: r["events"].reverse()))
+    reject("write value corrupted", lambda j: damage_hook_row(j, 5, lambda r: r["events"][-1].__setitem__(3, 0)))
+    reject("off case changed memory", lambda j: damage_hook_row(j, 0, lambda r: r["destination"].pop()))
+    reject("missing prefix stop", lambda j: damage_hook_row(j, 4, lambda r: r.update(pause_rip=None)))
+    reject("lost first resumed callback", lambda j: damage_hook_row(j, 6, lambda r: r["events"].pop(0)))
     print(f"1 real pair accepted; {checks} invalid pairs rejected")
 
 

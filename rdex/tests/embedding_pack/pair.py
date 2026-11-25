@@ -5,7 +5,8 @@ import json
 from pathlib import Path, PureWindowsPath
 import re
 
-from run import (CASES, CONTROLLER_CASES, CORE_MANIFEST, FORK_ARGS, FORK_SOURCE, REP_ARGS, SCHEMA, SOURCES,
+from hook_rows import checked_memory_hooks
+from run import (HOOK_SOURCE, CASES, CONTROLLER_CASES, CORE_MANIFEST, FORK_ARGS, FORK_SOURCE, REP_ARGS, SCHEMA, SOURCES,
                  checked_cases, checked_downstream, checked_fork_reset, checked_rep_trace,
                  checked_returns, checked_snapshot, checked_win32)
 
@@ -140,6 +141,18 @@ def profile(j, name, commit):
                 "missing executed core case")
         require(check(step["stderr"]) == receipt["witness"], "incorrect core state evidence")
 
+    hook = j["core_memory_hooks"]
+    require([b for a, b in zip(build, build[1:]) if a == "--example"] == ["memory_hooks"],
+            "missing standalone memory hook example build")
+    require(PureWindowsPath(hook["source"]) == root / HOOK_SOURCE and
+            hook["package_id"] == core["package_id"] and hook["library"] == core["library"],
+            "wrong memory hook source or library")
+    require(PureWindowsPath(hook["executable"]) not in
+            (PureWindowsPath(core["executable"]), PureWindowsPath(fork["executable"])),
+            "missing distinct memory hook example")
+    hook_counts = checked_memory_hooks(output([hook["executable"]]))
+    require(hook_counts == hook["events"], "incorrect memory hook summary")
+
     typed = j["controller_causes"]
     out = output([typed["executable"], "--test-threads=1", "--color", "never"])
     require(checked_cases(out, CONTROLLER_CASES) == typed["passed"], "inconsistent controller cases")
@@ -152,7 +165,7 @@ def profile(j, name, commit):
         check(out)
     return {"features": features, "tests": {k: len(v) for k, v in j["passed"].items()},
             "controller_tests": len(typed["passed"]), "core_rep_trace": core["witness"],
-            "core_fork_reset": fork["witness"]}, (rustc, sources, fixtures)
+            "core_fork_reset": fork["witness"], "core_memory_hooks": hook_counts}, (rustc, sources, fixtures)
 
 
 def verify(commit, minimal, default):
