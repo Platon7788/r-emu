@@ -27,6 +27,20 @@ pub(super) fn logical_shift<const BITS: u32, const LEFT: bool>(value: u128, coun
     }
 }
 
+/// PSRAW/PSRAD, over one 128-bit half. Complementing a negative element
+/// makes a logical right shift supply the zeros that must become sign bits
+/// when complemented back. For an out-of-range count the logical result is
+/// zero, so the result is exactly the original per-element sign mask.
+pub(super) fn arithmetic_shift_right<const BITS: u32>(value: u128, count: u64) -> u128 {
+    const { assert!(matches!(BITS, 16 | 32)) };
+    let element = const { (1u128 << BITS) - 1 };
+    let starts = const { u128::MAX / ((1u128 << BITS) - 1) };
+    let signs = (value >> (BITS - 1)) & starts;
+    // Each isolated 1 expands within its own element, without overlap.
+    let negative = signs * element;
+    logical_shift::<BITS, false>(value ^ negative, count) ^ negative
+}
+
 /// Sign-extend the low `lane_bits` bits of `raw` to `i128`, so a lane pulled
 /// out of a `u128` can be fed to `i128::wrapping_abs`/`wrapping_neg`.
 ///
@@ -2292,7 +2306,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 }
 
 #[cfg(test)]
-mod logical_shift_tests {
+mod packed_shift_tests {
     use super::logical_shift;
 
     #[test]
@@ -2316,5 +2330,31 @@ mod logical_shift_tests {
         width::<16>();
         width::<32>();
         width::<64>();
+    }
+}
+
+#[cfg(test)]
+mod arithmetic_shift_tests {
+    use super::arithmetic_shift_right;
+
+    #[test]
+    fn every_signed_word_at_every_effective_count() {
+        for base in (0..=u16::MAX).step_by(8) {
+            // Cover every word exactly once; adjacent lanes have opposite
+            // high bits rather than sharing a sign throughout the register.
+            let words: [u16; 8] =
+                std::array::from_fn(|i| (base + i as u16) ^ (if i % 2 == 1 { 0x8000 } else { 0 }));
+            let pack = |lanes: [u16; 8]| {
+                lanes
+                    .into_iter()
+                    .enumerate()
+                    .fold(0u128, |a, (i, x)| a | (u128::from(x) << (i * 16)))
+            };
+            let input = pack(words);
+            for count in (0u64..=16).chain([256, u64::MAX]) {
+                let expected = words.map(|n| ((n as i16) >> count.min(15)) as u16);
+                assert_eq!(arithmetic_shift_right::<16>(input, count), pack(expected));
+            }
+        }
     }
 }

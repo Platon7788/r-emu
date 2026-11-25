@@ -583,5 +583,5 @@ fn test_packed_shift_memory_count_out_of_range() {
     );
 }
 
-#[path = "common/packed_logical_shift.rs"]
-mod packed_logical_shift;
+#[path = "common/packed_shift.rs"]
+mod packed_shift;

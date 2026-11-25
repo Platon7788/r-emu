@@ -54,8 +54,8 @@
 
 use super::packed_conversion::packed_madd_wd;
 use super::packed_integer::{
-    logical_shift, mpsadbw_lane, packed_abs, packed_horizontal, packed_madd_ubsw, packed_minmax,
-    packed_sign, sat_add_sub,
+    arithmetic_shift_right, logical_shift, mpsadbw_lane, packed_abs, packed_horizontal,
+    packed_madd_ubsw, packed_minmax, packed_sign, sat_add_sub,
 };
 use crate::HookManager;
 use crate::cpu::Register;
@@ -250,32 +250,6 @@ fn cmpgt_lanes(a: u128, b: u128, lane_bits: u32) -> u128 {
         if av > bv {
             result |= lane_mask << shift;
         }
-        shift += lane_bits;
-    }
-    result
-}
-
-/// Packed shift right ARITHMETIC at `lane_bits`-wide lanes. Unlike the
-/// logical forms, an out-of-range count does not zero the lane — it clamps to
-/// `lane_bits - 1`, which (arithmetic shift of a sign-extended value) fills
-/// the lane with its own sign bit. Matches `execute_psraw`/`psrad`'s
-/// `shift_amount.min(lane_bits - 1)` clamp in `packed_misc.rs`.
-fn sar_lanes(a: u128, count: u64, lane_bits: u32) -> u128 {
-    let shift_amt = count.min(lane_bits as u64 - 1) as u32;
-    let lane_mask = (1u128 << lane_bits) - 1;
-    let sign_bit = 1u128 << (lane_bits - 1);
-    let bias = 1i128 << lane_bits;
-    let mut result = 0u128;
-    let mut shift = 0;
-    while shift < 128 {
-        let raw = (a >> shift) & lane_mask;
-        let signed = if raw & sign_bit != 0 {
-            raw as i128 - bias
-        } else {
-            raw as i128
-        };
-        let shifted = ((signed >> shift_amt) as u128) & lane_mask;
-        result |= shifted << shift;
         shift += lane_bits;
     }
     result
@@ -1298,10 +1272,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.execute_vex_shift(inst, "VPSRLQ", logical_shift::<64, false>)
     }
     pub(crate) fn execute_vpsraw(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_shift(inst, "VPSRAW", |a, c| sar_lanes(a, c, 16))
+        self.execute_vex_shift(inst, "VPSRAW", arithmetic_shift_right::<16>)
     }
     pub(crate) fn execute_vpsrad(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_shift(inst, "VPSRAD", |a, c| sar_lanes(a, c, 32))
+        self.execute_vex_shift(inst, "VPSRAD", arithmetic_shift_right::<32>)
     }
 
     // -- Byte shift of each 128-bit lane, by imm8 bytes ------------------------

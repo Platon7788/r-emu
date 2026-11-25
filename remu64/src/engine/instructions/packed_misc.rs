@@ -1,4 +1,4 @@
-use super::packed_integer::logical_shift;
+use super::packed_integer::{arithmetic_shift_right, logical_shift};
 use crate::HookManager;
 use crate::Register;
 use crate::engine::ExecutionContext;
@@ -913,83 +913,48 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    fn execute_packed_logical_shift<const BITS: u32, const LEFT: bool>(
+    fn execute_packed_shift(
         &mut self,
         inst: &Instruction,
         name: &str,
+        op: impl FnOnce(u128, u64) -> u128,
     ) -> Result<()> {
         let dst = self.convert_register(inst.op_register(0))?;
         let count = self.packed_shift_count(inst, name)?;
         let data = self.engine.cpu.try_read_xmm(dst)?;
-        self.engine
-            .cpu
-            .try_write_xmm_legacy(dst, logical_shift::<BITS, LEFT>(data, count))
+        self.engine.cpu.try_write_xmm_legacy(dst, op(data, count))
     }
 
     pub(crate) fn execute_psllw(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_packed_logical_shift::<16, true>(inst, "PSLLW")
+        self.execute_packed_shift(inst, "PSLLW", logical_shift::<16, true>)
     }
 
     pub(crate) fn execute_pslld(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_packed_logical_shift::<32, true>(inst, "PSLLD")
+        self.execute_packed_shift(inst, "PSLLD", logical_shift::<32, true>)
     }
 
     pub(crate) fn execute_psllq(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_packed_logical_shift::<64, true>(inst, "PSLLQ")
+        self.execute_packed_shift(inst, "PSLLQ", logical_shift::<64, true>)
     }
 
     pub(crate) fn execute_psrlw(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_packed_logical_shift::<16, false>(inst, "PSRLW")
+        self.execute_packed_shift(inst, "PSRLW", logical_shift::<16, false>)
     }
 
     pub(crate) fn execute_psrld(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_packed_logical_shift::<32, false>(inst, "PSRLD")
+        self.execute_packed_shift(inst, "PSRLD", logical_shift::<32, false>)
     }
 
     pub(crate) fn execute_psrlq(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_packed_logical_shift::<64, false>(inst, "PSRLQ")
+        self.execute_packed_shift(inst, "PSRLQ", logical_shift::<64, false>)
     }
 
     pub(crate) fn execute_psraw(&mut self, inst: &Instruction) -> Result<()> {
-        // PSRAW: Packed shift right arithmetic words
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = self.packed_shift_count(inst, "PSRAW")?;
-
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mut result = 0u128;
-
-        // Arithmetic shift preserves sign bit
-        let shift = if shift_amount > 15 { 15 } else { shift_amount };
-
-        for i in 0..8 {
-            let word = ((dst_value >> (i * 16)) & 0xFFFF) as u16 as i16;
-            let shifted = (word >> shift) as u16;
-            result |= (shifted as u128) << (i * 16);
-        }
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        self.execute_packed_shift(inst, "PSRAW", arithmetic_shift_right::<16>)
     }
 
     pub(crate) fn execute_psrad(&mut self, inst: &Instruction) -> Result<()> {
-        // PSRAD: Packed shift right arithmetic doublewords
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = self.packed_shift_count(inst, "PSRAD")?;
-
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mut result = 0u128;
-
-        // Arithmetic shift preserves sign bit
-        let shift = if shift_amount > 31 { 31 } else { shift_amount };
-
-        for i in 0..4 {
-            let dword = ((dst_value >> (i * 32)) & 0xFFFFFFFF) as u32 as i32;
-            let shifted = (dword >> shift) as u32;
-            result |= (shifted as u128) << (i * 32);
-        }
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        self.execute_packed_shift(inst, "PSRAD", arithmetic_shift_right::<32>)
     }
 
     /// The legacy byte-granular shift of the whole 128-bit register,
