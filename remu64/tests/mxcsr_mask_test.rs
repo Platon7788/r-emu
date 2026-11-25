@@ -290,3 +290,34 @@ fn guest_daz_controls_wide_min_max_selection_and_flags() {
         }
     }
 }
+
+// Observe the comparison from guest code: SETcc reads the same flags Jcc uses.
+#[test]
+fn guest_daz_controls_comisd_condition_codes() {
+    for (mode, equal, below, raised) in [(0, 0, 1, 2), (0x40, 1, 0, 0)] {
+        let mut e = engine();
+        let csr = 0x1fa0 | mode; // PE already set
+        e.memory.write_u32(AREA, csr).unwrap();
+        e.memory.write_u64(AREA + 8, 0).unwrap();
+        e.xmm_write(Register::XMM0, u128::from(0x8000_0000_0000_0001u64));
+        let code = assemble(|a| {
+            a.ldmxcsr(dword_ptr(rsi))?;
+            a.comisd(xmm0, qword_ptr(rsi + 8))?;
+            a.sete(al)?;
+            a.setb(cl)?;
+            a.setp(dl)
+        });
+        e.memory.write(CODE, &code).unwrap();
+        e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+        assert_eq!(
+            (
+                e.reg_read(Register::RAX),
+                e.reg_read(Register::RCX),
+                e.reg_read(Register::RDX),
+                e.cpu.mxcsr
+            ),
+            (equal, below, 0, csr | raised),
+            "COMISD mode={csr:#x}"
+        );
+    }
+}

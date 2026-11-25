@@ -1686,3 +1686,87 @@ fn sqrt_boundary_vex_against_hardware() {
         compare_sqrt_boundaries(&bytes, width, true);
     }
 }
+
+#[path = "../common/mxcsr_mask.rs"]
+mod mxcsr_mask;
+
+#[test]
+fn scalar_compare_daz_against_hardware() {
+    use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
+    use crate::state::{RSP_INDEX, STATE_FLAGS, X86State};
+
+    const DAZ: u32 = 1 << 6;
+    if mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
+        assert_ne!(
+            std::env::var("REMU64_REQUIRE_AVX").as_deref(),
+            Ok("1"),
+            "strict comparison requires host DAZ"
+        );
+        return;
+    }
+    let avx = crate::avx::host_has_avx();
+    let stack = vec![0; STACK_HI - STACK_LO];
+    let mut comparisons = 0;
+    for (width, vex, bytes) in [
+        (64, false, asm(|a| a.comisd(xmm0, xmm1))),
+        (64, false, asm(|a| a.ucomisd(xmm0, xmm1))),
+        (32, false, asm(|a| a.comiss(xmm0, xmm1))),
+        (32, false, asm(|a| a.ucomiss(xmm0, xmm1))),
+        (64, true, asm(|a| a.vcomisd(xmm0, xmm1))),
+        (64, true, asm(|a| a.vucomisd(xmm0, xmm1))),
+        (32, true, asm(|a| a.vcomiss(xmm0, xmm1))),
+        (32, true, asm(|a| a.vucomiss(xmm0, xmm1))),
+    ] {
+        if vex && !avx {
+            continue;
+        }
+        let mut oracle = NativeOracle::new();
+        oracle.compile(&bytes, vex).unwrap();
+        let mut input = X86State::zeroed();
+        input.gpr[RSP_INDEX] = oracle.stack_pointer();
+        input.rflags = STATE_FLAGS;
+        let normal = if width == 32 { 1u64 << 23 } else { 1 << 52 };
+        let sign = 1u64 << (width - 1);
+        let snan = (sign - normal) | 7;
+        let qnan = snan | (normal >> 1);
+        // Poison inactive lanes: a scalar comparison must neither consume nor write them.
+        let high = u128::MAX << width;
+        for (x, y) in [
+            (sign | 1, 0),
+            (1, sign),
+            (normal - 1, normal),
+            (sign | normal, sign | 1),
+            (normal - 1, sign | 1),
+            (qnan, 1),
+            (snan, sign | 1),
+            (qnan, snan),
+            (0, sign),
+            (normal, sign | normal),
+        ] {
+            for (a, b) in [(x, y), (y, x)] {
+                input.xmm[0] = high | u128::from(a);
+                input.xmm[1] = high | u128::from(b);
+                for mode in [0, DAZ] {
+                    for prior in [0, 0x21] {
+                        input.mxcsr = 0x1f80 | mode | prior;
+                        let (hw, _) = oracle.run(&input, &stack);
+                        assert!(oracle.last_fault().is_none());
+                        let (cpu, _, end) =
+                            crate::remu::run(&bytes, &input, oracle.data_base(), &stack, vex)
+                                .unwrap();
+                        assert_eq!(end, crate::remu::CODE_BASE + bytes.len() as u64);
+                        assert_eq!(
+                            (cpu.rflags & STATE_FLAGS, cpu.mxcsr, &cpu.xmm[..2]),
+                            (hw.rflags & STATE_FLAGS, hw.mxcsr, &hw.xmm[..2]),
+                            "COMIS {bytes:02x?} a={a:#x} b={b:#x} mxcsr={:#x}",
+                            input.mxcsr
+                        );
+                        comparisons += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(comparisons, if avx { 640 } else { 320 });
+    println!("COMIS/UCOMIS DAZ: {comparisons} hardware comparisons");
+}

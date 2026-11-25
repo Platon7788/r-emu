@@ -306,7 +306,9 @@ cancellation, arbitrary PE/dump handling, speed, or the full release gate.
 **Floating-point scope.** With masked exceptions, SSE/VEX floating-point
 `ROUND*`, `MIN*` and `MAX*` treat active subnormal inputs as signed zero when
 `MXCSR.DAZ` is set. For MIN/MAX this happens before comparing the two operands:
-a tie selects the second operand, including its zero sign. Pre-existing sticky
+a tie selects the second operand, including its zero sign. Scalar `COMIS*` and
+`UCOMIS*` (including VEX) also apply DAZ before setting the integer flags:
+a negative subnormal compares equal to zero without raising DE. Pre-existing sticky
 flags are retained. This is not general DAZ, flush-to-zero or unmasked exception
 support for all floating-point instructions.
 

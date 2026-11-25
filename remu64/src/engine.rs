@@ -3383,6 +3383,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         b: T,
         quiet_nan_signals: bool,
     ) {
+        // DAZ changes both the branch condition and denormal exception reporting.
+        let mxcsr = self.engine.cpu.mxcsr;
+        let (a, b) = (a.with_daz(mxcsr), b.with_daz(mxcsr));
         self.raise_mxcsr(compare_flags(a, b, quiet_nan_signals));
         self.engine
             .cpu

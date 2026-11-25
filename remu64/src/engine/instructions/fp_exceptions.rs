@@ -80,7 +80,9 @@
 //!   nothing here is measured against the unmasked behaviour and nothing here
 //!   claims it.
 //! * **`FTZ` and `DAZ`.** SSE/VEX `ROUND*` and floating-point `MIN*`/`MAX*`
-//!   apply DAZ before computing the result and flags. This does not imply
+//!   apply DAZ before computing the result and flags. Scalar `COMIS*` and
+//!   `UCOMIS*` likewise normalize both inputs before setting RFLAGS and
+//!   classifying exceptions, including their VEX forms. This does not imply
 //!   general FTZ/DAZ support for floating-point arithmetic.
 
 use std::cell::Cell;
