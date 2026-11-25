@@ -192,3 +192,37 @@ The public API comparison uses the repository's semver baseline; an additive
 method needs no baseline move. Production readiness separately requires a
 passing `cargo xtask gate` and current performance evidence on the candidate.
 Neither this quickstart nor the acceptance pack runs VectRE or measures speed.
+
+### Untimed compiler-produced Win64 integer leaf
+
+Use the trusted scalar MSVC DLL and its `fixture_sha256.fixture` from the verified
+embedding pair. The command reads the DLL as data; it never loads it as a host
+library. This contract covers exactly the eight-byte `probe_mix` body. A
+different compiler lowering is not silently accepted as the same workload.
+
+```powershell
+# PowerShell 7.4+ preserves native stdout bytes for this redirect.
+cargo +stable run --locked --offline -p rdex --example compiled_mix_replay -- $dll $fixtureSha > mix.json
+if ($LASTEXITCODE) { throw "discard incomplete reference" }
+$refSha = (Get-FileHash mix.json -Algorithm SHA256).Hash.ToLowerInvariant()
+python -B remu64/tests/peer_receipt/compiled_mix.py mix.json --reference-sha256 $refSha --fixture-sha256 $fixtureSha
+if ($LASTEXITCODE) { throw "invalid reference" }
+```
+
+On five rotate/XOR inputs, a zero-instruction stop captures the real Win64
+entry frame. Separate fresh executors run the normal call and a raw four-
+instruction replay. The file records all 16 GPRs, RIP, RFLAGS and the complete
+entry bytes and permissions of the two pages this leaf uses; both paths verify
+that neither page changed. This is a projection of the function's code and
+stack, not a clone of the process. XOR's undefined final AF is recorded but
+excluded from equality. The until address (a Win64 return sentinel) is a
+64-bit integer: do not parse the JSON with a binary64-only number type.
+
+On an approved host, pass `--collect --core-sha256 $approvedCoreSha` to the
+Python command and redirect its stdout to `mix-peer.json`. Accept only exit
+zero. The core pin comes from outside the receipt. Verify that acquisition
+offline with the same trusted reference and fixture pins using
+`--peer mix-peer.json --core-sha256 $approvedCoreSha`. The collector checks
+four instruction addresses/sizes, register state, mappings and page bytes.
+A missing peer or an unequal result is **not** a comparison win. No timing is
+performed or admitted by these checks.
