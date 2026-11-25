@@ -218,6 +218,12 @@ name = "heap_layouts"
 path = "examples/heap_layouts.rs"
 required-features = ["pdb-symbols"]
 
+# Run the bounded guest-string regression tests in the workspace suite.
+[[example]]
+name = "batch_string_processing"
+path = "examples/batch_string_processing.rs"
+test = true
+
 # Task DUMP-CORPUS fix round 1: the facts extractor of `cargo xtask
 # corpus-check` has unit tests of its own (pages read the same however a
 # writer splits its ranges), run with the suite.
