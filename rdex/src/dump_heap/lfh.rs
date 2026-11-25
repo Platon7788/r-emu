@@ -138,10 +138,10 @@ fn find_subs(
         return out;
     };
     if lfh == 0 || r.ptr_at(lfh, layout.lfh_heap) != Some(heap.base) {
-        heap.refusals.push(HeapRefusal {
-            at: Some(lfh),
-            reason: HeapRefusalReason::SubsegmentInvalid,
-        });
+        heap.refusals.push(HeapRefusal::new(
+            Some(lfh),
+            HeapRefusalReason::SubsegmentInvalid,
+        ));
         return out;
     }
     let heap_base = heap.base;
@@ -161,10 +161,10 @@ fn find_subs(
             continue;
         }
         let refuse = |refusals: &mut Vec<HeapRefusal>, at: u64| {
-            refusals.push(HeapRefusal {
-                at: Some(at),
-                reason: HeapRefusalReason::SubsegmentInvalid,
-            });
+            refusals.push(HeapRefusal::new(
+                Some(at),
+                HeapRefusalReason::SubsegmentInvalid,
+            ));
         };
         let Some(ss) = r.ptr_at(ud, layout.ud_sub_segment) else {
             refuse(&mut refusals, ud);
@@ -338,10 +338,9 @@ fn walk_sub(r: &Reader<'_>, sub: &Sub, key: u32, budget: usize) -> Result<Walked
 fn commit(heap: &mut Heap, sub: &Sub, result: Result<Walked, HeapRefusalReason>) {
     match result {
         Ok(walked) => heap.blocks.extend(walked.blocks),
-        Err(reason) => heap.refusals.push(HeapRefusal {
-            at: Some(sub.subsegment),
-            reason,
-        }),
+        Err(reason) => heap
+            .refusals
+            .push(HeapRefusal::new(Some(sub.subsegment), reason)),
     }
 }
 
@@ -379,10 +378,8 @@ pub(crate) fn walk_front_ends(
         let refuse_world = |heaps: &mut [Heap]| {
             for heap in heaps.iter_mut() {
                 if heap.width == width && heap.front_end == FrontEnd::Lfh {
-                    heap.refusals.push(HeapRefusal {
-                        at: None,
-                        reason: HeapRefusalReason::LfhKeyNotProven,
-                    });
+                    heap.refusals
+                        .push(HeapRefusal::new(None, HeapRefusalReason::LfhKeyNotProven));
                 }
             }
         };

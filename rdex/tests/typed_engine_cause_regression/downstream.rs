@@ -130,3 +130,28 @@ fn executor_distinguishes_guest_exception_after_recovery() {
 
 #[path = "trace_output.rs"]
 mod trace_output;
+
+#[test]
+fn published_unknown_layout_is_exhaustively_constructible_and_matchable() {
+    use rdex::dump_heap::HeapRefusalReason;
+    let reason = HeapRefusalReason::UnknownLayout {
+        major: 10,
+        minor: 0,
+        build: 22621,
+        ntdll_timestamp: Some(17),
+    };
+    let HeapRefusalReason::UnknownLayout {
+        major,
+        minor,
+        build,
+        ntdll_timestamp,
+    } = reason
+    else {
+        panic!("wrong diagnostic kind")
+    };
+    assert_eq!(
+        (major, minor, build, ntdll_timestamp),
+        (10, 0, 22621, Some(17))
+    );
+    assert_eq!(reason.code(), "PE0140");
+}

@@ -306,7 +306,7 @@ pub(crate) fn derive_heap_key(votes: &[u64]) -> Option<(u64, usize)> {
 }
 
 fn refuse(heap: &mut Heap, at: Option<u64>, reason: HeapRefusalReason) {
-    heap.refusals.push(HeapRefusal { at, reason });
+    heap.refusals.push(HeapRefusal::new(at, reason));
 }
 
 /// A range the walk could not read as what its descriptor says: a refusal

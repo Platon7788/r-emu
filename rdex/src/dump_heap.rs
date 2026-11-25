@@ -25,7 +25,7 @@
 //!   dump recorded (TimeDateStamp + SizeOfImage + pointer width), and only when
 //!   the heap's own redundancy holds at that table's offsets. Any other
 //!   identity is refused as [`HeapRefusalReason::UnknownLayout`], which names
-//!   the stamp and image size; version text is diagnostic only. See `dump_heap/layout.rs`.
+//!   the stamp; the enclosing refusal records the image size; version text is diagnostic only. See `dump_heap/layout.rs`.
 //!
 //! # Which heaps
 //!
@@ -70,6 +70,8 @@ pub(crate) mod layout;
 mod lfh;
 pub(crate) mod mem;
 mod nt;
+#[cfg(feature = "serde")]
+mod refusal_wire;
 mod segment;
 #[cfg(test)]
 mod segment_tests;
@@ -452,10 +454,6 @@ pub enum HeapRefusalReason {
         /// `ntdll`'s `TimeDateStamp` as the dump recorded it, when the dump
         /// lists an `ntdll` for the world.
         ntdll_timestamp: Option<u32>,
-        /// The listed ntdll's SizeOfImage. Together with TimeDateStamp it
-        /// names the refused binary identity; a version alone never selects.
-        #[cfg_attr(feature = "serde", serde(default))]
-        ntdll_size_of_image: Option<u32>,
     },
     /// More than one layout family validates on the heap.
     AmbiguousLayout,
@@ -576,6 +574,16 @@ impl HeapRefusalReason {
 
 impl fmt::Display for HeapRefusalReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_image_size(f, None)
+    }
+}
+
+impl HeapRefusalReason {
+    fn fmt_with_image_size(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        refusal: Option<&HeapRefusal>,
+    ) -> fmt::Result {
         use HeapRefusalReason as R;
         let sentence = match self {
             R::UnknownLayout {
@@ -583,10 +591,16 @@ impl fmt::Display for HeapRefusalReason {
                 minor,
                 build,
                 ntdll_timestamp,
-                ntdll_size_of_image,
             } => {
                 let recorded = (*major, *minor, *build) != (0, 0, 0);
+                let ntdll_size_of_image = refusal.and_then(HeapRefusal::ntdll_size_of_image);
                 if !recorded && ntdll_timestamp.is_none() && ntdll_size_of_image.is_none() {
+                    if refusal.is_none() {
+                        return write!(
+                            f,
+                            "no version and no ntdll timestamp in this refusal reason: no measured heap layout identity"
+                        );
+                    }
                     return write!(
                         f,
                         "the dump recorded no version and lists no ntdll for this world: no measured heap layout identity"
@@ -599,6 +613,14 @@ impl fmt::Display for HeapRefusalReason {
                 };
                 let stamp = ntdll_timestamp
                     .map_or_else(|| "not recorded".to_string(), |v| format!("{v:#010x}"));
+                // A bare published reason has no size field. It must not say
+                // that the dump omitted evidence which the full refusal carries.
+                if refusal.is_none() {
+                    return write!(
+                        f,
+                        "{version} (TimeDateStamp {stamp}) has no measured heap layout for this identity"
+                    );
+                }
                 let size = ntdll_size_of_image
                     .map_or_else(|| "not recorded".to_string(), |v| format!("{v:#x}"));
                 return write!(
@@ -678,15 +700,41 @@ impl fmt::Display for HeapRefusalReason {
 /// A refusal, with the address it is about when there is one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(from = "refusal_wire::Refusal", into = "refusal_wire::Refusal")
+)]
 #[non_exhaustive]
 pub struct HeapRefusal {
     /// The address the refusal is about (a block, a list node, a heap).
     pub at: Option<u64>,
     /// Why.
     pub reason: HeapRefusalReason,
+    ntdll_size_of_image: Option<u32>,
 }
 
 impl HeapRefusal {
+    fn new(at: Option<u64>, reason: HeapRefusalReason) -> Self {
+        Self {
+            at,
+            reason,
+            ntdll_size_of_image: None,
+        }
+    }
+
+    /// The listed ntdll image size for an unknown-layout refusal, if recorded.
+    /// Together with the timestamp and the world width it identifies the refused image.
+    ///
+    /// Code that previously looked for a fifth field on
+    /// [`HeapRefusalReason::UnknownLayout`] should read the size here. The
+    /// reason itself keeps its original four fields for exhaustive patterns.
+    /// Full serialized refusals still carry the size inside the nested reason;
+    /// an older report with no size produces `None`, not a guessed value.
+    #[must_use]
+    pub fn ntdll_size_of_image(&self) -> Option<u32> {
+        self.ntdll_size_of_image
+    }
+
     /// The reason's registry code.
     #[must_use]
     pub fn code(&self) -> &'static str {
@@ -696,10 +744,12 @@ impl HeapRefusal {
 
 impl fmt::Display for HeapRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.at {
-            Some(at) => write!(f, "{} at {at:#x}: {}", self.code(), self.reason),
-            None => write!(f, "{}: {}", self.code(), self.reason),
+        write!(f, "{}", self.code())?;
+        if let Some(at) = self.at {
+            write!(f, " at {at:#x}")?;
         }
+        write!(f, ": ")?;
+        self.reason.fmt_with_image_size(f, Some(self))
     }
 }
 

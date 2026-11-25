@@ -613,11 +613,11 @@ fn compare(label: &str, width: HeapWidth, witness: &Witness, dump: &Path, writer
                         .all(|h| h.blocks.is_empty() && h.layout.is_none())
                     && heaps.refusals.iter().any(|(w, r)| {
                         *w == HeapWidth::Bits64
+                            && r.ntdll_size_of_image().is_none()
                             && matches!(
                                 r.reason,
                                 rdex::dump_heap::HeapRefusalReason::UnknownLayout {
                                     ntdll_timestamp: None,
-                                    ntdll_size_of_image: None,
                                     ..
                                 }
                             )

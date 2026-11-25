@@ -195,22 +195,14 @@ pub(crate) fn walk_list(
     let Some(mut link) = r.ptr(head) else {
         return (
             nodes,
-            Some(HeapRefusal {
-                at: Some(head),
-                reason: HeapRefusalReason::NotCaptured,
-            }),
+            Some(HeapRefusal::new(Some(head), HeapRefusalReason::NotCaptured)),
         );
     };
     loop {
         if link == head {
             return (nodes, None);
         }
-        let refuse = |at: u64, reason| {
-            Some(HeapRefusal {
-                at: Some(at),
-                reason,
-            })
-        };
+        let refuse = |at: u64, reason| Some(HeapRefusal::new(Some(at), reason));
         if nodes.len() >= cap.1 {
             let reason = HeapRefusalReason::LimitReached {
                 limit: cap.0,
@@ -279,24 +271,24 @@ pub(crate) fn walk_backend(
             .checked_add(layout.segment_signature)
             .and_then(|at| r.u32(at));
         if signature != Some(SEGMENT_SIGNATURE) || read_ptr(layout.segment_heap) != Some(base) {
-            out.refusals.push(HeapRefusal {
-                at: Some(segment),
-                reason: if signature.is_none() {
+            out.refusals.push(HeapRefusal::new(
+                Some(segment),
+                if signature.is_none() {
                     HeapRefusalReason::NotCaptured
                 } else {
                     HeapRefusalReason::SegmentInvalid
                 },
-            });
+            ));
             continue;
         }
         let (Some(first), Some(last)) = (
             read_ptr(layout.segment_first_entry),
             read_ptr(layout.segment_last_valid_entry),
         ) else {
-            out.refusals.push(HeapRefusal {
-                at: Some(segment),
-                reason: HeapRefusalReason::NotCaptured,
-            });
+            out.refusals.push(HeapRefusal::new(
+                Some(segment),
+                HeapRefusalReason::NotCaptured,
+            ));
             continue;
         };
         let reason = if first < segment || first >= last {
@@ -309,10 +301,7 @@ pub(crate) fn walk_backend(
             None
         };
         if let Some(reason) = reason {
-            out.refusals.push(HeapRefusal {
-                at: Some(segment),
-                reason,
-            });
+            out.refusals.push(HeapRefusal::new(Some(segment), reason));
             continue;
         }
         let index = out.segments.len() as u32;
@@ -355,10 +344,10 @@ pub(crate) fn walk_backend(
                     }
                 }
                 (Some(_), Some(_)) => {}
-                _ => out.refusals.push(HeapRefusal {
-                    at: Some(descriptor),
-                    reason: HeapRefusalReason::NotCaptured,
-                }),
+                _ => out.refusals.push(HeapRefusal::new(
+                    Some(descriptor),
+                    HeapRefusalReason::NotCaptured,
+                )),
             }
         }
         ucrs.sort_unstable();
@@ -429,10 +418,7 @@ fn walk_segment(
             .get(next_ucr)
             .map_or(last, |&(start, _)| start.min(last));
         let stop = |reason: HeapRefusalReason, at: u64, out: &mut Backend| {
-            out.refusals.push(HeapRefusal {
-                at: Some(at),
-                reason,
-            });
+            out.refusals.push(HeapRefusal::new(Some(at), reason));
             out.gaps.push(HeapGap {
                 start: at,
                 end: resync,
@@ -573,10 +559,8 @@ fn walk_virtual_blocks(
             return;
         }
         if walk.budget == 0 {
-            out.refusals.push(HeapRefusal {
-                at: Some(entry_at),
-                reason: walk.blocks_reached(),
-            });
+            out.refusals
+                .push(HeapRefusal::new(Some(entry_at), walk.blocks_reached()));
             return;
         }
         let commit = entry_at
@@ -586,10 +570,10 @@ fn walk_virtual_blocks(
             .checked_add(layout.vae_busy_block + layout.entry_code)
             .and_then(|at| r.read::<8>(at));
         let (Some(commit), Some(raw)) = (commit, raw) else {
-            out.refusals.push(HeapRefusal {
-                at: Some(entry_at),
-                reason: HeapRefusalReason::NotCaptured,
-            });
+            out.refusals.push(HeapRefusal::new(
+                Some(entry_at),
+                HeapRefusalReason::NotCaptured,
+            ));
             continue;
         };
         let decoded = decode(raw, head.key);
@@ -601,24 +585,24 @@ fn walk_virtual_blocks(
             })
         });
         let Some(user_size) = user else {
-            out.refusals.push(HeapRefusal {
-                at: Some(entry_at),
-                reason: HeapRefusalReason::VirtualBlockInvalid,
-            });
+            out.refusals.push(HeapRefusal::new(
+                Some(entry_at),
+                HeapRefusalReason::VirtualBlockInvalid,
+            ));
             continue;
         };
         let Some(end) = entry_at.checked_add(commit) else {
-            out.refusals.push(HeapRefusal {
-                at: Some(entry_at),
-                reason: HeapRefusalReason::VirtualBlockInvalid,
-            });
+            out.refusals.push(HeapRefusal::new(
+                Some(entry_at),
+                HeapRefusalReason::VirtualBlockInvalid,
+            ));
             continue;
         };
         if !walk.claims.claim_range(entry_at, end) {
-            out.refusals.push(HeapRefusal {
-                at: Some(entry_at),
-                reason: HeapRefusalReason::RangeOverlap,
-            });
+            out.refusals.push(HeapRefusal::new(
+                Some(entry_at),
+                HeapRefusalReason::RangeOverlap,
+            ));
             continue;
         }
         out.blocks.push(HeapBlock {

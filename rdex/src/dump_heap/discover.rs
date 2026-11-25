@@ -399,10 +399,10 @@ pub(crate) fn walk_all(
         if worlds.is_empty() {
             refusals.push((
                 width,
-                HeapRefusal {
-                    at: tebs.first().copied(),
-                    reason: HeapRefusalReason::NoProcessEnvironment,
-                },
+                HeapRefusal::new(
+                    tebs.first().copied(),
+                    HeapRefusalReason::NoProcessEnvironment,
+                ),
             ));
         }
     }
@@ -416,7 +416,7 @@ pub(crate) fn walk_all(
     };
     let mut seen: BTreeSet<(HeapWidth, u64)> = BTreeSet::new();
     // `(width, base, discovery, refused before any read)`.
-    let mut found: Vec<(HeapWidth, u64, Discovery, Option<HeapRefusalReason>)> = Vec::new();
+    let mut found: Vec<(HeapWidth, u64, Discovery, Option<HeapRefusal>)> = Vec::new();
     // Unknown identities never authorize either structural walk or scan.
     let notes = crate::diagnostics::Diagnostics::new();
     for world in &worlds {
@@ -432,10 +432,10 @@ pub(crate) fn walk_all(
         let Some(process_heap) = r.ptr(process_heap_at).filter(|&h| h != 0) else {
             refusals.push((
                 world.width,
-                HeapRefusal {
-                    at: Some(process_heap_at),
-                    reason: HeapRefusalReason::NoProcessEnvironment,
-                },
+                HeapRefusal::new(
+                    Some(process_heap_at),
+                    HeapRefusalReason::NoProcessEnvironment,
+                ),
             ));
             continue;
         };
@@ -443,14 +443,14 @@ pub(crate) fn walk_all(
             // Not a byte of this world's heaps is read as structure: the
             // build is refused by name, once for the world and on the heap
             // its PEB names.
-            let reason = identity.unknown();
-            refusals.push((world.width, HeapRefusal { at: ntdll, reason }));
+            let refusal = identity.unknown(ntdll);
+            refusals.push((world.width, refusal));
             if seen.insert((world.width, process_heap)) {
                 found.push((
                     world.width,
                     process_heap,
                     Discovery::ProcessHeap,
-                    Some(reason),
+                    Some(refusal),
                 ));
             }
             continue;
@@ -464,7 +464,7 @@ pub(crate) fn walk_all(
                 }
             }
             Err(reason) => {
-                refusals.push((world.width, HeapRefusal { at: ntdll, reason }));
+                refusals.push((world.width, HeapRefusal::new(ntdll, reason)));
                 if seen.insert((world.width, process_heap)) {
                     found.push((world.width, process_heap, Discovery::ProcessHeap, None));
                 }
@@ -513,13 +513,13 @@ pub(crate) fn walk_all(
         for width in lost {
             refusals.push((
                 width,
-                HeapRefusal {
-                    at: None,
-                    reason: HeapRefusalReason::LimitReached {
+                HeapRefusal::new(
+                    None,
+                    HeapRefusalReason::LimitReached {
                         limit: HeapLimit::Heaps,
                         reached: limits.max_heaps() as u64,
                     },
-                },
+                ),
             ));
         }
     }
@@ -604,7 +604,7 @@ fn walk_heap(
     width: HeapWidth,
     base: u64,
     discovery: Discovery,
-    refused: Option<HeapRefusalReason>,
+    refused: Option<HeapRefusal>,
     walk: &mut Walk<'_, '_>,
 ) -> Result<Heap, Cancelled> {
     let ptr = width.pointer_bytes();
@@ -621,18 +621,14 @@ fn walk_heap(
         refusals: Vec::new(),
         crt_debug_blocks: Vec::new(),
     };
-    if let Some(reason) = refused {
-        heap.refusals.push(HeapRefusal {
-            at: Some(base),
-            reason,
-        });
+    if let Some(mut refusal) = refused {
+        refusal.at = Some(base);
+        heap.refusals.push(refusal);
         return Ok(heap);
     }
     let Some(family) = walk.families[usize::from(ptr == 8)] else {
-        heap.refusals.push(HeapRefusal {
-            at: Some(base),
-            reason: NtdllIdentity::default().unknown(),
-        });
+        heap.refusals
+            .push(NtdllIdentity::default().unknown(Some(base)));
         return Ok(heap);
     };
     match classify(bytes, ptr, base, family) {
@@ -643,10 +639,7 @@ fn walk_heap(
             if reason == HeapRefusalReason::UnencodedHeap {
                 heap.kind = HeapKind::Nt;
             }
-            heap.refusals.push(HeapRefusal {
-                at: Some(base),
-                reason,
-            });
+            heap.refusals.push(HeapRefusal::new(Some(base), reason));
         }
         Candidate::Nt(layout, head) => {
             heap.kind = HeapKind::Nt;
@@ -655,10 +648,10 @@ fn walk_heap(
                 0 => FrontEnd::None,
                 2 => FrontEnd::Lfh,
                 other => {
-                    heap.refusals.push(HeapRefusal {
-                        at: Some(base),
-                        reason: HeapRefusalReason::UnknownFrontEnd,
-                    });
+                    heap.refusals.push(HeapRefusal::new(
+                        Some(base),
+                        HeapRefusalReason::UnknownFrontEnd,
+                    ));
                     FrontEnd::Other(other)
                 }
             };

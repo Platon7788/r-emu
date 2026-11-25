@@ -952,7 +952,6 @@ pub(super) fn every_reason() -> Vec<HeapRefusalReason> {
             minor: 0,
             build: 22621,
             ntdll_timestamp: Some(0x1234_5678),
-            ntdll_size_of_image: None,
         },
         AmbiguousLayout,
         HeadInvalid,
@@ -1048,10 +1047,7 @@ fn every_refusal_reason_says_what_it_is_has_a_registered_code_and_blocks_lists_e
     };
     assert!(limit.to_string().contains("MAX_HEAP_LIST_NODES"));
     assert!(limit.to_string().contains('9'));
-    let refusal = super::HeapRefusal {
-        at: Some(0x10),
-        reason: ZeroFilled,
-    };
+    let refusal = super::HeapRefusal::new(Some(0x10), ZeroFilled);
     assert_eq!(refusal.to_string(), format!("PE0145 at 0x10: {ZeroFilled}"));
     assert_eq!(
         super::HeapGapKind::Unwalkable(HeaderChecksum).code(),
@@ -2542,14 +2538,8 @@ mod facade {
             end: 0x2000,
         });
         h.refusals = vec![
-            HeapRefusal {
-                at: Some(0x1800),
-                reason: HeapRefusalReason::ListBroken,
-            },
-            HeapRefusal {
-                at: Some(0x1100),
-                reason: HeapRefusalReason::NotCaptured,
-            },
+            HeapRefusal::new(Some(0x1800), HeapRefusalReason::ListBroken),
+            HeapRefusal::new(Some(0x1100), HeapRefusalReason::NotCaptured),
         ];
         let heaps = DumpHeaps::from_parts(vec![h], Vec::new());
         let reason = |at: u64| match heaps.place_at(at) {
@@ -2718,9 +2708,15 @@ mod facade {
                 minor: 0,
                 build: 22621,
                 ntdll_timestamp: Some(0x1234_5678),
-                ntdll_size_of_image: Some(measured_identity(width).1 as u32),
             };
             let heap = heap_of(&other, laid.base);
+            let size = Some(measured_identity(width).1 as u32);
+            assert_eq!(heap.refusals[0].ntdll_size_of_image(), size);
+            assert!(
+                heap.refusals[0]
+                    .to_string()
+                    .contains(&format!("SizeOfImage {:#x}", measured_identity(width).1))
+            );
             assert_eq!(heap.kind, HeapKind::Unknown);
             assert_eq!(heap.layout, None);
             assert!(heap.blocks.is_empty() && heap.gaps.is_empty());
@@ -2728,12 +2724,9 @@ mod facade {
                 heap.refusals.iter().map(|r| r.reason).collect::<Vec<_>>(),
                 vec![unknown]
             );
-            assert!(
-                other
-                    .refusals
-                    .iter()
-                    .any(|(w, r)| *w == width && r.reason == unknown)
-            );
+            assert!(other.refusals.iter().any(|(w, r)| *w == width
+                && r.reason == unknown
+                && r.ntdll_size_of_image() == size));
             assert_eq!(other.heaps.len(), 1, "no scan of an unknown build");
             // The writer's major and minor are not compared: dbghelp says
             // 6.2 for the same file.
@@ -2750,7 +2743,6 @@ mod facade {
                     minor: 0,
                     build: 0,
                     ntdll_timestamp: Some(0x0BAD_0BAD),
-                    ntdll_size_of_image: Some(measured_identity(width).1 as u32),
                 }
             );
         }
@@ -3021,10 +3013,10 @@ mod facade {
             end: 0x6000,
             kind: HeapGapKind::FreePages,
         });
-        h.refusals.push(HeapRefusal {
-            at: Some(0x5800),
-            reason: HeapRefusalReason::ListBroken,
-        });
+        h.refusals.push(HeapRefusal::new(
+            Some(0x5800),
+            HeapRefusalReason::ListBroken,
+        ));
         let heaps = DumpHeaps::from_parts(vec![h], Vec::new());
         assert!(matches!(heaps.place_at(0x5fff), HeapPlace::Gap(..)));
         assert_eq!(heaps.place_at(0x6000), HeapPlace::Outside);
@@ -3155,7 +3147,6 @@ mod facade {
             minor: 0,
             build,
             ntdll_timestamp,
-            ntdll_size_of_image: None,
         };
         let versioned = unknown(10, 22621, None).to_string();
         assert!(versioned.contains("10.0.22621"), "{versioned}");
@@ -3375,5 +3366,34 @@ mod identity_contract {
             reported(&out, laid.base).is_empty(),
             "x64 identity admitted x86 table"
         );
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn published_refusal_wire_preserves_size_absence_zero_and_all_other_reasons() {
+    use super::HeapRefusal;
+    for size in [None, Some(0u32), Some(0x267000)] {
+        let mut source = serde_json::json!({"at":17,"reason":{"UnknownLayout":{
+            "major":10,"minor":0,"build":22621,"ntdll_timestamp":19
+        }}});
+        if let Some(size) = size {
+            source["reason"]["UnknownLayout"]["ntdll_size_of_image"] = size.into();
+        }
+        let value: HeapRefusal = serde_json::from_value(source.clone()).unwrap();
+        assert_eq!(value.ntdll_size_of_image(), size);
+        assert_eq!(value.code(), "PE0140");
+        assert!(!value.reason.to_string().contains("SizeOfImage"));
+        source["reason"]["UnknownLayout"]["ntdll_size_of_image"] = serde_json::json!(size);
+        assert_eq!(serde_json::to_value(value).unwrap(), source);
+    }
+    for reason in every_reason() {
+        let value = HeapRefusal::new(Some(9), reason);
+        let encoded = serde_json::to_value(value).unwrap();
+        if !matches!(reason, super::HeapRefusalReason::UnknownLayout { .. }) {
+            assert_eq!(encoded["reason"], serde_json::to_value(reason).unwrap());
+        }
+        let back: HeapRefusal = serde_json::from_value(encoded).unwrap();
+        assert_eq!(back, value);
     }
 }

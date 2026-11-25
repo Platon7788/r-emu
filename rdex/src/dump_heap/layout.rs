@@ -128,13 +128,16 @@ impl NtdllIdentity {
             .map(|a| a.family)
     }
 
-    pub(crate) fn unknown(&self) -> super::HeapRefusalReason {
+    pub(crate) fn unknown(&self, at: Option<u64>) -> super::HeapRefusal {
         let [major, minor, build, _] = self.version.unwrap_or_default();
-        super::HeapRefusalReason::UnknownLayout {
-            major,
-            minor,
-            build,
-            ntdll_timestamp: self.timestamp,
+        super::HeapRefusal {
+            at,
+            reason: super::HeapRefusalReason::UnknownLayout {
+                major,
+                minor,
+                build,
+                ntdll_timestamp: self.timestamp,
+            },
             ntdll_size_of_image: self.size_of_image,
         }
     }
