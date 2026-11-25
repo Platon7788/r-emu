@@ -15,7 +15,7 @@
 //! to enforce deterministic retirement across starts, resumes and nested runs.
 //! Pass [`Budget::calls`] to [`Engine::set_call_budget`](crate::Engine::set_call_budget)
 //! to limit admissions to host services. [`Engine::set_wall_time_budget`](crate::Engine::set_wall_time_budget)
-//! bounds cumulative time in runs. Host memory is not yet enforced.
+//! bounds cumulative time in runs. Host payload admission is supported by eager [`OwnedMemory`](crate::OwnedMemory), not by every backing.
 //!
 //! # "Unlimited" is spelled `None`
 //!
@@ -42,7 +42,7 @@ use std::time::Duration;
 /// unlimited in every field.
 ///
 /// See the [module documentation](self) for what `None` means and why a budget
-/// belongs to an engine rather than to a run. Instructions, calls, and elapsed wall time have independent enforcing APIs.
+/// belongs to an engine rather than to a run. The engine limits are independent; host-byte enforcement also requires a capable backing.
 ///
 /// # `Copy`, and why that is safe to offer here
 ///
@@ -117,8 +117,12 @@ pub struct Budget {
     ///
     /// `None`: unlimited.
     ///
-    /// Forwarded to the memory backing by **H2-E**, over the host-byte limit
-    /// **H2-A** adds to [`MemoryTrait`](crate::memory::MemoryTrait).
+    /// Apply via [`Engine::set_host_byte_limit`](crate::Engine::set_host_byte_limit).
+    /// The eager owned backing counts retained buffer capacities, including
+    /// simultaneous payloads needed for a split. Metadata, allocator overhead
+    /// and external bases are excluded; this is not process memory usage.
+    /// A partial unmap may retain spare capacity to stay within the peak limit.
+    /// COW reports local overlay capacity but refuses a finite ceiling.
     pub host_bytes: Option<u64>,
 }
 

@@ -259,6 +259,19 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
     }
 }
 impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
+    /// Configure the backing's owned payload-byte ceiling while the engine is idle.
+    /// A refused change leaves the previous ceiling intact. This is not an RSS
+    /// limit; external and copy-on-write backings may report usage but refuse
+    /// enforcement. CPU snapshot/restore does not change backing policy.
+    pub fn set_host_byte_limit(&mut self, limit: Option<u64>) -> Result<()> {
+        if self.work.phase != Phase::Idle {
+            return Err(EmulatorError::InvalidArgument(
+                "cannot replace host-byte limit during execution".into(),
+            ));
+        }
+        self.memory.set_host_byte_limit(limit)
+    }
+
     /// An engine over a memory the caller already has — a
     /// [`CowMemory`](crate::CowMemory) wrapping a minidump, a socket-backed
     /// peer, anything implementing the trait.

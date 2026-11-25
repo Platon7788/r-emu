@@ -334,7 +334,8 @@ pub enum EmulatorError {
     /// An engine with an instruction budget refuses before the next
     /// instruction or REP element; a call budget refuses admission to the next
     /// service. Both report `spent == limit`. A wall deadline may overshoot
-    /// during in-flight work. The host-memory budget is not enforced. See [`budget`](crate::budget).
+    /// during in-flight work. A host-payload refusal reports actual retained
+    /// bytes before the rejected allocation, which can be below the limit. See [`budget`](crate::budget).
     ///
     /// The three fields are inline rather than boxed because they come to 24
     /// bytes, which is exactly what the `String` variants already cost — the
@@ -346,7 +347,7 @@ pub enum EmulatorError {
         /// The ceiling that was set, in `resource`'s unit.
         limit: u64,
         /// What had been spent when the run stopped, in the same unit. At or
-        /// above `limit`.
+        /// above `limit` for elapsed time; possibly below it for memory admission.
         spent: u64,
     },
 }

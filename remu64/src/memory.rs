@@ -29,6 +29,8 @@
 //! [`protect`](MemoryTrait::protect), and overrides the rest only to be faster
 //! or to answer differently on purpose.
 
+mod host_payload;
+
 use crate::DEFAULT_PAGE_SIZE;
 use crate::error::{AccessKind, EmulatorError, Result};
 use bitflags::bitflags;
@@ -712,6 +714,31 @@ fn materialize_local(
 /// returning an error, because a misaligned map is a caller bug and not a
 /// runtime condition. Reads and writes are byte-granular and unaffected.
 pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
+    /// Payload capacity retained by this backing, in bytes, or `None` when
+    /// unknown. Excludes region metadata, allocator overhead and external
+    /// base pages. Shared overlay payload is reported per retaining backing;
+    /// summing reports across forks does not measure process RSS.
+    fn host_byte_usage(&self) -> Option<u64> {
+        None
+    }
+
+    /// Enforced payload ceiling, if any. Telemetry alone is not enforcement.
+    fn host_byte_limit(&self) -> Option<u64> {
+        None
+    }
+
+    /// Set a ceiling only if the backing can enforce admission before allocating
+    /// payload. Unsupported providers must refuse a finite limit, never guess.
+    fn set_host_byte_limit(&mut self, limit: Option<u64>) -> Result<()> {
+        if limit.is_some() {
+            Err(EmulatorError::InvalidArgument(
+                "backing cannot enforce a host payload-byte limit".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Find a memory region containing the given address.
     ///
     /// **IMPORTANT: This method is for optimization purposes ONLY.**
@@ -1164,6 +1191,7 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
 /// the one that was mapped there.
 pub struct OwnedMemory<const PS: u64 = DEFAULT_PAGE_SIZE> {
     regions: BTreeMap<u64, MemoryRegion>,
+    payload: Option<host_payload::Limit>,
     /// Start address of the region the last successful `find_region`/
     /// `find_region_mut` hit, or [`NO_REGION`] before the first one. This is
     /// only ever a *key* into `regions`, never a copy of what the key held:
@@ -1197,6 +1225,7 @@ impl<const PS: u64> OwnedMemory<PS> {
     pub fn new() -> Self {
         Self {
             regions: BTreeMap::new(),
+            payload: None,
             last_hit: AtomicU64::new(NO_REGION),
         }
     }
@@ -1211,6 +1240,16 @@ impl<const PS: u64> OwnedMemory<PS> {
 }
 
 impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
+    fn host_byte_usage(&self) -> Option<u64> {
+        Some(self.retained_payload())
+    }
+    fn host_byte_limit(&self) -> Option<u64> {
+        self.payload.map(|b| b.ceiling)
+    }
+    fn set_host_byte_limit(&mut self, limit: Option<u64>) -> Result<()> {
+        self.configure_payload(limit)
+    }
+
     /// A region is held to its end; between regions nothing is mapped, up
     /// to the next region's start.
     fn stretch_at(&self, addr: u64) -> Stretch {
@@ -1327,24 +1366,41 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
             }
         }
 
-        let region = MemoryRegion::new(addr, size, perms);
-        self.regions.insert(addr, region);
+        if let Some(b) = self.payload {
+            let used = b.admit(b.used, size as u64)?;
+            let data = vec![0; size].into_boxed_slice().into_vec();
+            self.regions.insert(
+                addr,
+                MemoryRegion {
+                    address: addr,
+                    data,
+                    permissions: perms,
+                },
+            );
+            self.payload = Some(host_payload::Limit { used, ..b });
+        } else {
+            self.regions
+                .insert(addr, MemoryRegion::new(addr, size, perms));
+        }
         Ok(())
     }
 
     fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
         assert_valid_region(addr, size, PS, "unmap");
-        unmap_range(&mut self.regions, addr, region_end(addr, size, "unmap")?)
+        let end = region_end(addr, size, "unmap")?;
+        if let Some(limit) = self.payload {
+            return self.edit_with_limit(addr, end, None, limit);
+        }
+        unmap_range(&mut self.regions, addr, end)
     }
 
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         assert_valid_region(addr, size, PS, "protect");
-        protect_range(
-            &mut self.regions,
-            addr,
-            region_end(addr, size, "protect")?,
-            perms,
-        )
+        let end = region_end(addr, size, "protect")?;
+        if let Some(limit) = self.payload {
+            return self.edit_with_limit(addr, end, Some(perms), limit);
+        }
+        protect_range(&mut self.regions, addr, end, perms)
     }
 }
 
@@ -1729,6 +1785,15 @@ impl<T: MemoryTrait<PS> + Clone, const PS: u64> Clone for CowMemory<T, PS> {
 }
 
 impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
+    fn host_byte_usage(&self) -> Option<u64> {
+        Some(
+            self.overlay
+                .values()
+                .map(|r| r.data.capacity() as u64)
+                .sum(),
+        )
+    }
+
     /// An overlay region is held to its end; elsewhere the base's answer,
     /// cut at the next overlay region.
     fn stretch_at(&self, addr: u64) -> Stretch {
@@ -2179,6 +2244,16 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
 
 // Implementation for Box<dyn MemoryTrait> to enable trait object usage
 impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + 'static> {
+    fn host_byte_usage(&self) -> Option<u64> {
+        (**self).host_byte_usage()
+    }
+    fn host_byte_limit(&self) -> Option<u64> {
+        (**self).host_byte_limit()
+    }
+    fn set_host_byte_limit(&mut self, l: Option<u64>) -> Result<()> {
+        (**self).set_host_byte_limit(l)
+    }
+
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         (**self).find_region(addr)
     }
@@ -2232,6 +2307,31 @@ impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + 'static> {
     }
 }
 
+// Policy belongs to the provider, not the smart pointer. A weak reference
+// can also prevent exclusive access; failure is an ordinary configuration error.
+macro_rules! shared_payload_limit {
+    ($get_mut:path) => {
+        fn host_byte_usage(&self) -> Option<u64> {
+            (**self).host_byte_usage()
+        }
+        fn host_byte_limit(&self) -> Option<u64> {
+            (**self).host_byte_limit()
+        }
+        fn set_host_byte_limit(&mut self, limit: Option<u64>) -> Result<()> {
+            if limit.is_none() && self.host_byte_limit().is_none() {
+                return Ok(());
+            }
+            $get_mut(self)
+                .ok_or_else(|| {
+                    EmulatorError::InvalidArgument(
+                        "cannot reconfigure a shared memory backing".into(),
+                    )
+                })?
+                .set_host_byte_limit(limit)
+        }
+    };
+}
+
 // Implementation for generic Rc<M> where M: MemoryTrait
 //
 // `Rc<M>` and `Rc<dyn MemoryTrait>` are kept beside the `Arc` impls below
@@ -2240,6 +2340,7 @@ impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + 'static> {
 // `VmMemory` moved to `Arc` (2026-09-18) because VectRE's salsa core needs its
 // inputs `Send + Sync`; nothing in that crate builds an `Rc` memory any more.
 impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::rc::Rc<M> {
+    shared_payload_limit!(std::rc::Rc::get_mut);
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         (**self).find_region(addr)
     }
@@ -2316,6 +2417,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::rc::Rc<M> {
 
 // Implementation for Rc<dyn MemoryTrait> to enable trait object usage with cloning
 impl<const PS: u64> MemoryTrait<PS> for std::rc::Rc<dyn MemoryTrait<PS> + 'static> {
+    shared_payload_limit!(std::rc::Rc::get_mut);
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         (**self).find_region(addr)
     }
@@ -2409,6 +2511,7 @@ impl<const PS: u64> MemoryTrait<PS> for std::rc::Rc<dyn MemoryTrait<PS> + 'stati
 // trait object `VmMemory` is, so a reader looking for "what does the engine
 // call through when its base is a process memory" finds it by name.
 impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::sync::Arc<M> {
+    shared_payload_limit!(std::sync::Arc::get_mut);
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         (**self).find_region(addr)
     }
@@ -2491,6 +2594,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::sync::Arc<M> {
 impl<const PS: u64> MemoryTrait<PS>
     for std::sync::Arc<dyn MemoryTrait<PS> + Send + Sync + 'static>
 {
+    shared_payload_limit!(std::sync::Arc::get_mut);
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         (**self).find_region(addr)
     }
