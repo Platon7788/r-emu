@@ -499,6 +499,34 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.cpu = state.clone();
     }
 
+    /// Run a closure with the current guest registers and restore every field of
+    /// [`CpuState`] when it returns (including an `Err`) or unwinds. The closure
+    /// receives this engine, not a clone, and its return value is passed through.
+    /// Nested calls restore their own entry states.
+    ///
+    /// This is a CPU scope, **not a transaction on the engine**. Memory writes,
+    /// hooks' external effects and engine configuration are not reverted. Use
+    /// [`CowMemory::reset_to_base`](crate::CowMemory::reset_to_base) separately
+    /// if the whole memory overlay should be discarded.
+    pub fn with_saved_cpu_context<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+        struct Restore<'a, M: MemoryTrait<PS>, const PS: u64> {
+            engine: &'a mut Engine<M, PS>,
+            saved: CpuState,
+        }
+        impl<M: MemoryTrait<PS>, const PS: u64> Drop for Restore<'_, M, PS> {
+            fn drop(&mut self) {
+                std::mem::swap(&mut self.engine.cpu, &mut self.saved);
+            }
+        }
+
+        let saved = self.context_save();
+        let guard = Restore {
+            engine: self,
+            saved,
+        };
+        run(guard.engine)
+    }
+
     /// `RFLAGS`, as a [`Flags`] rather than as bits.
     ///
     /// A convenience over `engine.cpu.rflags`, which is public. [`Flags`] names

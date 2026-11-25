@@ -342,6 +342,25 @@ skips its multiply; masking the output alone does not suppress sticky flags.
 The choice between simultaneous horizontal NaN payloads is not portable.
 This is not general FTZ/DAZ or unmasked exception support.
 
+**Repeated calls on one engine.** `Engine::with_saved_cpu_context` is useful
+when a probe should return a value or an error without leaving its guest
+registers behind. For example, with an initialized `engine` and guest range:
+
+```rust
+let result = engine.with_saved_cpu_context(|e| {
+    e.emu_start(begin, end, 0, instruction_limit)?;
+    Ok::<_, remu64::EmulatorError>(e.ymm_read(remu64::Register::YMM0))
+});
+```
+
+Read the result *inside* the closure. On exit (including an early `?` or
+unwinding), the entry RIP, full vector registers, guest MXCSR and other CPU
+fields are restored. A store that completed before a later error remains in
+memory. To reuse a clean memory image, reset an appropriate CoW overlay
+separately; this discards **all** its changes, not just this call's stores.
+For a deliberately checkpointed or resumable run, keep using the explicit
+`context_save` / `context_restore` pair instead.
+
 **Native x64 caller's floating-point environment (MSVC).** Guest MXCSR is
 `engine.cpu.mxcsr`; it is not the MXCSR of the calling thread. Do not load
 a guest MXCSR into the host thread. Rust expects the default host rounding,

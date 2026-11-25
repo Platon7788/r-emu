@@ -316,3 +316,133 @@ fn test_orps() {
     let result = engine.xmm_read(Register::XMM0);
     assert_eq!(result, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFu128);
 }
+
+mod repeated_calls {
+    use super::*;
+    use remu64::{CowMemory, CpuState, EmulatorError, OwnedMemory};
+
+    type TestEngine = Engine<CowMemory<OwnedMemory>>;
+    const PC: u64 = 0x1000;
+    const OUT: u64 = 0x3000;
+    const MISSING: u64 = 0x9000;
+    const MARK: u64 = 0x55aa;
+
+    fn ready() -> TestEngine {
+        let mut base = OwnedMemory::new();
+        base.map(PC, 0x1000, Permission::READ | Permission::EXEC)
+            .unwrap();
+        base.map(OUT, 0x1000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        base.write_u64(OUT, MARK).unwrap();
+        base.write_code(
+            PC,
+            &[
+                0xc5, 0xfb, 0x5e, 0xc1, // vdivsd xmm0,xmm0,xmm1; clears high YMM
+                0xf2, 0x0f, 0x11, 0x07, // movsd [rdi],xmm0
+            ],
+        )
+        .unwrap();
+        let mut e = Engine::new_memory(EngineMode::Mode64, CowMemory::new(base));
+        e.cpu.rip = PC;
+        e.cpu.mxcsr = 0x1f84;
+        e.reg_write(Register::RDI, OUT);
+        e.ymm_write(
+            Register::YMM0,
+            [u128::from(1.0f64.to_bits()) | (0x1234u128 << 64), u128::MAX],
+        );
+        e.xmm_write(Register::XMM1, u128::from(3.0f64.to_bits()));
+        e
+    }
+
+    fn numeric(e: &mut TestEngine, up: bool, fail: bool) -> Result<u64, EmulatorError> {
+        e.cpu.mxcsr = 0x1f84 | if up { 0x4000 } else { 0 };
+        e.emu_start(PC, PC + 8, 0, 2)?;
+        let expected = 0x3fd5_5555_5555_5555 + u64::from(up);
+        assert_eq!(
+            e.ymm_read(Register::YMM0),
+            [u128::from(expected) | (0x1234u128 << 64), 0]
+        );
+        assert_eq!(e.cpu.mxcsr, if up { 0x5fa4 } else { 0x1fa4 });
+        assert_eq!(e.cpu.rip, PC + 8);
+        assert_eq!(e.memory.read_u64(OUT)?, expected);
+        if fail {
+            e.emu_start(MISSING, MISSING + 1, 0, 1)?;
+        }
+        Ok(expected)
+    }
+
+    fn restored(e: &TestEngine, before: &CpuState) {
+        let changes = remu64::trace::diff(before, &e.context_save());
+        assert!(
+            changes.is_empty(),
+            "unexpected architectural changes: {changes:?}"
+        );
+    }
+
+    #[test]
+    fn manual_restore_changes_cpu_but_keeps_completed_stores() {
+        let mut e = ready();
+        let before = e.context_save();
+        assert!(matches!(
+            numeric(&mut e, true, true),
+            Err(EmulatorError::UnmappedMemory {
+                address: MISSING,
+                ..
+            })
+        ));
+        assert_ne!(e.cpu.rip, before.rip);
+        e.context_restore(&before);
+        restored(&e, &before);
+        assert_eq!(e.memory.read_u64(OUT).unwrap(), 0x3fd5_5555_5555_5556);
+        assert_eq!(
+            numeric(&mut e, false, false).unwrap(),
+            0x3fd5_5555_5555_5555
+        );
+        e.context_restore(&before);
+        restored(&e, &before);
+        e.memory.reset_to_base();
+        assert_eq!(e.memory.read_u64(OUT).unwrap(), MARK);
+    }
+
+    #[test]
+    fn scoped_cpu_context_restores_on_success_error_and_unwind() {
+        let mut e = ready();
+        let before = e.context_save();
+        let err = e
+            .with_saved_cpu_context(|inner| numeric(inner, true, true))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            EmulatorError::UnmappedMemory {
+                address: MISSING,
+                ..
+            }
+        ));
+        restored(&e, &before);
+        assert_eq!(e.memory.read_u64(OUT).unwrap(), 0x3fd5_5555_5555_5556);
+
+        let result = e
+            .with_saved_cpu_context(|outer| {
+                outer.cpu.tsc = 0x4567;
+                let inside = outer.context_save();
+                let value = outer.with_saved_cpu_context(|inner| numeric(inner, false, false))?;
+                restored(outer, &inside);
+                Ok::<_, EmulatorError>(value)
+            })
+            .unwrap();
+        assert_eq!(result, 0x3fd5_5555_5555_5555);
+        restored(&e, &before);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            e.with_saved_cpu_context(|inner| {
+                numeric(inner, true, false).unwrap();
+                panic!("host callback aborted");
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"host callback aborted"));
+        restored(&e, &before);
+        assert_eq!(e.memory.read_u64(OUT).unwrap(), 0x3fd5_5555_5555_5556);
+        e.memory.reset_to_base();
+        assert_eq!(e.memory.read_u64(OUT).unwrap(), MARK);
+    }
+}
