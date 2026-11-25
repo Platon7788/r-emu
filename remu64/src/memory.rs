@@ -444,11 +444,26 @@ impl RegionSlot for Arc<MemoryRegion> {
     }
 }
 
-/// Keys of every region that overlaps `[addr, end)`, in address order.
+/// Regions overlapping a nonempty half-open interval, in address order.
+fn overlapping_regions<S: RegionSlot>(
+    regions: &BTreeMap<u64, S>,
+    addr: u64,
+    end: u64,
+) -> std::collections::btree_map::Range<'_, u64, S> {
+    debug_assert!(addr < end);
+    // Regions are nonempty, disjoint and keyed by their start. Only the
+    // immediate predecessor can extend into the interval from the left.
+    // Every start in [addr, end) is itself an intersection.
+    let first = regions
+        .range(..addr)
+        .next_back()
+        .filter(|(_, slot)| slot.region().end() > addr)
+        .map_or(addr, |(&start, _)| start);
+    regions.range(first..end)
+}
+
 fn overlapping_starts<S: RegionSlot>(regions: &BTreeMap<u64, S>, addr: u64, end: u64) -> Vec<u64> {
-    regions
-        .iter()
-        .filter(|(_, slot)| addr < slot.region().end() && slot.region().start() < end)
+    overlapping_regions(regions, addr, end)
         .map(|(&start, _)| start)
         .collect()
 }
@@ -1370,13 +1385,14 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
 
         let end = region_end(addr, size, "map")?;
 
-        for region in self.regions.values() {
-            if addr < region.end() && region.start() < end {
-                return Err(EmulatorError::InvalidArgument(format!(
-                    "Memory overlap at {:#x}-{:#x}",
-                    addr, end
-                )));
-            }
+        if overlapping_regions(&self.regions, addr, end)
+            .next()
+            .is_some()
+        {
+            return Err(EmulatorError::InvalidArgument(format!(
+                "Memory overlap at {:#x}-{:#x}",
+                addr, end
+            )));
         }
 
         if let Some(b) = self.payload {
@@ -2213,13 +2229,14 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
 
         let end = region_end(addr, size, "map")?;
 
-        for region in self.overlay.values() {
-            if addr < region.end() && region.start() < end {
-                return Err(EmulatorError::InvalidArgument(format!(
-                    "Memory overlap at {:#x}-{:#x}",
-                    addr, end
-                )));
-            }
+        if overlapping_regions(&self.overlay, addr, end)
+            .next()
+            .is_some()
+        {
+            return Err(EmulatorError::InvalidArgument(format!(
+                "Memory overlap at {:#x}-{:#x}",
+                addr, end
+            )));
         }
 
         // A base region can start inside a page and can be unreadable.
@@ -2775,6 +2792,9 @@ impl<const PS: u64> MemoryTrait<PS>
             .protect(addr, size, perms)
     }
 }
+
+#[cfg(test)]
+mod overlap_index_tests;
 
 #[cfg(test)]
 mod tests {
