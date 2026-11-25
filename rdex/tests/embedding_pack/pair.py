@@ -215,8 +215,8 @@ def profile(j, name, commit):
     require(opt_lib.is_absolute() and opt_lib.suffix == ".rlib" and opt_lib != PureWindowsPath(client["rdex"])
             and opt_exe.is_absolute() and opt_exe.name == "guest_cancel.exe",
             "wrong oracle library or executable")
-    build_step = unique((s for s in steps if s["command"] == probe_build), "probe build event")
-    artifacts = build_step["probe_artifacts"]
+    probe_step = unique((s for s in steps if s["command"] == probe_build), "probe build event")
+    artifacts = probe_step["probe_artifacts"]
     require(len(artifacts) == 2, "expected two probe Cargo artifact rows")
     lib, demo = artifacts
     require(lib["reason"] == demo["reason"] == "compiler-artifact"
