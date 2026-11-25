@@ -149,15 +149,12 @@ impl HeapAllocator {
 
         let mut candidate = self.base;
         for _ in 0..INSTALL_PROBE_ATTEMPTS {
-            if engine
-                .memory
-                .map(
-                    candidate,
-                    self.size as usize,
-                    Permission::READ | Permission::WRITE,
-                )
-                .is_ok()
-            {
+            if super::map_install_candidate(
+                engine,
+                candidate,
+                self.size as usize,
+                Permission::READ | Permission::WRITE,
+            )? {
                 self.base = candidate;
                 // The first granule is reserved and never handed out. The
                 // handle `GetProcessHeap` returns *is* `base`, so allocating

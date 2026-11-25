@@ -115,6 +115,11 @@ not a complete CPU reset. Use a fresh worker if `requires_discard()` is true.
 Start with captured memory as-is. A missing page is not evidence of zeros.
 Windows services and the zero-fill policy are opt-in; see the
 [detailed handoff](VECTRE-HANDOFF.md) before enabling them. Set the desired
+resource ceilings before installing Windows services if setup must be metered.
+A host-byte refusal during installation is a typed engine error, not evidence
+of an occupied address. Installation is not atomic: earlier mappings can
+remain. Do not use a partially installed environment. Raise the limit and
+retry installation on the same executor, or discard it. Configure the
 resource ceilings with `FunctionExecutor::set_budget`; defaults are not a
 worker isolation policy. Inspect typed causes rather than error text:
 

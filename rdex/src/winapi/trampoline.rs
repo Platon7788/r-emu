@@ -147,15 +147,12 @@ impl Trampolines {
 
         let mut candidate = self.base;
         for _ in 0..INSTALL_PROBE_ATTEMPTS {
-            if engine
-                .memory
-                .map(
-                    candidate,
-                    self.region_size,
-                    Permission::READ | Permission::EXEC,
-                )
-                .is_ok()
-            {
+            if super::map_install_candidate(
+                engine,
+                candidate,
+                self.region_size,
+                Permission::READ | Permission::EXEC,
+            )? {
                 engine
                     .memory
                     .write_code(candidate, &vec![TRAP_OPCODE; self.region_size])?;

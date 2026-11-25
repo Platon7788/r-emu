@@ -261,6 +261,24 @@ use crate::process_trait::{
 };
 use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, integer_argument};
 
+// The guest backing is CowMemory. For aligned, representable ranges its map
+// reports an occupied span as InvalidArgument. Only that case can improve
+// by trying another address. Keep admission and range errors intact.
+fn map_install_candidate(
+    engine: &mut GuestEngine,
+    base: u64,
+    size: usize,
+    permissions: remu64::Permission,
+) -> Result<bool> {
+    match engine.memory.map(base, size, permissions) {
+        Ok(()) => Ok(true),
+        Err(EmulatorError::InvalidArgument(_)) if base.checked_add(size as u64).is_some() => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub use clock::{EMULATED_EPOCH_FILETIME, TICKS_PER_SECOND};
 pub use environment::{
     CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, FEATURES, NUMBER_OF_PROCESSORS, SYSTEM_INFO_SIZE,
@@ -1160,10 +1178,12 @@ impl WindowsEnvironment {
         if let Some(peb) = &self.synthetic_peb {
             peb.write_process_heap(&mut engine.memory, self.state.heap.handle())
                 .map_err(|error| {
-                    EmulatorError::HookError(format!(
-                        "republishing PEB.ProcessHeap as the installed heap's handle {:#x}: {error:#}",
-                        self.state.heap.handle()
-                    ))
+                    error.downcast::<EmulatorError>().unwrap_or_else(|error| {
+                        EmulatorError::HookError(format!(
+                            "republishing PEB.ProcessHeap as the installed heap's handle {:#x}: {error:#}",
+                            self.state.heap.handle()
+                        ))
+                    })
                 })?;
         }
 
