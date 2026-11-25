@@ -328,8 +328,11 @@ no new precision flag. This also holds for the truncating forms that ignore RC.
 VEX FMA3 applies DAZ separately to both multiplicands and the addend before
 the fused calculation. A subnormal multiplicand with an infinite partner can
 therefore produce invalid operation; scalar merge lanes are not operands.
-Pre-existing sticky flags are retained. This is not general DAZ, flush-to-zero
-or unmasked exception support for all floating-point instructions.
+For SSE/VEX floating MUL/DIV, FTZ with underflow masked flushes a tiny
+result to a zero of the same sign and sets UE and PE, even when the unflushed
+subnormal was exact. An exact zero does not itself raise these flags. Each
+packed lane is handled independently. Pre-existing sticky flags are retained.
+This is not general FTZ/DAZ or unmasked exception support.
 
 **Win64 ellipsis arguments.** Use `execute_win64_variadic_function(va, named, tail, return_kind)`
 for a known variadic prototype. For example, for `score(float head, int tag, ...)`

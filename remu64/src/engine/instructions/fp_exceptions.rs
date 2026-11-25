@@ -92,7 +92,8 @@
 //!   and status calculation. Rounded and truncating conversions to signed
 //!   GPRs or packed doublewords also apply DAZ before integer conversion.
 //!   VEX FMA normalizes all three active inputs before computing the single
-//!   rounded result and its sticky flags. This is not general FTZ/DAZ support.
+//!   rounded result and its sticky flags. Scalar and packed floating MUL/DIV
+//!   implement FTZ with underflow masked; this is not general FTZ support.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
@@ -1308,6 +1309,35 @@ fn pack_mul_div<T: SseFloat>(
     pack_directed::<T>(flags, magnitude(a.fin, b.fin), negative, mode)
 }
 
+/// Apply masked FTZ to this lane only. A tiny exact subnormal raises UE|PE
+/// when flushed. An inexact tiny result can round up to the minimum normal
+/// on the subnormal grid: UE, not just the delivered exponent, catches that
+/// case. Sticky flags from other lanes or earlier instructions must not.
+#[inline]
+fn with_masked_ftz<T: SseFloat>(
+    flags: &FpFlags,
+    mxcsr: u32,
+    compute: impl FnOnce(&FpFlags) -> T,
+) -> T {
+    const MASKED_FTZ: u32 = (1 << 15) | (1 << 11); // FTZ and underflow mask
+    if mxcsr & MASKED_FTZ != MASKED_FTZ {
+        return compute(flags);
+    }
+    let lane = FpFlags::new();
+    let value = compute(&lane);
+    let raised = lane.take();
+    let bits = value.to_lane();
+    let sign = 1u128 << (T::LANE_BITS - 1);
+    let magnitude = bits & (sign - 1);
+    if raised & UE != 0 || (magnitude != 0 && magnitude < (1u128 << T::MANT_BITS)) {
+        flags.raise(raised | UE | PE);
+        T::from_lane(bits & sign)
+    } else {
+        flags.raise(raised);
+        value
+    }
+}
+
 /// One lane of a multiplication, and its exceptions.
 pub(crate) fn flagged_mul<T: SseFloat + Mul<Output = T>>(
     flags: &FpFlags,
@@ -1317,16 +1347,18 @@ pub(crate) fn flagged_mul<T: SseFloat + Mul<Output = T>>(
 ) -> T {
     let (x, y) = (x.with_daz(mxcsr), y.with_daz(mxcsr));
     let mode = RoundingMode::from_mxcsr(mxcsr);
-    if mode != RoundingMode::Nearest {
-        let a = classify(x);
-        let b = classify(y);
-        if a.is_finite() && b.is_finite() {
-            return pack_mul_div::<T>(flags, mode, a, b, exact_product);
+    with_masked_ftz(flags, mxcsr, |flags| {
+        if mode != RoundingMode::Nearest {
+            let a = classify(x);
+            let b = classify(y);
+            if a.is_finite() && b.is_finite() {
+                return pack_mul_div::<T>(flags, mode, a, b, exact_product);
+            }
         }
-    }
-    // Nonfinite operands keep x86 NaN precedence and invalid-operation rules.
-    flags.raise(binary_flags(FpOp::Mul, x, y));
-    sse_binary(x, y, |p, q| p * q)
+        // Nonfinite operands keep x86 NaN precedence and invalid-operation rules.
+        flags.raise(binary_flags(FpOp::Mul, x, y));
+        sse_binary(x, y, |p, q| p * q)
+    })
 }
 
 /// One lane of a division, and its exceptions.
@@ -1338,15 +1370,17 @@ pub(crate) fn flagged_div<T: SseFloat + Div<Output = T>>(
 ) -> T {
     let (x, y) = (x.with_daz(mxcsr), y.with_daz(mxcsr));
     let mode = RoundingMode::from_mxcsr(mxcsr);
-    if mode != RoundingMode::Nearest {
-        let a = classify(x);
-        let b = classify(y);
-        if a.is_finite() && b.is_finite() && !b.is_zero() {
-            return pack_mul_div::<T>(flags, mode, a, b, exact_quotient::<T>);
+    with_masked_ftz(flags, mxcsr, |flags| {
+        if mode != RoundingMode::Nearest {
+            let a = classify(x);
+            let b = classify(y);
+            if a.is_finite() && b.is_finite() && !b.is_zero() {
+                return pack_mul_div::<T>(flags, mode, a, b, exact_quotient::<T>);
+            }
         }
-    }
-    flags.raise(binary_flags(FpOp::Div, x, y));
-    sse_binary(x, y, |p, q| p / q)
+        flags.raise(binary_flags(FpOp::Div, x, y));
+        sse_binary(x, y, |p, q| p / q)
+    })
 }
 
 /// One lane of a square root, and its exceptions.

@@ -607,3 +607,44 @@ fn fma_daz_normalizes_multiplicands_and_addend() {
         }
     }
 }
+
+// Both pairs have normal inputs. Only the first lane underflows; the second
+// must not be flushed because of a previous lane or a pre-existing sticky UE.
+#[test]
+fn masked_ftz_flushes_tiny_results_per_lane() {
+    const NORMAL: u64 = 1 << 52;
+    const SIGN: u64 = 1 << 63;
+    let pair = |lo: u64, hi: u64| u128::from(lo) | (u128::from(hi) << 64);
+    for divide in [false, true] {
+        for ftz in [false, true] {
+            for prior in [0, 0x14] {
+                let mode = 0x1f80 | prior | if ftz { 0x8000 } else { 0 };
+                let mut e = engine();
+                e.memory.write_u32(AREA, mode).unwrap();
+                let factor: f64 = if divide { 2.0 } else { 0.5 };
+                e.memory.write_u64(AREA + 16, factor.to_bits()).unwrap();
+                e.memory.write_u64(AREA + 24, 1.0f64.to_bits()).unwrap();
+                e.ymm_write(Register::YMM0, [pair(SIGN | NORMAL, NORMAL), u128::MAX]);
+                let code = assemble(|a| {
+                    a.ldmxcsr(dword_ptr(rsi))?;
+                    if divide {
+                        a.divpd(xmm0, xmmword_ptr(rsi + 16))
+                    } else {
+                        a.mulpd(xmm0, xmmword_ptr(rsi + 16))
+                    }
+                });
+                e.memory.write(CODE, &code).unwrap();
+                e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+                let low = SIGN | if ftz { 0 } else { NORMAL / 2 };
+                assert_eq!(
+                    (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                    (
+                        [pair(low, NORMAL), u128::MAX],
+                        mode | if ftz { 0x30 } else { 0 }
+                    ),
+                    "masked FTZ={ftz} divide={divide} prior={prior:#x}"
+                );
+            }
+        }
+    }
+}

@@ -1934,30 +1934,42 @@ fn compare_mask_daz_against_hardware() {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum BinaryDazCases {
+enum BinaryFpCases {
     AddSub,
     MulDiv,
+    MulDivFtz,
 }
 
 #[test]
 fn add_sub_daz_against_hardware() {
-    binary_daz_against_hardware(BinaryDazCases::AddSub);
+    binary_fp_against_hardware(BinaryFpCases::AddSub);
 }
 
 #[test]
 fn mul_div_daz_against_hardware() {
-    binary_daz_against_hardware(BinaryDazCases::MulDiv);
+    binary_fp_against_hardware(BinaryFpCases::MulDiv);
 }
 
-fn binary_daz_against_hardware(family: BinaryDazCases) {
+#[test]
+fn mul_div_masked_ftz_against_hardware() {
+    binary_fp_against_hardware(BinaryFpCases::MulDivFtz);
+}
+
+fn binary_fp_against_hardware(family: BinaryFpCases) {
     use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
     use crate::state::{RSP_INDEX, X86State};
     const DAZ: u32 = 1 << 6;
-    if crate::mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
+    const FTZ: u32 = 1 << 15;
+    let needed = if matches!(family, BinaryFpCases::MulDivFtz) {
+        DAZ | FTZ
+    } else {
+        DAZ
+    };
+    if crate::mxcsr_mask::host_mxcsr_mask() & needed != needed {
         assert_ne!(
             std::env::var("REMU64_REQUIRE_AVX").as_deref(),
             Ok("1"),
-            "strict binary arithmetic oracle requires host DAZ"
+            "strict binary arithmetic oracle lacks required MXCSR controls"
         );
         return;
     }
@@ -1979,7 +1991,7 @@ fn binary_daz_against_hardware(family: BinaryDazCases) {
         }};
     }
     match family {
-        BinaryDazCases::AddSub => {
+        BinaryFpCases::AddSub => {
             form!(32, addss, vaddss);
             form!(64, addsd, vaddsd);
             form!(32, subss, vsubss);
@@ -1997,7 +2009,7 @@ fn binary_daz_against_hardware(family: BinaryDazCases) {
                 form!(64, addsubpd, vaddsubpd, packed);
             }
         }
-        BinaryDazCases::MulDiv => {
+        BinaryFpCases::MulDiv | BinaryFpCases::MulDivFtz => {
             form!(32, mulss, vmulss);
             form!(64, mulsd, vmulsd);
             form!(32, divss, vdivss);
@@ -2011,6 +2023,20 @@ fn binary_daz_against_hardware(family: BinaryDazCases) {
     let stack = vec![0; STACK_HI - STACK_LO];
     let mut comparisons = 0;
     let form_count = forms.len();
+    let controls: &[u32] = if matches!(family, BinaryFpCases::MulDivFtz) {
+        &[
+            0,
+            0x34,
+            DAZ,
+            DAZ | 0x34,
+            FTZ,
+            FTZ | 0x34,
+            FTZ | DAZ,
+            FTZ | DAZ | 0x34,
+        ]
+    } else {
+        &[0, 4, DAZ, DAZ | 4]
+    };
     for (bits, vex, bytes) in forms {
         let mut oracle = NativeOracle::new();
         oracle.compile(&bytes, avx).unwrap();
@@ -2034,7 +2060,7 @@ fn binary_daz_against_hardware(family: BinaryDazCases) {
             0x3ff0_0000_0000_0000
         };
         let pairs: &[(u64, u64)] = match family {
-            BinaryDazCases::AddSub => &[
+            BinaryFpCases::AddSub => &[
                 (sign | 1, 0),
                 (0, sign | 1),
                 (1, sign | 1),
@@ -2044,7 +2070,31 @@ fn binary_daz_against_hardware(family: BinaryDazCases) {
                 (qnan, 1),
                 (1, snan),
             ],
-            BinaryDazCases::MulDiv => &[
+            // Adjacent inputs around the normal/subnormal boundary probe both
+            // signs and both rounding grids. Exactly zero is not underflow.
+            BinaryFpCases::MulDivFtz => &[
+                (sign | normal, one - normal),
+                (normal, one + normal),
+                (normal, one - 1),
+                (sign | normal, one - 1),
+                (normal + 1, one - 2),
+                (sign | (normal + 1), one - 2),
+                (normal, one + 1),
+                (sign | normal, one + 1),
+                (normal + 1, one + 2),
+                (sign | (normal + 1), one + 2),
+                (normal, one),
+                (sign | normal, one),
+                (normal, normal),
+                (sign | normal, inf - 1),
+                (1, one),
+                (sign | (normal - 1), one),
+                (0, one),
+                (sign, one),
+                (normal, 0),
+                (snan, 1),
+            ],
+            BinaryFpCases::MulDiv => &[
                 (sign | 1, inf),
                 (inf, sign | 1),
                 (normal, sign | 1),
@@ -2082,8 +2132,8 @@ fn binary_daz_against_hardware(family: BinaryDazCases) {
             input.xmm[2] = pack(lo2);
             input.ymm_hi[2] = pack(hi2);
             for rc in 0..4 {
-                for control in [0, 4, DAZ, DAZ | 4] {
-                    input.mxcsr = 0x1f80 | (rc << 13) | control; // FTZ clear
+                for &control in controls {
+                    input.mxcsr = 0x1f80 | (rc << 13) | control;
                     let (hw, _) = oracle.run(&input, &stack);
                     assert!(oracle.last_fault().is_none());
                     let (cpu, _, end) =
@@ -2101,11 +2151,12 @@ fn binary_daz_against_hardware(family: BinaryDazCases) {
         }
     }
     let rows = match family {
-        BinaryDazCases::AddSub => 9,
-        BinaryDazCases::MulDiv => 17,
+        BinaryFpCases::AddSub => 9,
+        BinaryFpCases::MulDiv => 17,
+        BinaryFpCases::MulDivFtz => 21,
     };
-    assert_eq!(comparisons, form_count * rows * 16);
-    println!("{family:?} DAZ: {comparisons} hardware comparisons across {form_count} forms");
+    assert_eq!(comparisons, form_count * rows * 4 * controls.len());
+    println!("{family:?}: {comparisons} hardware comparisons across {form_count} forms");
 }
 
 #[test]
