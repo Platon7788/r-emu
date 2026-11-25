@@ -1,6 +1,4 @@
-use super::fp_exceptions::{
-    FpFlags, MinMax, flagged_add, flagged_div, flagged_mul, flagged_sqrt, flagged_sub,
-};
+use super::fp_exceptions::{AddSub, FpFlags, MinMax, flagged_div, flagged_mul, flagged_sqrt};
 use super::{RoundingMode, SseFloat, sse_reciprocal, sse_rsqrt};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
@@ -117,7 +115,7 @@ pub(super) fn map_horizontal<T: SseFloat>(dst: u128, src: u128, op: impl Fn(T, T
 /// upward. Inverting that parity is the characteristic bug and produces a
 /// result that is elementwise plausible everywhere, which is why the direction
 /// is checked against silicon rather than reasoned about here.
-pub(super) fn map_addsub<T>(flags: &FpFlags, mode: RoundingMode, dst: u128, src: u128) -> u128
+pub(super) fn map_addsub<T>(op: &AddSub, dst: u128, src: u128) -> u128
 where
     T: SseFloat + std::ops::Add<Output = T> + std::ops::Sub<Output = T>,
 {
@@ -127,9 +125,9 @@ where
         let a = T::from_lane(dst >> shift);
         let b = T::from_lane(src >> shift);
         let value = if lane % 2 == 0 {
-            flagged_sub(flags, mode, a, b)
+            op.sub(a, b)
         } else {
-            flagged_add(flags, mode, a, b)
+            op.add(a, b)
         };
         result |= value.to_lane() << shift;
     }
@@ -157,12 +155,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result = map_packed(dst_value, src_value, |a: f32, b| {
-            flagged_add(&flags, mode, a, b)
-        });
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result = map_packed(dst_value, src_value, |a: f32, b| op.add(a, b));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -187,12 +182,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result = map_packed(dst_value, src_value, |a: f32, b| {
-            flagged_sub(&flags, mode, a, b)
-        });
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result = map_packed(dst_value, src_value, |a: f32, b| op.sub(a, b));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -280,10 +272,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result_double = flagged_add(&flags, mode, dst_double, src_double);
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result_double = op.add(dst_double, src_double);
+        self.raise_mxcsr(op.flags());
 
         // Replace lower 64 bits with result, preserve upper 64 bits
         let result =
@@ -314,10 +305,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result_double = flagged_sub(&flags, mode, dst_double, src_double);
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result_double = op.sub(dst_double, src_double);
+        self.raise_mxcsr(op.flags());
 
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
@@ -414,10 +404,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result_float = flagged_add(&flags, mode, dst_float, src_float);
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result_float = op.add(dst_float, src_float);
+        self.raise_mxcsr(op.flags());
 
         // Replace lower 32 bits with result, preserve upper 96 bits
         let result =
@@ -448,10 +437,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result_float = flagged_sub(&flags, mode, dst_float, src_float);
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result_float = op.sub(dst_float, src_float);
+        self.raise_mxcsr(op.flags());
 
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
@@ -535,12 +523,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "ADDPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result = map_packed(dst_value, src_value, |a: f64, b| {
-            flagged_add(&flags, mode, a, b)
-        });
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result = map_packed(dst_value, src_value, |a: f64, b| op.add(a, b));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -550,12 +535,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "SUBPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result = map_packed(dst_value, src_value, |a: f64, b| {
-            flagged_sub(&flags, mode, a, b)
-        });
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result = map_packed(dst_value, src_value, |a: f64, b| op.sub(a, b));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -819,8 +801,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // survives a pair of them — see `sse_binary`.
     //
     // Their exceptions need no rule of their own: these are additions and
-    // subtractions, so each pair goes through the same `flagged_add` /
-    // `flagged_sub` the packed forms use and `MXCSR` collects the union.
+    // subtractions, so each pair uses the same AddSub operation as the packed
+    // forms, and MXCSR collects the union of all lane exceptions.
     // Task 102 left them out only because they pair their lanes through
     // `map_horizontal` and `map_addsub` rather than `map_packed`, so the change
     // that wired the four packed forms did not reach here.
@@ -831,12 +813,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "HADDPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result = map_horizontal(dst_value, src_value, |even: f32, odd| {
-            flagged_add(&flags, mode, even, odd)
-        });
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result = map_horizontal(dst_value, src_value, |even: f32, odd| op.add(even, odd));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -846,12 +825,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "HADDPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result = map_horizontal(dst_value, src_value, |even: f64, odd| {
-            flagged_add(&flags, mode, even, odd)
-        });
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result = map_horizontal(dst_value, src_value, |even: f64, odd| op.add(even, odd));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -861,12 +837,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "HSUBPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result = map_horizontal(dst_value, src_value, |even: f32, odd| {
-            flagged_sub(&flags, mode, even, odd)
-        });
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result = map_horizontal(dst_value, src_value, |even: f32, odd| op.sub(even, odd));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -876,12 +849,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "HSUBPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result = map_horizontal(dst_value, src_value, |even: f64, odd| {
-            flagged_sub(&flags, mode, even, odd)
-        });
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result = map_horizontal(dst_value, src_value, |even: f64, odd| op.sub(even, odd));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -891,10 +861,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "ADDSUBPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result = map_addsub::<f32>(&flags, mode, dst_value, src_value);
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result = map_addsub::<f32>(&op, dst_value, src_value);
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -904,10 +873,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "ADDSUBPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        let result = map_addsub::<f64>(&flags, mode, dst_value, src_value);
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        let result = map_addsub::<f64>(&op, dst_value, src_value);
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }

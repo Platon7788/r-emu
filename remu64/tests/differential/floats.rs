@@ -1877,3 +1877,118 @@ fn compare_mask_daz_against_hardware() {
     assert_eq!(comparisons, if avx { 3584 } else { 512 });
     println!("CMP DAZ: {comparisons} hardware comparisons");
 }
+
+#[test]
+fn add_sub_daz_against_hardware() {
+    use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
+    use crate::state::{RSP_INDEX, X86State};
+    const DAZ: u32 = 1 << 6;
+    if mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
+        assert_ne!(
+            std::env::var("REMU64_REQUIRE_AVX").as_deref(),
+            Ok("1"),
+            "strict add/sub oracle requires host DAZ"
+        );
+        return;
+    }
+    let avx = crate::avx::host_has_avx();
+    let sse3 = std::is_x86_feature_detected!("sse3");
+    let mut forms = Vec::new();
+    macro_rules! form {
+        ($bits:literal, $sse:ident, $vex:ident) => {{
+            forms.push(($bits, false, asm(|a| a.$sse(xmm0, xmm2))));
+            if avx {
+                forms.push(($bits, true, asm(|a| a.$vex(xmm0, xmm1, xmm2))));
+            }
+        }};
+        ($bits:literal, $sse:ident, $vex:ident, packed) => {{
+            form!($bits, $sse, $vex);
+            if avx {
+                forms.push(($bits, true, asm(|a| a.$vex(ymm0, ymm1, ymm2))));
+            }
+        }};
+    }
+    form!(32, addss, vaddss);
+    form!(64, addsd, vaddsd);
+    form!(32, subss, vsubss);
+    form!(64, subsd, vsubsd);
+    form!(32, addps, vaddps, packed);
+    form!(64, addpd, vaddpd, packed);
+    form!(32, subps, vsubps, packed);
+    form!(64, subpd, vsubpd, packed);
+    if sse3 {
+        form!(32, haddps, vhaddps, packed);
+        form!(64, haddpd, vhaddpd, packed);
+        form!(32, hsubps, vhsubps, packed);
+        form!(64, hsubpd, vhsubpd, packed);
+        form!(32, addsubps, vaddsubps, packed);
+        form!(64, addsubpd, vaddsubpd, packed);
+    }
+    let stack = vec![0; STACK_HI - STACK_LO];
+    let mut comparisons = 0;
+    let form_count = forms.len();
+    for (bits, vex, bytes) in forms {
+        let mut oracle = NativeOracle::new();
+        oracle.compile(&bytes, avx).unwrap();
+        let mut input = X86State::zeroed();
+        input.gpr[RSP_INDEX] = oracle.stack_pointer();
+        let sign = 1u64 << (bits - 1);
+        let normal = if bits == 32 { 1u64 << 23 } else { 1 << 52 };
+        let snan = (sign - normal) | 7;
+        let qnan = snan | (normal >> 1);
+        let pack = |lanes: [u64; 4]| {
+            (0..128 / bits).fold(0u128, |v, i| {
+                v | (u128::from(lanes[i as usize]) << (i * bits))
+            })
+        };
+        // Uniform vectors expose a single lane's sticky flags; the mixed row
+        // exercises adjacent-pair selection and the two independent YMM halves.
+        let pairs = [
+            (sign | 1, 0),
+            (0, sign | 1),
+            (1, sign | 1),
+            (sign | 1, sign | 1),
+            (normal + 1, normal),
+            (normal + 1, sign | normal),
+            (qnan, 1),
+            (1, snan),
+        ];
+        for (lo1, lo2, hi1, hi2) in pairs
+            .into_iter()
+            .map(|(a, b)| ([a; 4], [b; 4], [a; 4], [b; 4]))
+            .chain([(
+                [1, sign | 1, sign, 0],
+                [normal + 1, normal, 1, sign | 1],
+                [normal, sign | normal, qnan, 0],
+                [1, sign, sign | 1, snan],
+            )])
+        {
+            let src = usize::from(vex);
+            input.xmm[0] = 0x1234;
+            input.ymm_hi[0] = 0x5678;
+            input.xmm[src] = pack(lo1);
+            input.ymm_hi[src] = pack(hi1);
+            input.xmm[2] = pack(lo2);
+            input.ymm_hi[2] = pack(hi2);
+            for rc in 0..4 {
+                for control in [0, 4, DAZ, DAZ | 4] {
+                    input.mxcsr = 0x1f80 | (rc << 13) | control; // FTZ clear
+                    let (hw, _) = oracle.run(&input, &stack);
+                    assert!(oracle.last_fault().is_none());
+                    let (cpu, _, end) =
+                        crate::remu::run(&bytes, &input, oracle.data_base(), &stack, avx).unwrap();
+                    assert_eq!(end, crate::remu::CODE_BASE + bytes.len() as u64);
+                    assert_eq!(
+                        (cpu.xmm[0], avx.then_some(cpu.ymm_hi[0]), cpu.mxcsr),
+                        (hw.xmm[0], avx.then_some(hw.ymm_hi[0]), hw.mxcsr),
+                        "add/sub {bytes:02x?} lhs={lo1:x?} rhs={lo2:x?} mxcsr={:#x}",
+                        input.mxcsr
+                    );
+                    comparisons += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(comparisons, form_count * 9 * 16);
+    println!("add/sub DAZ: {comparisons} hardware comparisons across {form_count} forms");
+}

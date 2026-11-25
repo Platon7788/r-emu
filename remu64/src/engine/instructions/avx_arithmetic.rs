@@ -24,9 +24,7 @@
 //! prefix, so a second copy of the NaN rules here would only be a second place
 //! for them to be wrong.
 
-use super::fp_exceptions::{
-    FpFlags, MinMax, flagged_add, flagged_div, flagged_mul, flagged_sqrt, flagged_sub,
-};
+use super::fp_exceptions::{AddSub, FpFlags, MinMax, flagged_div, flagged_mul, flagged_sqrt};
 use super::sse_arithmetic::{map_addsub, map_horizontal, map_lanes, map_packed};
 use super::{RoundingMode, SseFloat, sse_reciprocal, sse_rsqrt};
 use crate::HookManager;
@@ -138,22 +136,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // -----------------------------------------------------------------------
 
     pub(crate) fn execute_vaddps(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
+        let op = AddSub::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VADDPS", |a, b| {
-            map_packed(a, b, |x: f32, y| flagged_add(&flags, mode, x, y))
+            map_packed(a, b, |x: f32, y| op.add(x, y))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vsubps(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
+        let op = AddSub::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VSUBPS", |a, b| {
-            map_packed(a, b, |x: f32, y| flagged_sub(&flags, mode, x, y))
+            map_packed(a, b, |x: f32, y| op.sub(x, y))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
@@ -178,22 +174,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vaddpd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
+        let op = AddSub::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VADDPD", |a, b| {
-            map_packed(a, b, |x: f64, y| flagged_add(&flags, mode, x, y))
+            map_packed(a, b, |x: f64, y| op.add(x, y))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vsubpd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
+        let op = AddSub::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VSUBPD", |a, b| {
-            map_packed(a, b, |x: f64, y| flagged_sub(&flags, mode, x, y))
+            map_packed(a, b, |x: f64, y| op.sub(x, y))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
@@ -288,18 +282,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // -----------------------------------------------------------------------
 
     pub(crate) fn execute_vaddss(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VADDSS", |a: f32, b| flagged_add(&flags, mode, a, b))?;
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        self.execute_vex_scalar_float(inst, "VADDSS", |a: f32, b| op.add(a, b))?;
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vsubss(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VSUBSS", |a: f32, b| flagged_sub(&flags, mode, a, b))?;
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        self.execute_vex_scalar_float(inst, "VSUBSS", |a: f32, b| op.sub(a, b))?;
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
@@ -320,18 +312,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vaddsd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VADDSD", |a: f64, b| flagged_add(&flags, mode, a, b))?;
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        self.execute_vex_scalar_float(inst, "VADDSD", |a: f64, b| op.add(a, b))?;
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vsubsd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VSUBSD", |a: f64, b| flagged_sub(&flags, mode, a, b))?;
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        self.execute_vex_scalar_float(inst, "VSUBSD", |a: f64, b| op.sub(a, b))?;
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
@@ -526,62 +516,52 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // -----------------------------------------------------------------------
 
     pub(crate) fn execute_vhaddps(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
+        let op = AddSub::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VHADDPS", |a, b| {
-            map_horizontal(a, b, |even: f32, odd| flagged_add(&flags, mode, even, odd))
+            map_horizontal(a, b, |even: f32, odd| op.add(even, odd))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vhaddpd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
+        let op = AddSub::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VHADDPD", |a, b| {
-            map_horizontal(a, b, |even: f64, odd| flagged_add(&flags, mode, even, odd))
+            map_horizontal(a, b, |even: f64, odd| op.add(even, odd))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vhsubps(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
+        let op = AddSub::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VHSUBPS", |a, b| {
-            map_horizontal(a, b, |even: f32, odd| flagged_sub(&flags, mode, even, odd))
+            map_horizontal(a, b, |even: f32, odd| op.sub(even, odd))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vhsubpd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
+        let op = AddSub::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VHSUBPD", |a, b| {
-            map_horizontal(a, b, |even: f64, odd| flagged_sub(&flags, mode, even, odd))
+            map_horizontal(a, b, |even: f64, odd| op.sub(even, odd))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vaddsubps(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        self.execute_vex_binop(inst, "VADDSUBPS", |a, b| {
-            map_addsub::<f32>(&flags, mode, a, b)
-        })?;
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        self.execute_vex_binop(inst, "VADDSUBPS", |a, b| map_addsub::<f32>(&op, a, b))?;
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vaddsubpd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let flags = FpFlags::new();
-        self.execute_vex_binop(inst, "VADDSUBPD", |a, b| {
-            map_addsub::<f64>(&flags, mode, a, b)
-        })?;
-        self.raise_mxcsr(flags.take());
+        let op = AddSub::new(self.engine.cpu.mxcsr);
+        self.execute_vex_binop(inst, "VADDSUBPD", |a, b| map_addsub::<f64>(&op, a, b))?;
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 

@@ -313,7 +313,10 @@ and packed `CMP*` predicates apply DAZ to each compared lane before producing
 its mask and exception flags; scalar merge lanes are not compared. SSE/VEX
 `SQRT*` applies DAZ before computing the result and flags: the square root of
 a negative subnormal is then negative zero, without a new invalid-operation
-flag. Pre-existing sticky flags are retained. This is not general DAZ, flush-to-zero or unmasked exception
+flag. Scalar, packed, horizontal and alternating floating-point ADD/SUB
+apply DAZ to both inputs, not the output: with FTZ clear, subtracting adjacent
+normal numbers can still return a subnormal result. Pre-existing sticky flags
+are retained. This is not general DAZ, flush-to-zero or unmasked exception
 support for all floating-point instructions.
 
 **Win64 ellipsis arguments.** Use `execute_win64_variadic_function(va, named, tail, return_kind)`

@@ -85,7 +85,9 @@
 //!   classifying exceptions, including their VEX forms. SSE/VEX scalar and
 //!   packed `CMP*` mask predicates apply the same rule to active lanes only.
 //!   Scalar and packed square roots likewise apply DAZ before classification
-//!   and rounding. This is not general FTZ/DAZ support for FP arithmetic.
+//!   and rounding. Floating ADD/SUB, including horizontal and alternating
+//!   forms, normalize both inputs before the sum. This is not general
+//!   FTZ/DAZ support for FP arithmetic.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
@@ -1235,36 +1237,46 @@ fn pack_directed<T: SseFloat>(flags: &FpFlags, ex: Exact, negative: bool, mode: 
     T::from_lane(magnitude | if negative { sign_bit } else { 0 })
 }
 
-/// One lane of an addition, and its exceptions.
-pub(crate) fn flagged_add<T: SseFloat + Add<Output = T>>(
-    flags: &FpFlags,
-    mode: RoundingMode,
-    x: T,
-    y: T,
-) -> T {
-    if mode != RoundingMode::Nearest
-        && let Some(v) = directed_sum(flags, x, y, mode, false)
-    {
-        return v;
-    }
-    flags.raise(binary_flags(FpOp::Add, x, y));
-    sse_binary(x, y, |p, q| p + q)
+/// Input and rounding controls, and accumulated exceptions, for one ADD/SUB
+/// instruction. Horizontal and alternating forms apply the same lane rules.
+pub(super) struct AddSub {
+    mxcsr: u32,
+    rounding: RoundingMode,
+    flags: FpFlags,
 }
 
-/// One lane of a subtraction, and its exceptions.
-pub(crate) fn flagged_sub<T: SseFloat + Sub<Output = T>>(
-    flags: &FpFlags,
-    mode: RoundingMode,
-    x: T,
-    y: T,
-) -> T {
-    if mode != RoundingMode::Nearest
-        && let Some(v) = directed_sum(flags, x, y, mode, true)
-    {
-        return v;
+impl AddSub {
+    pub(super) fn new(mxcsr: u32) -> Self {
+        Self {
+            mxcsr,
+            rounding: RoundingMode::from_mxcsr(mxcsr),
+            flags: FpFlags::new(),
+        }
     }
-    flags.raise(binary_flags(FpOp::Sub, x, y));
-    sse_binary(x, y, |p, q| p - q)
+
+    fn lane<T: SseFloat>(&self, x: T, y: T, op: FpOp, nearest: impl FnOnce(T, T) -> T) -> T {
+        // DAZ is applied to both *inputs*, not to the possibly subnormal sum.
+        let (x, y) = (x.with_daz(self.mxcsr), y.with_daz(self.mxcsr));
+        if self.rounding != RoundingMode::Nearest
+            && let Some(v) = directed_sum(&self.flags, x, y, self.rounding, matches!(op, FpOp::Sub))
+        {
+            return v;
+        }
+        self.flags.raise(binary_flags(op, x, y));
+        sse_binary(x, y, nearest)
+    }
+
+    pub(super) fn add<T: SseFloat + Add<Output = T>>(&self, x: T, y: T) -> T {
+        self.lane(x, y, FpOp::Add, |p, q| p + q)
+    }
+
+    pub(super) fn sub<T: SseFloat + Sub<Output = T>>(&self, x: T, y: T) -> T {
+        self.lane(x, y, FpOp::Sub, |p, q| p - q)
+    }
+
+    pub(super) fn flags(&self) -> u32 {
+        self.flags.take()
+    }
 }
 
 /// A finite product or quotient has XOR sign, including signed zero. The

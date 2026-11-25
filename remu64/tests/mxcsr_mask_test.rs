@@ -382,3 +382,45 @@ fn sqrt_daz_preserves_zero_sign_and_inactive_lanes() {
         }
     }
 }
+
+// Input normalization is not output flushing: two *normal* adjacent numbers
+// can still leave the minimum subnormal difference while DAZ is enabled.
+#[test]
+fn addsub_daz_only_normalizes_inputs() {
+    const SIGN: u64 = 1 << 63;
+    const NORMAL: u64 = 1 << 52;
+    let merge = u128::from(0x7ff0_0000_0000_0123u64) << 64;
+    for daz in [false, true] {
+        let mode = 0x1fa0 | if daz { 0x40 } else { 0 };
+        for (subtract, x, y, low, extra) in [
+            (
+                false,
+                SIGN,
+                SIGN | 1,
+                if daz { SIGN } else { SIGN | 1 },
+                if daz { 0 } else { 2 },
+            ),
+            (true, NORMAL + 1, NORMAL, 1, 0),
+        ] {
+            let mut e = engine();
+            e.memory.write_u32(AREA, mode).unwrap();
+            e.memory.write_u64(AREA + 8, y).unwrap();
+            e.ymm_write(Register::YMM0, [merge | u128::from(x), u128::MAX]);
+            let code = assemble(|a| {
+                a.ldmxcsr(dword_ptr(rsi))?;
+                if subtract {
+                    a.subsd(xmm0, qword_ptr(rsi + 8))
+                } else {
+                    a.addsd(xmm0, qword_ptr(rsi + 8))
+                }
+            });
+            e.memory.write(CODE, &code).unwrap();
+            e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+            assert_eq!(
+                (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                ([merge | u128::from(low), u128::MAX], mode | extra),
+                "ADDSD/SUBSD subtract={subtract} DAZ={daz}"
+            );
+        }
+    }
+}
