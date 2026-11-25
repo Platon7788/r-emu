@@ -98,8 +98,12 @@ mod tests {
             0x48, 0x89, 0x02, 0x48, 0x8b, 0x01, 0x48, 0x89, 0x42, 8, 0xc3,
         ]);
         text[0xf20..0xf20 + code.len()].copy_from_slice(&code);
-        for (out, value) in text[0xf80..].chunks_exact_mut(2).zip(units) {
-            out.copy_from_slice(&value.to_le_bytes());
+        let (slots, _) = text[0xf80..].as_chunks_mut::<2>();
+        let payload = slots
+            .get_mut(..units.len())
+            .expect("UTF-16 fixture payload exceeds its PE section");
+        for (slot, unit) in payload.iter_mut().zip(units) {
+            *slot = unit.to_le_bytes();
         }
         let mut section = Section::text(text);
         section.rva = TEXT;
@@ -109,6 +113,24 @@ mod tests {
             .section(section)
             .build();
         rdex::PeProcess::from_bytes("bounded-string.dll", &file).unwrap()
+    }
+
+    #[test]
+    fn fixture_keeps_the_last_utf16_unit_at_the_end_of_the_section() {
+        let mut units = [0x41; 64];
+        units[63] = 0x03a9;
+        let process = pe(PAYLOAD, &units);
+        let mut executor = rdex::FunctionExecutor::new(&process).unwrap();
+        assert_eq!(
+            process_single_string(&mut executor, (64, 64)).unwrap(),
+            String::from_utf16(&units).unwrap()
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "UTF-16 fixture payload exceeds its PE section")]
+    fn fixture_rejects_an_oversized_utf16_payload() {
+        let _ = pe(PAYLOAD, &[0x41; 65]);
     }
 
     #[test]
