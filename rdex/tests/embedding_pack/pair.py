@@ -6,6 +6,7 @@ from pathlib import Path, PureWindowsPath
 import re
 
 from hook_rows import checked_memory_hooks
+from run import CAPTURE_INPUTS, CAPTURE_SOURCE, checked_capture_calls
 from run import (CANCEL_SOURCE, checked_guest_cancel, BUDGET_SOURCE, checked_resource_budget, HOOK_SOURCE, CASES, CONTROLLER_CASES, CORE_MANIFEST, FORK_ARGS, FORK_SOURCE, REP_ARGS, SCHEMA, SOURCES,
                  checked_cases, checked_downstream, checked_fork_reset, checked_rep_trace,
                  checked_returns, checked_snapshot, checked_win32)
@@ -159,6 +160,35 @@ def profile(j, name, commit):
     hook_counts = checked_memory_hooks(output([hook["executable"]]))
     require(hook_counts == hook["events"], "incorrect memory hook summary")
 
+    cap = j["capture_calls"]
+    exe, folder = PureWindowsPath(cap["executable"]), PureWindowsPath(cap["directory"])
+    build_step = unique((s for s in steps if s["command"] == external), "ordinary consumer build")
+    lib, demo = build_step["capture_artifacts"]
+    require([v for k, v in zip(external, external[1:]) if k == "--example"].count("capture_calls") == 1
+            and cap["package_id"] == client["package_id"] and cap["library"] == client["rdex"]
+            and folder == PureWindowsPath(external[external.index("--target-dir")+1]) / "capture-calls-v1"
+            and folder.is_absolute() and exe.is_absolute() and exe.name == "capture_calls.exe"
+            and PureWindowsPath(cap["source"]) == root / CAPTURE_SOURCE, "wrong dump-backed client")
+    require(lib["reason"] == demo["reason"] == "compiler-artifact" and lib["target"]["name"] == "rdex"
+            and lib["target"]["kind"] == ["lib"] and lib["package_id"] == client["dependency"]
+            and sorted(lib["features"]) == features and
+            [PureWindowsPath(p) for p in lib["filenames"] if p.endswith(".rlib")] == [PureWindowsPath(cap["library"])]
+            and demo["target"]["name"] == "capture_calls" and demo["target"]["kind"] == ["example"]
+            and demo["profile"]["test"] is False and demo["package_id"] == cap["package_id"]
+            and PureWindowsPath(demo["target"]["src_path"]) == root / CAPTURE_SOURCE
+            and PureWindowsPath(demo["executable"]) == exe, "wrong dump example Cargo artifacts")
+    require(set(cap["inputs"]) == set(CAPTURE_INPUTS), "missing required capture inputs")
+    for name, (_, expected) in CAPTURE_INPUTS.items():
+        path = cap["inputs"][name]
+        require(PureWindowsPath(path) == folder / name and pin(path) == expected, "substituted dump bytes or path")
+        fixtures[name] = expected
+    commands = [[cap["executable"], flag, cap["directory"]] for flag in ("--emit", "--check")]
+    require([s["command"][3:] for s in steps[steps.index(build_step)+1:]
+             if s["command"][1:4] == ["host-lock", "--", cap["executable"]]] == commands,
+            "missing or unordered dump generation/execution")
+    dump_rows = checked_capture_calls(*(output(a) for a in commands))
+    require(json.dumps(dump_rows, sort_keys=True) == json.dumps(cap["witness"], sort_keys=True),
+            "capture summary disagrees with execution")
     budget = j["resource_budget"]
     exe = PureWindowsPath(budget["executable"])
     require([b for a, b in zip(external, external[1:]) if a == "--example"].count("resource_budget") == 1,
@@ -216,7 +246,7 @@ def profile(j, name, commit):
     return {"features": features, "tests": {k: len(v) for k, v in j["passed"].items()},
             "controller_tests": len(typed["passed"]), "core_rep_trace": core["witness"],
             "core_fork_reset": fork["witness"], "core_memory_hooks": hook_counts,
-            "resource_budget": result, "guest_cancel": cancel, "guest_cancel_features": probe["features"]}, (rustc, sources, fixtures)
+            "capture_calls": dump_rows, "resource_budget": result, "guest_cancel": cancel, "guest_cancel_features": probe["features"]}, (rustc, sources, fixtures)
 
 
 def verify(commit, minimal, default):

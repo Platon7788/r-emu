@@ -151,6 +151,23 @@ def exercise(minimal, default):
     reject("early cancellation is not mid-run", lambda j: optional_step(j).update(stdout=optional_step(j)["stdout"].replace("prefix=63","prefix=0")))
     reject("wrong guest source byte", lambda j: optional_step(j).update(stdout=optional_step(j)["stdout"].replace("source=7","source=8")))
     reject("only one architecture", lambda j: j["guest_cancel"]["witness"].pop("32"))
+    def capture_step(j, flag):
+        cap = j["capture_calls"]
+        return next(s for s in j["steps"] if s["command"][1:] ==
+                    ["host-lock", "--", cap["executable"], flag, cap["directory"]])
+
+    reject("pre-dump schema", lambda j: j.update(schema=12))
+    reject("absent dump example", lambda j: j.pop("capture_calls"))
+    reject("omitted dump check", lambda j: j["steps"].remove(capture_step(j, "--check")))
+    reject("reused PE fixture", lambda j: j["capture_calls"]["inputs"].update({"capture-32-7-full.dmp": j["fixture"]}))
+    reject("altered dump memory", lambda j: j["sha256"].update({j["capture_calls"]["inputs"]["capture-64-7-full.dmp"]: "f"*64}))
+    reject("wrong executable artifact", lambda j: next(s for s in j["steps"] if "capture_artifacts" in s)["capture_artifacts"][1].update(executable=j["downstream"]["executable"]))
+    reject("unrelated dump rlib", lambda j: j["capture_calls"].update(library=j["guest_cancel"]["library"]))
+    reject("missing fetch reported as return", lambda j: capture_step(j,"--check").update(
+        stdout=capture_step(j,"--check")["stdout"].replace("missing-fetch:0x401000","returned:0")))
+    reject("no independent capture seed", lambda j: capture_step(j,"--check").update(
+        stdout=capture_step(j,"--check")["stdout"].replace("first=54","first=42")))
+    reject("capture summary edited", lambda j: j["capture_calls"]["witness"]["capture-64-7-full.dmp"].update(source=8))
     print(f"1 real pair accepted; {checks} invalid pairs rejected")
 
 

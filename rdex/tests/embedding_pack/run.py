@@ -33,7 +33,17 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
-SCHEMA = 12
+SCHEMA = 13
+CAPTURE_SOURCE = "examples/rdex-downstream/examples/capture_calls.rs"
+# Byte length and SHA-256 of the authored Memory64List captures.
+CAPTURE_INPUTS = {
+    "capture-32-7-full.dmp": (21760, "9407c50cef47fffee6bad738332c3854a7cfbe469b1653384cf3c49a64294a20"),
+    "capture-32-19-full.dmp": (21760, "08e4051e9a4f19fd9ab9bc5d90b1432dce279800b065044b8538359df402b55c"),
+    "capture-32-7-partial.dmp": (17648, "fd81d7b56519cfa5e82982ef33f35a7adfa931b7ed2e7c271d24cb4e70099be5"),
+    "capture-64-7-full.dmp": (22276, "9e76458a5a095d92566d5df6b56c686ee0b06828a4655c6cbf98057248d7b29a"),
+    "capture-64-19-full.dmp": (22276, "463e7b732b55a5a27fbca5833671b2bbc3e575849cd4a8eca593baf4687673ac"),
+    "capture-64-7-partial.dmp": (18164, "2fbf70eeb33186ce1b20ad44e205040e9f907b028ed9680cc35f4318feb315c9"),
+}
 CANCEL_SOURCE = "examples/rdex-downstream/examples/guest_cancel.rs"
 CANCEL_IMAGES = {"32": "5318a47254b47fa3f59ad93a2c5cb541f9069d7d076a6d5fc503bcc96304cc0a", "64": "63ff037cd27e17ac42cb2c9ef0135d0dd0cf1112bf462e0447c67c97d6bb5f43"}
 BUDGET_SOURCE = "examples/rdex-downstream/examples/resource_budget.rs"
@@ -48,6 +58,8 @@ FORK_SOURCE = "remu64/tests/common/forked_calls.rs"
 FORK_ARGS = [FORK_CASE, *CORE_FLAGS]
 HOOK_SOURCE = "examples/remu64-downstream/examples/memory_hooks.rs"
 SOURCES = (
+    CAPTURE_SOURCE,
+    "rdex/tests/synth_dump/mod.rs",
     CANCEL_SOURCE,
     BUDGET_SOURCE,
     HOOK_SOURCE,
@@ -89,6 +101,25 @@ CONTROLLER_CASES = (
     "downstream::trace_output::executor_routes_and_restores_trace_without_changing_mode_or_counter",
     "downstream::trace_output::executor_reports_trace_write_error_and_reuses_a_working_sink",
 )
+
+
+def checked_capture_calls(emitted, observed):
+    if emitted.splitlines() != [f"fixture {name} bytes={size}" for name, (size, _) in CAPTURE_INPUTS.items()]:
+        raise ValueError("missing or incorrect authored dump fixture listing")
+    lines, result = [], {}
+    for bits in (32, 64):
+        for seed, complete in ((7, True), (19, True), (7, False)):
+            tail = "returned:0" if complete else "missing-fetch:0x401000"
+            retired = 2 if complete else 1
+            name = f"capture-{bits}-{seed}-{'full' if complete else 'partial'}.dmp"
+            first = 35 + seed
+            lines.append(f"capture bits={bits} seed={seed} first={first} overlay={seed+1} second={first+1} "
+                         f"nx=0x500000/0 tail={tail} retired={retired} reuse={first+2} fresh={first} source={seed}")
+            result[name] = dict(first=first, overlay=seed+1, second=first+1, nx_retired=0, tail=tail,
+                                retired=retired, reuse=first+2, fresh=first, source=seed)
+    if observed.splitlines() != lines:
+        raise ValueError("missing or incorrect dump-backed guest result")
+    return result
 
 
 def checked_guest_cancel(stdout):
@@ -308,8 +339,10 @@ def execute(profile, report):
     checked_returns(proc.stdout)
     opts = ["--features", "rdex-defaults"] if profile == "default" else []
     external = cargo("--bin", CONSUMER, "--example", "snapshot_origins", "--example", "win32_calls",
-                     "--example", "resource_budget", "--test", "controller_causes", "--manifest-path", manifest, "--target-dir", target_dir, *opts)
+                     "--example", "resource_budget", "--example", "capture_calls", "--test", "controller_causes", "--manifest-path", manifest, "--target-dir", target_dir, *opts)
+    captured = artifact(external, "capture_calls", "example")
     linked = artifact(external, "rdex", "lib")
+    report["steps"][-1]["capture_artifacts"] = [linked, captured]
     if linked["package_id"] != lib["package_id"] or sorted(linked["features"]) != features:
         raise ValueError("different rdex package or features in the downstream build")
     def external_ids(events):
@@ -348,6 +381,22 @@ def execute(profile, report):
     proc = command([runner, "host-lock", "--", win32_program, pin(report["win32_fixture"])])
     checked_win32(proc.stdout)
     report["win32"] = dict(executable=str(win32_program), stdout=proc.stdout)
+    if (captured["package_id"] != consumer_id or captured["profile"]["test"]
+            or Path(captured["target"]["src_path"]).resolve() != root / CAPTURE_SOURCE):
+        raise ValueError("unexpected dump-backed consumer example")
+    cap = pin(captured["executable"])
+    directory = Path(target_dir) / "capture-calls-v1"
+    emitted = command([runner, "host-lock", "--", cap, "--emit", directory])
+    inputs = {}
+    for name, (length, digest) in CAPTURE_INPUTS.items():
+        path = pin(directory / name)
+        if path.stat().st_size != length or pins[str(path)] != digest:
+            raise ValueError(f"wrong authored capture: {name}")
+        inputs[name] = str(path)
+    observed = command([runner, "host-lock", "--", cap, "--check", directory])
+    report["capture_calls"] = dict(package_id=consumer_id, library=str(pin(rlibs[0])), executable=str(cap),
+                                   source=str(pin(root / CAPTURE_SOURCE)), directory=str(directory), inputs=inputs,
+                                   witness=checked_capture_calls(emitted.stdout, observed.stdout))
     budget = artifact(external, "resource_budget", "example")
     if (budget["package_id"] != consumer_id or budget["profile"]["test"]
             or Path(budget["target"]["src_path"]).resolve() != root / BUDGET_SOURCE):

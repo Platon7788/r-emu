@@ -366,7 +366,28 @@ Resetting the first child's memory restores the backing value 1 and output
 sentinel 0x55aa, not the fork point or its CPU state. The sibling and parent
 retain their values. Both execution orders must appear in `core_fork_reset`.
 
-Schema 12 additionally verifies cancellation **during** guest execution. The
+Schema 13 also executes functions from six small, repository-authored minidumps
+through the ordinary `MinidumpLoader` and `FunctionExecutor` APIs. Distinct
+32-bit and 64-bit files differ in their captured data byte (7 or 19) or lack
+the second page of a two-page routine. The first call returns 42 or 54; its
+write is visible in the executor overlay, not in the capture. The cross-page
+routine returns zero if its RET is captured. If that page is missing, its XOR
+retires, then the next fetch faults at `0x401000`, even though the region
+metadata says executable. Attempting to execute captured non-executable data
+is a different typed fault at `0x500000`, with zero retirements. Neither fault
+is a successful return. A subsequent call works; a fresh executor sees the
+pristine seed. No external dump, PE on disk, or zero-fill fallback is used.
+
+```powershell
+cargo +stable run --offline --locked --manifest-path examples/rdex-downstream/Cargo.toml --example capture_calls -- --emit target/verification/demo-captures
+cargo +stable run --offline --locked --manifest-path examples/rdex-downstream/Cargo.toml --example capture_calls -- --check target/verification/demo-captures
+```
+
+Generation refuses to overwrite differing files, and the consumer accepts only
+its known fixture bytes. The pack pins all six files before execution. This
+is a local smoke matrix, not evidence for arbitrary dump dialects or VectRE.
+
+The pack additionally verifies cancellation **during** guest execution. The
 ordinary minimal and default builds do not expose `probe_function_with`.
 The pack therefore builds a separate `guest_cancel` example with `rdex/oracle`
 added to each original feature set; it checks the resolved features and pins
