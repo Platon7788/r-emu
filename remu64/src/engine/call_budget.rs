@@ -2,10 +2,10 @@
 use super::{Engine, Phase};
 use crate::{BudgetResource, EmulatorError, error::Result, memory::MemoryTrait};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct CallBudget {
-    limit: u64,
-    spent: u64,
+    pub(super) limit: Option<u64>,
+    pub(super) spent: u64,
 }
 
 impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
@@ -19,13 +19,13 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
                 "cannot replace call budget during execution".into(),
             ));
         }
-        self.calls = limit.map(|limit| CallBudget { limit, spent: 0 });
+        self.calls = CallBudget { limit, spent: 0 };
         Ok(())
     }
 
-    /// Current `(limit, admitted calls)`, or `None` if call accounting is disabled.
+    /// Current `(limit, admitted calls)`, or `None` if there is no call ceiling.
     pub fn call_budget(&self) -> Option<(u64, u64)> {
-        self.calls.map(|b| (b.limit, b.spent))
+        self.calls.limit.map(|limit| (limit, self.calls.spent))
     }
 
     /// Admit one host service. Embedders call this **before** entering the
@@ -35,16 +35,17 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// interrupt is not in itself a host service. This does not undo the
     /// guest instruction that transferred control to the hook.
     pub fn charge_call(&mut self) -> Result<()> {
-        if let Some(b) = &mut self.calls {
-            if b.spent == b.limit {
-                return Err(EmulatorError::BudgetExhausted {
-                    resource: BudgetResource::Calls,
-                    limit: b.limit,
-                    spent: b.spent,
-                });
-            }
-            b.spent += 1;
+        let b = &mut self.calls;
+        if let Some(limit) = b.limit
+            && b.spent >= limit
+        {
+            return Err(EmulatorError::BudgetExhausted {
+                resource: BudgetResource::Calls,
+                limit,
+                spent: b.spent,
+            });
         }
+        b.spent = b.spent.saturating_add(1);
         Ok(())
     }
 }

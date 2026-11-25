@@ -34,6 +34,7 @@
 // here suppressing a lint nothing raises.
 #![expect(clippy::neg_cmp_op_on_partial_ord)]
 
+mod aggregate_budget;
 mod call_budget;
 mod decode_cache;
 mod host_refusal;
@@ -207,8 +208,8 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     stop_requested: bool,
     host_worker: Worker,
     work: InstructionBudget,
-    calls: Option<call_budget::CallBudget>,
-    wall: Option<Box<wall_time_budget::WallTimeBudget>>,
+    calls: call_budget::CallBudget,
+    wall: wall_time_budget::WallTimeBudget,
     /// Decoded instructions, keyed by address and **validated against the bytes
     /// on every hit**, so that nothing a caller or a hook does to
     /// [`memory`](Self::memory) can make it answer with a stale instruction.
@@ -255,8 +256,8 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             stop_requested: false,
             host_worker: Worker::Ready,
             work: InstructionBudget::default(),
-            calls: None,
-            wall: None,
+            calls: Default::default(),
+            wall: Default::default(),
             decode_cache: DecodeCache::new(),
             code_segments: Vec::new(),
         }
@@ -302,8 +303,8 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             stop_requested: false,
             host_worker: Worker::Ready,
             work: InstructionBudget::default(),
-            calls: None,
-            wall: None,
+            calls: Default::default(),
+            wall: Default::default(),
             decode_cache: DecodeCache::new(),
             code_segments: Vec::new(),
         }
@@ -774,7 +775,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// and fresh bounds. A normal stop returns `Ok(())`, an execution error
     /// returns `Err`.
     pub fn emu_resume_with_hooks<H: HookManager<M, PS>>(&mut self, hooks: &mut H) -> Result<()> {
-        if self.work.enabled() || self.wall.is_some() {
+        if self.work.enabled() || self.wall.limit.is_some() {
             return self.emu_start_with_hooks(self.cpu.rip, 0, 0, 0, hooks);
         }
         let scope = RunScope::enter(self)?;
@@ -1595,9 +1596,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let rip = self.engine.cpu.rip;
 
-        if self.engine.work.enabled() || self.engine.wall.is_some() {
-            self.engine.work.phase = Phase::Boundary(rip);
-        }
+        self.engine.work.phase = Phase::Boundary(rip);
 
         // Call pre-code hook before any memory access or decoding
         let pre_action = self.hooks.on_pre_code(self.engine, rip)?;
@@ -1697,9 +1696,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         match hook_action {
             HookAction::Continue => {
-                if self.engine.work.enabled() {
-                    self.engine.work.phase = Phase::Scalar;
-                }
+                self.engine.work.phase = Phase::Scalar;
                 match self.execute_with_recovery(&inst, rip) {
                     Ok(()) => {
                         if self.engine.work.phase == Phase::Scalar {

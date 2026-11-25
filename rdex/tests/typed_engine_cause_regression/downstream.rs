@@ -59,7 +59,7 @@ fn downstream_does_not_classify_success_as_a_fault() {
 fn executor_preserves_budget_resource_after_recovery() {
     use rdex::{BudgetResource, winapi::ShimAbi};
 
-    // MOV EAX, 42; RET, an independent known-good call on the same executor.
+    // MOV EAX, 42; RET, an independent known-good call on an intact worker.
     let bytes = Fixture::x64()
         .section(Section::text(vec![0xb8, 42, 0, 0, 0, 0xc3]))
         .build();
@@ -87,6 +87,19 @@ fn executor_preserves_budget_resource_after_recovery() {
             .unwrap();
         let refusal = executor.execute_function(entry, vec![]).unwrap_err();
         executor.reset_call_stack();
+        let terminal = resource == BudgetResource::HostMemory;
+        assert_eq!(executor.requires_discard(), terminal);
+        if terminal {
+            let rejected = executor
+                .execute_function(pe.base() + u64::from(TEXT_RVA), vec![])
+                .unwrap_err();
+            assert!(matches!(
+                rejected.downcast_ref::<EmulatorError>(),
+                Some(EmulatorError::InvalidArgument(_))
+            ));
+            executor = FunctionExecutor::new(&pe).unwrap();
+            executor.enable_tracing(false);
+        }
         executor
             .execute_function(pe.base() + u64::from(TEXT_RVA), vec![])
             .unwrap();

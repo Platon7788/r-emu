@@ -252,9 +252,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if !(inst.has_rep_prefix() || inst.has_repne_prefix()) {
             return;
         }
-        if self.engine.work.enabled() {
-            self.engine.work.phase = Phase::Repeat;
-        }
+        self.engine.work.phase = Phase::Repeat;
         let width = self.string_addr_width(inst);
         if width != 4 {
             return;

@@ -16,8 +16,8 @@ pub(super) enum Phase {
 
 #[derive(Default)]
 pub(super) struct InstructionBudget {
-    limit: Option<u64>,
-    spent: u64,
+    pub(super) limit: Option<u64>,
+    pub(super) spent: u64,
     pub(super) phase: Phase,
 }
 
@@ -51,10 +51,10 @@ impl InstructionBudget {
     }
 
     pub(super) fn retire(&mut self) {
-        // Called only in a metered frame, after admission. A dirty frame
-        // cannot reenter; software transfers retire before calling out.
-        debug_assert!(self.limit.is_some_and(|limit| self.spent < limit));
-        self.spent += 1;
+        // A bounded frame has admission; an unbounded observation saturates.
+        // Software transfers retire before calling out, never twice.
+        debug_assert!(self.limit.is_none_or(|limit| self.spent < limit));
+        self.spent = self.spent.saturating_add(1);
     }
 
     pub(super) fn transfer(&mut self) {
@@ -125,18 +125,18 @@ pub(super) struct RunScope<'a, M: MemoryTrait<PS>, const PS: u64> {
 impl<'a, M: MemoryTrait<PS>, const PS: u64> RunScope<'a, M, PS> {
     pub(super) fn enter(engine: &'a mut Engine<M, PS>) -> Result<Self> {
         engine.reject_discarded()?;
-        if matches!(
-            engine.work.phase,
-            Phase::Scalar | Phase::Repeat | Phase::RepeatRefused
-        ) {
+        if engine.work.enabled()
+            && matches!(
+                engine.work.phase,
+                Phase::Scalar | Phase::Repeat | Phase::RepeatRefused
+            )
+        {
             return Err(EmulatorError::InvalidArgument(
                 "nested execution during an uncommitted metered instruction".into(),
             ));
         }
-        if engine.work.phase == Phase::Idle
-            && let Some(wall) = &mut engine.wall
-        {
-            wall.enter();
+        if engine.work.phase == Phase::Idle {
+            engine.wall.enter();
         }
         let previous = std::mem::replace(&mut engine.work.phase, Phase::Active);
         Ok(Self { engine, previous })
@@ -144,10 +144,8 @@ impl<'a, M: MemoryTrait<PS>, const PS: u64> RunScope<'a, M, PS> {
     /// Sample the end even if a count, address, or hook would otherwise
     /// return success after an overlong callback. Faults propagate unchanged.
     pub(super) fn finish<T>(self, value: T) -> Result<T> {
-        if self.previous == Phase::Idle
-            && let Some(wall) = &mut self.engine.wall
-        {
-            wall.pause();
+        if self.previous == Phase::Idle {
+            self.engine.wall.pause();
         }
         self.engine.check_wall_time()?;
         Ok(value)
@@ -155,10 +153,8 @@ impl<'a, M: MemoryTrait<PS>, const PS: u64> RunScope<'a, M, PS> {
 }
 impl<M: MemoryTrait<PS>, const PS: u64> Drop for RunScope<'_, M, PS> {
     fn drop(&mut self) {
-        if self.previous == Phase::Idle
-            && let Some(wall) = &mut self.engine.wall
-        {
-            wall.pause(); // also on early errors and panic unwind
+        if self.previous == Phase::Idle {
+            self.engine.wall.pause(); // also on early errors and panic unwind
         }
         self.engine.work.phase = self.previous;
     }

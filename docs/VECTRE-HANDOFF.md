@@ -326,9 +326,26 @@ historical release notes, the extra evidence travels with its walk, not the raw 
 For an `EmulatorError::BudgetExhausted`, match `resource` against
 `rdex::BudgetResource::{Instructions, WallTime, Calls, HostMemory}`. Its
 `limit` and `spent` are in the units of that resource. The acceptance cases
-keep each error alive across `reset_call_stack()` and a successful new call on
-the same executor. They test error forwarding, not limit enforcement or resuming
-the failed call.
+keep the original typed error alive across a new call. For an opaque
+`HostMemory` refusal, check `FunctionExecutor::requires_discard()`: a stack
+reset is not recovery. Start a fresh executor from an intact CPU/memory
+checkpoint (or reload the pristine image for a new call). Do not resume a
+terminal worker. For the three other synthetic refusals, the same executor
+can run a new call after resetting its stack.
+
+`FunctionExecutor::new` starts without ceilings. Set all four with
+`set_budget(rdex::Budget { .. })` while idle; `budget()` returns the policy
+and `budget_spent()?` reports completed work, including unbounded epochs.
+Raising or clearing the aggregate budget does not erase spent work. If a
+replacement fails, the old limits and counters remain in force. Host bytes
+are retained backing payload, not process RSS; wall time is cooperative and
+excludes gaps between outer runs. For example, the following two tests check
+enforcement independently of synthetic error forwarding:
+
+```powershell
+cargo +stable test --locked -p rdex --test nested_typed_cause_regression
+cargo +stable test --locked --manifest-path examples/remu64-downstream/Cargo.toml --test aggregate_budget
+```
 
 The pack also builds a separate Rust client with only a normal dependency on
 `remu64`. It pauses a four-byte `REP MOVSB`, hits an unmapped destination on

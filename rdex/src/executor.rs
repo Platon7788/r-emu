@@ -209,6 +209,30 @@ pub struct FunctionExecutor<'a> {
 }
 
 impl<'a> FunctionExecutor<'a> {
+    /// Atomically replace absolute engine ceilings. The executor begins with
+    /// no ceilings. Calls, nested guest runs and later invocations share the
+    /// same ledgers; a failed replacement does not replenish any resource.
+    pub fn set_budget(&mut self, budget: crate::Budget) -> Result<()> {
+        Ok(self.vm_context.engine.set_budget(budget)?)
+    }
+    /// The effective policy of this executor's actual engine and backing.
+    pub fn budget(&self) -> crate::Budget {
+        self.vm_context.engine.budget()
+    }
+    /// Remove ceilings without resetting measurements.
+    pub fn clear_budget(&mut self) -> Result<()> {
+        Ok(self.vm_context.engine.clear_budget()?)
+    }
+    /// Measured usage, including guest work before the first policy was set.
+    pub fn budget_spent(&self) -> Result<crate::BudgetSpent> {
+        Ok(self.vm_context.engine.budget_spent()?)
+    }
+    /// True if execution must continue on a fresh worker, not by repeating
+    /// an externally observable operation on this one.
+    pub fn requires_discard(&self) -> bool {
+        self.vm_context.engine.requires_discard()
+    }
+
     /// Bytes left unused between the top of the mapped stack and this
     /// executor's call site: one page.
     ///

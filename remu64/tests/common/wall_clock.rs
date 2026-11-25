@@ -49,7 +49,7 @@ fn guest(code: &[u8], limit: Duration) -> (Engine<OwnedMemory>, Arc<ManualClock>
     let mut e = Engine::new_memory(EngineMode::Mode64, base(code));
     e.set_wall_time_budget(Some(limit)).unwrap();
     let clock = ManualClock::new();
-    e.wall.as_mut().unwrap().clock = Some(clock.clone());
+    e.wall.clock = Some(clock.clone());
     (e, clock)
 }
 fn expired<T: std::fmt::Debug>(r: Result<T>, limit: u64, spent: u64) {
@@ -235,7 +235,7 @@ fn fork_made_inside_a_run_starts_paused_with_elapsed_balance() {
     let c = ManualClock::new();
     let mut e = Engine::new_memory(EngineMode::Mode64, CowMemory::new(Arc::new(base(&[0x90]))));
     e.set_wall_time_budget(Some(ms(5))).unwrap();
-    e.wall.as_mut().unwrap().clock = Some(c.clone());
+    e.wall.clock = Some(c.clone());
     let cpu = e.context_save();
     let mut hook = Fork(&c, None);
     e.emu_start_with_hooks(PC, 0, 0, 1, &mut hook).unwrap();
@@ -246,4 +246,51 @@ fn fork_made_inside_a_run_starts_paused_with_elapsed_balance() {
     assert_eq!(fork.wall_time_budget(), Some((ms(5), ms(2))));
     fork.set_wall_time_budget(None).unwrap();
     assert_eq!(e.wall_time_budget(), Some((ms(5), ms(3))));
+}
+
+#[test]
+fn unlimited_time_samples_outer_boundaries_not_rep_elements() {
+    let c = ManualClock::new();
+    let mut e = Engine::new_memory(EngineMode::Mode64, base(&[0xf3, 0xaa]));
+    e.wall.clock = Some(c.clone());
+    e.reg_write(Register::RCX, 1000);
+    e.reg_write(Register::RDI, DATA);
+    e.emu_start(PC, PC + 2, 0, 1).unwrap();
+    assert_eq!(e.budget_spent().unwrap().instructions, 1000);
+    assert_eq!(c.reads.load(Relaxed), 2);
+}
+#[test]
+fn live_unbounded_snapshot_counts_nested_time_once_and_replacement_uses_full_precision() {
+    struct Observe(Arc<ManualClock>);
+    impl HookManager<OwnedMemory> for Observe {
+        fn on_code(&mut self, e: &mut Engine<OwnedMemory>, _: u64, _: usize) -> Result<HookAction> {
+            self.0.advance(3);
+            e.emu_start_with_hooks(CHILD, CHILD + 1, 0, 1, &mut Delay(&self.0, 4))?;
+            assert_eq!(self.0.reads.load(Relaxed), 1);
+            let s = e.budget_spent()?;
+            assert_eq!(s.instructions, 1);
+            assert_eq!(s.wall_time, Duration::from_nanos(7));
+            self.0.advance(2);
+            Ok(HookAction::Continue)
+        }
+    }
+    let c = ManualClock::new();
+    let mut e = Engine::new_memory(EngineMode::Mode64, base(&[0x90]));
+    e.wall.clock = Some(c.clone());
+    e.emu_start_with_hooks(PC, PC + 1, 0, 1, &mut Observe(c.clone()))
+        .unwrap();
+    c.advance(10_000);
+    let s = e.budget_spent().unwrap();
+    assert_eq!(s.wall_time, Duration::from_nanos(9));
+    assert_eq!(s.instructions, 2);
+    assert_eq!(c.reads.load(Relaxed), 3);
+    let mut b = e.budget();
+    b.wall_time = Some(Duration::from_nanos(8));
+    b.calls = Some(3);
+    assert!(e.set_budget(b).is_err());
+    assert_eq!(e.budget(), crate::Budget::default());
+    b.wall_time = Some(Duration::from_nanos(9));
+    e.set_budget(b).unwrap();
+    expired(e.emu_start(PC, PC + 1, 0, 1), 0, 0);
+    assert_eq!(e.budget_spent().unwrap().instructions, 2);
 }

@@ -10,12 +10,11 @@
 //!
 //! # What is enforced
 //!
-//! Pass [`Budget::instructions`] to
-//! [`Engine::set_instruction_budget`](crate::Engine::set_instruction_budget)
-//! to enforce deterministic retirement across starts, resumes and nested runs.
-//! Pass [`Budget::calls`] to [`Engine::set_call_budget`](crate::Engine::set_call_budget)
-//! to limit admissions to host services. [`Engine::set_wall_time_budget`](crate::Engine::set_wall_time_budget)
-//! bounds cumulative time in runs. Host payload admission is supported by [`OwnedMemory`](crate::OwnedMemory) and [`CowMemory`](crate::CowMemory), not by every backing.
+//! [`Engine::set_budget`](crate::Engine::set_budget) replaces all ceilings
+//! atomically and preserves spent work. [`Engine::budget_spent`](crate::Engine::budget_spent)
+//! reports the current observations even before the first ceiling is installed.
+//! Individual CPU, call and wall-time setters instead begin fresh resource epochs.
+//! Host payload admission requires a capable backing (OwnedMemory or CowMemory).
 //!
 //! # "Unlimited" is spelled `None`
 //!
@@ -88,7 +87,8 @@ pub struct Budget {
     /// Not the same thing as a per-call timeout: a timeout bounds one run, this
     /// bounds the sum of every run on this engine.
     ///
-    /// `None`: unlimited, and the clock is never read.
+    /// `None`: no deadline polls. Outermost entry/exit, an active clone and
+    /// an explicit in-run usage snapshot still sample the monotonic clock.
     ///
     /// Enforced cooperatively by [`Engine::set_wall_time_budget`](crate::Engine::set_wall_time_budget).
     pub wall_time: Option<Duration>,
@@ -196,9 +196,9 @@ impl fmt::Display for BudgetResource {
 /// of each, even when nothing is limiting it, so there is no "unlimited" to
 /// express here. [`BudgetSpent::default()`] is a run that has spent nothing.
 ///
-/// This four-resource report is not produced by the engine yet. Use
-/// [`Engine::instruction_budget`](crate::Engine::instruction_budget) for the
-/// limit and actual retirement count of an explicitly configured epoch.
+/// Returned by [`Engine::budget_spent`](crate::Engine::budget_spent). Counts
+/// saturate and are preserved across aggregate replacement and clearing. A
+/// resource-specific setter starts a fresh epoch only for its own counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BudgetSpent {
     /// Instructions retired, against [`Budget::instructions`].

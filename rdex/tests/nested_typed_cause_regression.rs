@@ -177,8 +177,21 @@ impl Code {
     }
 }
 fn fixture(case: Case) -> Vec<u8> {
+    make_fixture(case, false, 0)
+}
+const FUEL_TICKS: u32 = DATA + 52;
+/// Independent trip bound: a broken policy fails the test rather than hanging.
+fn fuel_loop(h: &mut Code) {
+    h.op(&[0xb9, 0, 1, 0, 0]); // ecx=256
+    h.rip(&[0xff, 0x05], FUEL_TICKS, &[]); // increment observer
+    h.op(&[0xff, 0xc9, 0x75, 0xf6]); // dec ecx; jnz back to increment
+}
+fn make_fixture(case: Case, fuel: bool, outer_padding: usize) -> Vec<u8> {
     let mut b = pe_header();
     let mut main = Code::new(ENTRY);
+    for _ in 0..outer_padding {
+        main.op(&[0x90]);
+    }
     if case == Case::Direct {
         main.op(&[0x0f, 0x77, 0xc3]);
     } else {
@@ -207,6 +220,7 @@ fn fixture(case: Case) -> Vec<u8> {
         h.op(&[0x48, 0x83, 0xc4, 0x28]);
         h.rip(&[0xc7, 0x05], TARGET_ENTERED, &1u32.to_le_bytes());
         match case {
+            Case::Emms if fuel => fuel_loop(&mut h),
             Case::Emms => h.op(&[0x0f, 0x77]),
             Case::ReadHole => {
                 h.op(&[0xb8]);
@@ -226,6 +240,9 @@ fn fixture(case: Case) -> Vec<u8> {
         h.op(&[0x3d, 0x05, 0, 0, 0xc0]);
         let not_av = h.jne();
         h.rip(&[0xff, 0x05], AV, &[]);
+        if fuel && case == Case::ReadHole {
+            fuel_loop(&mut h);
+        }
         h.bind(not_av);
         h.op(&[0x31, 0xc0, 0xc3]); // CONTINUE_SEARCH; NO remove or target op
         h.install(&mut b, POSITIVE);
@@ -475,8 +492,26 @@ fn run_budget_case(nested: bool) {
             );
         }
         x.reset_call_stack();
+        let discarded = resource == BudgetResource::HostMemory;
+        assert_eq!(x.requires_discard(), discarded);
+        if discarded {
+            // An opaque shim may already have observed or performed effects.
+            // Resetting the stack must not make this worker executable again.
+            let retry = x
+                .execute_function(BASE + POSITIVE as u64, vec![])
+                .unwrap_err();
+            assert!(matches!(
+                retry.downcast_ref::<EmulatorError>(),
+                Some(EmulatorError::InvalidArgument(_))
+            ));
+            assert_eq!(word(&x, POSITIVE_MARKER), 0);
+            x = FunctionExecutor::new(&process).unwrap();
+            x.enable_tracing(false);
+            x.install_windows_environment().unwrap();
+            x.bind_pe_imports(process.image()).unwrap();
+        }
         x.execute_function(BASE + POSITIVE as u64, vec![])
-            .expect("same-executor new call after synthetic refusal");
+            .expect("new call on an intact worker after synthetic refusal");
         assert_eq!(x.get_return_value(), 42);
         let entry_sp = x
             .vm_context
@@ -491,7 +526,7 @@ fn run_budget_case(nested: bool) {
         );
         assert!(!x.vm_context.engine.stop_requested());
         assert_eq!(word(&x, POSITIVE_MARKER), 0x4e45_5743);
-        assert_eq!(word(&x, ENTRIES), u32::from(nested));
+        assert_eq!(word(&x, ENTRIES), u32::from(nested && !discarded));
         selected_controls(&x);
         assert_eq!(source_image(&process), pristine);
         assert_eq!(error.to_string(), expected);
@@ -517,4 +552,54 @@ fn direct_synthetic_budget_keeps_every_resource_and_recovers() {
 #[test]
 fn nested_synthetic_budget_keeps_every_resource_and_recovers() {
     run_budget_case(true);
+}
+
+#[test]
+fn actual_nested_handlers_share_one_absolute_instruction_budget() {
+    const N: u64 = 160;
+    for (case, depth) in [(Case::Emms, 1), (Case::ReadHole, 2)] {
+        let run = |padding: usize| {
+            let process = PeProcess::from_bytes(
+                "authored-nested-budget.bin",
+                &make_fixture(case, true, padding),
+            )
+            .unwrap();
+            let mut x = FunctionExecutor::new(&process).unwrap();
+            x.enable_tracing(false);
+            x.install_windows_environment().unwrap();
+            x.bind_pe_imports(process.image()).unwrap();
+            assert_eq!(x.budget(), rdex::Budget::default());
+            x.set_budget(rdex::Budget {
+                instructions: Some(N),
+                ..Default::default()
+            })
+            .unwrap();
+            let e = x.execute_function(BASE + ENTRY as u64, vec![]).unwrap_err();
+            assert!(
+                matches!(
+                    e.downcast_ref::<EmulatorError>(),
+                    Some(EmulatorError::BudgetExhausted {
+                        resource: BudgetResource::Instructions,
+                        limit: N,
+                        spent: N
+                    })
+                ),
+                "{e:#}"
+            );
+            assert_eq!(x.budget_spent().unwrap().instructions, N);
+            assert_eq!(word(&x, ENTRIES), depth);
+            assert_eq!(word(&x, BP), 1);
+            assert_eq!(word(&x, AV), depth - 1);
+            assert_eq!(word(&x, TARGET_ENTERED), 1);
+            assert!(!x.requires_discard());
+            selected_controls(&x);
+            let ticks = word(&x, FUEL_TICKS);
+            assert!((1..256).contains(&ticks));
+            ticks
+        };
+        // Twelve extra OUTER retirements must buy four fewer three-instruction
+        // iterations INSIDE the handler, at either nesting depth. A per-child
+        // counter could report exactly N yet fail this independent guest witness.
+        assert_eq!(run(0), run(12) + 4, "nesting depth {depth}");
+    }
 }
