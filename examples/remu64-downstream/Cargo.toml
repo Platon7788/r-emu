@@ -1,0 +1,18 @@
+[package]
+name = "remu64-downstream-smoke"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dev-dependencies]
+remu64 = { path = "../../remu64" }
+
+# Run the very same public-only fixture as the engine's normal SSE test
+# suite, but compiled outside the workspace, without its dev-dependencies.
+[[test]]
+name = "forked_calls"
+path = "../../remu64/tests/common/forked_calls.rs"

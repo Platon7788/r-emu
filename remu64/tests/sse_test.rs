@@ -446,3 +446,6 @@ mod repeated_calls {
         assert_eq!(e.memory.read_u64(OUT).unwrap(), MARK);
     }
 }
+
+#[path = "common/forked_calls.rs"]
+mod forked_calls;

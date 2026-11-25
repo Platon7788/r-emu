@@ -361,6 +361,25 @@ separately; this discards **all** its changes, not just this call's stores.
 For a deliberately checkpointed or resumable run, keep using the explicit
 `context_save` / `context_restore` pair instead.
 
+**Forking both CPU and memory.** If independent numerical calls need the
+parent's *current* registers and dirty pages, clone the configured
+`Engine<CowMemory<Arc<OwnedMemory>>>` for each call. Build and populate
+the base before sharing it through `Arc`; perform later writes through
+`engine.memory` (the CoW layer), not the shared base. A completed store
+before a later guest error is still visible in that child, not in its parent
+or sibling. In this example the failing non-REP load leaves the child RIP past
+the load, not at the data address reported in the error. Drop the child to
+discard the whole call. Do not use
+`reset_to_base()` to return to a fork point: it also drops changes inherited
+from the parent's overlay and leaves the child's CPU untouched. This recipe
+does not isolate side effects of external hooks or a concurrently changing
+custom backing.
+
+Independent public-API acceptance command (no VectRE checkout or native
+C/C++ compiler required by the fixture):
+`cargo test --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --test forked_calls`.
+The same fixture runs in the normal `sse_test` suite.
+
 **Native x64 caller's floating-point environment (MSVC).** Guest MXCSR is
 `engine.cpu.mxcsr`; it is not the MXCSR of the calling thread. Do not load
 a guest MXCSR into the host thread. Rust expects the default host rounding,
