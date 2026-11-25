@@ -2860,6 +2860,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
             // PTEST writes only flags; the 256-bit form tests all 256 bits.
             Mnemonic::Vptest => self.execute_ptest(inst),
+            Mnemonic::Vtestps => {
+                self.execute_vector_test(inst, 0x8000_0000_8000_0000_8000_0000_8000_0000)
+            }
+            Mnemonic::Vtestpd => {
+                self.execute_vector_test(inst, 0x8000_0000_0000_0000_8000_0000_0000_0000)
+            }
             Mnemonic::Vdpps => self.execute_vdpps(inst),
             Mnemonic::Vdppd => self.execute_vdppd(inst),
 

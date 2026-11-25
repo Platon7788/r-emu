@@ -36,7 +36,7 @@
 //! *partially* dispatched. SSE, SSE2 and AVX each promise dozens of
 //! instructions and each still has real gaps — the MMX-register interop
 //! (CVTPI2PS/CVTPS2PI/CVTTPS2PI, CVTPI2PD/CVTPD2PI/CVTTPD2PI, MOVDQ2Q/MOVQ2DQ,
-//! MASKMOVQ, MOVNTQ, PSHUFW), VPERMILPS/VPERMILPD, VTESTPS/VTESTPD,
+//! MASKMOVQ, MOVNTQ, PSHUFW), VPERMILPS/VPERMILPD,
 //! VPHMINPOSUW and VMASKMOVDQU have no dispatch arm. (SSE3, SSSE3, SSE4.1,
 //! AVX2, BMI1, BMI2 and — as of P1.10, and unlike every earlier revision of
 //! this paragraph, which named the whole of it as missing — FMA have none
@@ -911,7 +911,7 @@ fn table() -> Vec<Row> {
         // stale in six places at once.
         // VEXTRACTF128, VPERM2F128, VADDSD/VADDSS, VMOVSS/VMOVSD, VROUNDPS,
         // VBLENDPS and VCVTPS2PD all Execute. AVX's remaining hole is
-        // VPERMILPS/PD and VTESTPS/PD, per the module note.
+        // VPERMILPS/PD, among others; see the module note.
         Row {
             leaf: 1,
             subleaf: 0,
@@ -928,6 +928,8 @@ fn table() -> Vec<Row> {
                 ("vinsertf128 ymm0, ymm1, xmm2, 0", |a| {
                     a.vinsertf128(ymm0, ymm1, xmm2, 0)
                 }),
+                ("vtestps ymm0, ymm1", |a| a.vtestps(ymm0, ymm1)),
+                ("vtestpd xmm0, xmm1", |a| a.vtestpd(xmm0, xmm1)),
                 ("vzeroupper", |a| a.vzeroupper()),
             ]),
         },

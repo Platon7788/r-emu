@@ -125,10 +125,10 @@
 //!   `CPUID.(07H,0):ECX` bit 10 for `VPCLMULQDQ` and bit 9 for `VAES`,
 //!   separate from `CPUID.(01H):ECX` bits 1 and 25 because the hardware
 //!   distinction is real — and each got it in the same change. The
-//!   remaining 18, by family and by name:
+//!   remaining 18 at that revision, of which the four VTEST forms have since landed:
 //!
-//!   * **AVX, 14 encodings, 6 mnemonics.** `VPERMILPS`/`VPERMILPD` (both the
-//!     variable and the imm8 forms, both widths); `VTESTPS`/`VTESTPD`;
+//!   * **AVX, now 10 encodings, 4 mnemonics.** `VPERMILPS`/`VPERMILPD` (both the
+//!     variable and the imm8 forms, both widths);
 //!     `VPHMINPOSUW`; and `VMASKMOVDQU`. The insert/extract lanes
 //!     `VPEXTRB`/`VPEXTRD`/`VPEXTRQ`/`VPEXTRW` and
 //!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW` were the other 14 of this
@@ -2423,6 +2423,10 @@ fn vex_to_gpr() {
         // that tested only the low 128 bits reports the wrong ZF.
         Case::float_to_gpr("vptest xmm", 32, asm(|a| a.vptest(xmm0, xmm1))),
         Case::float_to_gpr("vptest ymm", 32, asm(|a| a.vptest(ymm0, ymm1))).wide(),
+        Case::float_to_gpr("vtestps xmm", 32, asm(|a| a.vtestps(xmm0, xmm1))),
+        Case::float_to_gpr("vtestps ymm", 32, asm(|a| a.vtestps(ymm0, ymm1))).wide(),
+        Case::float_to_gpr("vtestpd xmm", 64, asm(|a| a.vtestpd(xmm0, xmm1))),
+        Case::float_to_gpr("vtestpd ymm", 64, asm(|a| a.vtestpd(ymm0, ymm1))).wide(),
     ]);
 }
 

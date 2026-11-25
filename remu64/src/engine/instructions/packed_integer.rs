@@ -2221,6 +2221,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// common bits are above bit 127 — and since ZF is what the surrounding
     /// branch reads, that is a wrong branch rather than a wrong number.
     pub(crate) fn execute_ptest(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vector_test(inst, u128::MAX)
+    }
+
+    /// PTEST uses every bit; VTESTPS/PD consider only the sign of each lane.
+    /// The register/memory reads and flag publication order are otherwise identical.
+    pub(crate) fn execute_vector_test(
+        &mut self,
+        inst: &Instruction,
+        tested_bits: u128,
+    ) -> Result<()> {
         let is_256 = inst.op_register(0).is_ymm();
         let dst_reg = self.convert_register(inst.op_register(0))?;
 
@@ -2257,8 +2267,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             ([self.engine.cpu.try_read_xmm(dst_reg)?, 0], [src, 0])
         };
 
-        let zf = (dst[0] & src[0]) == 0 && (dst[1] & src[1]) == 0;
-        let cf = ((!dst[0]) & src[0]) == 0 && ((!dst[1]) & src[1]) == 0;
+        let zf = ((dst[0] & src[0]) | (dst[1] & src[1])) & tested_bits == 0;
+        let cf = ((!dst[0] & src[0]) | (!dst[1] & src[1])) & tested_bits == 0;
 
         // OF/AF/PF/SF are cleared unconditionally; ZF and CF take the test result.
         self.engine

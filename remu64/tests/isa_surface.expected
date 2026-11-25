@@ -2412,10 +2412,10 @@ CODE64 VEX_Vpermilpd_ymm_ymm_ymmm256 NoArm
 CODE64 EVEX_Vpermilpd_xmm_k1z_xmm_xmmm128b64 NoArm
 CODE64 EVEX_Vpermilpd_ymm_k1z_ymm_ymmm256b64 NoArm
 CODE64 EVEX_Vpermilpd_zmm_k1z_zmm_zmmm512b64 RefusedByGuard [a 512-bit ZMM operand]
-CODE64 VEX_Vtestps_xmm_xmmm128 NoArm
-CODE64 VEX_Vtestps_ymm_ymmm256 NoArm
-CODE64 VEX_Vtestpd_xmm_xmmm128 NoArm
-CODE64 VEX_Vtestpd_ymm_ymmm256 NoArm
+CODE64 VEX_Vtestps_xmm_xmmm128 Executes
+CODE64 VEX_Vtestps_ymm_ymmm256 Executes
+CODE64 VEX_Vtestpd_xmm_xmmm128 Executes
+CODE64 VEX_Vtestpd_ymm_ymmm256 Executes
 CODE64 Pblendvb_xmm_xmmm128 Executes
 CODE64 EVEX_Vpsrlvw_xmm_k1z_xmm_xmmm128 NoArm
 CODE64 EVEX_Vpsrlvw_ymm_k1z_ymm_ymmm256 NoArm
@@ -6036,10 +6036,10 @@ CODE32 VEX_Vpermilpd_ymm_ymm_ymmm256 NoArm
 CODE32 EVEX_Vpermilpd_xmm_k1z_xmm_xmmm128b64 NoArm
 CODE32 EVEX_Vpermilpd_ymm_k1z_ymm_ymmm256b64 NoArm
 CODE32 EVEX_Vpermilpd_zmm_k1z_zmm_zmmm512b64 RefusedByGuard [a 512-bit ZMM operand]
-CODE32 VEX_Vtestps_xmm_xmmm128 NoArm
-CODE32 VEX_Vtestps_ymm_ymmm256 NoArm
-CODE32 VEX_Vtestpd_xmm_xmmm128 NoArm
-CODE32 VEX_Vtestpd_ymm_ymmm256 NoArm
+CODE32 VEX_Vtestps_xmm_xmmm128 Executes
+CODE32 VEX_Vtestps_ymm_ymmm256 Executes
+CODE32 VEX_Vtestpd_xmm_xmmm128 Executes
+CODE32 VEX_Vtestpd_ymm_ymmm256 Executes
 CODE32 Pblendvb_xmm_xmmm128 Executes
 CODE32 EVEX_Vpsrlvw_xmm_k1z_xmm_xmmm128 NoArm
 CODE32 EVEX_Vpsrlvw_ymm_k1z_ymm_ymmm256 NoArm
