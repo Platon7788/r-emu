@@ -424,3 +424,63 @@ fn addsub_daz_only_normalizes_inputs() {
         }
     }
 }
+
+// With masked exceptions and FTZ clear, classify operands *after* applying DAZ.
+// A normal-input product or quotient can still leave an exact subnormal.
+#[test]
+fn mul_div_daz_changes_exception_class_not_gradual_output() {
+    const SIGN: u64 = 1 << 63;
+    const INF: u64 = 0x7ff0_0000_0000_0000;
+    const INDEFINITE: u64 = 0xfff8_0000_0000_0000;
+    const MIN_NORMAL: u64 = 1 << 52;
+    let merge = u128::from(0x7ff0_0000_0000_0123u64) << 64;
+    for (divide, x, y, gradual, daz_result) in [
+        (false, SIGN | 1, INF, (SIGN | INF, 2), (INDEFINITE, 1)),
+        (
+            true,
+            MIN_NORMAL,
+            SIGN | 1,
+            ((-(1i64 << 52) as f64).to_bits(), 2),
+            (SIGN | INF, 4),
+        ),
+        (true, 1, 1, (1.0f64.to_bits(), 2), (INDEFINITE, 1)),
+        (
+            false,
+            MIN_NORMAL,
+            0.5f64.to_bits(),
+            (MIN_NORMAL / 2, 0),
+            (MIN_NORMAL / 2, 0),
+        ),
+        (
+            true,
+            MIN_NORMAL,
+            2.0f64.to_bits(),
+            (MIN_NORMAL / 2, 0),
+            (MIN_NORMAL / 2, 0),
+        ),
+    ] {
+        for daz in [false, true] {
+            let mut e = engine();
+            let mode = 0x1fa0 | if daz { 0x40 } else { 0 }; // PE already set
+            e.memory.write_u32(AREA, mode).unwrap();
+            e.memory.write_u64(AREA + 8, y).unwrap();
+            e.ymm_write(Register::YMM0, [merge | u128::from(x), u128::MAX]);
+            let code = assemble(|a| {
+                a.ldmxcsr(dword_ptr(rsi))?;
+                if divide {
+                    a.divsd(xmm0, qword_ptr(rsi + 8))
+                } else {
+                    a.mulsd(xmm0, qword_ptr(rsi + 8))
+                }
+            });
+            e.memory.write(CODE, &code).unwrap();
+            e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+            let (bits, flags) = if daz { daz_result } else { gradual };
+            assert_eq!(
+                (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                ([merge | u128::from(bits), u128::MAX], mode | flags),
+                "MULSD/DIVSD divide={divide} x={x:#x} y={y:#x} DAZ={daz}"
+            );
+        }
+    }
+}

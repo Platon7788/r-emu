@@ -26,7 +26,7 @@
 
 use super::fp_exceptions::{AddSub, FpFlags, MinMax, flagged_div, flagged_mul, flagged_sqrt};
 use super::sse_arithmetic::{map_addsub, map_horizontal, map_lanes, map_packed};
-use super::{RoundingMode, SseFloat, sse_reciprocal, sse_rsqrt};
+use super::{SseFloat, sse_reciprocal, sse_rsqrt};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
@@ -154,20 +154,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vmulps(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VMULPS", |a, b| {
-            map_packed(a, b, |x: f32, y| flagged_mul(&flags, mode, x, y))
+            map_packed(a, b, |x: f32, y| flagged_mul(&flags, mxcsr, x, y))
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
     }
 
     pub(crate) fn execute_vdivps(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VDIVPS", |a, b| {
-            map_packed(a, b, |x: f32, y| flagged_div(&flags, mode, x, y))
+            map_packed(a, b, |x: f32, y| flagged_div(&flags, mxcsr, x, y))
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
@@ -192,20 +192,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vmulpd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VMULPD", |a, b| {
-            map_packed(a, b, |x: f64, y| flagged_mul(&flags, mode, x, y))
+            map_packed(a, b, |x: f64, y| flagged_mul(&flags, mxcsr, x, y))
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
     }
 
     pub(crate) fn execute_vdivpd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VDIVPD", |a, b| {
-            map_packed(a, b, |x: f64, y| flagged_div(&flags, mode, x, y))
+            map_packed(a, b, |x: f64, y| flagged_div(&flags, mxcsr, x, y))
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
@@ -296,17 +296,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vmulss(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VMULSS", |a: f32, b| flagged_mul(&flags, mode, a, b))?;
+        self.execute_vex_scalar_float(inst, "VMULSS", |a: f32, b| {
+            flagged_mul(&flags, mxcsr, a, b)
+        })?;
         self.raise_mxcsr(flags.take());
         Ok(())
     }
 
     pub(crate) fn execute_vdivss(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VDIVSS", |a: f32, b| flagged_div(&flags, mode, a, b))?;
+        self.execute_vex_scalar_float(inst, "VDIVSS", |a: f32, b| {
+            flagged_div(&flags, mxcsr, a, b)
+        })?;
         self.raise_mxcsr(flags.take());
         Ok(())
     }
@@ -326,17 +330,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vmulsd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VMULSD", |a: f64, b| flagged_mul(&flags, mode, a, b))?;
+        self.execute_vex_scalar_float(inst, "VMULSD", |a: f64, b| {
+            flagged_mul(&flags, mxcsr, a, b)
+        })?;
         self.raise_mxcsr(flags.take());
         Ok(())
     }
 
     pub(crate) fn execute_vdivsd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VDIVSD", |a: f64, b| flagged_div(&flags, mode, a, b))?;
+        self.execute_vex_scalar_float(inst, "VDIVSD", |a: f64, b| {
+            flagged_div(&flags, mxcsr, a, b)
+        })?;
         self.raise_mxcsr(flags.take());
         Ok(())
     }

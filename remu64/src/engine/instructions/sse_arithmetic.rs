@@ -1,5 +1,5 @@
 use super::fp_exceptions::{AddSub, FpFlags, MinMax, flagged_div, flagged_mul, flagged_sqrt};
-use super::{RoundingMode, SseFloat, sse_reciprocal, sse_rsqrt};
+use super::{SseFloat, sse_reciprocal, sse_rsqrt};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
@@ -209,10 +209,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         let result = map_packed(dst_value, src_value, |a: f32, b| {
-            flagged_mul(&flags, mode, a, b)
+            flagged_mul(&flags, mxcsr, a, b)
         });
         self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
@@ -239,10 +239,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         let result = map_packed(dst_value, src_value, |a: f32, b| {
-            flagged_div(&flags, mode, a, b)
+            flagged_div(&flags, mxcsr, a, b)
         });
         self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
@@ -337,9 +337,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        let result_double = flagged_mul(&flags, mode, dst_double, src_double);
+        let result_double = flagged_mul(&flags, mxcsr, dst_double, src_double);
         self.raise_mxcsr(flags.take());
 
         let result =
@@ -370,9 +370,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        let result_double = flagged_div(&flags, mode, dst_double, src_double);
+        let result_double = flagged_div(&flags, mxcsr, dst_double, src_double);
         self.raise_mxcsr(flags.take());
 
         let result =
@@ -469,9 +469,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        let result_float = flagged_mul(&flags, mode, dst_float, src_float);
+        let result_float = flagged_mul(&flags, mxcsr, dst_float, src_float);
         self.raise_mxcsr(flags.take());
 
         let result =
@@ -502,9 +502,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        let result_float = flagged_div(&flags, mode, dst_float, src_float);
+        let result_float = flagged_div(&flags, mxcsr, dst_float, src_float);
         self.raise_mxcsr(flags.take());
 
         let result =
@@ -547,10 +547,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MULPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         let result = map_packed(dst_value, src_value, |a: f64, b| {
-            flagged_mul(&flags, mode, a, b)
+            flagged_mul(&flags, mxcsr, a, b)
         });
         self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
@@ -562,10 +562,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "DIVPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         let result = map_packed(dst_value, src_value, |a: f64, b| {
-            flagged_div(&flags, mode, a, b)
+            flagged_div(&flags, mxcsr, a, b)
         });
         self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;

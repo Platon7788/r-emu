@@ -86,8 +86,9 @@
 //!   packed `CMP*` mask predicates apply the same rule to active lanes only.
 //!   Scalar and packed square roots likewise apply DAZ before classification
 //!   and rounding. Floating ADD/SUB, including horizontal and alternating
-//!   forms, normalize both inputs before the sum. This is not general
-//!   FTZ/DAZ support for FP arithmetic.
+//!   forms, normalize both inputs before the sum. MUL/DIV normalize inputs
+//!   before checking for invalid operations and zero divisors. This does not
+//!   imply general FTZ/DAZ support for FP arithmetic.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
@@ -1302,10 +1303,12 @@ fn pack_mul_div<T: SseFloat>(
 /// One lane of a multiplication, and its exceptions.
 pub(crate) fn flagged_mul<T: SseFloat + Mul<Output = T>>(
     flags: &FpFlags,
-    mode: RoundingMode,
+    mxcsr: u32,
     x: T,
     y: T,
 ) -> T {
+    let (x, y) = (x.with_daz(mxcsr), y.with_daz(mxcsr));
+    let mode = RoundingMode::from_mxcsr(mxcsr);
     if mode != RoundingMode::Nearest {
         let a = classify(x);
         let b = classify(y);
@@ -1321,10 +1324,12 @@ pub(crate) fn flagged_mul<T: SseFloat + Mul<Output = T>>(
 /// One lane of a division, and its exceptions.
 pub(crate) fn flagged_div<T: SseFloat + Div<Output = T>>(
     flags: &FpFlags,
-    mode: RoundingMode,
+    mxcsr: u32,
     x: T,
     y: T,
 ) -> T {
+    let (x, y) = (x.with_daz(mxcsr), y.with_daz(mxcsr));
+    let mode = RoundingMode::from_mxcsr(mxcsr);
     if mode != RoundingMode::Nearest {
         let a = classify(x);
         let b = classify(y);

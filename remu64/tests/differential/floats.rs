@@ -1878,8 +1878,23 @@ fn compare_mask_daz_against_hardware() {
     println!("CMP DAZ: {comparisons} hardware comparisons");
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BinaryDazCases {
+    AddSub,
+    MulDiv,
+}
+
 #[test]
 fn add_sub_daz_against_hardware() {
+    binary_daz_against_hardware(BinaryDazCases::AddSub);
+}
+
+#[test]
+fn mul_div_daz_against_hardware() {
+    binary_daz_against_hardware(BinaryDazCases::MulDiv);
+}
+
+fn binary_daz_against_hardware(family: BinaryDazCases) {
     use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
     use crate::state::{RSP_INDEX, X86State};
     const DAZ: u32 = 1 << 6;
@@ -1887,7 +1902,7 @@ fn add_sub_daz_against_hardware() {
         assert_ne!(
             std::env::var("REMU64_REQUIRE_AVX").as_deref(),
             Ok("1"),
-            "strict add/sub oracle requires host DAZ"
+            "strict binary arithmetic oracle requires host DAZ"
         );
         return;
     }
@@ -1908,21 +1923,35 @@ fn add_sub_daz_against_hardware() {
             }
         }};
     }
-    form!(32, addss, vaddss);
-    form!(64, addsd, vaddsd);
-    form!(32, subss, vsubss);
-    form!(64, subsd, vsubsd);
-    form!(32, addps, vaddps, packed);
-    form!(64, addpd, vaddpd, packed);
-    form!(32, subps, vsubps, packed);
-    form!(64, subpd, vsubpd, packed);
-    if sse3 {
-        form!(32, haddps, vhaddps, packed);
-        form!(64, haddpd, vhaddpd, packed);
-        form!(32, hsubps, vhsubps, packed);
-        form!(64, hsubpd, vhsubpd, packed);
-        form!(32, addsubps, vaddsubps, packed);
-        form!(64, addsubpd, vaddsubpd, packed);
+    match family {
+        BinaryDazCases::AddSub => {
+            form!(32, addss, vaddss);
+            form!(64, addsd, vaddsd);
+            form!(32, subss, vsubss);
+            form!(64, subsd, vsubsd);
+            form!(32, addps, vaddps, packed);
+            form!(64, addpd, vaddpd, packed);
+            form!(32, subps, vsubps, packed);
+            form!(64, subpd, vsubpd, packed);
+            if sse3 {
+                form!(32, haddps, vhaddps, packed);
+                form!(64, haddpd, vhaddpd, packed);
+                form!(32, hsubps, vhsubps, packed);
+                form!(64, hsubpd, vhsubpd, packed);
+                form!(32, addsubps, vaddsubps, packed);
+                form!(64, addsubpd, vaddsubpd, packed);
+            }
+        }
+        BinaryDazCases::MulDiv => {
+            form!(32, mulss, vmulss);
+            form!(64, mulsd, vmulsd);
+            form!(32, divss, vdivss);
+            form!(64, divsd, vdivsd);
+            form!(32, mulps, vmulps, packed);
+            form!(64, mulpd, vmulpd, packed);
+            form!(32, divps, vdivps, packed);
+            form!(64, divpd, vdivpd, packed);
+        }
     }
     let stack = vec![0; STACK_HI - STACK_LO];
     let mut comparisons = 0;
@@ -1943,18 +1972,45 @@ fn add_sub_daz_against_hardware() {
         };
         // Uniform vectors expose a single lane's sticky flags; the mixed row
         // exercises adjacent-pair selection and the two independent YMM halves.
-        let pairs = [
-            (sign | 1, 0),
-            (0, sign | 1),
-            (1, sign | 1),
-            (sign | 1, sign | 1),
-            (normal + 1, normal),
-            (normal + 1, sign | normal),
-            (qnan, 1),
-            (1, snan),
-        ];
+        let inf = sign - normal;
+        let one = if bits == 32 {
+            0x3f80_0000
+        } else {
+            0x3ff0_0000_0000_0000
+        };
+        let pairs: &[(u64, u64)] = match family {
+            BinaryDazCases::AddSub => &[
+                (sign | 1, 0),
+                (0, sign | 1),
+                (1, sign | 1),
+                (sign | 1, sign | 1),
+                (normal + 1, normal),
+                (normal + 1, sign | normal),
+                (qnan, 1),
+                (1, snan),
+            ],
+            BinaryDazCases::MulDiv => &[
+                (sign | 1, inf),
+                (inf, sign | 1),
+                (normal, sign | 1),
+                (1, 1),
+                (sign | 1, 0),
+                (0, sign | 1),
+                (one, 1),
+                (1, one),
+                (sign | (normal - 1), one),
+                (one, sign),
+                (normal, one - normal),
+                (normal, one + normal), // 1/2 and 2
+                (qnan, 1),
+                (1, snan),
+                (sign | 1, sign | 1),
+                (0, inf),
+            ],
+        };
         for (lo1, lo2, hi1, hi2) in pairs
-            .into_iter()
+            .iter()
+            .copied()
             .map(|(a, b)| ([a; 4], [b; 4], [a; 4], [b; 4]))
             .chain([(
                 [1, sign | 1, sign, 0],
@@ -1981,7 +2037,7 @@ fn add_sub_daz_against_hardware() {
                     assert_eq!(
                         (cpu.xmm[0], avx.then_some(cpu.ymm_hi[0]), cpu.mxcsr),
                         (hw.xmm[0], avx.then_some(hw.ymm_hi[0]), hw.mxcsr),
-                        "add/sub {bytes:02x?} lhs={lo1:x?} rhs={lo2:x?} mxcsr={:#x}",
+                        "{family:?} {bytes:02x?} lhs={lo1:x?} rhs={lo2:x?} mxcsr={:#x}",
                         input.mxcsr
                     );
                     comparisons += 1;
@@ -1989,6 +2045,10 @@ fn add_sub_daz_against_hardware() {
             }
         }
     }
-    assert_eq!(comparisons, form_count * 9 * 16);
-    println!("add/sub DAZ: {comparisons} hardware comparisons across {form_count} forms");
+    let rows = match family {
+        BinaryDazCases::AddSub => 9,
+        BinaryDazCases::MulDiv => 17,
+    };
+    assert_eq!(comparisons, form_count * rows * 16);
+    println!("{family:?} DAZ: {comparisons} hardware comparisons across {form_count} forms");
 }
