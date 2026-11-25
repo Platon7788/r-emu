@@ -88,9 +88,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         mask_to_width(raw, self.string_addr_width(inst))
     }
 
-    fn string_set_count(&mut self, inst: &Instruction, value: u64) {
+    /// Common commit boundary for both unconditional and conditional REP.
+    /// Entry normalization, an attempted element, and the unrepeated forms
+    /// are not retirement and must not notify an observer.
+    fn string_retire_element(&mut self, inst: &Instruction, remaining: u64) {
         let width = self.string_addr_width(inst);
-        self.string_write_sized(Register::RCX, value, width);
+        self.string_write_sized(Register::RCX, remaining, width);
+        self.hooks.on_rep_retired(self.engine, inst.ip());
     }
 
     /// String pointer (SI/ESI/RSI or DI/EDI/RDI) for this address size.
@@ -384,7 +388,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             remaining -= 1;
             if repeated {
-                self.string_set_count(inst, remaining);
+                self.string_retire_element(inst, remaining);
             }
         }
 
@@ -557,7 +561,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let increment = if df { -1i64 as u64 } else { 1 };
                 self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
                 let remaining = self.string_count(inst);
-                self.string_set_count(inst, remaining - 1);
+                self.string_retire_element(inst, remaining - 1);
 
                 // Stop if equal (ZF set)
                 if self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -585,7 +589,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let increment = if df { -1i64 as u64 } else { 1 };
                 self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
                 let remaining = self.string_count(inst);
-                self.string_set_count(inst, remaining - 1);
+                self.string_retire_element(inst, remaining - 1);
 
                 // Stop if not equal (ZF clear)
                 if !self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -641,7 +645,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(increment));
                 self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
                 let remaining = self.string_count(inst);
-                self.string_set_count(inst, remaining - 1);
+                self.string_retire_element(inst, remaining - 1);
 
                 // Stop if equal (ZF set)
                 if self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -672,7 +676,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 self.string_set_ptr(inst, Register::RSI, rsi.wrapping_add(increment));
                 self.string_set_ptr(inst, Register::RDI, rdi.wrapping_add(increment));
                 let remaining = self.string_count(inst);
-                self.string_set_count(inst, remaining - 1);
+                self.string_retire_element(inst, remaining - 1);
 
                 // Stop if not equal (ZF clear)
                 if !self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -734,7 +738,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -766,7 +770,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if !self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -827,7 +831,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -859,7 +863,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if !self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -920,7 +924,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -952,7 +956,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if !self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -1014,7 +1018,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -1049,7 +1053,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if !self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -1114,7 +1118,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -1149,7 +1153,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if !self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -1214,7 +1218,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if self.engine.cpu.rflags.contains(Flags::ZF) {
@@ -1249,7 +1253,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Decrement RCX
                 let rcx = self.string_count(inst);
-                self.string_set_count(inst, rcx - 1);
+                self.string_retire_element(inst, rcx - 1);
 
                 // Check ZF for termination
                 if !self.engine.cpu.rflags.contains(Flags::ZF) {

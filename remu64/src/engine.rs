@@ -1312,6 +1312,10 @@ where
         }
     }
 
+    fn on_rep_retired(&mut self, engine: &Engine<M, PS>, address: u64) {
+        self.user_hooks.on_rep_retired(engine, address);
+    }
+
     fn on_fetch(&mut self, engine: &mut Engine<M, PS>, address: u64, size: usize) -> Result<()> {
         self.user_hooks.on_fetch(engine, address, size)
     }

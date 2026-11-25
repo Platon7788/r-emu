@@ -346,11 +346,13 @@ pub enum XcrOutcome {
 /// stopped you and stops again at the same address. See [`Engine::emu_stop`]
 /// for that and for why a `REP` string operation counts as one instruction.
 ///
-/// [`on_rep_iteration`](Self::on_rep_iteration) is the read-only exception:
+/// [`on_rep_iteration`](Self::on_rep_iteration) is the read-only control hook:
 /// return `Stop` to pause between completed string elements. Its default is
 /// `Continue`, preserving the legacy mutable-hook stop behaviour above. A
 /// separately enabled REP checkpoint or deadline can still pause a repeat;
-/// no individual memory element is torn in half.
+/// no individual memory element is torn in half. The read-only notification
+/// [`on_rep_retired`](Self::on_rep_retired) reports the other side of that
+/// boundary, after a successful element.
 ///
 /// ### Handled, declined, or stop
 ///
@@ -616,6 +618,21 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         let _ = (engine, address);
         Ok(HookAction::Continue)
     }
+
+    /// Observe one completed REP string element (MOVS/STOS/LODS/SCAS/CMPS).
+    ///
+    /// Unlike [`on_rep_iteration`](Self::on_rep_iteration), this is a
+    /// notification, not a request for permission. Data, pointers, count and
+    /// any comparison flags already reflect the element; `address` is the
+    /// original REP instruction pointer. The terminating comparison is
+    /// included even when the remaining count is nonzero. Nothing is reported
+    /// for a faulting or refused element, a zero count, or an unrepeated form.
+    /// A later architectural fault can still restore the instruction's entry
+    /// flags. This callback cannot stop or undo a committed element.
+    ///
+    /// A caller may share a meter across its own runs and consult it before
+    /// the next element. This does not install an engine-wide budget.
+    fn on_rep_retired(&mut self, _engine: &Engine<M, PS>, _address: u64) {}
 
     /// Called when the engine reads instruction bytes, before decoding.
     ///
