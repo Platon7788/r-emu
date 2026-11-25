@@ -36,4 +36,7 @@ def exercise(rows):
 
 
 if __name__ == "__main__":
-    exercise(load(Path(sys.argv[1])))
+    from test_peer_shapes import exercise_peer
+    path = Path(sys.argv[1])
+    exercise(load(path))
+    exercise_peer(path)

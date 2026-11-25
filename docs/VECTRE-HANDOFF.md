@@ -2492,6 +2492,30 @@ RIP and RFLAGS and require every mapped byte (including padding) unchanged
 after each pass. No guest outside these arithmetic fixtures is needed. This
 receipt alone is not a Unicorn observation and cannot admit timing.
 
+**Untimed peer check.** On a host with an independently approved Unicorn 2.1.4
+Python wheel, set `$core` to the approved SHA-256 of its packaged native library
+(not a value copied from the observation). Use a trusted Python environment;
+the collector neither installs packages nor accepts guest bytes or a library
+path from the peer report. Only the validated six arithmetic shapes can run.
+
+```powershell
+python -B remu64/tests/peer_receipt/collect_unicorn_shapes.py shapes.jsonl --core-sha256 $core > peer.json
+if ($LASTEXITCODE) { throw "peer not accepted; keep diagnostic output, do not time" }
+python -B remu64/tests/peer_receipt/peer_shapes.py shapes.jsonl peer.json --core-sha256 $core
+if ($LASTEXITCODE) { throw "shape comparison failed" }
+```
+
+The second command is offline: it does not import Unicorn. It checks the exact
+reference file and collector, core identity, mapped ranges/rights and every
+mapped byte (by SHA-256), initial state, both starts and both complete register
+states. Use the same collector revision and check out source files with
+unchanged bytes when moving a receipt. A successful check establishes
+functional agreement for **those six workloads only**, not speed, faithful
+timing, or proof of origin for an untrusted receipt. Missing software, a
+different core or a mismatch does not count as a peer observation. The
+portable scripted controls in `test_shapes.py` do not count as one either.
+
+
 **Memory and data hooks, without timing.** Run
 `cargo +stable run --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --example memory_hooks`.
 The public client transforms 32 unaligned dwords in a bounded 256-instruction
