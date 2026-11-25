@@ -3133,7 +3133,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Packusdw => self.execute_packusdw(inst),
             Mnemonic::Pcmpeqq => self.execute_pcmpeqq(inst),
             Mnemonic::Pcmpgtq => self.execute_pcmpgtq(inst),
-            Mnemonic::Phminposuw => self.execute_phminposuw(inst),
+            Mnemonic::Phminposuw | Mnemonic::Vphminposuw => self.execute_phminposuw(inst),
             Mnemonic::Mpsadbw => self.execute_mpsadbw(inst),
             Mnemonic::Dpps => self.execute_dpps(inst),
             Mnemonic::Dppd => self.execute_dppd(inst),

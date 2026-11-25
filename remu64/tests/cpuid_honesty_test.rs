@@ -36,8 +36,8 @@
 //! *partially* dispatched. SSE, SSE2 and AVX each promise dozens of
 //! instructions and each still has real gaps — the MMX-register interop
 //! (CVTPI2PS/CVTPS2PI/CVTTPS2PI, CVTPI2PD/CVTPD2PI/CVTTPD2PI, MOVDQ2Q/MOVQ2DQ,
-//! MASKMOVQ, MOVNTQ, PSHUFW),
-//! VPHMINPOSUW and VMASKMOVDQU have no dispatch arm. (SSE3, SSSE3, SSE4.1,
+//! MASKMOVQ, MOVNTQ, PSHUFW)
+//! and VMASKMOVDQU have no dispatch arm. (SSE3, SSSE3, SSE4.1,
 //! AVX2, BMI1, BMI2 and — as of P1.10, and unlike every earlier revision of
 //! this paragraph, which named the whole of it as missing — FMA have none
 //! left; the P1.5 probe measured that. SSE3 was on that list *wrongly* until
@@ -927,6 +927,7 @@ fn table() -> Vec<Row> {
                 ("vinsertf128 ymm0, ymm1, xmm2, 0", |a| {
                     a.vinsertf128(ymm0, ymm1, xmm2, 0)
                 }),
+                ("vphminposuw xmm0, xmm1", |a| a.vphminposuw(xmm0, xmm1)),
                 ("vpermilps xmm0, xmm1, 0x1b", |a| {
                     a.vpermilps(xmm0, xmm1, 0x1bu32)
                 }),

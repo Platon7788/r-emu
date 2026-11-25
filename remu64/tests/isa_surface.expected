@@ -2793,7 +2793,7 @@ CODE64 EVEX_Vpmullq_xmm_k1z_xmm_xmmm128b64 NoArm
 CODE64 EVEX_Vpmullq_ymm_k1z_ymm_ymmm256b64 NoArm
 CODE64 EVEX_Vpmullq_zmm_k1z_zmm_zmmm512b64 RefusedByGuard [a 512-bit ZMM operand]
 CODE64 Phminposuw_xmm_xmmm128 Executes
-CODE64 VEX_Vphminposuw_xmm_xmmm128 NoArm
+CODE64 VEX_Vphminposuw_xmm_xmmm128 Executes
 CODE64 EVEX_Vgetexpps_xmm_k1z_xmmm128b32 NoArm
 CODE64 EVEX_Vgetexpps_ymm_k1z_ymmm256b32 NoArm
 CODE64 EVEX_Vgetexpps_zmm_k1z_zmmm512b32_sae RefusedByGuard [a 512-bit ZMM operand]
@@ -6417,7 +6417,7 @@ CODE32 EVEX_Vpmullq_xmm_k1z_xmm_xmmm128b64 NoArm
 CODE32 EVEX_Vpmullq_ymm_k1z_ymm_ymmm256b64 NoArm
 CODE32 EVEX_Vpmullq_zmm_k1z_zmm_zmmm512b64 RefusedByGuard [a 512-bit ZMM operand]
 CODE32 Phminposuw_xmm_xmmm128 Executes
-CODE32 VEX_Vphminposuw_xmm_xmmm128 NoArm
+CODE32 VEX_Vphminposuw_xmm_xmmm128 Executes
 CODE32 EVEX_Vgetexpps_xmm_k1z_xmmm128b32 NoArm
 CODE32 EVEX_Vgetexpps_ymm_k1z_ymmm256b32 NoArm
 CODE32 EVEX_Vgetexpps_zmm_k1z_zmmm512b32_sae RefusedByGuard [a 512-bit ZMM operand]

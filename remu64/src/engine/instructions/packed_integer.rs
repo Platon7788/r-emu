@@ -1192,23 +1192,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // result.word[1] = its index, result.word[2..8] = 0. On ties the lowest
         // index wins, so only a strictly-smaller word replaces the running min.
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src_reg)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_128(addr)?
-            }
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PHMINPOSUW source".to_string(),
-                ));
-            }
-        };
+        let src_value = self.sse_source_128(inst, "PHMINPOSUW")?;
 
-        let mut min_val = ((src_value) & 0xFFFF) as u16;
+        let mut min_val = src_value as u16;
         let mut min_idx = 0u16;
         for i in 1..8u32 {
             let word = ((src_value >> (i * 16)) & 0xFFFF) as u16;
@@ -1219,8 +1205,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         let result = (min_val as u128) | ((min_idx as u128) << 16);
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        // Legacy SSE preserves the upper half; VEX.128 clears it.
+        if inst.encoding() == iced_x86::EncodingKind::Legacy {
+            self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+        } else {
+            self.engine.cpu.try_write_xmm(dst_reg, result)
+        }
     }
 
     pub(crate) fn execute_mpsadbw(&mut self, inst: &Instruction) -> Result<()> {

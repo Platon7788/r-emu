@@ -125,9 +125,9 @@
 //!   `CPUID.(07H,0):ECX` bit 10 for `VPCLMULQDQ` and bit 9 for `VAES`,
 //!   separate from `CPUID.(01H):ECX` bits 1 and 25 because the hardware
 //!   distinction is real — and each got it in the same change. The
-//!   remaining 18 at that revision, of which the four VTEST and eight VPERMIL forms have since landed:
+//!   remaining 18 at that revision, of which the VTEST, VPERMIL and VPHMINPOSUW forms have since landed:
 //!
-//!   * **AVX, now 2 encodings, 2 mnemonics.** `VPHMINPOSUW` and `VMASKMOVDQU`. The insert/extract lanes
+//!   * **AVX, now 1 encoding.** `VMASKMOVDQU`. The insert/extract lanes
 //!     `VPEXTRB`/`VPEXTRD`/`VPEXTRQ`/`VPEXTRW` and
 //!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW` were the other 14 of this
 //!     family's 28 and are closed — see `vex_lane_insert_extract` below.
@@ -1842,6 +1842,30 @@ fn vex_lane_movement_float() {
             64,
             asm(|a| a.vperm2i128(ymm0, ymm1, ymm2, 0x83u32)),
         ),
+    ]);
+}
+
+/// The VEX encoding of the unsigned horizontal minimum preserves flags and
+/// clears the upper half. Compare all 256 destination bits with the host.
+#[test]
+fn vex_unsigned_word_minimum_position() {
+    run(vec![
+        vex_int(
+            "vphminposuw xmm0, xmm1",
+            16,
+            asm(|a| a.vphminposuw(xmm0, xmm1)),
+        ),
+        vex_int(
+            "vphminposuw xmm0, xmm0",
+            16,
+            asm(|a| a.vphminposuw(xmm0, xmm0)),
+        ),
+        vex_int(
+            "vphminposuw xmm0, m128",
+            16,
+            asm(|a| a.vphminposuw(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
     ]);
 }
 
