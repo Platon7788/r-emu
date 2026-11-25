@@ -270,3 +270,103 @@ fn restore_containment_matches_a_single_edit_not_the_union() {
         }
     }
 }
+
+/// A covering edit is evidence only on the captured part. In a hole its
+/// own two boundaries do not constrain the answer, but its neighbours do.
+/// This table is stated directly rather than derived by the search we test.
+#[test]
+fn sparse_edits_keep_the_origin_and_both_public_span_bounds() {
+    use Origin::{Captured, FileNotSearchedYet as Hole, ProducerEdit as Edited, Restored};
+    use ProducerEditKind::{Checksum, EntryPoint, ImageBase, SizeOfImage};
+    let path = shared_tmp::process_directory("snapshot-restore-").join("origin-bytes.bin");
+    std::fs::write(&path, (0u8..36).collect::<Vec<_>>()).unwrap();
+    let width = AddressWidth::Bits32;
+    let memory = PieceMemory::map(
+        [(2, 4), (11, 5), (21, 3), (28, 8)]
+            .into_iter()
+            .map(|(start, len)| Piece::new(BASE + start, len, &path, start, Permission::READ))
+            .collect(),
+        width,
+    )
+    .unwrap();
+    let mut module = ModulePart::new(BASE, 26, "synthetic");
+    for (start, len, kind) in [
+        (12, 2, ImageBase),
+        (22, 2, SizeOfImage),
+        (4, 4, Checksum),
+        (16, 2, Checksum),
+        (9, 1, EntryPoint),
+        (1, 3, SizeOfImage),
+    ] {
+        module = module.edit(ProducerEdit::new(start, len, kind));
+    }
+    module = module
+        .restore(13, PieceRef::bytes([0xaa]), ImageBase)
+        .restore(5, PieceRef::bytes([0xbb, 0xcc]), Checksum);
+    let snapshot = ProcessSnapshot::from_parts(
+        SnapshotParts::new(ProcessArchitecture::X86, width)
+            .memory(memory)
+            .module(ModulePart::new(BASE + 32, 2, "second"))
+            .module(module),
+    )
+    .unwrap();
+    let rows = [
+        // Queries, expected start/end, expected origin (offsets relative to BASE).
+        (0..1, 0, 1, Hole),
+        (1..2, 0, 2, Hole),
+        (2..4, 2, 4, Edited(SizeOfImage)),
+        (4..5, 4, 5, Edited(Checksum)),
+        (5..6, 5, 6, Restored(Checksum)),
+        (6..8, 6, 9, Hole),
+        (8..9, 8, 9, Hole),
+        (9..10, 8, 11, Hole),
+        (10..11, 10, 11, Hole),
+        (11..12, 11, 12, Captured),
+        (12..13, 12, 13, Edited(ImageBase)),
+        (13..14, 13, 14, Restored(ImageBase)),
+        (14..16, 14, 16, Captured),
+        (16..18, 16, 21, Hole),
+        (18..21, 18, 21, Hole),
+        (21..22, 21, 22, Captured),
+        (22..24, 22, 24, Edited(SizeOfImage)),
+        (24..26, 24, 26, Hole),
+    ];
+    for (offsets, lo, hi, origin) in rows {
+        for off in offsets {
+            let s = snapshot.origin_at_if_searched(BASE + off);
+            assert_eq!(
+                (s.origin, s.start, s.end, s.module),
+                (origin, BASE + lo, BASE + hi, Some(BASE)),
+                "offset {off}"
+            );
+        }
+    }
+    // One captured range crosses both ends of a second module with no edits.
+    for (lo, hi, origin, module) in [
+        (26, 28, Origin::Unknown, None),
+        (28, 32, Captured, None),
+        (32, 34, Captured, Some(BASE + 32)),
+        (34, 36, Captured, None),
+    ] {
+        for off in lo..hi {
+            let s = snapshot.origin_at_if_searched(BASE + off);
+            assert_eq!(
+                (s.origin, s.start, s.end, s.module),
+                (origin, BASE + lo, BASE + hi, module)
+            );
+        }
+    }
+    // Querying without a file search above did not resolve the holes.
+    // The cross-capture restore supplies only its one captured byte.
+    let view = snapshot.memory(OriginSet::IMAGE);
+    assert_eq!(view.read_u8(BASE + 5).unwrap(), 0xbb);
+    assert!(view.read_u8(BASE + 6).is_err());
+    assert_eq!(snapshot.origin_at(BASE + 6).origin, Origin::NoFile);
+    assert_eq!(view.read_u8(BASE + 13).unwrap(), 0xaa);
+    assert!(
+        snapshot
+            .memory(OriginSet::CURRENT)
+            .read_u8(BASE + 13)
+            .is_err()
+    );
+}

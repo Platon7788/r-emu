@@ -2508,16 +2508,6 @@ enum Source {
 }
 
 impl ProcessSnapshot {
-    /// The module index holding `addr`: the one whose base is the highest at
-    /// or below it, when `addr` is below its end.
-    fn module_index(&self, addr: u64) -> Option<usize> {
-        let modules = &self.inner.modules;
-        let index = modules
-            .partition_point(|module| module.base <= addr)
-            .checked_sub(1)?;
-        (addr < modules[index].end()).then_some(index)
-    }
-
     /// The memory-map row holding `addr`, and the bounds the map puts on a
     /// span there: `(row, start, end)`.
     fn row_at(&self, addr: u64) -> (Option<&SnapshotRegion>, u64, u64) {
@@ -2561,11 +2551,10 @@ impl ProcessSnapshot {
             },
             None => (None, prev_captured_end, next_captured),
         };
-        let module = self.module_index(addr);
-        let next_module = {
-            let i = inner.modules.partition_point(|m| m.base <= addr);
-            inner.modules.get(i).map_or(u64::MAX, |m| m.base)
-        };
+        // One partition locates the containing module or both neighbours in a gap.
+        let next = inner.modules.partition_point(|m| m.base <= addr);
+        let previous = next.checked_sub(1);
+        let module = previous.filter(|&i| addr < inner.modules[i].end());
         let span = |start: u64, end: u64, origin: Origin, module: Option<u64>| OriginSpan {
             start,
             end,
@@ -2575,11 +2564,8 @@ impl ProcessSnapshot {
 
         let Some(index) = module else {
             // Outside every module.
-            let prev_module_end = {
-                let i = inner.modules.partition_point(|m| m.base <= addr);
-                i.checked_sub(1)
-                    .map_or(0, |i| inner.modules[i].end().min(addr))
-            };
+            let prev_module_end = previous.map_or(0, |i| inner.modules[i].end().min(addr));
+            let next_module = inner.modules.get(next).map_or(u64::MAX, |m| m.base);
             if let Some((start, end)) = captured {
                 return Resolved {
                     span: span(
@@ -2609,10 +2595,15 @@ impl ProcessSnapshot {
         let module = &inner.modules[index];
         let (base, end) = (module.base, module.end());
         let rva = addr - base;
-        // Producer edits over captured bytes.
-        let edit_at = module.edits.iter().find(|edit| {
-            u64::from(edit.rva) <= rva && rva < u64::from(edit.rva) + u64::from(edit.len)
-        });
+        // Producer edits over captured bytes. Validated edits are disjoint
+        // and sorted: their exclusive ends are also in increasing order.
+        let (before, rest) = module.edits.split_at(
+            module
+                .edits
+                .partition_point(|edit| u64::from(edit.rva) + u64::from(edit.len) <= rva),
+        );
+        let mut later = rest.iter().peekable();
+        let edit_at = later.next_if(|edit| u64::from(edit.rva) <= rva);
         if let (Some(edit), Some((cap_start, cap_end))) = (edit_at, captured) {
             let mut edit_start = base + u64::from(edit.rva);
             let mut edit_end = (edit_start + u64::from(edit.len)).min(end);
@@ -2655,18 +2646,15 @@ impl ProcessSnapshot {
                 source: Source::Captured,
             };
         }
-        // The edits' bounds around `addr`, for the spans that are not edits.
-        let mut left = base;
-        let mut right = end;
-        for edit in &module.edits {
-            let edit_start = base + u64::from(edit.rva);
-            let edit_end = edit_start.saturating_add(u64::from(edit.len)).min(end);
-            if edit_end <= addr {
-                left = left.max(edit_end);
-            } else if addr < edit_start {
-                right = right.min(edit_start);
-            }
-        }
+        // The edits' bounds around an unedited byte. In a capture hole the
+        // covering edit is not evidence: use the neighbours on either side,
+        // not the boundaries of that edit.
+        let left = before.last().map_or(base, |edit| {
+            (base + u64::from(edit.rva))
+                .saturating_add(u64::from(edit.len))
+                .min(end)
+        });
+        let right = later.next().map_or(end, |edit| base + u64::from(edit.rva));
         if let Some((cap_start, cap_end)) = captured {
             return Resolved {
                 span: span(
