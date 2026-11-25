@@ -62,6 +62,9 @@ use crate::thread_context::{ProcessArchitecture, ThreadContext};
 
 pub(crate) mod folder;
 mod key;
+mod thread_view;
+
+pub use thread_view::ThreadViewRefusal;
 
 pub(crate) use folder::{FolderPassport, KeyFile, KeyInputs, LegacyPlan};
 pub use key::{KeyMismatch, KeyRefusal, SnapshotKey, SnapshotKeyVersion};

@@ -225,3 +225,47 @@ fn producer_findings_are_aggregated_one_entry_per_code_and_reason() {
     keys.dedup();
     assert_eq!(keys.len(), before, "{keys:?}");
 }
+
+/// A freshly authored folder, not a minidump, offline file lookup or a live process.
+#[test]
+fn selected_view_proves_the_listed_thread_from_the_folder_bytes() {
+    use rdex::facts::MemoryTrait;
+    use rdex::origin::OriginSet;
+    use rdex::process_snapshot::ThreadViewRefusal;
+    use rdex::teb_worlds::{TebProof, TebWidth};
+    let root = dir("listed-thread-view");
+    let mut f = folder();
+    for (tid, address) in [(1001_u32, 0x3f0000_u32), (1002, 0x3f3000)] {
+        let mut page = vec![0; 0x1000];
+        page[0x18..0x1c].copy_from_slice(&address.to_le_bytes());
+        page[0x24..0x28].copy_from_slice(&tid.to_le_bytes());
+        let address = u64::from(address);
+        f.thread(tid, address, None);
+        f.row(
+            address,
+            0x1000,
+            "commit",
+            "private",
+            0x04,
+            address,
+            Some(page),
+        );
+    }
+    f.write(&root);
+    let s = snapshot(&root);
+    for tid in [1002, 1001] {
+        let (teb, mem) = s
+            .thread_memory(tid, TebWidth::Bits32, OriginSet::CURRENT)
+            .unwrap();
+        assert_eq!(teb.proof, TebProof::Listed);
+        assert_eq!(mem.read_u32(teb.address + 0x24).unwrap(), tid);
+    }
+    assert!(matches!(
+        s.thread_memory(1001, TebWidth::Bits64, OriginSet::IMAGE),
+        Err(ThreadViewRefusal::WorldNotHeld(TebWidth::Bits64))
+    ));
+    assert!(matches!(
+        s.thread_memory(3, TebWidth::Bits32, OriginSet::CURRENT),
+        Err(ThreadViewRefusal::UnknownThread(3))
+    ));
+}
