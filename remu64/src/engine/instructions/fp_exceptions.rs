@@ -92,8 +92,8 @@
 //!   and status calculation. Rounded and truncating conversions to signed
 //!   GPRs or packed doublewords also apply DAZ before integer conversion.
 //!   VEX FMA normalizes all three active inputs before computing the single
-//!   rounded result and its sticky flags. ADD/SUB, MUL/DIV and FMA implement
-//!   masked FTZ on each final result; this is not general FTZ support.
+//!   rounded result and its sticky flags. Narrowing to f32, ADD/SUB, MUL/DIV
+//!   and FMA implement masked FTZ on each final result; this is not general FTZ support.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
@@ -715,10 +715,12 @@ pub(crate) fn widen_with_flags(src: f32, mxcsr: u32) -> (f64, u32) {
 pub(crate) fn narrow_with_flags(src: f64, mxcsr: u32) -> (f32, u32) {
     let src = src.with_daz(mxcsr);
     let mode = RoundingMode::from_mxcsr(mxcsr);
-    (
-        mode.narrow_f64_to_f32(src),
-        convert_float_flags::<f64, f32>(mode, src),
-    )
+    let flags = FpFlags::new();
+    let value = with_masked_ftz(&flags, mxcsr, |lane| {
+        lane.raise(convert_float_flags::<f64, f32>(mode, src));
+        mode.narrow_f64_to_f32(src)
+    });
+    (value, flags.take())
 }
 
 /// Everything `CVTSI2SS`/`CVTSI2SD`/`CVTDQ2PS`/`CVTDQ2PD` and their VEX forms

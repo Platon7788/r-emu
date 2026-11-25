@@ -322,6 +322,8 @@ whereas two subnormal operands divided by one another raise invalid operation.
 Scalar and packed conversions between `f32` and `f64` apply DAZ in the
 source precision: widening a negative subnormal then yields negative zero;
 with FTZ clear, narrowing a normal double can still yield a subnormal single.
+With FTZ set and underflow masked, a tiny conversion result is flushed to
+signed zero with UE and PE. Widening does not flush a normal result.
 For scalar conversions to signed 32/64-bit GPRs and packed conversions to
 signed doublewords, DAZ makes a subnormal input an exact integer zero, with
 no new precision flag. This also holds for the truncating forms that ignore RC.

@@ -1585,7 +1585,13 @@ fn vex_narrowing_value_and_flags_at_the_range_boundaries() {
 // Pin the discontinuities instead of waiting for the random float generator
 // to hit a neighbour of a perfect square or the last subnormal. The reference
 // executes exactly the bytes given to the emulator and captures all MXCSR bits.
-fn compare_unary_boundaries(bytes: &[u8], width: u32, wide: bool, extra: &[u64]) -> usize {
+fn compare_unary_boundaries(
+    bytes: &[u8],
+    width: u32,
+    wide: bool,
+    extra: &[u64],
+    ftz: bool,
+) -> usize {
     use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
     use crate::state::{RAX_INDEX, RSP_INDEX, X86State};
 
@@ -1622,10 +1628,12 @@ fn compare_unary_boundaries(bytes: &[u8], width: u32, wide: bool, extra: &[u64])
         has_daz || std::env::var("REMU64_REQUIRE_AVX").as_deref() != Ok("1"),
         "strict unary FP oracle requires host DAZ"
     );
-    let controls: &[u32] = if has_daz {
-        &[0, 4, DAZ, DAZ | 4]
-    } else {
-        &[0, 4]
+    const FTZ: u32 = 1 << 15;
+    let controls: &[u32] = match (has_daz, ftz) {
+        (true, false) => &[0, 4, DAZ, DAZ | 4],
+        (false, false) => &[0, 4],
+        (true, true) => &[FTZ, FTZ | 0x34, FTZ | DAZ, FTZ | DAZ | 0x34],
+        (false, true) => &[FTZ, FTZ | 0x34],
     };
     let mut comparisons = 0;
     let uniform = [
@@ -1701,7 +1709,7 @@ fn sqrt_boundary_sse_against_hardware() {
         (32, asm(|a| a.sqrtps(xmm0, xmm2))),
         (64, asm(|a| a.sqrtpd(xmm0, xmm2))),
     ] {
-        compare_unary_boundaries(&bytes, width, false, &[]);
+        compare_unary_boundaries(&bytes, width, false, &[], false);
     }
 }
 
@@ -1718,12 +1726,30 @@ fn sqrt_boundary_vex_against_hardware() {
         (32, asm(|a| a.vsqrtps(ymm0, ymm2))),
         (64, asm(|a| a.vsqrtpd(ymm0, ymm2))),
     ] {
-        compare_unary_boundaries(&bytes, width, true, &[]);
+        compare_unary_boundaries(&bytes, width, true, &[], false);
     }
 }
 
 #[test]
 fn float_width_daz_against_hardware() {
+    compare_float_width(false);
+}
+
+#[test]
+fn float_width_masked_ftz_against_hardware() {
+    let has_ftz = crate::mxcsr_mask::host_mxcsr_mask() & (1 << 15) != 0;
+    if has_ftz {
+        compare_float_width(true);
+    } else {
+        assert_ne!(
+            std::env::var("REMU64_REQUIRE_AVX").as_deref(),
+            Ok("1"),
+            "strict width oracle requires FTZ"
+        );
+    }
+}
+
+fn compare_float_width(ftz: bool) {
     let avx = crate::avx::host_has_avx();
     let mut forms = vec![
         (32, asm(|a| a.cvtss2sd(xmm0, xmm2))),
@@ -1745,6 +1771,10 @@ fn float_width_daz_against_hardware() {
     // the delivered f32 is an exact subnormal or rounds to zero or infinity.
     let tiny = f64::from(f32::from_bits(1));
     let max = f64::from(f32::MAX).to_bits();
+    // On opposite sides of the halfway point both rounding and tininess
+    // matter; include both signs and the exact minimum normal as controls.
+    let n = f64::from(f32::MIN_POSITIVE);
+    let mid = (n - 0.5 * tiny).to_bits();
     let f64_edges = [
         tiny.to_bits(),
         (-tiny).to_bits(),
@@ -1752,6 +1782,14 @@ fn float_width_daz_against_hardware() {
         (-0.5 * tiny).to_bits(),
         f64::from(f32::MIN_POSITIVE).to_bits() - 1,
         f64::from(f32::MIN_POSITIVE).to_bits() + 1,
+        mid - 1,
+        mid,
+        mid + 1,
+        (1 << 63) | (mid - 1),
+        (1 << 63) | mid,
+        (1 << 63) | (mid + 1),
+        n.to_bits(),
+        (-n).to_bits(),
         max - 1,
         max + 1,
     ];
@@ -1759,9 +1797,9 @@ fn float_width_daz_against_hardware() {
     let form_count = forms.len();
     for (width, bytes) in forms {
         let extra: &[u64] = if width == 64 { &f64_edges } else { &[] };
-        count += compare_unary_boundaries(&bytes, width, avx, extra);
+        count += compare_unary_boundaries(&bytes, width, avx, extra, ftz);
     }
-    println!("float-width DAZ: {count} hardware comparisons across {form_count} forms");
+    println!("float-width DAZ (FTZ={ftz}): {count} hardware comparisons across {form_count} forms");
 }
 
 #[test]
@@ -2250,7 +2288,7 @@ fn float_to_int_daz_against_hardware() {
             raw(2147483647.5),
             raw(-2147483648.5),
         ];
-        count += compare_unary_boundaries(&bytes, width, avx, &extra);
+        count += compare_unary_boundaries(&bytes, width, avx, &extra, false);
     }
     println!("float-to-int DAZ: {count} hardware comparisons across {form_count} forms");
 }

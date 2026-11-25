@@ -725,3 +725,32 @@ fn masked_ftz_applies_only_to_the_fused_result() {
         }
     }
 }
+
+#[test]
+fn masked_ftz_narrows_only_tiny_lanes() {
+    let tiny = -f64::from(f32::from_bits(1));
+    let normal = f64::from(f32::MIN_POSITIVE);
+    let code = assemble(|a| {
+        a.ldmxcsr(dword_ptr(rsi))?;
+        a.vcvtpd2ps(xmm0, xmmword_ptr(rsi + 16))
+    });
+    for ftz in [false, true] {
+        for prior in [0, 0x14] {
+            let mut e = engine();
+            let mode = 0x1f80 | prior | if ftz { 0x8000 } else { 0 };
+            e.memory.write_u32(AREA, mode).unwrap();
+            e.memory.write_u64(AREA + 16, tiny.to_bits()).unwrap();
+            e.memory.write_u64(AREA + 24, normal.to_bits()).unwrap();
+            e.ymm_write(Register::YMM0, [u128::MAX; 2]);
+            e.memory.write(CODE, &code).unwrap();
+            e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+            let low = if ftz { 0x8000_0000u32 } else { 0x8000_0001 };
+            let bits = u128::from(low) | (u128::from(f32::MIN_POSITIVE.to_bits()) << 32);
+            assert_eq!(
+                (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                ([bits, 0], mode | if ftz { 0x30 } else { 0 }),
+                "narrow FTZ={ftz} prior={prior:#x}"
+            );
+        }
+    }
+}
