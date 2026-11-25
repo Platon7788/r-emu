@@ -15,6 +15,9 @@ fn program(bits: u8) -> PeProcess {
         text.resize(at + 32, 0x90)
     }
     text.extend([0x0f, 0x77, 0xc3]); // EMMS: an ordinary unsupported-instruction error.
+    // Win64 structure-return control: store 42 through RCX and return the pointer.
+    text.resize(96, 0x90);
+    text.extend([0x48, 0xc7, 0x01, 42, 0, 0, 0, 0x48, 0x89, 0xc8, 0xc3]);
     let f = if bits == 32 {
         Fixture::x86()
     } else {
@@ -38,7 +41,11 @@ fn ordinary_calls_preserve_the_existing_unchecked_policy() {
             (e.get_return_value(), e.vm_context.engine.cpu.mxcsr),
             (42, 0x1f00)
         );
-        println!("legacy bits={bits} returned=42 mxcsr=0x1f00");
+        println!(
+            "simd legacy bits={bits} returned={} mxcsr={:#06x}",
+            e.get_return_value(),
+            e.vm_context.engine.cpu.mxcsr
+        );
     }
 }
 
@@ -68,6 +75,15 @@ fn checked_refusal_keeps_the_exact_boundary_and_other_errors_keep_their_type() {
                     e.budget_spent().unwrap().instructions
                 ),
                 (41, 0x1f00, 3)
+            );
+            let rdex::MaskedSimdRunError::Unmasked { rip, mxcsr } = err.downcast_ref().unwrap()
+            else {
+                unreachable!()
+            };
+            println!(
+                "simd checked bits={bits} windows={installed} offset={} mxcsr={mxcsr:#06x} retired={}",
+                rip - start,
+                e.budget_spent().unwrap().instructions
             );
             e.reset_call_stack();
             let next = e.execute_function(start + 32, vec![]).unwrap_err();
@@ -138,4 +154,49 @@ fn nested_shim_cannot_swallow_a_real_profile_refusal_and_report_success() {
     x.set_require_masked_simd(false);
     x.execute_function(slot, vec![]).unwrap();
     assert_eq!((seen.get(), x.get_return_value()), (2, 73));
+    let rdex::MaskedSimdRunError::Unmasked { rip, .. } = error.downcast_ref().unwrap() else {
+        unreachable!()
+    };
+    println!(
+        "simd nested offset={} recovery={}",
+        rip - start,
+        x.get_return_value()
+    );
+}
+
+#[test]
+fn variadic_refusal_invalidates_the_previous_hidden_return() {
+    use rdex::{ArgumentType, ReturnKind};
+    let pe = program(64);
+    let start = pe.base() + u64::from(TEXT_RVA);
+    let mut e = FunctionExecutor::new(&pe).unwrap();
+    e.enable_tracing(false);
+    e.set_require_masked_simd(true);
+    let call = |e: &mut FunctionExecutor<'_>, ip| {
+        e.execute_win64_variadic_function(
+            ip,
+            vec![ArgumentType::Integer(1)],
+            vec![ArgumentType::Float32(2.5)],
+            ReturnKind::ViaHiddenPointer { size: 8 },
+        )
+    };
+    let value = |e: &FunctionExecutor<'_>| {
+        u64::from_le_bytes(e.read_return_struct().unwrap().try_into().unwrap())
+    };
+    call(&mut e, start + 96).unwrap();
+    let before = value(&e);
+    assert_eq!(before, 42);
+    e.reset_call_stack();
+    let err = call(&mut e, start).unwrap_err();
+    assert!(
+        matches!(err.downcast_ref(),Some(rdex::MaskedSimdRunError::Unmasked{rip,mxcsr:0x1f00}) if *rip==start+14)
+    );
+    let stale = e.read_return_struct().is_ok();
+    assert!(!stale);
+    e.reset_call_stack();
+    e.vm_context.engine.cpu.mxcsr = 0x1f80;
+    call(&mut e, start + 96).unwrap();
+    let after = value(&e);
+    assert_eq!(after, 42);
+    println!("simd variadic before={before} stale={stale} after={after}");
 }

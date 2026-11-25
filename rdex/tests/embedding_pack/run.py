@@ -33,7 +33,16 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
-SCHEMA = 13
+SCHEMA = 14
+SIMD_SOURCE = "examples/rdex-downstream/tests/masked_simd.rs"
+SIMD_ARGS = ["--test-threads=1", "--color", "never", "--show-output"]
+SIMD_CASES = (
+    "ordinary_calls_preserve_the_existing_unchecked_policy",
+    "checked_refusal_keeps_the_exact_boundary_and_other_errors_keep_their_type",
+    "nested_shim_cannot_swallow_a_real_profile_refusal_and_report_success",
+    "variadic_refusal_invalidates_the_previous_hidden_return",
+)
+
 CAPTURE_SOURCE = "examples/rdex-downstream/examples/capture_calls.rs"
 # Byte length and SHA-256 of the authored Memory64List captures.
 CAPTURE_INPUTS = {
@@ -58,6 +67,7 @@ FORK_SOURCE = "remu64/tests/common/forked_calls.rs"
 FORK_ARGS = [FORK_CASE, *CORE_FLAGS]
 HOOK_SOURCE = "examples/remu64-downstream/examples/memory_hooks.rs"
 SOURCES = (
+    SIMD_SOURCE,
     CAPTURE_SOURCE,
     "rdex/tests/synth_dump/mod.rs",
     CANCEL_SOURCE,
@@ -167,6 +177,18 @@ def checked_cases(output, required):
     if missing:
         raise ValueError(f"missing or duplicate executed case(s): {missing}")
     return passed
+
+
+def checked_masked_simd(stdout):
+    checked_cases(stdout, SIMD_CASES)
+    expected = [f"simd legacy bits={bits} returned=42 mxcsr=0x1f00" for bits in (32, 64)]
+    expected += [f"simd checked bits={bits} windows={win} offset=14 mxcsr=0x1f00 retired=3"
+                 for bits in (32, 64) for win in ("false", "true")]
+    expected += ["simd nested offset=14 recovery=73", "simd variadic before=42 stale=false after=42"]
+    rows = sorted(line for line in stdout.splitlines() if line.startswith("simd "))
+    if rows != sorted(expected):
+        raise ValueError("incorrect or missing masked SIMD execution evidence")
+    return rows
 
 
 def checked_rep_trace(stderr):
@@ -339,8 +361,11 @@ def execute(profile, report):
     checked_returns(proc.stdout)
     opts = ["--features", "rdex-defaults"] if profile == "default" else []
     external = cargo("--bin", CONSUMER, "--example", "snapshot_origins", "--example", "win32_calls",
-                     "--example", "resource_budget", "--example", "capture_calls", "--test", "controller_causes", "--manifest-path", manifest, "--target-dir", target_dir, *opts)
+                     "--example", "resource_budget", "--example", "capture_calls", "--test", "controller_causes",
+                     "--test", "masked_simd", "--manifest-path", manifest, "--target-dir", target_dir, *opts)
     captured = artifact(external, "capture_calls", "example")
+    simd = artifact(external, "masked_simd", "test")
+    report["steps"][-1]["simd_artifact"] = simd
     linked = artifact(external, "rdex", "lib")
     report["steps"][-1]["capture_artifacts"] = [linked, captured]
     if linked["package_id"] != lib["package_id"] or sorted(linked["features"]) != features:
@@ -406,6 +431,13 @@ def execute(profile, report):
     report["resource_budget"] = dict(source=str(pin(root / BUDGET_SOURCE)), executable=str(budget_program),
                                      package_id=consumer_id, library=str(pin(rlibs[0])),
                                      witness=checked_resource_budget(proc.stdout))
+    if (simd["package_id"] != consumer_id or simd["profile"]["test"] is not True
+            or Path(simd["target"]["src_path"]).resolve() != root / SIMD_SOURCE):
+        raise ValueError("unexpected masked SIMD test artifact")
+    simd_program = pin(simd["executable"])
+    proc = command([runner, "host-lock", "--", simd_program, *SIMD_ARGS])
+    report["masked_simd"] = dict(executable=str(simd_program), library=str(pin(rlibs[0])),
+                                 witness=checked_masked_simd(proc.stdout))
     causes = artifact(external, "controller_causes", "test")
     if causes["package_id"] != consumer_id or not causes["profile"]["test"]:
         raise ValueError("expected the independent consumer's controller tests")

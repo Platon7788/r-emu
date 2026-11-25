@@ -6,6 +6,7 @@ from pathlib import Path, PureWindowsPath
 import re
 
 from hook_rows import checked_memory_hooks
+from run import SIMD_ARGS, SIMD_SOURCE, checked_masked_simd
 from run import CAPTURE_INPUTS, CAPTURE_SOURCE, checked_capture_calls
 from run import (CANCEL_SOURCE, checked_guest_cancel, BUDGET_SOURCE, checked_resource_budget, HOOK_SOURCE, CASES, CONTROLLER_CASES, CORE_MANIFEST, FORK_ARGS, FORK_SOURCE, REP_ARGS, SCHEMA, SOURCES,
                  checked_cases, checked_downstream, checked_fork_reset, checked_rep_trace,
@@ -233,6 +234,24 @@ def profile(j, name, commit):
             "cancellation summary differs from launched example")
     for width, outcome in cancel.items():
         fixtures["guest_cancel_pe" + width] = outcome["fixture_sha256"]
+    simd = j["masked_simd"]
+    binary = PureWindowsPath(simd["executable"])
+    row = build_step["simd_artifact"]
+    require([v for k, v in zip(external, external[1:]) if k == "--test"].count("masked_simd") == 1
+            and row["reason"] == "compiler-artifact" and row["profile"]["test"] is True
+            and row["package_id"] == client["package_id"] and row["target"]["kind"] == ["test"]
+            and row["target"]["name"] == "masked_simd"
+            and PureWindowsPath(row["target"]["src_path"]) == root / SIMD_SOURCE
+            and PureWindowsPath(row["executable"]) == binary and binary.is_absolute()
+            and re.fullmatch(r"masked_simd-[0-9a-f]+\.exe", binary.name)
+            and PureWindowsPath(external[external.index("--target-dir") + 1]) in binary.parents
+            and simd["library"] == client["rdex"], "wrong checked SIMD build or target")
+    invocation = [simd["executable"], *SIMD_ARGS]
+    require([s["command"][3:] for s in steps[steps.index(build_step)+1:]
+             if s["command"][1:4] == ["host-lock", "--", simd["executable"]]] == [invocation],
+            "expected one unfiltered checked SIMD execution after its build")
+    simd_rows = checked_masked_simd(output(invocation))
+    require(simd_rows == simd["witness"], "checked SIMD summary disagrees with process")
     typed = j["controller_causes"]
     out = output([typed["executable"], "--test-threads=1", "--color", "never"])
     require(checked_cases(out, CONTROLLER_CASES) == typed["passed"], "inconsistent controller cases")
@@ -244,7 +263,7 @@ def profile(j, name, commit):
         require(out == j[key]["stdout"], f"inconsistent {key} output")
         check(out)
     return {"features": features, "tests": {k: len(v) for k, v in j["passed"].items()},
-            "controller_tests": len(typed["passed"]), "core_rep_trace": core["witness"],
+            "masked_simd": simd_rows, "controller_tests": len(typed["passed"]), "core_rep_trace": core["witness"],
             "core_fork_reset": fork["witness"], "core_memory_hooks": hook_counts,
             "capture_calls": dump_rows, "resource_budget": result, "guest_cancel": cancel, "guest_cancel_features": probe["features"]}, (rustc, sources, fixtures)
 

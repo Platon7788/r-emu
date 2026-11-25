@@ -168,6 +168,21 @@ def exercise(minimal, default):
     reject("no independent capture seed", lambda j: capture_step(j,"--check").update(
         stdout=capture_step(j,"--check")["stdout"].replace("first=54","first=42")))
     reject("capture summary edited", lambda j: j["capture_calls"]["witness"]["capture-64-7-full.dmp"].update(source=8))
+    def simd_run(j):
+        return next(s for s in j["steps"] if s["command"][1:4] == ["host-lock", "--", j["masked_simd"]["executable"]])
+
+    reject("schema before checked SIMD", lambda j: j.update(schema=13))
+    reject("missing checked SIMD", lambda j: j.pop("masked_simd"))
+    reject("not a SIMD test", lambda j: next(s for s in j["steps"] if "simd_artifact" in s)["simd_artifact"]["profile"].update(test=False))
+    reject("missing SIMD source pin", lambda j: j["sha256"].pop(next(k for k in j["sha256"] if k.endswith("masked_simd.rs"))))
+    reject("wrong SIMD library", lambda j: j["masked_simd"].update(library=j["guest_cancel"]["library"]))
+    reject("filtered SIMD cases", lambda j: simd_run(j)["command"].append("ordinary_calls"))
+    reject("no SIMD execution", lambda j: j["steps"].remove(simd_run(j)))
+    reject("SIMD run before build", lambda j: j["steps"].insert(3, j["steps"].pop(j["steps"].index(simd_run(j)))))
+    reject("incorrect SIMD boundary", lambda j: simd_run(j).update(stdout=simd_run(j)["stdout"].replace("offset=14", "offset=15")))
+    reject("stale variadic output", lambda j: simd_run(j).update(stdout=simd_run(j)["stdout"].replace("stale=false", "stale=true")))
+    reject("outer shim claims success", lambda j: simd_run(j).update(stdout=simd_run(j)["stdout"].replace("recovery=73", "recovery=0")))
+    reject("altered SIMD summary", lambda j: j["masked_simd"]["witness"].pop())
     print(f"1 real pair accepted; {checks} invalid pairs rejected")
 
 

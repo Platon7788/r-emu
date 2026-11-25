@@ -366,7 +366,17 @@ Resetting the first child's memory restores the backing value 1 and output
 sentinel 0x55aa, not the fork point or its CPU state. The sibling and parent
 retain their values. Both execution orders must appear in `core_fork_reset`.
 
-Schema 13 also executes functions from six small, repository-authored minidumps
+Schema 14 requires the ordinary rdex-only `masked_simd` test program in both
+profiles. It checks the actual refusal IP, MXCSR and retired count on both guest
+widths, with and without Windows services. The unchecked control still returns
+42. A nested shim cannot swallow the refusal; a failed Win64 variadic call
+does not publish the previous hidden return buffer. Resetting the call stack
+and restoring masked MXCSR allows the next valid call. The pair validator
+requires the selected test artifact and its unfiltered process output, not
+just a producer-supplied pass count. Receipts are local test evidence, not
+signed build attestations.
+
+The pack also executes functions from six small, repository-authored minidumps
 through the ordinary `MinidumpLoader` and `FunctionExecutor` APIs. Distinct
 32-bit and 64-bit files differ in their captured data byte (7 or 19) or lack
 the second page of a two-page routine. The first call returns 42 or 54; its
