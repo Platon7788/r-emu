@@ -422,6 +422,20 @@ impl ExecutionController {
         }
     }
 
+    pub(crate) fn execute_guest_with_profile<P: ProcessTrait + ?Sized>(
+        checked: bool,
+        engine: &mut GuestEngine,
+        start: u64,
+        end: u64,
+        hooks: &mut ExecutionHooks<'_, '_, P>,
+    ) -> Result<()> {
+        if checked {
+            engine.with_masked_simd_profile(|e| Self::execute_guest(e, start, end, hooks))?
+        } else {
+            Self::execute_guest(engine, start, end, hooks)
+        }
+    }
+
     /// Turn a failure at `rip` into a message naming the module, the
     /// disassembled instruction and its raw bytes — then return it as an
     /// error.

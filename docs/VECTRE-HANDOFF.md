@@ -526,6 +526,16 @@ cargo +stable run --offline --locked --manifest-path examples/remu64-downstream/
 cargo +stable test --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --test mxcsr_profile
 ```
 
+For an ordinary `rdex` caller, `FunctionExecutor::set_require_masked_simd(true)`
+selects the same admission rule for subsequent function calls (default: off).
+Match `error.downcast_ref::<rdex::MaskedSimdRunError>()` for `Unmasked { rip,
+mxcsr }`; ordinary failures retain their own types. Same-engine nested starts
+and raw resumes share the check, even when a shim catches the child error and
+restores the CPU. A refusal does not roll back prior guest instructions, undo
+host effects, or deliver an architectural SIMD exception. Repair the guest
+controls and prepare a new call, or explicitly opt back into legacy behavior.
+The guard does not constrain independently constructed or cloned engines.
+
 The example reports a completed addition (`eax=42`), refuses the same addition
 after an unmasking `LDMXCSR` (`rip=0x1003`, unchanged `eax=41`), then reports
 an unmapped instruction fetch at `0x2000` as an engine failure, not a profile

@@ -207,6 +207,7 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// truthfully after the run a stop ended.
     stop_requested: bool,
     host_worker: Worker,
+    simd_profile: mxcsr_profile::Admission,
     work: InstructionBudget,
     calls: call_budget::CallBudget,
     wall: wall_time_budget::WallTimeBudget,
@@ -255,6 +256,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             mode,
             stop_requested: false,
             host_worker: Worker::Ready,
+            simd_profile: Default::default(),
             work: InstructionBudget::default(),
             calls: Default::default(),
             wall: Default::default(),
@@ -302,6 +304,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             mode,
             stop_requested: false,
             host_worker: Worker::Ready,
+            simd_profile: Default::default(),
             work: InstructionBudget::default(),
             calls: Default::default(),
             wall: Default::default(),
@@ -775,7 +778,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// and fresh bounds. A normal stop returns `Ok(())`, an execution error
     /// returns `Err`.
     pub fn emu_resume_with_hooks<H: HookManager<M, PS>>(&mut self, hooks: &mut H) -> Result<()> {
-        if self.work.enabled() || self.wall.limit.is_some() {
+        if self.work.enabled() || self.wall.limit.is_some() || self.simd_profile.active() {
             return self.emu_start_with_hooks(self.cpu.rip, 0, 0, 0, hooks);
         }
         let scope = RunScope::enter(self)?;
@@ -825,17 +828,36 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         count: usize,
         hooks: &mut H,
     ) -> Result<RunStop> {
+        // Select at entry. Ordinary hot dispatch retains its no-op admission closure.
+        if self.simd_profile.active() {
+            if let Some(plain) = hooks.as_no_hooks() {
+                return ExecutionContext::new(self, plain, true).emu_start(
+                    begin,
+                    until,
+                    timeout,
+                    count,
+                    Self::admit_masked_simd,
+                );
+            }
+            return ExecutionContext::new(self, hooks, false).emu_start(
+                begin,
+                until,
+                timeout,
+                count,
+                Self::admit_masked_simd,
+            );
+        }
         if let Some(plain) = hooks.as_no_hooks() {
             return ExecutionContext::new(self, plain, true).emu_start(
                 begin,
                 until,
                 timeout,
                 count,
-                |_, _| true,
+                |_, _| Ok(()),
             );
         }
         ExecutionContext::new(self, hooks, false)
-            .emu_start(begin, until, timeout, count, |_, _| true)
+            .emu_start(begin, until, timeout, count, |_, _| Ok(()))
     }
 }
 
@@ -1303,7 +1325,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64, A>
 
 impl<'a, H, M, const PS: u64, A> HookManager<M, PS> for OrchestratingHooks<'a, H, M, PS, A>
 where
-    A: FnMut(u64, &CpuState) -> bool,
+    A: FnMut(u64, &mut Engine<M, PS>) -> Result<()>,
     H: HookManager<M, PS>,
     M: MemoryTrait<PS>,
 {
@@ -1330,10 +1352,12 @@ where
         }
 
         engine.check_work_boundary()?;
-        if !(self.admit)(address, &engine.cpu) {
-            return Ok(HookAction::Stop);
+        (self.admit)(address, engine)?;
+        let action = self.user_hooks.on_pre_code(engine, address)?;
+        if action == HookAction::Continue && !engine.stop_requested() {
+            (self.admit)(address, engine)?;
         }
-        self.user_hooks.on_pre_code(engine, address)
+        Ok(action)
     }
 
     fn on_code(
@@ -1342,9 +1366,10 @@ where
         address: u64,
         size: usize,
     ) -> Result<HookAction> {
+        (self.admit)(address, engine)?;
         let user_action = self.user_hooks.on_code(engine, address, size)?;
-        if user_action == HookAction::Continue && !(self.admit)(address, &engine.cpu) {
-            return Ok(HookAction::Stop);
+        if user_action == HookAction::Continue {
+            (self.admit)(address, engine)?;
         }
         if self.max_instructions != 0 && user_action != HookAction::Stop {
             self.instruction_count += 1;
@@ -1503,7 +1528,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         until: u64,
         timeout: u64,
         count: usize,
-        admit: impl FnMut(u64, &CpuState) -> bool,
+        admit: impl FnMut(u64, &mut Engine<M, PS>) -> Result<()>,
     ) -> Result<RunStop> {
         let scope = RunScope::enter(self.engine)?;
         scope.engine.stop_requested = false;

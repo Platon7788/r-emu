@@ -206,9 +206,22 @@ pub struct FunctionExecutor<'a> {
     /// [`ReturnKind::ViaHiddenPointer`]. Read it back with
     /// [`read_return_struct`](Self::read_return_struct).
     return_slot: Option<(u64, usize)>,
+    require_masked_simd: bool,
 }
 
 impl<'a> FunctionExecutor<'a> {
+    /// Require all six guest MXCSR exceptions to remain masked at instruction
+    /// admission. Default is false. Applies to fixed, variadic, Win32 and same-engine
+    /// nested runs; refusal is downcastable to [`crate::MaskedSimdRunError`].
+    /// This refuses an unsupported profile, not an architectural SIMD trap.
+    pub fn set_require_masked_simd(&mut self, required: bool) {
+        self.require_masked_simd = required;
+    }
+    /// Whether function execution uses the masked SIMD profile.
+    pub fn requires_masked_simd(&self) -> bool {
+        self.require_masked_simd
+    }
+
     /// Atomically replace absolute engine ceilings. The executor begins with
     /// no ceilings. Calls, nested guest runs and later invocations share the
     /// same ledgers; a failed replacement does not replenish any resource.
@@ -272,6 +285,7 @@ impl<'a> FunctionExecutor<'a> {
             environment: None,
             zero_fill: ZeroPageFiller::new(),
             return_slot: None,
+            require_masked_simd: false,
         };
 
         executor.setup_stack()?;
@@ -649,7 +663,8 @@ impl<'a> FunctionExecutor<'a> {
             hooks = hooks.with_environment(environment);
         }
 
-        ExecutionController::execute_guest(
+        ExecutionController::execute_guest_with_profile(
+            self.require_masked_simd,
             &mut self.vm_context.engine,
             function_address,
             return_address,
@@ -744,7 +759,8 @@ impl<'a> FunctionExecutor<'a> {
             hooks = hooks.with_environment(environment);
         }
 
-        ExecutionController::execute_guest(
+        ExecutionController::execute_guest_with_profile(
+            self.require_masked_simd,
             &mut self.vm_context.engine,
             function_address,
             return_address,

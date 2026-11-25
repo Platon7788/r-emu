@@ -187,6 +187,18 @@ fn fuel_loop(h: &mut Code) {
     h.op(&[0xff, 0xc9, 0x75, 0xf6]); // dec ecx; jnz back to increment
 }
 fn make_fixture(case: Case, fuel: bool, outer_padding: usize) -> Vec<u8> {
+    let mut emit = fuel_loop;
+    fixture_with_handler(
+        case,
+        outer_padding,
+        if fuel { Some(&mut emit) } else { None },
+    )
+}
+fn fixture_with_handler(
+    case: Case,
+    outer_padding: usize,
+    mut body: Option<&mut dyn FnMut(&mut Code)>,
+) -> Vec<u8> {
     let mut b = pe_header();
     let mut main = Code::new(ENTRY);
     for _ in 0..outer_padding {
@@ -220,8 +232,10 @@ fn make_fixture(case: Case, fuel: bool, outer_padding: usize) -> Vec<u8> {
         h.op(&[0x48, 0x83, 0xc4, 0x28]);
         h.rip(&[0xc7, 0x05], TARGET_ENTERED, &1u32.to_le_bytes());
         match case {
-            Case::Emms if fuel => fuel_loop(&mut h),
-            Case::Emms => h.op(&[0x0f, 0x77]),
+            Case::Emms => match body.as_mut() {
+                Some(write) => write(&mut h),
+                None => h.op(&[0x0f, 0x77]),
+            },
             Case::ReadHole => {
                 h.op(&[0xb8]);
                 h.op(&HOLE.to_le_bytes());
@@ -240,8 +254,10 @@ fn make_fixture(case: Case, fuel: bool, outer_padding: usize) -> Vec<u8> {
         h.op(&[0x3d, 0x05, 0, 0, 0xc0]);
         let not_av = h.jne();
         h.rip(&[0xff, 0x05], AV, &[]);
-        if fuel && case == Case::ReadHole {
-            fuel_loop(&mut h);
+        if case == Case::ReadHole
+            && let Some(write) = body
+        {
+            write(&mut h);
         }
         h.bind(not_av);
         h.op(&[0x31, 0xc0, 0xc3]); // CONTINUE_SEARCH; NO remove or target op
@@ -601,5 +617,51 @@ fn actual_nested_handlers_share_one_absolute_instruction_budget() {
         // iterations INSIDE the handler, at either nesting depth. A per-child
         // counter could report exactly N yet fail this independent guest witness.
         assert_eq!(run(0), run(12) + 4, "nesting depth {depth}");
+    }
+}
+
+#[test]
+fn checked_mxcsr_preserves_the_actual_refusing_handler_boundary() {
+    const CONTROL: u32 = DATA + 60;
+    for (case, depth) in [(Case::Emms, 1), (Case::ReadHole, 2)] {
+        let mut next = 0;
+        let mut bytes = fixture_with_handler(
+            case,
+            0,
+            Some(&mut |h: &mut Code| {
+                h.rip(&[0x0f, 0xae, 0x15], CONTROL, &[]); // LDMXCSR [RIP+disp32]
+                next = BASE + u64::from(h.rva) + h.b.len() as u64;
+                h.rip(&[0xff, 0x05], FUEL_TICKS, &[]); // must not execute
+            }),
+        );
+        put32(&mut bytes, raw(CONTROL), 0x1f00);
+        let pe = PeProcess::from_bytes("handler-profile.bin", &bytes).unwrap();
+        let mut x = FunctionExecutor::new(&pe).unwrap();
+        x.enable_tracing(false);
+        x.install_windows_environment().unwrap();
+        x.bind_pe_imports(pe.image()).unwrap();
+        x.set_require_masked_simd(true);
+        let err = x
+            .execute_function(BASE + u64::from(ENTRY), vec![])
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<rdex::MaskedSimdRunError>(),Some(rdex::MaskedSimdRunError::Unmasked{rip,mxcsr:0x1f00}) if *rip==next),
+            "{err:#}"
+        );
+        assert_eq!(
+            (
+                word(&x, ENTRIES),
+                word(&x, BP),
+                word(&x, AV),
+                word(&x, FUEL_TICKS)
+            ),
+            (depth, 1, depth - 1, 0)
+        );
+        selected_controls(&x);
+        x.reset_call_stack();
+        x.vm_context.engine.cpu.mxcsr = 0x1f80;
+        x.execute_function(BASE + u64::from(POSITIVE), vec![])
+            .unwrap();
+        assert_eq!(x.get_return_value(), 42);
     }
 }
