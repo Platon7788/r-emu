@@ -2203,6 +2203,17 @@ bits, and both entire 4 KiB pages. Other flag bits are not a comparison
 criterion. These are functional checks, not host CPU oracles, workload coverage
 claims, or speed measurements: the captured peer DLL uses the debug CRT.
 
+**Machine-readable pre-timing check.** Run `python -B remu64/tests/peer_receipt/check.py`
+from a checkout with the standalone consumer's stable dependencies cached.
+It authenticates the archived input and output bytes by their pinned SHA-256,
+checks that the checked-in scalar table describes the same initial state and
+observed final state, then runs the current standalone Rust consumer offline.
+It outputs one JSON report. Audit success (exit 0) does **not** admit a timing
+row. Use `--require-timing-row ID` for that decision: exit 2 means the row
+is not admitted; exit 1 means no valid audit. Today all twelve rows are
+excluded: four have functional-only debug CRT evidence and eight have no SIMD
+peer observations. No Unicorn executable is bundled or run.
+
 **Before comparing benchmark times**, validate the actual workload generators:
 `cargo test -p remu64 --test bench_shape_contract` checks the jump, page and
 counter boundaries; `cargo run -p remu64 --example verify_bench_shapes` checks

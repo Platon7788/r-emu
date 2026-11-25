@@ -68,6 +68,15 @@ fn current_engine_matches_frozen_unicorn_states() {
         .lines()
         .filter(|s| !s.starts_with('#') && !s.is_empty());
     let mut ids = Vec::new();
+    let mode = EngineMode::Mode64;
+    let code_perm = Permission::READ | Permission::EXEC;
+    let data_perm = Permission::READ | Permission::WRITE;
+    let (timeout, count) = (0, 100_000);
+    println!(
+        "peer_profile mode={mode:?} code_base={CODE} data_base={DATA} page_size={PAGE} code_permissions={} data_permissions={} api_timeout={timeout} count_fuse={count}",
+        code_perm.bits(),
+        data_perm.bits()
+    );
     for row in include_str!("fixtures/unicorn-2.1.4-state.tsv")
         .lines()
         .filter(|s| !s.is_empty() && !s.starts_with('#'))
@@ -92,13 +101,9 @@ fn current_engine_matches_frozen_unicorn_states() {
         let code = bytes(code);
         let end = hex(end);
         assert_eq!(end, CODE + code.len() as u64, "{id}: terminal address");
-        let mut e = Engine::new(EngineMode::Mode64);
-        e.memory
-            .map(CODE, PAGE, Permission::READ | Permission::EXEC)
-            .unwrap();
-        e.memory
-            .map(DATA, PAGE, Permission::READ | Permission::WRITE)
-            .unwrap();
+        let mut e = Engine::new(mode);
+        e.memory.map(CODE, PAGE, code_perm).unwrap();
+        e.memory.map(DATA, PAGE, data_perm).unwrap();
         e.memory.write_code(CODE, &code).unwrap();
         e.memory.write(DATA, &page(data)).unwrap();
         for (reg, val) in REGS.into_iter().zip(regs(initial)) {
@@ -106,7 +111,7 @@ fn current_engine_matches_frozen_unicorn_states() {
         }
         e.reg_write(Register::RFLAGS, hex(flags));
 
-        e.emu_start(CODE, end, 0, 100_000)
+        e.emu_start(CODE, end, timeout, count)
             .unwrap_or_else(|err| panic!("{id}: {err}"));
         assert_eq!(e.reg_read(Register::RIP), end, "{id}: stopped early");
         for (reg, expected) in REGS.into_iter().zip(regs(want_regs)) {
