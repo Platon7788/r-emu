@@ -99,8 +99,8 @@ use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
 
 use super::{
-    RoundingMode, SseFloat, compare_predicate, float_to_int_checked, sse_binary, sse_max, sse_min,
-    sse_unary,
+    IntegerStatus, RoundingMode, SseFloat, compare_predicate, float_to_int_checked, sse_binary,
+    sse_max, sse_min, sse_unary,
 };
 use crate::HookManager;
 use crate::engine::ExecutionContext;
@@ -744,12 +744,10 @@ pub(crate) fn int_to_float_flags<D: SseFloat>(int: i64) -> u32 {
 /// Everything `CVT[T]SS2SI`, `CVT[T]SD2SI`, `CVT[T]PS2DQ` and `CVT[T]PD2DQ`
 /// raise for one lane, and the integer they produce.
 ///
-/// `invalid` comes from [`float_to_int_checked`] rather than being derived a
-/// second time here: that function already answers "did the rounded value fit",
-/// the handlers already act on its answer to produce the integer indefinite,
-/// and a second derivation is a second place for the boundary — `-2^63` fits
-/// and `+2^63` does not — to be wrong. Task 102's registry called this "a wire
-/// away", and this is the wire.
+/// The range and precision decisions come from [`float_to_int_checked`].
+/// An invalid lane raises IE, not IE | PE, even if rounding changed it.
+/// Flags from other lanes or earlier instructions are not discarded.
+///
 ///
 /// Apply DAZ in the original precision, before a subnormal single can
 /// become a normal double. After that step widening is exact, so both widths
@@ -763,16 +761,11 @@ pub(crate) fn flagged_float_to_int<T: SseFloat + Into<f64>>(
     mxcsr: u32,
 ) -> i64 {
     let value = src.with_daz(mxcsr).into();
-    let (int, invalid) = float_to_int_checked(value, dst_bits, mode);
-    flags.raise(if invalid {
-        // Not `IE | PE`, even when the value that did not fit was also
-        // inexact. Measured on the host: `CVTSD2SI eax, 2147483647.5` rounds
-        // to 2^31, does not fit, and reports `IE` by itself.
-        IE
-    } else if mode.round(value) == value {
-        0
-    } else {
-        PE
+    let (int, status) = float_to_int_checked(value, dst_bits, mode);
+    flags.raise(match status {
+        IntegerStatus::Exact => 0,
+        IntegerStatus::Inexact => PE,
+        IntegerStatus::Invalid => IE,
     });
     int
 }

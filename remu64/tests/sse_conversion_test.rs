@@ -462,3 +462,6 @@ fn float_to_integer_conversions_produce_the_integer_indefinite_value() {
         }
     }
 }
+
+#[path = "common/cvt_boundaries.rs"]
+mod cvt_boundaries;

@@ -69,56 +69,37 @@ pub(crate) fn integer_indefinite(dst_bits: u32) -> i64 {
     }
 }
 
-/// The integer an x86 float-to-integer conversion produces from `value`, for a
-/// destination of `dst_bits` bits, rounding or truncating as the instruction
-/// says — and whether producing it was an **invalid operation**, which is to
-/// say whether the rounded value did not fit.
-///
-/// Shared by the SSE `CVT*` family and by x87's `FIST`/`FISTP`, because the two
-/// rules that make this more than an `as` cast are the same for both.
-///
-/// **Out of range is not saturation.** When the rounded result does not fit,
-/// the conversion signals the invalid-operation exception, and masked — as it
-/// is by default and as remu64 always leaves it — returns the integer
-/// indefinite value. NaN and the infinities take the same path. Rust's `as`
-/// clamps to the destination's maximum instead, which produces a plausible
-/// number where the architecture produces an unmistakable one, and so hides the
-/// overflow from any code that checks for it.
-///
-/// The rounding is chosen by `mode`. For the round-to-nearest case note that
-/// `f64::round` rounds ties *away from zero* and so disagrees on the halfway
-/// values (2.5 to 3 rather than to 2); [`RoundingMode::Nearest`] uses
-/// `round_ties_even`, which is what MXCSR RC = 00 actually does.
-///
-/// **There used to be a `float_to_int` beside this that threw the flag away**,
-/// and every SSE conversion called it. Task 103 gave those handlers the
-/// invalid-operation flag they had been discarding — through
-/// `fp_exceptions::flagged_float_to_int`, which is the only caller that needs
-/// to know the rule — and the discarding wrapper had no callers left.
-///
-/// The flag has to come from here rather than be reconstructed by the caller,
-/// because the indefinite value is not a reliable marker of overflow: it is the
-/// most negative integer of the destination width, and that is also a perfectly
-/// ordinary in-range result. `FIST m16int` of `-32768.5` rounds to `-32768`,
-/// stores `0x8000`, and signals nothing; a caller that inferred overflow from
-/// the stored bits — even one that also asked whether the value had changed,
-/// which conflates "had a fraction" with "did not fit" — reports an exception
-/// the hardware does not, measured. That was the bug in `execute_fist` and its
-/// copy in `execute_fisttp`, and moving the answer in here is what leaves one
-/// encoding of the rule for the whole family to share.
-pub(crate) fn float_to_int_checked(value: f64, dst_bits: u32, mode: RoundingMode) -> (i64, bool) {
+/// Classification of one rounded lane, independent of previously sticky flags.
+pub(crate) enum IntegerStatus {
+    Exact,
+    Inexact,
+    Invalid,
+}
+
+/// Convert once: status and destination must describe the same rounded value.
+/// A valid minimum and the masked-invalid integer indefinite have identical
+/// bits. Range therefore takes priority over precision; do not infer status
+/// from the output integer. The x87 path makes its own check in F80 precision.
+pub(crate) fn float_to_int_checked(
+    value: f64,
+    dst_bits: u32,
+    mode: RoundingMode,
+) -> (i64, IntegerStatus) {
     let rounded = mode.round(value);
-    // A destination of `b` bits holds [-2^(b-1), 2^(b-1) - 1]. Since `rounded`
-    // is integral, the upper test can be the exclusive `< 2^(b-1)`, which is
-    // the only form that works at 64 bits — `i64::MAX as f64` rounds *up* to
-    // 2^63, one past the range rather than the last value in it. NaN fails both
-    // comparisons and so lands on the indefinite value with the out-of-range
-    // cases rather than needing a test of its own.
-    let limit = 2f64.powi(dst_bits as i32 - 1);
-    if rounded >= -limit && rounded < limit {
-        (rounded as i64, false)
+    let min = integer_indefinite(dst_bits);
+    // Signed minima are powers of two and exactly representable even for
+    // i64::MIN. Negate *after* conversion for the exclusive upper bound:
+    // i64::MAX cannot be represented exactly in f64. NaNs fail this test.
+    let lower = min as f64;
+    if rounded >= lower && rounded < -lower {
+        let status = if rounded == value {
+            IntegerStatus::Exact
+        } else {
+            IntegerStatus::Inexact
+        };
+        (rounded as i64, status)
     } else {
-        (integer_indefinite(dst_bits), true)
+        (min, IntegerStatus::Invalid)
     }
 }
 
