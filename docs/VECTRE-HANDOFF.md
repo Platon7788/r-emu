@@ -2332,6 +2332,28 @@ This is a remu64 correctness check; it is not an observed Unicorn result.
 Decode, fetch, buffer-building and permission microbenchmarks do not execute a
 guest program and are not peer instruction-throughput rows.
 
+**Portable untimed replay.** Export the six actual engine input images and their
+observed states (two starts each), with no Criterion sampling or ratios timer:
+
+```powershell
+cargo +stable run --offline --locked --release -p remu64 --example verify_bench_shapes -- --replay-jsonl | Set-Content -Encoding utf8 shapes.jsonl
+# Require cargo exit zero before using its output.
+python -B remu64/tests/peer_receipt/shapes.py shapes.jsonl --images guest-pages
+python -B remu64/tests/peer_receipt/test_shapes.py shapes.jsonl
+```
+
+The checker validates all six rows before writing a **new** directory, checks
+four independently pinned payload digests, and reports a SHA-256 for each
+page-padded image. For a peer replay use a fresh x86-64 engine per row, map
+only the indicated pages at 0x1000 with RWX permissions, and initialize all
+16 GPRs, RIP and RFLAGS as listed. Start at `begin` twice on the **same**
+engine with the specified count, zero end and zero timeout. Do not reset the
+registers, flags or memory between passes. Compare all GPRs in `gpr_order`,
+RIP and RFLAGS and require every mapped byte (including padding) unchanged
+after each pass. No guest outside these arithmetic fixtures is needed. This
+receipt alone is not a Unicorn observation and cannot admit timing.
+
+
 ### 1.6 Opening a dumper folder (`rdex::dump_folder::DumpFolder`; task ARCH-AUDIT-2a2, 2026-10-19, facts version 24, published)
 
 A vex0r folder — manifest v1, or v2 as vex0r 0.1.0 writes it, or your

@@ -110,10 +110,33 @@ fn check_image(e: &Engine<OwnedMemory>, code: &[u8]) {
     );
 }
 
+/// Architectural state observed through the engine API, in GPRS order.
+pub struct State {
+    pub rip: u64,
+    pub gprs: [u64; 16],
+    pub rflags: u64,
+}
+
+impl State {
+    fn read(e: &Engine<OwnedMemory>) -> Self {
+        Self {
+            rip: e.reg_read(Register::RIP),
+            gprs: GPRS.map(|reg| e.reg_read(reg)),
+            rflags: e.reg_read(Register::RFLAGS),
+        }
+    }
+}
+
+pub struct Verified {
+    pub image: Vec<u8>,
+    pub initial: State,
+    pub after: Vec<State>,
+}
+
 /// A fresh mapped engine for a sequence of starts. `None` uses the benchmark's
 /// ordinary initial register state; `Some` seeds a carry and wraparound witness.
-/// Returns the observed RIP, RAX, RBX and RFLAGS after each checked pass.
-pub fn verify(shape: Shape, counts: &[usize], seed: Option<(u64, u64)>) -> Vec<[u64; 4]> {
+/// Return the actual mapped code payload and the complete observed GPR states.
+pub fn verify(shape: Shape, counts: &[usize], seed: Option<(u64, u64)>) -> Verified {
     assert!(
         !counts.is_empty() && !counts.contains(&0),
         "count zero would be unlimited"
@@ -136,7 +159,9 @@ pub fn verify(shape: Shape, counts: &[usize], seed: Option<(u64, u64)>) -> Vec<[
     }
     assert_eq!(GPRS.map(|r| e.reg_read(r)), regs);
     assert_eq!(e.reg_read(Register::RFLAGS), flags);
-    let mut observed = Vec::with_capacity(counts.len());
+    let initial = State::read(&e);
+    check_image(&e, &code);
+    let mut after = Vec::with_capacity(counts.len());
     for (pass, &n) in counts.iter().enumerate() {
         let ip = shape.step(n as u64, &mut regs, &mut flags);
         let sink = workloads::run_engine(&mut e, n);
@@ -145,26 +170,15 @@ pub fn verify(shape: Shape, counts: &[usize], seed: Option<(u64, u64)>) -> Vec<[
             (ip, ip),
             "{shape:?} pass {pass} count {n}"
         );
-        assert_eq!(
-            GPRS.map(|r| e.reg_read(r)),
-            regs,
-            "{shape:?} pass {pass} count {n}"
-        );
-        assert_eq!(
-            e.reg_read(Register::RFLAGS),
-            flags,
-            "{shape:?} pass {pass} count {n}"
-        );
+        let state = State::read(&e);
+        assert_eq!(state.gprs, regs, "{shape:?} pass {pass} count {n}");
+        assert_eq!(state.rflags, flags, "{shape:?} pass {pass} count {n}");
         check_image(&e, &code);
-        observed.push(
-            [
-                Register::RIP,
-                Register::RAX,
-                Register::RBX,
-                Register::RFLAGS,
-            ]
-            .map(|r| e.reg_read(r)),
-        );
+        after.push(state);
     }
-    observed
+    Verified {
+        image: code,
+        initial,
+        after,
+    }
 }
