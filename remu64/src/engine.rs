@@ -34,6 +34,7 @@
 // here suppressing a lint nothing raises.
 #![expect(clippy::neg_cmp_op_on_partial_ord)]
 
+mod call_budget;
 mod decode_cache;
 mod instruction_budget;
 use instruction_budget::{InstructionBudget, Phase, RunScope};
@@ -202,6 +203,7 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// truthfully after the run a stop ended.
     stop_requested: bool,
     work: InstructionBudget,
+    calls: Option<call_budget::CallBudget>,
     /// Decoded instructions, keyed by address and **validated against the bytes
     /// on every hit**, so that nothing a caller or a hook does to
     /// [`memory`](Self::memory) can make it answer with a stale instruction.
@@ -247,6 +249,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             mode,
             stop_requested: false,
             work: InstructionBudget::default(),
+            calls: None,
             decode_cache: DecodeCache::new(),
             code_segments: Vec::new(),
         }
@@ -268,6 +271,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             mode,
             stop_requested: false,
             work: InstructionBudget::default(),
+            calls: None,
             decode_cache: DecodeCache::new(),
             code_segments: Vec::new(),
         }

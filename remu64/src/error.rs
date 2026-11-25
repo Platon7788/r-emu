@@ -332,8 +332,8 @@ pub enum EmulatorError {
     /// is expressed in the same unit as `limit`.
     ///
     /// An engine with an instruction budget refuses before the next
-    /// instruction or REP element, with `spent == limit`. The other resources
-    /// do not yet have runtime enforcement. See [`budget`](crate::budget).
+    /// instruction or REP element; a call budget refuses admission to the next
+    /// service. Both report `spent == limit`. Time and memory limits are not enforced. See [`budget`](crate::budget).
     ///
     /// The three fields are inline rather than boxed because they come to 24
     /// bytes, which is exactly what the `String` variants already cost — the

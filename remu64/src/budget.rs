@@ -13,8 +13,9 @@
 //! Pass [`Budget::instructions`] to
 //! [`Engine::set_instruction_budget`](crate::Engine::set_instruction_budget)
 //! to enforce deterministic retirement across starts, resumes and nested runs.
-//! The other fields describe planned limits; setting them in a `Budget` value
-//! does not enable wall-time, call or host-memory enforcement.
+//! Pass [`Budget::calls`] to [`Engine::set_call_budget`](crate::Engine::set_call_budget)
+//! to limit admissions to host services. Wall time and host memory do not
+//! yet have runtime enforcement.
 //!
 //! # "Unlimited" is spelled `None`
 //!
@@ -41,7 +42,7 @@ use std::time::Duration;
 /// unlimited in every field.
 ///
 /// See the [module documentation](self) for what `None` means and why a budget
-/// belongs to an engine rather than to a run. Only the instruction field currently has an enforcing engine API.
+/// belongs to an engine rather than to a run. The instruction and call fields have independent enforcing APIs.
 ///
 /// # `Copy`, and why that is safe to offer here
 ///
@@ -102,7 +103,8 @@ pub struct Budget {
     ///
     /// `None`: unlimited.
     ///
-    /// Charged by **H2-E** (`Engine::charge_call`, called by the embedder).
+    /// The embedder calls [`Engine::charge_call`](crate::Engine::charge_call)
+    /// before servicing a call. Admitted work is not refunded on error.
     pub calls: Option<u64>,
     /// How many bytes of **host** memory the guest's mappings may cost.
     ///

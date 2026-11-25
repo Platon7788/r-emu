@@ -4274,3 +4274,111 @@ fn a_value_the_dump_does_not_list_is_still_a_handle_from_nowhere() {
         HandleStatus::Unknown
     );
 }
+
+#[test]
+fn serviced_call_budget_is_shared_by_import_and_bound_syscall() {
+    use std::{cell::Cell, rc::Rc};
+    let mut e = executor();
+    let hits = Rc::new(Cell::new(0u64));
+    let observed = Rc::clone(&hits);
+    let env = e.windows_environment().unwrap();
+    let addr = env
+        .register("CounterFixture", ShimAbi::stdcall(0), move |_| {
+            observed.set(observed.get() + 1);
+            Ok(40 + observed.get())
+        })
+        .unwrap();
+    env.bind_syscall(0x99, "CounterFixture").unwrap();
+    let import = assemble(|a| {
+        a.sub(rsp, 0x28)?;
+        a.mov(rax, addr)?;
+        a.call(rax)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+    let bound = assemble(|a| {
+        a.mov(eax, 0x99u32)?;
+        a.syscall()?;
+        a.ret()
+    });
+    e.vm_context.engine.set_call_budget(Some(2)).unwrap();
+    assert_eq!(run(&mut e, &import).unwrap(), 41);
+    assert_eq!(run(&mut e, &bound).unwrap(), 42);
+    for body in [&bound, &import] {
+        let err = run(&mut e, body).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<remu64::EmulatorError>(),
+                Some(remu64::EmulatorError::BudgetExhausted {
+                    resource: remu64::BudgetResource::Calls,
+                    limit: 2,
+                    spent: 2
+                })
+            ),
+            "{err:#}"
+        );
+    }
+    assert_eq!(hits.get(), 2);
+    assert_eq!(e.vm_context.engine.call_budget(), Some((2, 2)));
+    e.vm_context.engine.set_call_budget(None).unwrap();
+    assert_eq!(run(&mut e, &bound).unwrap(), 43);
+}
+
+#[test]
+fn serviced_call_budget_refuses_registered_import_before_reading_stack() {
+    let mut e = executor();
+    let addr = trampoline(&mut e, "GetProcessHeap");
+    let engine = &mut e.vm_context.engine;
+    engine.set_call_budget(Some(0)).unwrap();
+    engine.reg_write(remu64::Register::RIP, addr + 1);
+    engine.reg_write(remu64::Register::RSP, UNCAPTURED);
+    let result = e.environment.as_mut().unwrap().on_interrupt(engine, 3, 1);
+    assert!(
+        matches!(
+            result,
+            Err(remu64::EmulatorError::BudgetExhausted {
+                resource: remu64::BudgetResource::Calls,
+                limit: 0,
+                spent: 0
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(engine.reg_read(remu64::Register::RSP), UNCAPTURED);
+    // Admission precedes ABI marshalling. Once admitted, even its failure costs one.
+    engine.set_call_budget(Some(1)).unwrap();
+    assert!(matches!(
+        e.environment.as_mut().unwrap().on_interrupt(engine, 3, 1),
+        Err(remu64::EmulatorError::UnmappedMemory { .. })
+    ));
+    assert_eq!(engine.call_budget(), Some((1, 1)));
+}
+
+#[test]
+fn serviced_call_budget_does_not_charge_unbound_or_unimplemented_services() {
+    let mut e = executor();
+    let addr = e
+        .windows_environment()
+        .unwrap()
+        .declare("NoCounterFixture")
+        .unwrap();
+    e.vm_context.engine.set_call_budget(Some(0)).unwrap();
+    let unbound = assemble(|a| {
+        a.mov(eax, 0x99u32)?;
+        a.syscall()?;
+        a.ret()
+    });
+    let declared = assemble(|a| {
+        a.mov(rax, addr)?;
+        a.call(rax)?;
+        a.ret()
+    });
+    for body in [&unbound, &declared] {
+        let err = run(&mut e, body).unwrap_err();
+        assert!(!matches!(
+            err.downcast_ref::<remu64::EmulatorError>(),
+            Some(remu64::EmulatorError::BudgetExhausted { .. })
+        ));
+        assert_eq!(e.vm_context.engine.call_budget(), Some((0, 0)));
+    }
+}

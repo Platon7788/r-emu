@@ -1601,6 +1601,11 @@ impl WindowsEnvironment {
     ) -> Result<()> {
         let name = self.state.trampolines.name_at(site)?.to_string();
         let shim_abi = self.state.trampolines.abi_at(site)?;
+        // Registered services are admitted before reading guest arguments or
+        // the return address. A merely declared import has no handler.
+        if shim_abi.is_some() {
+            engine.charge_call()?;
+        }
 
         // **One `match` for all four**, not four matches on the same value: a
         // 32-bit return address read beside a 64-bit stack adjustment is a
@@ -1690,20 +1695,23 @@ impl WindowsEnvironment {
                     };
                     let alignment = alignment.ok().flatten();
                     let stopped = match contract {
-                        Ok(contract) => self
-                            .state
-                            .run_records
-                            .assist
-                            .as_mut()
-                            .expect("installed")
-                            .contract(
-                                engine,
-                                index,
-                                &contract,
-                                entry_sp,
-                                (self.layout.stack().base, self.layout.stack().end()),
-                                alignment,
-                            )?,
+                        Ok(contract) => {
+                            // An explicit substitute for an unimplemented import is a host service too.
+                            engine.charge_call()?;
+                            self.state
+                                .run_records
+                                .assist
+                                .as_mut()
+                                .expect("installed")
+                                .contract(
+                                    engine,
+                                    index,
+                                    &contract,
+                                    entry_sp,
+                                    (self.layout.stack().base, self.layout.stack().end()),
+                                    alignment,
+                                )?
+                        }
                         Err(()) => Some(probe_contract::ContractStop::Refused),
                     };
                     if let Some(stop) = stopped {
@@ -1749,6 +1757,7 @@ impl WindowsEnvironment {
                         if let Some(sp) =
                             after.filter(|sp| pointer_bytes == 8 || *sp <= u64::from(u32::MAX))
                         {
+                            engine.charge_call()?;
                             self.state
                                 .run_records
                                 .assist
@@ -2799,6 +2808,8 @@ impl WindowsEnvironment {
             ))
         })?;
 
+        // Only a bound service gets here. No trampoline is involved in this route.
+        engine.charge_call()?;
         let entry_rsp = engine.try_reg_read(Register::RSP)?;
         let trap = Trap {
             entry_rsp,
