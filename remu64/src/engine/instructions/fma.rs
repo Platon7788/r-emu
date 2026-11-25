@@ -102,7 +102,7 @@
 //!   directions cap at `±MAX`. Measured on `MAX*2 + 0`.
 
 use super::avx_arithmetic::keep_above;
-use super::fp_exceptions::{FpFlags, fma_flags};
+use super::fp_exceptions::{FpFlags, fma_flags, with_masked_ftz};
 use super::{RoundingMode, SseFloat};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
@@ -594,15 +594,17 @@ fn fma_half<T: FmaFloat>(
             T::from_lane(src2 >> shift).with_daz(mxcsr),
             T::from_lane(src3 >> shift).with_daz(mxcsr),
         );
-        let value = fma_lane(
-            flags,
-            m1,
-            m2,
-            addend,
-            form.negate_product,
-            form.negate_addend != form.flips(lane),
-            mode,
-        );
+        let value = with_masked_ftz(flags, mxcsr, |flags| {
+            fma_lane(
+                flags,
+                m1,
+                m2,
+                addend,
+                form.negate_product,
+                form.negate_addend != form.flips(lane),
+                mode,
+            )
+        });
         result |= value.to_lane() << shift;
     }
     result

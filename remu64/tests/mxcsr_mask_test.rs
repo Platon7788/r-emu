@@ -690,3 +690,38 @@ fn masked_ftz_after_add_sub_cancellation() {
         }
     }
 }
+
+#[test]
+fn masked_ftz_applies_only_to_the_fused_result() {
+    const N: u64 = 1 << 52;
+    const SIGN: u64 = 1 << 63;
+    let code = assemble(|a| {
+        a.ldmxcsr(dword_ptr(rsi))?;
+        a.vfmadd213pd(xmm0, xmm1, xmmword_ptr(rsi + 16))
+    });
+    let pack = |lo: u64, hi: u64| u128::from(lo) | (u128::from(hi) << 64);
+    for ftz in [false, true] {
+        for daz in [false, true] {
+            let mut e = engine();
+            let mode = 0x1f84 | if ftz { 0x8000 } else { 0 } | if daz { 0x40 } else { 0 };
+            e.memory.write_u32(AREA, mode).unwrap();
+            e.memory.write_u64(AREA + 16, 0).unwrap();
+            e.memory.write_u64(AREA + 24, N).unwrap();
+            e.ymm_write(Register::YMM0, [pack(SIGN | N, N), u128::MAX]);
+            e.xmm_write(Register::XMM1, pack(0.5f64.to_bits(), 0.5f64.to_bits()));
+            e.memory.write(CODE, &code).unwrap();
+            e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+            // The second lane's product is subnormal, but its fused sum is
+            // exactly 1.5 * MIN_NORMAL. Flushing the product would lose half.
+            let tiny = SIGN | if ftz { 0 } else { N / 2 };
+            assert_eq!(
+                (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                (
+                    [pack(tiny, N + N / 2), 0],
+                    mode | if ftz { 0x30 } else { 0 }
+                ),
+                "fused FTZ={ftz} DAZ={daz}"
+            );
+        }
+    }
+}

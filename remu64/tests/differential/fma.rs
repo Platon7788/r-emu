@@ -1065,23 +1065,23 @@ fn run_registers(cases: Vec<Case>) {
     if !host_has_fma() || !crate::avx::host_has_avx() {
         return;
     }
-    if crate::mxcsr_mask::host_mxcsr_mask() & 0x40 != 0 {
-        let count: usize = cases.iter().map(check_daz_inputs).sum();
+    if crate::mxcsr_mask::host_mxcsr_mask() & 0x8040 == 0x8040 {
+        let count: usize = cases.iter().map(check_mxcsr_modes).sum();
         println!(
-            "FMA DAZ: {count} hardware comparisons across {} forms",
+            "FMA DAZ/FTZ: {count} hardware comparisons across {} forms",
             cases.len()
         );
     } else {
         assert_ne!(
             std::env::var("REMU64_REQUIRE_FMA").as_deref(),
             Ok("1"),
-            "strict FMA oracle requires DAZ"
+            "strict FMA oracle requires DAZ and FTZ"
         );
     }
     crate::avx::run(cases);
 }
 
-fn check_daz_inputs(case: &Case) -> usize {
+fn check_mxcsr_modes(case: &Case) -> usize {
     use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
     use crate::state::{RSP_INDEX, X86State};
     let mut oracle = NativeOracle::new();
@@ -1120,6 +1120,15 @@ fn check_daz_inputs(case: &Case) -> usize {
         [one + 1, one - 2, sign | one],
         [sign, one, 0],
         [normal, one - normal, 0],
+        // Product tiny, final sum normal; or product normal, final sum tiny.
+        [normal, one - normal, normal],
+        [normal, one, sign | (normal + 1)],
+        [sign | normal, one - normal, 0],
+        // Same rounded minimum normal under nearest in gradual mode; only
+        // one exact result signals underflow before it rounds to that bit pattern.
+        [normal, one - 1, 0],
+        [normal + 1, one - 2, 0],
+        [normal, one, sign | normal],
     ];
     let mixed = [
         ([1, inf, qnan, sign], [sign, normal, inf, 1]),
@@ -1137,8 +1146,8 @@ fn check_daz_inputs(case: &Case) -> usize {
             input.ymm_hi[i] = pack(hi);
         }
         for rc in 0..4 {
-            for control in [0, 4, 0x40, 0x44] {
-                input.mxcsr = 0x1f80 | (rc << 13) | control; // FTZ clear, exceptions masked
+            for control in [0, 4, 0x40, 0x44, 0x8000, 0x8034, 0x8040, 0x8074] {
+                input.mxcsr = 0x1f80 | (rc << 13) | control; // exceptions masked
                 let (hw, _) = oracle.run(&input, &stack);
                 assert!(oracle.last_fault().is_none());
                 let (cpu, _, end) =
@@ -1155,6 +1164,6 @@ fn check_daz_inputs(case: &Case) -> usize {
             }
         }
     }
-    assert_eq!(count, (triples.len() + 1) * 16);
+    assert_eq!(count, (triples.len() + 1) * 32);
     count
 }

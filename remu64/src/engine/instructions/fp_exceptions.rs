@@ -92,8 +92,8 @@
 //!   and status calculation. Rounded and truncating conversions to signed
 //!   GPRs or packed doublewords also apply DAZ before integer conversion.
 //!   VEX FMA normalizes all three active inputs before computing the single
-//!   rounded result and its sticky flags. Scalar and packed floating ADD/SUB and MUL/DIV
-//!   implement FTZ with underflow masked; this is not general FTZ support.
+//!   rounded result and its sticky flags. ADD/SUB, MUL/DIV and FMA implement
+//!   masked FTZ on each final result; this is not general FTZ support.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
@@ -1316,7 +1316,7 @@ fn pack_mul_div<T: SseFloat>(
 /// on the subnormal grid: UE, not just the delivered exponent, catches that
 /// case. Sticky flags from other lanes or earlier instructions must not.
 #[inline]
-fn with_masked_ftz<T: SseFloat>(
+pub(super) fn with_masked_ftz<T: SseFloat>(
     flags: &FpFlags,
     mxcsr: u32,
     compute: impl FnOnce(&FpFlags) -> T,
