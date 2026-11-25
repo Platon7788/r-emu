@@ -54,8 +54,8 @@
 
 use super::packed_conversion::packed_madd_wd;
 use super::packed_integer::{
-    mpsadbw_lane, packed_abs, packed_horizontal, packed_madd_ubsw, packed_minmax, packed_sign,
-    sat_add_sub,
+    logical_shift, mpsadbw_lane, packed_abs, packed_horizontal, packed_madd_ubsw, packed_minmax,
+    packed_sign, sat_add_sub,
 };
 use crate::HookManager;
 use crate::cpu::Register;
@@ -250,47 +250,6 @@ fn cmpgt_lanes(a: u128, b: u128, lane_bits: u32) -> u128 {
         if av > bv {
             result |= lane_mask << shift;
         }
-        shift += lane_bits;
-    }
-    result
-}
-
-/// Packed shift left logical at `lane_bits`-wide lanes, taking the *whole*
-/// count the way [`ExecutionContext::read_vex_shift_count`] reads it: a count
-/// at or past the lane width zeroes the lane outright, matching the SSE rule
-/// `packed_misc.rs`'s `execute_psllw`/`pslld`/`psllq` already implement (see
-/// that file's `packed_shift_count` doc comment for why the whole count, not
-/// a masked one, is what makes the out-of-range case behave). `count` is
-/// guaranteed < `lane_bits` past the early return, so the shift below never
-/// overflows the lane's own primitive width.
-fn shl_lanes(a: u128, count: u64, lane_bits: u32) -> u128 {
-    if count >= lane_bits as u64 {
-        return 0;
-    }
-    let lane_mask = (1u128 << lane_bits) - 1;
-    let mut result = 0u128;
-    let mut shift = 0;
-    while shift < 128 {
-        let v = (a >> shift) & lane_mask;
-        result |= ((v << count) & lane_mask) << shift;
-        shift += lane_bits;
-    }
-    result
-}
-
-/// Packed shift right logical at `lane_bits`-wide lanes — the mirror of
-/// [`shl_lanes`], same whole-count rule, same SSE reuse (`execute_psrlw`/
-/// `psrld`/`psrlq`).
-fn shr_lanes(a: u128, count: u64, lane_bits: u32) -> u128 {
-    if count >= lane_bits as u64 {
-        return 0;
-    }
-    let lane_mask = (1u128 << lane_bits) - 1;
-    let mut result = 0u128;
-    let mut shift = 0;
-    while shift < 128 {
-        let v = (a >> shift) & lane_mask;
-        result |= (v >> count) << shift;
         shift += lane_bits;
     }
     result
@@ -1321,22 +1280,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vpsllw(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_shift(inst, "VPSLLW", |a, c| shl_lanes(a, c, 16))
+        self.execute_vex_shift(inst, "VPSLLW", logical_shift::<16, true>)
     }
     pub(crate) fn execute_vpslld(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_shift(inst, "VPSLLD", |a, c| shl_lanes(a, c, 32))
+        self.execute_vex_shift(inst, "VPSLLD", logical_shift::<32, true>)
     }
     pub(crate) fn execute_vpsllq(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_shift(inst, "VPSLLQ", |a, c| shl_lanes(a, c, 64))
+        self.execute_vex_shift(inst, "VPSLLQ", logical_shift::<64, true>)
     }
     pub(crate) fn execute_vpsrlw(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_shift(inst, "VPSRLW", |a, c| shr_lanes(a, c, 16))
+        self.execute_vex_shift(inst, "VPSRLW", logical_shift::<16, false>)
     }
     pub(crate) fn execute_vpsrld(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_shift(inst, "VPSRLD", |a, c| shr_lanes(a, c, 32))
+        self.execute_vex_shift(inst, "VPSRLD", logical_shift::<32, false>)
     }
     pub(crate) fn execute_vpsrlq(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_shift(inst, "VPSRLQ", |a, c| shr_lanes(a, c, 64))
+        self.execute_vex_shift(inst, "VPSRLQ", logical_shift::<64, false>)
     }
     pub(crate) fn execute_vpsraw(&mut self, inst: &Instruction) -> Result<()> {
         self.execute_vex_shift(inst, "VPSRAW", |a, c| sar_lanes(a, c, 16))

@@ -5,6 +5,28 @@ use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use iced_x86::{Instruction, OpKind};
 
+/// Shift each 16-, 32- or 64-bit element of a 128-bit half by the same count.
+/// Unlike a scalar x86 shift, the entire low quadword is significant.
+pub(super) fn logical_shift<const BITS: u32, const LEFT: bool>(value: u128, count: u64) -> u128 {
+    const { assert!(matches!(BITS, 16 | 32 | 64)) };
+    if count >= u64::from(BITS) {
+        return 0;
+    }
+
+    // Lane starts are 0x0001_0001_... for words (similarly for dwords/qwords).
+    // Subtracting each start from its shifted bit sets the bottom `count` bits
+    // of every element, with no borrow between elements. A left shift must
+    // clear those bits *after* shifting; a right shift clears them *before*,
+    // so nothing spills from one element into its neighbour.
+    let starts = const { u128::MAX / ((1u128 << BITS) - 1) };
+    let keep = !((starts << count) - starts);
+    if LEFT {
+        (value << count) & keep
+    } else {
+        (value & keep) >> count
+    }
+}
+
 /// Sign-extend the low `lane_bits` bits of `raw` to `i128`, so a lane pulled
 /// out of a `u128` can be fed to `i128::wrapping_abs`/`wrapping_neg`.
 ///
@@ -2266,5 +2288,33 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.execute_vex_binop_imm(inst, "VPCLMULQDQ", |a, b, imm8, _lane| {
             clmul_lane(a, b, imm8)
         })
+    }
+}
+
+#[cfg(test)]
+mod logical_shift_tests {
+    use super::logical_shift;
+
+    #[test]
+    fn every_single_bit_stays_in_its_element_or_disappears() {
+        fn width<const W: u32>() {
+            for bit in 0..128 {
+                let lane_bit = bit % W;
+                for n in 0..=W {
+                    let one = 1u128 << bit;
+                    let left = if lane_bit + n < W {
+                        1u128 << (bit + n)
+                    } else {
+                        0
+                    };
+                    let right = if lane_bit >= n { 1u128 << (bit - n) } else { 0 };
+                    assert_eq!(logical_shift::<W, true>(one, u64::from(n)), left);
+                    assert_eq!(logical_shift::<W, false>(one, u64::from(n)), right);
+                }
+            }
+        }
+        width::<16>();
+        width::<32>();
+        width::<64>();
     }
 }

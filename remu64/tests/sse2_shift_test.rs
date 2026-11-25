@@ -582,3 +582,6 @@ fn test_packed_shift_memory_count_out_of_range() {
         "psllw by a memory count of 261 must clear the destination"
     );
 }
+
+#[path = "common/packed_logical_shift.rs"]
+mod packed_logical_shift;

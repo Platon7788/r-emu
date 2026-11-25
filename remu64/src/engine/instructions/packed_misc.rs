@@ -1,3 +1,4 @@
+use super::packed_integer::logical_shift;
 use crate::HookManager;
 use crate::Register;
 use crate::engine::ExecutionContext;
@@ -912,136 +913,41 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
+    fn execute_packed_logical_shift<const BITS: u32, const LEFT: bool>(
+        &mut self,
+        inst: &Instruction,
+        name: &str,
+    ) -> Result<()> {
+        let dst = self.convert_register(inst.op_register(0))?;
+        let count = self.packed_shift_count(inst, name)?;
+        let data = self.engine.cpu.try_read_xmm(dst)?;
+        self.engine
+            .cpu
+            .try_write_xmm_legacy(dst, logical_shift::<BITS, LEFT>(data, count))
+    }
+
     pub(crate) fn execute_psllw(&mut self, inst: &Instruction) -> Result<()> {
-        // PSLLW: Packed shift left logical words
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = self.packed_shift_count(inst, "PSLLW")?;
-
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mut result = 0u128;
-
-        if shift_amount < 16 {
-            // Shift each 16-bit word left
-            for i in 0..8 {
-                let word = ((dst_value >> (i * 16)) & 0xFFFF) as u16;
-                let shifted = word << shift_amount;
-                result |= (shifted as u128) << (i * 16);
-            }
-        }
-        // If shift_amount >= 16, all bits are shifted out, result is 0
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        self.execute_packed_logical_shift::<16, true>(inst, "PSLLW")
     }
 
     pub(crate) fn execute_pslld(&mut self, inst: &Instruction) -> Result<()> {
-        // PSLLD: Packed shift left logical doublewords
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = self.packed_shift_count(inst, "PSLLD")?;
-
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mut result = 0u128;
-
-        if shift_amount < 32 {
-            // Shift each 32-bit doubleword left
-            for i in 0..4 {
-                let dword = ((dst_value >> (i * 32)) & 0xFFFFFFFF) as u32;
-                let shifted = dword << shift_amount;
-                result |= (shifted as u128) << (i * 32);
-            }
-        }
-        // If shift_amount >= 32, all bits are shifted out, result is 0
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        self.execute_packed_logical_shift::<32, true>(inst, "PSLLD")
     }
 
     pub(crate) fn execute_psllq(&mut self, inst: &Instruction) -> Result<()> {
-        // PSLLQ: Packed shift left logical quadwords
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = self.packed_shift_count(inst, "PSLLQ")?;
-
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mut result = 0u128;
-
-        if shift_amount < 64 {
-            // Shift each 64-bit quadword left
-            let low_qword = (dst_value & 0xFFFFFFFFFFFFFFFF) as u64;
-            let high_qword = ((dst_value >> 64) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-            result |= ((low_qword << shift_amount) as u128) & 0xFFFFFFFFFFFFFFFF;
-            result |= ((high_qword << shift_amount) as u128) << 64;
-        }
-        // If shift_amount >= 64, all bits are shifted out, result is 0
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        self.execute_packed_logical_shift::<64, true>(inst, "PSLLQ")
     }
 
     pub(crate) fn execute_psrlw(&mut self, inst: &Instruction) -> Result<()> {
-        // PSRLW: Packed shift right logical words
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = self.packed_shift_count(inst, "PSRLW")?;
-
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mut result = 0u128;
-
-        if shift_amount < 16 {
-            // Shift each 16-bit word right
-            for i in 0..8 {
-                let word = ((dst_value >> (i * 16)) & 0xFFFF) as u16;
-                let shifted = word >> shift_amount;
-                result |= (shifted as u128) << (i * 16);
-            }
-        }
-        // If shift_amount >= 16, all bits are shifted out, result is 0
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        self.execute_packed_logical_shift::<16, false>(inst, "PSRLW")
     }
 
     pub(crate) fn execute_psrld(&mut self, inst: &Instruction) -> Result<()> {
-        // PSRLD: Packed shift right logical doublewords
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = self.packed_shift_count(inst, "PSRLD")?;
-
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mut result = 0u128;
-
-        if shift_amount < 32 {
-            // Shift each 32-bit doubleword right
-            for i in 0..4 {
-                let dword = ((dst_value >> (i * 32)) & 0xFFFFFFFF) as u32;
-                let shifted = dword >> shift_amount;
-                result |= (shifted as u128) << (i * 32);
-            }
-        }
-        // If shift_amount >= 32, all bits are shifted out, result is 0
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        self.execute_packed_logical_shift::<32, false>(inst, "PSRLD")
     }
 
     pub(crate) fn execute_psrlq(&mut self, inst: &Instruction) -> Result<()> {
-        // PSRLQ: Packed shift right logical quadwords
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = self.packed_shift_count(inst, "PSRLQ")?;
-
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mut result = 0u128;
-
-        if shift_amount < 64 {
-            // Shift each 64-bit quadword right
-            let low_qword = (dst_value & 0xFFFFFFFFFFFFFFFF) as u64;
-            let high_qword = ((dst_value >> 64) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-            result |= (low_qword >> shift_amount) as u128;
-            result |= ((high_qword >> shift_amount) as u128) << 64;
-        }
-        // If shift_amount >= 64, all bits are shifted out, result is 0
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        self.execute_packed_logical_shift::<64, false>(inst, "PSRLQ")
     }
 
     pub(crate) fn execute_psraw(&mut self, inst: &Instruction) -> Result<()> {
