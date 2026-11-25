@@ -87,8 +87,9 @@
 //!   Scalar and packed square roots likewise apply DAZ before classification
 //!   and rounding. Floating ADD/SUB, including horizontal and alternating
 //!   forms, normalize both inputs before the sum. MUL/DIV normalize inputs
-//!   before checking for invalid operations and zero divisors. This does not
-//!   imply general FTZ/DAZ support for FP arithmetic.
+//!   before checking for invalid operations and zero divisors. Conversions
+//!   between f32 and f64 apply DAZ in the source precision before conversion
+//!   and status calculation. This is not general FTZ/DAZ support.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
@@ -660,7 +661,7 @@ pub(crate) fn sqrt_flags<T: SseFloat>(src: T) -> u32 {
 /// operand, because every `S` value is exactly a `D` value — [`representable`]
 /// says so for all three of its conditions at once, and a test below pins it.
 /// It is *not* always quiet overall: a subnormal single is a denormal operand
-/// however wide the destination is, and `CVTSS2SD` of one reports `DE`.
+/// if DAZ is clear, and `CVTSS2SD` of one then reports `DE`.
 fn convert_float_flags<S: SseFloat, D: SseFloat>(mode: RoundingMode, src: S) -> u32 {
     let a = classify(src);
     if a.class == Class::SignallingNan {
@@ -696,7 +697,9 @@ fn convert_float_flags<S: SseFloat, D: SseFloat>(mode: RoundingMode, src: S) -> 
 
 /// All finite f32 values widen exactly: no RC read is necessary. Signalling
 /// NaNs and denormal operands can still raise flags.
-pub(crate) fn widen_with_flags(src: f32) -> (f64, u32) {
+pub(crate) fn widen_with_flags(src: f32, mxcsr: u32) -> (f64, u32) {
+    // A subnormal f32 becomes normal when widened: apply guest DAZ first.
+    let src = src.with_daz(mxcsr);
     (
         f64::from(src),
         convert_float_flags::<f32, f64>(RoundingMode::Nearest, src),
@@ -705,7 +708,9 @@ pub(crate) fn widen_with_flags(src: f32) -> (f64, u32) {
 
 /// Keep scalar and packed lanes on the same policy: decode RC once and use
 /// it for both the delivered bits and their OE/UE/PE classification.
-pub(crate) fn narrow_with_flags(src: f64, mode: RoundingMode) -> (f32, u32) {
+pub(crate) fn narrow_with_flags(src: f64, mxcsr: u32) -> (f32, u32) {
+    let src = src.with_daz(mxcsr);
+    let mode = RoundingMode::from_mxcsr(mxcsr);
     (
         mode.narrow_f64_to_f32(src),
         convert_float_flags::<f64, f32>(mode, src),

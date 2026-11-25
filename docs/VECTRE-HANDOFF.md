@@ -319,8 +319,11 @@ normal numbers can still return a subnormal result. Scalar and packed SSE/VEX
 MUL/DIV also apply DAZ before classifying exceptions: a finite normal
 numerator divided by a subnormal denominator then raises divide-by-zero,
 whereas two subnormal operands divided by one another raise invalid operation.
-Pre-existing sticky flags are retained. This is not general DAZ, flush-to-zero or unmasked exception
-support for all floating-point instructions.
+Scalar and packed conversions between `f32` and `f64` apply DAZ in the
+source precision: widening a negative subnormal then yields negative zero;
+with FTZ clear, narrowing a normal double can still yield a subnormal single.
+Pre-existing sticky flags are retained. This is not general DAZ, flush-to-zero
+or unmasked exception support for all floating-point instructions.
 
 **Win64 ellipsis arguments.** Use `execute_win64_variadic_function(va, named, tail, return_kind)`
 for a known variadic prototype. For example, for `score(float head, int tag, ...)`

@@ -329,10 +329,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// No rounding mode appears here and none is missing — every `f32` is
     /// exactly an `f64`, so all four MXCSR modes agree.
     fn cvtps2pd(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.convert_packed(inst, "CVTPS2PD", 32, 64, vex, |v| {
             let lane = f32::from_bits(v as u32);
-            let (value, raised) = widen_with_flags(lane);
+            let (value, raised) = widen_with_flags(lane, mxcsr);
             flags.raise(raised);
             value.to_bits()
         })?;
@@ -344,11 +345,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// which `x as f32` (round-to-nearest only) cannot give. See
     /// [`RoundingMode::narrow_f64_to_f32`].
     fn cvtpd2ps(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.convert_packed(inst, "CVTPD2PS", 64, 32, vex, |v| {
             let lane = f64::from_bits(v);
-            let (value, raised) = narrow_with_flags(lane, mode);
+            let (value, raised) = narrow_with_flags(lane, mxcsr);
             flags.raise(raised);
             u64::from(value.to_bits())
         })?;
@@ -517,7 +518,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let op = Self::scalar_source_index(inst);
         let src = self.sse_scalar_source(inst, op, 32, "CVTSS2SD")?;
         let lane = f32::from_bits(src as u32);
-        let (value, raised) = widen_with_flags(lane);
+        let (value, raised) = widen_with_flags(lane, self.engine.cpu.mxcsr);
         self.raise_mxcsr(raised);
         self.write_scalar_lane(inst, 64, u128::from(value.to_bits()), vex)
     }
@@ -526,9 +527,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn cvtsd2ss(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
         let op = Self::scalar_source_index(inst);
         let src = self.sse_scalar_source(inst, op, 64, "CVTSD2SS")?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let lane = f64::from_bits(src as u64);
-        let (value, raised) = narrow_with_flags(lane, mode);
+        let (value, raised) = narrow_with_flags(lane, mxcsr);
         self.raise_mxcsr(raised);
         self.write_scalar_lane(inst, 32, u128::from(value.to_bits()), vex)
     }

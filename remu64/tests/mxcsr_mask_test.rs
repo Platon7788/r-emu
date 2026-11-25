@@ -484,3 +484,54 @@ fn mul_div_daz_changes_exception_class_not_gradual_output() {
         }
     }
 }
+
+// Guest memory source and a dirty destination make signed zero, scalar merge
+// and preservation of YMM[255:128] observable without a native SIMD oracle.
+#[test]
+fn float_width_daz_preserves_sign_and_gradual_output() {
+    const SIGN: u64 = 1 << 63;
+    const MIN_F32_AS_F64: u64 = (1023 - 149) << 52;
+    let dest = 0x7ff0_0000_0000_1234_fedc_ba98_7654_3210u128;
+    for daz in [false, true] {
+        let mode = 0x3f84 | if daz { 0x40 } else { 0 }; // round down, ZE preset, FTZ clear
+        for (widen, src, expected, flags) in [
+            (
+                true,
+                0x8000_0001,
+                SIGN | if daz { 0 } else { MIN_F32_AS_F64 },
+                if daz { 0 } else { 2 },
+            ),
+            (
+                false,
+                SIGN | 1,
+                if daz { 0x8000_0000 } else { 0x8000_0001 },
+                if daz { 0 } else { 0x32 },
+            ),
+            (false, MIN_F32_AS_F64, 1, 0),
+        ] {
+            let mut e = engine();
+            e.memory.write_u32(AREA, mode).unwrap();
+            e.memory.write_u64(AREA + 8, src).unwrap();
+            e.ymm_write(Register::YMM0, [dest, u128::MAX]);
+            let code = assemble(|a| {
+                a.ldmxcsr(dword_ptr(rsi))?;
+                if widen {
+                    a.cvtss2sd(xmm0, dword_ptr(rsi + 8))
+                } else {
+                    a.cvtsd2ss(xmm0, qword_ptr(rsi + 8))
+                }
+            });
+            e.memory.write(CODE, &code).unwrap();
+            e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+            let keep = u128::MAX << if widen { 64 } else { 32 };
+            assert_eq!(
+                (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                (
+                    [(dest & keep) | u128::from(expected), u128::MAX],
+                    mode | flags
+                ),
+                "CVT width widen={widen} src={src:#x} DAZ={daz}"
+            );
+        }
+    }
+}

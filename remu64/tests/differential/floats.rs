@@ -1585,7 +1585,7 @@ fn vex_narrowing_value_and_flags_at_the_range_boundaries() {
 // Pin the discontinuities instead of waiting for the random float generator
 // to hit a neighbour of a perfect square or the last subnormal. The reference
 // executes exactly the bytes given to the emulator and captures all MXCSR bits.
-fn compare_sqrt_boundaries(bytes: &[u8], width: u32, wide: bool) {
+fn compare_unary_boundaries(bytes: &[u8], width: u32, wide: bool, extra: &[u64]) -> usize {
     use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
     use crate::state::{RSP_INDEX, X86State};
 
@@ -1619,7 +1619,7 @@ fn compare_sqrt_boundaries(bytes: &[u8], width: u32, wide: bool) {
     let has_daz = mxcsr_mask::host_mxcsr_mask() & DAZ != 0;
     assert!(
         has_daz || std::env::var("REMU64_REQUIRE_AVX").as_deref() != Ok("1"),
-        "strict square-root oracle requires host DAZ"
+        "strict unary FP oracle requires host DAZ"
     );
     let controls: &[u32] = if has_daz {
         &[0, 4, DAZ, DAZ | 4]
@@ -1649,8 +1649,9 @@ fn compare_sqrt_boundaries(bytes: &[u8], width: u32, wide: bool) {
         sign | (max + 1),     // negative infinity
     ];
     for (lo, hi) in uniform
-        .map(|v| ([v; 4], [v; 4]))
         .into_iter()
+        .chain(extra.iter().copied())
+        .map(|v| ([v; 4], [v; 4]))
         .chain([([four, snan, 1, sign | 1], [3, normal - 1, max, sign])])
     {
         input.xmm[2] = pack(lo);
@@ -1666,15 +1667,19 @@ fn compare_sqrt_boundaries(bytes: &[u8], width: u32, wide: bool) {
                 assert_eq!(
                     (cpu.xmm[0], wide.then_some(cpu.ymm_hi[0]), cpu.mxcsr),
                     (hw.xmm[0], wide.then_some(hw.ymm_hi[0]), hw.mxcsr),
-                    "sqrt {bytes:02x?} bits={width} lo={lo:x?} hi={hi:x?} mxcsr={:x}",
+                    "unary {bytes:02x?} bits={width} lo={lo:x?} hi={hi:x?} mxcsr={:x}",
                     input.mxcsr
                 );
                 comparisons += 1;
             }
         }
     }
-    assert_eq!(comparisons, (uniform.len() + 1) * 4 * controls.len());
-    println!("sqrt {bytes:02x?}: {comparisons} hardware comparisons");
+    assert_eq!(
+        comparisons,
+        (uniform.len() + extra.len() + 1) * 4 * controls.len()
+    );
+    println!("unary {bytes:02x?}: {comparisons} hardware comparisons");
+    comparisons
 }
 
 #[test]
@@ -1685,7 +1690,7 @@ fn sqrt_boundary_sse_against_hardware() {
         (32, asm(|a| a.sqrtps(xmm0, xmm2))),
         (64, asm(|a| a.sqrtpd(xmm0, xmm2))),
     ] {
-        compare_sqrt_boundaries(&bytes, width, false);
+        compare_unary_boundaries(&bytes, width, false, &[]);
     }
 }
 
@@ -1702,8 +1707,50 @@ fn sqrt_boundary_vex_against_hardware() {
         (32, asm(|a| a.vsqrtps(ymm0, ymm2))),
         (64, asm(|a| a.vsqrtpd(ymm0, ymm2))),
     ] {
-        compare_sqrt_boundaries(&bytes, width, true);
+        compare_unary_boundaries(&bytes, width, true, &[]);
     }
+}
+
+#[test]
+fn float_width_daz_against_hardware() {
+    let avx = crate::avx::host_has_avx();
+    let mut forms = vec![
+        (32, asm(|a| a.cvtss2sd(xmm0, xmm2))),
+        (32, asm(|a| a.cvtps2pd(xmm0, xmm2))),
+        (64, asm(|a| a.cvtsd2ss(xmm0, xmm2))),
+        (64, asm(|a| a.cvtpd2ps(xmm0, xmm2))),
+    ];
+    if avx {
+        forms.extend([
+            (32, asm(|a| a.vcvtss2sd(xmm0, xmm1, xmm2))),
+            (32, asm(|a| a.vcvtps2pd(xmm0, xmm2))),
+            (32, asm(|a| a.vcvtps2pd(ymm0, xmm2))),
+            (64, asm(|a| a.vcvtsd2ss(xmm0, xmm1, xmm2))),
+            (64, asm(|a| a.vcvtpd2ps(xmm0, xmm2))),
+            (64, asm(|a| a.vcvtpd2ps(xmm0, ymm2))),
+        ]);
+    }
+    // All these f64 inputs are normal. DAZ must not alter them even when
+    // the delivered f32 is an exact subnormal or rounds to zero or infinity.
+    let tiny = f64::from(f32::from_bits(1));
+    let max = f64::from(f32::MAX).to_bits();
+    let f64_edges = [
+        tiny.to_bits(),
+        (-tiny).to_bits(),
+        (0.5 * tiny).to_bits(),
+        (-0.5 * tiny).to_bits(),
+        f64::from(f32::MIN_POSITIVE).to_bits() - 1,
+        f64::from(f32::MIN_POSITIVE).to_bits() + 1,
+        max - 1,
+        max + 1,
+    ];
+    let mut count = 0;
+    let form_count = forms.len();
+    for (width, bytes) in forms {
+        let extra: &[u64] = if width == 64 { &f64_edges } else { &[] };
+        count += compare_unary_boundaries(&bytes, width, avx, extra);
+    }
+    println!("float-width DAZ: {count} hardware comparisons across {form_count} forms");
 }
 
 #[path = "../common/mxcsr_mask.rs"]
