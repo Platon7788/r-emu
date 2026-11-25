@@ -1,6 +1,9 @@
 //! Real interpreter failures keep both the legacy display and a typed cause.
 #![forbid(unsafe_code)]
 
+#[path = "typed_engine_cause_regression/downstream.rs"]
+mod downstream;
+
 use rdex::ExecutionController;
 use remu64::hooks::NoHooks;
 use remu64::memory::MemoryTrait as _;

@@ -280,7 +280,15 @@ to distinguish this from a guest execution or marshalling error. Its
 `difference()` is **observed ESP minus expected ESP**, in bytes. This check is
 not a certification of all Win32 calling conventions or return types.
 
-The schema-4 receipt records the commit, tracked worktree status, executable and
+For failures from the bare `ExecutionController::execute_with_hooks`, use
+`err.downcast_ref::<rdex::EmulatorError>()`. An `UnmappedMemory` reports
+`address`, `size` in bytes, and `kind` (for example, `rdex::AccessKind::Read`);
+an `UnsupportedInstruction` is a different variant. This needs neither a direct
+dependency on `remu64` nor parsing the diagnostic. It does not describe errors
+dispatched by the Windows environment. The standalone consumer tests both
+failures and a successful instruction on a synthetic PE.
+
+The schema-5 receipt records the commit, tracked worktree status, executable and
 library identities, fixture and lockfile hashes, features and diagnostics. Compare receipts from clean
 tracked trees at the same commit when handing off a candidate. The pack neither
 changes VectRE nor enables a runtime mode that needs undoing. It does not certify

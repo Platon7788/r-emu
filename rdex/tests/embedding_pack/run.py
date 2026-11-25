@@ -153,7 +153,9 @@ def execute(profile, report):
         pin(source)
     directory = root / "examples/rdex-downstream"
     manifest = pin(directory / "Cargo.toml")
-    for path in [directory / "src/main.rs", directory / "examples/win32_calls.rs",
+    for path in [directory / "src/main.rs", directory / "tests/controller_causes.rs",
+                 "rdex/tests/typed_engine_cause_regression/downstream.rs",
+                 directory / "examples/win32_calls.rs",
                  "rdex/tests/win32_abi_test.rs", "rdex/tests/cxx_fixture/src/win32_scores.c", directory / "examples/snapshot_origins.rs",
                  directory / "Cargo.lock", "rdex/tests/win64_variadic.rs",
                  "rdex/tests/cxx_fixture/src/variadic_score.c"]:
@@ -200,7 +202,7 @@ def execute(profile, report):
     checked_returns(proc.stdout)
     opts = ["--features", "rdex-defaults"] if profile == "default" else []
     external = cargo("--bin", CONSUMER, "--example", "snapshot_origins", "--example", "win32_calls",
-                     "--manifest-path", manifest, "--target-dir", target_dir, *opts)
+                     "--test", "controller_causes", "--manifest-path", manifest, "--target-dir", target_dir, *opts)
     linked = artifact(external, "rdex", "lib")
     if linked["package_id"] != lib["package_id"] or sorted(linked["features"]) != features:
         raise ValueError("different rdex package or features in the downstream build")
@@ -240,6 +242,14 @@ def execute(profile, report):
     proc = command([runner, "host-lock", "--", win32_program, pin(report["win32_fixture"])])
     checked_win32(proc.stdout)
     report["win32"] = dict(executable=str(win32_program), stdout=proc.stdout)
+    causes = artifact(external, "controller_causes", "test")
+    if causes["package_id"] != consumer_id or not causes["profile"]["test"]:
+        raise ValueError("expected the independent consumer's controller tests")
+    cause_program = pin(causes["executable"])
+    proc = command([runner, "host-lock", "--", cause_program, "--test-threads=1", "--color", "never"])
+    report["controller_causes"] = dict(executable=str(cause_program), passed=checked_cases(proc.stdout, [
+        "downstream::downstream_identifies_unsupported_instruction", "downstream::downstream_identifies_unmapped_read",
+        "downstream::downstream_does_not_classify_success_as_a_fault"]))
     for path in list(pins):
         pin(path)
     if command(["git", "rev-parse", "HEAD"]).stdout.strip() != head:
@@ -250,7 +260,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", choices=["minimal", "default"], default="minimal")
     args = parser.parse_args()
-    report = {"schema": 4, "accepted": False, "profile": args.features, "steps": []}
+    report = {"schema": 5, "accepted": False, "profile": args.features, "steps": []}
     try:
         execute(args.features, report)
         report["accepted"] = True
