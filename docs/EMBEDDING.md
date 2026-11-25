@@ -1,0 +1,159 @@
+# Embedding remu64 and rdex
+
+Use **rdex** to call a Windows function from a PE or a captured process. Use
+**remu64** directly if you supply the CPU state, memory and stop conditions.
+This is the contract of the emulator checkout, not validation of an external
+application. The [detailed handoff](VECTRE-HANDOFF.md) records individual APIs
+and migrations; [CLAIMS.md](CLAIMS.md) gives the limits of the ISA and oracle evidence.
+
+## Build and deploy
+
+Pin the **full Git revision** of this checkout. Keep its workspace layout,
+including both vendored demanglers. For a sibling Rust project the dependency is:
+
+```toml
+[dependencies]
+rdex = { path = "../remu64/rdex", default-features = false }
+```
+
+The source checkout is the tested deployment path, not a promise that crates.io
+has published this revision. Use stable Rust (workspace MSRV 1.100, edition 2024)
+and a target linker. Use the consumer's own Cargo.lock: in the in-repository
+[ordinary client](../examples/rdex-downstream/Cargo.toml) it is separate from the
+workspace lock. Fetch locked dependencies before going offline. An offline run
+with an empty cache is not an emulator failure.
+
+| Cargo selection | What changes |
+|---|---|
+| `remu64` | Core CPU/memory API; no crate feature switches for guest bitness or vector instruction sets. |
+| `rdex`, defaults disabled | Library, PE/dump readers and executor; sequential processing, no PDB reader or CLI. |
+| `rdex/default` | Enables `pdb-symbols`, `parallel` and `cli`. |
+| `rdex/pdb-symbols` | PDB symbolication; the optional PDB crate is pinned by Git revision. Basic PE exports do not require this. |
+| `rdex/parallel` | Rayon-backed processing where supported; not parallel execution of one guest CPU. |
+| `rdex/cli` | Makes the command-line target buildable when selected and enables its argument parser. Depending on the library does not install the CLI. |
+| `rdex/serde` | Serde derives on supported result types; not a serialization guarantee for every type. |
+| `rdex/oracle` | Opt-in function-probe API, including its cancellation path; not required by ordinary function calls. |
+
+Do not confuse host and guest requirements. These consumer checks run on
+Windows x64 with the MSVC Rust toolchain. The complete acceptance pack also
+uses Python 3 and MSVC x86 **and** x64 C/C++ fixture tools. The native
+differential/strict gate has additional host CPU requirements; a successful
+library build on another host is not evidence of that gate passing.
+
+## Choose the guest mode and ABI
+
+| Input | Use | Boundary |
+|---|---|---|
+| 64-bit Windows PE / x64 dump context | `FunctionExecutor` Win64 fixed calls; `execute_win64_variadic_function` for a variadic prototype | Name the return convention. Use the floating or aggregate reader when applicable, not an integer register by default. |
+| 32-bit Windows PE / x86 dump context | `execute_win32_function` and a known `Abi`: `Cdecl32`, `Stdcall32`, `Thiscall32`, or `Fastcall32` | Pass Win32 arguments and the correct stack cleanup convention. x64 is **not** a Win32 ABI. |
+| WOW64 capture | Choose the captured context of the required width | The native view is not the 32-bit thread state. Cross-mode execution is not supplied by switching the ABI argument. |
+| ARM64 Windows image/context | Not an executable guest in rdex | Refused, not coerced to x64. |
+| Raw CPU, no Windows loader | `EngineMode::Mode16`, `Mode32`, or `Mode64` | Mode16 uses a flat address space, not a real-mode machine. Mode32/64 do not imply a complete CPU, OS or full ISA coverage. |
+
+CPUID does not advertise AVX-512. Refusal is by feature, not by encoding prefix:
+for example, ZMM operands are refused, but a plain unmasked EVEX.128 VADDPS
+can run with the same result as its VEX counterpart. Supported AVX/AVX2
+operations do not imply all encodings work. Where only masked SIMD exceptions are supported, opt into
+`set_require_masked_simd(true)` for a typed refusal. That is not delivery of an
+architectural floating-point trap.
+
+## Call a scalar and a structure-returning function
+
+Supply a `PeProcess` or `MinidumpLoader` as the process, and the **guest virtual
+addresses** of functions whose prototypes you know. This example's first
+function returns an unsigned integer; its second returns a three-byte structure
+via a hidden pointer. The Win32 fixture uses cdecl. These leaf functions need no
+imports, simulated Windows services, or synthesized pages.
+
+```rust
+use rdex::{Abi, FunctionExecutor, ProcessArchitecture, ProcessTrait, ReturnKind};
+
+fn read_pair(
+    process: &dyn ProcessTrait, scalar_va: u64, struct_va: u64,
+) -> Result<(u64, [u8; 3]), Box<dyn std::error::Error>> {
+    let mut exec = FunctionExecutor::new(process)?;
+    exec.enable_tracing(false);
+    let arch = process.get_architecture();
+    let scalar = match arch {
+        ProcessArchitecture::X86 => u64::from(exec.execute_win32_function(
+            scalar_va, Abi::Cdecl32, vec![], ReturnKind::InRegister,
+        )?.eax),
+        ProcessArchitecture::X64 => {
+            exec.execute_function(scalar_va, vec![])?;
+            exec.get_return_value()
+        }
+        ProcessArchitecture::Arm64 => return Err("unsupported guest".into()),
+    };
+
+    exec.reset_call_stack();
+    let mut bytes = [0; 3];
+    let kind = ReturnKind::ViaHiddenPointer { size: bytes.len() };
+    if arch == ProcessArchitecture::X86 {
+        exec.execute_win32_function(struct_va, Abi::Cdecl32, vec![], kind)?;
+    } else {
+        exec.execute_function_with_return(struct_va, vec![], kind)?;
+    }
+    exec.read_return_struct_into(&mut bytes)?;
+    Ok((scalar, bytes))
+}
+# for x86 in [true, false] {
+#     let (image, scalar, aggregate) = rdex_downstream_smoke::example_image(x86);
+#     assert_eq!(read_pair(&image, scalar, aggregate)?, (42, [7, 8, 9]));
+# }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Read outputs only after the corresponding call succeeds. A register return has
+no hidden result slot. An absent slot or a wrong buffer length leaves the
+buffer unchanged; after a guest memory read error discard its contents.
+`reset_call_stack` resets the call-site SP, not the memory overlay.
+`reset_for_reuse` drops the overlay and invalidates published outputs; it is
+not a complete CPU reset. Use a fresh worker if `requires_discard()` is true.
+
+## Diagnostics and acceptance
+
+Start with captured memory as-is. A missing page is not evidence of zeros.
+Windows services and the zero-fill policy are opt-in; see the
+[detailed handoff](VECTRE-HANDOFF.md) before enabling them. Set the desired
+resource ceilings with `FunctionExecutor::set_budget`; defaults are not a
+worker isolation policy. Inspect typed causes rather than error text:
+
+| Outcome | What the caller can establish |
+|---|---|
+| `EmulatorError::UnsupportedInstruction` | The engine refused the instruction, not a normal return. |
+| `UnmappedMemory` / `PermissionDenied` on the interpreter path | Inspect address, size and access kind. With Windows dispatch, inspect the guest exception record instead if surfaced as `winapi::UnhandledException`. |
+| `EmulatorError::BudgetExhausted` | Inspect resource, limit and spent; distinguish memory, service calls, guest work and time. Do not resume a worker that requires discard. |
+| `MaskedSimdRunError::Unmasked` | The checked call refused the guest profile; inspect RIP and MXCSR. |
+| Ordinary output validation failure | A successful call need not have a readable aggregate of the size requested. Do not reuse stale output. |
+
+Run from the checkout root after provisioning dependencies. The quickstart
+executes the Rust example above on two in-memory guest images, in both profiles:
+
+```powershell
+cargo +stable test --locked --offline --manifest-path examples/rdex-downstream/Cargo.toml --doc
+if ($LASTEXITCODE) { throw "minimal quickstart failed" }
+cargo +stable test --locked --offline --manifest-path examples/rdex-downstream/Cargo.toml --features rdex-defaults --doc
+if ($LASTEXITCODE) { throw "default quickstart failed" }
+```
+
+For handoff, run the **paired** acceptance pack from a clean tracked tree:
+
+```powershell
+$rev = git rev-parse HEAD
+if ($LASTEXITCODE) { throw "cannot identify revision" }
+$d = Join-Path 'target/verification/embedding' $rev
+New-Item -ItemType Directory -Force -Path $d | Out-Null
+foreach ($profile in 'minimal','default') {
+    python -B rdex/tests/embedding_pack/run.py --features $profile > "$d/$profile.json"
+    if ($LASTEXITCODE) { throw "embedding pack failed: $profile" }
+}
+python -B rdex/tests/embedding_pack/pair.py --commit $rev "$d/minimal.json" "$d/default.json" > "$d/pair.json"
+if ($LASTEXITCODE) { throw "receipts not accepted together" }
+```
+
+Keep both original receipts and the pair report. They identify sources, fixture
+bytes, Cargo features and executed processes. The checker is not a signature.
+The public API comparison uses the repository's semver baseline; an additive
+method needs no baseline move. Production readiness separately requires a
+passing `cargo xtask gate` and current performance evidence on the candidate.
+Neither this quickstart nor the acceptance pack runs VectRE or measures speed.

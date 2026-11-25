@@ -15,6 +15,8 @@
 
 ---
 
+[Embedding guide: supported modes, Cargo features, ABI examples and acceptance](docs/EMBEDDING.md).
+
 <!-- claims-pointer -->
 **Claims vocabulary.** What a green command proves is spelled out in
 [`docs/CLAIMS.md`](docs/CLAIMS.md). Project status was reviewed against `main` on

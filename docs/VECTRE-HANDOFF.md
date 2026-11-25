@@ -1,11 +1,10 @@
-# remu64 / rdex — handoff for the VectRE agent (2026-09-18, `main` = `88c7bad` — updated at the close of hardening wave 4)
+# remu64 / rdex — integration handoff
 
-This is what remu64 and rdex can do for VectRE **today**, how to use it without
-tripping on the parts that are deliberately strict, and what is *not* there so
-you do not build on a claim. Everything below is taken from the tree at the
-commit above, not from memory. When in doubt, the census printouts are the
-truth: `cargo test -p remu64 --test differential census -- --nocapture` and
-`RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture`.
+**Start with the [tested embedding guide](EMBEDDING.md)** for the current
+dependency, feature and guest-mode matrix, call/return examples, error handling
+and acceptance commands. This longer document also contains historical results
+from several revisions. Dated counts and performance observations describe the
+named run, not necessarily the checkout you are using.
 
 ## FACTS 30 status (2026-11-10): published; the held-out judgement of x86 discovery FAILED — read before relying on x86 starts
 
@@ -203,15 +202,13 @@ sees the original PE data and produces only its own results. This tests
 call-frame output and copy-on-write isolation, not a full CPU register reset,
 timeout policy, minidump compatibility, or throughput.
 
-```rust
-let process: &dyn ProcessTrait = &loader;          // or &PeProcess::open(path)?
-let mut exec = FunctionExecutor::new(process)?;
-exec.install_windows_environment()?;               // 185 shims (the api census prints the live count): heap, TLS/FLS, CS/SRW, events, LoadLibrary/GetProcAddress, VirtualAlloc/Protect/Query, CRT malloc/memcpy, RtlLookupFunctionEntry, FindResource*/LoadResource/SizeofResource/LockResource/FreeResource, the unwinder (RtlVirtualUnwind/RtlUnwindEx/RtlCaptureContext/RtlRestoreContext), the exception dispatcher's surface (AddVectoredExceptionHandler, RaiseException, SetUnhandledExceptionFilter, __C_specific_handler…); seeds the object table from loader.handles()
-exec.enable_zero_fill_from_process();              // pages the dump did not capture read as zero instead of faulting — see declined_pages()/synthesized_pages()
-exec.execute_function(va, vec![ArgumentType::Integer(..), ArgumentType::FString(..)])?;
-exec.get_return_value(); exec.read_return_struct()?; exec.read_fstring_outputs()?;
-exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcall/x64), `Win32CallOutcome`
-```
+See the [executable scalar and aggregate example](EMBEDDING.md#call-a-scalar-and-a-structure-returning-function).
+A Win64 register-returning call uses `get_return_value()` for an integer.
+Only a successful `ViaHiddenPointer` frame publishes a block for
+`read_return_struct()` or `read_return_struct_into()`. For Win32 use the callee's
+declared cdecl, stdcall, thiscall or fastcall ABI; x64 is a different call path.
+Install the optional Windows environment and bind imports only when the guest
+requires them. Do not synthesize absent capture bytes by default.
 
 **Reproduce a compiler-built Win64 call without VectRE.** On a Windows host
 with the MSVC x64 tools, set `RDEX_REQUIRE_PROBE_ORACLE=1` and run
@@ -231,7 +228,8 @@ fixed, changing the fifth from 16 to 17 must change the unsigned result from
 address. The check does not require the optional probe oracle, PDB symbols, or
 the CLI; it does not test cancellation, timeouts or general DLL compatibility.
 
-**One-command embedding acceptance (Windows x64, MSVC, Python 3.8+).**
+**Produce embedding receipts (Windows x64, MSVC, Python 3).**
+For the fail-fast commands and required pair verification, see the [embedding guide](EMBEDDING.md#diagnostics-and-acceptance).
 From the repository root with the locked Cargo dependencies available offline:
 
 ```powershell
@@ -455,7 +453,7 @@ against the full commit you intend to ship. Run this from the repository root:
 python rdex/tests/embedding_pack/pair.py --commit (git rev-parse HEAD) minimal-receipt.json default-receipt.json
 ```
 
-Require exit zero and `accepted: true`. Schema-9 and older receipts lack the executor trace-output checks; regenerate both profiles for this check. Keep both original JSON files: the pair
+Require exit zero and `accepted: true`. Receipts must match the running checker's schema; regenerate **both** profiles after an acceptance-schema change. Keep both original JSON files: the pair
 result identifies their exact bytes. The checker reads the receipts offline;
 it does not open their recorded paths or run any recorded command. It compares
 the compiler, source and compiled fixture hashes, and checks named executed

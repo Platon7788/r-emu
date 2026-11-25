@@ -1,0 +1,26 @@
+//! Standalone consumer guide. Its Rust example is compiled and run by Cargo.
+#![doc = include_str!("../../../docs/EMBEDDING.md")]
+#![forbid(unsafe_code)]
+
+#[path = "../../../rdex/tests/pe_fixture/mod.rs"]
+mod pe_fixture;
+
+/// Authored callees for the guide doctest only; not part of rdex.
+#[doc(hidden)]
+pub fn example_image(x86: bool) -> (rdex::PeProcess, u64, u64) {
+    use pe_fixture::{Fixture, Section, TEXT_RVA};
+    let mut text = vec![0xb8, 42, 0, 0, 0, 0xc3]; // MOV EAX,42; RET
+    text.resize(32, 0x90);
+    if x86 {
+        text.extend([0x8b, 0x44, 0x24, 4]); // first stack argument
+    } else {
+        text.extend([0x48, 0x89, 0xc8]); // RCX
+    }
+    text.extend([0xc6, 0, 7, 0xc6, 0x40, 1, 8, 0xc6, 0x40, 2, 9, 0xc3]);
+    let fixture = if x86 { Fixture::x86() } else { Fixture::x64() };
+    let image =
+        rdex::PeProcess::from_bytes("guide.bin", &fixture.section(Section::text(text)).build())
+            .unwrap();
+    let start = image.base() + u64::from(TEXT_RVA);
+    (image, start, start + 32)
+}
