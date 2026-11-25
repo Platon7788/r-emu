@@ -33,7 +33,7 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
-SCHEMA = 16
+SCHEMA = 17
 SIMD_SOURCE = "examples/rdex-downstream/tests/masked_simd.rs"
 SNAPSHOT_CALL_SOURCE = "examples/rdex-downstream/tests/snapshot_call.rs"
 CHECKED_TEST_ARGS = ["--test-threads=1", "--color", "never", "--show-output"]
@@ -67,7 +67,9 @@ FORK_CASE = "forks_inherit_current_overlay_but_not_each_others_results"
 FORK_SOURCE = "remu64/tests/common/forked_calls.rs"
 FORK_ARGS = [FORK_CASE, *CORE_FLAGS]
 HOOK_SOURCE = "examples/remu64-downstream/examples/memory_hooks.rs"
+IMPORT_SOURCE = "examples/rdex-downstream/tests/pe_import_model.rs"
 SOURCES = (
+    IMPORT_SOURCE,
     SIMD_SOURCE,
     SNAPSHOT_CALL_SOURCE,
     CAPTURE_SOURCE,
@@ -232,7 +234,31 @@ def checked_snapshot_calls(stdout):
 
 
 # These tests must be built with the ordinary client, not the optional probe.
+def checked_import_model(stdout):
+    checked_cases(stdout, ["a_declared_import_without_a_model_has_a_typed_refusal_and_rebinds"])
+    files = [line.removeprefix("import-fixture ") for line in stdout.splitlines() if line.startswith("import-fixture ")]
+    if len(files) != 1 or not re.fullmatch(r"[0-9a-f]{4096}", files[0]):
+        raise ValueError("missing or malformed 2048-byte PE import fixture")
+    digest = hashlib.sha256(bytes.fromhex(files[0])).hexdigest()
+    if digest != "aee6fb3bfbc76e569646cf4d5dcfd1652c50448cf2c39551213880d65f5463a2":
+        raise ValueError("unexpected PE import fixture identity")
+    rows = [line for line in stdout.splitlines() if line.startswith("import-call ")]
+    pattern = (r"import-call before=4100 name=FixtureMissingModel library=KERNEL32\.dll "
+               r"typed_site=(0x[0-9a-f]{1,16}) bound=(0x[0-9a-f]{1,16}) entry_rsp=(0x[0-9a-f]{1,16}) "
+               r"pristine=0x206e reset=0x206e rebound=(0x[0-9a-f]{1,16}) after=4100")
+    match = re.fullmatch(pattern, rows[0]) if len(rows) == 1 else None
+    if not match:
+        raise ValueError("missing or incorrect typed import/refusal/reset witness")
+    site, bound, rsp, rebound = (int(v, 16) for v in match.groups())
+    # Check relationships, not an internal handler registration index. Both
+    # bindings are ordinary 64-bit synthetic addresses, not file hint/name RVAs.
+    if site != bound or not all(2**32 <= v < 2**47 for v in (bound, rebound, rsp)) or rsp % 16 != 8 or rsp in (bound, rebound):
+        raise ValueError("inconsistent import binding, refusal site, or Win64 entry stack")
+    return dict(fixture_sha256=digest, call=rows[0])
+
+
 CHECKED_TESTS = (
+    ("pe_import_model", "pe_import_model", "import_model_artifact", IMPORT_SOURCE, checked_import_model),
     ("masked_simd", "masked_simd", "simd_artifact", SIMD_SOURCE, checked_masked_simd),
     ("selected_snapshot_calls", "snapshot_call", "snapshot_call_artifact", SNAPSHOT_CALL_SOURCE, checked_snapshot_calls),
 )

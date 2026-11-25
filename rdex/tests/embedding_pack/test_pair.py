@@ -233,6 +233,22 @@ def exercise(minimal, default):
         ("missing wrong-world refusal", "wrong_width=32", "return=20"),
     ):
         reject(label, lambda j: wrong_observation(j, old, new))
+    def edit_import(j, old, new):
+        receipt = j["pe_import_model"]
+        step = next(s for s in j["steps"] if receipt["executable"] in s["command"])
+        assert old in step["stdout"]
+        step["stdout"] = step["stdout"].replace(old, new, 1)
+    reject("no ordinary import witness", lambda j: j.pop("pe_import_model"))
+    reject("import witness used another library", lambda j: j["pe_import_model"].update(library="other"))
+    reject("altered import summary", lambda j: j["pe_import_model"]["witness"].update(call="success"))
+    for old, new in (("import-fixture 4d5a", "import-fixture 4d5b"),
+                     ("before=4100", "before=0"), ("after=4100", "after=0"),
+                     ("name=FixtureMissingModel", "name=Other"), ("library=KERNEL32.dll", "library=OTHER.dll"),
+                     ("typed_site=0x", "typed_site=0x1"), ("entry_rsp=0x", "entry_rsp=0x0 "),
+                     ("reset=0x206e", "reset=0x1234"), ("rebound=0x", "rebound=0x2 "),
+                     ("test a_declared_import_without_a_model_has_a_typed_refusal_and_rebinds ... ok",
+                      "test unrelated ... ok")):
+        reject("incorrect import model evidence: " + old, lambda j: edit_import(j, old, new))
     print(f"1 real pair accepted; {checks} invalid pairs rejected")
 
 

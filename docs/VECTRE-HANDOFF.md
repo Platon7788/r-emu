@@ -228,6 +228,14 @@ fixed, changing the fifth from 16 to 17 must change the unsigned result from
 address. The check does not require the optional probe oracle, PDB symbols, or
 the CLI; it does not test cancellation, timeouts or general DLL compatibility.
 
+For a declared PE import that has no model, a failed owned call can expose
+[`rdex::execution_controller::GuestCallFailed`](../rdex/src/execution_controller.rs).
+Use `no_model()` for the import name, libraries, trampoline site and entry stack;
+do not interpret a register left after the error as a returned value. Resetting
+the executor discards bound import slots. Install the environment and bind
+imports again before reusing the worker. The standalone PE64 example of this
+sequence is an executable test in both embedding profiles.
+
 **Produce embedding receipts (Windows x64, MSVC, Python 3).**
 For the fail-fast commands and required pair verification, see the [embedding guide](EMBEDDING.md#diagnostics-and-acceptance).
 From the repository root with the locked Cargo dependencies available offline:

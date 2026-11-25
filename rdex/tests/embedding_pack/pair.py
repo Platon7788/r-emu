@@ -257,6 +257,7 @@ def profile(j, name, commit):
                 f"expected an unfiltered {target} execution after its build")
         checked[key] = check(step["stdout"])
         require(checked[key] == receipt["witness"], f"{target} summary disagrees with process")
+    fixtures["pe_import_model"] = checked["pe_import_model"]["fixture_sha256"]
     fixtures["selected_snapshot"] = checked["selected_snapshot_calls"]["fixture_sha256"]
     typed = j["controller_causes"]
     out = output([typed["executable"], "--test-threads=1", "--color", "never"])
