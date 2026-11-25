@@ -376,6 +376,23 @@ fn shuffle_bytes(data: u128, control: u128) -> u128 {
     result
 }
 
+/// VPERMIL register controls use bits 1:0 for singles, but bit 1 (not
+/// bit 0) for doubles. Each selector addresses only its own 128-bit half.
+fn permute_indexed_half<const BITS: u32>(data: u128, control: u128) -> u128 {
+    let mut out = 0;
+    for i in 0..128 / BITS {
+        let field = (control >> (i * BITS)) as u32;
+        let index = if BITS == 32 {
+            field & 3
+        } else {
+            (field >> 1) & 1
+        };
+        let value = (data >> (index * BITS)) & ((1u128 << BITS) - 1);
+        out |= value << (i * BITS);
+    }
+    out
+}
+
 /// VPSHUFD: reorder `src`'s four dwords per `imm8`'s four 2-bit selectors
 /// (bits `[1:0]` -> result dword 0, `[3:2]` -> dword 1, `[5:4]` -> dword 2,
 /// `[7:6]` -> dword 3). Reproduces `packed_shuffle.rs`'s `execute_pshufd`
@@ -905,54 +922,34 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         mnemonic: &str,
         op: impl Fn(u128, u8) -> u128,
     ) -> Result<()> {
+        self.execute_vex_unop_imm_by_half(inst, mnemonic, |src, imm, _| op(src, imm))
+    }
+
+    /// Like the unary immediate form, but expose the half index when a single
+    /// immediate controls different elements in the two halves (VPERMILPD).
+    fn execute_vex_unop_imm_by_half(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        op: impl Fn(u128, u8, usize) -> u128,
+    ) -> Result<()> {
         if inst.op_count() != 3 {
             return Err(EmulatorError::UnsupportedInstruction(format!(
                 "{mnemonic} requires exactly 3 operands"
             )));
         }
-
-        let is_256bit = inst.op_register(0).is_ymm();
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let imm8 = inst.immediate8();
-
-        if is_256bit {
-            let src = match inst.op_kind(1) {
-                OpKind::Register => {
-                    let src_reg = self.convert_register(inst.op_register(1))?;
-                    self.engine.cpu.try_read_ymm(src_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 1)?,
-                kind => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported {mnemonic} source operand type: {kind:?}"
-                    )));
-                }
-            };
-
-            let result = [op(src[0], imm8), op(src[1], imm8)];
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
+        let wide = inst.op_register(0).is_ymm();
+        let dst = self.convert_register(inst.op_register(0))?;
+        let src = self.read_vector_source(inst, 1, mnemonic, wide)?;
+        let imm = inst.immediate8();
+        let low = op(src[0], imm, 0);
+        if wide {
+            self.engine
+                .cpu
+                .try_write_ymm(dst, [low, op(src[1], imm, 1)])
         } else {
-            let src = match inst.op_kind(1) {
-                OpKind::Register => {
-                    let src_reg = self.convert_register(inst.op_register(1))?;
-                    self.engine.cpu.try_read_xmm(src_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 1)?;
-                    self.read_memory_128(addr)?
-                }
-                kind => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported {mnemonic} source operand type: {kind:?}"
-                    )));
-                }
-            };
-
-            let result = op(src, imm8);
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst, low)
         }
-
-        Ok(())
     }
 
     // -- Add/sub, wrapping ---------------------------------------------------
@@ -1369,6 +1366,27 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_vpshufb(&mut self, inst: &Instruction) -> Result<()> {
         self.execute_vex_binop(inst, "VPSHUFB", shuffle_bytes)
     }
+    pub(crate) fn execute_vpermilps(&mut self, inst: &Instruction) -> Result<()> {
+        if inst.op_kind(2) == OpKind::Immediate8 {
+            self.execute_vex_unop_imm(inst, "VPERMILPS", shuffle_dwords)
+        } else {
+            self.execute_vex_binop(inst, "VPERMILPS", permute_indexed_half::<32>)
+        }
+    }
+
+    pub(crate) fn execute_vpermilpd(&mut self, inst: &Instruction) -> Result<()> {
+        if inst.op_kind(2) == OpKind::Immediate8 {
+            self.execute_vex_unop_imm_by_half(inst, "VPERMILPD", |src, imm, half| {
+                let bits = imm >> (2 * half);
+                let lo = (src >> (64 * (bits & 1))) as u64;
+                let hi = (src >> (64 * ((bits >> 1) & 1))) as u64;
+                u128::from(lo) | (u128::from(hi) << 64)
+            })
+        } else {
+            self.execute_vex_binop(inst, "VPERMILPD", permute_indexed_half::<64>)
+        }
+    }
+
     pub(crate) fn execute_vpshufd(&mut self, inst: &Instruction) -> Result<()> {
         self.execute_vex_unop_imm(inst, "VPSHUFD", shuffle_dwords)
     }

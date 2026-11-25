@@ -125,11 +125,9 @@
 //!   `CPUID.(07H,0):ECX` bit 10 for `VPCLMULQDQ` and bit 9 for `VAES`,
 //!   separate from `CPUID.(01H):ECX` bits 1 and 25 because the hardware
 //!   distinction is real — and each got it in the same change. The
-//!   remaining 18 at that revision, of which the four VTEST forms have since landed:
+//!   remaining 18 at that revision, of which the four VTEST and eight VPERMIL forms have since landed:
 //!
-//!   * **AVX, now 10 encodings, 4 mnemonics.** `VPERMILPS`/`VPERMILPD` (both the
-//!     variable and the imm8 forms, both widths);
-//!     `VPHMINPOSUW`; and `VMASKMOVDQU`. The insert/extract lanes
+//!   * **AVX, now 2 encodings, 2 mnemonics.** `VPHMINPOSUW` and `VMASKMOVDQU`. The insert/extract lanes
 //!     `VPEXTRB`/`VPEXTRD`/`VPEXTRQ`/`VPEXTRW` and
 //!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW` were the other 14 of this
 //!     family's 28 and are closed — see `vex_lane_insert_extract` below.
@@ -1843,6 +1841,53 @@ fn vex_lane_movement_float() {
             "vperm2i128 ymm 0x83 zero-high-lane",
             64,
             asm(|a| a.vperm2i128(ymm0, ymm1, ymm2, 0x83u32)),
+        ),
+    ]);
+}
+
+/// VEX.128 and VEX.256 lane-local permutations, both control encodings.
+#[test]
+fn vex_permil() {
+    run(vec![
+        wide_float(
+            "vpermilps xmm 0x1bu32",
+            32,
+            asm(|a| a.vpermilps(xmm0, xmm1, 0x1bu32)),
+        ),
+        wide_float(
+            "vpermilps xmm xmm2",
+            32,
+            asm(|a| a.vpermilps(xmm0, xmm1, xmm2)),
+        ),
+        wide_float(
+            "vpermilps ymm 0x1bu32",
+            32,
+            asm(|a| a.vpermilps(ymm0, ymm1, 0x1bu32)),
+        ),
+        wide_float(
+            "vpermilps ymm ymm2",
+            32,
+            asm(|a| a.vpermilps(ymm0, ymm1, ymm2)),
+        ),
+        wide_float(
+            "vpermilpd xmm 0x09u32",
+            64,
+            asm(|a| a.vpermilpd(xmm0, xmm1, 0x09u32)),
+        ),
+        wide_float(
+            "vpermilpd xmm xmm2",
+            64,
+            asm(|a| a.vpermilpd(xmm0, xmm1, xmm2)),
+        ),
+        wide_float(
+            "vpermilpd ymm 0x09u32",
+            64,
+            asm(|a| a.vpermilpd(ymm0, ymm1, 0x09u32)),
+        ),
+        wide_float(
+            "vpermilpd ymm ymm2",
+            64,
+            asm(|a| a.vpermilpd(ymm0, ymm1, ymm2)),
         ),
     ]);
 }

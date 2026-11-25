@@ -2732,6 +2732,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // these move data across the 128-bit lane boundary, so they are
             // handled on the full 256-bit value rather than per 128-bit half
             // (see engine/instructions/avx2_integer.rs).
+            Mnemonic::Vpermilps if inst.encoding() == EncodingKind::VEX => {
+                self.execute_vpermilps(inst)
+            }
+            Mnemonic::Vpermilpd if inst.encoding() == EncodingKind::VEX => {
+                self.execute_vpermilpd(inst)
+            }
             Mnemonic::Vpermd | Mnemonic::Vpermps => self.execute_vpermd(inst),
             Mnemonic::Vpermq | Mnemonic::Vpermpd => self.execute_vpermq(inst),
             // VPERM2F128 and VEXTRACTF128 move 128-bit lanes and do not look at
