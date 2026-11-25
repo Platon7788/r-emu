@@ -344,3 +344,76 @@ fn an_ordinary_adc_between_them_does_disturb_both_chains() {
          proves nothing about the ADX cases"
     );
 }
+
+// The memory address and destination share the same register. Place the last
+// operand byte at the end of the mapping: a wider load cannot silently pass
+// just because its high bits are later masked out of the arithmetic result.
+#[test]
+fn adx_reads_exactly_one_aliased_memory_operand() {
+    const PAGE: u64 = 0x4000;
+    for (mode, bits, width) in [
+        (EngineMode::Mode32, 32, 4usize),
+        (EngineMode::Mode64, 64, 4),
+        (EngineMode::Mode64, 64, 8),
+    ] {
+        let addr = PAGE + 0x1000 - width as u64;
+        let max = if width == 4 {
+            u32::MAX.into()
+        } else {
+            u64::MAX
+        };
+        for (owned, other) in [(Flags::CF, Flags::OF), (Flags::OF, Flags::CF)] {
+            let mut a = CodeAssembler::new(bits).unwrap();
+            match (owned.bits() == Flags::CF.bits(), width) {
+                (true, 4) => a.adcx(eax, dword_ptr(eax)),
+                (false, 4) => a.adox(eax, dword_ptr(eax)),
+                (true, _) => a.adcx(rax, qword_ptr(rax)),
+                (false, _) => a.adox(rax, qword_ptr(rax)),
+            }
+            .unwrap();
+            let code = a.assemble(CODE).unwrap();
+            // Literal identities: A + 0 + 1; A + MAX; A + (MAX - A) + carry.
+            for (source, carry_in, result, carry_out) in [
+                (0, true, addr + 1, false),
+                (max, false, addr - 1, true),
+                (max - addr, false, max, false),
+                (max - addr, true, 0, true),
+            ] {
+                let mut e = Engine::new(mode);
+                e.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+                e.memory.write(CODE, &code).unwrap();
+                e.memory.map(PAGE, 0x1000, Permission::ALL).unwrap();
+                let bytes = source.to_le_bytes();
+                e.memory.write(addr, &bytes[..width]).unwrap();
+                e.memory.protect(PAGE, 0x1000, Permission::READ).unwrap();
+
+                // In long mode [eax] must discard the poison while forming the
+                // address, and writing EAX must zero the upper half of RAX.
+                let initial = if bits == 64 && width == 4 {
+                    0xfeed_face_0000_0000 | addr
+                } else {
+                    addr
+                };
+                e.cpu.write_reg(Register::RAX, initial);
+                let mut before = SEED;
+                before.set(owned, carry_in);
+                before.set(other, !carry_in);
+                e.cpu.rflags = before;
+                let case = format!(
+                    "{mode:?} width={width}B {owned:?} source={source:#x} carry={carry_in}"
+                );
+                e.emu_start(CODE, CODE + code.len() as u64, 0, 0)
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+                let destination = if bits == 32 {
+                    Register::EAX
+                } else {
+                    Register::RAX
+                };
+                assert_eq!(e.cpu.read_reg(destination), result, "{case}");
+                let mut expected = before;
+                expected.set(owned, carry_out);
+                assert_eq!(e.cpu.rflags.bits(), expected.bits(), "{case}");
+            }
+        }
+    }
+}
