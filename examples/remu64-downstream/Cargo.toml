@@ -48,3 +48,7 @@ path = "../../remu64/tests/host_payload_test.rs"
 [[test]]
 name = "cow_payload"
 path = "../../remu64/tests/cow_payload_test.rs"
+
+[[test]]
+name="cpu_refusal"
+path="../../remu64/tests/cpu_refusal_test.rs"

@@ -113,6 +113,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if self.engine.work.phase == Phase::Repeat {
             self.engine.work.retire();
         }
+        self.commit_precise_element();
         self.hooks.on_rep_retired(self.engine, inst.ip());
     }
 

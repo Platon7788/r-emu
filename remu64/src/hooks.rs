@@ -562,6 +562,14 @@ pub enum XcrOutcome {
 ///
 /// [`Engine::emu_stop`]: crate::Engine::emu_stop
 pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
+    /// Substitute the actual no-op handler for this entire run. Normally
+    /// only NoHooks does this. Returning Some bypasses all other callbacks
+    /// on this instance; it does not certify arbitrary callbacks as pure.
+    #[doc(hidden)]
+    fn as_no_hooks(&mut self) -> Option<&mut NoHooks> {
+        None
+    }
+
     /// Called before instruction decode/execution at the given address
     /// This allows checking conditions like until address before memory access
     fn on_pre_code(&mut self, engine: &mut Engine<M, PS>, address: u64) -> Result<HookAction> {
@@ -1258,5 +1266,7 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
 pub struct NoHooks;
 
 impl<M: MemoryTrait<PS>, const PS: u64> HookManager<M, PS> for NoHooks {
-    // All methods use the default implementations which do nothing
+    fn as_no_hooks(&mut self) -> Option<&mut NoHooks> {
+        Some(self)
+    }
 }

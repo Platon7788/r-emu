@@ -30,6 +30,8 @@
 //! or to answer differently on purpose.
 
 mod cow_payload;
+pub use cow_payload::cpu_undo::CpuStoreSurface;
+pub(crate) use cow_payload::cpu_undo::Journal as CpuStoreJournal;
 mod host_payload;
 type CowOverlay = Arc<BTreeMap<u64, Arc<MemoryRegion>>>;
 
@@ -716,6 +718,13 @@ fn materialize_local(
 /// returning an error, because a misaligned map is a caller bug and not a
 /// runtime condition. Reads and writes are byte-granular and unaffected.
 pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
+    /// Internal precise-store capability. Transparent adapters may forward it
+    /// only for the same stable backing to which they forward all guest stores.
+    #[doc(hidden)]
+    fn cpu_store_surface(&mut self) -> Option<CpuStoreSurface<'_>> {
+        None
+    }
+
     /// Payload capacity retained by this backing, in bytes, or `None` when
     /// unknown. Excludes region metadata, allocator overhead and external
     /// base pages. Shared overlay payload is reported per retaining backing;
@@ -1808,6 +1817,9 @@ impl<T: MemoryTrait<PS> + Clone, const PS: u64> Clone for CowMemory<T, PS> {
 }
 
 impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
+    fn cpu_store_surface(&mut self) -> Option<CpuStoreSurface<'_>> {
+        self.member.is_some().then_some(CpuStoreSurface(self))
+    }
     fn host_byte_limit(&self) -> Option<u64> {
         self.member.as_ref().map(cow_payload::Member::ceiling)
     }
@@ -2293,6 +2305,9 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
 
 // Implementation for Box<dyn MemoryTrait> to enable trait object usage
 impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + 'static> {
+    fn cpu_store_surface(&mut self) -> Option<CpuStoreSurface<'_>> {
+        (**self).cpu_store_surface()
+    }
     fn host_byte_usage(&self) -> Option<u64> {
         (**self).host_byte_usage()
     }
@@ -2360,6 +2375,9 @@ impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + 'static> {
 // can also prevent exclusive access; failure is an ordinary configuration error.
 macro_rules! shared_payload_limit {
     ($get_mut:path) => {
+        fn cpu_store_surface(&mut self) -> Option<CpuStoreSurface<'_>> {
+            $get_mut(self)?.cpu_store_surface()
+        }
         fn host_byte_usage(&self) -> Option<u64> {
             (**self).host_byte_usage()
         }

@@ -245,6 +245,10 @@ fn only_enforced_resources_construct_runtime_budget_refusals() {
                 "return Err(EmulatorError::BudgetExhausted {"
             ),
             (
+                "remu64/src/engine/host_refusal.rs",
+                "EmulatorError::BudgetExhausted {"
+            ),
+            (
                 "remu64/src/engine/instruction_budget.rs",
                 "return Err(EmulatorError::BudgetExhausted {"
             ),

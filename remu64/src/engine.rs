@@ -36,6 +36,8 @@
 
 mod call_budget;
 mod decode_cache;
+mod host_refusal;
+use host_refusal::{Recovery, Worker};
 mod instruction_budget;
 mod wall_time_budget;
 use instruction_budget::{InstructionBudget, Phase, RunScope};
@@ -203,6 +205,7 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// the entry of a run, so [`Engine::stop_requested`] still answers
     /// truthfully after the run a stop ended.
     stop_requested: bool,
+    host_worker: Worker,
     work: InstructionBudget,
     calls: Option<call_budget::CallBudget>,
     wall: Option<Box<wall_time_budget::WallTimeBudget>>,
@@ -250,6 +253,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             memory: OwnedMemory::new(),
             mode,
             stop_requested: false,
+            host_worker: Worker::Ready,
             work: InstructionBudget::default(),
             calls: None,
             wall: None,
@@ -264,12 +268,15 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// limit; external providers and already-shared unmetered COW overlays may refuse
     /// enforcement. CPU snapshot/restore does not change backing policy.
     ///
-    /// This limit applies to each backing operation, not to a whole CPU
-    /// instruction. On refusal RIP may have advanced, and a multi-store
-    /// instruction may already have changed memory. Do not retry with raw
-    /// resume or just rewind RIP. If the run must be discardable, retain a
-    /// pre-run CPU and COW checkpoint and discard the failed worker. External
-    /// hook effects and any other resource ledgers need their own policy.
+    /// A metered COW execution using NoHooks restores scalar CPU state, stores
+    /// and backing charges on a host-payload refusal. Completed REP elements
+    /// remain retired. Opaque hooks can have externally visible effects; on
+    /// HostMemory refusal that worker is terminal (see [`Self::requires_discard`]).
+    /// Discard it and use a pre-run CPU and memory checkpoint. External effects
+    /// and other resource ledgers require their own recovery policy. The
+    /// checkpoint covers guest state, not external I/O by a backing provider.
+    /// Its CPU scratch holds register state and the preimages of stores from
+    /// the current scalar instruction or REP element, not the whole address space.
     pub fn set_host_byte_limit(&mut self, limit: Option<u64>) -> Result<()> {
         if self.work.phase != Phase::Idle {
             return Err(EmulatorError::InvalidArgument(
@@ -293,6 +300,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             memory,
             mode,
             stop_requested: false,
+            host_worker: Worker::Ready,
             work: InstructionBudget::default(),
             calls: None,
             wall: None,
@@ -771,11 +779,10 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         }
         let scope = RunScope::enter(self)?;
         scope.engine.stop_requested = false;
-        ExecutionContext {
-            engine: scope.engine,
-            hooks,
+        if let Some(plain) = hooks.as_no_hooks() {
+            return ExecutionContext::new(scope.engine, plain, true).emu_resume();
         }
-        .emu_resume()
+        ExecutionContext::new(scope.engine, hooks, false).emu_resume()
     }
 
     /// Start emulation at `begin` with a [`HookManager`] installed. The full
@@ -817,11 +824,17 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         count: usize,
         hooks: &mut H,
     ) -> Result<RunStop> {
-        ExecutionContext {
-            engine: self,
-            hooks,
+        if let Some(plain) = hooks.as_no_hooks() {
+            return ExecutionContext::new(self, plain, true).emu_start(
+                begin,
+                until,
+                timeout,
+                count,
+                |_, _| true,
+            );
         }
-        .emu_start(begin, until, timeout, count, |_, _| true)
+        ExecutionContext::new(self, hooks, false)
+            .emu_start(begin, until, timeout, count, |_, _| true)
     }
 }
 
@@ -1229,6 +1242,8 @@ pub(crate) fn address_size_bits(inst: &Instruction, mode: EngineMode) -> u32 {
 struct ExecutionContext<'a, H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> {
     engine: &'a mut Engine<M, PS>,
     hooks: &'a mut H,
+    plain: bool,
+    recovery: Recovery,
 }
 
 /// What came back from trying to turn the bytes at RIP into an instruction.
@@ -1513,11 +1528,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Use the low-level resume function
-        ExecutionContext {
-            engine: scope.engine,
-            hooks: &mut orchestrating_hooks,
-        }
-        .emu_resume()?;
+        ExecutionContext::new(scope.engine, &mut orchestrating_hooks, self.plain).emu_resume()?;
         scope.finish(orchestrating_hooks.stop)
     }
 
@@ -1559,7 +1570,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// ever escaping a run, and the single place the stop flag is set on its
     /// behalf.
     fn step(&mut self) -> Result<bool> {
-        match self.step_inner() {
+        self.begin_step();
+        let step = self.step_inner();
+        match self.check_step(step) {
             Err(EmulatorError::EmulationStopped) => {
                 // A hook returned `Stop` (or raised the signal by hand). The
                 // fault's own error is deliberately discarded here — that is
@@ -1687,8 +1700,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 if self.engine.work.enabled() {
                     self.engine.work.phase = Phase::Scalar;
                 }
-                self.engine.cpu.rip = self.next_ip(rip, inst.len());
-                match self.execute_instruction(&inst) {
+                match self.execute_with_recovery(&inst, rip) {
                     Ok(()) => {
                         if self.engine.work.phase == Phase::Scalar {
                             self.engine.work.retire();
@@ -1901,7 +1913,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.hooks.on_mem_write(self.engine, address, buf)?;
 
         // Try to write memory, handle faults with hooks
-        match self.engine.memory.write(address, buf) {
+        match self.guest_store(address, buf) {
             Ok(()) => Ok(()),
             Err(EmulatorError::UnmappedMemory {
                 address: fault_addr,
@@ -1916,7 +1928,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     fault_size,
                 )? {
                     // Hook handled the fault, retry the whole access - once.
-                    FaultOutcome::Handled => self.engine.memory.write(address, buf),
+                    FaultOutcome::Handled => self.guest_store(address, buf),
                     // No hook handled the fault, return the original error
                     FaultOutcome::Declined => Err(EmulatorError::UnmappedMemory {
                         address: fault_addr,
@@ -1938,7 +1950,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     fault_addr,
                     fault_size,
                 )? {
-                    FaultOutcome::Handled => self.engine.memory.write(address, buf),
+                    FaultOutcome::Handled => self.guest_store(address, buf),
                     FaultOutcome::Declined => Err(EmulatorError::PermissionDenied {
                         address: fault_addr,
                         size: fault_size,

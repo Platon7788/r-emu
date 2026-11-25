@@ -2,6 +2,7 @@
 //! the overlay's ownership graph. Its maps and its per-buffer tickets are both
 //! shared on fork. A ticket survives until the last retaining map releases it.
 //! Unmetered overlays do not allocate a side table or touch atomic counters.
+pub(super) mod cpu_undo;
 use super::{
     AccessKind, CowMemory, EmulatorError, FILTER_WORDS, MemoryRegion, MemoryRegionMut, MemoryTrait,
     Permission, Result, host_payload::Limit, overlapping_starts, restate_fault,

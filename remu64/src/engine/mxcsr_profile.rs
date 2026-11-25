@@ -64,11 +64,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         hooks: &mut H,
     ) -> Result<RunStop, MaskedSimdRunError> {
         let mut refusal = None;
-        let stop = ExecutionContext {
-            engine: self,
-            hooks,
-        }
-        .emu_start(begin, until, timeout, count, |rip, cpu| {
+        let admit = |rip, cpu: &CpuState| {
             if cpu.unmasked_simd_exceptions() == 0 {
                 return true;
             }
@@ -77,7 +73,12 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
                 mxcsr: cpu.mxcsr,
             });
             false
-        })
+        };
+        let stop = if let Some(plain) = hooks.as_no_hooks() {
+            ExecutionContext::new(self, plain, true).emu_start(begin, until, timeout, count, admit)
+        } else {
+            ExecutionContext::new(self, hooks, false).emu_start(begin, until, timeout, count, admit)
+        }
         .map_err(MaskedSimdRunError::Emulation)?;
         match refusal {
             Some(e) => Err(e),

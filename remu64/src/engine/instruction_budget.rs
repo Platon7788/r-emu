@@ -102,6 +102,9 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// Recheck after a pre-execution callback. A child may have spent the
     /// remaining allowance and left its own RIP in the shared CPU.
     pub(super) fn check_work_boundary(&mut self) -> Result<()> {
+        if self.host_worker == super::Worker::Discard {
+            self.reject_discarded()?;
+        }
         if let Err(err) = self.work.check().and_then(|()| self.check_wall_time()) {
             if let Phase::Boundary(ip) = self.work.phase {
                 self.cpu.rip = ip;
@@ -121,6 +124,7 @@ pub(super) struct RunScope<'a, M: MemoryTrait<PS>, const PS: u64> {
 }
 impl<'a, M: MemoryTrait<PS>, const PS: u64> RunScope<'a, M, PS> {
     pub(super) fn enter(engine: &'a mut Engine<M, PS>) -> Result<Self> {
+        engine.reject_discarded()?;
         if matches!(
             engine.work.phase,
             Phase::Scalar | Phase::Repeat | Phase::RepeatRefused
