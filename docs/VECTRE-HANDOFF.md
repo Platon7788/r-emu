@@ -240,13 +240,26 @@ python rdex/tests/embedding_pack/run.py --features minimal > minimal-receipt.jso
 python rdex/tests/embedding_pack/run.py --features default > default-receipt.json
 ```
 
-Each invocation builds the standalone example and both integration binaries together,
-then runs them under the host lock. Exit zero and JSON `accepted: true` require
-named cases for normal returns, wrong machine/export, import error, failed frame
-read-back and isolated reuse, evidence of the actual compiler-built DLL (no silent
-skip), and all four expected standalone results. The receipt records the commit,
-tracked worktree status, linked library and executable identities, fixture SHA-256,
-resolved features, commands and runtime diagnostics. Compare receipts from clean
+Each invocation builds the example and three integration binaries, then builds a
+separate Cargo project in `examples/rdex-downstream`. Its only direct
+dependency is the ordinary `rdex` library, not workspace test helpers. It has its
+own lockfile. The runner checks the resolved library identity and features in both
+builds and runs the programs under the host lock.
+
+Exit zero and JSON `accepted: true` require the named success and failure cases,
+the four example returns, and two actual compiler-built fixture DLLs (no silent
+skip). The independent consumer checks the bits of a returned C `double` and
+compares a Win64 variadic call against a compiled caller after executor reuse.
+To run just that consumer against the two **repository-authored** DLLs named in
+the receipt, from the repo root:
+
+```powershell
+cargo +stable run --locked --offline --target-dir target --manifest-path examples/rdex-downstream/Cargo.toml -- "<probe_fns.dll>" "<variadic_score.dll>"
+```
+
+Add `--features rdex-defaults` before `--` for the default library configuration.
+The schema-2 receipt records the commit, tracked worktree status, executable and
+library identities, fixture and lockfile hashes, features and diagnostics. Compare receipts from clean
 tracked trees at the same commit when handing off a candidate. The pack neither
 changes VectRE nor enables a runtime mode that needs undoing. It does not certify
 cancellation, arbitrary PE/dump handling, speed, or the full release gate.

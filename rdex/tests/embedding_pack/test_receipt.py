@@ -1,10 +1,28 @@
 """Negative controls for successful processes that did not run the required evidence."""
 import unittest
 
-from run import checked_cases, fixture_record, checked_returns
+from run import checked_cases, fixture_record, checked_returns, checked_downstream, isolated_package
 
 
 class ReceiptTests(unittest.TestCase):
+    def test_downstream_needs_the_exact_scalar_bits_and_compiler_score(self):
+        good = "probe_double.bits=0x405ee80000000000\nvariadic_score=87 reference_score=87\n"
+        checked_downstream(good)
+        for bad in [good.replace("405ee8", "405ee9"), good.replace("reference_score=87", "reference_score=8")]:
+            with self.assertRaises(ValueError):
+                checked_downstream(bad)
+
+    def test_workspace_example_is_not_a_separate_cargo_root(self):
+        from pathlib import Path
+        root = Path.cwd()
+        with self.assertRaises(ValueError):
+            isolated_package({"workspace_root": str(root), "workspace_members": ["rdex", "consumer"]},
+                             root / "consumer", root / "rdex")
+
+    def test_scalar_marker_does_not_count_as_a_variadic_fixture(self):
+        with self.assertRaises(ValueError):
+            fixture_record("compiled Win64 fixture: A.dll (cl)", "compiled varargs fixture: ")
+
     def test_zero_tests_is_not_a_pass(self):
         with self.assertRaises(ValueError):
             checked_cases("test result: ok. 0 passed; 0 failed", ["needed"])

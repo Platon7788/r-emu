@@ -1,0 +1,16 @@
+[package]
+name = "rdex-downstream-smoke"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# A separate Cargo resolution, not a workspace test/example target.
+[workspace]
+resolver = "3"
+
+[dependencies]
+rdex = { path = "../../rdex", default-features = false }
+
+[features]
+rdex-defaults = ["rdex/default"]

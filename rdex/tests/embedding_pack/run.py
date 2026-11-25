@@ -11,7 +11,10 @@ import sys
 COMPILED = "compiled_win64_consumer"
 PE = "pe_process_test"
 EXAMPLE = "compiled_win64_calls"
+VARIADIC = "win64_variadic"
+CONSUMER = "rdex-downstream-smoke"
 CASES = {
+    VARIADIC: ["compiled_va_list_agrees_with_its_own_caller"],
     COMPILED: ["four_returns_from_a_compiled_win64_pe",
                "wrong_machine_and_missing_exports_are_not_successful_calls"],
     PE: ["a_function_in_a_pe_calls_an_import_and_returns_the_right_answer",
@@ -32,8 +35,8 @@ def checked_cases(output, required):
     return passed
 
 
-def fixture_record(stderr):
-    rows = re.findall(r"^compiled Win64 fixture: (.+?\.dll) \((.+)\)$", stderr, re.MULTILINE)
+def fixture_record(stderr, prefix="compiled Win64 fixture: "):
+    rows = re.findall("^" + re.escape(prefix) + r"(.+?\.dll) \((.+)\)$", stderr, re.MULTILINE)
     if len(rows) != 1:
         raise ValueError("expected exactly one compiled fixture witness")
     path, tool = rows[0]
@@ -44,6 +47,28 @@ def checked_returns(stdout):
     expected = ["probe_leaf=4294925000", "probe_sd5=331", "probe_sd5=344", "probe_leaf=42259"]
     if stdout.splitlines() != [value + " returned=true" for value in expected]:
         raise ValueError("standalone consumer did not return the four known values in order")
+
+
+def checked_downstream(stdout):
+    if stdout.splitlines() != ["probe_double.bits=0x405ee80000000000",
+                               "variadic_score=87 reference_score=87"]:
+        raise ValueError("unexpected downstream scalar bits or variadic result")
+
+
+def isolated_package(meta, directory, rdex_path):
+    if Path(meta["workspace_root"]).resolve() != directory or len(meta["workspace_members"]) != 1:
+        raise ValueError("consumer must be its own single-member workspace")
+    packages = meta["packages"]
+    if len(packages) != 1 or packages[0]["name"] != CONSUMER or packages[0]["id"] != meta["workspace_members"][0]:
+        raise ValueError("unexpected downstream package identity")
+    deps = packages[0]["dependencies"]
+    if len(deps) != 1:
+        raise ValueError("consumer must have just one direct dependency")
+    dep = deps[0]
+    if (dep["name"] != "rdex" or dep["kind"] is not None or dep["source"] is not None
+            or dep["uses_default_features"] or Path(dep["path"]).resolve() != rdex_path):
+        raise ValueError("consumer must select the local rdex library as a normal dependency")
+    return packages[0]["id"]
 
 
 def sha(path):
@@ -108,10 +133,24 @@ def execute(profile, report):
                    "rdex/tests/pe_process_test.rs", "rdex/examples/compiled_win64_calls/main.rs",
                    "rdex/examples/compiled_win64_calls/consumer.rs"]:
         pin(source)
+    directory = root / "examples/rdex-downstream"
+    manifest = pin(directory / "Cargo.toml")
+    for path in [directory / "src/main.rs", directory / "Cargo.lock", "rdex/tests/win64_variadic.rs",
+                 "rdex/tests/cxx_fixture/src/variadic_score.c"]:
+        pin(path)
+
+    def metadata(path):
+        return json.loads(command(["cargo", "+stable", "metadata", "--locked", "--offline",
+                                   "--no-deps", "--format-version", "1", "--manifest-path", path],
+                                  cargo_json=True).stdout)
+
+    target_dir = metadata(root / "Cargo.toml")["target_directory"]
+    meta = metadata(manifest)
+    consumer_id = isolated_package(meta, directory, root / "rdex")
     runner = pin(artifact(cargo("-p", "xtask", "--bin", "xtask"), "xtask", "bin")["executable"])
     flags = ["--no-default-features"] if profile == "minimal" else []
     rows = cargo("-p", "rdex", "--profile", "test", *flags, "--test", COMPILED, "--test", PE,
-                 "--example", EXAMPLE)
+                 "--test", VARIADIC, "--example", EXAMPLE)
     lib = artifact(rows, "rdex", "lib")
     features = sorted(lib["features"])
     if (profile == "minimal" and features) or (profile == "default" and "default" not in features):
@@ -131,8 +170,37 @@ def execute(profile, report):
             path, compiler = fixture_record(proc.stderr)
             fixture = pin(path)
             report.update(fixture=str(fixture), fixture_compiler=compiler)
+        if name == VARIADIC:
+            path, compiler = fixture_record(proc.stderr, "compiled varargs fixture: ")
+            report.update(varargs_fixture=str(pin(path)), varargs_compiler=compiler)
     proc = command([runner, "host-lock", "--", example, pin(report["fixture"])])
     checked_returns(proc.stdout)
+    opts = ["--features", "rdex-defaults"] if profile == "default" else []
+    external = cargo("--bin", CONSUMER, "--manifest-path", manifest, "--target-dir", target_dir, *opts)
+    linked = artifact(external, "rdex", "lib")
+    if linked["package_id"] != lib["package_id"] or sorted(linked["features"]) != features:
+        raise ValueError("different rdex package or features in the downstream build")
+    def external_ids(events):
+        return {row["package_id"] for row in events if row.get("reason") == "compiler-artifact"
+                and row["package_id"].startswith(("registry+", "git+"))}
+
+    unexpected = external_ids(external) - external_ids(rows)
+    if unexpected:
+        raise ValueError(f"downstream resolved different external packages: {sorted(unexpected)}")
+    exe = artifact(external, CONSUMER, "bin")
+    if exe["package_id"] != consumer_id or exe["profile"]["test"]:
+        raise ValueError("expected a downstream binary, not a workspace test")
+    rlibs = [f for f in linked["filenames"] if f.endswith(".rlib")]
+    if len(rlibs) != 1:
+        raise ValueError("expected one downstream rdex rlib")
+    program = pin(exe["executable"])
+    report["downstream"] = dict(package_id=consumer_id, workspace=meta["workspace_root"],
+                                dependency=linked["package_id"], features=sorted(linked["features"]),
+                                manifest=str(manifest), lockfile=str(directory / "Cargo.lock"),
+                                resolved_external_packages=sorted(external_ids(external)),
+                                rdex=str(pin(rlibs[0])), executable=str(program))
+    result = command([runner, "host-lock", "--", program, pin(report["fixture"]), pin(report["varargs_fixture"])])
+    checked_downstream(result.stdout)
     for path in list(pins):
         pin(path)
     if command(["git", "rev-parse", "HEAD"]).stdout.strip() != head:
@@ -143,7 +211,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", choices=["minimal", "default"], default="minimal")
     args = parser.parse_args()
-    report = {"schema": 1, "accepted": False, "profile": args.features, "steps": []}
+    report = {"schema": 2, "accepted": False, "profile": args.features, "steps": []}
     try:
         execute(args.features, report)
         report["accepted"] = True
