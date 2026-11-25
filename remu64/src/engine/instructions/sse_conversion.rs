@@ -35,13 +35,29 @@ use iced_x86::{Instruction, OpKind};
 /// current `MXCSR`. Bit 2 of the immediate ("round using MXCSR.RC") selects the
 /// current SSE rounding mode; otherwise `imm8[1:0]` names the mode directly with
 /// the same two-bit encoding MXCSR uses. Bit 3 (suppress precision exception)
-/// changes no result and is ignored.
+/// does not select a mode; `flagged_round` handles it for the exception flags.
 fn round_mode(imm8: u8, mxcsr: u32) -> RoundingMode {
     if imm8 & 0x04 != 0 {
         RoundingMode::from_mxcsr(mxcsr)
     } else {
         RoundingMode::from_imm2(imm8)
     }
+}
+
+/// DAZ acts on the source, before both rounding and exception classification.
+#[inline]
+fn round_source<T: SseFloat>(value: T, mxcsr: u32) -> T {
+    const DAZ: u32 = 1 << 6;
+    if mxcsr & DAZ != 0 {
+        let bits = value.to_lane();
+        let sign = 1u128 << (T::LANE_BITS - 1);
+        // Magnitudes below the smallest normal are zero or subnormal. Keep
+        // their sign: rounding -0 towards +infinity still returns -0.
+        if (bits & (sign - 1)) < (1u128 << T::MANT_BITS) {
+            return T::from_lane(bits & sign);
+        }
+    }
+    value
 }
 
 /// Round one single-precision lane to an integral value under `mode`. A NaN is
@@ -702,22 +718,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         round: impl Fn(T, RoundingMode) -> T + Copy,
     ) -> Result<()> {
         let imm8 = inst.immediate8();
-        let mode = round_mode(imm8, self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
+        let mode = round_mode(imm8, mxcsr);
         let flags = FpFlags::new();
+        let lane = |src: T| flagged_round(&flags, round_source(src, mxcsr), imm8, mode, round);
         if vex {
-            self.execute_vex_unop_imm(inst, what, |src, _| {
-                map_lanes(src, |lane: T| {
-                    flagged_round(&flags, lane, imm8, mode, round)
-                })
-            })?;
+            self.execute_vex_unop_imm(inst, what, |src, _| map_lanes(src, lane))?;
             self.raise_mxcsr(flags.take());
             return Ok(());
         }
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src = self.sse_source_128(inst, what)?;
-        let result = map_lanes(src, |lane: T| {
-            flagged_round(&flags, lane, imm8, mode, round)
-        });
+        let result = map_lanes(src, lane);
         self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
     }
@@ -734,12 +746,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         round: impl Fn(T, RoundingMode) -> T,
     ) -> Result<()> {
         let imm8 = inst.immediate8();
-        let mode = round_mode(imm8, self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
+        let mode = round_mode(imm8, mxcsr);
         // The immediate is the last operand, so the source is the one before it.
         let op = inst.op_count() - 2;
         let src = self.sse_scalar_source(inst, op, T::LANE_BITS, what)?;
         let flags = FpFlags::new();
-        let value = flagged_round(&flags, T::from_lane(src), imm8, mode, round).to_lane();
+        let input = round_source(T::from_lane(src), mxcsr);
+        let value = flagged_round(&flags, input, imm8, mode, round).to_lane();
         self.raise_mxcsr(flags.take());
         self.write_scalar_lane(inst, T::LANE_BITS, value, vex)
     }

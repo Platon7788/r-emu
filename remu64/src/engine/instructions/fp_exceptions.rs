@@ -79,10 +79,10 @@
 //!   the flag regardless. The differential oracle runs with all six masked, so
 //!   nothing here is measured against the unmasked behaviour and nothing here
 //!   claims it.
-//! * **`FTZ` and `DAZ`.** `MXCSR[15]` and `MXCSR[6]` change both the result and
-//!   the flags, and the engine's arithmetic does not implement either, so
-//!   modelling their effect on the flags alone would be a second wrong answer
-//!   rather than a first right one.
+//! * **`FTZ` and `DAZ`.** The SSE/VEX `ROUND*` family applies DAZ to each
+//!   active subnormal input before computing its value and flags. Rounding
+//!   to an integer cannot produce a subnormal result. This is not general
+//!   FTZ/DAZ support for floating-point arithmetic.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};

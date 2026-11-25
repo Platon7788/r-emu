@@ -303,6 +303,12 @@ tracked trees at the same commit when handing off a candidate. The pack neither
 changes VectRE nor enables a runtime mode that needs undoing. It does not certify
 cancellation, arbitrary PE/dump handling, speed, or the full release gate.
 
+**Floating-point scope.** For guest SSE/VEX `ROUNDSS`, `ROUNDSD`, `ROUNDPS` and
+`ROUNDPD` with exceptions masked, `MXCSR.DAZ` makes an active subnormal input
+a signed zero before rounding. The lane raises no new precision flag; flags
+already set remain set. Do not infer general DAZ, flush-to-zero or unmasked
+exception support for other floating-point instructions from these cases.
+
 **Win64 ellipsis arguments.** Use `execute_win64_variadic_function(va, named, tail, return_kind)`
 for a known variadic prototype. For example, for `score(float head, int tag, ...)`
 pass `[Float32(1.25), Integer(3)]` as named arguments and

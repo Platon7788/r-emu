@@ -2120,6 +2120,16 @@ fn engine_flags_3(
     xmm2_in: u128,
     mxcsr: u32,
 ) -> u32 {
+    engine_state_3(build, xmm0_in, xmm1_in, xmm2_in, mxcsr).0 & 0x3F
+}
+
+fn engine_state_3(
+    build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    xmm0_in: u128,
+    xmm1_in: u128,
+    xmm2_in: u128,
+    mxcsr: u32,
+) -> (u32, u128) {
     const CODE: u64 = 0x1000;
     let mut engine: Engine<remu64::OwnedMemory> = Engine::new(EngineMode::Mode64);
     engine
@@ -2137,7 +2147,7 @@ fn engine_flags_3(
     engine
         .emu_start(CODE, CODE + code.len() as u64, 0, 16)
         .expect("run the blob");
-    engine.cpu.mxcsr & 0x3F
+    (engine.cpu.mxcsr, engine.xmm_read(Register::XMM0))
 }
 
 /// Task 104's families, on the silicon and in the engine, side by side.
@@ -2358,4 +2368,83 @@ fn the_engine_raises_what_this_processor_raises_for_the_comparisons_fma_and_roun
         rows.len(),
         wrong.join("; ")
     );
+}
+
+#[path = "common/mxcsr_mask.rs"]
+mod mxcsr_mask;
+
+probe_rc!(roundss_daz, "roundss xmm0, xmm1, 4");
+probe_rc!(roundpd_daz, "roundpd xmm0, xmm1, 4");
+
+#[test]
+fn round_daz_agrees_with_silicon_on_signed_results_and_exceptions() {
+    const DAZ: u32 = 1 << 6;
+    if !std::is_x86_feature_detected!("sse4.1") || mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
+        assert_ne!(
+            std::env::var("REMU64_REQUIRE_AVX").as_deref(),
+            Ok("1"),
+            "strict oracle requires SSE4.1 and a writable DAZ bit"
+        );
+        return;
+    }
+    let merge = [0xa55a_5678_1357_2468, 0xfedc_ba98_7654_3210];
+    // Both signs, minimum and maximum subnormal, plus lanes that must NOT
+    // be flushed (minimum normal, 1.5 and a signalling NaN).
+    let singles = [
+        [0x807f_ffff_0000_0001, 0x007f_ffff_8000_0001],
+        [0x0000_0001_807f_ffff, 0x8000_0000_0080_0000],
+        [0x7f80_0001_3fc0_0000, 0x8000_0001_0000_0001],
+    ];
+    let doubles = [
+        [0x0000_0000_0000_0001, 0x800f_ffff_ffff_ffff],
+        [0x800f_ffff_ffff_ffff, 0x0010_0000_0000_0000],
+        [0x3ff8_0000_0000_0000, 0x7ff0_0000_0000_0001],
+    ];
+    let mut comparisons = 0;
+    for (form, host, inputs) in [
+        ("roundsd", ROUNDSD[4], doubles),
+        ("roundss", roundss_daz as ProbeRc, singles),
+        ("roundpd", roundpd_daz as ProbeRc, doubles),
+        ("roundps", ROUNDPS[4], singles),
+    ] {
+        for input in inputs {
+            for rc in [2, 1, 0, 3] {
+                for daz in [0, DAZ] {
+                    for sticky in [0, 0x20] {
+                        let mxcsr = MXCSR_DEFAULT | rc << 13 | daz | sticky;
+                        let (flags, result) = host(merge, input, mxcsr);
+                        // VEX.128 uses the same arithmetic, with xmm0 as the
+                        // merge source for the scalar forms; no host AVX needed.
+                        for vex in [false, true] {
+                            let actual = engine_state_3(
+                                |a| match (form, vex) {
+                                    ("roundsd", false) => a.roundsd(xmm0, xmm1, 4),
+                                    ("roundsd", true) => a.vroundsd(xmm0, xmm0, xmm1, 4),
+                                    ("roundss", false) => a.roundss(xmm0, xmm1, 4),
+                                    ("roundss", true) => a.vroundss(xmm0, xmm0, xmm1, 4),
+                                    ("roundpd", false) => a.roundpd(xmm0, xmm1, 4),
+                                    ("roundpd", true) => a.vroundpd(xmm0, xmm1, 4),
+                                    ("roundps", false) => a.roundps(xmm0, xmm1, 4),
+                                    ("roundps", true) => a.vroundps(xmm0, xmm1, 4),
+                                    _ => unreachable!(),
+                                },
+                                wide(merge),
+                                wide(input),
+                                0,
+                                mxcsr,
+                            );
+                            assert_eq!(
+                                actual,
+                                ((mxcsr & !0x3f) | flags, wide(result)),
+                                "{form} vex={vex} input={input:x?} mxcsr={mxcsr:#x} host-flags={flags:#x} host-result={result:x?}"
+                            );
+                            comparisons += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(comparisons, 384);
+    println!("ROUND DAZ: {comparisons} hardware comparisons");
 }

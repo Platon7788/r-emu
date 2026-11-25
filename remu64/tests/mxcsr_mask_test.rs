@@ -66,34 +66,11 @@ const MEASURED_MXCSR_MASK: u32 = 0x0000_FFFF;
 // The measurement.
 // ---------------------------------------------------------------------------
 
-/// A 512-byte `FXSAVE` image, aligned as the instruction requires.
 #[cfg(target_arch = "x86_64")]
-#[repr(align(16))]
-struct FxsaveImage([u8; 512]);
-
-/// MXCSR_MASK as reported by the processor executing this test.
-///
-/// The field is zeroed before the save because of the rule in the SDM's
-/// `FXSAVE` description: a processor that does not write the field leaves
-/// whatever was there, and a resulting zero means "the default mask,
-/// `0x0000_FFBF`". Handling that here rather than asserting it never happens
-/// keeps the measurement honest on a part old enough to do it.
+#[path = "common/mxcsr_mask.rs"]
+mod mxcsr_mask;
 #[cfg(target_arch = "x86_64")]
-fn host_mxcsr_mask() -> u32 {
-    let mut image = FxsaveImage([0u8; 512]);
-    // SAFETY: `fxsave64` writes exactly 512 bytes at the pointer it is given,
-    // which is the whole of `image`, 16-byte aligned by `repr(align(16))`. It
-    // reads no other memory, touches no stack and clobbers no register.
-    unsafe {
-        std::arch::asm!(
-            "fxsave64 [{p}]",
-            p = in(reg) image.0.as_mut_ptr(),
-            options(nostack),
-        );
-    }
-    let reported = u32::from_le_bytes(image.0[28..32].try_into().expect("four bytes"));
-    if reported == 0 { 0x0000_FFBF } else { reported }
-}
+use mxcsr_mask::host_mxcsr_mask;
 
 /// What the emulator's `FXSAVE` reports is what this processor's `FXSAVE`
 /// reports — the same instruction, the same field, run twice.
@@ -233,4 +210,38 @@ fn the_reported_mask_is_the_set_of_bits_a_guest_can_load() {
         engine.cpu.mxcsr, MEASURED_MXCSR_MASK,
         "asking for every bit must leave exactly the implemented ones"
     );
+}
+
+// Unlike the host oracle, this also runs on hosts without SSE4.1 or DAZ.
+// Set DAZ through an actual guest LDMXCSR; neither half of the YMM result
+// may see a stale control word, even when precision reporting is suppressed.
+#[test]
+fn guest_daz_controls_both_halves_of_vroundpd() {
+    let pos = 1u64;
+    let neg = 0x800f_ffff_ffff_ffffu64;
+    let neg_zero = 1u64 << 63;
+    let pair = |lo, hi| u128::from(lo) | (u128::from(hi) << 64);
+    for daz in [false, true] {
+        for suppress in [false, true] {
+            let mut e = engine();
+            let control = 0x1f80 | 1 | if daz { 1 << 6 } else { 0 }; // keep IE set
+            e.memory.write_u32(AREA, control).unwrap();
+            e.ymm_write(Register::YMM1, [pair(pos, neg), pair(neg, pos)]);
+            let code = assemble(|a| {
+                a.ldmxcsr(dword_ptr(rsi))?;
+                a.vroundpd(ymm0, ymm1, if suppress { 10 } else { 2 }) // towards +infinity
+            });
+            e.memory.write(CODE, &code).unwrap();
+            e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+            let rounded_pos = if daz { 0 } else { 1.0f64.to_bits() };
+            assert_eq!(
+                e.ymm_read(Register::YMM0),
+                [pair(rounded_pos, neg_zero), pair(neg_zero, rounded_pos),]
+            );
+            assert_eq!(
+                e.cpu.mxcsr,
+                control | if daz || suppress { 0 } else { 0x20 }
+            );
+        }
+    }
 }
