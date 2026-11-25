@@ -30,6 +30,37 @@ CASES = {
          "readback_win32_stack_discipline_failure_has_no_aggregate"],
 }
 
+# Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
+SOURCES = (
+    "rdex/tests/embedding_pack/run.py",
+    "Cargo.lock",
+    "rdex/tests/probe_fixture/probe_fns.c",
+    "rdex/tests/pe_fixture/mod.rs",
+    "rdex/tests/compiled_win64_consumer.rs",
+    "rdex/tests/pe_process_test.rs",
+    "rdex/examples/compiled_win64_calls/main.rs",
+    "rdex/examples/compiled_win64_calls/consumer.rs",
+    "examples/rdex-downstream/Cargo.toml",
+    "examples/rdex-downstream/src/main.rs",
+    "examples/rdex-downstream/tests/controller_causes.rs",
+    "rdex/tests/typed_engine_cause_regression/downstream.rs",
+    "examples/rdex-downstream/examples/win32_calls.rs",
+    "rdex/tests/win32_abi_test.rs",
+    "rdex/tests/cxx_fixture/src/win32_scores.c",
+    "examples/rdex-downstream/examples/snapshot_origins.rs",
+    "examples/rdex-downstream/Cargo.lock",
+    "rdex/tests/win64_variadic.rs",
+    "rdex/tests/cxx_fixture/src/variadic_score.c",
+    "examples/rdex-downstream/fixtures/snapshot.txt",
+)
+CONTROLLER_CASES = (
+    "downstream::downstream_identifies_unsupported_instruction",
+    "downstream::downstream_identifies_unmapped_read",
+    "downstream::downstream_does_not_classify_success_as_a_fault",
+    "downstream::executor_preserves_budget_resource_after_recovery",
+    "downstream::executor_distinguishes_guest_exception_after_recovery",
+)
+
 
 def checked_cases(output, required):
     passed = re.findall(r"^test (\S+) \.\.\. ok$", output, re.MULTILINE)
@@ -146,20 +177,11 @@ def execute(profile, report):
     report.update(commit=head, tracked_status=command(
         ["git", "status", "--short", "--untracked-files=no"]).stdout, sha256=pins)
     report["rustc"] = command(["rustc", "+stable", "-vV"]).stdout
-    for source in [__file__, "Cargo.lock", "rdex/tests/probe_fixture/probe_fns.c",
-                   "rdex/tests/pe_fixture/mod.rs", "rdex/tests/compiled_win64_consumer.rs",
-                   "rdex/tests/pe_process_test.rs", "rdex/examples/compiled_win64_calls/main.rs",
-                   "rdex/examples/compiled_win64_calls/consumer.rs"]:
-        pin(source)
+    pin(__file__)
+    for source in SOURCES:
+        pin(root / source)
     directory = root / "examples/rdex-downstream"
-    manifest = pin(directory / "Cargo.toml")
-    for path in [directory / "src/main.rs", directory / "tests/controller_causes.rs",
-                 "rdex/tests/typed_engine_cause_regression/downstream.rs",
-                 directory / "examples/win32_calls.rs",
-                 "rdex/tests/win32_abi_test.rs", "rdex/tests/cxx_fixture/src/win32_scores.c", directory / "examples/snapshot_origins.rs",
-                 directory / "Cargo.lock", "rdex/tests/win64_variadic.rs",
-                 "rdex/tests/cxx_fixture/src/variadic_score.c"]:
-        pin(path)
+    manifest = directory / "Cargo.toml"
 
     def metadata(path):
         return json.loads(command(["cargo", "+stable", "metadata", "--locked", "--offline",
@@ -247,15 +269,13 @@ def execute(profile, report):
         raise ValueError("expected the independent consumer's controller tests")
     cause_program = pin(causes["executable"])
     proc = command([runner, "host-lock", "--", cause_program, "--test-threads=1", "--color", "never"])
-    report["controller_causes"] = dict(executable=str(cause_program), passed=checked_cases(proc.stdout, [
-        "downstream::downstream_identifies_unsupported_instruction", "downstream::downstream_identifies_unmapped_read",
-        "downstream::downstream_does_not_classify_success_as_a_fault",
-        "downstream::executor_preserves_budget_resource_after_recovery",
-        "downstream::executor_distinguishes_guest_exception_after_recovery"]))
+    report["controller_causes"] = dict(executable=str(cause_program), passed=checked_cases(proc.stdout, CONTROLLER_CASES))
     for path in list(pins):
         pin(path)
     if command(["git", "rev-parse", "HEAD"]).stdout.strip() != head:
         raise ValueError("checkout moved during acceptance")
+    if command(["git", "status", "--short", "--untracked-files=no"]).stdout != report["tracked_status"]:
+        raise ValueError("tracked worktree status changed during acceptance")
 
 
 def main():

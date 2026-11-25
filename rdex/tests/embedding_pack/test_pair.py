@@ -1,0 +1,64 @@
+"""Exercise the pair checker against real schema-6 receipts and corrupt copies."""
+import argparse
+import copy
+from pathlib import Path
+
+from pair import load, verify
+
+
+def exercise(minimal, default):
+    commit = minimal["commit"]
+    verify(commit, minimal, default)
+    checks = 0
+
+    def reject(label, change, expected=commit):
+        nonlocal checks
+        sample = copy.deepcopy(default)
+        change(sample)
+        try:
+            verify(expected, minimal, sample)
+        except ValueError:
+            checks += 1
+        else:
+            raise AssertionError(f"accepted invalid evidence: {label}")
+
+    reject("wrong expected commit", lambda j: None, "f" * 40 if commit != "f" * 40 else "0" * 40)
+    reject("two minimal profiles", lambda j: j.update(profile="minimal"))
+    reject("different candidate", lambda j: j.update(commit="a" * 40))
+    reject("dirty tree", lambda j: j.update(tracked_status=" M rdex/src/lib.rs"))
+    reject("failed run", lambda j: j.update(accepted=False))
+    reject("downstream features", lambda j: j["downstream"].update(features=[]))
+    def no_default_client(j):
+        build = next(s["command"] for s in j["steps"]
+                     if "build" in s["command"] and "rdex-defaults" in s["command"])
+        i = build.index("--features")
+        del build[i:i + 2]
+
+    reject("default claimed but minimal client built", no_default_client)
+    reject("default claimed but minimal library built", lambda j: next(
+        s["command"] for s in j["steps"] if "build" in s["command"] and "rdex" in s["command"]
+    ).append("--no-default-features"))
+    reject("missing fixture pin", lambda j: j["sha256"].pop(j["fixture"]))
+    reject("changed fixture bytes", lambda j: j["sha256"].update({j["fixture"]: "a" * 64}))
+    reject("source missing in both comparisons", lambda j: j["sha256"].pop(j["downstream"]["lockfile"]))
+    reject("changed source bytes", lambda j: j["sha256"].update({j["downstream"]["lockfile"]: "0" * 64}))
+    reject("missing controller case", lambda j: j["controller_causes"]["passed"].pop())
+    reject("failed journal step", lambda j: j["steps"][-1].update(exit=1))
+    reject("missing executed cases", lambda j: next(
+        s for s in j["steps"] if "test four_returns_from_a_compiled_win64_pe ... ok" in s.get("stdout", "")
+    ).update(stdout="test result: ok. 0 passed"))
+    reject("wrong scalar answer", lambda j: next(
+        s for s in j["steps"] if s.get("stdout", "").startswith("probe_double.bits")
+    ).update(stdout="probe_double.bits=0"))
+    reject("missing compiled example", lambda j: j["steps"].remove(next(
+        s for s in j["steps"] if s.get("stdout", "").startswith("probe_leaf="))))
+    reject("missing snapshot result", lambda j: j.pop("snapshot"))
+    print(f"1 real pair accepted; {checks} invalid pairs rejected")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("minimal", type=Path)
+    parser.add_argument("default", type=Path)
+    args = parser.parse_args()
+    exercise(load(args.minimal), load(args.default))

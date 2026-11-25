@@ -298,8 +298,20 @@ the same executor. They test error forwarding, not limit enforcement or resuming
 the failed call.
 
 The schema-6 receipt records the commit, tracked worktree status, executable and
-library identities, fixture and lockfile hashes, features and diagnostics. Compare receipts from clean
-tracked trees at the same commit when handing off a candidate. The pack neither
+library identities, fixture and lockfile hashes, features and diagnostics. Before handing off a candidate, check both receipts together
+against the full commit you intend to ship. Run this from the repository root:
+
+```powershell
+python rdex/tests/embedding_pack/pair.py --commit (git rev-parse HEAD) minimal-receipt.json default-receipt.json
+```
+
+Require exit zero and `accepted: true`. Keep both original JSON files: the pair
+result identifies their exact bytes. The checker reads the receipts offline;
+it does not open their recorded paths or run any recorded command. It compares
+the compiler, source and compiled fixture hashes, and checks named executed
+tests and consumer results against their logs. Different profile-specific
+library binaries are expected. Use receipts you trust: this checks consistency
+and candidate identity, not a signature or a replacement for running the pack. The pack neither
 changes VectRE nor enables a runtime mode that needs undoing. It does not certify
 cancellation, arbitrary PE/dump handling, speed, or the full release gate.
 
