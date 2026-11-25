@@ -5,8 +5,8 @@ import json
 from pathlib import Path, PureWindowsPath
 import re
 
-from run import (CASES, CONTROLLER_CASES, CORE_MANIFEST, REP_ARGS, REP_CASE, SCHEMA, SOURCES,
-                 checked_cases, checked_downstream, checked_rep_trace,
+from run import (CASES, CONTROLLER_CASES, CORE_MANIFEST, FORK_ARGS, FORK_SOURCE, REP_ARGS, SCHEMA, SOURCES,
+                 checked_cases, checked_downstream, checked_fork_reset, checked_rep_trace,
                  checked_returns, checked_snapshot, checked_win32)
 
 
@@ -70,7 +70,10 @@ def profile(j, name, commit):
     heads = [s["stdout"].strip() for s in steps if s["command"] == ["git", "rev-parse", "HEAD"]]
     require(heads == [commit, commit], "missing start/end commit witnesses")
     status = [s["stdout"] for s in steps if s["command"] == ["git", "status", "--short", "--untracked-files=no"]]
-    require(status and all(v == "" for v in status), "missing clean checkout witness")
+    require(status == ["", ""], "missing start/end clean checkout witnesses")
+    boundary = [["git", "rev-parse", "HEAD"], ["git", "status", "--short", "--untracked-files=no"]]
+    require([s["command"] for s in steps[:2]] == boundary == [s["command"] for s in steps[-2:]],
+            "checkout witnesses must bracket the execution")
     rustc = unique((s["stdout"] for s in steps if s["command"] == ["rustc", "+stable", "-vV"]), "toolchain")
     require(rustc and rustc == j["rustc"], "inconsistent toolchain")
 
@@ -115,16 +118,27 @@ def profile(j, name, commit):
                      f"executed suite {suite}")
         require(checked_cases(out, required) == j["passed"][suite], f"inconsistent case list: {suite}")
 
-    core = j["core_rep_trace"]
+    core, fork = j["core_rep_trace"], j["core_fork_reset"]
     require(PureWindowsPath(core["manifest"]) == root / CORE_MANIFEST, "wrong core consumer")
+    require(all(core[k] == fork[k] for k in ("manifest", "library", "package_id", "dependency")),
+            "core cases are not from the same consumer build")
+    require(PureWindowsPath(core["executable"]) != PureWindowsPath(fork["executable"]),
+            "expected distinct core test programs")
     pin(core["library"])
-    unique((a for a in builds if "--manifest-path" in a and a[a.index("--manifest-path") + 1] == core["manifest"]
-            and "--test" in a and a[a.index("--test") + 1] == "rep_restart"), "core consumer build")
-    step = unique((s for s in steps if s["command"][1:] == ["host-lock", "--", core["executable"], *REP_ARGS]),
-                  "core trace execution")
-    require(checked_cases(step["stdout"], [REP_CASE]) == core["passed"] == [REP_CASE],
-            "missing executed core trace case")
-    require(checked_rep_trace(step["stderr"]) == core["witness"], "incorrect core trace evidence")
+    build = unique((a for a in builds if "--manifest-path" in a and
+                    a[a.index("--manifest-path") + 1] == core["manifest"]), "core consumer build")
+    require([b for a, b in zip(build, build[1:]) if a == "--test"] == ["rep_restart", "forked_calls"],
+            "missing or unexpected core build targets")
+    for receipt, src, args, check in (
+        (core, "remu64/tests/common/rep_restart.rs", REP_ARGS, checked_rep_trace),
+        (fork, FORK_SOURCE, FORK_ARGS, checked_fork_reset),
+    ):
+        require(PureWindowsPath(receipt["source"]) == root / src, "wrong core test source")
+        step = unique((s for s in steps if s["command"][1:] ==
+                       ["host-lock", "--", receipt["executable"], *args]), f"execution of {args[0]}")
+        require(checked_cases(step["stdout"], [args[0]]) == receipt["passed"] == [args[0]],
+                "missing executed core case")
+        require(check(step["stderr"]) == receipt["witness"], "incorrect core state evidence")
 
     typed = j["controller_causes"]
     out = output([typed["executable"], "--test-threads=1", "--color", "never"])
@@ -137,7 +151,8 @@ def profile(j, name, commit):
         require(out == j[key]["stdout"], f"inconsistent {key} output")
         check(out)
     return {"features": features, "tests": {k: len(v) for k, v in j["passed"].items()},
-            "controller_tests": len(typed["passed"]), "core_rep_trace": core["witness"]}, (rustc, sources, fixtures)
+            "controller_tests": len(typed["passed"]), "core_rep_trace": core["witness"],
+            "core_fork_reset": fork["witness"]}, (rustc, sources, fixtures)
 
 
 def verify(commit, minimal, default):

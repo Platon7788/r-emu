@@ -31,11 +31,16 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
-SCHEMA = 7
+SCHEMA = 8
 CORE_MANIFEST = "examples/remu64-downstream/Cargo.toml"
 REP_CASE = "rep_trace_separates_pause_fault_and_resume_at_the_same_rip"
-REP_ARGS = [REP_CASE, "--exact", "--test-threads=1", "--color", "never", "--nocapture"]
+CORE_FLAGS = ["--exact", "--test-threads=1", "--color", "never", "--nocapture"]
+REP_ARGS = [REP_CASE, *CORE_FLAGS]
+FORK_CASE = "forks_inherit_current_overlay_but_not_each_others_results"
+FORK_SOURCE = "remu64/tests/common/forked_calls.rs"
+FORK_ARGS = [FORK_CASE, *CORE_FLAGS]
 SOURCES = (
+    FORK_SOURCE,
     CORE_MANIFEST,
     "examples/remu64-downstream/Cargo.lock",
     "remu64/tests/common/rep_restart.rs",
@@ -83,6 +88,14 @@ def checked_rep_trace(stderr):
     tail = ": remaining=3/2/0; destination=[11, 0]/[11, 22]/[11, 22, 55, 44]; records=3"
     if rows != ["rep-trace " + backing + tail for backing in ("owned", "cow")]:
         raise ValueError("missing or incorrect REP pause/fault/restart witness")
+    return rows
+
+
+def checked_fork_reset(stderr):
+    rows = [line for line in stderr.splitlines() if line.startswith("fork-reset ")]
+    if rows != ["fork-reset fail_first=false first=6 base=1 reset_out=0x55aa sibling=3 parent=24",
+                "fork-reset fail_first=true first=3 base=1 reset_out=0x55aa sibling=6 parent=24"]:
+        raise ValueError("missing or incorrect fork isolation/reset witness")
     return rows
 
 
@@ -289,24 +302,32 @@ def execute(profile, report):
     # This is a separate, core-only consumer: no rdex or workspace dev dependencies.
     core_manifest = root / CORE_MANIFEST
     core_id = isolated_package(metadata(core_manifest), core_manifest.parent, root / "remu64", defaults=True)
-    core_build = cargo("--test", "rep_restart", "--manifest-path", core_manifest, "--target-dir", target_dir)
-    core_test = artifact(core_build, "rep_restart", "test")
+    core_build = cargo("--test", "rep_restart", "--test", "forked_calls", "--manifest-path", core_manifest, "--target-dir", target_dir)
     core_lib = artifact(core_build, "remu64", "lib")
     workspace_core = artifact(rows, "remu64", "lib")
-    if (core_test["package_id"] != core_id or not core_test["profile"]["test"]
-            or core_lib["package_id"] != workspace_core["package_id"]
+    if (core_lib["package_id"] != workspace_core["package_id"]
             or core_lib["features"] != workspace_core["features"]
             or external_ids(core_build) - external_ids(rows)):
         raise ValueError("unexpected core consumer, library or resolved dependencies")
     libs = [path for path in core_lib["filenames"] if path.endswith(".rlib")]
     if len(libs) != 1:
         raise ValueError("expected one core library")
-    core_program = pin(core_test["executable"])
-    proc = command([runner, "host-lock", "--", core_program, *REP_ARGS])
-    report["core_rep_trace"] = dict(manifest=str(core_manifest), package_id=core_id,
-                                    library=str(pin(libs[0])), dependency=core_lib["package_id"],
-                                    executable=str(core_program), passed=checked_cases(proc.stdout, [REP_CASE]),
-                                    witness=checked_rep_trace(proc.stderr))
+    # Both tests must come from this normal-dependency client, not an
+    # identically named workspace binary. Pin the Cargo-selected source, too.
+    for target, source, key, args, check in (
+        ("rep_restart", "remu64/tests/common/rep_restart.rs", "core_rep_trace", REP_ARGS, checked_rep_trace),
+        ("forked_calls", FORK_SOURCE, "core_fork_reset", FORK_ARGS, checked_fork_reset),
+    ):
+        test = artifact(core_build, target, "test")
+        if (test["package_id"] != core_id or not test["profile"]["test"]
+                or Path(test["target"]["src_path"]).resolve() != root / source):
+            raise ValueError(f"wrong standalone test artifact for {target}")
+        program = pin(test["executable"])
+        proc = command([runner, "host-lock", "--", program, *args])
+        report[key] = dict(manifest=str(core_manifest), package_id=core_id, source=str(pin(root / source)),
+                           library=str(pin(libs[0])), dependency=core_lib["package_id"],
+                           executable=str(program), passed=checked_cases(proc.stdout, [args[0]]),
+                           witness=check(proc.stderr))
     for path in list(pins):
         pin(path)
     if command(["git", "rev-parse", "HEAD"]).stdout.strip() != head:

@@ -90,7 +90,8 @@ fn forks_inherit_current_overlay_but_not_each_others_results() {
         probe(&mut second, !fail_first);
         let second_cpu = second.context_save();
         let second_output = second.memory.read_u64(OUT).unwrap();
-        assert_ne!(first.memory.read_u64(OUT).unwrap(), second_output);
+        let first_output = first.memory.read_u64(OUT).unwrap();
+        assert_ne!(first_output, second_output);
 
         // Reset drops *this child's* whole overlay, including inherited data.
         // It is not a jump back to its fork point, nor a CPU restore.
@@ -105,5 +106,13 @@ fn forks_inherit_current_overlay_but_not_each_others_results() {
         assert!(remu64::trace::diff(&entry, &parent.cpu).is_empty());
         assert_eq!(parent.memory.read_u64(DATA).unwrap(), 24.0f64.to_bits());
         assert_eq!(parent.memory.read_u64(OUT).unwrap(), SENTINEL);
+        eprintln!(
+            "fork-reset fail_first={fail_first} first={} base={} reset_out={:#x} sibling={} parent={}",
+            f64::from_bits(first_output),
+            f64::from_bits(first.memory.read_u64(DATA).unwrap()),
+            first.memory.read_u64(OUT).unwrap(),
+            f64::from_bits(second.memory.read_u64(OUT).unwrap()),
+            f64::from_bits(parent.memory.read_u64(DATA).unwrap()),
+        );
     }
 }

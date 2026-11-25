@@ -5,6 +5,15 @@ from run import checked_cases, fixture_record, checked_returns, checked_downstre
 
 
 class ReceiptTests(unittest.TestCase):
+    def test_fork_reset_requires_both_orders_and_the_base_not_the_fork_point(self):
+        from run import checked_fork_reset
+        good = ["fork-reset fail_first=false first=6 base=1 reset_out=0x55aa sibling=3 parent=24",
+                "fork-reset fail_first=true first=3 base=1 reset_out=0x55aa sibling=6 parent=24"]
+        self.assertEqual(checked_fork_reset("\n".join(good)), good)
+        for rows in ([], good[:1], good[::-1], good + good, [good[0].replace("base=1", "base=12"), good[1]]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                checked_fork_reset("\n".join(rows))
+
     def test_rep_trace_requires_both_observed_backings_and_the_retried_value(self):
         from run import checked_rep_trace
         tail = ": remaining=3/2/0; destination=[11, 0]/[11, 22]/[11, 22, 55, 44]; records=3"

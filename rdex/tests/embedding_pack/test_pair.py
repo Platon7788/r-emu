@@ -60,6 +60,28 @@ def exercise(minimal, default):
     reject("incorrect resumed byte", lambda j: next(
         s for s in j["steps"] if j["core_rep_trace"]["executable"] in s["command"]
     ).update(stderr="rep-trace cow: incorrect destination"))
+    reject("missing final clean checkout", lambda j: j["steps"].pop())
+    def move_end_checks_before_build(j):
+        steps = j["steps"]
+        last = steps[-2:]
+        del steps[-2:]
+        steps[2:2] = last
+    reject("checkout checks ended before execution", move_end_checks_before_build)
+
+    def fork_step(j):
+        return next(s for s in j["steps"] if j["core_fork_reset"]["executable"] in s["command"])
+
+    reject("old receipt", lambda j: j.update(schema=7))
+    reject("missing fork result", lambda j: j.pop("core_fork_reset"))
+    reject("fork target never built", lambda j: next(s["command"] for s in j["steps"]
+           if "forked_calls" in s["command"]).remove("forked_calls"))
+    reject("fork test not launched", lambda j: j["steps"].remove(fork_step(j)))
+    reject("zero fork cases", lambda j: fork_step(j).update(stdout="test result: ok. 0 passed"))
+    reject("wrong reset value", lambda j: fork_step(j).update(stderr=fork_step(j)["stderr"].replace("base=1", "base=12")))
+    reject("summary disagrees with execution", lambda j: j["core_fork_reset"]["witness"].pop())
+    reject("wrong fork source", lambda j: j["core_fork_reset"].update(source=j["core_rep_trace"]["source"]))
+    reject("wrong fork library", lambda j: j["core_fork_reset"].update(library=j["downstream"]["rdex"]))
+    reject("reused REP executable", lambda j: j["core_fork_reset"].update(executable=j["core_rep_trace"]["executable"]))
     print(f"1 real pair accepted; {checks} invalid pairs rejected")
 
 

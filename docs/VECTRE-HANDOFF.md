@@ -309,7 +309,14 @@ memory. This is a cooperative core hook stop, not cancellation of a running
 cargo +stable test --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --test rep_restart -- --nocapture
 ```
 
-The schema-7 receipt records the commit, tracked worktree status, executable and
+The same core client runs `forked_calls` in both profiles. It creates two
+copy-on-write children at value 12 and changes the parent to 24. One child
+returns after storing 6; the other stores 3 before a typed read error.
+Resetting the first child's memory restores the backing value 1 and output
+sentinel 0x55aa, not the fork point or its CPU state. The sibling and parent
+retain their values. Both execution orders must appear in `core_fork_reset`.
+
+The schema-8 receipt records the commit, tracked worktree status, executable and
 library identities, fixture and lockfile hashes, features and diagnostics. Before handing off a candidate, check both receipts together
 against the full commit you intend to ship. Run this from the repository root:
 
@@ -317,7 +324,7 @@ against the full commit you intend to ship. Run this from the repository root:
 python rdex/tests/embedding_pack/pair.py --commit (git rev-parse HEAD) minimal-receipt.json default-receipt.json
 ```
 
-Require exit zero and `accepted: true`. Schema-6 receipts lack the core trace witness; regenerate both profiles for this check. Keep both original JSON files: the pair
+Require exit zero and `accepted: true`. Schema-7 and older receipts lack the fork/reset witness; regenerate both profiles for this check. Keep both original JSON files: the pair
 result identifies their exact bytes. The checker reads the receipts offline;
 it does not open their recorded paths or run any recorded command. It compares
 the compiler, source and compiled fixture hashes, and checks named executed
