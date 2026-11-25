@@ -12,8 +12,12 @@ COMPILED = "compiled_win64_consumer"
 PE = "pe_process_test"
 EXAMPLE = "compiled_win64_calls"
 VARIADIC = "win64_variadic"
+WIN32 = "win32_abi_test"
 CONSUMER = "rdex-downstream-smoke"
 CASES = {
+    WIN32: ["compiled_win32_scores_publish_both_exports",
+            "a_callee_that_pops_more_than_the_frame_holds_is_caught_by_esp_alone",
+            "a_cdecl_callee_pops_nothing_and_the_check_expects_nothing"],
     VARIADIC: ["compiled_va_list_agrees_with_its_own_caller"],
     COMPILED: ["four_returns_from_a_compiled_win64_pe",
                "wrong_machine_and_missing_exports_are_not_successful_calls"],
@@ -53,6 +57,13 @@ def checked_downstream(stdout):
     if stdout.splitlines() != ["probe_double.bits=0x405ee80000000000",
                                "variadic_score=87 reference_score=87"]:
         raise ValueError("unexpected downstream scalar bits or variadic result")
+
+
+def checked_win32(stdout):
+    expected = ["Cdecl32: eax=56 callee_pop=0", "Stdcall32: eax=146 callee_pop=12",
+                "wrong Stdcall32: esp_delta=-12", "wrong Cdecl32: esp_delta=+12"]
+    if stdout.splitlines() != expected:
+        raise ValueError("unexpected Win32 result, cleanup or typed stack difference")
 
 
 def checked_snapshot(stdout):
@@ -98,7 +109,7 @@ def execute(profile, report):
     root = Path.cwd()
     if not (root / "rdex/tests/probe_fixture/probe_fns.c").is_file():
         raise ValueError("run from the remu64 repository root")
-    env = dict(os.environ, RDEX_REQUIRE_PROBE_ORACLE="1")
+    env = dict(os.environ, RDEX_REQUIRE_PROBE_ORACLE="1", RDEX_REQUIRE_CXX_FIXTURES="1")
 
     def command(args, cargo_json=False):
         argv = list(map(str, args))
@@ -142,7 +153,8 @@ def execute(profile, report):
         pin(source)
     directory = root / "examples/rdex-downstream"
     manifest = pin(directory / "Cargo.toml")
-    for path in [directory / "src/main.rs", directory / "examples/snapshot_origins.rs",
+    for path in [directory / "src/main.rs", directory / "examples/win32_calls.rs",
+                 "rdex/tests/win32_abi_test.rs", "rdex/tests/cxx_fixture/src/win32_scores.c", directory / "examples/snapshot_origins.rs",
                  directory / "Cargo.lock", "rdex/tests/win64_variadic.rs",
                  "rdex/tests/cxx_fixture/src/variadic_score.c"]:
         pin(path)
@@ -158,7 +170,7 @@ def execute(profile, report):
     runner = pin(artifact(cargo("-p", "xtask", "--bin", "xtask"), "xtask", "bin")["executable"])
     flags = ["--no-default-features"] if profile == "minimal" else []
     rows = cargo("-p", "rdex", "--profile", "test", *flags, "--test", COMPILED, "--test", PE,
-                 "--test", VARIADIC, "--example", EXAMPLE)
+                 "--test", VARIADIC, "--test", WIN32, "--example", EXAMPLE)
     lib = artifact(rows, "rdex", "lib")
     features = sorted(lib["features"])
     if (profile == "minimal" and features) or (profile == "default" and "default" not in features):
@@ -178,13 +190,17 @@ def execute(profile, report):
             path, compiler = fixture_record(proc.stderr)
             fixture = pin(path)
             report.update(fixture=str(fixture), fixture_compiler=compiler)
+        if name == WIN32:
+            path, compiler = fixture_record(proc.stderr, "compiled Win32 fixture: ")
+            report.update(win32_fixture=str(pin(path)), win32_compiler=compiler)
         if name == VARIADIC:
             path, compiler = fixture_record(proc.stderr, "compiled varargs fixture: ")
             report.update(varargs_fixture=str(pin(path)), varargs_compiler=compiler)
     proc = command([runner, "host-lock", "--", example, pin(report["fixture"])])
     checked_returns(proc.stdout)
     opts = ["--features", "rdex-defaults"] if profile == "default" else []
-    external = cargo("--bin", CONSUMER, "--example", "snapshot_origins", "--manifest-path", manifest, "--target-dir", target_dir, *opts)
+    external = cargo("--bin", CONSUMER, "--example", "snapshot_origins", "--example", "win32_calls",
+                     "--manifest-path", manifest, "--target-dir", target_dir, *opts)
     linked = artifact(external, "rdex", "lib")
     if linked["package_id"] != lib["package_id"] or sorted(linked["features"]) != features:
         raise ValueError("different rdex package or features in the downstream build")
@@ -217,6 +233,13 @@ def execute(profile, report):
     proc = command([runner, "host-lock", "--", reader, sample])
     checked_snapshot(proc.stdout)
     report["snapshot"] = dict(executable=str(reader), fixture=str(sample), stdout=proc.stdout)
+    win32 = artifact(external, "win32_calls", "example")
+    if win32["package_id"] != consumer_id or win32["profile"]["test"]:
+        raise ValueError("Win32 example must belong to the independent consumer")
+    win32_program = pin(win32["executable"])
+    proc = command([runner, "host-lock", "--", win32_program, pin(report["win32_fixture"])])
+    checked_win32(proc.stdout)
+    report["win32"] = dict(executable=str(win32_program), stdout=proc.stdout)
     for path in list(pins):
         pin(path)
     if command(["git", "rev-parse", "HEAD"]).stdout.strip() != head:
@@ -227,7 +250,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", choices=["minimal", "default"], default="minimal")
     args = parser.parse_args()
-    report = {"schema": 3, "accepted": False, "profile": args.features, "steps": []}
+    report = {"schema": 4, "accepted": False, "profile": args.features, "steps": []}
     try:
         execute(args.features, report)
         report["accepted"] = True

@@ -1,7 +1,7 @@
 """Negative controls for successful processes that did not run the required evidence."""
 import unittest
 
-from run import checked_cases, fixture_record, checked_returns, checked_downstream, checked_snapshot, isolated_package
+from run import checked_cases, fixture_record, checked_returns, checked_downstream, checked_snapshot, checked_win32, isolated_package
 
 
 class ReceiptTests(unittest.TestCase):
@@ -30,6 +30,13 @@ class ReceiptTests(unittest.TestCase):
                     good.replace("rva=3", "rva=4"), good.splitlines()[0]]:
             with self.assertRaises(ValueError):
                 checked_snapshot(bad)
+
+    def test_win32_refuses_the_wrong_sign_even_with_correct_return_values(self):
+        good = "Cdecl32: eax=56 callee_pop=0\nStdcall32: eax=146 callee_pop=12\nwrong Stdcall32: esp_delta=-12\nwrong Cdecl32: esp_delta=+12\n"
+        checked_win32(good)
+        for bad in [good.replace("-12", "+12"), good.replace("eax=146", "eax=56"), good.splitlines()[0]]:
+            with self.assertRaises(ValueError):
+                checked_win32(bad)
 
     def test_zero_tests_is_not_a_pass(self):
         with self.assertRaises(ValueError):

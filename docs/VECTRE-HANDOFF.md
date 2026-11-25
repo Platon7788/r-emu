@@ -240,14 +240,14 @@ python rdex/tests/embedding_pack/run.py --features minimal > minimal-receipt.jso
 python rdex/tests/embedding_pack/run.py --features default > default-receipt.json
 ```
 
-Each invocation builds the example and three integration binaries, then builds a
+Each invocation builds the example and four integration binaries, then builds a
 separate Cargo project in `examples/rdex-downstream`. Its only direct
 dependency is the ordinary `rdex` library, not workspace test helpers. It has its
 own lockfile. The runner checks the resolved library identity and features in both
 builds and runs the programs under the host lock.
 
 Exit zero and JSON `accepted: true` require the named success and failure cases,
-the four example returns, and two actual compiler-built fixture DLLs (no silent
+the four example returns, and three actual compiler-built fixture DLLs (no silent
 skip). The independent consumer checks the bits of a returned C `double` and
 compares a Win64 variadic call against a compiled caller after executor reuse.
 To run just that consumer against the two **repository-authored** DLLs named in
@@ -271,7 +271,16 @@ straddling two edits is refused as `RestoreOutsideEdit`, even when their kinds
 match. The public memory trait and permissions are available from `rdex::facts`;
 there is no additional direct dependency for a client to declare.
 
-The schema-3 receipt records the commit, tracked worktree status, executable and
+For Win32, run the `win32_calls` example with the MSVC i386 `win32_scores.dll`
+named in the receipt (use the same Cargo command, replacing the example name and
+input path). The independent client checks two three-integer calls: cdecl leaves
+argument cleanup to the caller; stdcall pops 12 bytes. Calling each with the
+other convention is refused. Use `err.downcast_ref::<rdex::Win32StackMismatch>()`
+to distinguish this from a guest execution or marshalling error. Its
+`difference()` is **observed ESP minus expected ESP**, in bytes. This check is
+not a certification of all Win32 calling conventions or return types.
+
+The schema-4 receipt records the commit, tracked worktree status, executable and
 library identities, fixture and lockfile hashes, features and diagnostics. Compare receipts from clean
 tracked trees at the same commit when handing off a candidate. The pack neither
 changes VectRE nor enables a runtime mode that needs undoing. It does not certify

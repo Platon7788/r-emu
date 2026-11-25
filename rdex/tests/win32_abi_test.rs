@@ -18,8 +18,10 @@
 //!
 //! The hardware-referenced half of all this is `win32_abi_oracle.rs`, which
 //! takes the argument counts and the placement to the host. This file is the
-//! part that needs no `i686` toolchain: it runs on any host `remu64` runs on,
-//! because both sides of it are the emulator.
+//! part that needs no `i686` toolchain (except the optional embedding fixture):
+//! its synthetic tests run both sides inside the emulator.
+
+mod cxx_fixture;
 
 use anyhow::Result;
 use iced_x86::IcedError;
@@ -557,8 +559,13 @@ fn a_callee_that_pops_more_than_the_frame_holds_is_caught_by_esp_alone() {
             vec![Win32Argument::Integer(1), Win32Argument::Integer(2)],
             ReturnKind::InRegister,
         )
-        .expect_err("a callee whose `ret 12` outruns an 8-byte argument area must be refused")
-        .to_string();
+        .expect_err("a callee whose `ret 12` outruns an 8-byte argument area must be refused");
+    let mismatch = error.downcast_ref::<rdex::Win32StackMismatch>().unwrap();
+    assert_eq!(mismatch.abi, Abi::Stdcall32);
+    assert_eq!(mismatch.expected_callee_pop, 8);
+    assert_eq!(mismatch.expected_esp, mismatch.entry_esp + 12);
+    assert_eq!(mismatch.difference(), 4);
+    let error = error.to_string();
 
     assert!(
         error.contains("difference is 4"),
@@ -606,8 +613,11 @@ fn a_cdecl_callee_pops_nothing_and_the_check_expects_nothing() {
             vec![Win32Argument::Integer(0x99), Win32Argument::Integer(0)],
             ReturnKind::InRegister,
         )
-        .expect_err("a `ret` with no immediate cannot satisfy a __stdcall frame")
-        .to_string();
+        .expect_err("a `ret` with no immediate cannot satisfy a __stdcall frame");
+    let mismatch = error.downcast_ref::<rdex::Win32StackMismatch>().unwrap();
+    assert_eq!(mismatch.esp_after, mismatch.entry_esp + 4);
+    assert_eq!(mismatch.difference(), -8);
+    let error = error.to_string();
     assert!(error.contains("difference is -8"), "{error}");
 }
 
@@ -883,4 +893,33 @@ fn a_parameter_after_a_reghandle_is_one_slot_later_at_32_bits() {
          the descriptor from slot 1 rather than slot 2 would have read the handle's high half, \
          found it nonzero, and reported success"
     );
+}
+
+/// The independent client uses this actual PE32 artifact, not the assembler fixtures above.
+#[test]
+fn compiled_win32_scores_publish_both_exports() -> Result<()> {
+    let target = cxx_fixture::Target::MSVC_X86.optimized();
+    let built = match cxx_fixture::build("win32_scores.c", target) {
+        Ok(built) => built,
+        Err(skip) => {
+            skip.require("RDEX_REQUIRE_CXX_FIXTURES");
+            return Ok(());
+        }
+    };
+    let pe = rdex::PeProcess::open(&built.dll)?;
+    anyhow::ensure!(pe.image().machine() == 0x014c, "expected an i386 DLL");
+    let exports = rdex::read_pe_exports(pe.image())?;
+    for name in ["cdecl_score", "stdcall_score"] {
+        anyhow::ensure!(
+            exports.iter().any(|e| e.names().any(|n| n == name)
+                && matches!(e.target, rdex::PeExportTarget::Address { .. })),
+            "missing local export {name}"
+        );
+    }
+    eprintln!(
+        "compiled Win32 fixture: {} ({})",
+        built.dll.display(),
+        built.compiler
+    );
+    Ok(())
 }

@@ -54,6 +54,52 @@ impl Win64ScalarRegisters {
     }
 }
 
+/// A Win32 callee returned with an ESP inconsistent with the requested ABI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Win32StackMismatch {
+    /// Calling convention requested by the caller.
+    pub abi: Abi,
+    /// ESP on entry to the callee, pointing at its return address.
+    pub entry_esp: u64,
+    /// ESP observed after the return.
+    pub esp_after: u64,
+    /// ESP required after popping the return address and the callee's share of the arguments.
+    pub expected_esp: u64,
+    /// Number of argument bytes the requested ABI assigns to the callee to pop.
+    pub expected_callee_pop: u64,
+}
+
+impl Win32StackMismatch {
+    /// Observed minus expected ESP in bytes: positive means the callee popped too much.
+    pub fn difference(&self) -> i128 {
+        i128::from(self.esp_after) - i128::from(self.expected_esp)
+    }
+}
+
+impl std::fmt::Display for Win32StackMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let abi = self.abi;
+        write!(
+            f,
+            "{abi:?}: the callee left ESP at {:#x} but this call's frame requires {:#x} — entry \
+             ESP {:#x}, plus {SLOT} bytes of return address, plus the {} bytes of argument area \
+             the callee was expected to pop. The difference is {} bytes. Under a callee-pop \
+             convention the `ret imm16` in the callee's own bytes is the *compiler's* view of \
+             the argument-area size, so a disagreement here means this call marshalled a \
+             different number of bytes than the callee was compiled to read — which no return \
+             value can show, and which leaves the guest's stack pointer wrong from here on",
+            self.esp_after,
+            self.expected_esp,
+            self.entry_esp,
+            self.expected_callee_pop,
+            self.difference(),
+        )
+    }
+}
+
+impl std::error::Error for Win32StackMismatch {}
+
 /// What a 32-bit call left behind, captured the instant the callee returned.
 ///
 /// The three return registers are read *before* anything else touches the
@@ -97,25 +143,18 @@ impl Win32CallOutcome {
     /// gate. The error names both numbers and the difference, because the
     /// difference is the diagnosis: a multiple of four is an argument-count
     /// disagreement, and four itself is usually a `double` given one slot.
-    fn check_stack_discipline(&self, abi: Abi) -> Result<()> {
+    fn check_stack_discipline(&self, abi: Abi) -> std::result::Result<(), Win32StackMismatch> {
         let expected = self.entry_esp + SLOT + self.marshalled.expected_callee_pop;
         if self.esp_after == expected {
             return Ok(());
         }
-        Err(anyhow!(
-            "{abi:?}: the callee left ESP at {:#x} but this call's frame requires {:#x} — entry \
-             ESP {:#x}, plus {SLOT} bytes of return address, plus the {} bytes of argument area \
-             the callee was expected to pop. The difference is {} bytes. Under a callee-pop \
-             convention the `ret imm16` in the callee's own bytes is the *compiler's* view of \
-             the argument-area size, so a disagreement here means this call marshalled a \
-             different number of bytes than the callee was compiled to read — which no return \
-             value can show, and which leaves the guest's stack pointer wrong from here on",
-            self.esp_after,
-            expected,
-            self.entry_esp,
-            self.marshalled.expected_callee_pop,
-            self.esp_after as i64 - expected as i64,
-        ))
+        Err(Win32StackMismatch {
+            abi,
+            entry_esp: self.entry_esp,
+            esp_after: self.esp_after,
+            expected_esp: expected,
+            expected_callee_pop: self.marshalled.expected_callee_pop,
+        })
     }
 }
 
@@ -627,7 +666,9 @@ impl<'a> FunctionExecutor<'a> {
     /// not padded — the *return value is unaffected* and the damage is a guest
     /// ESP wrong by the difference, with the corruption surfacing far from its
     /// cause. Nothing else in a call's result can see that, so it is checked
-    /// here, once, for every 32-bit call this crate makes.
+    /// here, once, for every 32-bit call this crate makes. On disagreement the
+    /// error can be downcast to [`Win32StackMismatch`]; other execution errors
+    /// retain their own causes.
     pub fn execute_win32_function(
         &mut self,
         function_address: u64,
