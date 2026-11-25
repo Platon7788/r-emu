@@ -1,5 +1,7 @@
 //! Shared with the independent rdex-only consumer test. The PE builder is test data,
 //! not an engine API; none of its instructions execute on the host.
+#[path = "aggregate_readback.rs"]
+mod aggregate_readback;
 #[path = "../pe_fixture/mod.rs"]
 mod pe_fixture;
 

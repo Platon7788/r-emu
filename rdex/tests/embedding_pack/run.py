@@ -33,7 +33,7 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
-SCHEMA = 14
+SCHEMA = 15
 SIMD_SOURCE = "examples/rdex-downstream/tests/masked_simd.rs"
 SIMD_ARGS = ["--test-threads=1", "--color", "never", "--show-output"]
 SIMD_CASES = (
@@ -92,6 +92,7 @@ SOURCES = (
     "examples/rdex-downstream/src/main.rs",
     "examples/rdex-downstream/tests/controller_causes.rs",
     "rdex/tests/typed_engine_cause_regression/downstream.rs",
+    "rdex/tests/typed_engine_cause_regression/aggregate_readback.rs",
     "rdex/tests/typed_engine_cause_regression/trace_output.rs",
     "examples/rdex-downstream/examples/win32_calls.rs",
     "rdex/tests/win32_abi_test.rs",
@@ -103,6 +104,9 @@ SOURCES = (
     "examples/rdex-downstream/fixtures/snapshot.txt",
 )
 CONTROLLER_CASES = (
+    "downstream::aggregate_readback::same_buffer_receives_current_bytes_on_both_abis",
+    "downstream::aggregate_readback::missing_stale_and_wrong_size_do_not_touch_the_destination",
+    "downstream::aggregate_readback::read_fault_has_the_same_typed_cause_as_owned_readback",
     "downstream::downstream_identifies_unsupported_instruction",
     "downstream::downstream_identifies_unmapped_read",
     "downstream::downstream_does_not_classify_success_as_a_fault",

@@ -840,28 +840,54 @@ impl<'a> FunctionExecutor<'a> {
         self.return_slot.map(|(address, _)| address)
     }
 
-    /// Read back the aggregate the last call returned through its hidden
-    /// pointer.
-    ///
-    /// Errors when no completed frame has an aggregate — there is no block to
-    /// read, and answering with an empty vector would let a caller that got the
-    /// [`ReturnKind`] wrong carry on believing it read a return value.
+    /// Read the aggregate returned through the last completed frame's hidden pointer.
+    /// An absent aggregate is an error, not an empty value. To reuse existing
+    /// storage, see [`Self::read_return_struct_into`].
     pub fn read_return_struct(&self) -> Result<Vec<u8>> {
-        let (address, size) = self.return_slot.ok_or_else(|| {
+        let (address, size) = self.current_return_block()?;
+        let mut bytes = vec![0u8; size];
+        self.read_return_block_at(address, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Read the current hidden return block into caller-owned storage, without
+    /// allocating a result vector. The slice must match the declared aggregate
+    /// size exactly (not its padded stack size).
+    ///
+    /// If there is no published aggregate, or the length is wrong, no guest
+    /// read is attempted and `out` is unchanged. After a guest memory error,
+    /// discard the contents of `out`: a prefix may already have been copied.
+    /// The underlying [`crate::EmulatorError`] remains available for downcasting.
+    /// This reads live guest bytes; it does not snapshot the result at return.
+    pub fn read_return_struct_into(&self, out: &mut [u8]) -> Result<()> {
+        let (address, size) = self.current_return_block()?;
+        if out.len() != size {
+            bail!("aggregate return requires {size} bytes, got {}", out.len());
+        }
+        self.read_return_block_at(address, out)
+    }
+
+    fn current_return_block(&self) -> Result<(u64, usize)> {
+        self.return_slot.ok_or_else(|| {
             anyhow!(
                 "there is no current aggregate return block to read; \
                  pass ReturnKind::ViaHiddenPointer to execute_function_with_return for a \
                  callee that returns an aggregate"
             )
-        })?;
+        })
+    }
 
-        let mut bytes = vec![0u8; size];
+    fn read_return_block_at(&self, address: u64, out: &mut [u8]) -> Result<()> {
         self.vm_context
             .engine
             .memory
-            .read(address, &mut bytes)
-            .with_context(|| format!("reading the {size}-byte return block at {address:#x}"))?;
-        Ok(bytes)
+            .read(address, out)
+            .with_context(|| {
+                format!(
+                    "reading the {}-byte return block at {address:#x}",
+                    out.len()
+                )
+            })
     }
 
     /// Replace the destination for this executor's text trace, returning the

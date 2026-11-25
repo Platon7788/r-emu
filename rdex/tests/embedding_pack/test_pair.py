@@ -105,15 +105,21 @@ def exercise(minimal, default):
     reject("lost first resumed callback", lambda j: damage_hook_row(j, 6, lambda r: r["events"].pop(0)))
     # Editing both the execution log and producer summary must not turn a
     # skipped required downstream API contract into accepted evidence.
-    def omit_sink_recovery(j):
-        case = "downstream::trace_output::executor_reports_trace_write_error_and_reuses_a_working_sink"
+    def omit_controller_case(j, case):
         typed = j["controller_causes"]
         typed["passed"].remove(case)
         step = next(s for s in j["steps"] if typed["executable"] in s["command"])
         step["stdout"] = "\n".join(line for line in step["stdout"].splitlines()
                                    if line != f"test {case} ... ok")
 
-    reject("missing trace writer recovery", omit_sink_recovery)
+    reject("missing trace writer recovery", lambda j: omit_controller_case(j, "downstream::trace_output::executor_reports_trace_write_error_and_reuses_a_working_sink"))
+    reject("pre-readback schema", lambda j: j.update(schema=14))
+    for case in (
+        "downstream::aggregate_readback::same_buffer_receives_current_bytes_on_both_abis",
+        "downstream::aggregate_readback::missing_stale_and_wrong_size_do_not_touch_the_destination",
+        "downstream::aggregate_readback::read_fault_has_the_same_typed_cause_as_owned_readback",
+    ):
+        reject("missing " + case, lambda j, case=case: omit_controller_case(j, case))
     def budget_step(j):
         return next(s for s in j["steps"] if s["command"][1:] == ["host-lock", "--", j["resource_budget"]["executable"]])
 

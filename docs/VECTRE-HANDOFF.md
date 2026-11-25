@@ -373,7 +373,15 @@ storage is cleared in place; no equally sized temporary host buffer is required.
 Size alignment and stack-pointer subtraction are checked before this write.
 This is an atomic blob write, not a transaction for the entire call frame.
 
-Schema 14 requires the ordinary rdex-only `masked_simd` test program in both
+For repeated aggregate calls, keep a buffer of the declared return size and
+pass it to `executor.read_return_struct_into(&mut buffer)?`. The slice length
+is exact; do not round up to the stack alignment. No current aggregate or a
+size mismatch leaves the buffer alone. If reading guest memory fails, discard
+the buffer contents before reuse. The returned error retains its typed memory
+cause. Use `read_return_struct()` when the result should own its bytes.
+Schema 15 exercises both readback APIs in the ordinary client on x86 and x64.
+
+The pack also requires the ordinary rdex-only `masked_simd` test program in both
 profiles. It checks the actual refusal IP, MXCSR and retired count on both guest
 widths, with and without Windows services. The unchecked control still returns
 42. A nested shim cannot swallow the refusal; a failed Win64 variadic call
