@@ -447,6 +447,11 @@ fn every_record_kind_survives_the_round_trip() {
     };
 
     let bytes = trace.to_bytes().expect("serializes");
+    // Original v1 bytes captured before the streaming encoder was introduced.
+    assert_eq!(
+        bytes.as_slice(),
+        include_bytes!("fixtures/trace-records-v1.rtrace")
+    );
     let parsed = Trace::from_bytes(&bytes).expect("parses");
 
     assert_eq!(parsed.mode, EngineMode::Mode32);
@@ -651,3 +656,6 @@ fn trace_reader_validates_record_identity_not_rip_uniqueness() {
 
 #[path = "common/trace_visit.rs"]
 mod trace_visit;
+
+#[path = "common/trace_write.rs"]
+mod trace_write;

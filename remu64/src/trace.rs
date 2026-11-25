@@ -76,7 +76,7 @@ use crate::engine::{Engine, EngineMode};
 use crate::f80::F80;
 use crate::hooks::HookManager;
 use crate::memory::MemoryTrait;
-use std::io::{Error, ErrorKind, Result as IoResult};
+use std::io::{Error, ErrorKind, Result as IoResult, Write};
 use std::ops::ControlFlow;
 
 /// First eight bytes of every trace file.
@@ -722,77 +722,82 @@ impl<M: MemoryTrait<PS>, const PS: u64> HookManager<M, PS> for DeltaRecorder {
 // The wire format
 // ---------------------------------------------------------------------------
 
-fn put_u8(buf: &mut Vec<u8>, v: u8) {
-    buf.push(v);
+fn put_u8<W: Write + ?Sized>(buf: &mut W, v: u8) -> IoResult<()> {
+    buf.write_all(&v.to_le_bytes())
 }
 
-fn put_u16(buf: &mut Vec<u8>, v: u16) {
-    buf.extend_from_slice(&v.to_le_bytes());
+fn put_u16<W: Write + ?Sized>(buf: &mut W, v: u16) -> IoResult<()> {
+    buf.write_all(&v.to_le_bytes())
 }
 
-fn put_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_le_bytes());
+fn put_u32<W: Write + ?Sized>(buf: &mut W, v: u32) -> IoResult<()> {
+    buf.write_all(&v.to_le_bytes())
 }
 
-fn put_u64(buf: &mut Vec<u8>, v: u64) {
-    buf.extend_from_slice(&v.to_le_bytes());
+fn put_u64<W: Write + ?Sized>(buf: &mut W, v: u64) -> IoResult<()> {
+    buf.write_all(&v.to_le_bytes())
 }
 
-fn put_u128(buf: &mut Vec<u8>, v: u128) {
-    buf.extend_from_slice(&v.to_le_bytes());
+fn put_u128<W: Write + ?Sized>(buf: &mut W, v: u128) -> IoResult<()> {
+    buf.write_all(&v.to_le_bytes())
 }
 
-fn put_f80(buf: &mut Vec<u8>, v: F80) {
-    put_u64(buf, v.significand);
-    put_u16(buf, v.sign_exponent);
+fn put_f80<W: Write + ?Sized>(buf: &mut W, v: F80) -> IoResult<()> {
+    put_u64(buf, v.significand)?;
+    put_u16(buf, v.sign_exponent)?;
+    Ok(())
 }
 
-fn put_segment(buf: &mut Vec<u8>, v: &SegmentDescriptor) {
-    put_u16(buf, v.selector);
-    put_u64(buf, v.base);
-    put_u32(buf, v.limit);
-    put_u16(buf, v.attributes);
+fn put_segment<W: Write + ?Sized>(buf: &mut W, v: &SegmentDescriptor) -> IoResult<()> {
+    put_u16(buf, v.selector)?;
+    put_u64(buf, v.base)?;
+    put_u32(buf, v.limit)?;
+    put_u16(buf, v.attributes)?;
+    Ok(())
 }
 
-fn put_dtr(buf: &mut Vec<u8>, v: &DescriptorTableRegister) {
-    put_u64(buf, v.base);
-    put_u16(buf, v.limit);
+fn put_dtr<W: Write + ?Sized>(buf: &mut W, v: &DescriptorTableRegister) -> IoResult<()> {
+    put_u64(buf, v.base)?;
+    put_u16(buf, v.limit)?;
+    Ok(())
 }
 
-fn put_fpu(buf: &mut Vec<u8>, v: &FpuState) {
+fn put_fpu<W: Write + ?Sized>(buf: &mut W, v: &FpuState) -> IoResult<()> {
     for reg in &v.st_regs {
-        put_f80(buf, *reg);
+        put_f80(buf, *reg)?;
     }
-    put_u8(buf, v.top);
-    put_u16(buf, v.control_word);
-    put_u16(buf, v.status_word);
-    put_u16(buf, v.tag_word);
-    put_u64(buf, v.last_instruction_pointer);
+    put_u8(buf, v.top)?;
+    put_u16(buf, v.control_word)?;
+    put_u16(buf, v.status_word)?;
+    put_u16(buf, v.tag_word)?;
+    put_u64(buf, v.last_instruction_pointer)?;
+    Ok(())
 }
 
-fn put_cpu_state(buf: &mut Vec<u8>, s: &CpuState) {
+fn put_cpu_state<W: Write + ?Sized>(buf: &mut W, s: &CpuState) -> IoResult<()> {
     for r in &s.regs {
-        put_u64(buf, *r);
+        put_u64(buf, *r)?;
     }
     for y in &s.ymm_regs {
-        put_u128(buf, y[0]);
-        put_u128(buf, y[1]);
+        put_u128(buf, y[0])?;
+        put_u128(buf, y[1])?;
     }
     for k in &s.k_regs {
-        put_u64(buf, *k);
+        put_u64(buf, *k)?;
     }
-    put_u32(buf, s.mxcsr);
-    put_u64(buf, s.rip);
-    put_u64(buf, s.rflags.bits());
+    put_u32(buf, s.mxcsr)?;
+    put_u64(buf, s.rip)?;
+    put_u64(buf, s.rflags.bits())?;
     for i in 0..6u8 {
-        put_segment(buf, segment_ref(s, i));
+        put_segment(buf, segment_ref(s, i))?;
     }
-    put_fpu(buf, &s.fpu);
-    put_dtr(buf, &s.gdtr);
-    put_dtr(buf, &s.idtr);
-    put_u16(buf, s.ldtr);
-    put_u64(buf, s.cr0);
-    put_u64(buf, s.tsc);
+    put_fpu(buf, &s.fpu)?;
+    put_dtr(buf, &s.gdtr)?;
+    put_dtr(buf, &s.idtr)?;
+    put_u16(buf, s.ldtr)?;
+    put_u64(buf, s.cr0)?;
+    put_u64(buf, s.tsc)?;
+    Ok(())
 }
 
 /// A bounds-checked cursor. Every `take` that runs off the end is a truncated
@@ -940,100 +945,131 @@ impl Trace {
     /// truncation is exactly the class of bug an unread format hides, so it is
     /// an error and not a `min`.
     pub fn to_bytes(&self) -> IoResult<Vec<u8>> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&MAGIC);
-        put_u16(&mut buf, FORMAT_VERSION);
+        let mut bytes = Vec::new();
+        self.write_to(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Write the same wire format as [`Self::to_bytes`] directly to a sink,
+    /// without allocating a second buffer proportional to the trace size.
+    /// The trace itself remains in memory. Short writes are retried; a sink
+    /// or encoding error may leave a prefix in the destination. The caller
+    /// owns flushing (and atomic file replacement if needed).
+    ///
+    /// For a file, buffer the small metadata fields:
+    ///
+    /// ```
+    /// use std::{fs::File, io::{self, BufWriter, Write}};
+    /// use remu64::trace::Trace;
+    ///
+    /// fn export(trace: &Trace, file: File) -> io::Result<()> {
+    ///     let mut out = BufWriter::new(file);
+    ///     trace.write_to(&mut out)?;
+    ///     out.flush()
+    /// }
+    /// ```
+    pub fn write_to<W: Write + ?Sized>(&self, buf: &mut W) -> IoResult<()> {
+        buf.write_all(&MAGIC)?;
+        put_u16(buf, FORMAT_VERSION)?;
         put_u8(
-            &mut buf,
+            buf,
             match self.mode {
                 EngineMode::Mode16 => MODE16,
                 EngineMode::Mode32 => MODE32,
                 EngineMode::Mode64 => MODE64,
             },
-        );
-        put_u8(&mut buf, 0); // reserved, so the header is 12 bytes
-        put_u64(&mut buf, self.unattributed_accesses);
-        put_cpu_state(&mut buf, &self.initial);
+        )?;
+        put_u8(buf, 0)?; // reserved, so the header is 12 bytes
+        put_u64(buf, self.unattributed_accesses)?;
+        put_cpu_state(buf, &self.initial)?;
 
         for delta in &self.deltas {
-            put_u8(&mut buf, REC_INSTRUCTION);
-            put_u64(&mut buf, delta.index);
-            put_u64(&mut buf, delta.rip);
-            put_u8(&mut buf, delta.length);
+            put_u8(buf, REC_INSTRUCTION)?;
+            put_u64(buf, delta.index)?;
+            put_u64(buf, delta.rip)?;
+            put_u8(buf, delta.length)?;
 
-            put_u32(&mut buf, delta.writes.len() as u32);
+            put_u32(
+                buf,
+                u32::try_from(delta.writes.len())
+                    .map_err(|_| invalid("too many state writes in one instruction".into()))?,
+            )?;
             for write in &delta.writes {
                 match write {
                     StateWrite::Gpr { index, value } => {
-                        put_u8(&mut buf, W_GPR);
-                        put_u8(&mut buf, *index);
-                        put_u64(&mut buf, *value);
+                        put_u8(buf, W_GPR)?;
+                        put_u8(buf, *index)?;
+                        put_u64(buf, *value)?;
                     }
                     StateWrite::Ymm { index, value } => {
-                        put_u8(&mut buf, W_YMM);
-                        put_u8(&mut buf, *index);
-                        put_u128(&mut buf, value[0]);
-                        put_u128(&mut buf, value[1]);
+                        put_u8(buf, W_YMM)?;
+                        put_u8(buf, *index)?;
+                        put_u128(buf, value[0])?;
+                        put_u128(buf, value[1])?;
                     }
                     StateWrite::Mask { index, value } => {
-                        put_u8(&mut buf, W_MASK);
-                        put_u8(&mut buf, *index);
-                        put_u64(&mut buf, *value);
+                        put_u8(buf, W_MASK)?;
+                        put_u8(buf, *index)?;
+                        put_u64(buf, *value)?;
                     }
                     StateWrite::Mxcsr(v) => {
-                        put_u8(&mut buf, W_MXCSR);
-                        put_u32(&mut buf, *v);
+                        put_u8(buf, W_MXCSR)?;
+                        put_u32(buf, *v)?;
                     }
                     StateWrite::Rip(v) => {
-                        put_u8(&mut buf, W_RIP);
-                        put_u64(&mut buf, *v);
+                        put_u8(buf, W_RIP)?;
+                        put_u64(buf, *v)?;
                     }
                     StateWrite::Rflags(v) => {
-                        put_u8(&mut buf, W_RFLAGS);
-                        put_u64(&mut buf, *v);
+                        put_u8(buf, W_RFLAGS)?;
+                        put_u64(buf, *v)?;
                     }
                     StateWrite::Segment { index, value } => {
-                        put_u8(&mut buf, W_SEGMENT);
-                        put_u8(&mut buf, *index);
-                        put_segment(&mut buf, value);
+                        put_u8(buf, W_SEGMENT)?;
+                        put_u8(buf, *index)?;
+                        put_segment(buf, value)?;
                     }
                     StateWrite::Fpu(v) => {
-                        put_u8(&mut buf, W_FPU);
-                        put_fpu(&mut buf, v);
+                        put_u8(buf, W_FPU)?;
+                        put_fpu(buf, v)?;
                     }
                     StateWrite::Gdtr(v) => {
-                        put_u8(&mut buf, W_GDTR);
-                        put_dtr(&mut buf, v);
+                        put_u8(buf, W_GDTR)?;
+                        put_dtr(buf, v)?;
                     }
                     StateWrite::Idtr(v) => {
-                        put_u8(&mut buf, W_IDTR);
-                        put_dtr(&mut buf, v);
+                        put_u8(buf, W_IDTR)?;
+                        put_dtr(buf, v)?;
                     }
                     StateWrite::Ldtr(v) => {
-                        put_u8(&mut buf, W_LDTR);
-                        put_u16(&mut buf, *v);
+                        put_u8(buf, W_LDTR)?;
+                        put_u16(buf, *v)?;
                     }
                     StateWrite::Cr0(v) => {
-                        put_u8(&mut buf, W_CR0);
-                        put_u64(&mut buf, *v);
+                        put_u8(buf, W_CR0)?;
+                        put_u64(buf, *v)?;
                     }
                     StateWrite::Tsc(v) => {
-                        put_u8(&mut buf, W_TSC);
-                        put_u64(&mut buf, *v);
+                        put_u8(buf, W_TSC)?;
+                        put_u64(buf, *v)?;
                     }
                 }
             }
 
-            put_u32(&mut buf, delta.accesses.len() as u32);
+            put_u32(
+                buf,
+                u32::try_from(delta.accesses.len())
+                    .map_err(|_| invalid("too many memory accesses in one instruction".into()))?,
+            )?;
             for access in &delta.accesses {
                 put_u8(
-                    &mut buf,
+                    buf,
                     match access.direction {
                         AccessDirection::Read => DIR_READ,
                         AccessDirection::Write => DIR_WRITE,
                     },
-                );
-                put_u64(&mut buf, access.address);
+                )?;
+                put_u64(buf, access.address)?;
                 let len = u16::try_from(access.data.len()).map_err(|_| {
                     invalid(format!(
                         "memory access of {} bytes at 0x{:x} does not fit this format's 16-bit length",
@@ -1041,8 +1077,8 @@ impl Trace {
                         access.address
                     ))
                 })?;
-                put_u16(&mut buf, len);
-                buf.extend_from_slice(&access.data);
+                put_u16(buf, len)?;
+                buf.write_all(&access.data)?;
             }
         }
 
@@ -1050,9 +1086,9 @@ impl Trace {
         // after a whole record parses cleanly and reports fewer instructions
         // than the run had, which is the failure mode of every export nobody
         // reads back.
-        put_u8(&mut buf, REC_END);
-        put_u64(&mut buf, self.deltas.len() as u64);
-        Ok(buf)
+        put_u8(buf, REC_END)?;
+        put_u64(buf, self.deltas.len() as u64)?;
+        Ok(())
     }
 
     /// Parse a trace written by [`Trace::to_bytes`].

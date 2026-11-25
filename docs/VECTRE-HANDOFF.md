@@ -2156,6 +2156,13 @@ the backing committed it. A repaired and restarted REP can have multiple
 records at the same RIP. Cooperative cancellation does not interrupt a
 memory backend or host callback that has not returned.
 
+**Writing a trace to a file.** Use `trace.write_to(&mut writer)?` with a
+`std::io::BufWriter<File>`, then call `writer.flush()?` before reporting success.
+This writes the same bytes as `to_bytes()` without first building the entire
+encoded file in RAM. It does not change how much memory the recorder uses.
+On error the sink may contain a prefix; when replacing an existing capture,
+write a temporary file and only publish it after successful write and flush.
+
 **Reading many CPU states from an exported trace.** For one boundary, use
 `trace.state_before(i)`. For a forward scan use `trace.visit_states(|i, cpu| ...)`
 instead of calling `state_before` in a loop. The callback borrows the initial
