@@ -1617,7 +1617,7 @@ fn compare_unary_boundaries(bytes: &[u8], width: u32, wide: bool, extra: &[u64])
         })
     };
     const DAZ: u32 = 1 << 6;
-    let has_daz = mxcsr_mask::host_mxcsr_mask() & DAZ != 0;
+    let has_daz = crate::mxcsr_mask::host_mxcsr_mask() & DAZ != 0;
     assert!(
         has_daz || std::env::var("REMU64_REQUIRE_AVX").as_deref() != Ok("1"),
         "strict unary FP oracle requires host DAZ"
@@ -1764,16 +1764,13 @@ fn float_width_daz_against_hardware() {
     println!("float-width DAZ: {count} hardware comparisons across {form_count} forms");
 }
 
-#[path = "../common/mxcsr_mask.rs"]
-mod mxcsr_mask;
-
 #[test]
 fn scalar_compare_daz_against_hardware() {
     use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
     use crate::state::{RSP_INDEX, STATE_FLAGS, X86State};
 
     const DAZ: u32 = 1 << 6;
-    if mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
+    if crate::mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
         assert_ne!(
             std::env::var("REMU64_REQUIRE_AVX").as_deref(),
             Ok("1"),
@@ -1856,7 +1853,7 @@ fn compare_mask_daz_against_hardware() {
     use crate::state::{RSP_INDEX, X86State};
 
     const DAZ: u32 = 1 << 6;
-    if mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
+    if crate::mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
         assert_ne!(
             std::env::var("REMU64_REQUIRE_AVX").as_deref(),
             Ok("1"),
@@ -1956,7 +1953,7 @@ fn binary_daz_against_hardware(family: BinaryDazCases) {
     use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
     use crate::state::{RSP_INDEX, X86State};
     const DAZ: u32 = 1 << 6;
-    if mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
+    if crate::mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
         assert_ne!(
             std::env::var("REMU64_REQUIRE_AVX").as_deref(),
             Ok("1"),

@@ -325,6 +325,9 @@ with FTZ clear, narrowing a normal double can still yield a subnormal single.
 For scalar conversions to signed 32/64-bit GPRs and packed conversions to
 signed doublewords, DAZ makes a subnormal input an exact integer zero, with
 no new precision flag. This also holds for the truncating forms that ignore RC.
+VEX FMA3 applies DAZ separately to both multiplicands and the addend before
+the fused calculation. A subnormal multiplicand with an infinite partner can
+therefore produce invalid operation; scalar merge lanes are not operands.
 Pre-existing sticky flags are retained. This is not general DAZ, flush-to-zero
 or unmasked exception support for all floating-point instructions.
 

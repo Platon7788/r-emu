@@ -196,7 +196,7 @@ fn alternating(name: impl Into<String>, lanes: u32, addend: usize, insn: Vec<u8>
 
 #[test]
 fn fma_packed_single_128() {
-    run(vec![
+    run_registers(vec![
         packed(
             "vfmadd132ps",
             32,
@@ -274,7 +274,7 @@ fn fma_packed_single_128() {
 
 #[test]
 fn fma_packed_double_128() {
-    run(vec![
+    run_registers(vec![
         packed(
             "vfmadd132pd",
             64,
@@ -352,7 +352,7 @@ fn fma_packed_double_128() {
 
 #[test]
 fn fma_packed_single_256() {
-    run(vec![
+    run_registers(vec![
         packed(
             "vfmadd132ps ymm",
             32,
@@ -430,7 +430,7 @@ fn fma_packed_single_256() {
 
 #[test]
 fn fma_packed_double_256() {
-    run(vec![
+    run_registers(vec![
         packed(
             "vfmadd132pd ymm",
             64,
@@ -517,7 +517,7 @@ fn fma_packed_double_256() {
 
 #[test]
 fn fma_scalar_double() {
-    run(vec![
+    run_registers(vec![
         scalar(
             "vfmadd132sd",
             64,
@@ -595,7 +595,7 @@ fn fma_scalar_double() {
 
 #[test]
 fn fma_scalar_single() {
-    run(vec![
+    run_registers(vec![
         scalar(
             "vfmadd132ss",
             32,
@@ -687,7 +687,7 @@ fn fma_scalar_single() {
 
 #[test]
 fn fma_alternating_128() {
-    run(vec![
+    run_registers(vec![
         alternating(
             "vfmaddsub132ps",
             32,
@@ -765,7 +765,7 @@ fn fma_alternating_128() {
 
 #[test]
 fn fma_alternating_256() {
-    run(vec![
+    run_registers(vec![
         alternating(
             "vfmaddsub132ps ymm",
             32,
@@ -1057,4 +1057,104 @@ fn fma_directed_rounding() {
         );
     }
     run(cases);
+}
+
+/// Reuse the register roster verbatim: the same 96 encodings that get random
+/// operands also get identical, deliberately chosen input bits on both engines.
+fn run_registers(cases: Vec<Case>) {
+    if !host_has_fma() || !crate::avx::host_has_avx() {
+        return;
+    }
+    if crate::mxcsr_mask::host_mxcsr_mask() & 0x40 != 0 {
+        let count: usize = cases.iter().map(check_daz_inputs).sum();
+        println!(
+            "FMA DAZ: {count} hardware comparisons across {} forms",
+            cases.len()
+        );
+    } else {
+        assert_ne!(
+            std::env::var("REMU64_REQUIRE_FMA").as_deref(),
+            Ok("1"),
+            "strict FMA oracle requires DAZ"
+        );
+    }
+    crate::avx::run(cases);
+}
+
+fn check_daz_inputs(case: &Case) -> usize {
+    use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
+    use crate::state::{RSP_INDEX, X86State};
+    let mut oracle = NativeOracle::new();
+    oracle.compile(&case.insn, true).unwrap();
+    let stack = vec![0; STACK_HI - STACK_LO];
+    let mut input = X86State::zeroed();
+    input.gpr[RSP_INDEX] = oracle.stack_pointer();
+    let width = case.lanes;
+    let sign = 1u64 << (width - 1);
+    let normal = if width == 32 { 1u64 << 23 } else { 1 << 52 };
+    let one = if width == 32 {
+        0x3f80_0000
+    } else {
+        0x3ff0_0000_0000_0000
+    };
+    let inf = sign - normal;
+    let snan = inf | 7;
+    let qnan = snan | (normal >> 1);
+    let pack = |lanes: [u64; 4]| {
+        (0..128 / width).fold(0u128, |v, i| {
+            v | (u128::from(lanes[i as usize]) << (i * width))
+        })
+    };
+    // Rotate exceptional inputs through the encoded registers, rather than
+    // deriving the expected answer from this emulator's operand-order table.
+    let triples = [
+        [1, one, 0],
+        [one, sign | 1, 0],
+        [0, one, sign | 1],
+        [inf, 1, 0],
+        [1, 0, inf],
+        [0, inf, 1],
+        [inf, 1, qnan],
+        [snan, 1, qnan],
+        [normal - 1, normal, sign | 1],
+        [one + 1, one - 2, sign | one],
+        [sign, one, 0],
+        [normal, one - normal, 0],
+    ];
+    let mixed = [
+        ([1, inf, qnan, sign], [sign, normal, inf, 1]),
+        ([inf, 1, 0, one], [one, sign, 1, snan]),
+        ([0, one, 1, snan], [sign | 1, 0, qnan, 1]),
+    ];
+    let mut count = 0;
+    for row in triples
+        .map(|t| t.map(|v| ([v; 4], [v; 4])))
+        .into_iter()
+        .chain([mixed])
+    {
+        for (i, (lo, hi)) in row.into_iter().enumerate() {
+            input.xmm[i] = pack(lo);
+            input.ymm_hi[i] = pack(hi);
+        }
+        for rc in 0..4 {
+            for control in [0, 4, 0x40, 0x44] {
+                input.mxcsr = 0x1f80 | (rc << 13) | control; // FTZ clear, exceptions masked
+                let (hw, _) = oracle.run(&input, &stack);
+                assert!(oracle.last_fault().is_none());
+                let (cpu, _, end) =
+                    crate::remu::run(&case.insn, &input, oracle.data_base(), &stack, true).unwrap();
+                assert_eq!(end, crate::remu::CODE_BASE + case.insn.len() as u64);
+                assert_eq!(
+                    (cpu.xmm[0], cpu.ymm_hi[0], cpu.mxcsr),
+                    (hw.xmm[0], hw.ymm_hi[0], hw.mxcsr),
+                    "FMA inputs {} row={row:x?} mxcsr={:#x}",
+                    case.name,
+                    input.mxcsr
+                );
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, (triples.len() + 1) * 16);
+    count
 }

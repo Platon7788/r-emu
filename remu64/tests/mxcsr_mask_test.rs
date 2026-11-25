@@ -570,3 +570,40 @@ fn float_to_int_daz_precedes_rounding_and_truncation() {
         }
     }
 }
+
+// The 213 form multiplies the first two operands and adds the memory operand.
+// Its scalar merge comes from the old destination, not a normalized source.
+#[test]
+fn fma_daz_normalizes_multiplicands_and_addend() {
+    const SIGN: u64 = 1 << 63;
+    const TINY: u64 = SIGN | 1;
+    const INF: u64 = 0x7ff0_0000_0000_0000;
+    const INDEFINITE: u64 = 0xfff8_0000_0000_0000;
+    let merge = u128::from(0x7ff0_0000_0000_1234u64) << 64;
+    let code = assemble(|a| {
+        a.ldmxcsr(dword_ptr(rsi))?;
+        a.vfmadd213sd(xmm0, xmm1, qword_ptr(rsi + 8))
+    });
+    for (a, b, c, gradual, normalized) in [
+        (TINY, INF, 0, (SIGN | INF, 2), (INDEFINITE, 1)),
+        (INF, TINY, 0, (SIGN | INF, 2), (INDEFINITE, 1)),
+        (SIGN, 1.0f64.to_bits(), TINY, (TINY, 2), (SIGN, 0)),
+    ] {
+        for daz in [false, true] {
+            let mut e = engine();
+            let mode = 0x1fa0 | if daz { 0x40 } else { 0 };
+            e.memory.write_u32(AREA, mode).unwrap();
+            e.memory.write_u64(AREA + 8, c).unwrap();
+            e.ymm_write(Register::YMM0, [merge | u128::from(a), u128::MAX]);
+            e.xmm_write(Register::XMM1, u128::from(b));
+            e.memory.write(CODE, &code).unwrap();
+            e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+            let (bits, raised) = if daz { normalized } else { gradual };
+            assert_eq!(
+                (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                ([merge | u128::from(bits), 0], mode | raised),
+                "FMA213 DAZ={daz} a={a:#x} b={b:#x} c={c:#x}"
+            );
+        }
+    }
+}

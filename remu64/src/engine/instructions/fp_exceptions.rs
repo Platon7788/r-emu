@@ -91,7 +91,8 @@
 //!   between f32 and f64 apply DAZ in the source precision before conversion
 //!   and status calculation. Rounded and truncating conversions to signed
 //!   GPRs or packed doublewords also apply DAZ before integer conversion.
-//!   This is not general FTZ/DAZ support.
+//!   VEX FMA normalizes all three active inputs before computing the single
+//!   rounded result and its sticky flags. This is not general FTZ/DAZ support.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};

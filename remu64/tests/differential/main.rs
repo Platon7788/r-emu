@@ -617,6 +617,8 @@ mod mode32_forms;
 mod mode32_residue;
 mod mode32_trunc;
 mod mode_probe;
+#[path = "../common/mxcsr_mask.rs"]
+mod mxcsr_mask;
 mod mxcsr_sticky;
 mod oracle;
 mod packed;
