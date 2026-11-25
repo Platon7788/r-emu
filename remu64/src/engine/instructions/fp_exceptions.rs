@@ -92,7 +92,7 @@
 //!   and status calculation. Rounded and truncating conversions to signed
 //!   GPRs or packed doublewords also apply DAZ before integer conversion.
 //!   VEX FMA normalizes all three active inputs before computing the single
-//!   rounded result and its sticky flags. Scalar and packed floating MUL/DIV
+//!   rounded result and its sticky flags. Scalar and packed floating ADD/SUB and MUL/DIV
 //!   implement FTZ with underflow masked; this is not general FTZ support.
 
 use std::cell::Cell;
@@ -1267,13 +1267,15 @@ impl AddSub {
     fn lane<T: SseFloat>(&self, x: T, y: T, op: FpOp, nearest: impl FnOnce(T, T) -> T) -> T {
         // DAZ is applied to both *inputs*, not to the possibly subnormal sum.
         let (x, y) = (x.with_daz(self.mxcsr), y.with_daz(self.mxcsr));
-        if self.rounding != RoundingMode::Nearest
-            && let Some(v) = directed_sum(&self.flags, x, y, self.rounding, matches!(op, FpOp::Sub))
-        {
-            return v;
-        }
-        self.flags.raise(binary_flags(op, x, y));
-        sse_binary(x, y, nearest)
+        with_masked_ftz(&self.flags, self.mxcsr, |flags| {
+            if self.rounding != RoundingMode::Nearest
+                && let Some(v) = directed_sum(flags, x, y, self.rounding, matches!(op, FpOp::Sub))
+            {
+                return v;
+            }
+            flags.raise(binary_flags(op, x, y));
+            sse_binary(x, y, nearest)
+        })
     }
 
     pub(super) fn add<T: SseFloat + Add<Output = T>>(&self, x: T, y: T) -> T {

@@ -1936,6 +1936,7 @@ fn compare_mask_daz_against_hardware() {
 #[derive(Clone, Copy, Debug)]
 enum BinaryFpCases {
     AddSub,
+    AddSubFtz,
     MulDiv,
     MulDivFtz,
 }
@@ -1951,6 +1952,11 @@ fn mul_div_daz_against_hardware() {
 }
 
 #[test]
+fn add_sub_masked_ftz_against_hardware() {
+    binary_fp_against_hardware(BinaryFpCases::AddSubFtz);
+}
+
+#[test]
 fn mul_div_masked_ftz_against_hardware() {
     binary_fp_against_hardware(BinaryFpCases::MulDivFtz);
 }
@@ -1960,11 +1966,8 @@ fn binary_fp_against_hardware(family: BinaryFpCases) {
     use crate::state::{RSP_INDEX, X86State};
     const DAZ: u32 = 1 << 6;
     const FTZ: u32 = 1 << 15;
-    let needed = if matches!(family, BinaryFpCases::MulDivFtz) {
-        DAZ | FTZ
-    } else {
-        DAZ
-    };
+    let check_ftz = matches!(family, BinaryFpCases::AddSubFtz | BinaryFpCases::MulDivFtz);
+    let needed = if check_ftz { DAZ | FTZ } else { DAZ };
     if crate::mxcsr_mask::host_mxcsr_mask() & needed != needed {
         assert_ne!(
             std::env::var("REMU64_REQUIRE_AVX").as_deref(),
@@ -1991,7 +1994,7 @@ fn binary_fp_against_hardware(family: BinaryFpCases) {
         }};
     }
     match family {
-        BinaryFpCases::AddSub => {
+        BinaryFpCases::AddSub | BinaryFpCases::AddSubFtz => {
             form!(32, addss, vaddss);
             form!(64, addsd, vaddsd);
             form!(32, subss, vsubss);
@@ -2023,7 +2026,7 @@ fn binary_fp_against_hardware(family: BinaryFpCases) {
     let stack = vec![0; STACK_HI - STACK_LO];
     let mut comparisons = 0;
     let form_count = forms.len();
-    let controls: &[u32] = if matches!(family, BinaryFpCases::MulDivFtz) {
+    let controls: &[u32] = if check_ftz {
         &[
             0,
             0x34,
@@ -2069,6 +2072,26 @@ fn binary_fp_against_hardware(family: BinaryFpCases) {
                 (normal + 1, sign | normal),
                 (qnan, 1),
                 (1, snan),
+            ],
+            // Tiny sums/differences of equal-width floats are exact on the
+            // subnormal grid. Include exact zero and the first normal on it.
+            BinaryFpCases::AddSubFtz => &[
+                (normal, normal + 1),
+                (normal + 1, normal),
+                (normal, sign | (normal + 1)),
+                (normal + 1, sign | normal),
+                (normal, normal),
+                (normal, sign | normal),
+                (normal, 0),
+                (sign | normal, 0),
+                (normal - 1, 1),
+                (normal - 1, sign | 1),
+                (1, 0),
+                (sign | 1, 0),
+                (0, sign),
+                (sign, sign),
+                (snan, 1),
+                (1, qnan),
             ],
             // Adjacent inputs around the normal/subnormal boundary probe both
             // signs and both rounding grids. Exactly zero is not underflow.
@@ -2152,6 +2175,7 @@ fn binary_fp_against_hardware(family: BinaryFpCases) {
     }
     let rows = match family {
         BinaryFpCases::AddSub => 9,
+        BinaryFpCases::AddSubFtz => 17,
         BinaryFpCases::MulDiv => 17,
         BinaryFpCases::MulDivFtz => 21,
     };

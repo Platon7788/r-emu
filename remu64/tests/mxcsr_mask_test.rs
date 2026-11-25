@@ -648,3 +648,45 @@ fn masked_ftz_flushes_tiny_results_per_lane() {
         }
     }
 }
+
+// Adjacent normal magnitudes cancel to exactly one negative subnormal.
+// In the other lane the magnitudes cancel completely: only RC sets its sign.
+#[test]
+fn masked_ftz_after_add_sub_cancellation() {
+    const N: u64 = 1 << 52;
+    const S: u64 = 1 << 63;
+    let pair = |lo: u64, hi: u64| u128::from(lo) | (u128::from(hi) << 64);
+    for sub in [false, true] {
+        let code = assemble(|a| {
+            a.ldmxcsr(dword_ptr(rsi))?;
+            if sub {
+                a.subpd(xmm0, xmmword_ptr(rsi + 16))
+            } else {
+                a.addpd(xmm0, xmmword_ptr(rsi + 16))
+            }
+        });
+        for rc in 0..4 {
+            for ftz in [false, true] {
+                let mode = 0x1f84 | (rc << 13) | if ftz { 0x8000 } else { 0 };
+                let mut e = engine();
+                e.memory.write_u32(AREA, mode).unwrap();
+                let sign = if sub { 0 } else { S };
+                e.memory.write_u64(AREA + 16, sign | (N + 1)).unwrap();
+                e.memory.write_u64(AREA + 24, sign | N).unwrap();
+                e.ymm_write(Register::YMM0, [pair(N, N), u128::MAX]);
+                e.memory.write(CODE, &code).unwrap();
+                e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+                let tiny = if ftz { S } else { S | 1 };
+                let zero = if rc == 1 { S } else { 0 };
+                assert_eq!(
+                    (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                    (
+                        [pair(tiny, zero), u128::MAX],
+                        mode | if ftz { 0x30 } else { 0 }
+                    ),
+                    "add/sub FTZ={ftz} sub={sub} rc={rc}"
+                );
+            }
+        }
+    }
+}

@@ -328,7 +328,8 @@ no new precision flag. This also holds for the truncating forms that ignore RC.
 VEX FMA3 applies DAZ separately to both multiplicands and the addend before
 the fused calculation. A subnormal multiplicand with an infinite partner can
 therefore produce invalid operation; scalar merge lanes are not operands.
-For SSE/VEX floating MUL/DIV, FTZ with underflow masked flushes a tiny
+For SSE/VEX floating ADD/SUB (including horizontal and alternating forms)
+and MUL/DIV, FTZ with underflow masked flushes a tiny
 result to a zero of the same sign and sets UE and PE, even when the unflushed
 subnormal was exact. An exact zero does not itself raise these flags. Each
 packed lane is handled independently. Pre-existing sticky flags are retained.
