@@ -280,6 +280,30 @@ to distinguish this from a guest execution or marshalling error. Its
 `difference()` is **observed ESP minus expected ESP**, in bytes. This check is
 not a certification of all Win32 calling conventions or return types.
 
+**Capture text traces without redirecting process stdout.** On a
+`FunctionExecutor`, use `replace_trace_output` to install an owned
+`std::io::Write` destination and keep the old one. Routing and enabling are
+separate: changing the writer leaves the counter and full-register mode intact.
+Per-instruction lines and any call summary use the same destination.
+`reset_for_reuse()` does not change the destination. Restore the writer even if
+the guest call fails; explicitly flush a returned buffered writer to catch
+errors the buffer's destructor cannot report:
+
+```rust
+let old = executor.replace_trace_output(Box::new(std::io::BufWriter::new(file)));
+executor.enable_tracing(true);
+let call = executor.execute_function(entry, vec![]);
+let mut trace = executor.replace_trace_output(old);
+let flushed = trace.flush();
+call?;
+flushed?;
+```
+
+A writer failure during tracing reaches the caller as a hook error, not a
+successful guest return. The instruction counter includes the line that failed
+to write. Replacing the failed sink does not rewind the guest or reset its
+call stack. Colour follows the existing process-wide policy, even for files.
+
 For failures from the bare `ExecutionController::execute_with_hooks`, use
 `err.downcast_ref::<rdex::EmulatorError>()`. An `UnmappedMemory` reports
 `address`, `size` in bytes, and `kind` (for example, `rdex::AccessKind::Read`);
@@ -316,7 +340,7 @@ Resetting the first child's memory restores the backing value 1 and output
 sentinel 0x55aa, not the fork point or its CPU state. The sibling and parent
 retain their values. Both execution orders must appear in `core_fork_reset`.
 
-The schema-9 receipt includes the eight checked standalone memory-hook runs described below and records the commit, tracked worktree status, executable and
+The schema-10 receipt requires downstream writer routing, restoration and error recovery, and includes the eight checked standalone memory-hook runs described below and records the commit, tracked worktree status, executable and
 library identities, fixture and lockfile hashes, features and diagnostics. Before handing off a candidate, check both receipts together
 against the full commit you intend to ship. Run this from the repository root:
 
@@ -324,7 +348,7 @@ against the full commit you intend to ship. Run this from the repository root:
 python rdex/tests/embedding_pack/pair.py --commit (git rev-parse HEAD) minimal-receipt.json default-receipt.json
 ```
 
-Require exit zero and `accepted: true`. Schema-8 and older receipts lack the memory-hook toggle witness; regenerate both profiles for this check. Keep both original JSON files: the pair
+Require exit zero and `accepted: true`. Schema-9 and older receipts lack the executor trace-output checks; regenerate both profiles for this check. Keep both original JSON files: the pair
 result identifies their exact bytes. The checker reads the receipts offline;
 it does not open their recorded paths or run any recorded command. It compares
 the compiler, source and compiled fixture hashes, and checks named executed

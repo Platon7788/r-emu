@@ -127,3 +127,6 @@ fn executor_distinguishes_guest_exception_after_recovery() {
     assert_eq!(record.address, start);
     assert_eq!(record.information, [0, 0x30_0000]);
 }
+
+#[path = "trace_output.rs"]
+mod trace_output;

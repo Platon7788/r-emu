@@ -33,7 +33,7 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
-SCHEMA = 9
+SCHEMA = 10
 CORE_MANIFEST = "examples/remu64-downstream/Cargo.toml"
 REP_CASE = "rep_trace_separates_pause_fault_and_resume_at_the_same_rip"
 CORE_FLAGS = ["--exact", "--test-threads=1", "--color", "never", "--nocapture"]
@@ -63,6 +63,7 @@ SOURCES = (
     "examples/rdex-downstream/src/main.rs",
     "examples/rdex-downstream/tests/controller_causes.rs",
     "rdex/tests/typed_engine_cause_regression/downstream.rs",
+    "rdex/tests/typed_engine_cause_regression/trace_output.rs",
     "examples/rdex-downstream/examples/win32_calls.rs",
     "rdex/tests/win32_abi_test.rs",
     "rdex/tests/cxx_fixture/src/win32_scores.c",
@@ -78,6 +79,8 @@ CONTROLLER_CASES = (
     "downstream::downstream_does_not_classify_success_as_a_fault",
     "downstream::executor_preserves_budget_resource_after_recovery",
     "downstream::executor_distinguishes_guest_exception_after_recovery",
+    "downstream::trace_output::executor_routes_and_restores_trace_without_changing_mode_or_counter",
+    "downstream::trace_output::executor_reports_trace_write_error_and_reuses_a_working_sink",
 )
 
 

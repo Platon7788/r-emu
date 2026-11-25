@@ -633,10 +633,12 @@ impl<'a> FunctionExecutor<'a> {
         )?;
 
         if hooks.tracer.is_enabled() {
-            println!(
-                "\n[TRACE] Executed {} instructions",
-                hooks.instruction_count
-            );
+            hooks
+                .tracer
+                .write_call_summary(hooks.instruction_count)
+                .map_err(|error| {
+                    remu64::EmulatorError::HookError(format!("trace sink: {error}"))
+                })?;
         }
 
         self.fstring_addresses = marshalled.fstring_addresses;
@@ -735,10 +737,12 @@ impl<'a> FunctionExecutor<'a> {
         };
         outcome.check_stack_discipline(abi)?;
         if trace_summary && hooks.tracer.is_enabled() {
-            println!(
-                "\n[TRACE] Executed {} instructions",
-                hooks.instruction_count
-            );
+            hooks
+                .tracer
+                .write_call_summary(hooks.instruction_count)
+                .map_err(|error| {
+                    remu64::EmulatorError::HookError(format!("trace sink: {error}"))
+                })?;
         }
         self.return_slot = match (outcome.marshalled.return_slot, return_kind) {
             (Some(address), ReturnKind::ViaHiddenPointer { size }) => Some((address, size)),
@@ -820,11 +824,25 @@ impl<'a> FunctionExecutor<'a> {
         Ok(bytes)
     }
 
-    /// Print one line per executed instruction to stdout while a call runs.
+    /// Replace the destination for this executor's text trace, returning the
+    /// previous writer (stdout by default). Instruction lines and any per-call
+    /// trace summary go to the same destination. Pass the returned writer back
+    /// to restore it. This does not flush either writer or change tracing,
+    /// full-register display, the instruction count, or guest state.
     ///
-    /// Off by default because the cost is per instruction and a trace of a
-    /// real Windows function is tens of thousands of lines. Note that the
-    /// disassembly is decoded as 64-bit code whatever the guest's mode — see
+    /// A buffered writer may still hold output when returned: call
+    /// [`flush`](std::io::Write::flush) on it to observe any write error.
+    /// The selected destination survives [`reset_for_reuse`](Self::reset_for_reuse).
+    #[must_use = "keep the previous writer to restore or flush it, or explicitly drop it"]
+    pub fn replace_trace_output(
+        &mut self,
+        output: Box<dyn std::io::Write>,
+    ) -> Box<dyn std::io::Write> {
+        self.tracer.replace_output(output)
+    }
+
+    /// Write a line per executed instruction to the selected trace destination.
+    /// Off by default. Disassembly follows the engine's current mode; see
     /// [`InstructionTracer::trace_instruction`].
     pub fn enable_tracing(&mut self, enabled: bool) {
         self.tracer.set_enabled(enabled);

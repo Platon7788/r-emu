@@ -103,6 +103,17 @@ def exercise(minimal, default):
     reject("off case changed memory", lambda j: damage_hook_row(j, 0, lambda r: r["destination"].pop()))
     reject("missing prefix stop", lambda j: damage_hook_row(j, 4, lambda r: r.update(pause_rip=None)))
     reject("lost first resumed callback", lambda j: damage_hook_row(j, 6, lambda r: r["events"].pop(0)))
+    # Editing both the execution log and producer summary must not turn a
+    # skipped required downstream API contract into accepted evidence.
+    def omit_sink_recovery(j):
+        case = "downstream::trace_output::executor_reports_trace_write_error_and_reuses_a_working_sink"
+        typed = j["controller_causes"]
+        typed["passed"].remove(case)
+        step = next(s for s in j["steps"] if typed["executable"] in s["command"])
+        step["stdout"] = "\n".join(line for line in step["stdout"].splitlines()
+                                   if line != f"test {case} ... ok")
+
+    reject("missing trace writer recovery", omit_sink_recovery)
     print(f"1 real pair accepted; {checks} invalid pairs rejected")
 
 

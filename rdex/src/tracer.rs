@@ -132,6 +132,14 @@ impl InstructionTracer {
         }
     }
 
+    pub(crate) fn write_call_summary(&mut self, count: u64) -> std::io::Result<()> {
+        writeln!(self.output, "\n[TRACE] Executed {count} instructions")
+    }
+
+    pub(crate) fn replace_output(&mut self, output: Box<dyn Write>) -> Box<dyn Write> {
+        std::mem::replace(&mut self.output, output)
+    }
+
     /// Whether tracing is on. Callers check this before assembling anything
     /// expensive to hand to [`trace_instruction`](Self::trace_instruction),
     /// which is why it is worth asking rather than just calling.
