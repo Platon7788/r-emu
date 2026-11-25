@@ -1,7 +1,7 @@
 """Negative controls for successful processes that did not run the required evidence."""
 import unittest
 
-from run import checked_cases, fixture_record, checked_returns, checked_downstream, isolated_package
+from run import checked_cases, fixture_record, checked_returns, checked_downstream, checked_snapshot, isolated_package
 
 
 class ReceiptTests(unittest.TestCase):
@@ -22,6 +22,14 @@ class ReceiptTests(unittest.TestCase):
     def test_scalar_marker_does_not_count_as_a_variadic_fixture(self):
         with self.assertRaises(ValueError):
             fixture_record("compiled Win64 fixture: A.dll (cl)", "compiled varargs fixture: ")
+
+    def test_snapshot_needs_returned_bytes_and_both_refusals(self):
+        good = "image=abCdEFGHijklmnop\ncurrent=j restored=refused\ncross_edit=refused rva=3 len=2\n"
+        checked_snapshot(good)
+        for bad in [good.replace("CdE", "CDE"), good.replace("restored=refused", "restored=read"),
+                    good.replace("rva=3", "rva=4"), good.splitlines()[0]]:
+            with self.assertRaises(ValueError):
+                checked_snapshot(bad)
 
     def test_zero_tests_is_not_a_pass(self):
         with self.assertRaises(ValueError):

@@ -1266,11 +1266,21 @@ impl ProcessSnapshot {
                 rva,
                 len: u32::try_from(len).unwrap_or(u32::MAX),
             };
+            // Both lists are sorted, and edits are disjoint. Drop only edits
+            // ending before or at this restore: a later restore may still use
+            // the same edit. Containment is linear after sorting.
+            let mut candidates = edits.as_slice();
             for (rva, bytes, kind) in &module.restores {
+                while let Some((edit, later)) = candidates.split_first() {
+                    if u64::from(edit.rva) + u64::from(edit.len) > u64::from(*rva) {
+                        break;
+                    }
+                    candidates = later;
+                }
                 let len = bytes.bytes.len();
                 let end = u64::from(*rva) + len as u64;
                 let inside = len != 0
-                    && module.edits.iter().any(|edit| {
+                    && candidates.first().is_some_and(|edit| {
                         edit.kind == *kind
                             && edit.rva <= *rva
                             && end <= u64::from(edit.rva) + u64::from(edit.len)

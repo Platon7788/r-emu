@@ -231,3 +231,42 @@ fn a_restore_outside_every_edit_of_its_kind_is_refused_by_name() {
         .is_ok()
     );
 }
+
+#[test]
+fn restore_containment_matches_a_single_edit_not_the_union() {
+    use ProducerEditKind::{Checksum, SizeOfImage};
+    let edits = [
+        (9u32, 2u32, SizeOfImage),
+        (4, 3, Checksum),
+        (1, 3, Checksum),
+    ];
+    for at in 0..=12 {
+        for len in 0..=5 {
+            for kind in [Checksum, SizeOfImage] {
+                let fits = len > 0
+                    && edits
+                        .iter()
+                        .any(|&(start, n, k)| k == kind && start <= at && at + len <= start + n);
+                let module = edits
+                    .iter()
+                    .fold(ModulePart::new(BASE, 16, "model"), |m, &(s, n, k)| {
+                        m.edit(ProducerEdit::new(s, n, k))
+                    })
+                    .restore(at, PieceRef::bytes(vec![0; len as usize]), kind);
+                let actual = ProcessSnapshot::from_parts(
+                    SnapshotParts::new(ProcessArchitecture::X86, AddressWidth::Bits32)
+                        .module(module),
+                );
+                match actual {
+                    Ok(_) if fits => {}
+                    Err(SnapshotRefusal::RestoreOutsideEdit {
+                        base, rva, len: n, ..
+                    }) if !fits && (base, rva, n) == (BASE, at, len) => {}
+                    other => {
+                        panic!("restore {at}+{len} {kind:?}, expected fits={fits}, got {other:?}")
+                    }
+                }
+            }
+        }
+    }
+}

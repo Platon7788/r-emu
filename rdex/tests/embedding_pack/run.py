@@ -55,6 +55,13 @@ def checked_downstream(stdout):
         raise ValueError("unexpected downstream scalar bits or variadic result")
 
 
+def checked_snapshot(stdout):
+    expected = ["image=abCdEFGHijklmnop", "current=j restored=refused",
+                "cross_edit=refused rva=3 len=2"]
+    if stdout.splitlines() != expected:
+        raise ValueError("unexpected snapshot bytes, origin policy or typed refusal")
+
+
 def isolated_package(meta, directory, rdex_path):
     if Path(meta["workspace_root"]).resolve() != directory or len(meta["workspace_members"]) != 1:
         raise ValueError("consumer must be its own single-member workspace")
@@ -135,7 +142,8 @@ def execute(profile, report):
         pin(source)
     directory = root / "examples/rdex-downstream"
     manifest = pin(directory / "Cargo.toml")
-    for path in [directory / "src/main.rs", directory / "Cargo.lock", "rdex/tests/win64_variadic.rs",
+    for path in [directory / "src/main.rs", directory / "examples/snapshot_origins.rs",
+                 directory / "Cargo.lock", "rdex/tests/win64_variadic.rs",
                  "rdex/tests/cxx_fixture/src/variadic_score.c"]:
         pin(path)
 
@@ -176,7 +184,7 @@ def execute(profile, report):
     proc = command([runner, "host-lock", "--", example, pin(report["fixture"])])
     checked_returns(proc.stdout)
     opts = ["--features", "rdex-defaults"] if profile == "default" else []
-    external = cargo("--bin", CONSUMER, "--manifest-path", manifest, "--target-dir", target_dir, *opts)
+    external = cargo("--bin", CONSUMER, "--example", "snapshot_origins", "--manifest-path", manifest, "--target-dir", target_dir, *opts)
     linked = artifact(external, "rdex", "lib")
     if linked["package_id"] != lib["package_id"] or sorted(linked["features"]) != features:
         raise ValueError("different rdex package or features in the downstream build")
@@ -201,6 +209,14 @@ def execute(profile, report):
                                 rdex=str(pin(rlibs[0])), executable=str(program))
     result = command([runner, "host-lock", "--", program, pin(report["fixture"]), pin(report["varargs_fixture"])])
     checked_downstream(result.stdout)
+    sample = pin(directory / "fixtures/snapshot.txt")
+    snapshot = artifact(external, "snapshot_origins", "example")
+    if snapshot["package_id"] != consumer_id or snapshot["profile"]["test"]:
+        raise ValueError("snapshot example must belong to the independent consumer")
+    reader = pin(snapshot["executable"])
+    proc = command([runner, "host-lock", "--", reader, sample])
+    checked_snapshot(proc.stdout)
+    report["snapshot"] = dict(executable=str(reader), fixture=str(sample), stdout=proc.stdout)
     for path in list(pins):
         pin(path)
     if command(["git", "rev-parse", "HEAD"]).stdout.strip() != head:
@@ -211,7 +227,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", choices=["minimal", "default"], default="minimal")
     args = parser.parse_args()
-    report = {"schema": 2, "accepted": False, "profile": args.features, "steps": []}
+    report = {"schema": 3, "accepted": False, "profile": args.features, "steps": []}
     try:
         execute(args.features, report)
         report["accepted"] = True

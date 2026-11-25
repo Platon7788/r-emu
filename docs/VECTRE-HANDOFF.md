@@ -258,7 +258,20 @@ cargo +stable run --locked --offline --target-dir target --manifest-path example
 ```
 
 Add `--features rdex-defaults` before `--` for the default library configuration.
-The schema-2 receipt records the commit, tracked worktree status, executable and
+The same downstream package also reads a synthetic 16-byte capture. To reproduce
+just this check, no compiler-built DLL or real dump is needed:
+
+```powershell
+cargo +stable run --locked --offline --target-dir target --manifest-path examples/rdex-downstream/Cargo.toml --example snapshot_origins -- examples/rdex-downstream/fixtures/snapshot.txt
+```
+
+`OriginSet::IMAGE` returns the restored bytes over the declared edits, while
+`CURRENT` refuses those bytes and still reads the unedited capture. A restore
+straddling two edits is refused as `RestoreOutsideEdit`, even when their kinds
+match. The public memory trait and permissions are available from `rdex::facts`;
+there is no additional direct dependency for a client to declare.
+
+The schema-3 receipt records the commit, tracked worktree status, executable and
 library identities, fixture and lockfile hashes, features and diagnostics. Compare receipts from clean
 tracked trees at the same commit when handing off a candidate. The pack neither
 changes VectRE nor enables a runtime mode that needs undoing. It does not certify
