@@ -474,6 +474,21 @@ pub(crate) trait SseFloat: Copy {
     /// This value's bit pattern, in the low [`LANE_BITS`](Self::LANE_BITS) bits
     /// and zero above them, ready to be shifted into place.
     fn to_lane(self) -> u128;
+
+    /// Apply guest DAZ to an active input. Zero and subnormal magnitudes have
+    /// a zero exponent; preserve the sign, including for a negative zero.
+    #[inline]
+    fn with_daz(self, mxcsr: u32) -> Self {
+        const DAZ: u32 = 1 << 6;
+        if mxcsr & DAZ != 0 {
+            let bits = self.to_lane();
+            let sign = 1u128 << (Self::LANE_BITS - 1);
+            if (bits & (sign - 1)) < (1u128 << Self::MANT_BITS) {
+                return Self::from_lane(bits & sign);
+            }
+        }
+        self
+    }
     /// This value's square root under `mode`, at this type's own precision.
     ///
     /// [`RoundingMode`] already carries `sqrt_f32` and `sqrt_f64`; what this

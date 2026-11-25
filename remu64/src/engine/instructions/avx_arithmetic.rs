@@ -25,8 +25,7 @@
 //! for them to be wrong.
 
 use super::fp_exceptions::{
-    FpFlags, flagged_add, flagged_div, flagged_max, flagged_min, flagged_mul, flagged_sqrt,
-    flagged_sub,
+    FpFlags, MinMax, flagged_add, flagged_div, flagged_mul, flagged_sqrt, flagged_sub,
 };
 use super::sse_arithmetic::{map_addsub, map_horizontal, map_lanes, map_packed};
 use super::{RoundingMode, SseFloat, sse_reciprocal, sse_rsqrt};
@@ -223,38 +222,38 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // and why `f64::max` cannot implement it.
 
     pub(crate) fn execute_vmaxps(&mut self, inst: &Instruction) -> Result<()> {
-        let flags = FpFlags::new();
+        let op = MinMax::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VMAXPS", |a, b| {
-            map_packed(a, b, |x: f32, y| flagged_max(&flags, x, y))
+            map_packed(a, b, |x: f32, y| op.max(x, y))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vminps(&mut self, inst: &Instruction) -> Result<()> {
-        let flags = FpFlags::new();
+        let op = MinMax::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VMINPS", |a, b| {
-            map_packed(a, b, |x: f32, y| flagged_min(&flags, x, y))
+            map_packed(a, b, |x: f32, y| op.min(x, y))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vmaxpd(&mut self, inst: &Instruction) -> Result<()> {
-        let flags = FpFlags::new();
+        let op = MinMax::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VMAXPD", |a, b| {
-            map_packed(a, b, |x: f64, y| flagged_max(&flags, x, y))
+            map_packed(a, b, |x: f64, y| op.max(x, y))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vminpd(&mut self, inst: &Instruction) -> Result<()> {
-        let flags = FpFlags::new();
+        let op = MinMax::new(self.engine.cpu.mxcsr);
         self.execute_vex_binop(inst, "VMINPD", |a, b| {
-            map_packed(a, b, |x: f64, y| flagged_min(&flags, x, y))
+            map_packed(a, b, |x: f64, y| op.min(x, y))
         })?;
-        self.raise_mxcsr(flags.take());
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
@@ -457,30 +456,30 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// one thing here that is *not* what the neighbouring arithmetic does: a
     /// quiet NaN operand is an invalid operation for this family alone.
     pub(crate) fn execute_vmaxss(&mut self, inst: &Instruction) -> Result<()> {
-        let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VMAXSS", |a: f32, b| flagged_max(&flags, a, b))?;
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        self.execute_vex_scalar_float(inst, "VMAXSS", |a: f32, b| op.max(a, b))?;
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vminss(&mut self, inst: &Instruction) -> Result<()> {
-        let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VMINSS", |a: f32, b| flagged_min(&flags, a, b))?;
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        self.execute_vex_scalar_float(inst, "VMINSS", |a: f32, b| op.min(a, b))?;
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vmaxsd(&mut self, inst: &Instruction) -> Result<()> {
-        let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VMAXSD", |a: f64, b| flagged_max(&flags, a, b))?;
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        self.execute_vex_scalar_float(inst, "VMAXSD", |a: f64, b| op.max(a, b))?;
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 
     pub(crate) fn execute_vminsd(&mut self, inst: &Instruction) -> Result<()> {
-        let flags = FpFlags::new();
-        self.execute_vex_scalar_float(inst, "VMINSD", |a: f64, b| flagged_min(&flags, a, b))?;
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        self.execute_vex_scalar_float(inst, "VMINSD", |a: f64, b| op.min(a, b))?;
+        self.raise_mxcsr(op.flags());
         Ok(())
     }
 

@@ -245,3 +245,48 @@ fn guest_daz_controls_both_halves_of_vroundpd() {
         }
     }
 }
+
+// Mixed classes in both 128-bit halves: DAZ changes the second-operand
+// tie-break as well as the denormal exception. Neither requires host SIMD.
+#[test]
+fn guest_daz_controls_wide_min_max_selection_and_flags() {
+    let pair = |lo: u64, hi: u64| u128::from(lo) | (u128::from(hi) << 64);
+    let minus_zero = 1u64 << 63;
+    let tiny = minus_zero | 1;
+    let qnan = 0x7ff8_0000_0000_1234;
+    let snan = 0x7ff0_0000_0000_5678;
+    for daz in [false, true] {
+        for maximum in [false, true] {
+            let mut e = engine();
+            let csr = 0x1fa0 | if daz { 1 << 6 } else { 0 }; // PE already set
+            e.memory.write_u32(AREA, csr).unwrap();
+            e.ymm_write(
+                Register::YMM1,
+                [pair(tiny, 0), pair(qnan, (-1.0f64).to_bits())],
+            );
+            e.ymm_write(Register::YMM2, [pair(0, tiny), pair(1, snan)]);
+            let code = assemble(|a| {
+                a.ldmxcsr(dword_ptr(rsi))?;
+                if maximum {
+                    a.vmaxpd(ymm0, ymm1, ymm2)
+                } else {
+                    a.vminpd(ymm0, ymm1, ymm2)
+                }
+            });
+            e.memory.write(CODE, &code).unwrap();
+            e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+            let low = if daz {
+                pair(0, minus_zero)
+            } else if maximum {
+                pair(0, 0)
+            } else {
+                pair(tiny, tiny)
+            };
+            assert_eq!(
+                e.ymm_read(Register::YMM0),
+                [low, pair(u64::from(!daz), snan)]
+            );
+            assert_eq!(e.cpu.mxcsr, csr | if daz { 1 } else { 3 });
+        }
+    }
+}

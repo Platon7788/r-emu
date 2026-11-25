@@ -79,10 +79,9 @@
 //!   the flag regardless. The differential oracle runs with all six masked, so
 //!   nothing here is measured against the unmasked behaviour and nothing here
 //!   claims it.
-//! * **`FTZ` and `DAZ`.** The SSE/VEX `ROUND*` family applies DAZ to each
-//!   active subnormal input before computing its value and flags. Rounding
-//!   to an integer cannot produce a subnormal result. This is not general
-//!   FTZ/DAZ support for floating-point arithmetic.
+//! * **`FTZ` and `DAZ`.** SSE/VEX `ROUND*` and floating-point `MIN*`/`MAX*`
+//!   apply DAZ before computing the result and flags. This does not imply
+//!   general FTZ/DAZ support for floating-point arithmetic.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
@@ -1327,16 +1326,37 @@ pub(crate) fn flagged_sqrt<T: SseFloat>(flags: &FpFlags, mode: RoundingMode, x: 
     sse_unary(x, |v| v.sqrt_rounded(mode))
 }
 
-/// One lane of a maximum, and its exceptions.
-pub(crate) fn flagged_max<T: SseFloat + PartialOrd>(flags: &FpFlags, x: T, y: T) -> T {
-    flags.raise(min_max_flags(x, y));
-    sse_max(x, y)
+/// One MIN/MAX instruction's input mode and accumulated lane exceptions.
+pub(super) struct MinMax {
+    mxcsr: u32,
+    flags: FpFlags,
 }
 
-/// One lane of a minimum, and its exceptions.
-pub(crate) fn flagged_min<T: SseFloat + PartialOrd>(flags: &FpFlags, x: T, y: T) -> T {
-    flags.raise(min_max_flags(x, y));
-    sse_min(x, y)
+impl MinMax {
+    pub(super) fn new(mxcsr: u32) -> Self {
+        Self {
+            mxcsr,
+            flags: FpFlags::new(),
+        }
+    }
+
+    fn select<T: SseFloat>(&self, a: T, b: T, choose: impl FnOnce(T, T) -> T) -> T {
+        let (x, y) = (a.with_daz(self.mxcsr), b.with_daz(self.mxcsr));
+        self.flags.raise(min_max_flags(x, y));
+        choose(x, y)
+    }
+
+    pub(super) fn min<T: SseFloat + PartialOrd>(&self, a: T, b: T) -> T {
+        self.select(a, b, sse_min)
+    }
+
+    pub(super) fn max<T: SseFloat + PartialOrd>(&self, a: T, b: T) -> T {
+        self.select(a, b, sse_max)
+    }
+
+    pub(super) fn flags(&self) -> u32 {
+        self.flags.take()
+    }
 }
 
 /// One lane of a `CMP*` comparison, and its exceptions.

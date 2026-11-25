@@ -44,22 +44,6 @@ fn round_mode(imm8: u8, mxcsr: u32) -> RoundingMode {
     }
 }
 
-/// DAZ acts on the source, before both rounding and exception classification.
-#[inline]
-fn round_source<T: SseFloat>(value: T, mxcsr: u32) -> T {
-    const DAZ: u32 = 1 << 6;
-    if mxcsr & DAZ != 0 {
-        let bits = value.to_lane();
-        let sign = 1u128 << (T::LANE_BITS - 1);
-        // Magnitudes below the smallest normal are zero or subnormal. Keep
-        // their sign: rounding -0 towards +infinity still returns -0.
-        if (bits & (sign - 1)) < (1u128 << T::MANT_BITS) {
-            return T::from_lane(bits & sign);
-        }
-    }
-    value
-}
-
 /// Round one single-precision lane to an integral value under `mode`. A NaN is
 /// returned quieted (SDM: a signalling NaN raises the masked invalid-operation
 /// exception and yields its quiet form; a quiet NaN is unchanged); every other
@@ -721,7 +705,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let mxcsr = self.engine.cpu.mxcsr;
         let mode = round_mode(imm8, mxcsr);
         let flags = FpFlags::new();
-        let lane = |src: T| flagged_round(&flags, round_source(src, mxcsr), imm8, mode, round);
+        let lane = |src: T| flagged_round(&flags, src.with_daz(mxcsr), imm8, mode, round);
         if vex {
             self.execute_vex_unop_imm(inst, what, |src, _| map_lanes(src, lane))?;
             self.raise_mxcsr(flags.take());
@@ -752,7 +736,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let op = inst.op_count() - 2;
         let src = self.sse_scalar_source(inst, op, T::LANE_BITS, what)?;
         let flags = FpFlags::new();
-        let input = round_source(T::from_lane(src), mxcsr);
+        let input = T::from_lane(src).with_daz(mxcsr);
         let value = flagged_round(&flags, input, imm8, mode, round).to_lane();
         self.raise_mxcsr(flags.take());
         self.write_scalar_lane(inst, T::LANE_BITS, value, vex)

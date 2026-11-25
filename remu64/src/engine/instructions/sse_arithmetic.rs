@@ -1,6 +1,5 @@
 use super::fp_exceptions::{
-    FpFlags, flagged_add, flagged_div, flagged_max, flagged_min, flagged_mul, flagged_sqrt,
-    flagged_sub,
+    FpFlags, MinMax, flagged_add, flagged_div, flagged_mul, flagged_sqrt, flagged_sub,
 };
 use super::{RoundingMode, SseFloat, sse_reciprocal, sse_rsqrt};
 use crate::HookManager;
@@ -600,9 +599,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // Their **exceptions** are the one thing in this file that is not the
     // arithmetic rule: `fp_exceptions::min_max_flags` signals IE for a *quiet*
     // NaN operand as well as a signalling one, which no other family does, and
-    // raises nothing numeric at all because nothing is rounded. The flags go
-    // through `flagged_min`/`flagged_max` so the value and the exceptions are
-    // named once each, in one place, per lane.
+    // raises nothing numeric at all because nothing is rounded. `MinMax` applies guest DAZ before classifying and selecting the lane.
     // -----------------------------------------------------------------------
 
     pub(crate) fn execute_maxps(&mut self, inst: &Instruction) -> Result<()> {
@@ -610,9 +607,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MAXPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let flags = FpFlags::new();
-        let result = map_packed(dst_value, src_value, |a: f32, b| flagged_max(&flags, a, b));
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        let result = map_packed(dst_value, src_value, |a: f32, b| op.max(a, b));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -622,9 +619,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MINPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let flags = FpFlags::new();
-        let result = map_packed(dst_value, src_value, |a: f32, b| flagged_min(&flags, a, b));
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        let result = map_packed(dst_value, src_value, |a: f32, b| op.min(a, b));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -634,9 +631,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MAXPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let flags = FpFlags::new();
-        let result = map_packed(dst_value, src_value, |a: f64, b| flagged_max(&flags, a, b));
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        let result = map_packed(dst_value, src_value, |a: f64, b| op.max(a, b));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -646,9 +643,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MINPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let flags = FpFlags::new();
-        let result = map_packed(dst_value, src_value, |a: f64, b| flagged_min(&flags, a, b));
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        let result = map_packed(dst_value, src_value, |a: f64, b| op.min(a, b));
+        self.raise_mxcsr(op.flags());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -658,13 +655,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_32(inst, "MAXSS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let flags = FpFlags::new();
-        let low = flagged_max(
-            &flags,
-            f32::from_bits(dst_value as u32),
-            f32::from_bits(src_value),
-        );
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        let low = op.max(f32::from_bits(dst_value as u32), f32::from_bits(src_value));
+        self.raise_mxcsr(op.flags());
         let result = (low.to_bits() as u128) | (dst_value & KEEP_ABOVE_32);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
@@ -675,13 +668,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_32(inst, "MINSS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let flags = FpFlags::new();
-        let low = flagged_min(
-            &flags,
-            f32::from_bits(dst_value as u32),
-            f32::from_bits(src_value),
-        );
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        let low = op.min(f32::from_bits(dst_value as u32), f32::from_bits(src_value));
+        self.raise_mxcsr(op.flags());
         let result = (low.to_bits() as u128) | (dst_value & KEEP_ABOVE_32);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
@@ -692,13 +681,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_64(inst, "MAXSD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let flags = FpFlags::new();
-        let low = flagged_max(
-            &flags,
-            f64::from_bits(dst_value as u64),
-            f64::from_bits(src_value),
-        );
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        let low = op.max(f64::from_bits(dst_value as u64), f64::from_bits(src_value));
+        self.raise_mxcsr(op.flags());
         let result = (low.to_bits() as u128) | (dst_value & KEEP_ABOVE_64);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
@@ -709,13 +694,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_64(inst, "MINSD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let flags = FpFlags::new();
-        let low = flagged_min(
-            &flags,
-            f64::from_bits(dst_value as u64),
-            f64::from_bits(src_value),
-        );
-        self.raise_mxcsr(flags.take());
+        let op = MinMax::new(self.engine.cpu.mxcsr);
+        let low = op.min(f64::from_bits(dst_value as u64), f64::from_bits(src_value));
+        self.raise_mxcsr(op.flags());
         let result = (low.to_bits() as u128) | (dst_value & KEEP_ABOVE_64);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())

@@ -2448,3 +2448,98 @@ fn round_daz_agrees_with_silicon_on_signed_results_and_exceptions() {
     assert_eq!(comparisons, 384);
     println!("ROUND DAZ: {comparisons} hardware comparisons");
 }
+
+probe_rc!(minsd_daz, "minsd xmm0, xmm1");
+probe_rc!(maxsd_daz, "maxsd xmm0, xmm1");
+probe_rc!(minss_daz, "minss xmm0, xmm1");
+probe_rc!(maxss_daz, "maxss xmm0, xmm1");
+probe_rc!(minpd_daz, "minpd xmm0, xmm1");
+probe_rc!(maxpd_daz, "maxpd xmm0, xmm1");
+probe_rc!(minps_daz, "minps xmm0, xmm1");
+probe_rc!(maxps_daz, "maxps xmm0, xmm1");
+
+#[test]
+fn min_max_daz_matches_host_value_and_flags_in_either_operand_order() {
+    const DAZ: u32 = 1 << 6;
+    if mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
+        assert_ne!(
+            std::env::var("REMU64_REQUIRE_AVX").as_deref(),
+            Ok("1"),
+            "strict oracle requires writable DAZ"
+        );
+        return;
+    }
+    type Emit = fn(&mut CodeAssembler, bool) -> Result<(), IcedError>;
+    macro_rules! form {
+        ($legacy:ident, $vex:ident, $host:ident, $bits:literal) => {
+            (
+                stringify!($legacy),
+                $bits,
+                $host as ProbeRc,
+                (|a: &mut CodeAssembler, vex| {
+                    if vex {
+                        a.$vex(xmm0, xmm0, xmm1)
+                    } else {
+                        a.$legacy(xmm0, xmm1)
+                    }
+                }) as Emit,
+            )
+        };
+    }
+    let mut comparisons = 0;
+    for (label, bits, host, emit) in [
+        form!(minsd, vminsd, minsd_daz, 64),
+        form!(maxsd, vmaxsd, maxsd_daz, 64),
+        form!(minss, vminss, minss_daz, 32),
+        form!(maxss, vmaxss, maxss_daz, 32),
+        form!(minpd, vminpd, minpd_daz, 64),
+        form!(maxpd, vmaxpd, maxpd_daz, 64),
+        form!(minps, vminps, minps_daz, 32),
+        form!(maxps, vmaxps, maxps_daz, 32),
+    ] {
+        let fraction = if bits == 64 { 52 } else { 23 };
+        let sign = 1u64 << (bits - 1);
+        let normal = 1u64 << fraction; // smallest positive normal
+        let snan = (sign - normal) | 0x37;
+        let qnan = snan | (normal >> 1);
+        let splat = |raw| [if bits == 64 { raw } else { raw | (raw << 32) }; 2];
+        for (left, right) in [
+            (sign | 1, 0),
+            (1, sign),
+            (1, sign | (normal - 1)),
+            (normal - 1, normal),
+            (sign | normal, sign | 1),
+            (qnan, sign | 1),
+            (snan, normal - 1),
+            (sign | snan, qnan),
+            (0, sign),
+            (normal, sign | normal),
+        ] {
+            for (a, b) in [(left, right), (right, left)] {
+                for daz in [0, DAZ] {
+                    for sticky in [0, 0x21] {
+                        let csr = MXCSR_DEFAULT | daz | sticky;
+                        let (flags, value) = host(splat(a), splat(b), csr);
+                        for vex in [false, true] {
+                            let actual = engine_state_3(
+                                |asm| emit(asm, vex),
+                                wide(splat(a)),
+                                wide(splat(b)),
+                                0,
+                                csr,
+                            );
+                            assert_eq!(
+                                actual,
+                                ((csr & !0x3f) | flags, wide(value)),
+                                "{label} vex={vex} a={a:#x} b={b:#x} csr={csr:#x} host-value={value:x?} host-flags={flags:#x}"
+                            );
+                            comparisons += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(comparisons, 1280);
+    println!("MIN/MAX DAZ: {comparisons} hardware comparisons");
+}
