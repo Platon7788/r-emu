@@ -100,17 +100,11 @@
 //!
 //! # Where a field cannot be filled honestly, reading it fails
 //!
-//! Everything not in [`SyntheticPeb::modelled_fields`] is **refused** by
-//! [`SyntheticPeb::refuse_read`], which `ExecutionHooks::on_mem_read` consults:
-//! the run ends with an error naming the field (`PEB.Ldr`, not `PEB+0x18`).
-//! That is [`crate::winapi::loader`]'s argument for a trampoline over a null
-//! IAT slot, applied one layer down — a loud failure at the moment of use beats
-//! a plausible zero that sends the guest down a path it would never have taken.
-//!
-//! The refusal is conditioned on the bytes still reading as the mapped zeroes.
-//! A field the *guest itself* wrote reads back what the guest put there, and
-//! nothing is invented about that. So the check is precisely "would this read
-//! return a zero this layer made up?", which is the whole of the hazard.
+//! The executor refuses requested bytes outside the model unless its overlay
+//! witnessed a committed write to those bytes. A supplied zero is a value;
+//! an untouched zero merely occupies space. Snapshots keep their own history.
+//! [`SyntheticPeb::refuse_read_with_provenance`] is the equivalent public
+//! query for callers that supply their own byte-level provenance.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use remu64::memory::MemoryTrait;
@@ -487,6 +481,9 @@ impl SyntheticPeb {
         dynamically_relocated: bool,
     ) -> Result<Self> {
         let _ = offsets_for(architecture)?;
+        if base.checked_add(SYNTHETIC_PEB_SIZE).is_none() {
+            bail!("synthetic PEB range exceeds the address space");
+        }
         if !base.is_multiple_of(remu64::DEFAULT_PAGE_SIZE) {
             bail!(
                 "the synthetic PEB base {base:#x} is not page-aligned ({:#x}); MemoryTrait::map \
@@ -703,20 +700,14 @@ impl SyntheticPeb {
     /// Whether `[address, address + size)` touches this PEB at all.
     pub fn contains(&self, address: u64, size: usize) -> bool {
         let end = address.saturating_add(size as u64);
-        address < self.end() && end > self.base
+        size != 0 && address < self.end() && end > self.base
     }
 
-    /// The refusal for a read this layer would answer with an invented zero, or
-    /// `None` if the read is fine.
-    ///
-    /// `read_byte` is how the caller reads a byte of guest memory; the check is
-    /// conditioned on the unmodelled bytes still being the mapped zeroes,
-    /// because a field the **guest** wrote reads back what the guest put there
-    /// and nothing about that is invented.
-    ///
-    /// Only reads that touch an unmodelled span are refused. A read that lands
-    /// wholly inside a modelled field, or that only *overlaps* the PEB from
-    /// outside, passes.
+    /// Compatibility query for callers with only a byte reader. This uses
+    /// a nonzero byte anywhere in the containing field as a heuristic: it
+    /// cannot distinguish a stored zero from an untouched zero, or prove the
+    /// remaining bytes of a partially written field. For exact answers use
+    /// [`Self::refuse_read_with_provenance`]. The executor uses the exact path.
     pub fn refuse_read(
         &self,
         address: u64,
@@ -725,6 +716,54 @@ impl SyntheticPeb {
     ) -> Option<String> {
         self.read_refusal(address, size, read_byte)
             .map(|(_, message)| message)
+    }
+
+    /// Refuse the first requested byte in the synthetic page which is neither
+    /// modelled nor supplied by a committed write. Bytes outside the page are
+    /// not judged here. The predicate receives absolute guest addresses.
+    pub fn refuse_read_with_provenance(
+        &self,
+        address: u64,
+        size: usize,
+        supplied: impl FnMut(u64) -> bool,
+    ) -> Option<String> {
+        self.unavailable_byte(address, size, supplied)
+            .map(|offset| self.refusal_message(offset))
+    }
+
+    pub(crate) fn unavailable_byte(
+        &self,
+        address: u64,
+        size: usize,
+        mut supplied: impl FnMut(u64) -> bool,
+    ) -> Option<u64> {
+        if !self.contains(address, size) {
+            return None;
+        }
+        let fields = self.modelled_fields();
+        let mut offset = address.max(self.base) - self.base;
+        let end = address.saturating_add(size as u64).min(self.end()) - self.base;
+        while offset < end {
+            if let Some(f) = fields
+                .iter()
+                .find(|f| f.offset <= offset && offset < f.end())
+            {
+                offset = f.end();
+            } else if supplied(self.base + offset) {
+                offset += 1;
+            } else {
+                return Some(offset);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn refusal_at(&self, offset: u64) -> (String, String) {
+        let field = self
+            .field_name(offset)
+            .map(|name| format!("PEB.{name}"))
+            .unwrap_or_else(|| format!("PEB+{offset:#x}"));
+        (field, self.refusal_message(offset))
     }
 
     /// The field and the existing diagnostic, without parsing the diagnostic.
@@ -763,11 +802,7 @@ impl SyntheticPeb {
                     .unwrap_or(true)
             });
             if untouched {
-                let field = self
-                    .field_name(offset)
-                    .map(|name| format!("PEB.{name}"))
-                    .unwrap_or_else(|| format!("PEB+{offset:#x}"));
-                return Some((field, self.refusal_message(offset)));
+                return Some(self.refusal_at(offset));
             }
             offset = field_end;
         }

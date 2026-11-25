@@ -30,6 +30,7 @@
 //! or to answer differently on purpose.
 
 mod cow_payload;
+mod write_watch;
 pub use cow_payload::cpu_undo::CpuStoreSurface;
 pub(crate) use cow_payload::cpu_undo::Journal as CpuStoreJournal;
 mod host_payload;
@@ -1490,6 +1491,7 @@ pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// The overlay's regions by start address. Shared between clones until one
     /// of them changes it; see the struct doc.
     overlay: CowOverlay,
+    write_watch: Option<Arc<write_watch::Page>>,
     // Drop payload references before their corresponding tickets.
     member: Option<cow_payload::Member>,
     /// Bloom filter over page addresses, one bit per `(page >> 12) % 4096`.
@@ -1541,6 +1543,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         Self {
             base,
             overlay: Arc::default(),
+            write_watch: None,
             member: None,
             page_filter: [0; FILTER_WORDS],
             last_hit: AtomicU64::new(NO_REGION),
@@ -1555,6 +1558,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// shared with a clone copies nothing.
     pub fn reset_to_base(&mut self) {
         self.overlay = Arc::default();
+        self.reset_write_watch();
         if let Some(m) = &mut self.member {
             m.reset();
         }
@@ -1792,6 +1796,18 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         fill: impl Fn(usize, &mut [u8]),
     ) -> Result<()> {
         let access_end = region_end(addr, len, "write")?;
+        self.commit_guest_write(addr, access_end, len, fill)?;
+        self.mark_watch(addr, access_end, true);
+        Ok(())
+    }
+
+    fn commit_guest_write(
+        &mut self,
+        addr: u64,
+        access_end: u64,
+        len: usize,
+        fill: impl Fn(usize, &mut [u8]),
+    ) -> Result<()> {
         if self.member.is_some() {
             return self.limited_write(addr, access_end, len, false, fill);
         }
@@ -1898,6 +1914,7 @@ impl<T: MemoryTrait<PS> + Clone, const PS: u64> Clone for CowMemory<T, PS> {
         Self {
             base: self.base.clone(),
             overlay: Arc::clone(&self.overlay),
+            write_watch: self.write_watch.clone(),
             member: self.member.clone(),
             page_filter: self.page_filter,
             last_hit: AtomicU64::new(NO_REGION),
@@ -2207,9 +2224,11 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     fn write_code(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let access_end = region_end(addr, data.len(), "write_code")?;
         if self.member.is_some() {
-            return self.limited_write(addr, access_end, data.len(), true, |offset, dst| {
+            self.limited_write(addr, access_end, data.len(), true, |offset, dst| {
                 dst.copy_from_slice(&data[offset..offset + dst.len()])
-            });
+            })?;
+            self.mark_watch(addr, access_end, true);
+            return Ok(());
         }
         let mut current_addr = addr;
         let mut remaining = data;
@@ -2219,6 +2238,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
             let size = (region.data.len() - offset).min(remaining.len());
             region.data[offset..offset + size].copy_from_slice(&remaining[..size]);
             remaining = &remaining[size..];
+            self.mark_watch(current_addr, current_addr + size as u64, true);
             current_addr += size as u64;
         }
         Ok(())
@@ -2319,9 +2339,12 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         }
 
         if self.member.is_some() {
-            return self.limited_edit(addr, end, None);
+            self.limited_edit(addr, end, None)?;
+        } else {
+            unmap_range(self.overlay_mut(), addr, end)?;
         }
-        unmap_range(self.overlay_mut(), addr, end)
+        self.mark_watch(addr, end, false);
+        Ok(())
     }
 
     /// Set the permissions of `[addr, addr + size)`.

@@ -127,7 +127,10 @@ impl VMContext {
         // chain's bounds, the environment's heap and trampolines, a caller
         // mapping `layout.stack()` itself — names the band that is mapped.
         let layout = layout.with_bands_placed(process, |address| base_memory.is_mapped(address))?;
-        let cow_memory = CowMemory::new(base_memory);
+        let mut cow_memory = CowMemory::new(base_memory);
+        if let Some(peb) = process.synthetic_peb() {
+            cow_memory.begin_write_watch(peb.base())?;
+        }
 
         let mode = match architecture {
             ProcessArchitecture::X86 => EngineMode::Mode32,

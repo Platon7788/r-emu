@@ -39,6 +39,7 @@ enum Entry {
     Replaced(u64, Arc<MemoryRegion>, Arc<Ticket>),
     Private(u64, u64, PreviousBytes),
     NewPage(u64, u64),
+    WriteWatch(Arc<crate::memory::write_watch::Page>),
 }
 #[derive(Default)]
 pub(crate) struct Journal {
@@ -56,6 +57,13 @@ impl<T: MemoryTrait<PS>, const PS: u64> StoreTarget for CowMemory<T, PS> {
             return Ok(());
         }
         let mark = j.entries.len();
+        if let Some(p) = self
+            .write_watch
+            .as_ref()
+            .filter(|p| p.overlap(at, end).is_some())
+        {
+            j.entries.push(Entry::WriteWatch(Arc::clone(p)));
+        }
         // Match limited_write: its mixed, multi-run transaction holds the old
         // map while editing, even for initially unique, overlapping runs.
         let one = self
@@ -121,6 +129,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> StoreTarget for CowMemory<T, PS> {
                     let bytes = b.bytes();
                     r.data[start..start + bytes.len()].copy_from_slice(bytes);
                 }
+                Entry::WriteWatch(old) => self.write_watch = Some(old),
                 Entry::NewPage(page, word) => {
                     let end = page.saturating_add(PS);
                     while let Some((&k, _)) = self.overlay.range(page..end).next() {

@@ -161,11 +161,9 @@ where
     ///
     /// - A run whose process built no PEB (every dump) does nothing at all.
     /// - A read outside the PEB's page is two comparisons.
-    /// - A read *inside* it is only refused while the unmodelled bytes still
-    ///   hold the mapped zeroes. A field the guest itself wrote reads back what
-    ///   the guest put there, and nothing about that is invented — which is
-    ///   also what makes it safe to leave on across a `__try` prologue or any
-    ///   other guest that scribbles on its own environment block.
+    /// - Inside it, modelled bytes and bytes actually stored in this overlay
+    ///   are known, including stored zeroes. A store does not establish
+    ///   neighboring bytes just because they belong to the same field.
     ///
     /// Returning `Err` from a hook aborts the run with that error, which is
     /// what [`crate::winapi::loader`] argues for over a plausible null: the
@@ -182,8 +180,9 @@ where
         if !peb.contains(address, size) {
             return Ok(());
         }
-        match peb.read_refusal(address, size, |at| engine.memory.read_u8(at).ok()) {
-            Some((field, message)) => {
+        match peb.unavailable_byte(address, size, |at| engine.memory.has_witnessed_write(at)) {
+            Some(offset) => {
+                let (field, message) = peb.refusal_at(offset);
                 self.peb_refusal = Some(field);
                 Err(EmulatorError::HookError(message))
             }
