@@ -15,7 +15,7 @@
 //! to enforce deterministic retirement across starts, resumes and nested runs.
 //! Pass [`Budget::calls`] to [`Engine::set_call_budget`](crate::Engine::set_call_budget)
 //! to limit admissions to host services. [`Engine::set_wall_time_budget`](crate::Engine::set_wall_time_budget)
-//! bounds cumulative time in runs. Host payload admission is supported by eager [`OwnedMemory`](crate::OwnedMemory), not by every backing.
+//! bounds cumulative time in runs. Host payload admission is supported by [`OwnedMemory`](crate::OwnedMemory) and [`CowMemory`](crate::CowMemory), not by every backing.
 //!
 //! # "Unlimited" is spelled `None`
 //!
@@ -122,7 +122,8 @@ pub struct Budget {
     /// simultaneous payloads needed for a split. Metadata, allocator overhead
     /// and external bases are excluded; this is not process memory usage.
     /// A partial unmap may retain spare capacity to stay within the peak limit.
-    /// COW reports local overlay capacity but refuses a finite ceiling.
+    /// A metered COW family counts each shared overlay buffer once, plus
+    /// in-flight materialization and copy buffers; it excludes the external base.
     pub host_bytes: Option<u64>,
 }
 

@@ -29,7 +29,9 @@
 //! [`protect`](MemoryTrait::protect), and overrides the rest only to be faster
 //! or to answer differently on purpose.
 
+mod cow_payload;
 mod host_payload;
+type CowOverlay = Arc<BTreeMap<u64, Arc<MemoryRegion>>>;
 
 use crate::DEFAULT_PAGE_SIZE;
 use crate::error::{AccessKind, EmulatorError, Result};
@@ -717,7 +719,9 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// Payload capacity retained by this backing, in bytes, or `None` when
     /// unknown. Excludes region metadata, allocator overhead and external
     /// base pages. Shared overlay payload is reported per retaining backing;
-    /// summing reports across forks does not measure process RSS.
+    /// summing reports across forks does not measure process RSS. When COW is
+    /// metered the report instead covers its entire fork family, counting each
+    /// buffer once, including in-flight payload reservations.
     fn host_byte_usage(&self) -> Option<u64> {
         None
     }
@@ -1448,12 +1452,21 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
 ///
 /// [`find_region_mut`](MemoryTrait::find_region_mut) is where a shared region
 /// is copied, because a mutable borrow is a promise to write: the region it
-/// returns is always this clone's own.
+/// returns is always this clone's own. With a finite host-byte ceiling the
+/// optional mutable view returns None rather than allocating; use a fallible
+/// write to detach. Set the limit before forking (or on an unshared overlay).
+/// Subsequent forks share one ceiling, including base materialization scratch;
+/// an active family cannot remove or change it until other members drop.
+/// Metered range edits and writes publish no changes on error. Retaining an
+/// old buffer until the whole operation commits can require temporary headroom.
+/// External base storage, region bookkeeping and allocator overhead are excluded.
 pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     base: T,
     /// The overlay's regions by start address. Shared between clones until one
     /// of them changes it; see the struct doc.
-    overlay: Arc<BTreeMap<u64, Arc<MemoryRegion>>>,
+    overlay: CowOverlay,
+    // Drop payload references before their corresponding tickets.
+    member: Option<cow_payload::Member>,
     /// Bloom filter over page addresses, one bit per `(page >> 12) % 4096`.
     /// Held inline rather than on the heap: a clone copies 512 bytes and
     /// allocates nothing, and a test reads it without a pointer chase. Task
@@ -1503,6 +1516,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         Self {
             base,
             overlay: Arc::default(),
+            member: None,
             page_filter: [0; FILTER_WORDS],
             last_hit: AtomicU64::new(NO_REGION),
         }
@@ -1516,6 +1530,9 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// shared with a clone copies nothing.
     pub fn reset_to_base(&mut self) {
         self.overlay = Arc::default();
+        if let Some(m) = &mut self.member {
+            m.reset();
+        }
         self.page_filter = [0; FILTER_WORDS];
     }
 
@@ -1643,6 +1660,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
                 "materializing page at {page_addr:#x}: page size does not fit usize"
             ))
         })?;
+        let scratch = self.reserve_payload(size)?;
         let mut bytes = vec![0; size];
         let mut runs: Vec<(usize, usize, Permission)> = Vec::new();
         let mut offset = 0;
@@ -1660,13 +1678,13 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
                 MaterializedRun::Mapped { len, permissions } => {
                     let end = offset + len.get();
                     if offset == 0 && end == size {
-                        self.overlay_mut().insert(
-                            page_addr,
-                            Arc::new(MemoryRegion {
+                        self.put_payload(
+                            MemoryRegion {
                                 address: page_addr,
                                 data: bytes,
                                 permissions,
-                            }),
+                            },
+                            scratch,
                         );
                         self.bloom_insert(page_addr);
                         return Ok(());
@@ -1686,19 +1704,23 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         if runs.is_empty() {
             return Ok(());
         }
-        let regions: Vec<_> = runs
-            .into_iter()
-            .map(|(start, end, permissions)| {
-                Arc::new(MemoryRegion {
+        // Stage all fragment copies: no run becomes visible if a later
+        // scratch-plus-fragment reservation fails. Drop bytes before tickets.
+        let mut regions = Vec::with_capacity(runs.len());
+        for (start, end, permissions) in runs {
+            let t = self.reserve_payload(end - start)?;
+            let data = Box::<[u8]>::from(&bytes[start..end]).into_vec();
+            regions.push((
+                MemoryRegion {
                     address: page_addr + start as u64,
-                    data: bytes[start..end].to_vec(),
+                    data,
                     permissions,
-                })
-            })
-            .collect();
-        let overlay = self.overlay_mut();
-        for region in regions {
-            overlay.insert(region.address, region);
+                },
+                t,
+            ));
+        }
+        for (region, ticket) in regions {
+            self.put_payload(region, ticket);
         }
         self.bloom_insert(page_addr);
         Ok(())
@@ -1778,6 +1800,7 @@ impl<T: MemoryTrait<PS> + Clone, const PS: u64> Clone for CowMemory<T, PS> {
         Self {
             base: self.base.clone(),
             overlay: Arc::clone(&self.overlay),
+            member: self.member.clone(),
             page_filter: self.page_filter,
             last_hit: AtomicU64::new(NO_REGION),
         }
@@ -1785,7 +1808,17 @@ impl<T: MemoryTrait<PS> + Clone, const PS: u64> Clone for CowMemory<T, PS> {
 }
 
 impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
+    fn host_byte_limit(&self) -> Option<u64> {
+        self.member.as_ref().map(cow_payload::Member::ceiling)
+    }
+    fn set_host_byte_limit(&mut self, limit: Option<u64>) -> Result<()> {
+        self.configure_family(limit)
+    }
+
     fn host_byte_usage(&self) -> Option<u64> {
+        if let Some(m) = &self.member {
+            return Some(m.used());
+        }
         Some(
             self.overlay
                 .values()
@@ -1904,6 +1937,9 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     /// next write to this clone would have done anyway; the callers only ask
     /// this on the way to writing.
     fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
+        if self.member.is_some() {
+            return self.unique_view(addr);
+        }
         let page_addr = addr & !(PS - 1);
 
         // Quick bloom filter check - if false, definitely not in overlay.
@@ -2063,6 +2099,9 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     /// [`MemoryTrait::write`] suggests.
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let access_end = region_end(addr, data.len(), "write")?;
+        if self.member.is_some() {
+            return self.limited_write(addr, access_end, data, false);
+        }
         if data.is_empty() {
             return Ok(());
         }
@@ -2107,6 +2146,9 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
 
     fn write_code(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let access_end = region_end(addr, data.len(), "write_code")?;
+        if self.member.is_some() {
+            return self.limited_write(addr, access_end, data, true);
+        }
         let mut current_addr = addr;
         let mut remaining = data;
         while !remaining.is_empty() {
@@ -2143,8 +2185,9 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
             )));
         }
 
+        let t = self.reserve_payload(size)?;
         let region = MemoryRegion::new(addr, size, perms);
-        self.overlay_mut().insert(addr, Arc::new(region));
+        self.put_payload(region, t);
         // Update bloom filter for each page in the mapped region
         let mut page_addr = addr;
         while page_addr < end {
@@ -2212,6 +2255,9 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
             return Err(EmulatorError::InvalidArgument(cow_unmap_refusal(page_addr)));
         }
 
+        if self.member.is_some() {
+            return self.limited_edit(addr, end, None);
+        }
         unmap_range(self.overlay_mut(), addr, end)
     }
 
@@ -2237,6 +2283,9 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         assert_valid_region(addr, size, PS, "protect");
         let end = region_end(addr, size, "protect")?;
+        if self.member.is_some() {
+            return self.limited_edit(addr, end, Some(perms));
+        }
         self.ensure_overlay_covers_base(addr, end)?;
         protect_range(self.overlay_mut(), addr, end, perms)
     }

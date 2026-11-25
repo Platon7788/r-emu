@@ -1,0 +1,276 @@
+use remu64::{
+    BudgetResource, CowMemory, EmulatorError, OwnedMemory, Permission, Result, memory::MemoryTrait,
+};
+use std::sync::{Arc, Barrier};
+const P: usize = 64;
+type M = OwnedMemory<64>;
+type C = CowMemory<Arc<M>, 64>;
+fn empty() -> C {
+    CowMemory::new(Arc::new(M::new()))
+}
+fn refusal(v: Result<()>, limit: u64) {
+    assert!(
+        matches!(v,Err(EmulatorError::BudgetExhausted{resource:BudgetResource::HostMemory,limit:l,..}) if l==limit),
+        "{v:?}"
+    );
+}
+fn ptr(c: &C) -> *const u8 {
+    c.overlay_regions().next().unwrap().data.as_ptr()
+}
+#[test]
+fn forks_charge_one_buffer_until_a_write_detaches_it() {
+    let mut a = empty();
+    a.set_host_byte_limit(Some(128)).unwrap();
+    a.map(0, P, Permission::ALL).unwrap();
+    let mut b = a.clone();
+    assert_eq!(ptr(&a), ptr(&b));
+    assert_eq!(b.host_byte_usage(), Some(64));
+    assert!(b.find_region_mut(0).is_none());
+    assert_eq!(ptr(&a), ptr(&b));
+    assert!(b.set_host_byte_limit(None).is_err());
+    b.write_u8(0, 9).unwrap();
+    assert_ne!(ptr(&a), ptr(&b));
+    assert_eq!(a.host_byte_usage(), Some(128));
+    assert_eq!(a.read_u8(0).unwrap(), 0);
+    b.write_u8(1, 7).unwrap();
+    assert_eq!(b.host_byte_usage(), Some(128));
+    refusal(a.map(128, P, Permission::ALL), 128);
+    a.reset_to_base();
+    assert_eq!(a.host_byte_usage(), Some(64));
+    drop(b);
+    assert_eq!(a.host_byte_usage(), Some(0));
+    a.set_host_byte_limit(None).unwrap();
+    assert_eq!(a.host_byte_limit(), None);
+}
+#[test]
+fn an_unmetered_shared_payload_cannot_be_retroactively_adopted() {
+    let mut a = empty();
+    a.map(0, 2 * P, Permission::READ).unwrap();
+    let b = a.clone();
+    assert!(a.set_host_byte_limit(Some(256)).is_err());
+    drop(b);
+    refusal(a.set_host_byte_limit(Some(127)), 127);
+    a.set_host_byte_limit(Some(128)).unwrap();
+    assert_eq!(a.host_byte_usage(), Some(128));
+    a.unmap(0, 2 * P).unwrap();
+    assert_eq!(a.host_byte_usage(), Some(0));
+}
+#[test]
+fn late_page_refusal_restores_the_overlay_for_each_writer_and_protect() {
+    let mut m = M::new();
+    m.map(0, 2 * P, Permission::ALL).unwrap();
+    let mut a = CowMemory::new(Arc::new(m));
+    a.set_host_byte_limit(Some(127)).unwrap();
+    refusal(a.write(63, &[8, 9]), 127);
+    refusal(a.write_code(63, &[3, 4]), 127);
+    refusal(a.protect(0, 2 * P, Permission::READ), 127);
+    assert_eq!(a.host_byte_usage(), Some(0));
+    assert_eq!(a.overlay_regions().count(), 0);
+    assert_eq!(a.read_u8(63).unwrap(), 0);
+    assert!(a.permissions(0).unwrap().contains(Permission::WRITE));
+    a.set_host_byte_limit(Some(128)).unwrap();
+    a.write(63, &[8, 9]).unwrap();
+    assert_eq!(a.host_byte_usage(), Some(128));
+    assert_eq!(a.read_u8(64).unwrap(), 9);
+}
+#[test]
+fn carve_and_fork_release_only_bytes_no_longer_retained() {
+    let mut a = empty();
+    a.map(0, 3 * P, Permission::ALL).unwrap();
+    a.set_host_byte_limit(Some(320)).unwrap();
+    let b = a.clone();
+    a.write_code(0, &[]).unwrap();
+    refusal(a.protect(64, P, Permission::READ), 320);
+    assert_eq!(ptr(&a), ptr(&b));
+    assert_eq!(a.host_byte_usage(), Some(192));
+    a.unmap(64, P).unwrap();
+    assert_eq!(a.host_byte_usage(), Some(320));
+    assert_eq!(b.overlay_regions().count(), 1);
+    drop(b);
+    assert_eq!(a.host_byte_usage(), Some(128));
+    assert!(a.find_region(64).is_none());
+    a.protect(0, P, Permission::READ).unwrap();
+    assert_eq!(a.host_byte_usage(), Some(128));
+    assert!(a.write_u8(0, 9).is_err());
+    a.write_code(0, &[5]).unwrap();
+    assert_eq!(a.read_u8(0).unwrap(), 5);
+}
+#[test]
+fn concurrent_siblings_cannot_both_take_the_last_payload() {
+    let mut a = empty();
+    a.set_host_byte_limit(Some(64)).unwrap();
+    let sync = Arc::new(Barrier::new(3));
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let sync = sync.clone();
+                let mut f = a.clone();
+                s.spawn(move || {
+                    sync.wait();
+                    let result = f.map(0, P, Permission::ALL);
+                    sync.wait();
+                    sync.wait();
+                    result
+                })
+            })
+            .collect();
+        sync.wait();
+        sync.wait();
+        assert_eq!(a.host_byte_usage(), Some(64));
+        sync.wait();
+        let mut results = handles
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|v| v.is_ok()).count(), 1);
+        refusal(
+            results.swap_remove(results.iter().position(Result::is_err).unwrap()),
+            64,
+        );
+    });
+    assert_eq!(a.host_byte_usage(), Some(0));
+}
+
+#[test]
+fn a_full_family_can_edit_wholly_private_regions_without_copying() {
+    let mut a = empty();
+    a.set_host_byte_limit(Some(128)).unwrap();
+    for at in [0, 64] {
+        a.map(at, P, Permission::ALL).unwrap();
+    }
+    a.write(63, &[1, 2]).unwrap();
+    a.protect(0, 2 * P, Permission::READ).unwrap();
+    assert!(a.write(63, &[9, 9]).is_err());
+    a.write_code(63, &[3, 4]).unwrap();
+    assert_eq!((a.read_u8(63).unwrap(), a.read_u8(64).unwrap()), (3, 4));
+    assert_eq!(a.host_byte_usage(), Some(128));
+}
+struct Source {
+    calls: std::sync::atomic::AtomicUsize,
+    panic_at: Option<u64>,
+}
+impl MemoryTrait<64> for Source {
+    fn permissions(&self, at: u64) -> Result<Permission> {
+        if (self.panic_at == Some(64) && at < 64) || at % 64 >= 32 {
+            return Err(EmulatorError::UnmappedMemory {
+                address: at,
+                size: 1,
+                kind: remu64::AccessKind::Read,
+            });
+        }
+        Ok(if at % 64 < 16 {
+            Permission::ALL
+        } else {
+            Permission::READ
+        })
+    }
+    fn find_region(&self, _: u64) -> Option<remu64::memory::MemoryRegionRef<'_>> {
+        None
+    }
+    fn find_region_mut(&mut self, _: u64) -> Option<remu64::memory::MemoryRegionMut<'_>> {
+        None
+    }
+    fn map(&mut self, _: u64, _: usize, _: Permission) -> Result<()> {
+        unreachable!()
+    }
+    fn protect(&mut self, _: u64, _: usize, _: Permission) -> Result<()> {
+        unreachable!()
+    }
+    fn unmap(&mut self, _: u64, _: usize) -> Result<()> {
+        unreachable!()
+    }
+    fn materialize_run(&self, at: u64, dst: &mut [u8]) -> Result<remu64::memory::MaterializedRun> {
+        use remu64::memory::MaterializedRun as R;
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(Some(at), self.panic_at, "authored source panic");
+        let n = dst.len().min(16 - (at % 16) as usize);
+        let len = std::num::NonZeroUsize::new(n).unwrap();
+        if (self.panic_at == Some(64) && at < 64) || at % 64 >= 32 {
+            return Ok(R::Unmapped { len });
+        }
+        dst[..n].fill(42);
+        Ok(R::Mapped {
+            len,
+            permissions: if at % 64 < 16 {
+                Permission::ALL
+            } else {
+                Permission::READ
+            },
+        })
+    }
+}
+#[test]
+fn fragmented_pages_charge_scratch_and_all_live_copies_before_publish() {
+    let base = Arc::new(Source {
+        calls: 0.into(),
+        panic_at: None,
+    });
+    let mut c = CowMemory::new(base.clone());
+    c.set_host_byte_limit(Some(63)).unwrap();
+    refusal(c.write(0, &[1]), 63);
+    assert_eq!(base.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    c.set_host_byte_limit(Some(95)).unwrap();
+    refusal(c.write(0, &[1]), 95);
+    assert_eq!(c.host_byte_usage(), Some(0));
+    assert_eq!(c.overlay_regions().count(), 0);
+    c.set_host_byte_limit(Some(96)).unwrap();
+    c.write(0, &[1]).unwrap();
+    assert_eq!(c.host_byte_usage(), Some(32));
+    assert_eq!(c.overlay_regions().count(), 2);
+    assert_eq!(c.read_u8(16).unwrap(), 42);
+    assert!(c.write_u8(16, 3).is_err());
+}
+#[test]
+fn unwinding_from_a_base_callback_restores_tickets_and_old_bytes() {
+    let mut a = CowMemory::new(Arc::new(Source {
+        calls: 0.into(),
+        panic_at: Some(64),
+    }));
+    a.set_host_byte_limit(Some(192)).unwrap();
+    a.map(0, P, Permission::ALL).unwrap();
+    a.write_u8(63, 7).unwrap();
+    let stopped =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.write_code(63, &[1, 2])));
+    assert!(stopped.is_err());
+    assert_eq!(a.host_byte_usage(), Some(64));
+    assert_eq!(a.read_u8(63).unwrap(), 7);
+    assert_eq!(a.overlay_regions().count(), 1);
+}
+
+/// A failed multi-store instruction is not an instruction-level checkpoint.
+/// A downstream client can discard the failed CPU *and* COW overlay. Hooks
+/// with external side effects are outside this recovery test.
+#[test]
+fn discard_a_failed_worker_then_retry_from_the_intact_engine_checkpoint() {
+    use remu64::{Engine, EngineMode, Register};
+    let mut b = M::new();
+    b.map(0x1000, P, Permission::ALL).unwrap();
+    b.write(0x1000, &[0xc8, 0, 0, 1]).unwrap();
+    b.map(0x2000, 2 * P, Permission::ALL).unwrap();
+    let base: Arc<dyn MemoryTrait<64> + Send + Sync> = Arc::new(b);
+    let mut saved = Engine::new_memory(EngineMode::Mode64, CowMemory::new(base));
+    saved.reg_write(Register::RIP, 0x1000);
+    saved.reg_write(Register::RSP, 0x2048);
+    saved.reg_write(Register::RBP, 0x55);
+    saved.set_host_byte_limit(Some(64)).unwrap();
+    let mut worker = saved.clone();
+    assert!(matches!(
+        worker.emu_start(0x1000, 0x1004, 0, 1),
+        Err(EmulatorError::BudgetExhausted {
+            resource: BudgetResource::HostMemory,
+            ..
+        })
+    ));
+    drop(worker);
+    assert_eq!(saved.memory.host_byte_usage(), Some(0));
+    assert_eq!(saved.reg_read(Register::RIP), 0x1000);
+    assert_eq!(saved.reg_read(Register::RSP), 0x2048);
+    assert_eq!(saved.memory.read_u64(0x2040).unwrap(), 0);
+    saved.set_host_byte_limit(Some(128)).unwrap();
+    saved.emu_start(0x1000, 0x1004, 0, 1).unwrap();
+    assert_eq!(saved.reg_read(Register::RIP), 0x1004);
+    assert_eq!(saved.reg_read(Register::RSP), 0x2038);
+    assert_eq!(saved.memory.read_u64(0x2040).unwrap(), 0x55);
+    assert_eq!(saved.memory.read_u64(0x2038).unwrap(), 0x2040);
+}

@@ -138,7 +138,7 @@ fn shared_wrappers_report_the_inner_limit_but_do_not_mutate_an_alias() {
     rc.set_host_byte_limit(Some(0)).unwrap();
 }
 #[test]
-fn cow_reports_local_overlay_capacity_without_claiming_to_enforce_detachments() {
+fn an_already_shared_unmetered_overlay_reports_local_capacity_but_refuses_adoption() {
     let mut base = Mem::new();
     base.map(A, P, Permission::ALL).unwrap();
     let mut cow = CowMemory::new(Arc::new(base));
