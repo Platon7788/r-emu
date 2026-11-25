@@ -102,7 +102,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// Recheck after a pre-execution callback. A child may have spent the
     /// remaining allowance and left its own RIP in the shared CPU.
     pub(super) fn check_work_boundary(&mut self) -> Result<()> {
-        if let Err(err) = self.work.check() {
+        if let Err(err) = self.work.check().and_then(|()| self.check_wall_time()) {
             if let Phase::Boundary(ip) = self.work.phase {
                 self.cpu.rip = ip;
             }
@@ -129,12 +129,33 @@ impl<'a, M: MemoryTrait<PS>, const PS: u64> RunScope<'a, M, PS> {
                 "nested execution during an uncommitted metered instruction".into(),
             ));
         }
+        if engine.work.phase == Phase::Idle
+            && let Some(wall) = &mut engine.wall
+        {
+            wall.enter();
+        }
         let previous = std::mem::replace(&mut engine.work.phase, Phase::Active);
         Ok(Self { engine, previous })
+    }
+    /// Sample the end even if a count, address, or hook would otherwise
+    /// return success after an overlong callback. Faults propagate unchanged.
+    pub(super) fn finish<T>(self, value: T) -> Result<T> {
+        if self.previous == Phase::Idle
+            && let Some(wall) = &mut self.engine.wall
+        {
+            wall.pause();
+        }
+        self.engine.check_wall_time()?;
+        Ok(value)
     }
 }
 impl<M: MemoryTrait<PS>, const PS: u64> Drop for RunScope<'_, M, PS> {
     fn drop(&mut self) {
+        if self.previous == Phase::Idle
+            && let Some(wall) = &mut self.engine.wall
+        {
+            wall.pause(); // also on early errors and panic unwind
+        }
         self.engine.work.phase = self.previous;
     }
 }

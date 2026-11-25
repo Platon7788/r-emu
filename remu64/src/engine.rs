@@ -37,6 +37,7 @@
 mod call_budget;
 mod decode_cache;
 mod instruction_budget;
+mod wall_time_budget;
 use instruction_budget::{InstructionBudget, Phase, RunScope};
 mod evex;
 mod mxcsr_profile;
@@ -204,6 +205,7 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     stop_requested: bool,
     work: InstructionBudget,
     calls: Option<call_budget::CallBudget>,
+    wall: Option<Box<wall_time_budget::WallTimeBudget>>,
     /// Decoded instructions, keyed by address and **validated against the bytes
     /// on every hit**, so that nothing a caller or a hook does to
     /// [`memory`](Self::memory) can make it answer with a stale instruction.
@@ -250,6 +252,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             stop_requested: false,
             work: InstructionBudget::default(),
             calls: None,
+            wall: None,
             decode_cache: DecodeCache::new(),
             code_segments: Vec::new(),
         }
@@ -272,6 +275,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             stop_requested: false,
             work: InstructionBudget::default(),
             calls: None,
+            wall: None,
             decode_cache: DecodeCache::new(),
             code_segments: Vec::new(),
         }
@@ -742,7 +746,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// and fresh bounds. A normal stop returns `Ok(())`, an execution error
     /// returns `Err`.
     pub fn emu_resume_with_hooks<H: HookManager<M, PS>>(&mut self, hooks: &mut H) -> Result<()> {
-        if self.work.enabled() {
+        if self.work.enabled() || self.wall.is_some() {
             return self.emu_start_with_hooks(self.cpu.rip, 0, 0, 0, hooks);
         }
         let scope = RunScope::enter(self)?;
@@ -1241,8 +1245,7 @@ where
     stop: RunStop,
     // An execute-time invalid instruction already used a slot in on_code.
     counted_this_step: bool,
-    start_time: std::time::Instant,
-    timeout_duration: Option<std::time::Duration>,
+    timeout: Option<(std::time::Instant, std::time::Duration)>,
     _phantom: std::marker::PhantomData<M>,
 }
 
@@ -1251,8 +1254,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64, A>
 {
     fn stop_if_timed_out(&mut self) -> bool {
         if self
-            .timeout_duration
-            .is_some_and(|t| self.start_time.elapsed() > t)
+            .timeout
+            .is_some_and(|(start, limit)| start.elapsed() > limit)
         {
             self.stop = RunStop::Timeout;
             true
@@ -1485,8 +1488,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             max_instructions: count,
             stop: RunStop::Stopped,
             counted_this_step: false,
-            start_time: std::time::Instant::now(),
-            timeout_duration,
+            timeout: timeout_duration.map(|limit| (std::time::Instant::now(), limit)),
             _phantom: std::marker::PhantomData,
         };
 
@@ -1496,7 +1498,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             hooks: &mut orchestrating_hooks,
         }
         .emu_resume()?;
-        Ok(orchestrating_hooks.stop)
+        scope.finish(orchestrating_hooks.stop)
     }
 
     /// Ask a hook that answered a fault with `Stop` to be obeyed.
@@ -1560,7 +1562,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let rip = self.engine.cpu.rip;
 
-        if self.engine.work.enabled() {
+        if self.engine.work.enabled() || self.engine.wall.is_some() {
             self.engine.work.phase = Phase::Boundary(rip);
         }
 

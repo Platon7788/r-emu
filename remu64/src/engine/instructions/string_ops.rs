@@ -27,13 +27,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// indivisible. Do not inspect the legacy stop flag here: it intentionally
     /// finishes the whole instruction. This checkpoint is the opt-in lane.
     fn string_rep_checkpoint(&mut self, inst: &Instruction) -> Result<()> {
-        if let Err(error) = self.engine.work.check() {
+        if let Err(error) = self
+            .engine
+            .work
+            .check()
+            .and_then(|()| self.engine.check_wall_time())
+        {
             self.engine.work.phase = Phase::RepeatRefused;
             self.engine.cpu.rip = inst.ip();
             return Err(error);
         }
         let result = match self.hooks.on_rep_iteration(self.engine, inst.ip()) {
-            Ok(HookAction::Continue) => Ok(()),
+            Ok(HookAction::Continue) => {
+                let result = self.engine.check_wall_time();
+                if result.is_err() {
+                    self.engine.work.phase = Phase::RepeatRefused;
+                }
+                result
+            }
             Ok(HookAction::Stop) => Err(self.hook_requested_stop()),
             Ok(HookAction::Skip) => Err(EmulatorError::InvalidArgument(
                 "on_rep_iteration cannot skip a repeat element".to_string(),

@@ -14,8 +14,8 @@
 //! [`Engine::set_instruction_budget`](crate::Engine::set_instruction_budget)
 //! to enforce deterministic retirement across starts, resumes and nested runs.
 //! Pass [`Budget::calls`] to [`Engine::set_call_budget`](crate::Engine::set_call_budget)
-//! to limit admissions to host services. Wall time and host memory do not
-//! yet have runtime enforcement.
+//! to limit admissions to host services. [`Engine::set_wall_time_budget`](crate::Engine::set_wall_time_budget)
+//! bounds cumulative time in runs. Host memory is not yet enforced.
 //!
 //! # "Unlimited" is spelled `None`
 //!
@@ -42,7 +42,7 @@ use std::time::Duration;
 /// unlimited in every field.
 ///
 /// See the [module documentation](self) for what `None` means and why a budget
-/// belongs to an engine rather than to a run. The instruction and call fields have independent enforcing APIs.
+/// belongs to an engine rather than to a run. Instructions, calls, and elapsed wall time have independent enforcing APIs.
 ///
 /// # `Copy`, and why that is safe to offer here
 ///
@@ -90,7 +90,7 @@ pub struct Budget {
     ///
     /// `None`: unlimited, and the clock is never read.
     ///
-    /// Charged by **H2-E** (checked on a stride, not per instruction).
+    /// Enforced cooperatively by [`Engine::set_wall_time_budget`](crate::Engine::set_wall_time_budget).
     pub wall_time: Option<Duration>,
     /// How many hook-serviced calls the embedder may charge across every run on
     /// this engine.

@@ -1,5 +1,5 @@
 //! The public budget vocabulary and the exact scope of runtime enforcement.
-//! Only the instruction and call ledgers may construct refusals; loader code preserves
+//! Only the instruction, call and wall-time ledgers may construct refusals; loader code preserves
 //! its typed cause instead of manufacturing a different budget error.
 //!
 //! The three sizes the new variant could have widened — `EmulatorError`,
@@ -163,10 +163,10 @@ fn a_budget_refusal_names_the_resource_the_limit_and_what_was_spent() {
     }
 }
 
-/// Pin both runtime constructors and the resources they refuse. Comments
+/// Pin the three runtime constructors and the resources they refuse. Comments
 /// do not count. Forwarding patterns are allowed only at their audited sites.
 #[test]
-fn only_instruction_and_call_ledgers_construct_runtime_budget_refusals() {
+fn only_enforced_resources_construct_runtime_budget_refusals() {
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("remu64/ has a workspace root above it")
@@ -198,6 +198,12 @@ fn only_instruction_and_call_ledgers_construct_runtime_budget_refusals() {
                     continue;
                 }
                 if trimmed.contains("BudgetExhausted") {
+                    if relative == "remu64/src/engine/wall_time_budget.rs" {
+                        assert_eq!(
+                            text.lines().nth(n + 1).map(str::trim),
+                            Some("resource: BudgetResource::WallTime,")
+                        );
+                    }
                     if relative == "remu64/src/engine/call_budget.rs" {
                         assert_eq!(
                             text.lines().nth(n + 1).map(str::trim),
@@ -236,6 +242,10 @@ fn only_instruction_and_call_ledgers_construct_runtime_budget_refusals() {
                 "remu64/src/engine/instruction_budget.rs",
                 "return Err(EmulatorError::BudgetExhausted {"
             ),
+            (
+                "remu64/src/engine/wall_time_budget.rs",
+                "return Err(EmulatorError::BudgetExhausted {"
+            ),
             ("remu64/src/error.rs", "BudgetExhausted {"),
             ("remu64/src/error.rs", "EmulatorError::BudgetExhausted {"),
             (
@@ -247,7 +257,7 @@ fn only_instruction_and_call_ledgers_construct_runtime_budget_refusals() {
                 "Err(RunError::Engine(error @ EmulatorError::BudgetExhausted { .. })) => Err(error),",
             ),
         ],
-        "Only the two resource ledgers, declaration, Display and exact typed forwarding are allowed: {found:#?}"
+        "Only the three resource ledgers, declaration, Display and exact typed forwarding are allowed: {found:#?}"
     );
 }
 

@@ -1,0 +1,116 @@
+//! Cumulative monotonic time in outermost engine runs, not time between calls.
+use super::{Engine, Phase};
+use crate::{BudgetResource, EmulatorError, error::Result, memory::MemoryTrait};
+use std::time::{Duration, Instant};
+
+pub(super) struct WallTimeBudget {
+    limit: Duration,
+    saved: Duration,
+    since: Option<Instant>,
+    #[cfg(test)]
+    clock: Option<std::sync::Arc<tests::ManualClock>>,
+}
+
+impl WallTimeBudget {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock.now();
+        }
+        Instant::now()
+    }
+    pub(super) fn enter(&mut self) {
+        debug_assert!(self.since.is_none());
+        self.since = Some(self.now());
+    }
+    fn elapsed(&self) -> Duration {
+        match self.since {
+            None => self.saved,
+            Some(start) => self
+                .saved
+                .saturating_add(self.now().saturating_duration_since(start)),
+        }
+    }
+    pub(super) fn pause(&mut self) {
+        if self.since.is_some() {
+            self.saved = self.elapsed();
+            self.since = None;
+        }
+    }
+    fn check(&self) -> Result<()> {
+        let spent = self.elapsed();
+        if spent >= self.limit {
+            return Err(EmulatorError::BudgetExhausted {
+                resource: BudgetResource::WallTime,
+                limit: millis(self.limit),
+                spent: millis(spent),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl Clone for WallTimeBudget {
+    fn clone(&self) -> Self {
+        // An engine fork does not inherit its parent's active run scope.
+        Self {
+            limit: self.limit,
+            saved: self.elapsed(),
+            since: None,
+            #[cfg(test)]
+            clock: self.clock.clone(),
+        }
+    }
+}
+
+impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
+    /// Start a fresh cumulative wall-time allowance, or disable it with `None`.
+    /// The monotonic clock runs from outermost entry to exit, including host
+    /// callbacks, but not between runs. Nested execution is not charged twice.
+    /// Only configurable while idle; CPU restore cannot replenish this
+    /// allowance. A fork copies the elapsed time and starts paused.
+    ///
+    /// This is a cooperative deadline, not a watchdog: it cannot interrupt a
+    /// blocked callback or tear down an instruction in progress. The engine
+    /// checks before dispatch, between repeated elements, and before reporting
+    /// a successful return. A callback or element already in progress may
+    /// overshoot; its completed effects stand. A guest/host error is not
+    /// hidden by a deadline. No aggregate clock is read when disabled.
+    pub fn set_wall_time_budget(&mut self, limit: Option<Duration>) -> Result<()> {
+        if self.work.phase != Phase::Idle {
+            return Err(EmulatorError::InvalidArgument(
+                "cannot replace wall-time budget during execution".into(),
+            ));
+        }
+        self.wall = limit.map(|limit| {
+            Box::new(WallTimeBudget {
+                limit,
+                saved: Duration::ZERO,
+                since: None,
+                #[cfg(test)]
+                clock: None,
+            })
+        });
+        Ok(())
+    }
+    /// Current `(limit, elapsed)` with full duration precision. The typed
+    /// refusal reports the same values in whole milliseconds, saturating at
+    /// `u64::MAX`; comparison occurs before that conversion.
+    pub fn wall_time_budget(&self) -> Option<(Duration, Duration)> {
+        self.wall.as_ref().map(|b| (b.limit, b.elapsed()))
+    }
+    pub(super) fn check_wall_time(&self) -> Result<()> {
+        if let Some(b) = &self.wall {
+            b.check()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/common/wall_clock.rs"]
+mod tests;
