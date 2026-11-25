@@ -2114,6 +2114,18 @@ the backing committed it. A repaired and restarted REP can have multiple
 records at the same RIP. Cooperative cancellation does not interrupt a
 memory backend or host callback that has not returned.
 
+**Declining unsupported SIMD exception delivery.** Use
+`engine.emu_start_checked_mxcsr(begin, until, timeout, count, &mut NoHooks)`
+on each start or restart when a masked SSE result would be misleading. Match
+`MaskedSimdRunError::Unmasked { rip, mxcsr }` to report the unsupported guest
+profile; `Emulation(err)` carries an ordinary engine failure. Loadable MXCSR
+bits are not a promise to deliver unmasked exceptions. The check refuses *any*
+next instruction, rather than guessing which instruction would fault. If a guest
+loads a new MXCSR in its last allowed slot, the completed run reports its normal
+bound; the next checked admission sees the new controls. The ordinary start,
+step and resume APIs are unchanged. For this guarantee use observational hooks;
+host hooks that alter state inside an instruction are outside the contract.
+
 **Selecting a bound for an engine run.** A nonzero `count` limits instruction
 admissions in **one** `emu_start[_with_hooks]` call, not completed work.
 A skipped instruction or a handled decode failure spends one slot. An

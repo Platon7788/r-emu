@@ -36,6 +36,8 @@
 
 mod decode_cache;
 mod evex;
+mod mxcsr_profile;
+pub use mxcsr_profile::MaskedSimdRunError;
 pub(crate) mod instructions;
 
 use core::cmp::Ordering;
@@ -778,12 +780,11 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         count: usize,
         hooks: &mut H,
     ) -> Result<RunStop> {
-        self.stop_requested = false;
         ExecutionContext {
             engine: self,
             hooks,
         }
-        .emu_start(begin, until, timeout, count)
+        .emu_start(begin, until, timeout, count, |_, _| true)
     }
 }
 
@@ -1214,12 +1215,13 @@ enum DecodeOutcome {
 
 /// Orchestrating hook wrapper that adds timeout, instruction counting, and until address logic
 /// on top of user-provided hooks for the high-level emu_start functions
-struct OrchestratingHooks<'a, H, M, const PS: u64>
+struct OrchestratingHooks<'a, H, M, const PS: u64, A>
 where
     H: HookManager<M, PS>,
     M: MemoryTrait<PS>,
 {
     user_hooks: &'a mut H,
+    admit: A,
     until_address: u64,
     instruction_count: usize,
     max_instructions: usize,
@@ -1231,7 +1233,9 @@ where
     _phantom: std::marker::PhantomData<M>,
 }
 
-impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> OrchestratingHooks<'_, H, M, PS> {
+impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64, A>
+    OrchestratingHooks<'_, H, M, PS, A>
+{
     fn stop_if_timed_out(&mut self) -> bool {
         if self
             .timeout_duration
@@ -1245,8 +1249,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> OrchestratingHook
     }
 }
 
-impl<'a, H, M, const PS: u64> HookManager<M, PS> for OrchestratingHooks<'a, H, M, PS>
+impl<'a, H, M, const PS: u64, A> HookManager<M, PS> for OrchestratingHooks<'a, H, M, PS, A>
 where
+    A: FnMut(u64, &CpuState) -> bool,
     H: HookManager<M, PS>,
     M: MemoryTrait<PS>,
 {
@@ -1272,6 +1277,9 @@ where
             self.counted_this_step = false;
         }
 
+        if !(self.admit)(address, &engine.cpu) {
+            return Ok(HookAction::Stop);
+        }
         self.user_hooks.on_pre_code(engine, address)
     }
 
@@ -1282,6 +1290,9 @@ where
         size: usize,
     ) -> Result<HookAction> {
         let user_action = self.user_hooks.on_code(engine, address, size)?;
+        if user_action == HookAction::Continue && !(self.admit)(address, &engine.cpu) {
+            return Ok(HookAction::Stop);
+        }
         if self.max_instructions != 0 && user_action != HookAction::Stop {
             self.instruction_count += 1;
             self.counted_this_step = true;
@@ -1429,7 +1440,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     /// Start emulation with custom hooks
-    fn emu_start(&mut self, begin: u64, until: u64, timeout: u64, count: usize) -> Result<RunStop> {
+    fn emu_start(
+        &mut self,
+        begin: u64,
+        until: u64,
+        timeout: u64,
+        count: usize,
+        admit: impl FnMut(u64, &CpuState) -> bool,
+    ) -> Result<RunStop> {
+        self.engine.stop_requested = false;
         // Set initial RIP
         self.engine.cpu.rip = begin;
 
@@ -1442,6 +1461,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let mut orchestrating_hooks = OrchestratingHooks {
             user_hooks: self.hooks,
+            admit,
             until_address: until,
             instruction_count: 0,
             max_instructions: count,

@@ -541,3 +541,37 @@ fn embedding_count_repaired_rep_restarts_only_the_faulting_suffix() {
 
 #[path = "common/run_stop.rs"]
 mod run_stop;
+
+#[path = "common/mxcsr_profile.rs"]
+mod mxcsr_profile;
+
+#[test]
+fn checked_profile_distinguishes_refusal_from_engine_failure() {
+    use remu64::{EmulatorError, MaskedSimdRunError, hooks::NoHooks};
+    use std::error::Error;
+    let mut e = engine();
+    e.cpu.mxcsr = 0x1f00;
+    assert_eq!(e.cpu.unmasked_simd_exceptions(), 1);
+    let err = e
+        .emu_start_checked_mxcsr(FIRST_UNMAPPED, 0, 0, 1, &mut NoHooks)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        MaskedSimdRunError::Unmasked {
+            rip: FIRST_UNMAPPED,
+            mxcsr: 0x1f00
+        }
+    ));
+    assert!(err.source().is_none());
+    assert!(e.memory.permission_queries.borrow().is_empty());
+    e.cpu.mxcsr = 0xffff;
+    assert_eq!(e.cpu.unmasked_simd_exceptions(), 0);
+    let err = e
+        .emu_start_checked_mxcsr(FIRST_UNMAPPED, 0, 0, 1, &mut NoHooks)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        MaskedSimdRunError::Emulation(EmulatorError::UnmappedMemory { .. })
+    ));
+    assert!(err.source().unwrap().is::<EmulatorError>());
+}
