@@ -312,3 +312,75 @@ fn load_is_linear_in_the_declared_counts_and_a_5_mb_manifest_is_refused_fast() {
         five.len()
     );
 }
+
+/// Lookups of a base alone need no owned ModuleInfo, even when deciding
+/// whether a bare name is ambiguous requires visiting several modules.
+#[test]
+fn snapshot_base_lookup_does_not_allocate_per_module() {
+    use rdex::{DiskImageOptions, ProcessTrait, origin::OriginSet, teb_worlds::TebWidth};
+
+    let _guard = LOAD_LOCK.lock().unwrap();
+    alloc::assert_installed("snapshot_base_lookup");
+    let folder = fixture::dir("bare-module-name");
+    let mut v = fixture::V2::new(32, false);
+    let base = 0x1040_0000;
+    for (i, (name, path)) in [
+        ("Unique.dLl", r"C:\first\Unique.dLl"),
+        ("Twin.DLL", r"C:\first\Twin.DLL"),
+        ("Twin.DLL", r"C:\second\Twin.DLL"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let address = base + 0x10000 * i as u64;
+        let idx = v.module(name, address, fixture::image(false, address, true), 0);
+        v.manifest["modules"][idx]["disk_path"] = serde_json::json!(path);
+    }
+    let teb = 0x3f0000_u32;
+    let tid = 13_u32;
+    let mut page = vec![0; 0x1000];
+    page[0x18..0x1c].copy_from_slice(&teb.to_le_bytes());
+    page[0x24..0x28].copy_from_slice(&tid.to_le_bytes());
+    v.thread(tid, u64::from(teb), None);
+    v.row(
+        u64::from(teb),
+        0x1000,
+        "commit",
+        "private",
+        4,
+        u64::from(teb),
+        Some(page),
+    );
+    v.write(&folder);
+    let snapshot = DumpFolder::load(&folder, &ReadOptions::new())
+        .unwrap()
+        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .unwrap();
+    let source = snapshot
+        .call_source(tid, TebWidth::Bits32, OriginSet::CURRENT)
+        .unwrap();
+    let cases = [
+        ("uNIQUE", Some(base)),
+        ("TwIn", None),
+        (r"c:\SECOND\twin.dll", Some(base + 0x20000)),
+        ("missing", None),
+        ("", None),
+    ];
+    let (_, usage) = alloc::measure(|| {
+        for _ in 0..64 {
+            for (name, expected) in cases {
+                assert_eq!(
+                    source.get_module_base_address(std::hint::black_box(name)),
+                    expected
+                );
+            }
+        }
+    });
+    // The allocator also observes the libtest controller. Allow incidental
+    // traffic but not even one allocation per repeated group of five lookups.
+    assert!(usage.calls < 64, "lookup allocation calls: {}", usage.calls);
+    eprintln!(
+        "320 base lookups; observed allocation calls: {}",
+        usage.calls
+    );
+}

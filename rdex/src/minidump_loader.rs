@@ -444,7 +444,11 @@ pub(crate) fn module_name_matches(code_file: &str, query: &str) -> bool {
     if query.contains(['/', '\\']) || query.contains('.') {
         return false;
     }
-    file_name.eq_ignore_ascii_case(&format!("{query}.dll"))
+    // Compare borrowed components: the lookup scans multiple recorded paths,
+    // and a miss must not allocate a temporary name for each of them.
+    file_name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        ext.eq_ignore_ascii_case("dll") && stem.eq_ignore_ascii_case(query)
+    })
 }
 
 impl<'a> MinidumpLoader<'a> {
@@ -2157,6 +2161,18 @@ mod tests {
             r"C:\Windows\System32\ntdll.exe",
             "ntdll"
         ));
+    }
+
+    #[test]
+    fn the_default_dll_extension_preserves_utf8_stems_and_literal_dots() {
+        let path = "sub/Écran.DlL";
+        assert!(module_name_matches(path, "ÉCRAN"));
+        assert!(!module_name_matches(path, "écran"));
+        assert!(!module_name_matches(path, "sub/Écran"));
+        assert!(!module_name_matches("sub/a.b.DlL", "a.b"));
+        assert!(!module_name_matches("sub/音", "音.dll"));
+        assert!(!module_name_matches("sub/.DLL", ""));
+        assert!(!module_name_matches("sub/é.音", "é"));
     }
 
     /// The regression this rule exists for. Every one of these resolved to a
