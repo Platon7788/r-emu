@@ -31,7 +31,15 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
+SCHEMA = 7
+CORE_MANIFEST = "examples/remu64-downstream/Cargo.toml"
+REP_CASE = "rep_trace_separates_pause_fault_and_resume_at_the_same_rip"
+REP_ARGS = [REP_CASE, "--exact", "--test-threads=1", "--color", "never", "--nocapture"]
 SOURCES = (
+    CORE_MANIFEST,
+    "examples/remu64-downstream/Cargo.lock",
+    "remu64/tests/common/rep_restart.rs",
+    "remu64/tests/common/rep_trace_support.rs",
     "rdex/tests/embedding_pack/run.py",
     "Cargo.lock",
     "rdex/tests/probe_fixture/probe_fns.c",
@@ -70,6 +78,14 @@ def checked_cases(output, required):
     return passed
 
 
+def checked_rep_trace(stderr):
+    rows = [line for line in stderr.splitlines() if line.startswith("rep-trace ")]
+    tail = ": remaining=3/2/0; destination=[11, 0]/[11, 22]/[11, 22, 55, 44]; records=3"
+    if rows != ["rep-trace " + backing + tail for backing in ("owned", "cow")]:
+        raise ValueError("missing or incorrect REP pause/fault/restart witness")
+    return rows
+
+
 def fixture_record(stderr, prefix="compiled Win64 fixture: "):
     rows = re.findall("^" + re.escape(prefix) + r"(.+?\.dll) \((.+)\)$", stderr, re.MULTILINE)
     if len(rows) != 1:
@@ -104,19 +120,19 @@ def checked_snapshot(stdout):
         raise ValueError("unexpected snapshot bytes, origin policy or typed refusal")
 
 
-def isolated_package(meta, directory, rdex_path):
+def isolated_package(meta, directory, library, *, defaults=False):
     if Path(meta["workspace_root"]).resolve() != directory or len(meta["workspace_members"]) != 1:
         raise ValueError("consumer must be its own single-member workspace")
     packages = meta["packages"]
-    if len(packages) != 1 or packages[0]["name"] != CONSUMER or packages[0]["id"] != meta["workspace_members"][0]:
+    if len(packages) != 1 or packages[0]["name"] != library.name + "-downstream-smoke" or packages[0]["id"] != meta["workspace_members"][0]:
         raise ValueError("unexpected downstream package identity")
     deps = packages[0]["dependencies"]
     if len(deps) != 1:
         raise ValueError("consumer must have just one direct dependency")
     dep = deps[0]
-    if (dep["name"] != "rdex" or dep["kind"] is not None or dep["source"] is not None
-            or dep["uses_default_features"] or Path(dep["path"]).resolve() != rdex_path):
-        raise ValueError("consumer must select the local rdex library as a normal dependency")
+    if (dep["name"] != library.name or dep["kind"] is not None or dep["source"] is not None
+            or dep["uses_default_features"] != defaults or Path(dep["path"]).resolve() != library):
+        raise ValueError("consumer must select the intended local library as a normal dependency")
     return packages[0]["id"]
 
 
@@ -270,6 +286,27 @@ def execute(profile, report):
     cause_program = pin(causes["executable"])
     proc = command([runner, "host-lock", "--", cause_program, "--test-threads=1", "--color", "never"])
     report["controller_causes"] = dict(executable=str(cause_program), passed=checked_cases(proc.stdout, CONTROLLER_CASES))
+    # This is a separate, core-only consumer: no rdex or workspace dev dependencies.
+    core_manifest = root / CORE_MANIFEST
+    core_id = isolated_package(metadata(core_manifest), core_manifest.parent, root / "remu64", defaults=True)
+    core_build = cargo("--test", "rep_restart", "--manifest-path", core_manifest, "--target-dir", target_dir)
+    core_test = artifact(core_build, "rep_restart", "test")
+    core_lib = artifact(core_build, "remu64", "lib")
+    workspace_core = artifact(rows, "remu64", "lib")
+    if (core_test["package_id"] != core_id or not core_test["profile"]["test"]
+            or core_lib["package_id"] != workspace_core["package_id"]
+            or core_lib["features"] != workspace_core["features"]
+            or external_ids(core_build) - external_ids(rows)):
+        raise ValueError("unexpected core consumer, library or resolved dependencies")
+    libs = [path for path in core_lib["filenames"] if path.endswith(".rlib")]
+    if len(libs) != 1:
+        raise ValueError("expected one core library")
+    core_program = pin(core_test["executable"])
+    proc = command([runner, "host-lock", "--", core_program, *REP_ARGS])
+    report["core_rep_trace"] = dict(manifest=str(core_manifest), package_id=core_id,
+                                    library=str(pin(libs[0])), dependency=core_lib["package_id"],
+                                    executable=str(core_program), passed=checked_cases(proc.stdout, [REP_CASE]),
+                                    witness=checked_rep_trace(proc.stderr))
     for path in list(pins):
         pin(path)
     if command(["git", "rev-parse", "HEAD"]).stdout.strip() != head:
@@ -282,7 +319,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", choices=["minimal", "default"], default="minimal")
     args = parser.parse_args()
-    report = {"schema": 6, "accepted": False, "profile": args.features, "steps": []}
+    report = {"schema": SCHEMA, "accepted": False, "profile": args.features, "steps": []}
     try:
         execute(args.features, report)
         report["accepted"] = True

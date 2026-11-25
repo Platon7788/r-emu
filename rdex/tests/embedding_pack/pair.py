@@ -5,7 +5,8 @@ import json
 from pathlib import Path, PureWindowsPath
 import re
 
-from run import (CASES, CONTROLLER_CASES, SOURCES, checked_cases, checked_downstream,
+from run import (CASES, CONTROLLER_CASES, CORE_MANIFEST, REP_ARGS, REP_CASE, SCHEMA, SOURCES,
+                 checked_cases, checked_downstream, checked_rep_trace,
                  checked_returns, checked_snapshot, checked_win32)
 
 
@@ -34,8 +35,8 @@ def load(path):
 
 
 def profile(j, name, commit):
-    require(j["schema"] == 6 and j["accepted"] is True and j["profile"] == name,
-            f"not an accepted schema-6 {name} receipt")
+    require(j["schema"] == SCHEMA and j["accepted"] is True and j["profile"] == name,
+            f"not an accepted schema-{SCHEMA} {name} receipt")
     require(j["commit"] == commit and j["tracked_status"] == "", "wrong commit or dirty checkout")
     client = j["downstream"]
     features = j["features"]
@@ -114,6 +115,17 @@ def profile(j, name, commit):
                      f"executed suite {suite}")
         require(checked_cases(out, required) == j["passed"][suite], f"inconsistent case list: {suite}")
 
+    core = j["core_rep_trace"]
+    require(PureWindowsPath(core["manifest"]) == root / CORE_MANIFEST, "wrong core consumer")
+    pin(core["library"])
+    unique((a for a in builds if "--manifest-path" in a and a[a.index("--manifest-path") + 1] == core["manifest"]
+            and "--test" in a and a[a.index("--test") + 1] == "rep_restart"), "core consumer build")
+    step = unique((s for s in steps if s["command"][1:] == ["host-lock", "--", core["executable"], *REP_ARGS]),
+                  "core trace execution")
+    require(checked_cases(step["stdout"], [REP_CASE]) == core["passed"] == [REP_CASE],
+            "missing executed core trace case")
+    require(checked_rep_trace(step["stderr"]) == core["witness"], "incorrect core trace evidence")
+
     typed = j["controller_causes"]
     out = output([typed["executable"], "--test-threads=1", "--color", "never"])
     require(checked_cases(out, CONTROLLER_CASES) == typed["passed"], "inconsistent controller cases")
@@ -125,7 +137,7 @@ def profile(j, name, commit):
         require(out == j[key]["stdout"], f"inconsistent {key} output")
         check(out)
     return {"features": features, "tests": {k: len(v) for k, v in j["passed"].items()},
-            "controller_tests": len(typed["passed"])}, (rustc, sources, fixtures)
+            "controller_tests": len(typed["passed"]), "core_rep_trace": core["witness"]}, (rustc, sources, fixtures)
 
 
 def verify(commit, minimal, default):

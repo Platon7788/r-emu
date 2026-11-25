@@ -5,6 +5,15 @@ from run import checked_cases, fixture_record, checked_returns, checked_downstre
 
 
 class ReceiptTests(unittest.TestCase):
+    def test_rep_trace_requires_both_observed_backings_and_the_retried_value(self):
+        from run import checked_rep_trace
+        tail = ": remaining=3/2/0; destination=[11, 0]/[11, 22]/[11, 22, 55, 44]; records=3"
+        rows = ["rep-trace " + backing + tail for backing in ("owned", "cow")]
+        self.assertEqual(checked_rep_trace("\n".join(rows)), rows)
+        for bad in (rows[:1], rows[::-1], rows + [rows[-1]], [rows[0], rows[1].replace("55", "33")]):
+            with self.assertRaises(ValueError):
+                checked_rep_trace("\n".join(bad))
+
     def test_downstream_needs_the_exact_scalar_bits_and_compiler_score(self):
         good = "probe_double.bits=0x405ee80000000000\nvariadic_score=87 reference_score=87\n"
         checked_downstream(good)

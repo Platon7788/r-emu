@@ -1,4 +1,4 @@
-"""Exercise the pair checker against real schema-6 receipts and corrupt copies."""
+"""Exercise the pair checker against real embedding pack receipts and corrupt copies."""
 import argparse
 import copy
 from pathlib import Path
@@ -53,6 +53,13 @@ def exercise(minimal, default):
     reject("missing compiled example", lambda j: j["steps"].remove(next(
         s for s in j["steps"] if s.get("stdout", "").startswith("probe_leaf="))))
     reject("missing snapshot result", lambda j: j.pop("snapshot"))
+    reject("missing core trace", lambda j: j.pop("core_rep_trace"))
+    reject("no actual core test", lambda j: next(
+        s for s in j["steps"] if j["core_rep_trace"]["executable"] in s["command"]
+    ).update(stdout="test result: ok. 0 passed"))
+    reject("incorrect resumed byte", lambda j: next(
+        s for s in j["steps"] if j["core_rep_trace"]["executable"] in s["command"]
+    ).update(stderr="rep-trace cow: incorrect destination"))
     print(f"1 real pair accepted; {checks} invalid pairs rejected")
 
 

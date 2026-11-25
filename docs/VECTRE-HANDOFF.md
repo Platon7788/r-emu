@@ -297,7 +297,19 @@ keep each error alive across `reset_call_stack()` and a successful new call on
 the same executor. They test error forwarding, not limit enforcement or resuming
 the failed call.
 
-The schema-6 receipt records the commit, tracked worktree status, executable and
+The pack also builds a separate Rust client with only a normal dependency on
+`remu64`. It pauses a four-byte `REP MOVSB`, hits an unmapped destination on
+restart, then maps the page and completes the copy. The recorded remaining
+counts are 3, 2 and 0. The attempted byte 33 never lands; the successful
+retry writes 55. The parsed traces must match for owned and copy-on-write
+memory. This is a cooperative core hook stop, not cancellation of a running
+`rdex` call. To reproduce only this case:
+
+```powershell
+cargo +stable test --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --test rep_restart -- --nocapture
+```
+
+The schema-7 receipt records the commit, tracked worktree status, executable and
 library identities, fixture and lockfile hashes, features and diagnostics. Before handing off a candidate, check both receipts together
 against the full commit you intend to ship. Run this from the repository root:
 
@@ -305,7 +317,7 @@ against the full commit you intend to ship. Run this from the repository root:
 python rdex/tests/embedding_pack/pair.py --commit (git rev-parse HEAD) minimal-receipt.json default-receipt.json
 ```
 
-Require exit zero and `accepted: true`. Keep both original JSON files: the pair
+Require exit zero and `accepted: true`. Schema-6 receipts lack the core trace witness; regenerate both profiles for this check. Keep both original JSON files: the pair
 result identifies their exact bytes. The checker reads the receipts offline;
 it does not open their recorded paths or run any recorded command. It compares
 the compiler, source and compiled fixture hashes, and checks named executed

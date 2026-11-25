@@ -24,3 +24,7 @@ path = "../../remu64/tests/unicorn_state_fixtures.rs"
 [[test]]
 name = "mxcsr_profile"
 path = "../../remu64/tests/common/mxcsr_profile.rs"
+
+[[test]]
+name = "rep_restart"
+path = "../../remu64/tests/common/rep_restart.rs"
