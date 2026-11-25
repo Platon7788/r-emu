@@ -342,6 +342,39 @@ skips its multiply; masking the output alone does not suppress sticky flags.
 The choice between simultaneous horizontal NaN payloads is not portable.
 This is not general FTZ/DAZ or unmasked exception support.
 
+**Native x64 caller's floating-point environment (MSVC).** Guest MXCSR is
+`engine.cpu.mxcsr`; it is not the MXCSR of the calling thread. Do not load
+a guest MXCSR into the host thread. Rust expects the default host rounding,
+exception masks and subnormal controls on entry; ordinary host floating-point
+arithmetic can also set the caller's sticky exception flags. Do not read those
+as guest status. See [Rust's MXCSR contract](https://doc.rust-lang.org/core/arch/x86_64/fn._mm_setcsr.html).
+
+If a native caller uses a different SSE environment or needs its exception
+flags preserved, enter [this C++ scope](../examples/native-mxcsr/include/remu64_mxcsr.hpp)
+**on the native side before calling Rust**, on every thread that enters:
+
+```cpp
+#include "remu64_mxcsr.hpp"
+
+{
+    remu64_native::mxcsr_scope rust_fp;
+    call_my_rust_entry(); // your own ABI adapter, not a symbol exported by remu64
+} // the original thread MXCSR, including its sticky flags, is restored
+```
+
+Compile the native boundary with `/fp:strict`. The scope installs `0x1f80`,
+supports nesting, and restores on return, error return or ordinary C++
+unwinding. It covers SSE MXCSR only: not the x87 control word, other threads,
+nonlocal jumps, process termination, or unwinding across Rust FFI. Native
+callbacks made *during* the call see the normalized controls unless they
+establish and restore their own environment before returning to Rust.
+No wrapper is installed automatically in the Rust API.
+
+The [standalone Win64 consumer](../examples/native-mxcsr) runs actual guest
+`DIVSD` with two guest rounding modes, including an emulator error return.
+Reproduce from the repository root (MSVC x64, no VectRE checkout required):
+`cargo run --offline --locked --manifest-path examples/native-mxcsr/Cargo.toml`.
+
 **Win64 ellipsis arguments.** Use `execute_win64_variadic_function(va, named, tail, return_kind)`
 for a known variadic prototype. For example, for `score(float head, int tag, ...)`
 pass `[Float32(1.25), Integer(3)]` as named arguments and

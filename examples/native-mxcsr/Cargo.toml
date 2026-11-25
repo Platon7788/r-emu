@@ -1,0 +1,15 @@
+[package]
+name = "remu64-native-mxcsr-smoke"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+remu64 = { path = "../../remu64" }
+
+[build-dependencies]
+cc = "1"
