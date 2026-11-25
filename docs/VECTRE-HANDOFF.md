@@ -366,7 +366,25 @@ Resetting the first child's memory restores the backing value 1 and output
 sentinel 0x55aa, not the fork point or its CPU state. The sibling and parent
 retain their values. Both execution orders must appear in `core_fork_reset`.
 
-The schema-11 pack runs an additional example whose only library dependency is
+Schema 12 additionally verifies cancellation **during** guest execution. The
+ordinary minimal and default builds do not expose `probe_function_with`.
+The pack therefore builds a separate `guest_cancel` example with `rdex/oracle`
+added to each original feature set; it checks the resolved features and pins
+the distinct library, executable and two PE images. Run the optional row alone:
+
+```powershell
+cargo +stable run --offline --locked --manifest-path examples/rdex-downstream/Cargo.toml --example guest_cancel --features probe-oracle
+```
+
+The same bounded counter runs on x86 and x64. With a cap of 63 or 127 steps
+the caller receives a step-limit report containing the guest write at step 4.
+Allowing one more step with the same cancellation predicate yields
+`Err(ProbeRefusal::Cancelled)`, not a partial report. The ordinary 512-step
+allowance also gives that refusal. Reusing the environment then returns 107
+in 306 steps and reproduces the plain, no-callback report; the source byte
+remains 7. These are execution boundaries, not a host-time latency guarantee.
+
+The pack also runs an additional example whose only library dependency is
 `rdex`. Its authored PE has a read-only input image and a writable guest data
 section. An instruction refusal at 1 leaves the executor usable. A failed
 four-limit replacement keeps the old policy and spend; increasing the limit to

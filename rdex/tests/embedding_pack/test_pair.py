@@ -133,6 +133,24 @@ def exercise(minimal, default):
     reject("terminal worker retried", lambda j: both(j, "reset_refused=true", "reset_refused=false"))
     reject("foreign fixture substituted", lambda j: both(j, "fixture.hex=4d", "fixture.hex=4e"))
     reject("boolean rather than one retirement", lambda j: j["resource_budget"]["witness"].update(retired_prefix=True))
+    def optional_step(j):
+        return next(s for s in j["steps"] if s["command"][1:] == ["host-lock", "--", j["guest_cancel"]["executable"]])
+
+    def wrong_switch(j):
+        cmd = next(s["command"] for s in j["steps"] if "guest_cancel" in s["command"])
+        cmd[cmd.index("--features")+1] = "rdex-defaults"
+
+    reject("oracle not explicitly built", wrong_switch)
+    reject("plain rdex library claimed for oracle", lambda j: j["guest_cancel"].update(library=j["downstream"]["rdex"]))
+    reject("unrelated pinned rlib", lambda j: j["guest_cancel"].update(library=j["core_rep_trace"]["library"]))
+    reject("no probe Cargo artifacts", lambda j: next(s for s in j["steps"] if "probe_artifacts" in s).pop("probe_artifacts"))
+    reject("optional example missing", lambda j: j.pop("guest_cancel"))
+    reject("optional example not run", lambda j: j["steps"].remove(optional_step(j)))
+    reject("wrong optional library features", lambda j: j["guest_cancel"].update(features=j["features"]))
+    reject("missing guest marker", lambda j: optional_step(j).update(stdout=optional_step(j)["stdout"].replace("marker_step=4","marker_step=0")))
+    reject("early cancellation is not mid-run", lambda j: optional_step(j).update(stdout=optional_step(j)["stdout"].replace("prefix=63","prefix=0")))
+    reject("wrong guest source byte", lambda j: optional_step(j).update(stdout=optional_step(j)["stdout"].replace("source=7","source=8")))
+    reject("only one architecture", lambda j: j["guest_cancel"]["witness"].pop("32"))
     print(f"1 real pair accepted; {checks} invalid pairs rejected")
 
 

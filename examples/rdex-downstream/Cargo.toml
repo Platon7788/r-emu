@@ -14,3 +14,9 @@ rdex = { path = "../../rdex", default-features = false }
 
 [features]
 rdex-defaults = ["rdex/default"]
+
+probe-oracle = ["rdex/oracle"]
+
+[[example]]
+name = "guest_cancel"
+required-features = ["probe-oracle"]

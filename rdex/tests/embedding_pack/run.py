@@ -33,7 +33,9 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
-SCHEMA = 11
+SCHEMA = 12
+CANCEL_SOURCE = "examples/rdex-downstream/examples/guest_cancel.rs"
+CANCEL_IMAGES = {"32": "5318a47254b47fa3f59ad93a2c5cb541f9069d7d076a6d5fc503bcc96304cc0a", "64": "63ff037cd27e17ac42cb2c9ef0135d0dd0cf1112bf462e0447c67c97d6bb5f43"}
 BUDGET_SOURCE = "examples/rdex-downstream/examples/resource_budget.rs"
 # The two-section synthetic PE is part of the contract, not a path supplied by the caller.
 BUDGET_PE_SHA256 = "06cc2473611419a7910da546c24e0fb97f572dc1355f771e6f71db55a8e9115f"
@@ -46,6 +48,7 @@ FORK_SOURCE = "remu64/tests/common/forked_calls.rs"
 FORK_ARGS = [FORK_CASE, *CORE_FLAGS]
 HOOK_SOURCE = "examples/remu64-downstream/examples/memory_hooks.rs"
 SOURCES = (
+    CANCEL_SOURCE,
     BUDGET_SOURCE,
     HOOK_SOURCE,
     "remu64/tests/common/memory_hook_workload.rs",
@@ -86,6 +89,26 @@ CONTROLLER_CASES = (
     "downstream::trace_output::executor_routes_and_restores_trace_without_changing_mode_or_counter",
     "downstream::trace_output::executor_reports_trace_write_error_and_reuses_a_working_sink",
 )
+
+
+def checked_guest_cancel(stdout):
+    rows = stdout.splitlines()
+    if len(rows) != 8:
+        raise ValueError("expected two complete guest cancellation runs")
+    result = {}
+    for i, bits in ((0, "32"), (4, "64")):
+        raw = re.fullmatch(rf"image bits={bits} hex=([0-9a-f]{{4096}})", rows[i])
+        if not raw or hashlib.sha256(bytes.fromhex(raw[1])).hexdigest() != CANCEL_IMAGES[bits]:
+            raise ValueError(f"incorrect PE{bits} cancellation fixture")
+        expected = [f"cancel bits={bits} prefix={cut-1} marker_step=4 next_cap={cut} poll={k} result=Cancelled"
+                    for k, cut in ((2, 64), (3, 128))]
+        expected.append(f"reuse bits={bits} polls=5 steps=306 returned=107 fresh_marker=true "
+                        "same_report=true plain_equal=true source=7")
+        if rows[i+1:i+4] != expected:
+            raise ValueError(f"missing in-flight cancellation or intact reuse for PE{bits}")
+        result[bits] = {"fixture_sha256": CANCEL_IMAGES[bits], "prefixes": [63, 127],
+                        "marker_step": 4, "steps": 306, "return": 107, "source": 7}
+    return result
 
 
 def checked_resource_budget(stdout):
@@ -340,6 +363,31 @@ def execute(profile, report):
     cause_program = pin(causes["executable"])
     proc = command([runner, "host-lock", "--", cause_program, "--test-threads=1", "--color", "never"])
     report["controller_causes"] = dict(executable=str(cause_program), passed=checked_cases(proc.stdout, CONTROLLER_CASES))
+    # The execution probe is an optional rdex door. Do not enable oracle on
+    # the ordinary consumer or mislabel an oracle-enabled run as minimal.
+    option = "probe-oracle" if profile == "minimal" else "probe-oracle,rdex-defaults"
+    extra = cargo("--example", "guest_cancel", "--manifest-path", manifest, "--target-dir", target_dir,
+                  "--features", option)
+    optional = artifact(extra, "rdex", "lib")
+    opt_features = sorted(optional["features"])
+    if (optional["package_id"] != linked["package_id"] or "oracle" in features
+            or opt_features != sorted([*features, "oracle"]) or external_ids(extra) - external_ids(rows)):
+        raise ValueError("unexpected optional probe library, features or dependencies")
+    opt_libs = [p for p in optional["filenames"] if p.endswith(".rlib")]
+    demo = artifact(extra, "guest_cancel", "example")
+    if (len(opt_libs) != 1 or opt_libs[0] == rlibs[0] or demo["package_id"] != consumer_id
+            or demo["profile"]["test"] or Path(demo["target"]["src_path"]).resolve() != root / CANCEL_SOURCE):
+        raise ValueError("wrong optional probe example or library")
+    # Keep the two Cargo-selected artifact rows on this exact build step.
+    # The offline verifier can then bind the launch and rlib to the build,
+    # rather than merely trusting labels in the human-facing summary.
+    report["steps"][-1]["probe_artifacts"] = [optional, demo]
+    demo_program = pin(demo["executable"])
+    observed = command([runner, "host-lock", "--", demo_program])
+    report["guest_cancel"] = dict(source=str(pin(root / CANCEL_SOURCE)), executable=str(demo_program),
+                                  package_id=consumer_id, dependency=optional["package_id"],
+                                  library=str(pin(opt_libs[0])), features=opt_features,
+                                  witness=checked_guest_cancel(observed.stdout))
     # This is a separate, core-only consumer: no rdex or workspace dev dependencies.
     core_manifest = root / CORE_MANIFEST
     core_id = isolated_package(metadata(core_manifest), core_manifest.parent, root / "remu64", defaults=True)

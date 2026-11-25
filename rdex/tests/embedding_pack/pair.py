@@ -6,7 +6,7 @@ from pathlib import Path, PureWindowsPath
 import re
 
 from hook_rows import checked_memory_hooks
-from run import (BUDGET_SOURCE, checked_resource_budget, HOOK_SOURCE, CASES, CONTROLLER_CASES, CORE_MANIFEST, FORK_ARGS, FORK_SOURCE, REP_ARGS, SCHEMA, SOURCES,
+from run import (CANCEL_SOURCE, checked_guest_cancel, BUDGET_SOURCE, checked_resource_budget, HOOK_SOURCE, CASES, CONTROLLER_CASES, CORE_MANIFEST, FORK_ARGS, FORK_SOURCE, REP_ARGS, SCHEMA, SOURCES,
                  checked_cases, checked_downstream, checked_fork_reset, checked_rep_trace,
                  checked_returns, checked_snapshot, checked_win32)
 
@@ -83,8 +83,10 @@ def profile(j, name, commit):
     builds = [s["command"] for s in steps if s["command"][:3] == ["cargo", "+stable", "build"]]
     library = unique((a for a in builds if any(a[i:i+2] == ["-p", "rdex"] for i in range(len(a)))),
                      "rdex build")
-    external = unique((a for a in builds if "--manifest-path" in a and
-                       a[a.index("--manifest-path") + 1] == client["manifest"]), "downstream build")
+    clients = [a for a in builds if "--manifest-path" in a and
+               a[a.index("--manifest-path") + 1] == client["manifest"]]
+    external = unique((a for a in clients if "guest_cancel" not in a), "ordinary downstream build")
+    probe_build = unique((a for a in clients if "guest_cancel" in a), "opt-in probe build")
 
     def switches(args):
         result = []
@@ -100,6 +102,10 @@ def profile(j, name, commit):
     require(switches(external) == ([] if name == "minimal" else [("--features", "rdex-defaults")]),
             "wrong downstream build profile")
 
+    probe_feature = "probe-oracle" if name == "minimal" else "probe-oracle,rdex-defaults"
+    require(switches(probe_build) == [("--features", probe_feature)] and
+            [v for k, v in zip(probe_build, probe_build[1:]) if k == "--example"] == ["guest_cancel"],
+            "wrong optional probe target or build profile")
     launches = []
     for s in steps:
         a = s["command"]
@@ -168,6 +174,35 @@ def profile(j, name, commit):
     require(json.dumps(result, sort_keys=True) == json.dumps(budget["witness"], sort_keys=True),
             "resource-budget summary differs from launched example")
     fixtures["resource_budget_pe"] = result["fixture_sha256"]
+    probe = j["guest_cancel"]
+    require("oracle" not in features and probe["features"] == sorted([*features, "oracle"])
+            and PureWindowsPath(probe["source"]) == root / CANCEL_SOURCE
+            and probe["dependency"] == client["dependency"] and probe["package_id"] == client["package_id"],
+            "wrong cancellation source, dependency or opt-in feature set")
+    opt_lib = PureWindowsPath(probe["library"])
+    opt_exe = PureWindowsPath(probe["executable"])
+    require(opt_lib.is_absolute() and opt_lib.suffix == ".rlib" and opt_lib != PureWindowsPath(client["rdex"])
+            and opt_exe.is_absolute() and opt_exe.name == "guest_cancel.exe",
+            "wrong oracle library or executable")
+    build_step = unique((s for s in steps if s["command"] == probe_build), "probe build event")
+    artifacts = build_step["probe_artifacts"]
+    require(len(artifacts) == 2, "expected two probe Cargo artifact rows")
+    lib, demo = artifacts
+    require(lib["reason"] == demo["reason"] == "compiler-artifact"
+            and lib["package_id"] == probe["dependency"] and lib["target"]["name"] == "rdex"
+            and lib["target"]["kind"] == ["lib"] and sorted(lib["features"]) == probe["features"]
+            and [PureWindowsPath(p) for p in lib["filenames"] if p.endswith(".rlib")] == [opt_lib]
+            and demo["package_id"] == probe["package_id"] and demo["target"]["name"] == "guest_cancel"
+            and demo["target"]["kind"] == ["example"] and demo["profile"]["test"] is False
+            and PureWindowsPath(demo["target"]["src_path"]) == root / CANCEL_SOURCE
+            and PureWindowsPath(demo["executable"]) == opt_exe,
+            "wrong Cargo artifacts for optional probe")
+    pin(probe["library"])
+    cancel = checked_guest_cancel(output([probe["executable"]]))
+    require(json.dumps(cancel, sort_keys=True) == json.dumps(probe["witness"], sort_keys=True),
+            "cancellation summary differs from launched example")
+    for width, outcome in cancel.items():
+        fixtures["guest_cancel_pe" + width] = outcome["fixture_sha256"]
     typed = j["controller_causes"]
     out = output([typed["executable"], "--test-threads=1", "--color", "never"])
     require(checked_cases(out, CONTROLLER_CASES) == typed["passed"], "inconsistent controller cases")
@@ -181,7 +216,7 @@ def profile(j, name, commit):
     return {"features": features, "tests": {k: len(v) for k, v in j["passed"].items()},
             "controller_tests": len(typed["passed"]), "core_rep_trace": core["witness"],
             "core_fork_reset": fork["witness"], "core_memory_hooks": hook_counts,
-            "resource_budget": result}, (rustc, sources, fixtures)
+            "resource_budget": result, "guest_cancel": cancel, "guest_cancel_features": probe["features"]}, (rustc, sources, fixtures)
 
 
 def verify(commit, minimal, default):
