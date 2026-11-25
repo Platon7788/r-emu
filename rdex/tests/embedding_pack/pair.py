@@ -6,7 +6,7 @@ from pathlib import Path, PureWindowsPath
 import re
 
 from hook_rows import checked_memory_hooks
-from run import SIMD_ARGS, SIMD_SOURCE, checked_masked_simd
+from run import CHECKED_TEST_ARGS, CHECKED_TESTS
 from run import CAPTURE_INPUTS, CAPTURE_SOURCE, checked_capture_calls
 from run import (CANCEL_SOURCE, checked_guest_cancel, BUDGET_SOURCE, checked_resource_budget, HOOK_SOURCE, CASES, CONTROLLER_CASES, CORE_MANIFEST, FORK_ARGS, FORK_SOURCE, REP_ARGS, SCHEMA, SOURCES,
                  checked_cases, checked_downstream, checked_fork_reset, checked_rep_trace,
@@ -179,10 +179,10 @@ def profile(j, name, commit):
             and PureWindowsPath(demo["target"]["src_path"]) == root / CAPTURE_SOURCE
             and PureWindowsPath(demo["executable"]) == exe, "wrong dump example Cargo artifacts")
     require(set(cap["inputs"]) == set(CAPTURE_INPUTS), "missing required capture inputs")
-    for name, (_, expected) in CAPTURE_INPUTS.items():
-        path = cap["inputs"][name]
-        require(PureWindowsPath(path) == folder / name and pin(path) == expected, "substituted dump bytes or path")
-        fixtures[name] = expected
+    for filename, (_, expected) in CAPTURE_INPUTS.items():
+        path = cap["inputs"][filename]
+        require(PureWindowsPath(path) == folder / filename and pin(path) == expected, "substituted dump bytes or path")
+        fixtures[filename] = expected
     commands = [[cap["executable"], flag, cap["directory"]] for flag in ("--emit", "--check")]
     require([s["command"][3:] for s in steps[steps.index(build_step)+1:]
              if s["command"][1:4] == ["host-lock", "--", cap["executable"]]] == commands,
@@ -234,24 +234,30 @@ def profile(j, name, commit):
             "cancellation summary differs from launched example")
     for width, outcome in cancel.items():
         fixtures["guest_cancel_pe" + width] = outcome["fixture_sha256"]
-    simd = j["masked_simd"]
-    binary = PureWindowsPath(simd["executable"])
-    row = build_step["simd_artifact"]
-    require([v for k, v in zip(external, external[1:]) if k == "--test"].count("masked_simd") == 1
-            and row["reason"] == "compiler-artifact" and row["profile"]["test"] is True
-            and row["package_id"] == client["package_id"] and row["target"]["kind"] == ["test"]
-            and row["target"]["name"] == "masked_simd"
-            and PureWindowsPath(row["target"]["src_path"]) == root / SIMD_SOURCE
-            and PureWindowsPath(row["executable"]) == binary and binary.is_absolute()
-            and re.fullmatch(r"masked_simd-[0-9a-f]+\.exe", binary.name)
-            and PureWindowsPath(external[external.index("--target-dir") + 1]) in binary.parents
-            and simd["library"] == client["rdex"], "wrong checked SIMD build or target")
-    invocation = [simd["executable"], *SIMD_ARGS]
-    require([s["command"][3:] for s in steps[steps.index(build_step)+1:]
-             if s["command"][1:4] == ["host-lock", "--", simd["executable"]]] == [invocation],
-            "expected one unfiltered checked SIMD execution after its build")
-    simd_rows = checked_masked_simd(output(invocation))
-    require(simd_rows == simd["witness"], "checked SIMD summary disagrees with process")
+    checked = {}
+    for key, target, field, source, check in CHECKED_TESTS:
+        receipt = j[key]
+        binary = PureWindowsPath(receipt["executable"])
+        row = build_step[field]
+        require([v for k, v in zip(external, external[1:]) if k == "--test"].count(target) == 1
+                and row["reason"] == "compiler-artifact" and row["profile"]["test"] is True
+                and row["package_id"] == client["package_id"] and row["target"]["kind"] == ["test"]
+                and row["features"] == ([] if name == "minimal" else ["rdex-defaults"])
+                and row["target"]["name"] == target and PureWindowsPath(row["target"]["src_path"]) == root / source
+                and PureWindowsPath(row["executable"]) == binary and binary.is_absolute()
+                and re.fullmatch(re.escape(target) + r"-[0-9a-f]+\.exe", binary.name)
+                and PureWindowsPath(external[external.index("--target-dir") + 1]) in binary.parents
+                and receipt["library"] == client["rdex"], f"wrong ordinary build or target: {target}")
+        # Count all launches (even a filtered duplicate before the build).
+        invocation = [receipt["executable"], *CHECKED_TEST_ARGS]
+        idx, step = unique(((i, s) for i, s in enumerate(steps)
+                            if s["command"][1:4] == ["host-lock", "--", receipt["executable"]]),
+                           f"ordinary execution of {target}")
+        require(idx > steps.index(build_step) and step["command"][3:] == invocation,
+                f"expected an unfiltered {target} execution after its build")
+        checked[key] = check(step["stdout"])
+        require(checked[key] == receipt["witness"], f"{target} summary disagrees with process")
+    fixtures["selected_snapshot"] = checked["selected_snapshot_calls"]["fixture_sha256"]
     typed = j["controller_causes"]
     out = output([typed["executable"], "--test-threads=1", "--color", "never"])
     require(checked_cases(out, CONTROLLER_CASES) == typed["passed"], "inconsistent controller cases")
@@ -263,7 +269,7 @@ def profile(j, name, commit):
         require(out == j[key]["stdout"], f"inconsistent {key} output")
         check(out)
     return {"features": features, "tests": {k: len(v) for k, v in j["passed"].items()},
-            "masked_simd": simd_rows, "controller_tests": len(typed["passed"]), "core_rep_trace": core["witness"],
+            **checked, "controller_tests": len(typed["passed"]), "core_rep_trace": core["witness"],
             "core_fork_reset": fork["witness"], "core_memory_hooks": hook_counts,
             "capture_calls": dump_rows, "resource_budget": result, "guest_cancel": cancel, "guest_cancel_features": probe["features"]}, (rustc, sources, fixtures)
 

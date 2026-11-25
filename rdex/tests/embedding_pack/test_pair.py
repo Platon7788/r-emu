@@ -189,6 +189,50 @@ def exercise(minimal, default):
     reject("stale variadic output", lambda j: simd_run(j).update(stdout=simd_run(j)["stdout"].replace("stale=false", "stale=true")))
     reject("outer shim claims success", lambda j: simd_run(j).update(stdout=simd_run(j)["stdout"].replace("recovery=73", "recovery=0")))
     reject("altered SIMD summary", lambda j: j["masked_simd"]["witness"].pop())
+    def snapshot_build(j):
+        return next(s for s in j["steps"] if "snapshot_call_artifact" in s)
+
+    def snapshot_run(j):
+        return next(s for s in j["steps"] if s["command"][1:4] ==
+                    ["host-lock", "--", j["selected_snapshot_calls"]["executable"]])
+
+    def wrong_observation(j, old, new):
+        # Even a consistent edit to both summary and stdout is not a successful run.
+        step = snapshot_run(j)
+        assert old in step["stdout"]
+        step["stdout"] = step["stdout"].replace(old, new)
+        receipt = j["selected_snapshot_calls"]
+        receipt["witness"]["calls"] = [line.replace(old, new) for line in receipt["witness"]["calls"]]
+
+    reject("pre-selected-call schema", lambda j: j.update(schema=15))
+    reject("absent selected-call summary", lambda j: j.pop("selected_snapshot_calls"))
+    reject("omitted selected-call build target", lambda j: snapshot_build(j)["command"].remove("snapshot_call"))
+    reject("absent selected-call artifact", lambda j: snapshot_build(j).pop("snapshot_call_artifact"))
+    reject("wrong selected-call source", lambda j: snapshot_build(j)["snapshot_call_artifact"]["target"].update(src_path="snapshot_call.rs"))
+    reject("wrong selected-call feature", lambda j: snapshot_build(j)["snapshot_call_artifact"].update(features=["probe-oracle"]))
+    reject("different selected-call library", lambda j: j["selected_snapshot_calls"].update(library=j["guest_cancel"]["library"]))
+    reject("missing selected-call source pin", lambda j: j["sha256"].pop(next(k for k in j["sha256"] if k.endswith("snapshot_call.rs"))))
+    reject("omitted selected-call run", lambda j: j["steps"].remove(snapshot_run(j)))
+    reject("selected-call was filtered", lambda j: snapshot_run(j)["command"].append("one_case"))
+    reject("duplicate selected-call run", lambda j: j["steps"].insert(3, copy.deepcopy(snapshot_run(j))))
+    reject("selected-call run before build", lambda j: j["steps"].insert(3, j["steps"].pop(j["steps"].index(snapshot_run(j)))))
+    reject("wrong selected-call summary", lambda j: j["selected_snapshot_calls"]["witness"]["calls"].pop())
+    reject("missing selected-call case", lambda j: snapshot_run(j).update(stdout=snapshot_run(j)["stdout"].replace(
+        "test fresh_calls_keep_thread_world_and_origin_policy_together ... ok", "test unrelated ... ok")))
+    reject("wrong snapshot fixture size", lambda j: snapshot_run(j).update(stdout=snapshot_run(j)["stdout"].replace(
+        "selected-fixture bytes=20480", "selected-fixture bytes=4096")))
+    reject("altered snapshot fixture", lambda j: snapshot_run(j).update(stdout=snapshot_run(j)["stdout"].replace(
+        "nonzero=[[0, 100]", "nonzero=[[0, 101]")))
+    reject("altered snapshot fixture summary", lambda j: j["selected_snapshot_calls"]["witness"].update(fixture_sha256="0"*64))
+    for label, old, new in (
+        ("first thread returned the second result", "return=20", "return=42"),
+        ("incorrect 64-bit TEB", "teb=0x100030000", "teb=0x31000"),
+        ("restored read attributed to current", "origins=image_static", "origins=current"),
+        ("wrong captured-only address", "unmapped_read=0x410040", "unmapped_read=0x410044"),
+        ("wrong captured-only access width", "size=4", "size=1"),
+        ("missing wrong-world refusal", "wrong_width=32", "return=20"),
+    ):
+        reject(label, lambda j: wrong_observation(j, old, new))
     print(f"1 real pair accepted; {checks} invalid pairs rejected")
 
 

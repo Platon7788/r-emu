@@ -47,6 +47,16 @@ fn fresh_calls_keep_thread_world_and_origin_policy_together() {
     b[0x4048..0x404c].copy_from_slice(&35u32.to_le_bytes());
     f.write_all(&b).unwrap();
     drop(f);
+    // Expose the exact authored backing without a hash dependency in the public client.
+    // The pack reconstructs the zero-filled file from these (offset, nonzero byte) pairs.
+    let file = fs::read(&path).unwrap();
+    let nonzero: Vec<_> = file
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b != 0)
+        .map(|(offset, &byte)| [offset, usize::from(byte)])
+        .collect();
+    println!("selected-fixture bytes={} nonzero={nonzero:?}", file.len());
     let rx = Permission::READ | Permission::EXEC;
     let mem = PieceMemory::map(
         vec![
@@ -94,7 +104,8 @@ fn fresh_calls_keep_thread_world_and_origin_policy_together() {
         (35, Bits64, OriginSet::CURRENT, W, Some(42)),
     ] {
         let src = s.call_source(id, w, orig).unwrap();
-        assert_eq!(src.teb_proof().unwrap().unwrap().thread_id, id);
+        let teb = src.teb_proof().unwrap().unwrap();
+        assert_eq!(teb.thread_id, id);
         assert!(src.get_thread_context().unwrap().is_none());
         assert_eq!(src.get_module_base_address("SAME.DLL"), Some(base));
         assert_eq!(src.list_modules().len(), if w == Bits32 { 3 } else { 1 });
@@ -135,13 +146,52 @@ fn fresh_calls_keep_thread_world_and_origin_policy_together() {
             exec.execute_function(base, vec![])
                 .map(|()| exec.get_return_value())
         };
+        let bits = match teb.width {
+            Bits32 => 32,
+            Bits64 => 64,
+        };
+        let origins = if orig == OriginSet::CURRENT {
+            "current"
+        } else {
+            "image_static"
+        };
+        let prefix = format!(
+            "selected-call tid={} bits={bits} origins={origins} teb={:#x}",
+            teb.thread_id, teb.address
+        );
         match want {
-            Some(value) => assert_eq!(actual.unwrap(), value),
-            None => assert!(
-                actual.is_err(),
-                "captured-only call used restored arithmetic data"
-            ),
+            Some(want) => {
+                let value = actual.unwrap();
+                assert_eq!(value, want);
+                println!("{prefix} return={value}");
+            }
+            None => {
+                let error = actual.unwrap_err();
+                let Some(rdex::EmulatorError::UnmappedMemory {
+                    address,
+                    size,
+                    kind: rdex::AccessKind::Read,
+                }) = error.downcast_ref()
+                else {
+                    panic!("expected a typed unmapped read, got {error:#}");
+                };
+                assert_eq!((*address, *size), (X + 0x40, 4));
+                println!("{prefix} unmapped_read={address:#x} size={size}");
+            }
         }
     }
-    assert!(s.call_source(13, Bits64, OriginSet::CURRENT).is_err());
+    let refusal = s.call_source(13, Bits64, OriginSet::CURRENT).unwrap_err();
+    let rdex::process_snapshot::ThreadViewRefusal::WrongWidth {
+        thread_id,
+        address,
+        requested: Bits64,
+        found: Bits32,
+    } = refusal
+    else {
+        panic!("unexpected thread selection refusal: {refusal:?}")
+    };
+    assert_eq!((thread_id, address), (13, T));
+    println!(
+        "selected-call tid={thread_id} bits=64 origins=current teb={address:#x} wrong_width=32"
+    );
 }

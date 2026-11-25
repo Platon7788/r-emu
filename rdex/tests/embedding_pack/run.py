@@ -33,9 +33,10 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
-SCHEMA = 15
+SCHEMA = 16
 SIMD_SOURCE = "examples/rdex-downstream/tests/masked_simd.rs"
-SIMD_ARGS = ["--test-threads=1", "--color", "never", "--show-output"]
+SNAPSHOT_CALL_SOURCE = "examples/rdex-downstream/tests/snapshot_call.rs"
+CHECKED_TEST_ARGS = ["--test-threads=1", "--color", "never", "--show-output"]
 SIMD_CASES = (
     "ordinary_calls_preserve_the_existing_unchecked_policy",
     "checked_refusal_keeps_the_exact_boundary_and_other_errors_keep_their_type",
@@ -68,6 +69,7 @@ FORK_ARGS = [FORK_CASE, *CORE_FLAGS]
 HOOK_SOURCE = "examples/remu64-downstream/examples/memory_hooks.rs"
 SOURCES = (
     SIMD_SOURCE,
+    SNAPSHOT_CALL_SOURCE,
     CAPTURE_SOURCE,
     "rdex/tests/synth_dump/mod.rs",
     CANCEL_SOURCE,
@@ -193,6 +195,47 @@ def checked_masked_simd(stdout):
     if rows != sorted(expected):
         raise ValueError("incorrect or missing masked SIMD execution evidence")
     return rows
+
+
+def checked_snapshot_calls(stdout):
+    checked_cases(stdout, ["fresh_calls_keep_thread_world_and_origin_policy_together"])
+    rows = [line for line in stdout.splitlines() if line.startswith("selected-call ")]
+    expected = [
+        "selected-call tid=13 bits=32 origins=image_static teb=0x30000 return=20",
+        "selected-call tid=35 bits=32 origins=image_static teb=0x31000 return=42",
+        "selected-call tid=35 bits=32 origins=current teb=0x31000 unmapped_read=0x410040 size=4",
+        "selected-call tid=35 bits=64 origins=current teb=0x100030000 return=42",
+        "selected-call tid=13 bits=64 origins=current teb=0x30000 wrong_width=32",
+    ]
+    if rows != expected:
+        raise ValueError("missing or incorrect selected-thread snapshot call evidence")
+    # The test reads back its small authored backing before constructing any snapshot.
+    fixture = [line for line in stdout.splitlines() if line.startswith("selected-fixture ")]
+    prefix = "selected-fixture bytes=20480 nonzero="
+    if len(fixture) != 1 or not fixture[0].startswith(prefix):
+        raise ValueError("missing selected snapshot fixture or wrong size")
+    data = bytearray(20480)
+    entries = json.loads(fixture[0][len(prefix):])
+    previous = -1
+    if not isinstance(entries, list):
+        raise ValueError("invalid sparse snapshot fixture")
+    for entry in entries:
+        if (not isinstance(entry, list) or len(entry) != 2 or not all(type(n) is int for n in entry)
+                or not previous < entry[0] < len(data) or not 0 < entry[1] <= 255):
+            raise ValueError("invalid sparse snapshot fixture entry")
+        previous, byte = entry
+        data[previous] = byte
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != "81135d1c21d046b199dfc38fe476a0af2e3af15a90eb0286414c49e132714b82":
+        raise ValueError("unexpected selected snapshot fixture bytes")
+    return {"fixture_sha256": digest, "calls": rows}
+
+
+# These tests must be built with the ordinary client, not the optional probe.
+CHECKED_TESTS = (
+    ("masked_simd", "masked_simd", "simd_artifact", SIMD_SOURCE, checked_masked_simd),
+    ("selected_snapshot_calls", "snapshot_call", "snapshot_call_artifact", SNAPSHOT_CALL_SOURCE, checked_snapshot_calls),
+)
 
 
 def checked_rep_trace(stderr):
@@ -366,10 +409,16 @@ def execute(profile, report):
     opts = ["--features", "rdex-defaults"] if profile == "default" else []
     external = cargo("--bin", CONSUMER, "--example", "snapshot_origins", "--example", "win32_calls",
                      "--example", "resource_budget", "--example", "capture_calls", "--test", "controller_causes",
-                     "--test", "masked_simd", "--manifest-path", manifest, "--target-dir", target_dir, *opts)
+                     *(arg for _, target, *_ in CHECKED_TESTS for arg in ("--test", target)),
+                     "--manifest-path", manifest, "--target-dir", target_dir, *opts)
     captured = artifact(external, "capture_calls", "example")
-    simd = artifact(external, "masked_simd", "test")
-    report["steps"][-1]["simd_artifact"] = simd
+    build_step = report["steps"][-1]
+    for _, target, field, source, _ in CHECKED_TESTS:
+        row = artifact(external, target, "test")
+        if (row["package_id"] != consumer_id or row["profile"]["test"] is not True
+                or Path(row["target"]["src_path"]).resolve() != root / source):
+            raise ValueError(f"unexpected ordinary downstream test artifact: {target}")
+        build_step[field] = row
     linked = artifact(external, "rdex", "lib")
     report["steps"][-1]["capture_artifacts"] = [linked, captured]
     if linked["package_id"] != lib["package_id"] or sorted(linked["features"]) != features:
@@ -435,13 +484,10 @@ def execute(profile, report):
     report["resource_budget"] = dict(source=str(pin(root / BUDGET_SOURCE)), executable=str(budget_program),
                                      package_id=consumer_id, library=str(pin(rlibs[0])),
                                      witness=checked_resource_budget(proc.stdout))
-    if (simd["package_id"] != consumer_id or simd["profile"]["test"] is not True
-            or Path(simd["target"]["src_path"]).resolve() != root / SIMD_SOURCE):
-        raise ValueError("unexpected masked SIMD test artifact")
-    simd_program = pin(simd["executable"])
-    proc = command([runner, "host-lock", "--", simd_program, *SIMD_ARGS])
-    report["masked_simd"] = dict(executable=str(simd_program), library=str(pin(rlibs[0])),
-                                 witness=checked_masked_simd(proc.stdout))
+    for key, _, field, _, check in CHECKED_TESTS:
+        program_path = pin(build_step[field]["executable"])
+        proc = command([runner, "host-lock", "--", program_path, *CHECKED_TEST_ARGS])
+        report[key] = dict(executable=str(program_path), library=str(pin(rlibs[0])), witness=check(proc.stdout))
     causes = artifact(external, "controller_causes", "test")
     if causes["package_id"] != consumer_id or not causes["profile"]["test"]:
         raise ValueError("expected the independent consumer's controller tests")

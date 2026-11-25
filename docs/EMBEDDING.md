@@ -179,6 +179,10 @@ if ($LASTEXITCODE) { throw "receipts not accepted together" }
 
 Keep both original receipts and the pair report. They identify sources, fixture
 bytes, Cargo features and executed processes. The checker is not a signature.
+Schema 16 requires the ordinary client in each profile to run the selected-thread
+snapshot call test. Its receipt pins the generated fixture bytes and records both Win32 thread results, the Win64
+result, the exact captured-only read refusal and the wrong-world refusal.
+Older reports cannot establish this path and must be regenerated, not relabelled.
 The public API comparison uses the repository's semver baseline; an additive
 method needs no baseline move. Production readiness separately requires a
 passing `cargo xtask gate` and current performance evidence on the candidate.
