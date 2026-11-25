@@ -322,7 +322,7 @@ pub fn setup_win32_call(
     // about to be carved out, exactly as the Win64 path does.
     let return_slot = match return_kind {
         ReturnKind::ViaHiddenPointer { size } => {
-            let address = vm_context.push_bytes_to_stack(&vec![0u8; size])?;
+            let address = vm_context.push_zeroed_stack(size)?;
             Some(narrow(address)?)
         }
         ReturnKind::InRegister | ReturnKind::InRegisterPair | ReturnKind::OnFpuStack => None,
@@ -396,7 +396,7 @@ pub fn setup_win32_call(
     }
 
     let argument_bytes = stack_image.len() as u64;
-    let entry_esp = vm_context.reserve_call_frame32(SLOT + argument_bytes);
+    let entry_esp = vm_context.try_reserve_call_frame(SLOT + argument_bytes, true)?;
 
     vm_context.write_u32_at(entry_esp, return_address)?;
     vm_context

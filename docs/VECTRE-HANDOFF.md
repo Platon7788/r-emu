@@ -366,6 +366,13 @@ Resetting the first child's memory restores the backing value 1 and output
 sentinel 0x55aa, not the fork point or its CPU state. The sibling and parent
 retain their values. Both execution orders must appear in `core_fork_reset`.
 
+Guest stack data for by-reference arguments and hidden aggregate returns is
+written with its zero padding as one COW memory operation on both guest widths.
+An unwritable tail leaves the prefix and stack pointer unchanged. Hidden return
+storage is cleared in place; no equally sized temporary host buffer is required.
+Size alignment and stack-pointer subtraction are checked before this write.
+This is an atomic blob write, not a transaction for the entire call frame.
+
 Schema 14 requires the ordinary rdex-only `masked_simd` test program in both
 profiles. It checks the actual refusal IP, MXCSR and retired count on both guest
 widths, with and without Windows services. The unchecked control still returns

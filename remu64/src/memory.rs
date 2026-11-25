@@ -1749,6 +1749,79 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
             })
     }
 
+    /// Store a prefix followed by `zeros` zero bytes, without constructing
+    /// an intermediate buffer. This is one permission-checked guest write:
+    /// a fault in the tail does not publish the prefix.
+    pub fn write_zero_padded(&mut self, addr: u64, prefix: &[u8], zeros: usize) -> Result<()> {
+        if zeros == 0 {
+            return self.write(addr, prefix);
+        }
+        let len = prefix
+            .len()
+            .checked_add(zeros)
+            .ok_or_else(|| EmulatorError::InvalidArgument("padded write length overflow".into()))?;
+        self.write_guest_with(addr, len, |offset, dst| {
+            let copied = prefix.len().saturating_sub(offset).min(dst.len());
+            if copied != 0 {
+                dst[..copied].copy_from_slice(&prefix[offset..offset + copied]);
+            }
+            dst[copied..].fill(0);
+        })
+    }
+
+    fn write_guest_with(
+        &mut self,
+        addr: u64,
+        len: usize,
+        fill: impl Fn(usize, &mut [u8]),
+    ) -> Result<()> {
+        let access_end = region_end(addr, len, "write")?;
+        if self.member.is_some() {
+            return self.limited_write(addr, access_end, len, false, fill);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+
+        // A store that fits in one region needs only one lookup. Even a
+        // same-page store can otherwise cross a permission seam or a hole.
+        let mut probe = {
+            let region = self.writable_region(addr, access_end)?;
+            let offset = region.offset(addr);
+            if len <= region.data.len() - offset {
+                fill(0, &mut region.data[offset..offset + len]);
+                return Ok(());
+            }
+            region.end()
+        };
+
+        // Materialize and validate every destination region, including
+        // fragments of the same page, before committing any guest byte.
+        while probe < access_end {
+            probe = self.writable_region(probe, access_end)?.end();
+        }
+
+        let mut current_addr = addr;
+        while current_addr < access_end {
+            // The preflight used the same mutable region lookup. Serialization
+            // through &mut self and a non-overlapping overlay mean nothing can
+            // invalidate it during this commit.
+            let region = self.find_region_mut(current_addr).ok_or_else(|| {
+                EmulatorError::InternalError(format!(
+                    "prepared overlay write at {current_addr:#x} lost its region"
+                ))
+            })?;
+            let offset = region.offset(current_addr);
+            let size = (region.data.len() - offset).min((access_end - current_addr) as usize);
+            fill(
+                (current_addr - addr) as usize,
+                &mut region.data[offset..offset + size],
+            );
+            current_addr += size as u64;
+        }
+        Ok(())
+    }
+
     fn writable_region(&mut self, addr: u64, access_end: u64) -> Result<MemoryRegionMut<'_>> {
         let region = self.prepare_write_region(addr, access_end)?;
         if !region.permissions.contains(Permission::WRITE) {
@@ -2110,56 +2183,17 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     /// coarser than the general contract on
     /// [`MemoryTrait::write`] suggests.
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
-        let access_end = region_end(addr, data.len(), "write")?;
-        if self.member.is_some() {
-            return self.limited_write(addr, access_end, data, false);
-        }
-        if data.is_empty() {
-            return Ok(());
-        }
-
-        // A store that fits in one region needs only one lookup. Even a
-        // same-page store can otherwise cross a permission seam or a hole.
-        let mut probe = {
-            let region = self.writable_region(addr, access_end)?;
-            let offset = region.offset(addr);
-            if data.len() <= region.data.len() - offset {
-                region.data[offset..offset + data.len()].copy_from_slice(data);
-                return Ok(());
-            }
-            region.end()
-        };
-
-        // Materialize and validate every destination region, including
-        // fragments of the same page, before committing any guest byte.
-        while probe < access_end {
-            probe = self.writable_region(probe, access_end)?.end();
-        }
-
-        let mut current_addr = addr;
-        let mut remaining = data;
-        while !remaining.is_empty() {
-            // The preflight used the same mutable region lookup. Serialization
-            // through &mut self and a non-overlapping overlay mean nothing can
-            // invalidate it during this commit.
-            let region = self.find_region_mut(current_addr).ok_or_else(|| {
-                EmulatorError::InternalError(format!(
-                    "prepared overlay write at {current_addr:#x} lost its region"
-                ))
-            })?;
-            let offset = region.offset(current_addr);
-            let size = (region.data.len() - offset).min(remaining.len());
-            region.data[offset..offset + size].copy_from_slice(&remaining[..size]);
-            remaining = &remaining[size..];
-            current_addr += size as u64;
-        }
-        Ok(())
+        self.write_guest_with(addr, data.len(), |offset, dst| {
+            dst.copy_from_slice(&data[offset..offset + dst.len()])
+        })
     }
 
     fn write_code(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let access_end = region_end(addr, data.len(), "write_code")?;
         if self.member.is_some() {
-            return self.limited_write(addr, access_end, data, true);
+            return self.limited_write(addr, access_end, data.len(), true, |offset, dst| {
+                dst.copy_from_slice(&data[offset..offset + dst.len()])
+            });
         }
         let mut current_addr = addr;
         let mut remaining = data;

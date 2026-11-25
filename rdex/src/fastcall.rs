@@ -443,7 +443,7 @@ impl CallingConvention {
         let return_slot = match return_kind {
             ReturnKind::InRegister => None,
             ReturnKind::ViaHiddenPointer { size } => {
-                let addr = vm_context.push_bytes_to_stack(&vec![0u8; size])?;
+                let addr = vm_context.push_zeroed_stack(size)?;
                 slots.push(ArgumentSlot::Int(addr));
                 Some(addr)
             }
@@ -490,7 +490,7 @@ impl CallingConvention {
         // shadow space; the first four are register-only and own no stack slot.
         let stack_arg_count = slots.len().saturating_sub(Self::INTEGER_REGISTERS.len()) as u64;
         let frame_size = Self::FIRST_STACK_ARG_OFFSET + 8 * stack_arg_count;
-        let entry_rsp = vm_context.reserve_call_frame(frame_size);
+        let entry_rsp = vm_context.try_reserve_call_frame(frame_size, false)?;
 
         vm_context.write_u64_at(entry_rsp, return_address)?;
         // The shadow space is left uninitialised on purpose: a real `call`

@@ -70,6 +70,19 @@ pub struct VMContext {
     pub layout: AddressSpaceLayout,
 }
 
+// Pure address calculation: do not materialize any host or guest storage until
+// both rounding and subtraction succeeded.
+fn stack_blob_range(top: u64, size: usize) -> Result<(u64, usize)> {
+    let aligned = size
+        .checked_add(15)
+        .ok_or_else(|| anyhow::anyhow!("stack blob size overflow"))?
+        & !15;
+    let start = top
+        .checked_sub(u64::try_from(aligned)?)
+        .ok_or_else(|| anyhow::anyhow!("stack blob does not fit below the stack pointer"))?;
+    Ok((start, aligned))
+}
+
 impl VMContext {
     /// Build an engine for `process`, in the mode and with the segment base its
     /// architecture calls for.
@@ -242,27 +255,39 @@ impl VMContext {
     /// [`reserve_call_frame`](Self::reserve_call_frame) and
     /// [`write_u64_at`](Self::write_u64_at)).
     pub fn push_bytes_to_stack(&mut self, data: &[u8]) -> Result<u64> {
-        let current_rsp = self.engine.reg_read(Register::RSP);
+        self.push_stack_blob(data, data.len())
+    }
 
-        // Calculate aligned size (round up to next 16-byte boundary)
-        let aligned_size = (data.len() + 15) & !15;
-        let new_rsp = current_rsp - aligned_size as u64;
+    pub(crate) fn push_zeroed_stack(&mut self, size: usize) -> Result<u64> {
+        self.push_stack_blob(&[], size)
+    }
 
-        // Write data to the new stack location
-        self.engine.memory.write(new_rsp, data)?;
+    fn push_stack_blob(&mut self, prefix: &[u8], size: usize) -> Result<u64> {
+        let (rsp, aligned) = stack_blob_range(self.engine.reg_read(Register::RSP), size)?;
+        self.engine
+            .memory
+            .write_zero_padded(rsp, prefix, aligned - prefix.len())?;
+        self.engine.reg_write(Register::RSP, rsp);
+        Ok(rsp)
+    }
 
-        // Zero out any padding for security
-        if aligned_size > data.len() {
-            let padding_start = new_rsp + data.len() as u64;
-            let padding_size = aligned_size - data.len();
-            let zero_padding = vec![0u8; padding_size];
-            self.engine.memory.write(padding_start, &zero_padding)?;
+    /// Check the address arithmetic used by the legacy infallible frame
+    /// helpers before marshalling a fallible public call.
+    pub(crate) fn try_reserve_call_frame(&mut self, size: u64, abi32: bool) -> Result<u64> {
+        let residue = if abi32 { 12 } else { 8 };
+        if self
+            .engine
+            .reg_read(Register::RSP)
+            .checked_sub(size)
+            .is_none_or(|raw| raw < residue)
+        {
+            bail!("aligned call frame does not fit below the stack pointer");
         }
-
-        // Update RSP (the data area stays 16-byte aligned)
-        self.engine.reg_write(Register::RSP, new_rsp);
-
-        Ok(new_rsp)
+        Ok(if abi32 {
+            self.reserve_call_frame32(size)
+        } else {
+            self.reserve_call_frame(size)
+        })
     }
 
     /// Push a 64-bit value, moving RSP down by exactly 8 bytes — what the
@@ -347,6 +372,15 @@ impl VMContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stack_blob_geometry_checks_rounding_and_subtraction_without_allocating() {
+        assert_eq!(stack_blob_range(16, 0).unwrap(), (16, 0));
+        assert_eq!(stack_blob_range(16, 15).unwrap(), (0, 16));
+        assert_eq!(stack_blob_range(32, 17).unwrap(), (0, 32));
+        assert!(stack_blob_range(31, 17).is_err());
+        assert!(stack_blob_range(u64::MAX, usize::MAX).is_err());
+    }
+
     use crate::fastcall::{ArgumentType, CallingConvention, ReturnKind};
     use remu64::memory::OwnedMemory;
 

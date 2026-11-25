@@ -219,10 +219,11 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         &mut self,
         at: u64,
         end: u64,
-        data: &[u8],
+        len: usize,
         code: bool,
+        fill: impl Fn(usize, &mut [u8]),
     ) -> Result<()> {
-        if data.is_empty() {
+        if len == 0 {
             return Ok(());
         }
         // The in-region case cannot suffer a later-page refusal. Do not hold
@@ -234,12 +235,15 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
             if !code && !r.permissions.contains(Permission::WRITE) {
                 return Err(EmulatorError::PermissionDenied {
                     address: at,
-                    size: data.len(),
+                    size: len,
                     kind: AccessKind::Write,
                 });
             }
             let offset = (at - key) as usize;
-            self.mutable_payload(key)?.data[offset..offset + data.len()].copy_from_slice(data);
+            fill(
+                0,
+                &mut self.mutable_payload(key)?.data[offset..offset + len],
+            );
             return Ok(());
         }
         if self.private_span(at, end, false, !code)? {
@@ -247,8 +251,11 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
             while pos < end {
                 let region = self.unique_view(pos).expect("preflighted private span");
                 let next = region.end().min(end);
-                region.data[(pos - region.address) as usize..(next - region.address) as usize]
-                    .copy_from_slice(&data[(pos - at) as usize..(next - at) as usize]);
+                fill(
+                    (pos - at) as usize,
+                    &mut region.data
+                        [(pos - region.address) as usize..(next - region.address) as usize],
+                );
                 pos = next;
             }
             return Ok(());
@@ -272,8 +279,11 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
                     });
                 }
                 let next = r.end().min(end);
-                cow.mutable_payload(key)?.data[(pos - key) as usize..(next - key) as usize]
-                    .copy_from_slice(&data[(pos - at) as usize..(next - at) as usize]);
+                fill(
+                    (pos - at) as usize,
+                    &mut cow.mutable_payload(key)?.data
+                        [(pos - key) as usize..(next - key) as usize],
+                );
                 pos = next;
             }
             Ok(())
