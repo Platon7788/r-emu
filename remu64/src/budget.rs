@@ -8,15 +8,13 @@
 //! [`EmulatorError`](crate::EmulatorError) described that until
 //! [`EmulatorError::BudgetExhausted`](crate::EmulatorError::BudgetExhausted).
 //!
-//! # Nothing here does anything yet
+//! # What is enforced
 //!
-//! **This module is vocabulary.** The types are declared, documented, exported
-//! and pinned; no code in this workspace sets a budget, charges one, compares
-//! against one, or constructs `BudgetExhausted`. Task H2-E is what makes each
-//! field bite, and each field's doc names what will charge it. Until then an
-//! engine behaves exactly as it did before these types existed, which is a
-//! claim `tests/budget_types_test.rs` checks against the sources rather than
-//! asserting.
+//! Pass [`Budget::instructions`] to
+//! [`Engine::set_instruction_budget`](crate::Engine::set_instruction_budget)
+//! to enforce deterministic retirement across starts, resumes and nested runs.
+//! The other fields describe planned limits; setting them in a `Budget` value
+//! does not enable wall-time, call or host-memory enforcement.
 //!
 //! # "Unlimited" is spelled `None`
 //!
@@ -25,7 +23,7 @@
 //! freely. [`Budget::default()`] is `None` in all four, so a default budget is
 //! no budget — the value that changes nothing. There is deliberately no
 //! sentinel: `Some(u64::MAX)` is a limit that happens to be enormous, `None` is
-//! the absence of one, and the difference will be visible in H2-E, where an
+//! the absence of one. For instruction retirement, an
 //! unset limit skips work that a huge one still does.
 //!
 //! # Where a budget lives
@@ -43,8 +41,7 @@ use std::time::Duration;
 /// unlimited in every field.
 ///
 /// See the [module documentation](self) for what `None` means and why a budget
-/// belongs to an engine rather than to a run. Nothing reads this type yet;
-/// each field says which later task will.
+/// belongs to an engine rather than to a run. Only the instruction field currently has an enforcing engine API.
 ///
 /// # `Copy`, and why that is safe to offer here
 ///
@@ -75,7 +72,7 @@ pub struct Budget {
     /// `None`: unlimited. Deterministic when set: the same guest from the same
     /// state stops at the same instruction on any host.
     ///
-    /// Charged by **H2-E** (the engine's retire path).
+    /// Enforced by [`Engine::set_instruction_budget`](crate::Engine::set_instruction_budget).
     pub instructions: Option<u64>,
     /// How long every run on this engine may take, measured as wall-clock time
     /// on the host.
@@ -192,9 +189,9 @@ impl fmt::Display for BudgetResource {
 /// of each, even when nothing is limiting it, so there is no "unlimited" to
 /// express here. [`BudgetSpent::default()`] is a run that has spent nothing.
 ///
-/// A future `Engine::budget_spent` returns this whether or not a budget is set
-/// (**H2-E**); the counters are not conditional on one, so it is also the
-/// answer to "how much did that run cost me". Nothing produces one yet.
+/// This four-resource report is not produced by the engine yet. Use
+/// [`Engine::instruction_budget`](crate::Engine::instruction_budget) for the
+/// limit and actual retirement count of an explicitly configured epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BudgetSpent {
     /// Instructions retired, against [`Budget::instructions`].

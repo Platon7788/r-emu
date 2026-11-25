@@ -1,12 +1,6 @@
-//! The budget vocabulary, and the claim that it is still only vocabulary.
-//!
-//! Wave 6 task H2-0 added [`Budget`], [`BudgetResource`], [`BudgetSpent`] and
-//! `EmulatorError::BudgetExhausted` **with no behaviour attached**: nothing
-//! counts, nothing compares, nothing refuses. A claim of that shape is the easy
-//! kind to make and the easy kind to stop being true, so the load-bearing test
-//! in this file is the last one — it reads `remu64/src` and `rdex/src` and
-//! fails if anything there mentions the new variant outside the two places that
-//! declare and print it.
+//! The public budget vocabulary and the exact scope of runtime enforcement.
+//! Only the instruction ledger may construct a refusal; loader code preserves
+//! its typed cause instead of manufacturing a different budget error.
 //!
 //! The three sizes the new variant could have widened — `EmulatorError`,
 //! `Result<u64>` and `Result<()>`, all 32 bytes — are pinned as `const _` in
@@ -169,25 +163,10 @@ fn a_budget_refusal_names_the_resource_the_limit_and_what_was_spent() {
     }
 }
 
-/// **Nothing in `remu64/src` or `rdex/src` constructs `BudgetExhausted`.**
-///
-/// This is the whole of H2-0's "no behaviour change" claim, checked against the
-/// sources instead of asserted in a commit message. Task H2-E is what starts
-/// counting; until then the variant exists to be exported, and the only lines
-/// of engine or loader source allowed to mention it are the declaration, the
-/// Display pattern, and the controller/nested-call patterns forwarding an
-/// existing refusal with its typed source. None constructs a runtime refusal.
-///
-/// Doc comments are skipped, because the variant is referred to by name all
-/// over `error.rs` and `budget.rs` prose and that is the point of the prose. A
-/// construction is code, so it survives the filter and adds an unexpected
-/// entry. The forwarding arm is allowed only at its exact path and shape.
-///
-/// The injection that turns this red: add
-/// `let _ = EmulatorError::BudgetExhausted { resource: BudgetResource::Calls,
-/// limit: 0, spent: 0 };` to any function under either tree.
+/// Pin the only runtime constructor and the resource it refuses. Comments
+/// do not count. Forwarding patterns are allowed only at their audited sites.
 #[test]
-fn no_engine_or_loader_source_constructs_a_budget_refusal_yet() {
+fn only_the_instruction_ledger_constructs_a_runtime_budget_refusal() {
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("remu64/ has a workspace root above it")
@@ -219,6 +198,12 @@ fn no_engine_or_loader_source_constructs_a_budget_refusal_yet() {
                     continue;
                 }
                 if trimmed.contains("BudgetExhausted") {
+                    if relative == "remu64/src/engine/instruction_budget.rs" {
+                        assert_eq!(
+                            text.lines().nth(n + 1).map(str::trim),
+                            Some("resource: BudgetResource::Instructions,")
+                        );
+                    }
                     found.push(format!("{relative}:{}: {trimmed}", n + 1));
                 }
             }
@@ -237,6 +222,10 @@ fn no_engine_or_loader_source_constructs_a_budget_refusal_yet() {
     assert_eq!(
         shapes,
         vec![
+            (
+                "remu64/src/engine/instruction_budget.rs",
+                "return Err(EmulatorError::BudgetExhausted {"
+            ),
             ("remu64/src/error.rs", "BudgetExhausted {"),
             ("remu64/src/error.rs", "EmulatorError::BudgetExhausted {"),
             (
@@ -248,7 +237,7 @@ fn no_engine_or_loader_source_constructs_a_budget_refusal_yet() {
                 "Err(RunError::Engine(error @ EmulatorError::BudgetExhausted { .. })) => Err(error),",
             ),
         ],
-        "H2-0 added no runtime constructor; only declaration, Display and exact typed forwarding patterns are allowed: {found:#?}"
+        "Only the instruction ledger, declaration, Display and exact typed forwarding are allowed: {found:#?}"
     );
 }
 

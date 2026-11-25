@@ -329,12 +329,11 @@ pub enum EmulatorError {
     /// [`WallTime`](crate::BudgetResource::WallTime), bytes for
     /// [`HostMemory`](crate::BudgetResource::HostMemory), and a plain count for
     /// the other two. `spent` is the total at the moment of the refusal, so it
-    /// is at or above `limit` rather than equal to it: a repeated string
-    /// instruction or a single mapping can cross the line by more than one.
+    /// is expressed in the same unit as `limit`.
     ///
-    /// **Nothing in this workspace constructs it yet.** The types landed in
-    /// wave 6 task H2-0 with no behaviour attached; task H2-E is what starts
-    /// counting. See the [`budget`](crate::budget) module.
+    /// An engine with an instruction budget refuses before the next
+    /// instruction or REP element, with `spent == limit`. The other resources
+    /// do not yet have runtime enforcement. See [`budget`](crate::budget).
     ///
     /// The three fields are inline rather than boxed because they come to 24
     /// bytes, which is exactly what the `String` variants already cost — the

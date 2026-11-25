@@ -28,3 +28,7 @@ path = "../../remu64/tests/common/mxcsr_profile.rs"
 [[test]]
 name = "rep_restart"
 path = "../../remu64/tests/common/rep_restart.rs"
+
+[[test]]
+name = "instruction_budget"
+path = "../../remu64/tests/instruction_budget_test.rs"

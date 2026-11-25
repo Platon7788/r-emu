@@ -1,5 +1,5 @@
 use super::mask_to_width;
-use crate::engine::{EngineMode, ExecutionContext};
+use crate::engine::{EngineMode, ExecutionContext, Phase};
 use crate::error::{EmulatorError, Result};
 use crate::hooks::HookAction;
 use crate::memory::MemoryTrait;
@@ -27,6 +27,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// indivisible. Do not inspect the legacy stop flag here: it intentionally
     /// finishes the whole instruction. This checkpoint is the opt-in lane.
     fn string_rep_checkpoint(&mut self, inst: &Instruction) -> Result<()> {
+        if let Err(error) = self.engine.work.check() {
+            self.engine.work.phase = Phase::RepeatRefused;
+            self.engine.cpu.rip = inst.ip();
+            return Err(error);
+        }
         let result = match self.hooks.on_rep_iteration(self.engine, inst.ip()) {
             Ok(HookAction::Continue) => Ok(()),
             Ok(HookAction::Stop) => Err(self.hook_requested_stop()),
@@ -94,6 +99,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn string_retire_element(&mut self, inst: &Instruction, remaining: u64) {
         let width = self.string_addr_width(inst);
         self.string_write_sized(Register::RCX, remaining, width);
+        if self.engine.work.phase == Phase::Repeat {
+            self.engine.work.retire();
+        }
         self.hooks.on_rep_retired(self.engine, inst.ip());
     }
 
@@ -231,6 +239,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn string_rep_entry_writeback(&mut self, inst: &Instruction, pointers: &[Register]) {
         if !(inst.has_rep_prefix() || inst.has_repne_prefix()) {
             return;
+        }
+        if self.engine.work.enabled() {
+            self.engine.work.phase = Phase::Repeat;
         }
         let width = self.string_addr_width(inst);
         if width != 4 {
@@ -433,7 +444,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ) -> Result<()> {
         if outcome.is_err() && (inst.has_rep_prefix() || inst.has_repne_prefix()) {
             self.engine.cpu.rip = inst.ip();
-            self.engine.cpu.rflags = entry_flags;
+            // A quota refusal between elements is not an architectural fault:
+            // expose the last committed comparison, just like its count and pointers.
+            if self.engine.work.phase != Phase::RepeatRefused {
+                self.engine.cpu.rflags = entry_flags;
+            }
         }
         outcome
     }

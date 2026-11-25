@@ -767,6 +767,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let intno = self.read_operand(inst, 0)?;
 
         // Call interrupt hook
+        self.engine.work.transfer();
         self.hooks.on_interrupt(self.engine, intno, inst.len())?;
 
         // In a real system, this would trigger an interrupt handler
@@ -779,6 +780,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_int3(&mut self, inst: &Instruction) -> Result<()> {
         // INT3: Breakpoint (single-byte INT 3)
         // Call interrupt hook with interrupt number 3
+        self.engine.work.transfer();
         self.hooks.on_interrupt(self.engine, 3, inst.len())?;
 
         // INT3 is typically used for debugging breakpoints
@@ -850,6 +852,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // The syscall number is typically in RAX, parameters in RDI, RSI, RDX, R10, R8, R9
         // Call the interrupt hook with a special interrupt number for SYSCALL (e.g., 0x80 for Linux compatibility)
         // The actual syscall number is in RAX, so the hook can read it from there
+        self.engine.work.transfer();
         self.hooks.on_interrupt(self.engine, 0x80, inst.len())?;
 
         // Note: The actual kernel entry point would be loaded from MSR registers

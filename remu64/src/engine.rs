@@ -35,6 +35,8 @@
 #![expect(clippy::neg_cmp_op_on_partial_ord)]
 
 mod decode_cache;
+mod instruction_budget;
+use instruction_budget::{InstructionBudget, Phase, RunScope};
 mod evex;
 mod mxcsr_profile;
 pub use mxcsr_profile::MaskedSimdRunError;
@@ -199,6 +201,7 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// the entry of a run, so [`Engine::stop_requested`] still answers
     /// truthfully after the run a stop ended.
     stop_requested: bool,
+    work: InstructionBudget,
     /// Decoded instructions, keyed by address and **validated against the bytes
     /// on every hit**, so that nothing a caller or a hook does to
     /// [`memory`](Self::memory) can make it answer with a stale instruction.
@@ -243,6 +246,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             memory: OwnedMemory::new(),
             mode,
             stop_requested: false,
+            work: InstructionBudget::default(),
             decode_cache: DecodeCache::new(),
             code_segments: Vec::new(),
         }
@@ -263,6 +267,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             memory,
             mode,
             stop_requested: false,
+            work: InstructionBudget::default(),
             decode_cache: DecodeCache::new(),
             code_segments: Vec::new(),
         }
@@ -733,9 +738,13 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// and fresh bounds. A normal stop returns `Ok(())`, an execution error
     /// returns `Err`.
     pub fn emu_resume_with_hooks<H: HookManager<M, PS>>(&mut self, hooks: &mut H) -> Result<()> {
-        self.stop_requested = false;
+        if self.work.enabled() {
+            return self.emu_start_with_hooks(self.cpu.rip, 0, 0, 0, hooks);
+        }
+        let scope = RunScope::enter(self)?;
+        scope.engine.stop_requested = false;
         ExecutionContext {
-            engine: self,
+            engine: scope.engine,
             hooks,
         }
         .emu_resume()
@@ -1277,6 +1286,7 @@ where
             self.counted_this_step = false;
         }
 
+        engine.check_work_boundary()?;
         if !(self.admit)(address, &engine.cpu) {
             return Ok(HookAction::Stop);
         }
@@ -1452,9 +1462,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         count: usize,
         admit: impl FnMut(u64, &CpuState) -> bool,
     ) -> Result<RunStop> {
-        self.engine.stop_requested = false;
-        // Set initial RIP
-        self.engine.cpu.rip = begin;
+        let scope = RunScope::enter(self.engine)?;
+        scope.engine.stop_requested = false;
+        scope.engine.cpu.rip = begin;
 
         // Create orchestrating hooks wrapper
         let timeout_duration = if timeout > 0 {
@@ -1478,7 +1488,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         // Use the low-level resume function
         ExecutionContext {
-            engine: self.engine,
+            engine: scope.engine,
             hooks: &mut orchestrating_hooks,
         }
         .emu_resume()?;
@@ -1546,6 +1556,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let rip = self.engine.cpu.rip;
 
+        if self.engine.work.enabled() {
+            self.engine.work.phase = Phase::Boundary(rip);
+        }
+
         // Call pre-code hook before any memory access or decoding
         let pre_action = self.hooks.on_pre_code(self.engine, rip)?;
         match pre_action {
@@ -1571,6 +1585,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // for the continuation page of a straddling instruction; see
         // `check_executable`'s doc comment for why both calls stay.
         // TODO refactor the decoder to do memory reads instead of operate on a slice of data
+        self.engine.check_work_boundary()?;
         self.check_executable(rip)?;
 
         // Decode instruction with page boundary awareness
@@ -1598,7 +1613,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // takes responsibility for them can just return and the run
                 // continues after them.
                 self.engine.cpu.rip = self.next_ip(rip, len);
-                return match self.hooks.on_invalid(self.engine, rip, len)? {
+                let outcome = self.hooks.on_invalid(self.engine, rip, len)?;
+                if outcome == FaultOutcome::Handled {
+                    self.engine.check_work_boundary()?;
+                }
+                return match outcome {
                     FaultOutcome::Handled => Ok(true),
                     // Declined, and nothing executed — so put RIP back on the
                     // faulting bytes, where it was before this task existed and
@@ -1634,11 +1653,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let hook_action = self.hooks.on_code(self.engine, rip, inst.len())?;
 
+        if hook_action != HookAction::Stop {
+            self.engine.check_work_boundary()?;
+        }
         match hook_action {
             HookAction::Continue => {
+                if self.engine.work.enabled() {
+                    self.engine.work.phase = Phase::Scalar;
+                }
                 self.engine.cpu.rip = self.next_ip(rip, inst.len());
                 match self.execute_instruction(&inst) {
-                    Ok(()) => Ok(true), // Continue emulation
+                    Ok(()) => {
+                        if self.engine.work.phase == Phase::Scalar {
+                            self.engine.work.retire();
+                        }
+                        Ok(true)
+                    }
                     // "remu64 cannot decode/execute this" — offer it to the
                     // invalid-instruction hook, which may emulate it itself.
                     // `FaultsInUserMode` is deliberately excluded: that is a
@@ -1768,6 +1798,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// that only grants `EXEC` will fault again.
     fn fetch_with_hooks(&mut self, address: u64, buf: &mut [u8]) -> Result<()> {
         self.hooks.on_fetch(self.engine, address, buf.len())?;
+        self.engine.check_work_boundary()?;
 
         match self.engine.memory.read(address, buf) {
             Ok(()) => Ok(()),
@@ -1782,11 +1813,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     fault_addr,
                     fault_size,
                 )? {
-                    FaultOutcome::Handled => self
-                        .engine
-                        .memory
-                        .read(address, buf)
-                        .map_err(|e| e.with_access_kind(AccessKind::Fetch)),
+                    FaultOutcome::Handled => {
+                        self.engine.check_work_boundary()?;
+                        self.engine
+                            .memory
+                            .read(address, buf)
+                            .map_err(|e| e.with_access_kind(AccessKind::Fetch))
+                    }
                     FaultOutcome::Declined => Err(EmulatorError::UnmappedMemory {
                         address: fault_addr,
                         size: fault_size,
@@ -1806,11 +1839,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     fault_addr,
                     fault_size,
                 )? {
-                    FaultOutcome::Handled => self
-                        .engine
-                        .memory
-                        .read(address, buf)
-                        .map_err(|e| e.with_access_kind(AccessKind::Fetch)),
+                    FaultOutcome::Handled => {
+                        self.engine.check_work_boundary()?;
+                        self.engine
+                            .memory
+                            .read(address, buf)
+                            .map_err(|e| e.with_access_kind(AccessKind::Fetch))
+                    }
                     FaultOutcome::Declined => Err(EmulatorError::PermissionDenied {
                         address: fault_addr,
                         size: fault_size,
@@ -2007,6 +2042,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     FaultOutcome::Declined => return Err(unmapped()),
                     FaultOutcome::Stop => return Err(self.hook_requested_stop()),
                 }
+                self.engine.check_work_boundary()?;
                 // The hook says it mapped the page: look exactly once more.
                 self.engine
                     .memory
@@ -2032,6 +2068,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             FaultOutcome::Stop => return Err(self.hook_requested_stop()),
         }
 
+        self.engine.check_work_boundary()?;
         // The hook says it fixed the protection: check exactly once more. If it
         // lied, this is where the run ends - there is no second round.
         let perms = self

@@ -1,0 +1,140 @@
+//! Deterministic guest work, independent of the caller's per-start slot count.
+use super::Engine;
+use crate::{BudgetResource, EmulatorError, error::Result, memory::MemoryTrait};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Phase {
+    #[default]
+    Idle,
+    Active,
+    Boundary(u64),
+    Scalar,
+    Repeat,
+    RepeatRefused,
+    Transferred,
+}
+
+#[derive(Default)]
+pub(super) struct InstructionBudget {
+    limit: Option<u64>,
+    spent: u64,
+    pub(super) phase: Phase,
+}
+
+impl Clone for InstructionBudget {
+    fn clone(&self) -> Self {
+        // The fork inherits the remaining allowance, not its parent's call stack.
+        Self {
+            limit: self.limit,
+            spent: self.spent,
+            phase: Phase::Idle,
+        }
+    }
+}
+
+impl InstructionBudget {
+    pub(super) fn enabled(&self) -> bool {
+        self.limit.is_some()
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        if let Some(limit) = self.limit
+            && self.spent >= limit
+        {
+            return Err(EmulatorError::BudgetExhausted {
+                resource: BudgetResource::Instructions,
+                limit,
+                spent: self.spent,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn retire(&mut self) {
+        // Called only in a metered frame, after admission. A dirty frame
+        // cannot reenter; software transfers retire before calling out.
+        debug_assert!(self.limit.is_some_and(|limit| self.spent < limit));
+        self.spent += 1;
+    }
+
+    pub(super) fn transfer(&mut self) {
+        if self.phase == Phase::Scalar {
+            self.retire();
+            self.phase = Phase::Transferred;
+        }
+    }
+}
+
+impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
+    /// Start a fresh instruction-budget epoch, or disable metering with `None`.
+    /// May only be called outside a run. Every start and resume on this engine
+    /// shares the allowance, including calls made from a hook. Cloning an
+    /// engine copies the balance into an independent epoch; restoring CPU
+    /// registers does not restore spent work.
+    ///
+    /// One successful scalar instruction or one completed REP element costs
+    /// one. A software interrupt or syscall is committed on transfer to its
+    /// handler. Skips, zero-count repeats and uncompleted elements cost zero.
+    /// Exhaustion refuses the next fetch or element; an explicit run bound
+    /// already reached at an instruction boundary can still end the run normally.
+    /// A metered hook may reenter at an instruction boundary or after a committed
+    /// transfer, not from inside an unfinished instruction or memory element.
+    /// This does not bound host callbacks, wall time, memory, or handled invalid
+    /// instructions that do not retire. It is not a general liveness guarantee.
+    pub fn set_instruction_budget(&mut self, limit: Option<u64>) -> Result<()> {
+        if self.work.phase != Phase::Idle {
+            return Err(EmulatorError::InvalidArgument(
+                "cannot replace instruction budget during execution".into(),
+            ));
+        }
+        self.work = InstructionBudget {
+            limit,
+            ..Default::default()
+        };
+        Ok(())
+    }
+
+    /// Current `(limit, retired)` for the active budget epoch, or `None` if disabled.
+    pub fn instruction_budget(&self) -> Option<(u64, u64)> {
+        self.work.limit.map(|limit| (limit, self.work.spent))
+    }
+
+    /// Recheck after a pre-execution callback. A child may have spent the
+    /// remaining allowance and left its own RIP in the shared CPU.
+    pub(super) fn check_work_boundary(&mut self) -> Result<()> {
+        if let Err(err) = self.work.check() {
+            if let Phase::Boundary(ip) = self.work.phase {
+                self.cpu.rip = ip;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// Save only the caller's execution phase, never its spent count. Borrowing
+/// the engine through the guard keeps unwinding safe without unsafe pointers
+/// or allocating a frame for each instruction.
+pub(super) struct RunScope<'a, M: MemoryTrait<PS>, const PS: u64> {
+    pub(super) engine: &'a mut Engine<M, PS>,
+    previous: Phase,
+}
+impl<'a, M: MemoryTrait<PS>, const PS: u64> RunScope<'a, M, PS> {
+    pub(super) fn enter(engine: &'a mut Engine<M, PS>) -> Result<Self> {
+        if matches!(
+            engine.work.phase,
+            Phase::Scalar | Phase::Repeat | Phase::RepeatRefused
+        ) {
+            return Err(EmulatorError::InvalidArgument(
+                "nested execution during an uncommitted metered instruction".into(),
+            ));
+        }
+        let previous = std::mem::replace(&mut engine.work.phase, Phase::Active);
+        Ok(Self { engine, previous })
+    }
+}
+impl<M: MemoryTrait<PS>, const PS: u64> Drop for RunScope<'_, M, PS> {
+    fn drop(&mut self) {
+        self.engine.work.phase = self.previous;
+    }
+}
