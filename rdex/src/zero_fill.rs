@@ -15,9 +15,8 @@
 //!   a documented lie about the process image, and an analysis whose result
 //!   rests on invented zeroes has to be able to find that out.
 //! - **Never over real bytes.** A synthesized page must not shadow bytes the
-//!   dump actually captured. That check cannot be left to the memory backing —
-//!   see [`captured_ranges`](ZeroPageFiller::captured_ranges) — so a caller
-//!   working over a dump has to hand the filler the captured ranges.
+//!   dump actually captured. Supply the [`captured_ranges`](ZeroPageFiller::captured_ranges)
+//!   so the filler can record a range-based refusal before it tries to map the page.
 //! - **A refusal can halt the run cleanly, on request.** By default a refused
 //!   page lets the original fault stand and the run ends `Err`. A caller that
 //!   would rather read [`declined_pages`](ZeroPageFiller::declined_pages) than
@@ -184,27 +183,11 @@ impl ZeroPageFiller {
     /// Pass [`MinidumpMemory::memory_ranges`](crate::MinidumpMemory::memory_ranges)
     /// straight in.
     ///
-    /// # Why this cannot be left to the memory backing
-    ///
-    /// [`CowMemory::map`](remu64::CowMemory) does check for an overlap with its
-    /// read-only base, but it does so by reading **one byte at each page base**
-    /// and never samples inside the page. Two real cases slip through it:
-    ///
-    /// 1. A dump short of `MiniDumpWithFullMemory` — say
-    ///    `MiniDumpWithIndirectlyReferencedMemory`, which captures arbitrary
-    ///    windows around register values — holds ranges that are not
-    ///    page-aligned. A region at `0x2_0800` of length `0x200` is invisible to
-    ///    a probe at `0x2_0000`, so the fill would map the page, the overlay
-    ///    would win every subsequent read, and the dump's real bytes would come
-    ///    back as zeroes for the rest of the run.
-    /// 2. The probe treats *any* error as "nothing there", including a
-    ///    `PermissionDenied`. A captured region that is `PAGE_NOACCESS`,
-    ///    execute-only, or a guard page therefore fails to register as an
-    ///    overlap even when it is perfectly page-aligned.
-    ///
-    /// Both shadow real data silently, which is the one thing this type exists
-    /// not to do. A filler with **no** captured ranges falls back on the
-    /// backing's own probe and inherits both holes; over a dump, supply them.
+    /// Ranges let the filler refuse before asking the backing to map anything.
+    /// That records the page in [`declined_pages`](Self::declined_pages) and
+    /// honours [`stop_on_declined`](Self::stop_on_declined). A minidump-backed
+    /// `CowMemory` also checks the full span before mapping. Its overlap refusal
+    /// preserves the captured bytes but is not a filler-side policy decision.
     pub fn captured_ranges_from(mut self, ranges: impl IntoIterator<Item = (u64, u64)>) -> Self {
         self.set_captured_ranges(ranges);
         self
@@ -220,8 +203,7 @@ impl ZeroPageFiller {
     /// coalesced.
     ///
     /// Empty means *nothing was supplied*, not *the dump captured nothing* —
-    /// and an empty list is exactly the configuration that can shadow real
-    /// bytes. See [`captured_ranges_from`](Self::captured_ranges_from).
+    /// the filler cannot record a range-based refusal without a list. See [`captured_ranges_from`](Self::captured_ranges_from).
     pub fn captured_ranges(&self) -> &[(u64, u64)] {
         &self.captured
     }

@@ -110,6 +110,27 @@ buffer unchanged; after a guest memory read error discard its contents.
 `reset_for_reuse` drops the overlay and invalidates published outputs; it is
 not a complete CPU reset. Use a fresh worker if `requires_discard()` is true.
 
+## Start a fresh call from a process snapshot
+
+For an already loaded `ProcessSnapshot`, bind the source before constructing
+the executor: `let source = snapshot.call_source(thread_id, world, origins)?;`
+then `let mut exec = FunctionExecutor::new(&source)?;`. Keep `source` alive
+for the executor. Select `TebWidth::Bits32` for `execute_win32_function`
+(with the actual 32-bit ABI) or `Bits64` for the Win64 `execute_function`.
+Each new executor gets its own stack and copy-on-write memory; this does not
+resume a saved context or import handles or dynamic unwind tables.
+
+Use `OriginSet::CURRENT` when the result must depend on captured bytes only.
+Choosing `IMAGE_STATIC` permits restored or file-derived image bytes; it does
+not relax the requirement for a directly captured TEB self-pointer. Leave
+zero-fill disabled if a missing input should fail the call. Module lookup is
+limited to classified, addressable modules of the selected world; use a
+recorded path to disambiguate duplicate leaf names. The memory itself is the
+world's address space, not a whitelist of modules. Folder and reconstructed
+image permissions are effective emulation rights, not proof of historical
+OS page protections. See the [standalone two-world call test](../examples/rdex-downstream/tests/snapshot_call.rs)
+for executable success and refusal cases.
+
 ## Diagnostics and acceptance
 
 Start with captured memory as-is. A missing page is not evidence of zeros.

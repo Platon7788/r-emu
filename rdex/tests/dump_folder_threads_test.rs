@@ -269,3 +269,130 @@ fn selected_view_proves_the_listed_thread_from_the_folder_bytes() {
         Err(ThreadViewRefusal::UnknownThread(3))
     ));
 }
+
+#[test]
+fn authored_folder_calls_use_the_selected_thread_and_a_fresh_stack() {
+    use rdex::{
+        Abi, FunctionExecutor, ProcessTrait, ReturnKind, origin::OriginSet, teb_worlds::TebWidth,
+    };
+    for wide in [false, true] {
+        let width = if wide {
+            TebWidth::Bits64
+        } else {
+            TebWidth::Bits32
+        };
+        let root = dir(if wide { "call-wide" } else { "call-narrow" });
+        let mut f = V2::new(if wide { 64 } else { 32 }, false);
+        let mut img = image(wide, BASE, true);
+        let code: &[u8] = if wide {
+            &[0x65, 0x8b, 4, 0x25, 0x48, 0, 0, 0, 0x83, 0xc0, 7, 0xc3]
+        } else {
+            &[0x64, 0xa1, 0x24, 0, 0, 0, 0x83, 0xc0, 7, 0xc3]
+        };
+        img[0x1000..0x1000 + code.len()].copy_from_slice(code);
+        f.module("sum.dll", BASE, img, 0);
+        for (id, teb) in [(13_u32, 0x30000_u64), (35, 0x31000)] {
+            let mut page = vec![0u8; 0x1000];
+            if wide {
+                page[0x30..0x38].copy_from_slice(&teb.to_le_bytes());
+                page[0x48..0x4c].copy_from_slice(&id.to_le_bytes());
+            } else {
+                page[0x18..0x1c].copy_from_slice(&(teb as u32).to_le_bytes());
+                page[0x24..0x28].copy_from_slice(&id.to_le_bytes());
+            }
+            f.thread(id, teb, None);
+            f.row(teb, 0x1000, "commit", "private", 0x04, teb, Some(page));
+        }
+        f.write(&root);
+        let snap = snapshot(&root);
+        for id in [35, 13] {
+            let src = snap.call_source(id, width, OriginSet::CURRENT).unwrap();
+            assert!(
+                src.protections_are_synthetic(),
+                "normalized folder rights must not attest OS protection"
+            );
+            assert!(
+                src.get_thread_context().unwrap().is_none(),
+                "fresh call, not captured-state resume"
+            );
+            let entry = src.get_module_base_address("sum.dll").unwrap() + 0x1000;
+            let mut exec = FunctionExecutor::new(&src).unwrap();
+            let value = if wide {
+                exec.execute_function(entry, vec![]).unwrap();
+                exec.get_return_value()
+            } else {
+                u64::from(
+                    exec.execute_win32_function(
+                        entry,
+                        Abi::Cdecl32,
+                        vec![],
+                        ReturnKind::InRegister,
+                    )
+                    .unwrap()
+                    .eax,
+                )
+            };
+            assert_eq!(value, u64::from(id) + 7);
+        }
+    }
+}
+
+#[test]
+fn captured_only_minidump_call_source_retains_the_loaders_permission_evidence() {
+    use rdex::{ProcessTrait, origin::OriginSet, teb_worlds::TebWidth};
+    let root = dir("call-rights");
+    let teb = 0x30000u64;
+    for info in [
+        None,
+        Some(vec![synth_dump::Info {
+            base: teb,
+            allocation_base: teb,
+            allocation_protect: 4,
+            size: 0x1000,
+            state: 0x1000,
+            protect: 4,
+            kind: 0x20000,
+        }]),
+    ] {
+        let mut page = vec![0u8; 0x1000];
+        page[0x30..0x38].copy_from_slice(&teb.to_le_bytes());
+        let path = synth_dump::Dump {
+            memory: vec![(teb, page), (0x40000, vec![0; 0x1000])],
+            info: info.clone(),
+            threads: Some(vec![synth_dump::Thread {
+                id: 35,
+                teb,
+                stack_start: 0x40000,
+                stack_len: 0x1000,
+                context: vec![0; 0x4d0],
+            }]),
+            ..Default::default()
+        }
+        .write(
+            &root,
+            if info.is_some() {
+                "partial.dmp"
+            } else {
+                "guessed.dmp"
+            },
+        );
+        let md = rdex::MinidumpLoader::load(&path).unwrap();
+        let snap =
+            ProcessSnapshot::of_minidump(&md, &DiskImageOptions::new().nt_symbol_path(false))
+                .unwrap();
+        let src = snap
+            .call_source(35, TebWidth::Bits64, OriginSet::CURRENT)
+            .unwrap();
+        assert_eq!(src.protections_are_synthetic(), info.is_none());
+        assert_eq!(
+            src.guessed_protection_regions(),
+            md.guessed_protection_regions()
+        );
+        if info.is_some() {
+            assert!(
+                src.guessed_protection_regions()
+                    .contains(&(0x40000, 0x1000))
+            );
+        }
+    }
+}

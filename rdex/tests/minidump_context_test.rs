@@ -944,11 +944,8 @@ fn the_fill_never_invents_a_page_over_one_the_dump_captured() {
 
 /// Finding 2, the case the page-aligned fixture above cannot reach.
 ///
-/// `CowMemory::map` probes its base for an overlap by reading one byte at each
-/// *page base*. A triage dump's window sits at `0x5_0800`, so the probe at
-/// `0x5_0000` finds nothing, the map succeeds, and every later read of
-/// `0x5_0800` comes back zero out of the overlay. The captured ranges are what
-/// stops that.
+/// Declaring the captured window lets the filler record a policy refusal;
+/// backing overlap detection alone cannot supply that diagnostic.
 #[test]
 fn the_fill_refuses_a_page_holding_a_captured_window_that_is_not_page_aligned() {
     let file = DumpFile::new("triage", &build_minidump(&triage_spec()));
@@ -988,12 +985,10 @@ fn the_fill_refuses_a_page_holding_a_captured_window_that_is_not_page_aligned() 
     );
 }
 
-/// The same fixture with the captured ranges withheld — the configuration the
-/// docs warn about. This pins the failure mode rather than blessing it: if a
-/// future `CowMemory::map` learns to probe inside the page, this test is the one
-/// that says so.
+/// Without a range list, the filler cannot name a policy refusal. The
+/// minidump backing must still keep even a partial captured page intact.
 #[test]
-fn without_the_captured_ranges_the_backings_own_probe_is_not_enough() {
+fn without_the_captured_ranges_the_backing_still_preserves_the_window() {
     let file = DumpFile::new("triage-blind", &build_minidump(&triage_spec()));
     let loader = MinidumpLoader::load(file.path()).unwrap();
     let memory = CowMemory::new(ProcessTrait::create_memory(&loader).unwrap());
@@ -1002,30 +997,28 @@ fn without_the_captured_ranges_the_backings_own_probe_is_not_enough() {
     let mut filler = ZeroPageFiller::new().enabled(true);
     assert!(
         filler.captured_ranges().is_empty(),
-        "nothing was supplied, which is exactly the risky setup"
+        "this exercises the backing without a filler-side range list"
     );
 
     let outcome = filler
         .fill_page(&mut engine, TRIAGE_PAGE + 0x10, 8)
         .unwrap();
 
-    // Pinned, not branched on: with nothing to stop it the fill *does* invent
-    // the page, and `CowMemory::map`'s page-base probe does not catch it. If
-    // that probe ever learns to look inside the page, this assertion is the one
-    // that fails and says so.
-    assert_eq!(
-        outcome,
-        FaultOutcome::Handled,
-        "the unguarded fill must actually happen — that is the failure mode being pinned"
+    assert_eq!(outcome, FaultOutcome::Declined);
+    assert!(
+        filler.declined_pages().is_empty(),
+        "no declared range triggered a policy refusal"
     );
-    assert_eq!(filler.declined_pages(), &[] as &[u64]);
-    assert_eq!(filler.synthesized_pages(), &[(TRIAGE_PAGE, 0x1000usize)]);
-
-    let mut after = [0u8; 4];
-    engine.memory.read(TRIAGE_WINDOW, &mut after).unwrap();
+    assert!(filler.synthesized_pages().is_empty());
+    let mut bytes = [0; TRIAGE_WINDOW_SIZE];
+    engine.memory.read(TRIAGE_WINDOW, &mut bytes).unwrap();
     assert_eq!(
-        after, [0u8; 4],
-        "an unguarded fill shadows the window; that is why the ranges matter"
+        bytes, [0x5a; TRIAGE_WINDOW_SIZE],
+        "keep the entire captured window"
+    );
+    assert!(
+        engine.memory.read_u8(TRIAGE_PAGE + 0x10).is_err(),
+        "leave the hole a hole"
     );
 }
 

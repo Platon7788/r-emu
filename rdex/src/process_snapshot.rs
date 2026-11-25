@@ -53,16 +53,18 @@ use crate::pe_debug::{DebugPayload, read_pe_debug_directory_from_memory};
 use crate::pe_image::{PeImage, characteristics_to_permission};
 pub use crate::piece_memory::AddressWidth;
 use crate::piece_memory::{PieceMemory, PieceRefusal};
-use crate::process_trait::{ProcessTrait, VmMemory};
+use crate::process_trait::VmMemory;
 use crate::teb_worlds::{
     self, MemoryWords, ProcessEnvironmentBlocks, ProvenPeb, ProvenTeb, TebProof, TebRefusal,
     TebWidth,
 };
 use crate::thread_context::{ProcessArchitecture, ThreadContext};
 
+mod call_source;
 pub(crate) mod folder;
 mod key;
 mod thread_view;
+pub use call_source::SnapshotCallSource;
 
 pub use thread_view::ThreadViewRefusal;
 
@@ -918,6 +920,8 @@ struct Inner {
     width: AddressWidth,
     /// The captured bytes.
     captured_memory: VmMemory,
+    /// Captured protection evidence: None for modelled rights, otherwise the guessed subranges.
+    captured_rights: Option<Box<[(u64, usize)]>>,
     /// Captured ranges, sorted and merged.
     captured: Vec<(u64, u64)>,
     /// Sorted by base, one per base.
@@ -980,11 +984,12 @@ impl ProcessSnapshot {
         loader: &MinidumpLoader<'static>,
         files: &DiskImageOptions,
     ) -> Result<ProcessSnapshot, SnapshotRefusal> {
-        let captured_memory =
-            ProcessTrait::create_memory(loader).map_err(|error| SnapshotRefusal::DumpMemory {
-                error: format!("{error:#}"),
-            })?;
-        let captured = merged(loader.captured_ranges());
+        // Use the very same view for bytes, spans and protection provenance.
+        let view = loader.shareable_memory();
+        let captured = merged(view.memory_ranges());
+        let captured_rights = (!view.protections_are_synthetic())
+            .then(|| Box::from(view.guessed_protection_regions()));
+        let captured_memory: VmMemory = Arc::new(view);
         let architecture = loader.architecture();
         let width = match architecture {
             ProcessArchitecture::X86 => AddressWidth::Bits32,
@@ -1125,6 +1130,7 @@ impl ProcessSnapshot {
         Ok(ProcessSnapshot {
             inner: Arc::new(Inner {
                 producer: SnapshotProducer::Minidump,
+                captured_rights,
                 architecture,
                 width,
                 captured_memory,
@@ -1438,6 +1444,7 @@ impl ProcessSnapshot {
             .collect();
         Ok(ProcessSnapshot {
             inner: Arc::new(Inner {
+                captured_rights: (producer == SnapshotProducer::Pieces).then(Box::default),
                 producer,
                 architecture,
                 width,

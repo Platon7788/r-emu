@@ -371,12 +371,9 @@ impl<'a> FunctionExecutor<'a> {
     /// depends on one should be reported as resting on invented zeroes.
     ///
     /// `captured_ranges` are the `(start, end)` spans the backing really holds,
-    /// and they are a **required** argument rather than an optional extra
-    /// because the filler is unsafe without them: left to the backing's own
-    /// overlap check — one probe per page base — it will map a zero page over a
-    /// dump region that does not start on a page boundary, and those real bytes
-    /// then read as zeroes for the rest of the run with nothing recording it.
-    /// Non-page-aligned regions are normal in triage dumps.
+    /// and let the filler record a refusal on a whole page even when only a
+    /// window was captured. The minidump backing also refuses overlapping
+    /// maps, but a failed map is not a captured-range policy diagnostic.
     ///
     /// Most callers want
     /// [`enable_zero_fill_from_process`](Self::enable_zero_fill_from_process),
@@ -402,10 +399,8 @@ impl<'a> FunctionExecutor<'a> {
     ///
     /// One caveat worth knowing: a [`ProcessTrait`] implementation that has not
     /// overridden [`captured_ranges`](ProcessTrait::captured_ranges) returns
-    /// the empty default, and empty means "nothing is protected" to the filler
-    /// — the unsafe configuration the explicit argument exists to prevent. This
-    /// is safe for a `MinidumpLoader`; for a process source you did not write,
-    /// check that it answers before relying on this.
+    /// the empty default. The filler cannot record policy refusals for ranges
+    /// it was not given. For such a source, supply the known extents explicitly.
     pub fn enable_zero_fill_from_process(&mut self) {
         let captured_ranges = self.process.captured_ranges();
         self.enable_zero_fill(captured_ranges);

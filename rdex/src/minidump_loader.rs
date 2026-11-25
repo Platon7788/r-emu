@@ -428,7 +428,7 @@ fn file_name_of(path: &str) -> &str {
 /// insensitive. For a non-ASCII module name that makes this *stricter* than the
 /// platform — a miss rather than a wrong hit — which is the safe direction, and
 /// every Windows system module is ASCII.
-fn module_name_matches(code_file: &str, query: &str) -> bool {
+pub(crate) fn module_name_matches(code_file: &str, query: &str) -> bool {
     if query.is_empty() {
         return false;
     }
@@ -1927,6 +1927,20 @@ fn sid_string(blob: &[u8], offset: usize) -> Option<String> {
     Some(text)
 }
 
+impl MinidumpLoader<'static> {
+    /// Build one view that can outlive this loader.
+    pub(crate) fn shareable_memory(&self) -> MinidumpMemory<'static> {
+        // The returned `Arc<dyn MemoryTrait + 'static>` may outlive this loader,
+        // so the owning case hands the view its own share of the mapping rather
+        // than a borrow. The borrowing case is already `'static` by the `'a:
+        // 'static` bound on this impl — the caller is holding the mapping.
+        match &self.dump {
+            DumpHandle::Owned(dump) => MinidumpMemory::from_arc(Arc::clone(dump)),
+            DumpHandle::Borrowed(dump) => MinidumpMemory::new(dump),
+        }
+    }
+}
+
 impl<'a> ProcessTrait for MinidumpLoader<'a>
 where
     'a: 'static,
@@ -1957,14 +1971,7 @@ where
         MinidumpLoader::find_module_for_address(self, address)
     }
     fn create_memory(&self) -> Result<VmMemory> {
-        // The returned `Arc<dyn MemoryTrait + 'static>` may outlive this loader,
-        // so the owning case hands the view its own share of the mapping rather
-        // than a borrow. The borrowing case is already `'static` by the `'a:
-        // 'static` bound on this impl — the caller is holding the mapping.
-        match &self.dump {
-            DumpHandle::Owned(dump) => Ok(Arc::new(MinidumpMemory::from_arc(Arc::clone(dump)))),
-            DumpHandle::Borrowed(dump) => Ok(Arc::new(MinidumpMemory::new(dump))),
-        }
+        Ok(Arc::new(self.shareable_memory()))
     }
     fn get_teb_address(&self) -> Result<u64> {
         MinidumpLoader::get_teb_address(self)
