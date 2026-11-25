@@ -821,3 +821,67 @@ fn the_trace_is_not_empty_by_construction() {
          floors above and the cap test's expected RIP have to be looked at again"
     );
 }
+
+// Only the final byte of this synthetic code page executes: a single NOP.
+// A trace delta exists for it but not for a later fetch that cannot decode.
+fn report_page_end() -> (DumpFile, HandlerRun) {
+    let next_page = HANDLER_PAGE + PAGE as u64;
+    let mut code = vec![0; PAGE];
+    code[PAGE - 1] = 0x90;
+    let regions = [
+        Region {
+            address: HANDLER_PAGE,
+            data: code,
+            protection: PAGE_EXECUTE_READ,
+        },
+        Region {
+            address: STACK_PAGE,
+            data: vec![0; PAGE],
+            protection: PAGE_READWRITE,
+        },
+    ];
+    let context = build_context(next_page - 1, entry_registers());
+    let dump = DumpFile::new("report-one-nop", &build_minidump(&regions, &context));
+    let mut req = request(&dump);
+    req.start = next_page - 1;
+    req.stop = next_page + 1;
+    (dump, req)
+}
+
+#[test]
+fn reporting_fetch_fault_does_not_blame_the_last_completed_instruction() {
+    let (_dump, mut req) = report_page_end();
+    req.max_instructions = 2;
+    let result = run(&req).unwrap();
+    let next = req.start + 1;
+    assert_eq!(result.trace.deltas.len(), 1);
+    assert_eq!(result.trace.deltas[0].rip, req.start);
+    assert_eq!(result.final_state.rip, next);
+    match result.outcome {
+        RunOutcome::Faulted { rip, .. } => {
+            assert_eq!(rip, next, "fault happened before the next decode")
+        }
+        other => panic!("expected a fetch error, got {other:?}"),
+    }
+}
+
+#[test]
+fn reporting_same_rip_and_trace_length_do_not_identify_the_stop() {
+    let (_dump, mut req) = report_page_end();
+    req.max_instructions = 1;
+    let next = req.start + 1;
+    let capped = run(&req).unwrap();
+    req.stop = next;
+    let at_address = run(&req).unwrap();
+    assert_eq!(capped.final_state.rip, next);
+    assert_eq!(at_address.final_state.rip, next);
+    assert_eq!(
+        capped.trace.to_bytes().unwrap(),
+        at_address.trace.to_bytes().unwrap()
+    );
+    assert_eq!(
+        capped.outcome,
+        RunOutcome::InstructionLimit { cap: 1, rip: next }
+    );
+    assert_eq!(at_address.outcome, RunOutcome::ReachedStop);
+}

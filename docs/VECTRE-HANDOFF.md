@@ -2097,6 +2097,13 @@ DivisionByZero, EmulationStopped, HookError(String)}`. `FaultsInUserMode` is
 "real hardware would raise here" — surface it as such; `UnsupportedInstruction`
 is "remu64 has no handler" — a gap, report it upstream with the bytes.
 
+**Reporting a trace outcome.** The `rdex` reporting example uses the
+engine's observed stop cause, not the final RIP or number of trace records.
+Only `RunStop::Until` is reported as reaching the requested address. It
+records the attempted instruction address before fetch: a fetch error may
+have no corresponding trace record, and a data fault can leave RIP advanced.
+The error address reported by the memory backend is a separate value.
+
 **Exporting a stopped run.** Use `recorder.finish_for_engine(&engine)`
 before editing or restoring CPU state. A stop at the entry address or a
 fetch error before decode has no instruction records, but still has a real

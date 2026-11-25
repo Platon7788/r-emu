@@ -220,12 +220,9 @@ pub enum RunOutcome {
     Faulted {
         /// The address of the instruction that faulted.
         ///
-        /// Taken from the trace's last delta and **not** from the engine's
-        /// `RIP` afterwards: `step_inner` advances `RIP` past a decoded
-        /// instruction before executing its body, so the engine's own `RIP`
-        /// after a mid-instruction fault is the address *after* the
-        /// instruction that failed — a plausible number pointing at the wrong
-        /// line.
+        /// Captured before fetching the attempted instruction. Final RIP may
+        /// already have advanced on a data fault, while the last trace record
+        /// belongs to the *previous* instruction if the next fetch failed.
         rip: u64,
         /// The engine's error, rendered.
         error: String,
@@ -240,6 +237,16 @@ pub enum RunOutcome {
 }
 
 impl RunOutcome {
+    fn from_clean_stop(stop: remu64::RunStop, cap: usize, rip: u64) -> Self {
+        match stop {
+            remu64::RunStop::Until => Self::ReachedStop,
+            remu64::RunStop::InstructionLimit => Self::InstructionLimit { cap, rip },
+            // Includes hook stops, deadlines and future non-exhaustive causes.
+            // None certifies that the requested address check fired.
+            _ => Self::StoppedEarly { rip },
+        }
+    }
+
     /// Whether the trace records the whole handler. Everything else is a
     /// partial record that a consumer must not read as a complete one.
     pub fn reached_stop(&self) -> bool {
@@ -324,11 +331,17 @@ pub struct HandlerTrace {
 /// makes [`ZeroPageFiller::synthesized_pages`] a value this loop measured
 /// rather than one it assumed.
 struct TracingHooks {
+    attempted_rip: u64,
     recorder: DeltaRecorder,
     zero_fill: ZeroPageFiller,
 }
 
 impl HookManager<CowMemory<VmMemory>> for TracingHooks {
+    fn on_pre_code(&mut self, _: &mut GuestEngine, address: u64) -> remu64::Result<HookAction> {
+        self.attempted_rip = address;
+        Ok(HookAction::Continue)
+    }
+
     fn on_code(
         &mut self,
         engine: &mut GuestEngine,
@@ -441,6 +454,7 @@ pub fn run(request: &HandlerRun) -> Result<HandlerTrace> {
     }
 
     let mut hooks = TracingHooks {
+        attempted_rip: request.start,
         recorder: DeltaRecorder::new(),
         zero_fill: ZeroPageFiller::new(),
     };
@@ -448,7 +462,7 @@ pub fn run(request: &HandlerRun) -> Result<HandlerTrace> {
         return Err(Refusal::ZeroFillEnabled.into());
     }
 
-    let result = vm.engine.emu_start_with_hooks(
+    let result = vm.engine.emu_start_with_reason(
         request.start,
         request.stop,
         0,
@@ -458,30 +472,14 @@ pub fn run(request: &HandlerRun) -> Result<HandlerTrace> {
 
     let final_state = vm.engine.context_save();
     let synthesized = hooks.zero_fill.synthesized_pages().to_vec();
-    let trace = hooks.recorder.finish(&final_state);
+    let trace = hooks.recorder.finish_for_engine(&vm.engine);
 
     let outcome = match result {
         Err(error) => RunOutcome::Faulted {
-            // See `RunOutcome::Faulted::rip`: the engine's RIP has already
-            // moved past the instruction that failed.
-            rip: trace
-                .deltas
-                .last()
-                .map_or(final_state.rip, |delta| delta.rip),
+            rip: hooks.attempted_rip,
             error: error.to_string(),
         },
-        Ok(()) if final_state.rip == request.stop => RunOutcome::ReachedStop,
-        Ok(())
-            if request.max_instructions > 0 && trace.deltas.len() >= request.max_instructions =>
-        {
-            RunOutcome::InstructionLimit {
-                cap: request.max_instructions,
-                rip: final_state.rip,
-            }
-        }
-        Ok(()) => RunOutcome::StoppedEarly {
-            rip: final_state.rip,
-        },
+        Ok(stop) => RunOutcome::from_clean_stop(stop, request.max_instructions, final_state.rip),
     };
 
     if !synthesized.is_empty() {
@@ -497,4 +495,25 @@ pub fn run(request: &HandlerRun) -> Result<HandlerTrace> {
         thread_id: context.thread_id,
         entry_rip: request.start,
     })
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::RunOutcome;
+    use remu64::RunStop;
+
+    #[test]
+    fn reporting_hook_and_deadline_are_partial_even_at_the_requested_rip() {
+        let rip = 0x1001;
+        for reason in [RunStop::Stopped, RunStop::Timeout] {
+            let outcome = RunOutcome::from_clean_stop(reason, 1, rip);
+            assert_eq!(outcome, RunOutcome::StoppedEarly { rip });
+            assert!(!outcome.reached_stop());
+        }
+        assert_eq!(
+            RunOutcome::from_clean_stop(RunStop::InstructionLimit, 1, rip),
+            RunOutcome::InstructionLimit { cap: 1, rip }
+        );
+        assert!(RunOutcome::from_clean_stop(RunStop::Until, 1, rip).reached_stop());
+    }
 }
