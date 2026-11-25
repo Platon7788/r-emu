@@ -2156,6 +2156,14 @@ the backing committed it. A repaired and restarted REP can have multiple
 records at the same RIP. Cooperative cancellation does not interrupt a
 memory backend or host callback that has not returned.
 
+**Reading many CPU states from an exported trace.** For one boundary, use
+`trace.state_before(i)`. For a forward scan use `trace.visit_states(|i, cpu| ...)`
+instead of calling `state_before` in a loop. The callback borrows the initial
+CPU at index 0 and sees each subsequent boundary (including the final state)
+after one more delta is applied. Even an empty trace has boundary 0. Return
+`ControlFlow::Break(value)` to stop immediately, or `ControlFlow::Continue(())`
+to keep scanning. Use the ordinal, not RIP, to distinguish restart attempts.
+
 **Declining unsupported SIMD exception delivery.** Use
 `engine.emu_start_checked_mxcsr(begin, until, timeout, count, &mut NoHooks)`
 on each start or restart when a masked SSE result would be misleading. Match

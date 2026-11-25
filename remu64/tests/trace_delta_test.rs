@@ -13,7 +13,7 @@
 //! 1. **The reconstructed state equals the engine's own.** Not at the end only:
 //!    at *every* instruction boundary. A witness hook records `engine.cpu` at
 //!    each `on_code` and `context_save()` after the run; the parsed trace's
-//!    `state_before(i)` must equal witness `i` for every `i`, across all 83
+//!    the state at boundary `i` must equal witness `i` for every `i`, across all 83
 //!    scalar fields of `CpuState`.
 //! 2. **There is a floor under the comparison.** An export of an empty trace
 //!    would satisfy "everything that round-tripped, round-tripped" perfectly,
@@ -162,13 +162,19 @@ fn the_parsed_trace_reconstructs_every_state_the_engine_had() {
     );
 
     let mut fields = 0usize;
-    for (i, state) in run.states.iter().enumerate() {
+    let mut boundaries = 0;
+    let result = trace.visit_states(|i, state| {
+        assert_eq!(i, boundaries);
         fields += compare_states(
             &format!("state before instruction {i}"),
-            &trace.state_before(i),
             state,
+            &run.states[i],
         );
-    }
+        boundaries += 1;
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    assert!(result.is_continue());
+    assert_eq!(boundaries, run.states.len());
 
     // The end state twice over: once as the last witness, once as `replay()`.
     fields += compare_states(
@@ -642,3 +648,6 @@ fn trace_reader_validates_record_identity_not_rip_uniqueness() {
         assert!(error.to_string().contains(reason), "{records:?}: {error}");
     }
 }
+
+#[path = "common/trace_visit.rs"]
+mod trace_visit;

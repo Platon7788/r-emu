@@ -77,6 +77,7 @@ use crate::f80::F80;
 use crate::hooks::HookManager;
 use crate::memory::MemoryTrait;
 use std::io::{Error, ErrorKind, Result as IoResult};
+use std::ops::ControlFlow;
 
 /// First eight bytes of every trace file.
 pub const MAGIC: [u8; 8] = *b"RMU64TRC";
@@ -375,11 +376,49 @@ impl Trace {
         state
     }
 
+    /// Visit CPU states in execution order without replaying earlier deltas twice.
+    ///
+    /// Boundary zero is the initial state. Boundary `i + 1` is the state after
+    /// applying `deltas[i]`; the last boundary equals [`Self::replay`]. An empty
+    /// trace visits just the initial state. A repeated RIP or an instruction
+    /// with no register writes still has its own boundary.
+    ///
+    /// Return [`ControlFlow::Break`] to stop with a value before applying the
+    /// next delta. The callback borrows the current state: copy only the fields
+    /// you need, or clone the state if you want to keep a snapshot. The scan
+    /// uses at most one working copy of the CPU and does not modify the trace.
+    ///
+    /// ```
+    /// use remu64::trace::Trace;
+    /// use std::ops::ControlFlow;
+    ///
+    /// fn first_at(trace: &Trace, rip: u64) -> Option<usize> {
+    ///     trace.visit_states(|i, cpu| {
+    ///         if cpu.rip == rip { ControlFlow::Break(i) } else { ControlFlow::Continue(()) }
+    ///     }).break_value()
+    /// }
+    /// ```
+    pub fn visit_states<B>(
+        &self,
+        mut visit: impl FnMut(usize, &CpuState) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        visit(0, &self.initial)?;
+        if !self.deltas.is_empty() {
+            let mut state = self.initial.clone();
+            for (i, delta) in self.deltas.iter().enumerate() {
+                apply_writes(&mut state, &delta.writes);
+                visit(i + 1, &state)?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     /// The state as of just *before* instruction `index` ran, reconstructed
     /// from the base state and the deltas ahead of it.
     ///
     /// `index == deltas.len()` yields the final state, which is what
-    /// [`Trace::replay`] returns.
+    /// [`Trace::replay`] returns. Use [`Self::visit_states`] to scan multiple
+    /// consecutive boundaries in one pass.
     pub fn state_before(&self, index: usize) -> CpuState {
         let mut state = self.initial.clone();
         for delta in self.deltas.iter().take(index) {

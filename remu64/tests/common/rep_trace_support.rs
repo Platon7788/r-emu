@@ -319,15 +319,16 @@ fn run_rep_trace<M: MemoryTrait>(mut e: Engine<M>, backing: &str) -> Vec<u8> {
             "access order or attribution in attempt {i}"
         );
     }
-    for (i, state) in [&initial, &paused, &faulted, &finished]
-        .into_iter()
-        .enumerate()
-    {
-        assert_eq!(
-            compare_states("restart boundary", &trace.state_before(i), state),
-            CPU_STATE_FIELDS
-        );
-    }
+    let expected = [&initial, &paused, &faulted, &finished];
+    let mut seen = 0;
+    let result = trace.visit_states(|i, state| {
+        assert_eq!(i, seen);
+        assert_eq!(compare_states("restart boundary", state, expected[i]), CPU_STATE_FIELDS);
+        seen += 1;
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    assert!(result.is_continue());
+    assert_eq!(seen, expected.len());
     assert_eq!(
         compare_states("final replay", &trace.replay(), &finished),
         CPU_STATE_FIELDS
