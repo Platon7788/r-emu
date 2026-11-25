@@ -535,3 +535,38 @@ fn float_width_daz_preserves_sign_and_gradual_output() {
         }
     }
 }
+
+// Rounding toward -infinity distinguishes the value; truncation distinguishes
+// the inexact flag even when both integer results are zero.
+#[test]
+fn float_to_int_daz_precedes_rounding_and_truncation() {
+    for daz in [false, true] {
+        for truncate in [false, true] {
+            let mode = 0x3f84 | if daz { 0x40 } else { 0 }; // round down, ZE preset
+            let mut e = engine();
+            e.reg_write(Register::RAX, u64::MAX);
+            e.memory.write_u32(AREA, mode).unwrap();
+            e.memory.write_u32(AREA + 8, 0x8000_0001).unwrap();
+            let code = assemble(|a| {
+                a.ldmxcsr(dword_ptr(rsi))?;
+                if truncate {
+                    a.cvttss2si(eax, dword_ptr(rsi + 8))
+                } else {
+                    a.cvtss2si(eax, dword_ptr(rsi + 8))
+                }
+            });
+            e.memory.write(CODE, &code).unwrap();
+            e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+            let expected = if daz || truncate {
+                0
+            } else {
+                u64::from(u32::MAX)
+            };
+            assert_eq!(
+                (e.reg_read(Register::RAX), e.cpu.mxcsr),
+                (expected, mode | if daz { 0 } else { 0x20 }),
+                "CVTSS2SI DAZ={daz} truncate={truncate}"
+            );
+        }
+    }
+}

@@ -89,7 +89,9 @@
 //!   forms, normalize both inputs before the sum. MUL/DIV normalize inputs
 //!   before checking for invalid operations and zero divisors. Conversions
 //!   between f32 and f64 apply DAZ in the source precision before conversion
-//!   and status calculation. This is not general FTZ/DAZ support.
+//!   and status calculation. Rounded and truncating conversions to signed
+//!   GPRs or packed doublewords also apply DAZ before integer conversion.
+//!   This is not general FTZ/DAZ support.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
@@ -745,18 +747,18 @@ pub(crate) fn int_to_float_flags<D: SseFloat>(int: i64) -> u32 {
 /// and `+2^63` does not — to be wrong. Task 102's registry called this "a wire
 /// away", and this is the wire.
 ///
-/// **A single-precision source is widened to `f64` by the caller and that is not
-/// an approximation.** Every `f32` is exactly an `f64`, so "does rounding change
-/// the value" is the same question at either width; and the rule names no other
-/// property of the source format, because the one that would differ — the
-/// denormal-operand exception — is not raised by this direction at all.
-/// Measured: `CVTSS2SI eax, <largest subnormal single>` reports `PE` alone.
-pub(crate) fn flagged_float_to_int(
+/// Apply DAZ in the original precision, before a subnormal single can
+/// become a normal double. After that step widening is exact, so both widths
+/// can share rounding, range checks and inexact classification. With DAZ off,
+/// a subnormal source raises PE, not DE; with DAZ on it is an exact zero.
+pub(crate) fn flagged_float_to_int<T: SseFloat + Into<f64>>(
     flags: &FpFlags,
-    value: f64,
+    src: T,
     dst_bits: u32,
     mode: RoundingMode,
+    mxcsr: u32,
 ) -> i64 {
+    let value = src.with_daz(mxcsr).into();
     let (int, invalid) = float_to_int_checked(value, dst_bits, mode);
     flags.raise(if invalid {
         // Not `IE | PE`, even when the value that did not fit was also
@@ -1710,7 +1712,7 @@ mod tests {
         const NEG_TWO_POW_63: f64 = f64::from_bits(0xC3E0_0000_0000_0000);
         let take = |value: f64, dst_bits: u32, mode: RoundingMode| {
             let flags = FpFlags::new();
-            let int = flagged_float_to_int(&flags, value, dst_bits, mode);
+            let int = flagged_float_to_int(&flags, value, dst_bits, mode, 0x1f80);
             (int, flags.take())
         };
         assert_eq!(take(1.0, 64, RoundingMode::Nearest).1, 0);

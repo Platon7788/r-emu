@@ -405,10 +405,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// about the out-of-range answer, which is `float_to_int_checked`'s integer
     /// indefinite and not a saturated `i32::MAX`.
     fn cvtps2dq(&mut self, inst: &Instruction, mode: RoundingMode, vex: bool) -> Result<()> {
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.convert_packed(inst, "CVTPS2DQ", 32, 32, vex, |v| {
-            let lane = f64::from(f32::from_bits(v as u32));
-            flagged_float_to_int(&flags, lane, 32, mode) as u32 as u64
+            let lane = f32::from_bits(v as u32);
+            flagged_float_to_int(&flags, lane, 32, mode, mxcsr) as u32 as u64
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
@@ -417,9 +418,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// `CVTPD2DQ`/`CVTTPD2DQ`: double-precision lanes to signed doublewords,
     /// with the same rounding split as [`cvtps2dq`](Self::cvtps2dq).
     fn cvtpd2dq(&mut self, inst: &Instruction, mode: RoundingMode, vex: bool) -> Result<()> {
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.convert_packed(inst, "CVTPD2DQ", 64, 32, vex, |v| {
-            flagged_float_to_int(&flags, f64::from_bits(v), 32, mode) as u32 as u64
+            flagged_float_to_int(&flags, f64::from_bits(v), 32, mode, mxcsr) as u32 as u64
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
@@ -649,18 +651,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ) -> Result<()> {
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src = self.sse_scalar_source(inst, 1, src_bits, what)?;
-        let value = if src_bits == 32 {
-            f64::from(f32::from_bits(src as u32))
-        } else {
-            f64::from_bits(src as u64)
-        };
         let dst_bits = if self.is_64bit_register(dst_reg) {
             64
         } else {
             32
         };
         let flags = FpFlags::new();
-        let int = flagged_float_to_int(&flags, value, dst_bits, mode);
+        let mxcsr = self.engine.cpu.mxcsr;
+        let int = if src_bits == 32 {
+            flagged_float_to_int(&flags, f32::from_bits(src as u32), dst_bits, mode, mxcsr)
+        } else {
+            flagged_float_to_int(&flags, f64::from_bits(src as u64), dst_bits, mode, mxcsr)
+        };
         self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_reg(dst_reg, int as u64)
     }

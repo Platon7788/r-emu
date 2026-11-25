@@ -1587,7 +1587,7 @@ fn vex_narrowing_value_and_flags_at_the_range_boundaries() {
 // executes exactly the bytes given to the emulator and captures all MXCSR bits.
 fn compare_unary_boundaries(bytes: &[u8], width: u32, wide: bool, extra: &[u64]) -> usize {
     use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
-    use crate::state::{RSP_INDEX, X86State};
+    use crate::state::{RAX_INDEX, RSP_INDEX, X86State};
 
     let (normal, four, max, snan) = if width == 32 {
         (0x0080_0000u64, 0x4080_0000, 0x7f7f_ffff, 0x7f80_0042)
@@ -1605,6 +1605,7 @@ fn compare_unary_boundaries(bytes: &[u8], width: u32, wide: bool, extra: &[u64])
     let stack = vec![0; STACK_HI - STACK_LO];
     let mut input = X86State::zeroed();
     input.gpr[RSP_INDEX] = oracle.stack_pointer();
+    input.gpr[RAX_INDEX] = 0xfedc_ba98_7654_3210; // observe zero-extension of r32 writes
     input.xmm[0] = 0x0123_4567_89ab_cdef_1020_3040_5060_7080;
     input.ymm_hi[0] = !input.xmm[0];
     input.xmm[1] = !input.xmm[0]; // distinct merge source for VEX scalar
@@ -1665,8 +1666,18 @@ fn compare_unary_boundaries(bytes: &[u8], width: u32, wide: bool, extra: &[u64])
                     crate::remu::run(bytes, &input, oracle.data_base(), &stack, wide).unwrap();
                 assert_eq!(end, crate::remu::CODE_BASE + bytes.len() as u64);
                 assert_eq!(
-                    (cpu.xmm[0], wide.then_some(cpu.ymm_hi[0]), cpu.mxcsr),
-                    (hw.xmm[0], wide.then_some(hw.ymm_hi[0]), hw.mxcsr),
+                    (
+                        cpu.gpr[RAX_INDEX],
+                        cpu.xmm[0],
+                        wide.then_some(cpu.ymm_hi[0]),
+                        cpu.mxcsr
+                    ),
+                    (
+                        hw.gpr[RAX_INDEX],
+                        hw.xmm[0],
+                        wide.then_some(hw.ymm_hi[0]),
+                        hw.mxcsr
+                    ),
                     "unary {bytes:02x?} bits={width} lo={lo:x?} hi={hi:x?} mxcsr={:x}",
                     input.mxcsr
                 );
@@ -2098,4 +2109,76 @@ fn binary_daz_against_hardware(family: BinaryDazCases) {
     };
     assert_eq!(comparisons, form_count * rows * 16);
     println!("{family:?} DAZ: {comparisons} hardware comparisons across {form_count} forms");
+}
+
+#[test]
+fn float_to_int_daz_against_hardware() {
+    let avx = crate::avx::host_has_avx();
+    let mut forms = Vec::new();
+    macro_rules! scalar {
+        ($bits:literal, $sse:ident, $vex:ident) => {{
+            forms.extend([
+                ($bits, asm(|a| a.$sse(eax, xmm2))),
+                ($bits, asm(|a| a.$sse(rax, xmm2))),
+            ]);
+            if avx {
+                forms.extend([
+                    ($bits, asm(|a| a.$vex(eax, xmm2))),
+                    ($bits, asm(|a| a.$vex(rax, xmm2))),
+                ]);
+            }
+        }};
+    }
+    macro_rules! packed {
+        ($bits:literal, $sse:ident, $vex:ident, $wide_dst:ident) => {{
+            forms.push(($bits, asm(|a| a.$sse(xmm0, xmm2))));
+            if avx {
+                forms.extend([
+                    ($bits, asm(|a| a.$vex(xmm0, xmm2))),
+                    ($bits, asm(|a| a.$vex($wide_dst, ymm2))),
+                ]);
+            }
+        }};
+    }
+    scalar!(32, cvtss2si, vcvtss2si);
+    scalar!(32, cvttss2si, vcvttss2si);
+    scalar!(64, cvtsd2si, vcvtsd2si);
+    scalar!(64, cvttsd2si, vcvttsd2si);
+    packed!(32, cvtps2dq, vcvtps2dq, ymm0);
+    packed!(32, cvttps2dq, vcvttps2dq, ymm0);
+    packed!(64, cvtpd2dq, vcvtpd2dq, xmm0);
+    packed!(64, cvttpd2dq, vcvttpd2dq, xmm0);
+    let mut count = 0;
+    let form_count = forms.len();
+    for (width, bytes) in forms {
+        let raw = |x: f64| {
+            if width == 32 {
+                u64::from((x as f32).to_bits())
+            } else {
+                x.to_bits()
+            }
+        };
+        let sign = 1u64 << (width - 1);
+        let p31 = raw(2147483648.0);
+        let p63 = raw(9223372036854775808.0);
+        // +/- limits, including a fractional overflow where IE suppresses PE.
+        let extra = [
+            raw(0.5),
+            raw(-0.5),
+            raw(1.5),
+            raw(-1.5),
+            p31 - 1,
+            p31,
+            sign | p31,
+            sign | (p31 + 1),
+            p63 - 1,
+            p63,
+            sign | p63,
+            sign | (p63 + 1),
+            raw(2147483647.5),
+            raw(-2147483648.5),
+        ];
+        count += compare_unary_boundaries(&bytes, width, avx, &extra);
+    }
+    println!("float-to-int DAZ: {count} hardware comparisons across {form_count} forms");
 }
