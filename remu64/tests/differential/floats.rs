@@ -2292,3 +2292,99 @@ fn float_to_int_daz_against_hardware() {
     }
     println!("float-to-int DAZ: {count} hardware comparisons across {form_count} forms");
 }
+
+// Finite products (and a single invalid product) avoid comparing the
+// implementation-dependent choice between multiple horizontal NaN payloads.
+#[test]
+fn dot_product_mxcsr_against_hardware() {
+    use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
+    use crate::state::{RSP_INDEX, X86State};
+    let avx = crate::avx::host_has_avx();
+    if !std::is_x86_feature_detected!("sse4.1")
+        || crate::mxcsr_mask::host_mxcsr_mask() & 0x8040 != 0x8040
+    {
+        assert_ne!(
+            std::env::var("REMU64_REQUIRE_AVX").as_deref(),
+            Ok("1"),
+            "strict dot-product oracle requires SSE4.1, DAZ and FTZ"
+        );
+        return;
+    }
+    let stack = vec![0; STACK_HI - STACK_LO];
+    let mut count = 0;
+    for mask in [
+        0x00u32, 0x0f, 0x10, 0x11, 0x23, 0x35, 0x41, 0x82, 0xf0, 0xff,
+    ] {
+        let mut forms = vec![
+            (32, false, asm(|a| a.dpps(xmm0, xmm2, mask))),
+            (64, false, asm(|a| a.dppd(xmm0, xmm2, mask))),
+        ];
+        if avx {
+            forms.extend([
+                (32, true, asm(|a| a.vdpps(xmm0, xmm1, xmm2, mask))),
+                (32, true, asm(|a| a.vdpps(ymm0, ymm1, ymm2, mask))),
+                (64, true, asm(|a| a.vdppd(xmm0, xmm1, xmm2, mask))),
+            ]);
+        }
+        for (width, vex, bytes) in forms {
+            let mut oracle = NativeOracle::new();
+            oracle.compile(&bytes, avx).unwrap();
+            let mut input = X86State::zeroed();
+            input.gpr[RSP_INDEX] = oracle.stack_pointer();
+            let sign = 1u64 << (width - 1);
+            let (one, n) = if width == 32 {
+                (0x3f80_0000u64, 1 << 23)
+            } else {
+                (0x3ff0_0000_0000_0000, 1 << 52)
+            };
+            let half = one - n;
+            let inf = sign - n;
+            let pack = |v: [u64; 4], offset: usize| {
+                (0..128 / width).fold(0u128, |p, i| {
+                    p | (u128::from(v[(i as usize + offset) % 4]) << (width * i))
+                })
+            };
+            for (lhs, rhs) in [
+                ([n, n, n, n], [half, half, half, half]),
+                ([sign | n, n, 0, sign], [half, one, one, one]),
+                ([n + 1, sign | n, sign | 1, 1], [one; 4]),
+                ([1, sign | 1, n - 1, sign | (n - 1)], [one + n; 4]),
+                (
+                    [one + 1, sign | one, one, sign | one],
+                    [one - 1, one, one, one],
+                ),
+                ([inf - 1, n, one, sign], [one + n, half, one, one]),
+                ([0, one, 1, sign | one], [inf, one, one, one]),
+                ([sign, sign, 0, 0], [one; 4]),
+            ] {
+                let src = usize::from(vex);
+                input.xmm[0] = 0x1234;
+                input.ymm_hi[0] = !0;
+                input.xmm[src] = pack(lhs, 0);
+                input.xmm[2] = pack(rhs, 0);
+                input.ymm_hi[src] = pack(lhs, 2);
+                input.ymm_hi[2] = pack(rhs, 2);
+                for rc in 0..4 {
+                    for control in [0, 0x14, 0x40, 0x54, 0x8000, 0x8014, 0x8040, 0x8054] {
+                        input.mxcsr = 0x1f80 | (rc << 13) | control;
+                        let (hw, _) = oracle.run(&input, &stack);
+                        assert!(oracle.last_fault().is_none());
+                        let (cpu, _, end) =
+                            crate::remu::run(&bytes, &input, oracle.data_base(), &stack, avx)
+                                .unwrap();
+                        assert_eq!(end, crate::remu::CODE_BASE + bytes.len() as u64);
+                        assert_eq!(
+                            (cpu.xmm[0], avx.then_some(cpu.ymm_hi[0]), cpu.mxcsr),
+                            (hw.xmm[0], avx.then_some(hw.ymm_hi[0]), hw.mxcsr),
+                            "dot {bytes:02x?} lhs={lhs:x?} rhs={rhs:x?} mxcsr={:#x}",
+                            input.mxcsr
+                        );
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(count, if avx { 12800 } else { 5120 });
+    println!("dot: {count} hardware comparisons");
+}

@@ -336,6 +336,10 @@ result to a zero of the same sign and sets UE and PE, even when the unflushed
 subnormal was exact. An exact zero does not itself raise these flags. Each
 packed lane is handled independently. For FMA only the final fused result is
 flushed, never the intermediate product. Pre-existing sticky flags are retained.
+SSE/VEX dot products apply guest rounding, DAZ and masked FTZ to each
+selected multiply and each add in the horizontal sum. Masking an input
+skips its multiply; masking the output alone does not suppress sticky flags.
+The choice between simultaneous horizontal NaN payloads is not portable.
 This is not general FTZ/DAZ or unmasked exception support.
 
 **Win64 ellipsis arguments.** Use `execute_win64_variadic_function(va, named, tail, return_kind)`

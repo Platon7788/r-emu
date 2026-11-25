@@ -222,3 +222,23 @@ fn vdppd_computes_the_same_product() {
     assert_eq!(run_vdppd([2.0, 3.0], [5.0, 7.0], 0x33), [31.0, 31.0]);
     assert_eq!(run_vdppd([2.0, 3.0], [5.0, 7.0], 0x13), [10.0, 10.0]);
 }
+
+#[test]
+fn dot_masks_select_work_not_flags() {
+    // The selected finite product is tiny and exact, then FTZ flushes it.
+    // Masking all outputs must not suppress that arithmetic or its flags.
+    for imm in [0x10, 0x11, 0x01] {
+        let mut e = engine();
+        e.cpu.mxcsr = 0x9f84;
+        e.xmm_write(Register::XMM0, pack_pd([f64::MIN_POSITIVE, 0.0]));
+        e.xmm_write(Register::XMM1, pack_pd([0.5, f64::INFINITY]));
+        let code = [0x66, 0x0f, 0x3a, 0x41, 0xc1, imm];
+        e.memory.write(CODE, &code).unwrap();
+        e.emu_start(CODE, 0, 0, 1).unwrap();
+        assert_eq!(
+            (e.xmm_read(Register::XMM0), e.cpu.mxcsr),
+            (0, if imm & 0x10 == 0 { 0x9f84 } else { 0x9fb4 }),
+            "dot input/output mask {imm:#x}"
+        );
+    }
+}

@@ -20,8 +20,8 @@
 //! cases, a second place for them to be *differently* wrong.
 
 use super::fp_exceptions::{
-    FpFlags, flagged_float_to_int, flagged_round, int_to_float_flags, narrow_with_flags,
-    widen_with_flags,
+    AddSub, FpFlags, flagged_float_to_int, flagged_mul, flagged_round, int_to_float_flags,
+    narrow_with_flags, widen_with_flags,
 };
 use super::sse_arithmetic::map_lanes;
 use super::{RoundingMode, SseFloat};
@@ -164,7 +164,7 @@ fn put_element(dest: &mut [u128; 2], index: u32, bits: u32, value: u64) {
 /// rather than the payload, `tests/dpps_test.rs` holds the exact cases, and the
 /// `KNOWN_FINDINGS` entry in `tests/differential/encoding_fuzz.rs` is where the
 /// sampler's ~13-in-5,000,000 sightings are accounted for.
-fn dot_product<T>(src1: u128, src2: u128, imm8: u8) -> u128
+fn dot_product<T>(src1: u128, src2: u128, imm8: u8, mxcsr: u32, flags: &FpFlags) -> u128
 where
     T: SseFloat + Default + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
 {
@@ -173,10 +173,11 @@ where
     for i in 0..lanes {
         if imm8 & (1 << (4 + i)) != 0 {
             let shift = i * T::LANE_BITS;
-            t[i as usize] = crate::engine::instructions::sse_binary(
+            t[i as usize] = flagged_mul(
+                flags,
+                mxcsr,
                 T::from_lane(src1 >> shift),
                 T::from_lane(src2 >> shift),
-                |a, b| a * b,
             );
         }
     }
@@ -188,12 +189,14 @@ where
     // differential oracle's `vdppd xmm imm 0x31` case on the first draw that
     // multiplied a zero by a negative number; a comment three lines up used to
     // claim the collapse was exact.
-    let add = |a: T, b: T| crate::engine::instructions::sse_binary(a, b, |x, y| x + y);
+    let sums = AddSub::new(mxcsr);
+    let add = |a: T, b: T| sums.add(a, b);
     let total = if lanes == 2 {
         add(t[0], t[1])
     } else {
         add(add(t[0], t[1]), add(t[2], t[3]))
     };
+    flags.raise(sums.flags());
 
     let mut result = 0u128;
     for i in 0..lanes {
@@ -789,16 +792,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     where
         T: SseFloat + Default + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
     {
-        let imm8 = inst.immediate8();
+        let mxcsr = self.engine.cpu.mxcsr;
+        let flags = FpFlags::new();
+        let dot = |a, b, mask| dot_product::<T>(a, b, mask, mxcsr, &flags);
         if vex {
-            return self
-                .execute_vex_binop_imm(inst, what, move |a, b, _, _| dot_product::<T>(a, b, imm8));
+            self.execute_vex_binop_imm(inst, what, |a, b, mask, _| dot(a, b, mask))?;
+        } else {
+            let dst_reg = self.convert_register(inst.op_register(0))?;
+            let src = self.sse_source_128(inst, what)?;
+            let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+            self.engine
+                .cpu
+                .try_write_xmm_legacy(dst_reg, dot(dst, src, inst.immediate8()))?;
         }
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src = self.sse_source_128(inst, what)?;
-        let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = dot_product::<T>(dst, src, imm8);
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_dpps(&mut self, inst: &Instruction) -> Result<()> {
