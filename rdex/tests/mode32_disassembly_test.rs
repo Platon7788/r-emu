@@ -390,6 +390,65 @@ fn the_roster_is_made_of_encodings_the_two_modes_disagree_about() {
     );
 }
 
+/// Reusing the formatter must not carry one instruction's width into the next.
+/// A ten-byte immediate also exercises the hex column extending past 26 bytes.
+#[test]
+fn numeric_trace_columns_survive_reuse_toggle_and_sink_failure() {
+    colored::control::set_override(false);
+    let sink = Captured::default();
+    let mut tracer = InstructionTracer::new_with_output(false, Box::new(sink.clone()));
+    let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode64);
+    engine.reg_write(remu64::Register::RAX, 0x1234);
+    let long = [0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8]; // mov rax, imm64
+    let short = [0x48, 0xff, 0xc0]; // inc rax
+
+    tracer.trace_instruction(IP, &short, &engine, None).unwrap();
+    assert_eq!(tracer.get_instruction_count(), 0);
+    assert!(sink.text().is_empty());
+    tracer.set_enabled(true);
+    for bytes in [&long[..], &short, &long] {
+        tracer.trace_instruction(IP, bytes, &engine, None).unwrap();
+    }
+    let text = sink.text();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    for (i, (line, bytes)) in lines.iter().zip([&long[..], &short, &long]).enumerate() {
+        // Independent plain rendering; placing a suffix after a *minimum*
+        // width also handles an overlong disassembly without truncation.
+        let (_, disasm) = read_at(64, bytes);
+        let hex = bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body = format!("{hex:26} {disasm}");
+        let expected = format!(
+            "[{:06}] 0x{IP:016x} {body:59}  \t RAX=0000000000001234",
+            i + 1
+        );
+        assert_eq!(**line, expected);
+    }
+
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut tracer = InstructionTracer::new_with_output(true, Box::new(Broken));
+    let err = tracer
+        .trace_instruction(IP, &short, &engine, None)
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(tracer.get_instruction_count(), 1);
+}
+
 /// A trace of a `Mode32` guest names the instruction the guest actually ran.
 #[test]
 fn a_mode32_trace_names_the_instruction_the_guest_ran() {

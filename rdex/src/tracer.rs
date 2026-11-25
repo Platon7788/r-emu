@@ -46,17 +46,20 @@ fn decoder_bitness(mode: EngineMode) -> u32 {
 
 struct ColorFormatterOutput {
     result: String,
+    plain_bytes: usize,
 }
 
 impl ColorFormatterOutput {
     fn new() -> Self {
         Self {
             result: String::new(),
+            plain_bytes: 0,
         }
     }
 
     fn clear(&mut self) {
         self.result.clear();
+        self.plain_bytes = 0;
     }
 
     fn get_result(&self) -> &str {
@@ -66,6 +69,8 @@ impl ColorFormatterOutput {
 
 impl FormatterOutput for ColorFormatterOutput {
     fn write(&mut self, text: &str, kind: FormatterTextKind) {
+        // Count the original token, not the ANSI escapes in its rendering.
+        self.plain_bytes += text.len();
         let colored_text = match kind {
             FormatterTextKind::Directive | FormatterTextKind::Keyword => text.bright_yellow(),
             FormatterTextKind::Prefix | FormatterTextKind::Mnemonic => text.red().bold(),
@@ -114,10 +119,8 @@ impl InstructionTracer {
     /// The same tracer writing somewhere other than stdout — a file, or a
     /// buffer a test can assert on.
     ///
-    /// **Nothing in this workspace calls it**, so the colour question it
-    /// raises has never been answered: the output is written with ANSI escape
-    /// codes unconditionally (`colored` decides by looking at *stdout*, not at
-    /// this sink), so a caller redirecting to a file gets escapes in it.
+    /// Colour selection follows `colored`'s process-wide policy, not the
+    /// destination writer. With colour enabled, a file receives ANSI escapes too.
     pub fn new_with_output(enabled: bool, output: Box<dyn Write>) -> Self {
         InstructionTracer {
             formatter: IntelFormatter::new(),
@@ -213,10 +216,8 @@ impl InstructionTracer {
         self.formatter
             .format(&instruction, &mut self.formatter_output);
 
-        // Create a plain text version for proper width formatting
-        let mut plain = String::new();
-        self.formatter.format(&instruction, &mut plain);
-        let pad = 32usize.saturating_sub(plain.len() + (hex_bytes.len().saturating_sub(26)));
+        let pad = 32usize
+            .saturating_sub(self.formatter_output.plain_bytes + hex_bytes.len().saturating_sub(26));
 
         let colored_disasm = format!(
             "{}{}",
