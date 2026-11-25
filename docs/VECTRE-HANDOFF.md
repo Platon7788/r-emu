@@ -308,7 +308,9 @@ cancellation, arbitrary PE/dump handling, speed, or the full release gate.
 `MXCSR.DAZ` is set. For MIN/MAX this happens before comparing the two operands:
 a tie selects the second operand, including its zero sign. Scalar `COMIS*` and
 `UCOMIS*` (including VEX) also apply DAZ before setting the integer flags:
-a negative subnormal compares equal to zero without raising DE. Pre-existing sticky
+a negative subnormal compares equal to zero without raising DE. SSE/VEX scalar
+and packed `CMP*` predicates apply DAZ to each compared lane before producing
+its mask and exception flags; scalar merge lanes are not compared. Pre-existing sticky
 flags are retained. This is not general DAZ, flush-to-zero or unmasked exception
 support for all floating-point instructions.
 

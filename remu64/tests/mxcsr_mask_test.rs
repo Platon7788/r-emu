@@ -321,3 +321,29 @@ fn guest_daz_controls_comisd_condition_codes() {
         );
     }
 }
+
+// CMPSD must compare only the low lane; the high lane is a payload, not an input.
+#[test]
+fn guest_daz_changes_predicate_mask_not_scalar_merge() {
+    let upper = u128::from(0x7ff0_0000_0000_0042u64) << 64;
+    let tiny = 0x8000_0000_0000_0001u64;
+    for daz in [false, true] {
+        let mut e = engine();
+        let mode = 0x1fa0 | if daz { 1 << 6 } else { 0 };
+        e.memory.write_u32(AREA, mode).unwrap();
+        e.memory.write_u64(AREA + 8, tiny).unwrap();
+        e.ymm_write(Register::YMM0, [upper, u128::MAX]);
+        let code = assemble(|a| {
+            a.ldmxcsr(dword_ptr(rsi))?;
+            a.cmpsd_3(xmm0, qword_ptr(rsi + 8), 0u32)
+        });
+        e.memory.write(CODE, &code).unwrap();
+        e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+        let mask = if daz { u128::from(u64::MAX) } else { 0 };
+        assert_eq!(
+            (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+            ([upper | mask, u128::MAX], mode | if daz { 0 } else { 2 }),
+            "CMPSD DAZ={daz}"
+        );
+    }
+}

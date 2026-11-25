@@ -1770,3 +1770,91 @@ fn scalar_compare_daz_against_hardware() {
     assert_eq!(comparisons, if avx { 640 } else { 320 });
     println!("COMIS/UCOMIS DAZ: {comparisons} hardware comparisons");
 }
+
+// Exercise each legal predicate on raw lane bits. Always run legacy SSE;
+// capture the upper half for legacy as well when the host supports AVX.
+#[test]
+fn compare_mask_daz_against_hardware() {
+    use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
+    use crate::state::{RSP_INDEX, X86State};
+
+    const DAZ: u32 = 1 << 6;
+    if mxcsr_mask::host_mxcsr_mask() & DAZ == 0 {
+        assert_ne!(
+            std::env::var("REMU64_REQUIRE_AVX").as_deref(),
+            Ok("1"),
+            "strict comparison requires host DAZ"
+        );
+        return;
+    }
+    let avx = crate::avx::host_has_avx();
+    let stack = vec![0; STACK_HI - STACK_LO];
+    let mut comparisons = 0;
+    for imm in 0..32u32 {
+        let mut forms = Vec::new();
+        if imm < 8 {
+            forms.extend([
+                (32, false, asm(|a| a.cmpss(xmm0, xmm2, imm))),
+                (64, false, asm(|a| a.cmpsd_3(xmm0, xmm2, imm))),
+                (32, false, asm(|a| a.cmpps(xmm0, xmm2, imm))),
+                (64, false, asm(|a| a.cmppd(xmm0, xmm2, imm))),
+            ]);
+        }
+        if avx {
+            forms.extend([
+                (32, true, asm(|a| a.vcmpss(xmm0, xmm1, xmm2, imm))),
+                (64, true, asm(|a| a.vcmpsd(xmm0, xmm1, xmm2, imm))),
+                (32, true, asm(|a| a.vcmpps(xmm0, xmm1, xmm2, imm))),
+                (64, true, asm(|a| a.vcmppd(xmm0, xmm1, xmm2, imm))),
+                (32, true, asm(|a| a.vcmpps(ymm0, ymm1, ymm2, imm))),
+                (64, true, asm(|a| a.vcmppd(ymm0, ymm1, ymm2, imm))),
+            ]);
+        }
+        for (bits, vex, bytes) in forms {
+            let mut oracle = NativeOracle::new();
+            oracle.compile(&bytes, avx).unwrap();
+            let mut input = X86State::zeroed();
+            input.gpr[RSP_INDEX] = oracle.stack_pointer();
+            let sign = 1u64 << (bits - 1);
+            let normal = if bits == 32 { 1u64 << 23 } else { 1 << 52 };
+            let snan = (sign - normal) | 7;
+            let qnan = snan | (normal >> 1);
+            let pack = |lanes: [u64; 4]| {
+                (0..128 / bits).fold(0u128, |v, i| {
+                    v | (u128::from(lanes[i as usize]) << (bits * i))
+                })
+            };
+            // Both orders in lane zero, plus NaN controls. Packed rows put
+            // other relations in the same vector and in its upper half.
+            for (a, b) in [(sign | 1, 0), (0, sign | 1), (qnan, 1), (1, snan)] {
+                let src = usize::from(vex);
+                input.xmm[0] = 0x1234;
+                input.ymm_hi[0] = 0x5678;
+                input.xmm[src] = pack([a, normal, 1, sign]);
+                input.ymm_hi[src] = pack([normal - 1, sign | normal, qnan, sign | 1]);
+                input.xmm[2] = pack([b, normal - 1, sign, 1]);
+                input.ymm_hi[2] = pack([0, sign | 1, 1, snan]);
+                for mode in [0, DAZ] {
+                    for prior in [0, 0x24] {
+                        input.mxcsr = 0x1f80 | mode | prior;
+                        let (hw, _) = oracle.run(&input, &stack);
+                        assert!(oracle.last_fault().is_none());
+                        let (cpu, _, end) =
+                            crate::remu::run(&bytes, &input, oracle.data_base(), &stack, avx)
+                                .unwrap();
+                        assert_eq!(end, crate::remu::CODE_BASE + bytes.len() as u64);
+                        assert_eq!(
+                            (cpu.xmm[0], avx.then_some(cpu.ymm_hi[0]), cpu.mxcsr),
+                            (hw.xmm[0], avx.then_some(hw.ymm_hi[0]), hw.mxcsr),
+                            "CMP mask {bytes:02x?} predicate={imm} a={a:#x} b={b:#x} mxcsr={:#x}",
+                            input.mxcsr
+                        );
+                        comparisons += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(comparisons, if avx { 3584 } else { 512 });
+    println!("CMP DAZ: {comparisons} hardware comparisons");
+}

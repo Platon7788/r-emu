@@ -1,8 +1,6 @@
-use super::fp_exceptions::{
-    FpFlags, compare_flags, flagged_compare, predicate_signals_on_quiet_nan,
-};
+use super::SseFloat;
+use super::fp_exceptions::{FpFlags, flagged_compare};
 use super::sse_arithmetic::map_compare;
-use super::{SseFloat, compare_predicate};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::Result;
@@ -37,18 +35,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// three-plus-imm8 with source 1 named separately and the upper 128 bits
     /// zeroed (or the whole 256 written). Everything else — the lane width, the
     /// predicate, the all-ones-or-all-zero result — is [`map_compare`] and
-    /// [`compare_predicate`], shared with the scalar forms below and with the
+    /// [`flagged_compare`], shared with the scalar forms below and with the
     /// legacy encodings, so no precision and no encoding can drift from another.
     fn execute_compare_packed<T: SseFloat + PartialOrd>(
         &mut self,
         inst: &Instruction,
         what: &str,
     ) -> Result<()> {
+        let mxcsr = self.engine.cpu.mxcsr;
+        let flags = FpFlags::new();
         if inst.op_count() == 4 {
             let imm = inst.immediate8();
-            let flags = FpFlags::new();
             self.execute_vex_binop_imm(inst, what, |a, b, _, _| {
-                map_compare(a, b, |x: T, y| flagged_compare(&flags, x, y, imm))
+                map_compare(a, b, |x: T, y| flagged_compare(&flags, mxcsr, x, y, imm))
             })?;
             self.raise_mxcsr(flags.take());
             return Ok(());
@@ -58,9 +57,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         // The legacy encoding carries three predicate bits, not five.
         let imm = inst.immediate(2) as u8 & 7;
-        let flags = FpFlags::new();
         let result = map_compare(dst_value, src_value, |x: T, y| {
-            flagged_compare(&flags, x, y, imm)
+            flagged_compare(&flags, mxcsr, x, y, imm)
         });
         self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
@@ -101,11 +99,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         what: &str,
     ) -> Result<()> {
         let lane_mask = (1u128 << T::LANE_BITS) - 1;
+        let mxcsr = self.engine.cpu.mxcsr;
+        let flags = FpFlags::new();
         if inst.op_count() == 4 {
             let imm = inst.immediate8();
-            let flags = FpFlags::new();
             self.execute_vex_scalar(inst, what, T::LANE_BITS, |a, b| {
-                if flagged_compare(&flags, T::from_lane(a), T::from_lane(b), imm) {
+                if flagged_compare(&flags, mxcsr, T::from_lane(a), T::from_lane(b), imm) {
                     lane_mask
                 } else {
                     0
@@ -125,8 +124,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let imm = inst.immediate(2) as u8 & 7;
         let a = T::from_lane(dst_value);
         let b = T::from_lane(src_value);
-        let matched = compare_predicate(a, b, imm);
-        self.raise_mxcsr(compare_flags(a, b, predicate_signals_on_quiet_nan(imm)));
+        let matched = flagged_compare(&flags, mxcsr, a, b, imm);
+        self.raise_mxcsr(flags.take());
         let result = (dst_value & !lane_mask) | if matched { lane_mask } else { 0 };
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
     }

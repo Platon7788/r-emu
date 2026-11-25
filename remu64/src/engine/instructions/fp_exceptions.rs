@@ -82,7 +82,9 @@
 //! * **`FTZ` and `DAZ`.** SSE/VEX `ROUND*` and floating-point `MIN*`/`MAX*`
 //!   apply DAZ before computing the result and flags. Scalar `COMIS*` and
 //!   `UCOMIS*` likewise normalize both inputs before setting RFLAGS and
-//!   classifying exceptions, including their VEX forms. This does not imply
+//!   classifying exceptions, including their VEX forms. SSE/VEX scalar and
+//!   packed `CMP*` mask predicates apply the same rule to active lanes only.
+//!   This does not imply
 //!   general FTZ/DAZ support for floating-point arithmetic.
 
 use std::cell::Cell;
@@ -1369,10 +1371,12 @@ impl MinMax {
 /// two from disagreeing about which predicate this is.
 pub(crate) fn flagged_compare<T: SseFloat + PartialOrd>(
     flags: &FpFlags,
+    mxcsr: u32,
     x: T,
     y: T,
     imm: u8,
 ) -> bool {
+    let (x, y) = (x.with_daz(mxcsr), y.with_daz(mxcsr));
     flags.raise(compare_flags(x, y, predicate_signals_on_quiet_nan(imm)));
     compare_predicate(x, y, imm)
 }
