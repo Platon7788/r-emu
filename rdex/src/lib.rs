@@ -273,7 +273,7 @@ pub use peb::{SYNTHETIC_PEB_SIZE, SyntheticPeb};
 pub use process_trait::{DynamicFunctionTable, HandleEntry, ModuleHit, ModuleInfo, ProcessTrait};
 /// Interpreter causes retained by the bare [`ExecutionController`]. Downcast the
 /// returned error to [`EmulatorError`] rather than matching its display text.
-pub use remu64::{AccessKind, EmulatorError};
+pub use remu64::{AccessKind, BudgetResource, EmulatorError};
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
 pub use thread_context::{ProcessArchitecture, ThreadContext, apply_thread_context};
 pub use unwind::{

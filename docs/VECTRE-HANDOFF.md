@@ -288,7 +288,16 @@ dependency on `remu64` nor parsing the diagnostic. It does not describe errors
 dispatched by the Windows environment. The standalone consumer tests both
 failures and a successful instruction on a synthetic PE.
 
-The schema-5 receipt records the commit, tracked worktree status, executable and
+With an installed Windows environment, a guest access violation can instead
+be an `rdex::winapi::UnhandledException`: inspect its exception record.
+For an `EmulatorError::BudgetExhausted`, match `resource` against
+`rdex::BudgetResource::{Instructions, WallTime, Calls, HostMemory}`. Its
+`limit` and `spent` are in the units of that resource. The acceptance cases
+keep each error alive across `reset_call_stack()` and a successful new call on
+the same executor. They test error forwarding, not limit enforcement or resuming
+the failed call.
+
+The schema-6 receipt records the commit, tracked worktree status, executable and
 library identities, fixture and lockfile hashes, features and diagnostics. Compare receipts from clean
 tracked trees at the same commit when handing off a candidate. The pack neither
 changes VectRE nor enables a runtime mode that needs undoing. It does not certify

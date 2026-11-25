@@ -249,7 +249,9 @@ def execute(profile, report):
     proc = command([runner, "host-lock", "--", cause_program, "--test-threads=1", "--color", "never"])
     report["controller_causes"] = dict(executable=str(cause_program), passed=checked_cases(proc.stdout, [
         "downstream::downstream_identifies_unsupported_instruction", "downstream::downstream_identifies_unmapped_read",
-        "downstream::downstream_does_not_classify_success_as_a_fault"]))
+        "downstream::downstream_does_not_classify_success_as_a_fault",
+        "downstream::executor_preserves_budget_resource_after_recovery",
+        "downstream::executor_distinguishes_guest_exception_after_recovery"]))
     for path in list(pins):
         pin(path)
     if command(["git", "rev-parse", "HEAD"]).stdout.strip() != head:
@@ -260,7 +262,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", choices=["minimal", "default"], default="minimal")
     args = parser.parse_args()
-    report = {"schema": 5, "accepted": False, "profile": args.features, "steps": []}
+    report = {"schema": 6, "accepted": False, "profile": args.features, "steps": []}
     try:
         execute(args.features, report)
         report["accepted"] = True

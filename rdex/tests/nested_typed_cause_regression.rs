@@ -1,9 +1,11 @@
 //! Deterministic public regressions for nested error causes and next-call recovery.
 use rdex::execution_controller::GuestCallFailed;
 use rdex::winapi::{NoModel, ShimAbi, UnhandledException};
-use rdex::{FunctionExecutor, PeProcess, ProcessArchitecture, ProcessTrait};
+use rdex::{
+    BudgetResource, EmulatorError, FunctionExecutor, PeProcess, ProcessArchitecture, ProcessTrait,
+};
 use remu64::memory::MemoryTrait;
-use remu64::{BudgetResource, EmulatorError, EngineMode, Register};
+use remu64::{EngineMode, Register};
 const BASE: u64 = 0x1_4000_0000;
 const ENTRY: u32 = 0x1000;
 const HANDLER: u32 = 0x1080;

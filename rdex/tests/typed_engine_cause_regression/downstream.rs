@@ -53,3 +53,77 @@ fn downstream_identifies_unmapped_read() {
 fn downstream_does_not_classify_success_as_a_fault() {
     run_one(&[0x90]).expect("NOP reaches the end address");
 }
+
+// The shim supplies the refusal; this tests forwarding, not resource metering.
+#[test]
+fn executor_preserves_budget_resource_after_recovery() {
+    use rdex::{BudgetResource, winapi::ShimAbi};
+
+    // MOV EAX, 42; RET, an independent known-good call on the same executor.
+    let bytes = Fixture::x64()
+        .section(Section::text(vec![0xb8, 42, 0, 0, 0, 0xc3]))
+        .build();
+    let pe = PeProcess::from_bytes("budget-forwarding", &bytes).unwrap();
+    let mut executor = FunctionExecutor::new(&pe).unwrap();
+    executor.enable_tracing(false);
+    executor.install_windows_environment().unwrap();
+    for resource in [
+        BudgetResource::Instructions,
+        BudgetResource::WallTime,
+        BudgetResource::Calls,
+        BudgetResource::HostMemory,
+    ] {
+        let entry = executor
+            .environment
+            .as_mut()
+            .unwrap()
+            .register("SyntheticLimit", ShimAbi::X64Only, move |_| {
+                Err(EmulatorError::BudgetExhausted {
+                    resource,
+                    limit: 11,
+                    spent: 12,
+                })
+            })
+            .unwrap();
+        let refusal = executor.execute_function(entry, vec![]).unwrap_err();
+        executor.reset_call_stack();
+        executor
+            .execute_function(pe.base() + u64::from(TEXT_RVA), vec![])
+            .unwrap();
+        assert_eq!(executor.get_return_value(), 42);
+        assert!(matches!(
+            refusal.downcast_ref::<EmulatorError>(),
+            Some(EmulatorError::BudgetExhausted { resource: found, limit: 11, spent: 12 })
+            if *found == resource
+        ));
+        executor.reset_call_stack();
+    }
+}
+
+#[test]
+fn executor_distinguishes_guest_exception_after_recovery() {
+    use rdex::winapi::UnhandledException;
+
+    // MOV RAX, moffs64 (an unmapped qword); then a separate MOV EAX, 42; RET.
+    let mut code = vec![0x48, 0xa1];
+    code.extend(0x30_0000_u64.to_le_bytes());
+    let recovery = code.len() as u64;
+    code.extend([0xb8, 42, 0, 0, 0, 0xc3]);
+    let pe = PeProcess::from_bytes(
+        "guest-fault",
+        &Fixture::x64().section(Section::text(code)).build(),
+    )
+    .unwrap();
+    let mut executor = FunctionExecutor::new(&pe).unwrap();
+    executor.enable_tracing(false);
+    executor.install_windows_environment().unwrap();
+    let start = pe.base() + u64::from(TEXT_RVA);
+    let fault = executor.execute_function(start, vec![]).unwrap_err();
+    executor.reset_call_stack();
+    executor.execute_function(start + recovery, vec![]).unwrap();
+    assert_eq!(executor.get_return_value(), 42);
+    let record = &fault.downcast_ref::<UnhandledException>().unwrap().record;
+    assert_eq!(record.code, 0xc0000005);
+    assert_eq!(record.address, start);
+    assert_eq!(record.information, [0, 0x30_0000]);
+}
