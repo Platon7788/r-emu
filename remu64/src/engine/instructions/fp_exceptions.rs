@@ -84,8 +84,8 @@
 //!   `UCOMIS*` likewise normalize both inputs before setting RFLAGS and
 //!   classifying exceptions, including their VEX forms. SSE/VEX scalar and
 //!   packed `CMP*` mask predicates apply the same rule to active lanes only.
-//!   This does not imply
-//!   general FTZ/DAZ support for floating-point arithmetic.
+//!   Scalar and packed square roots likewise apply DAZ before classification
+//!   and rounding. This is not general FTZ/DAZ support for FP arithmetic.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
@@ -1325,7 +1325,10 @@ pub(crate) fn flagged_div<T: SseFloat + Div<Output = T>>(
 }
 
 /// One lane of a square root, and its exceptions.
-pub(crate) fn flagged_sqrt<T: SseFloat>(flags: &FpFlags, mode: RoundingMode, x: T) -> T {
+pub(crate) fn flagged_sqrt<T: SseFloat>(flags: &FpFlags, mxcsr: u32, x: T) -> T {
+    // With DAZ, a negative subnormal is -0, not an invalid negative radicand.
+    let x = x.with_daz(mxcsr);
+    let mode = RoundingMode::from_mxcsr(mxcsr);
     flags.raise(sqrt_flags(x));
     sse_unary(x, |v| v.sqrt_rounded(mode))
 }

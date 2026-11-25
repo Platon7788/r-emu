@@ -1615,6 +1615,18 @@ fn compare_sqrt_boundaries(bytes: &[u8], width: u32, wide: bool) {
             v | (u128::from(lanes[i as usize]) << (i * width))
         })
     };
+    const DAZ: u32 = 1 << 6;
+    let has_daz = mxcsr_mask::host_mxcsr_mask() & DAZ != 0;
+    assert!(
+        has_daz || std::env::var("REMU64_REQUIRE_AVX").as_deref() != Ok("1"),
+        "strict square-root oracle requires host DAZ"
+    );
+    let controls: &[u32] = if has_daz {
+        &[0, 4, DAZ, DAZ | 4]
+    } else {
+        &[0, 4]
+    };
+    let mut comparisons = 0;
     let uniform = [
         0,
         sign,
@@ -1630,7 +1642,11 @@ fn compare_sqrt_boundaries(bytes: &[u8], width: u32, wide: bool) {
         max,
         max + 1,
         sign | 1,
+        sign | (normal - 1),
+        sign | normal,
         snan,
+        snan | (normal >> 1), // quiet NaN
+        sign | (max + 1),     // negative infinity
     ];
     for (lo, hi) in uniform
         .map(|v| ([v; 4], [v; 4]))
@@ -1640,8 +1656,8 @@ fn compare_sqrt_boundaries(bytes: &[u8], width: u32, wide: bool) {
         input.xmm[2] = pack(lo);
         input.ymm_hi[2] = pack(hi);
         for rc in 0..4 {
-            for prior in [0, 4] {
-                input.mxcsr = 0x1f80 | (rc << 13) | prior;
+            for &control in controls {
+                input.mxcsr = 0x1f80 | (rc << 13) | control;
                 let (hw, _) = oracle.run(&input, &stack);
                 assert!(oracle.last_fault().is_none());
                 let (cpu, _, end) =
@@ -1653,9 +1669,12 @@ fn compare_sqrt_boundaries(bytes: &[u8], width: u32, wide: bool) {
                     "sqrt {bytes:02x?} bits={width} lo={lo:x?} hi={hi:x?} mxcsr={:x}",
                     input.mxcsr
                 );
+                comparisons += 1;
             }
         }
     }
+    assert_eq!(comparisons, (uniform.len() + 1) * 4 * controls.len());
+    println!("sqrt {bytes:02x?}: {comparisons} hardware comparisons");
 }
 
 #[test]

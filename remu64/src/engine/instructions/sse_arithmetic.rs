@@ -713,9 +713,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // SQRTPS: Square Roots of Packed Single-Precision Floating-Point Values
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "SQRTPS")?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        let result = map_lanes(src_value, |a: f32| flagged_sqrt(&flags, mode, a));
+        let result = map_lanes(src_value, |a: f32| flagged_sqrt(&flags, mxcsr, a));
         self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
@@ -725,9 +725,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // SQRTPD: Square Roots of Packed Double-Precision Floating-Point Values
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "SQRTPD")?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        let result = map_lanes(src_value, |a: f64| flagged_sqrt(&flags, mode, a));
+        let result = map_lanes(src_value, |a: f64| flagged_sqrt(&flags, mxcsr, a));
         self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
@@ -738,9 +738,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_32(inst, "SQRTSS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        let low = flagged_sqrt(&flags, mode, f32::from_bits(src_value));
+        let low = flagged_sqrt(&flags, mxcsr, f32::from_bits(src_value));
         self.raise_mxcsr(flags.take());
         let result = (low.to_bits() as u128) | (dst_value & KEEP_ABOVE_32);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
@@ -752,9 +752,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_64(inst, "SQRTSD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
-        let low = flagged_sqrt(&flags, mode, f64::from_bits(src_value));
+        let low = flagged_sqrt(&flags, mxcsr, f64::from_bits(src_value));
         self.raise_mxcsr(flags.take());
         let result = (low.to_bits() as u128) | (dst_value & KEEP_ABOVE_64);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;

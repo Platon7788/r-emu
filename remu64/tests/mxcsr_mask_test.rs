@@ -347,3 +347,38 @@ fn guest_daz_changes_predicate_mask_not_scalar_merge() {
         );
     }
 }
+
+/// SQRTSD reads one lane from memory. An inactive signaling NaN must survive
+/// bit-for-bit and cannot raise IE; a negative subnormal roots to -0 under DAZ.
+#[test]
+fn sqrt_daz_preserves_zero_sign_and_inactive_lanes() {
+    const SIGN: u64 = 1 << 63;
+    let merge = u128::from(0x7ff0_0000_0000_0042u64) << 64;
+    let code = assemble(|a| {
+        a.ldmxcsr(dword_ptr(rsi))?;
+        a.sqrtsd(xmm0, qword_ptr(rsi + 8))
+    });
+    for (src, gradual, raised) in [
+        (SIGN | 1, 0xfff8_0000_0000_0000, 1),
+        (1, 486u64 << 52, 2), // sqrt(2^-1074) = 2^-537, exactly
+    ] {
+        for daz in [false, true] {
+            let mut e = engine();
+            let mode = 0x1fa0 | if daz { 1 << 6 } else { 0 }; // PE already set
+            e.memory.write_u32(AREA, mode).unwrap();
+            e.memory.write_u64(AREA + 8, src).unwrap();
+            e.ymm_write(Register::YMM0, [merge | 123, u128::MAX]);
+            e.memory.write(CODE, &code).unwrap();
+            e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+            let low = if daz { src & SIGN } else { gradual };
+            assert_eq!(
+                (e.ymm_read(Register::YMM0), e.cpu.mxcsr),
+                (
+                    [merge | u128::from(low), u128::MAX],
+                    mode | if daz { 0 } else { raised }
+                ),
+                "SQRTSD src={src:#x} DAZ={daz}"
+            );
+        }
+    }
+}

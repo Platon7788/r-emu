@@ -262,20 +262,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // actually reaches; see `RoundingMode::sqrt_f64`.
 
     pub(crate) fn execute_vsqrtps(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.execute_vex_unop(inst, "VSQRTPS", |src| {
-            map_lanes(src, |a: f32| flagged_sqrt(&flags, mode, a))
+            map_lanes(src, |a: f32| flagged_sqrt(&flags, mxcsr, a))
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
     }
 
     pub(crate) fn execute_vsqrtpd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.execute_vex_unop(inst, "VSQRTPD", |src| {
-            map_lanes(src, |a: f64| flagged_sqrt(&flags, mode, a))
+            map_lanes(src, |a: f64| flagged_sqrt(&flags, mxcsr, a))
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
@@ -358,10 +358,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// destination playing source 1, which is precisely the difference the
     /// three-register oracle cases pin.
     pub(crate) fn execute_vsqrtss(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.execute_vex_scalar_float(inst, "VSQRTSS", |_src1: f32, src2| {
-            flagged_sqrt(&flags, mode, src2)
+            flagged_sqrt(&flags, mxcsr, src2)
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
@@ -370,10 +370,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// `VSQRTSD xmm1, xmm2, xmm3/m64` — [`execute_vsqrtss`](Self::execute_vsqrtss)
     /// at double precision.
     pub(crate) fn execute_vsqrtsd(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
         self.execute_vex_scalar_float(inst, "VSQRTSD", |_src1: f64, src2| {
-            flagged_sqrt(&flags, mode, src2)
+            flagged_sqrt(&flags, mxcsr, src2)
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())

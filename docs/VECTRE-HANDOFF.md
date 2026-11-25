@@ -310,8 +310,10 @@ a tie selects the second operand, including its zero sign. Scalar `COMIS*` and
 `UCOMIS*` (including VEX) also apply DAZ before setting the integer flags:
 a negative subnormal compares equal to zero without raising DE. SSE/VEX scalar
 and packed `CMP*` predicates apply DAZ to each compared lane before producing
-its mask and exception flags; scalar merge lanes are not compared. Pre-existing sticky
-flags are retained. This is not general DAZ, flush-to-zero or unmasked exception
+its mask and exception flags; scalar merge lanes are not compared. SSE/VEX
+`SQRT*` applies DAZ before computing the result and flags: the square root of
+a negative subnormal is then negative zero, without a new invalid-operation
+flag. Pre-existing sticky flags are retained. This is not general DAZ, flush-to-zero or unmasked exception
 support for all floating-point instructions.
 
 **Win64 ellipsis arguments.** Use `execute_win64_variadic_function(va, named, tail, return_kind)`
