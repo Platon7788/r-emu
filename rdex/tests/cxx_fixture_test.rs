@@ -39,18 +39,22 @@ use rdex::pe_image::PeImage;
 /// The strict-mode variable this file answers to.
 const REQUIRE_CXX_FIXTURES: &str = "RDEX_REQUIRE_CXX_FIXTURES";
 
+/// Record the exact artifact and compiler for each successful build.
+fn reported_build(source: &str, target: Target) -> Result<Built, cxx_fixture::Skip> {
+    let built = cxx_fixture::build(source, target)?;
+    eprintln!(
+        "{source} for {target:?}: {} ({}), built by {}",
+        built.dll.display(),
+        if built.cached { "cached" } else { "compiled" },
+        built.compiler
+    );
+    Ok(built)
+}
+
 /// Build, or skip by name under [`REQUIRE_CXX_FIXTURES`].
 fn build_or_skip(source: &str, target: Target) -> Option<Built> {
-    match cxx_fixture::build(source, target) {
-        Ok(built) => {
-            eprintln!(
-                "{source} for {target:?}: {} ({}), built by {}",
-                built.dll.display(),
-                if built.cached { "cached" } else { "compiled" },
-                built.compiler
-            );
-            Some(built)
-        }
+    match reported_build(source, target) {
+        Ok(built) => Some(built),
         Err(skip) => {
             skip.require(REQUIRE_CXX_FIXTURES);
             None
@@ -777,6 +781,53 @@ fn the_strict_variable_turns_a_missing_compiler_into_a_panic_naming_it() {
     cxx_fixture::skip_decision(REQUIRE_CXX_FIXTURES, false, "no cl.exe for the test");
 }
 
+/// Try every configuration, including those after an unavailable compiler.
+/// A built fixture that is wrong still fails its own checks immediately.
+fn check_fixture_matrix(
+    targets: &[(String, Target)],
+    mut verify: impl FnMut(&str, Target) -> Result<(), cxx_fixture::Skip>,
+) -> Result<(), String> {
+    let mut unavailable = Vec::new();
+    for (name, target) in targets {
+        if let Err(skip) = verify(name, *target) {
+            unavailable.push(format!("{name}: {}", skip.reason));
+        }
+    }
+    if unavailable.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{}/{} fixture builds verified; {} unavailable:\n  {}",
+        targets.len() - unavailable.len(),
+        targets.len(),
+        unavailable.len(),
+        unavailable.join("\n  "),
+    ))
+}
+
+#[test]
+fn matrix_collects_all_unavailable_rows_without_skipping_later_builds() {
+    let targets =
+        ["first", "second", "third", "fourth"].map(|name| (String::from(name), Target::MSVC_X64));
+    let mut visited = Vec::new();
+    let missing = check_fixture_matrix(&targets, |name, _| {
+        visited.push(name.to_owned());
+        match name {
+            "first" | "third" => Err(cxx_fixture::Skip {
+                reason: "not installed".into(),
+            }),
+            _ => Ok(()),
+        }
+    })
+    .unwrap_err();
+    assert_eq!(visited, ["first", "second", "third", "fourth"]);
+    assert_eq!(
+        missing,
+        "2/4 fixture builds verified; 2 unavailable:\n  first: not installed\n  third: not installed"
+    );
+    assert!(check_fixture_matrix(&targets, |_, _| Ok(())).is_ok());
+}
+
 /// Task R22 slice S0c: every listed MSVC toolset, and the pinned clang-cl,
 /// is found at both widths and builds a fixture, each with its own
 /// compiler: the direct path builder really runs the named toolset's
@@ -799,10 +850,8 @@ fn every_listed_toolset_and_the_clang_cl_pin_build_a_fixture() {
     targets.push(("clang-cl x64".to_string(), Target::CLANG_CL_X64));
     targets.push(("clang-cl x86".to_string(), Target::CLANG_CL_X86));
     let mut dlls = BTreeSet::new();
-    for (name, target) in targets {
-        let Some(built) = build_or_skip("switches.c", target) else {
-            return;
-        };
+    let result = check_fixture_matrix(&targets, |name, target| {
+        let built = reported_build("switches.c", target)?;
         if let Some(toolset) = target.msvc_toolset
             && name.starts_with("msvc")
         {
@@ -828,6 +877,14 @@ fn every_listed_toolset_and_the_clang_cl_pin_build_a_fixture() {
             "{name}: {} is another toolchain's build: the key does not tell them apart",
             built.dll.display()
         );
+        Ok(())
+    });
+    if let Err(summary) = result {
+        assert!(
+            std::env::var(REQUIRE_CXX_FIXTURES).as_deref() != Ok("1"),
+            "{REQUIRE_CXX_FIXTURES}=1: {summary}"
+        );
+        eprintln!("skipping: {summary}");
     }
 }
 
