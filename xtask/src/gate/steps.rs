@@ -156,7 +156,7 @@ pub(crate) const GATE: &[Step] = &[
                 "fuzz_regressions",
             ],
             // Task R21 S0: the `serde` tests in files the command above
-            // does not run — two lib unit tests and one leg of
+            // does not run — lib unit tests and one leg of
             // `pointer_tables_test` — ran in no configuration of the gate
             // (the T-run has no `serde`, the command above names other
             // targets) until the guard
@@ -178,6 +178,7 @@ pub(crate) const GATE: &[Step] = &[
                 "a_vtable_symbol_the_export_table_named_is_claimed_by_its_name",
                 "a_deserialised_walk_answers_its_lookups",
                 "a_table_list_round_trips_through_json",
+                "published_refusal_wire_preserves_size_absence_zero_and_all_other_reasons",
             ],
             // Task GATE-UNRUN-TESTS: the `funcpeval` example's
             // `cfg(feature = "serde")` tests (nine in `library_compare`,
@@ -415,7 +416,7 @@ mod tests {
     }
 
     /// Task R21 S0: the publishable shape also runs, by name, the `serde`
-    /// tests no other command runs (two lib unit tests and one leg of
+    /// tests no other command runs (lib unit tests and one leg of
     /// `pointer_tables_test`); it sits between the rdex pins and the remu64
     /// lint.
     #[test]
@@ -437,7 +438,15 @@ mod tests {
                 "pointer_tables_test"
             ]
         );
-        assert_eq!(filters.len(), 3, "{filters:?}");
+        assert_eq!(
+            filters,
+            &[
+                "a_vtable_symbol_the_export_table_named_is_claimed_by_its_name",
+                "a_deserialised_walk_answers_its_lookups",
+                "a_table_list_round_trips_through_json",
+                "published_refusal_wire_preserves_size_absence_zero_and_all_other_reasons",
+            ]
+        );
     }
 
     /// Task GATE-UNRUN-TESTS: the publishable shape runs the `funcpeval`

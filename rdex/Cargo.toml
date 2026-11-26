@@ -195,6 +195,31 @@ name = "rdex"
 path = "src/main.rs"
 required-features = ["cli"]
 
+# Each standalone consumer contract is a separate harness, just as in its own crate.
+[[test]]
+name = "downstream_masked_simd"
+path = "../examples/rdex-downstream/tests/masked_simd.rs"
+
+[[test]]
+name = "downstream_pe_import_model"
+path = "../examples/rdex-downstream/tests/pe_import_model.rs"
+
+[[test]]
+name = "downstream_peb_provenance"
+path = "../examples/rdex-downstream/tests/peb_provenance.rs"
+
+[[test]]
+name = "downstream_snapshot_call"
+path = "../examples/rdex-downstream/tests/snapshot_call.rs"
+
+[[test]]
+name = "downstream_snapshot_thread"
+path = "../examples/rdex-downstream/tests/snapshot_thread.rs"
+
+[[test]]
+name = "downstream_unsigned_argmin"
+path = "../examples/rdex-downstream/tests/unsigned_argmin.rs"
+
 [[example]]
 name = "handler_trace"
 path = "examples/handler_trace/main.rs"
@@ -217,6 +242,12 @@ required-features = ["pdb-symbols"]
 name = "heap_layouts"
 path = "examples/heap_layouts.rs"
 required-features = ["pdb-symbols"]
+
+# The replay has positive and refusal tests; building the example is not running them.
+[[example]]
+name = "compiled_mix_replay"
+path = "examples/compiled_mix_replay/main.rs"
+test = true
 
 # Run the bounded guest-string regression tests in the workspace suite.
 [[example]]
