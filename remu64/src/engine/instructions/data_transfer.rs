@@ -38,6 +38,23 @@ impl XmmHalf {
 }
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    /// Move a big-endian integer through the normal register/memory operand paths.
+    pub(crate) fn execute_movbe(&mut self, inst: &Instruction) -> Result<()> {
+        let reg = match (inst.op0_kind(), inst.op1_kind()) {
+            (OpKind::Register, OpKind::Memory) => inst.op0_register(),
+            (OpKind::Memory, OpKind::Register) => inst.op1_register(),
+            _ => return Err(EmulatorError::InvalidOperand),
+        };
+        let value = self.read_operand(inst, 1)?;
+        let value = match reg.size() {
+            2 => u64::from((value as u16).swap_bytes()),
+            4 => u64::from((value as u32).swap_bytes()),
+            8 => value.swap_bytes(),
+            _ => return Err(EmulatorError::InvalidOperand),
+        };
+        self.write_operand(inst, 0, value)
+    }
+
     /// `LFS`, `LGS`, `LSS` - load a far pointer: the offset into the
     /// destination GPR, the selector into `segment`.
     ///

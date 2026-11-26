@@ -464,14 +464,14 @@
 //!   its own `OpCodeInfo` operand kinds, executed it in the engine and looked
 //!   for the dispatch table's one fall-through arm. Over the general-purpose
 //!   integer, `CMOV`, string, `BMI1`/`BMI2`, `POPCNT`/`LZCNT`, cache, `XSAVE`
-//!   and system families in 64-bit mode: **843 encodings probed, 736 dispatch,
-//!   107 do not.**
+//!   and system families in 64-bit mode: **843 encodings probed, 742 dispatch,
+//!   101 do not.**
 //!
 //!   **Where that number comes from, because a hand-carried count beside a
 //!   generated artefact is this project's most-repeated defect.** It is the
 //!   P1.5 probe's, adjusted for what has been closed since, and it is carried
 //!   by hand because it *cannot* be re-taken from `tests/isa_surface.expected`:
-//!   that file records only the **claimed** universe, so `MOVBE`,
+//!   that file records only the **claimed** universe, so
 //!   `RDRAND`/`RDSEED` and `CLWB` are absent from it entirely rather than
 //!   listed as `NoArm`, and it carries no family tag to select the probe's
 //!   subset by. The `XSAVE` family was named here for the same reason until
@@ -483,7 +483,9 @@
 //!   `DecoderRejects`. The paragraph's conclusion survives on the other four;
 //!   one of its five supporting facts did not, in a paragraph written
 //!   expressly to establish provenance.) Re-taking it means re-running the
-//!   P1.5 probe, not grepping. The most recent adjustment is **P1.14**, which
+//!   P1.5 probe, not grepping. MOVBE moved six more rows from missing to dispatched (736/107 to 742/101):
+//!   `grep -cE '^CODE64 Movbe_.* Executes' remu64/tests/isa_surface.expected`.
+//!   The preceding adjustment was **P1.14**, which
 //!   moved `XSAVE`, `XSAVE64`, `XRSTOR` and `XSAVEC` out of the list below and
 //!   took the figure from 732/111 to 736/107 — re-takeable in one line:
 //!   `grep -cE '^CODE64 (Xsave_mem|Xsave64_mem|Xrstor_mem|Xsavec_mem) Executes' remu64/tests/isa_surface.expected`
@@ -494,9 +496,7 @@
 //!
 //!   By name, and split by whether user-mode code can reach them:
 //!
-//!   * **User-mode, and a compiler or a packer emits these.** `MOVBE` (6
-//!     encodings — GCC/Clang emit it for byte swaps at `-march=haswell`);
-//!     `RDRAND`/`RDSEED` (6); `CLWB` (1);
+//!   * **User-mode, and a compiler or a packer emits these.** `RDRAND`/`RDSEED` (6); `CLWB` (1);
 //!     `UD0`/`UD1` (6 — `UD2` dispatches, its two siblings do not);
 //!     `XSAVEOPT`/`XSAVEOPT64`/`XSAVES`/`XSAVES64`/`XRSTORS`/`XRSTORS64`/
 //!     `XSETBV` (7 — this was 11 until P1.14 gave `XSAVE`, `XSAVE64`, `XRSTOR`

@@ -2016,6 +2016,10 @@ fn binary_fp_against_hardware(family: BinaryFpCases) {
     }
     let avx = crate::avx::host_has_avx();
     let sse3 = std::is_x86_feature_detected!("sse3");
+    assert!(
+        sse3 || std::env::var("REMU64_REQUIRE_SSE3").as_deref() != Ok("1"),
+        "required SSE3 binary arithmetic differential unavailable"
+    );
     let mut forms = Vec::new();
     macro_rules! form {
         ($bits:literal, $sse:ident, $vex:ident) => {{
@@ -2300,9 +2304,12 @@ fn dot_product_mxcsr_against_hardware() {
     use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
     use crate::state::{RSP_INDEX, X86State};
     let avx = crate::avx::host_has_avx();
-    if !std::is_x86_feature_detected!("sse4.1")
-        || crate::mxcsr_mask::host_mxcsr_mask() & 0x8040 != 0x8040
-    {
+    let sse41 = std::is_x86_feature_detected!("sse4.1");
+    assert!(
+        sse41 || std::env::var("REMU64_REQUIRE_SSE41").as_deref() != Ok("1"),
+        "required SSE4.1 dot-product differential unavailable"
+    );
+    if !sse41 || crate::mxcsr_mask::host_mxcsr_mask() & 0x8040 != 0x8040 {
         assert_ne!(
             std::env::var("REMU64_REQUIRE_AVX").as_deref(),
             Ok("1"),

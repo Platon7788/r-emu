@@ -538,6 +538,8 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // pre-flight refuses a missing or wrong store at `[1/N]` as well.
     ("RDEX_REQUIRE_WIN32_METADATA_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
+    ("REMU64_REQUIRE_SSE3", "1"),
+    ("REMU64_REQUIRE_SSE41", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),
     // The three the 500-row EVEX.128/256 roster reads. Its gate is per row
@@ -552,6 +554,7 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     ("REMU64_REQUIRE_PCLMULQDQ", "1"),
     ("REMU64_REQUIRE_VPCLMULQDQ", "1"),
     ("REMU64_REQUIRE_ADX", "1"),
+    ("REMU64_REQUIRE_MOVBE", "1"),
     // The two the BMI1/BMI2 roster reads. Two names rather than one because
     // BMI1 and BMI2 are separate CPUID bits: a host with one and not the other
     // would otherwise be told it was missing something it has.

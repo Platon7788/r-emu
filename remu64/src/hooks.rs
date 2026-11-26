@@ -442,7 +442,7 @@ pub enum XcrOutcome {
 /// CPU, and the reason is that a half-finished disguise is worse than none:
 /// `tests/cpuid_honesty_test.rs` forbids advertising a feature whose
 /// instruction does not dispatch, so a believable Intel feature word would have
-/// to claim `SEP`, `MMX`, `MOVBE`, `F16C`, `RDRAND`, `RDSEED`, `FSGSBASE` and
+/// to claim `SEP`, `MMX`, `F16C`, `RDRAND`, `RDSEED`, `FSGSBASE` and
 /// the AVX-512 family that `engine/evex.rs` refuses on purpose. Closing some
 /// tells and leaving the rest is a *more* distinctive fingerprint than
 /// answering plainly.

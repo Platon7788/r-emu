@@ -799,6 +799,8 @@ const STRICT_ENV: &[&str] = &[
     // reason the second one is a separate name from the first.
     "REMU64_REQUIRE_FMA",
     "REMU64_REQUIRE_MODE32",
+    "REMU64_REQUIRE_SSE3",
+    "REMU64_REQUIRE_SSE41",
     "REMU64_REQUIRE_SSE42",
     "REMU64_REQUIRE_AVX512F",
     // `evex_forms.rs`'s per-row gate. Three names rather than one because that
@@ -812,6 +814,7 @@ const STRICT_ENV: &[&str] = &[
     "REMU64_REQUIRE_PCLMULQDQ",
     "REMU64_REQUIRE_VPCLMULQDQ",
     "REMU64_REQUIRE_ADX",
+    "REMU64_REQUIRE_MOVBE",
     // `bmi_forms.rs`'s two gates. BMI1 and BMI2 are two CPUID bits and a host
     // can have one without the other, so a single name could not say which of
     // the two a skipped roster was missing.
@@ -1294,7 +1297,7 @@ fn codes_by_name() -> BTreeMap<String, Code> {
 /// direction, `"adx"` gates a real roster in `cases.rs` with a real
 /// `REMU64_REQUIRE_ADX` and was **absent** from this array, so an ADX-less host
 /// compared the floors against a count that was legitimately short.
-fn gated_features() -> [(&'static str, bool); 17] {
+fn gated_features() -> [(&'static str, bool); 20] {
     [
         ("avx", is_x86_feature_detected!("avx")),
         // `final_forms.rs`'s two `CMPXCHG16B` rows. Universal on silicon that
@@ -1316,6 +1319,7 @@ fn gated_features() -> [(&'static str, bool); 17] {
         // which found it gated with its own `REMU64_REQUIRE_ADX` and missing
         // from this array — the mirror of the `fma` entry's defect.
         ("adx", is_x86_feature_detected!("adx")),
+        ("movbe", is_x86_feature_detected!("movbe")),
         // The four `evex_forms.rs` gates its 500 rows on, per row. They are
         // here for this function's stated reason and no other: the covered
         // floors below moved by 500 when that roster landed, and a host without
@@ -1325,6 +1329,8 @@ fn gated_features() -> [(&'static str, bool); 17] {
         ("avx512vl", is_x86_feature_detected!("avx512vl")),
         ("avx512bw", is_x86_feature_detected!("avx512bw")),
         ("avx512dq", is_x86_feature_detected!("avx512dq")),
+        ("sse3", is_x86_feature_detected!("sse3")),
+        ("sse4.1", is_x86_feature_detected!("sse4.1")),
         ("sse4.2", is_x86_feature_detected!("sse4.2")),
         ("aes", is_x86_feature_detected!("aes")),
         ("vaes", is_x86_feature_detected!("vaes")),

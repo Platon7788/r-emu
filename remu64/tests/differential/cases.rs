@@ -987,3 +987,66 @@ fn the_adx_roster_covers_the_encodings_it_claims() {
         );
     }
 }
+
+/// Unaligned big-endian buffer loads and stores; the harness compares native
+/// registers, flags and scratch memory on the same random inputs.
+#[test]
+fn movbe_loads_and_stores() {
+    if !std::arch::is_x86_feature_detected!("movbe") {
+        assert_ne!(
+            std::env::var("REMU64_REQUIRE_MOVBE").as_deref(),
+            Ok("1"),
+            "required MOVBE hardware differential unavailable"
+        );
+        eprintln!("MOVBE hardware differential skipped: host lacks MOVBE");
+        return;
+    }
+    let mut h = Harness::new();
+    h.run_all(vec![
+        Case::new(
+            "movbe ax,m16",
+            asm(|a| a.movbe(ax, word_ptr(rsp + X87_SRC_B + 1))),
+        ),
+        Case::new(
+            "movbe eax,m32",
+            asm(|a| a.movbe(eax, dword_ptr(rsp + X87_SRC_B + 1))),
+        ),
+        Case::new(
+            "movbe rax,m64",
+            asm(|a| a.movbe(rax, qword_ptr(rsp + X87_SRC_B + 1))),
+        ),
+        Case::new(
+            "movbe m16,ax",
+            asm(|a| a.movbe(word_ptr(rsp + X87_SRC_B + 1), ax)),
+        ),
+        Case::new(
+            "movbe m32,eax",
+            asm(|a| a.movbe(dword_ptr(rsp + X87_SRC_B + 1), eax)),
+        ),
+        Case::new(
+            "movbe m64,rax",
+            asm(|a| a.movbe(qword_ptr(rsp + X87_SRC_B + 1), rax)),
+        ),
+    ]);
+    if !crate::mode32::host_supports_mode32() {
+        return;
+    }
+    h.run_all(vec![
+        Case::mode32(
+            "mode32 movbe ax,m16",
+            crate::asm32(|a| a.movbe(ax, word_ptr(esp + X87_SRC_B + 1))),
+        ),
+        Case::mode32(
+            "mode32 movbe m16,ax",
+            crate::asm32(|a| a.movbe(word_ptr(esp + X87_SRC_B + 1), ax)),
+        ),
+        Case::mode32(
+            "mode32 movbe eax,m32",
+            crate::asm32(|a| a.movbe(eax, dword_ptr(esp + X87_SRC_B + 1))),
+        ),
+        Case::mode32(
+            "mode32 movbe m32,eax",
+            crate::asm32(|a| a.movbe(dword_ptr(esp + X87_SRC_B + 1), eax)),
+        ),
+    ]);
+}

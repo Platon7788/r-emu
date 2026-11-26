@@ -226,7 +226,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
                 // to *stay* unimplemented until someone turns it back on.
                 //
                 // ECX — nothing is cleared here any more. Left set: SSE3,
-                // PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2, POPCNT,
+                // PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2, MOVBE, POPCNT,
                 // AES, XSAVE, OSXSAVE and AVX.
                 //
                 //   bit 26 XSAVE — set by P1.14, and it was clear for two
@@ -301,7 +301,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
                 (
                     0x000906EA,    // Version info
                     0x00040800,    // Brand/Cache info
-                    0x1E983203,    // ECX
+                    0x1ED83203,    // ECX
                     0xBF6BF3DFu32, // EDX
                 )
             }

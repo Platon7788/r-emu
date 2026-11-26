@@ -42,9 +42,9 @@ have additional compiler, SDK and reference-data requirements (see [Build & test
 - **Modern ISA, and the list is generated rather than written.** A family is *claimed* when
   remu64's own CPUID — executed in the engine, not read off a table — advertises it: SSE, SSE2,
   SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2, FMA, BMI1, BMI2, ADX, AES-NI, VAES, SHA-NI,
-  PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, CMOV, CMPXCHG16B, FXSR and the full x87.
+  PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, MOVBE, CMOV, CMPXCHG16B, FXSR and the full x87.
   `grep '^FEATURE .* claimed' remu64/tests/isa_surface.expected` is the current answer;
-  MMX, F16C, MOVBE, RDRAND, RDSEED, SEP and every AVX-512 bit are deliberately clear (XSAVE/XSAVEC
+  MMX, F16C, RDRAND, RDSEED, SEP and every AVX-512 bit are deliberately clear (XSAVE/XSAVEC
   are claimed since P1.14 and oracle-covered by `differential/xsave.rs`).
 - **Measured against real shipped code, not against an argument about compilers.**
   The recorded `cargo xtask coverage` sweep disassembled 58 x64 binaries (System32 and, where the listed toolchain

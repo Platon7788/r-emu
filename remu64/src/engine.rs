@@ -2403,6 +2403,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         match inst.mnemonic() {
             Mnemonic::Mov => self.execute_mov(inst),
+            Mnemonic::Movbe => self.execute_movbe(inst),
             Mnemonic::Push => self.execute_push(inst),
             // 64/32/16-bit PUSHF/POPF all funnel to the same handler,
             // which dispatches on inst.code() for width.

@@ -44,9 +44,9 @@ remu64 декодирует и исполняет машинный код x86-64
 - **Современный ISA, и список не написан руками, а порождён.** Семейство считается
   *заявленным*, когда его рекламирует собственный CPUID движка — исполненный в движке, а не
   прочитанный из таблицы: SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2, FMA, BMI1, BMI2,
-  ADX, AES-NI, VAES, SHA-NI, PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, CMOV, CMPXCHG16B, FXSR и
+  ADX, AES-NI, VAES, SHA-NI, PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, MOVBE, CMOV, CMPXCHG16B, FXSR и
   полный x87. Актуальный ответ даёт
-  `grep '^FEATURE .* claimed' remu64/tests/isa_surface.expected`; биты MMX, F16C, MOVBE,
+  `grep '^FEATURE .* claimed' remu64/tests/isa_surface.expected`; биты MMX, F16C,
   RDRAND, RDSEED, SEP и все AVX-512 сброшены намеренно (XSAVE/XSAVEC заявлены с P1.14 и покрыты
   оракулом в `differential/xsave.rs`).
 - **Измерено на реально поставляемом коде, а не на рассуждениях о компиляторах.**

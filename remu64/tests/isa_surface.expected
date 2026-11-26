@@ -137,7 +137,7 @@ FEATURE MCOMMIT unclaimed [unmapped]
 FEATURE MMX unclaimed [CPUID.(00000001H):EDX bit 23 clear]
 FEATURE MONITOR unclaimed [CPUID.(00000001H):ECX bit 3 clear]
 FEATURE MONITORX unclaimed [unmapped]
-FEATURE MOVBE unclaimed [CPUID.(00000001H):ECX bit 22 clear]
+FEATURE MOVBE claimed [CPUID.(00000001H):ECX bit 22 set]
 FEATURE MOVDIR64B unclaimed [CPUID.(00000007H,0):ECX bit 28 clear]
 FEATURE MOVDIRI unclaimed [CPUID.(00000007H,0):ECX bit 27 clear]
 FEATURE MPX unclaimed [CPUID.(00000007H,0):EBX bit 14 clear]
@@ -3432,8 +3432,14 @@ CODE64 VEX_Vaesdeclast_ymm_ymm_ymmm256 Executes
 CODE64 EVEX_Vaesdeclast_xmm_xmm_xmmm128 Executes
 CODE64 EVEX_Vaesdeclast_ymm_ymm_ymmm256 Executes
 CODE64 EVEX_Vaesdeclast_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
+CODE64 Movbe_r16_m16 Executes
+CODE64 Movbe_r32_m32 Executes
+CODE64 Movbe_r64_m64 Executes
 CODE64 Crc32_r32_rm8 Executes
 CODE64 Crc32_r64_rm8 Executes
+CODE64 Movbe_m16_r16 Executes
+CODE64 Movbe_m32_r32 Executes
+CODE64 Movbe_m64_r64 Executes
 CODE64 Crc32_r32_rm16 Executes
 CODE64 Crc32_r32_rm32 Executes
 CODE64 Crc32_r64_rm64 Executes
@@ -7053,7 +7059,11 @@ CODE32 VEX_Vaesdeclast_ymm_ymm_ymmm256 Executes
 CODE32 EVEX_Vaesdeclast_xmm_xmm_xmmm128 Executes
 CODE32 EVEX_Vaesdeclast_ymm_ymm_ymmm256 Executes
 CODE32 EVEX_Vaesdeclast_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
+CODE32 Movbe_r16_m16 Executes
+CODE32 Movbe_r32_m32 Executes
 CODE32 Crc32_r32_rm8 Executes
+CODE32 Movbe_m16_r16 Executes
+CODE32 Movbe_m32_r32 Executes
 CODE32 Crc32_r32_rm16 Executes
 CODE32 Crc32_r32_rm32 Executes
 CODE32 VEX_Andn_r32_r32_rm32 Executes
