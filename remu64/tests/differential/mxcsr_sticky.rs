@@ -68,6 +68,8 @@ struct Rule {
     /// not strings, so a case reaches this table through the decoder and a
     /// mnemonic that stops existing stops compiling.
     mnemonics: &'static [Mnemonic],
+    /// Only decline a multi-instruction blob, not a standalone instruction.
+    sequences_only: bool,
     /// What is missing, and which scope item of task 102 would supply it.
     reason: &'static str,
 }
@@ -85,17 +87,11 @@ struct Rule {
 /// family that now compares is the same defect as a missing rule for one that
 /// does not.
 ///
-/// **The two that remain are the two whose reasons are about the
-/// architecture** rather than about how much work is left, and that is why the
-/// list has stopped shrinking rather than paused. The eight that went said
-/// something an oracle could settle — a predicate table nobody had measured, an
-/// immediate bit, a single rounding at the end of a fused operation — and a
-/// measurement settled it. These two say there is nothing to settle: the SDM
-/// leaves `DPPS`'s intermediate addition order partly open, and gives the
-/// reciprocal approximations no specified value at all. Anything measured for
-/// either would pin *this* processor rather than the architecture, which is the
-/// one thing a differential oracle must not be used for. They are the honest
-/// permanent boundary of what this comparison can reach.
+/// Dot-product flag accumulation can depend on the implementation. Reciprocal
+/// approximations are different: the value is approximate, but an isolated
+/// instruction raises no SIMD floating-point exceptions. Only sequences
+/// containing an approximation retain its exemption, since another instruction
+/// can consume the approximate result and set different flags.
 static RULES: &[Rule] = &[
     Rule {
         mnemonics: &[
@@ -104,6 +100,7 @@ static RULES: &[Rule] = &[
             Mnemonic::Vdpps,
             Mnemonic::Vdppd,
         ],
+        sequences_only: false,
         reason: "The dot products are a multiply and a chain of adds under a mask, and the SDM leaves the order of the intermediate additions - and therefore which of them round, and therefore PE - implementation-defined in part. Deriving the flags needs the order this silicon uses, which nothing in the suite has measured, so guessing it would be exactly the kind of agreement-by-assumption task 102 is written against.",
     },
     Rule {
@@ -117,7 +114,8 @@ static RULES: &[Rule] = &[
             Mnemonic::Vrsqrtps,
             Mnemonic::Vrsqrtss,
         ],
-        reason: "The reciprocal approximations have no architecturally specified value - the SDM promises only a relative error bound - and remu64 deliberately returns the correctly-rounded answer instead of this host's lookup table, which is set out at length on sse_reciprocal. Their flags are entangled with that choice: the SDM says these raise no SIMD floating-point exception at all, but a case that contains one also contains whatever the scaffolding around it did, and the value divergence would be reported first. Excluded together with the value.",
+        sequences_only: true,
+        reason: "An isolated reciprocal approximation raises no SIMD floating-point exceptions, irrespective of the particular approximate result. In a sequence, a later operation can consume that implementation-dependent result and raise different flags; the harness compares only the final state, not each instruction.",
     },
 ];
 
@@ -158,7 +156,9 @@ fn unmodelled(insn: &[u8], mode32: bool) -> Option<&'static Rule> {
             continue;
         }
         let mnemonic = decoded.mnemonic();
-        if let Some(rule) = RULES.iter().find(|r| r.mnemonics.contains(&mnemonic)) {
+        if let Some(rule) = RULES.iter().find(|r| {
+            r.mnemonics.contains(&mnemonic) && (!r.sequences_only || decoded.len() != insn.len())
+        }) {
             return Some(rule);
         }
     }
@@ -291,7 +291,7 @@ mod tests {
 
     /// **The boundary, stated as code.** The five operations task 102
     /// implemented, the three families task 103 added and the three task 104
-    /// added compare; the two that still carry a reason do not.
+    /// added compare. Isolated reciprocals compare too; dot products do not.
     ///
     /// This is the assertion that would go red if somebody quietly added an
     /// implemented family to `RULES` to make a divergence go away — which is
@@ -312,6 +312,8 @@ mod tests {
             ("vaddps", asm(|a| a.vaddps(xmm0, xmm1, xmm2))),
             ("vdivpd ymm", asm(|a| a.vdivpd(ymm0, ymm1, ymm2))),
             ("vsqrtss", asm(|a| a.vsqrtss(xmm0, xmm1, xmm2))),
+            ("rcpps", asm(|a| a.rcpps(xmm0, xmm1))),
+            ("vrsqrtss", asm(|a| a.vrsqrtss(xmm0, xmm1, xmm2))),
             ("integer add", asm(|a| a.add(rax, rcx))),
             ("pxor", asm(|a| a.pxor(xmm0, xmm1))),
             ("cvtsi2sd", asm(|a| a.cvtsi2sd(xmm0, rcx))),
@@ -349,13 +351,33 @@ mod tests {
         for (name, blob) in [
             ("dpps", asm(|a| a.dpps(xmm0, xmm1, 0xFF))),
             ("dppd", asm(|a| a.dppd(xmm0, xmm1, 0x31))),
-            ("rcpps", asm(|a| a.rcpps(xmm0, xmm1))),
-            ("vrsqrtss", asm(|a| a.vrsqrtss(xmm0, xmm1, xmm2))),
         ] {
             assert!(
                 unmodelled(&blob, false).is_some(),
                 "{name} is not implemented and must carry a recorded reason"
             );
+        }
+    }
+
+    #[test]
+    fn reciprocal_sequences_keep_their_exemption() {
+        for blob in [
+            asm(|a| {
+                a.rcpps(xmm0, xmm1)?;
+                a.mulps(xmm0, xmm1)
+            }),
+            asm(|a| {
+                a.mulps(xmm0, xmm1)?;
+                a.rcpps(xmm0, xmm1)
+            }),
+            asm(|a| {
+                a.rcpps(xmm0, xmm1)?;
+                a.rcpps(xmm0, xmm1)
+            }),
+        ] {
+            for mode32 in [false, true] {
+                assert!(unmodelled(&blob, mode32).is_some());
+            }
         }
     }
 
