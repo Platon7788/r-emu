@@ -265,11 +265,13 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
             while pos < end {
                 cow.copy_page(pos)
                     .map_err(|e| restate_fault(e, pos, end, AccessKind::Write))?;
-                let key = cow.key_at(pos).ok_or(EmulatorError::UnmappedMemory {
-                    address: pos,
-                    size: (end - pos) as usize,
-                    kind: AccessKind::Write,
-                })?;
+                let Some(key) = cow.key_at(pos) else {
+                    return Err(EmulatorError::UnmappedMemory {
+                        address: pos,
+                        size: (end - pos) as usize,
+                        kind: AccessKind::Write,
+                    });
+                };
                 let r = &cow.overlay[&key];
                 if !code && !r.permissions.contains(Permission::WRITE) {
                     return Err(EmulatorError::PermissionDenied {
