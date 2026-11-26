@@ -1667,6 +1667,30 @@ mod host {
             "/MT hierarchy.dll handlers by code shape:\n{}",
             table.join("\n")
         );
+        // And the seeds with the PDB withheld equal the seeds with it.
+        let with_pdb = {
+            let symbols = names.resolver(base);
+            let resolver = |va: u64| handler_names.resolve_with(&symbols, va);
+            cxx_seeds(&image, &resolver).unwrap().0
+        };
+        let (without_pdb, diagnostics) =
+            cxx_seeds(&image, &|va| handler_names.resolve_or_identify(va)).unwrap();
+        // cxx_seeds returns sorted, deduplicated lists. Compare their members,
+        // not just their lengths: a missing and an extra entry could cancel.
+        let missing = with_pdb
+            .iter()
+            .filter(|s| without_pdb.binary_search(s).is_err())
+            .count();
+        let unexpected = without_pdb
+            .iter()
+            .filter(|s| with_pdb.binary_search(s).is_err())
+            .count();
+        eprintln!(
+            "C++ metadata coverage: matched PDB={}, without PDB={}, missing={missing}, unexpected={unexpected}, degraded without PDB={}",
+            with_pdb.len(),
+            without_pdb.len(),
+            diagnostics.degraded().len()
+        );
         assert!(
             unknown.is_empty(),
             "CRT handlers the PDB names and no shape identifies:\n{}",
@@ -1682,14 +1706,6 @@ mod host {
             "recovered {recovered}, floor 190 (measured 193 on 2026-09-19)"
         );
 
-        // And the seeds with the PDB withheld equal the seeds with it.
-        let with_pdb = {
-            let symbols = names.resolver(base);
-            let resolver = |va: u64| handler_names.resolve_with(&symbols, va);
-            cxx_seeds(&image, &resolver).unwrap().0
-        };
-        let (without_pdb, diagnostics) =
-            cxx_seeds(&image, &|va| handler_names.resolve_or_identify(va)).unwrap();
         assert_eq!(without_pdb, with_pdb, "cxx_seeds without the PDB");
         assert!(with_pdb.len() >= 8, "{} funclet seeds", with_pdb.len());
         // `resolve_or_identify` answers a name, so cxx_seeds' own shape

@@ -133,6 +133,14 @@ for executable success and refusal cases.
 
 ## Diagnostics and acceptance
 
+When using `rdex::pe_seeds::cxx_seeds` to find parts of Windows C++ exception
+handlers, treat the returned list as **best effort**. An empty list of degraded
+diagnostics is not a completeness check: the reader may not recognize an
+unnamed handler in a statically linked CRT. When completeness matters, supply
+a name resolver backed by a PDB that matches the image. Without a matching
+reference, report coverage as unknown rather than treating unlisted handlers
+as absent. This limitation concerns metadata discovery, not CPU execution.
+
 Start with captured memory as-is. A missing page is not evidence of zeros.
 Windows services and the zero-fill policy are opt-in; see the
 [detailed handoff](VECTRE-HANDOFF.md) before enabling them. Set the desired
