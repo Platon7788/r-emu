@@ -68,6 +68,7 @@
 //! | `PE0029` | `string-block-named` | Note | an `RT_STRING` leaf named by a string rather than a block number: no `LoadStringW` id reaches it and Windows never reads it, so `string_tables_with_diagnostics` / `string_table_with_diagnostics` skip it and name it, and the numbered blocks are the result (wave 6 task 5 fix round 1, L8) |
 //! | `PE0030` | `handler-identified-by-code-shape` | Note | a `.pdata` entry's handler has no name in the image (no import thunk, export or symbol names it — a statically linked CRT, `/MT` or `ucrtbase.dll`'s own) and `crate::pe_exception::resolve_handler_kind` identified it by the measured shape of its code; `crate::pe_seeds::cxx_seeds` writes one per handler, naming the kind, the toolset layout that matched and how many functions use it (wave 6 task 3, item 10b, STATUS row 31) |
 //! | `PE0031` | `cxx-func-info-refused` | Degraded | a function's C++ `FuncInfo` was refused by `crate::pe_cxx_eh` (a magic outside the three, a count above its ceiling, an unwind offset landing on no entry, an unreadable map); `cxx_seeds` names the function and the refusal and leaves that function's funclets out of the list, so the list is complete for every function it does not name (wave 6 task 3) |
+//! | `PE0032` | `cxx-handler-coverage-unknown` | Degraded | one or more handlers could not be classified by name or code shape; C++ funclet coverage is not established for the affected functions |
 //! | `PE0040` | `rtti-candidate-rejected` | Note | type recovery (wave 6 task 6) examined a structure-shaped candidate and refused it by its own self-check: a `TypeDescriptor` whose `pVFTable` is not `type_info`'s vftable, a COL whose `pSelf` is not its own RVA or whose `pClassDescriptor` is not a CHD, a typeinfo-shaped word whose `vptr` names no `__cxxabiv1` vtable, a Rust-shaped header whose `align` is not a power of two or is above 4096 or whose `size` is 1 GiB or more, a name the demangler refused. Capped per code by `MAX_RTTI_DIAGNOSTICS_PER_CODE` with a final exact count |
 //! | `PE0041` | `base-class-array-inconsistent` | Degraded | an MSVC base-class array whose `numContainedBases` values do not fit `numBaseClasses` (a subtree that overruns the array, a self entry claiming more than follows it), a CHD chain deeper than `MAX_RTTI_TREE_DEPTH`, a base entry naming a descriptor that is not a class, an Itanium `__base_type` that is not a class typeinfo: the class is emitted with the bases read so far and `HierarchyStatus::Degraded`, and the entry names the class and the count that did not fit |
 //! | `PE0042` | `rtti-ceiling` | Degraded / Note | a type-recovery ceiling reached below the whole-image refusal: `MAX_RTTI_BASES_PER_CLASS`, `MAX_VTABLE_SLOTS`, `MAX_ITANIUM_PRELUDE_WORDS`, `MAX_VTT_ENTRIES`, `MAX_RTTI_CANDIDATES`, `MAX_RTTI_NAME_LENGTH`, a base chain reaching `MAX_HIERARCHY_PATH_DEPTH` — the object is emitted with what was read and the `Degraded` entry names the constant and the number; the one `Note` is the count of classes whose base chain reached `MAX_HIERARCHY_PATH_DEPTH`, a summary of the `Degraded` entries before it (task R38.1: it was written `Note` and registered `Degraded` only) |
@@ -743,8 +744,8 @@ pub const RICH_HEADER_ERASED_OR_FORGED: &str = "PE0027";
 pub const IMPORTS_DESTROYED: &str = "PE0028";
 /// `PE0029`.
 pub const STRING_BLOCK_NAMED: &str = "PE0029";
-// Wave 6 task 3's range, `PE0030`..`PE0039`. **These two declarations, the
-// two `CodeEntry` values below and the two module-doc rows above must stay
+// Wave 6 task 3's range, `PE0030`..`PE0039`. **These declarations, the
+// corresponding `CodeEntry` values below and the module-doc rows above must stay
 // after task 5's `PE0020`..`PE0029` when the branches merge** — the
 // registry is asserted to be in code order, and a union that kept each
 // side's hunk where its diff put it would interleave them (fix round 1,
@@ -753,6 +754,8 @@ pub const STRING_BLOCK_NAMED: &str = "PE0029";
 pub const HANDLER_IDENTIFIED_BY_CODE_SHAPE: &str = "PE0030";
 /// `PE0031`.
 pub const CXX_FUNC_INFO_REFUSED: &str = "PE0031";
+/// `PE0032`: incomplete evidence for C++ exception-handler classification.
+pub const CXX_HANDLER_COVERAGE_UNKNOWN: &str = "PE0032";
 // Wave 6 task 7 (imports out of a dump, forwarders, the API set): the
 // range PE0050..PE0059 was reserved for it by the wave's controller, so the
 // numbers are not the next free ones; a gap in the table is a gap, never a
@@ -792,7 +795,7 @@ pub const RECORDED_PATH_REFUSED: &str = "PE0077";
 pub const MEMORY_INFO_TOO_MANY_ROWS: &str = "PE0080";
 // Wave 6 task 6 (type recovery): `PE0040`..`PE0049`, after tasks 5, 3 and
 // 7's ranges above and before task 7's `PE0050`..`PE0053` below. The
-// registry is in code order and gaps are allowed — `PE0032`..`PE0039` and
+// registry is in code order and gaps are allowed — `PE0033`..`PE0039` and
 // `PE0054`..`PE0059` are the tails of ranges their tasks did not fill, and
 // a code is never renumbered to close one.
 /// `PE0040`.
@@ -1530,6 +1533,11 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: CXX_FUNC_INFO_REFUSED,
         name: "cxx-func-info-refused",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: CXX_HANDLER_COVERAGE_UNKNOWN,
+        name: "cxx-handler-coverage-unknown",
         severities: &[Severity::Degraded],
     },
     // Wave 6 task 6 — type recovery.

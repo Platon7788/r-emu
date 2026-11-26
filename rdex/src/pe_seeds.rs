@@ -621,6 +621,9 @@ pub fn cxx_handler_data_seeds(info: &CxxFuncInfo, base: u64) -> Vec<Seed> {
 /// knows and a shape identifies is a `PE0030` note, once per handler,
 /// saying which shape and how many functions use it — that is how a `/MT`
 /// binary's nameless CRT, or `ucrtbase.dll`'s, gets its funclets read. A
+/// handler that remains unnamed and unclassified leaves C++ coverage uncertain:
+/// `PE0032` reports the affected counts once per result, without assuming
+/// that each unknown handler is C++. A
 /// `FuncInfo` the reader refuses is a `PE0031` `Degraded` entry naming the
 /// function and the refusal, and that function's funclets are absent from
 /// the list; chained entries and entries without a handler contribute
@@ -733,7 +736,13 @@ pub(crate) fn cxx_seeds_under(
             )),
         }
     }
+    let mut unknown_handlers = 0usize;
+    let mut affected_functions = 0usize;
     for (handler_rva, (kind, toolset, functions)) in &handlers {
+        if kind.is_none() {
+            unknown_handlers += 1;
+            affected_functions += functions;
+        }
         if let (Some(kind), Some(toolset)) = (kind, toolset) {
             diagnostics.push(Refusal::note(
                 "handler",
@@ -743,6 +752,15 @@ pub(crate) fn cxx_seeds_under(
                 diagnostics::HANDLER_IDENTIFIED_BY_CODE_SHAPE,
             ));
         }
+    }
+    if unknown_handlers != 0 {
+        diagnostics.push(Refusal::degraded(
+            "C++ handler coverage",
+            format!(
+                "{unknown_handlers} unclassified exception handler(s) used by {affected_functions} function(s); C++ funclet coverage is not established for those functions"
+            ),
+            diagnostics::CXX_HANDLER_COVERAGE_UNKNOWN,
+        ));
     }
     seeds.sort_unstable();
     seeds.dedup();

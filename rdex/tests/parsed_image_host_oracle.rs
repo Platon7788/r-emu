@@ -745,3 +745,30 @@ fn every_corpus_image_gives_the_same_seeds_tables_and_diagnostics_through_a_pars
     );
     assert!(compared > 0, "no corpus image was compared");
 }
+
+#[test]
+fn unnamed_cxx_handler_reports_uncertain_coverage_once() {
+    let image = PeImage::load(&handled_image()).unwrap();
+    let names = handled_names(&image);
+    let handler = image.base() + u64::from(CXX_HANDLER_RVA);
+    let unresolved = |va| if va == handler { None } else { names(va) };
+    let (complete, named_diag) = cxx_seeds(&image, &names).unwrap();
+    let (bare, diag) = cxx_seeds(&image, &unresolved).unwrap();
+    assert!(!complete.is_empty() && bare.len() < complete.len());
+    assert!(named_diag.degraded().is_empty());
+    let n = diag
+        .degraded()
+        .iter()
+        .filter(|d| d.code == "PE0032")
+        .count();
+    eprintln!(
+        "coverage fixture: named={}, unresolved={}, degraded PE0032={n}",
+        complete.len(),
+        bare.len()
+    );
+    assert_eq!(n, 1, "partial coverage was not reported once");
+    let parsed = rdex::ParsedImage::new(&image);
+    let (cached, cached_diag) = cxx_seeds_from_parsed(&parsed, &unresolved).unwrap();
+    assert_eq!(bare, cached);
+    assert_eq!(cached_diag, diag);
+}

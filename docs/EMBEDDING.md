@@ -135,8 +135,9 @@ for executable success and refusal cases.
 
 When using `rdex::pe_seeds::cxx_seeds` to find parts of Windows C++ exception
 handlers, treat the returned list as **best effort**. An empty list of degraded
-diagnostics is not a completeness check: the reader may not recognize an
-unnamed handler in a statically linked CRT. When completeness matters, supply
+diagnostics is not a general completeness proof. If a handler remains both
+unnamed and unclassified, `PE0032` (Degraded) reports how many handlers and
+functions have uncertain coverage; it does not mean all of them use C++. When completeness matters, supply
 a name resolver backed by a PDB that matches the image. Without a matching
 reference, report coverage as unknown rather than treating unlisted handlers
 as absent. This limitation concerns metadata discovery, not CPU execution.
