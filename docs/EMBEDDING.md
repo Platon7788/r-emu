@@ -110,6 +110,43 @@ buffer unchanged; after a guest memory read error discard its contents.
 `reset_for_reuse` drops the overlay and invalidates published outputs; it is
 not a complete CPU reset. Use a fresh worker if `requires_discard()` is true.
 
+### Reuse the overlay or start an independent job?
+
+`reset_for_reuse()` restores guest memory to its base and rebuilds the stack.
+It does **not** restore the guest's SIMD rounding mode. In a worker pool,
+choose the lifetime explicitly: reuse the executor to continue with its guest
+state, or construct a new one from the same process for an independent job.
+Reapply the required budget and execution policies to the new executor.
+Restoring only MXCSR is not a full CPU reset.
+
+The callee below converts `1.75f32` to an integer using the guest's rounding
+control. With truncation it returns 1; a newly constructed executor starts in
+round-to-nearest and returns 2. The host floating-point state is not changed.
+
+```rust
+# fn check(x86: bool) -> Result<(), Box<dyn std::error::Error>> {
+use rdex::FunctionExecutor;
+# let (image, entry) = rdex_downstream_smoke::rounding_example_image(x86);
+let mut worker = FunctionExecutor::new(&image)?;
+# worker.enable_tracing(false);
+// Model a previous job that selected round-toward-zero (MXCSR bits 13:14).
+worker.vm_context.engine.cpu.mxcsr |= 3 << 13;
+worker.reset_for_reuse()?;
+worker.execute_function(entry, vec![])?;
+assert_eq!(worker.get_return_value(), 1);
+
+let mut fresh = FunctionExecutor::new(&image)?;
+# fresh.enable_tracing(false);
+fresh.set_require_masked_simd(true);
+fresh.execute_function(entry, vec![])?;
+assert_eq!(fresh.get_return_value(), 2);
+# Ok(())
+# }
+# check(true)?;
+# check(false)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ## Start a fresh call from a process snapshot
 
 For an already loaded `ProcessSnapshot`, bind the source before constructing

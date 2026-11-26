@@ -961,8 +961,11 @@ impl<'a> FunctionExecutor<'a> {
             .collect()
     }
 
-    /// Reset the VM state for reuse while keeping the base minidump memory
-    /// This clears the CowMemory overlay and rebuilds the stack
+    /// Clear the guest memory overlay and rebuild the stack on the same base.
+    ///
+    /// This is not a fresh CPU: for example, guest MXCSR rounding control is
+    /// retained. For an independent job, create a new [`FunctionExecutor`]
+    /// on the same process and configure its execution policies and budget.
     ///
     /// The overlay is where the trampoline page, the heap and every synthesized
     /// zero page live, so all three go with it. The environment is therefore

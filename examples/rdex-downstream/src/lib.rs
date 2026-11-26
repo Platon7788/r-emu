@@ -24,3 +24,21 @@ pub fn example_image(x86: bool) -> (rdex::PeProcess, u64, u64) {
     let start = image.base() + u64::from(TEXT_RVA);
     (image, start, start + 32)
 }
+
+/// Authored scalar conversion for the worker-reuse doctest only.
+#[doc(hidden)]
+pub fn rounding_example_image(x86: bool) -> (rdex::PeProcess, u64) {
+    use pe_fixture::{Fixture, Section, TEXT_RVA};
+    // MOV EAX,1.75f32.to_bits(); MOVD XMM0,EAX; CVTSS2SI EAX,XMM0; RET.
+    let mut code = vec![0xb8];
+    code.extend(1.75f32.to_bits().to_le_bytes());
+    code.extend([0x66, 0x0f, 0x6e, 0xc0, 0xf3, 0x0f, 0x2d, 0xc0, 0xc3]);
+    let fixture = if x86 { Fixture::x86() } else { Fixture::x64() };
+    let image = rdex::PeProcess::from_bytes(
+        "rounding.bin",
+        &fixture.section(Section::text(code)).build(),
+    )
+    .unwrap();
+    let entry = image.base() + u64::from(TEXT_RVA);
+    (image, entry)
+}
