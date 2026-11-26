@@ -11,6 +11,7 @@ mod control_flow;
 mod data_transfer;
 mod fma;
 pub(crate) mod fp_exceptions;
+mod half_conversion;
 mod legacy;
 mod misc;
 mod packed_conversion;

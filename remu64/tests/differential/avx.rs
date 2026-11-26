@@ -131,7 +131,7 @@
 //!     `VPEXTRB`/`VPEXTRD`/`VPEXTRQ`/`VPEXTRW` and
 //!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW` were the other 14 of this
 //!     family's 28 and are closed — see `vex_lane_insert_extract` below.
-//!   * **F16C, 4 encodings.** `VCVTPH2PS` and `VCVTPS2PH`, both widths.
+//!   * The four F16C conversions now execute at both widths; see `f16c_conversions`.
 //!
 //!   The VEX crypto forms used to be the third bullet here, six encodings
 //!   deep — `VAESENC`, `VAESENCLAST`, `VAESDEC`, `VAESDECLAST`, `VAESIMC` and
@@ -3238,3 +3238,64 @@ fn vex_binop_with_the_destination_aliasing_a_source() {
 /// `exemptions()`, because this comment is where the next reader of the EVEX
 /// rows will look.
 pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[];
+
+// Use the existing native wide-state harness: all vector bytes, memory,
+// RFLAGS and sticky MXCSR bits participate, including for a memory store.
+#[test]
+fn f16c_conversions() {
+    if !std::arch::is_x86_feature_detected!("f16c") {
+        assert_ne!(
+            std::env::var("REMU64_REQUIRE_F16C").as_deref(),
+            Ok("1"),
+            "required F16C hardware differential unavailable"
+        );
+        eprintln!("F16C hardware differential skipped: host lacks F16C");
+        return;
+    }
+    let mut cases = vec![
+        wide_int("vcvtph2ps xmm0,xmm1", 16, asm(|a| a.vcvtph2ps(xmm0, xmm1))),
+        wide_int("vcvtph2ps ymm0,xmm1", 16, asm(|a| a.vcvtph2ps(ymm0, xmm1))),
+        wide_int(
+            "vcvtph2ps xmm0,m64",
+            16,
+            asm(|a| a.vcvtph2ps(xmm0, qword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+        wide_int(
+            "vcvtph2ps ymm0,m128",
+            16,
+            asm(|a| a.vcvtph2ps(ymm0, xmmword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+    ];
+    for imm in [0u32, 1, 2, 3, 4, 255] {
+        for rc in 0..4 {
+            let xs = [
+                wide_float(
+                    format!("vcvtps2ph xmm0,xmm1,{imm} rc{rc}"),
+                    32,
+                    asm(|a| a.vcvtps2ph(xmm0, xmm1, imm)),
+                ),
+                wide_float(
+                    format!("vcvtps2ph xmm0,ymm1,{imm} rc{rc}"),
+                    32,
+                    asm(|a| a.vcvtps2ph(xmm0, ymm1, imm)),
+                ),
+                Case::float_to_memory(
+                    format!("vcvtps2ph m64,xmm1,{imm} rc{rc}"),
+                    32,
+                    asm(|a| a.vcvtps2ph(qword_ptr(rsp + X87_DST), xmm1, imm)),
+                )
+                .wide(),
+                Case::float_to_memory(
+                    format!("vcvtps2ph m128,ymm1,{imm} rc{rc}"),
+                    32,
+                    asm(|a| a.vcvtps2ph(xmmword_ptr(rsp + X87_DST), ymm1, imm)),
+                )
+                .wide(),
+            ];
+            cases.extend(xs.map(|case| case.rounding(rc)));
+        }
+    }
+    run(cases);
+}

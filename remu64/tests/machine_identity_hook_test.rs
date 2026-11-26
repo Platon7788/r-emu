@@ -108,7 +108,7 @@ const DEFAULTS: &[(u32, u32, CpuidResult)] = &[
         CpuidResult {
             eax: 0x0009_06EA,
             ebx: 0x0004_0800,
-            ecx: 0x1ED8_3203,
+            ecx: 0x3ED8_3203,
             edx: 0xBF6B_F3DF,
         },
     ),

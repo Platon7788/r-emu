@@ -954,6 +954,29 @@ fn table() -> Vec<Row> {
                 ("vzeroupper", |a| a.vzeroupper()),
             ]),
         },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 29,
+            feature: "F16C",
+            promise: Instructions(&[
+                ("vcvtph2ps xmm0, xmm1", |a| a.vcvtph2ps(xmm0, xmm1)),
+                ("vcvtph2ps ymm0, xmm1", |a| a.vcvtph2ps(ymm0, xmm1)),
+                ("vcvtph2ps xmm0, m64", |a| a.vcvtph2ps(xmm0, qword_ptr(rax))),
+                ("vcvtph2ps ymm0, m128", |a| {
+                    a.vcvtph2ps(ymm0, xmmword_ptr(rax))
+                }),
+                ("vcvtps2ph xmm0, xmm1, 0", |a| a.vcvtps2ph(xmm0, xmm1, 0)),
+                ("vcvtps2ph xmm0, ymm1, 0", |a| a.vcvtps2ph(xmm0, ymm1, 0)),
+                ("vcvtps2ph m64, xmm1, 0", |a| {
+                    a.vcvtps2ph(qword_ptr(rax), xmm1, 0)
+                }),
+                ("vcvtps2ph m128, ymm1, 0", |a| {
+                    a.vcvtps2ph(xmmword_ptr(rax), ymm1, 0)
+                }),
+            ]),
+        },
         // ---------------------------------------------------------------
         // Leaf 7 subleaf 0, EBX
         // ---------------------------------------------------------------

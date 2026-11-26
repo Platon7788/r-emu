@@ -227,7 +227,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
                 //
                 // ECX — nothing is cleared here any more. Left set: SSE3,
                 // PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2, MOVBE, POPCNT,
-                // AES, XSAVE, OSXSAVE and AVX.
+                // AES, XSAVE, OSXSAVE, AVX and F16C.
                 //
                 //   bit 26 XSAVE — set by P1.14, and it was clear for two
                 //     concrete reasons that both had to go first. `XSAVE`,
@@ -301,7 +301,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
                 (
                     0x000906EA,    // Version info
                     0x00040800,    // Brand/Cache info
-                    0x1ED83203,    // ECX
+                    0x3ED83203,    // ECX (includes F16C, bit 29)
                     0xBF6BF3DFu32, // EDX
                 )
             }

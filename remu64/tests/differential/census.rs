@@ -816,6 +816,7 @@ const STRICT_ENV: &[&str] = &[
     "REMU64_REQUIRE_VPCLMULQDQ",
     "REMU64_REQUIRE_ADX",
     "REMU64_REQUIRE_MOVBE",
+    "REMU64_REQUIRE_F16C",
     // `bmi_forms.rs`'s two gates. BMI1 and BMI2 are two CPUID bits and a host
     // can have one without the other, so a single name could not say which of
     // the two a skipped roster was missing.
@@ -1298,7 +1299,7 @@ fn codes_by_name() -> BTreeMap<String, Code> {
 /// direction, `"adx"` gates a real roster in `cases.rs` with a real
 /// `REMU64_REQUIRE_ADX` and was **absent** from this array, so an ADX-less host
 /// compared the floors against a count that was legitimately short.
-fn gated_features() -> [(&'static str, bool); 20] {
+fn gated_features() -> [(&'static str, bool); 21] {
     [
         ("avx", is_x86_feature_detected!("avx")),
         // `final_forms.rs`'s two `CMPXCHG16B` rows. Universal on silicon that
@@ -1321,6 +1322,7 @@ fn gated_features() -> [(&'static str, bool); 20] {
         // from this array — the mirror of the `fma` entry's defect.
         ("adx", is_x86_feature_detected!("adx")),
         ("movbe", is_x86_feature_detected!("movbe")),
+        ("f16c", is_x86_feature_detected!("f16c")),
         // The four `evex_forms.rs` gates its 500 rows on, per row. They are
         // here for this function's stated reason and no other: the covered
         // floors below moved by 500 when that roster landed, and a host without
@@ -1467,7 +1469,7 @@ fn first_missing_feature() -> Option<&'static str> {
 /// unrelated reasons -- four rows out of a harness exemption, two out of an
 /// engine-shaped one -- and the sum is what the census measures, not what either
 /// wave predicted alone.
-const CODE64_COVERED_FLOOR: usize = 2302;
+const CODE64_COVERED_FLOOR: usize = 2306;
 
 /// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and
 /// therefore holds on every host this suite runs on.
@@ -2127,7 +2129,7 @@ const CODE32_SOLO_FLOOR: usize = 361;
 /// residue was two rather than zero. That is the shape a future engine fix
 /// to a per-mode rule will take, and the answer is the one this file gave:
 /// a case in the mode, not a wider exemption.
-const CODE32_TWIN_FLOOR: usize = 1564;
+const CODE32_TWIN_FLOOR: usize = 1568;
 
 /// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
 /// holds on every host this suite runs on.
@@ -2272,7 +2274,7 @@ const BOUNDARY_REACHED_FLOOR: usize = 221;
 /// [`CODE32_TWIN_FLOOR`]: the two `VZERO*` rows the probe rejected mid-way
 /// through that file are covered by cases in the mode, so no probed row is
 /// left standing rejected.
-const CODE32_PROBED_FLOOR: usize = 1564;
+const CODE32_PROBED_FLOOR: usize = 1568;
 
 /// The floor on rows the oracle executed that are **outside the claimed set
 /// because they are privileged**, each the whole blob of a `.faulting()` case
@@ -3741,7 +3743,7 @@ fn hand_written_census() -> &'static HandWritten {
 /// **136, measured on 2026-11-24**: `tests/trace_fpu_top_regression.rs` pins
 /// trace TOP validation; it adds a binary, not an instruction encoding.
 /// 152 binaries / 1,294 distinct encodings in the complete 2026-11-26 run.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 152;
+const HAND_WRITTEN_BINARY_FLOOR: usize = 153;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
@@ -3799,7 +3801,7 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 152;
 ///
 /// **1,166, measured on 2026-11-23**: the same complete 135-binary census;
 /// pin the observed encodings instead of tolerating eighteen rows of silent loss.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1294;
+const HAND_WRITTEN_ROW_FLOOR: usize = 1302;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.

@@ -395,7 +395,7 @@ pub struct FarReturnDetail {
     pub target: u64,
 }
 
-/// **[`EmulatorError`] is 32 bytes, and a change to that is a compile error.**
+/// Pin the measured hot-path return sizes: 32 bytes on x86-64, 24 on Win32 MSVC.
 ///
 /// The number is measured, not added up from the fields: a probe of the form
 /// `const _: [(); 0] = [(); size_of::<EmulatorError>()];` was compiled and the
@@ -436,9 +436,21 @@ pub struct FarReturnDetail {
 /// ceiling. What is *not* claimed here is a speed win: whether 32 rather than
 /// 48 costs anything on `hot_loop` is a question only an idle-host
 /// `cargo xtask bench` answers, and it has not been asked yet.
-const _: () = assert!(std::mem::size_of::<EmulatorError>() == 32);
-const _: () = assert!(std::mem::size_of::<Result<u64>>() == 32);
-const _: () = assert!(std::mem::size_of::<Result<()>>() == 32);
+// Guest bitness doesn't change these sizes; the compiler's host ABI does.
+// The i686-pc-windows-msvc layout was measured separately for all three types.
+// Keep the existing exact guard on other targets; don't silently widen it.
+const HOT_RESULT_BYTES: usize = if cfg!(all(
+    target_arch = "x86",
+    target_os = "windows",
+    target_env = "msvc"
+)) {
+    24
+} else {
+    32
+};
+const _: () = assert!(std::mem::size_of::<EmulatorError>() == HOT_RESULT_BYTES);
+const _: () = assert!(std::mem::size_of::<Result<u64>>() == HOT_RESULT_BYTES);
+const _: () = assert!(std::mem::size_of::<Result<()>>() == HOT_RESULT_BYTES);
 
 /// `16`, `32` or `64`: the bits of a code width, for a message.
 fn code_width_bits(width: crate::EngineMode) -> u32 {

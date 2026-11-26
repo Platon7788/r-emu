@@ -555,6 +555,7 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     ("REMU64_REQUIRE_VPCLMULQDQ", "1"),
     ("REMU64_REQUIRE_ADX", "1"),
     ("REMU64_REQUIRE_MOVBE", "1"),
+    ("REMU64_REQUIRE_F16C", "1"),
     // The two the BMI1/BMI2 roster reads. Two names rather than one because
     // BMI1 and BMI2 are separate CPUID bits: a host with one and not the other
     // would otherwise be told it was missing something it has.

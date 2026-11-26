@@ -2814,6 +2814,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // otherwise, which differs from the legacy one only in the two
             // rules `sse_conversion.rs`'s module comment states.
             // ---------------------------------------------------------------
+            Mnemonic::Vcvtph2ps
+                if matches!(
+                    inst.code(),
+                    iced_x86::Code::VEX_Vcvtph2ps_xmm_xmmm64
+                        | iced_x86::Code::VEX_Vcvtph2ps_ymm_xmmm128
+                ) =>
+            {
+                self.execute_vcvtph2ps(inst)
+            }
+            Mnemonic::Vcvtps2ph
+                if matches!(
+                    inst.code(),
+                    iced_x86::Code::VEX_Vcvtps2ph_xmmm64_xmm_imm8
+                        | iced_x86::Code::VEX_Vcvtps2ph_xmmm128_ymm_imm8
+                ) =>
+            {
+                self.execute_vcvtps2ph(inst)
+            }
             Mnemonic::Vcvtps2pd => self.execute_vcvtps2pd(inst),
             Mnemonic::Vcvtpd2ps => self.execute_vcvtpd2ps(inst),
             Mnemonic::Vcvtdq2pd => self.execute_vcvtdq2pd(inst),

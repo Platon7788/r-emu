@@ -825,3 +825,47 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.dot::<f64>(inst, "VDPPD", true)
     }
 }
+
+impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    pub(crate) fn execute_vcvtph2ps(&mut self, inst: &Instruction) -> Result<()> {
+        let lanes = if inst.op_register(0).is_ymm() { 8 } else { 4 };
+        let [src, _] = self.conversion_source(inst, 2 * lanes, "VCVTPH2PS")?;
+        let mut out = [0; 2];
+        let mut flags = 0;
+        for i in 0..lanes {
+            let (value, raised) = super::half_conversion::widen((src >> (16 * i)) as u16);
+            out[i / 4] |= u128::from(value) << (32 * (i % 4));
+            flags |= raised;
+        }
+        self.write_packed_result(inst, out, true)?;
+        self.raise_mxcsr(flags);
+        Ok(())
+    }
+
+    pub(crate) fn execute_vcvtps2ph(&mut self, inst: &Instruction) -> Result<()> {
+        let lanes = if inst.op_register(1).is_ymm() { 8 } else { 4 };
+        let src = self.conversion_source(inst, 4 * lanes, "VCVTPS2PH")?;
+        let csr = self.engine.cpu.mxcsr;
+        let mode = round_mode(inst.immediate8(), csr);
+        let mut out = 0;
+        let mut flags = 0;
+        for i in 0..lanes {
+            let bits = (src[i / 4] >> (32 * (i % 4))) as u32;
+            let (value, raised) = super::half_conversion::narrow(bits, mode, csr & (1 << 6) != 0);
+            out |= u128::from(value) << (16 * i);
+            flags |= raised;
+        }
+        if inst.op_kind(0) == OpKind::Memory {
+            let addr = self.calculate_memory_address(inst, 0)?;
+            if lanes == 4 {
+                self.write_memory_64(addr, out as u64)?;
+            } else {
+                self.write_memory_128(addr, out)?;
+            }
+        } else {
+            self.write_packed_result(inst, [out, 0], true)?;
+        }
+        self.raise_mxcsr(flags);
+        Ok(())
+    }
+}
