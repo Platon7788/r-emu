@@ -320,14 +320,18 @@ failures and a successful instruction on a synthetic PE.
 
 With an installed Windows environment, a guest access violation can instead
 be an `rdex::winapi::UnhandledException`: inspect its exception record.
-For frame trust information, use `UnhandledException::reported_frames(&error)`.
-Each view pairs the raw frame with the volatile register it read, if any; a marked
-establisher value is what the guest context held, not a recovered frame. Direct
-dispatch and plain-hook consumers can use `dispatch_exception_detailed` and
-`take_unhandled_exception_detailed` respectively. The original seven-field
-`Frame`, `Dispatch::Unhandled(record, frames)`, and typed error downcast remain
-available. Unlike the interim `Frame.establisher_read` field recorded in the
-historical release notes, the extra evidence travels with its walk, not the raw frame.
+Inspect `Frame.establisher_read` before trusting the establisher value. A register
+number means the walk read the volatile guest context, not a recovered frame.
+The same field survives `Dispatch::Unhandled(record, frames)` and a typed error
+downcast. Use `UnhandledException::reported_frames(&error)` for views of the
+original marked walk even after adding error context. Direct dispatch and
+plain-hook consumers can use `dispatch_exception_detailed` and
+`take_unhandled_exception_detailed` to retain the full report.
+
+For a heap refusal, `HeapRefusalReason::UnknownLayout.ntdll_size_of_image`
+and `HeapRefusal::ntdll_size_of_image()` expose the same recorded module size:
+an absent value is `None`, not zero. Older serialized reports without the field
+still decode. Neither size nor timestamp alone selects a layout.
 
 For an `EmulatorError::BudgetExhausted`, match `resource` against
 `rdex::BudgetResource::{Instructions, WallTime, Calls, HostMemory}`. Its

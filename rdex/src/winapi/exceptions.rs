@@ -689,7 +689,6 @@ const REGISTER_NAMES: [&str; 16] = [
 ];
 
 mod report;
-use report::FrameOrigins;
 pub use report::{DetailedDispatch, DetailedUnhandledException, ReportedFrame};
 
 /// One frame the dispatcher walked, as [`Dispatch::Unhandled`] reports it.
@@ -703,9 +702,15 @@ pub struct Frame {
     /// The frame's establisher frame, or `Rsp` for a leaf. On a frame with no
     /// handler that took it from a volatile register, what the context held:
     /// nothing was called with it, and it is a record and no more.
-    /// A raw frame does not record provenance. Use [`ReportedFrame::establisher_read`]
-    /// before treating a reported value as a recovered frame.
+    /// [`establisher_read`](Self::establisher_read) says which this is.
     pub establisher_frame: u64,
+    /// The volatile register `establisher_frame` was taken from, by encoding
+    /// number, as in `WalkStop::VolatileFrameRegister`. `Some` means the value
+    /// is untrusted: the host's dispatcher does not read that register from the
+    /// context, so it is no recovered frame. Only a frame with no handler can
+    /// carry it, because the search ends before reporting one that has a
+    /// handler to call with the value. `None` for every other frame.
+    pub establisher_read: Option<u8>,
     /// The guest address of the `RUNTIME_FUNCTION` the frame was unwound
     /// with; `None` for a leaf.
     pub function_entry: Option<u64>,
@@ -723,7 +728,7 @@ pub struct Frame {
 
 impl fmt::Display for Frame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.fmt_with_origin(f, None)
+        self.fmt_with_origin(f, self.establisher_read)
     }
 }
 
@@ -2108,7 +2113,6 @@ impl WindowsEnvironment {
 
         // 3. The frame walk.
         let mut frames = Vec::new();
-        let mut origins = FrameOrigins::default();
         let mut current = context.clone();
         let frame_context_at = {
             let mut stack = GuestStack::below(engine)?;
@@ -2199,6 +2203,7 @@ impl WindowsEnvironment {
                         pc,
                         rsp: current.rsp(),
                         establisher_frame: unwound.establisher_frame,
+                        establisher_read,
                         function_entry: Some(address),
                         handler: unwound.handler,
                         disposition: None,
@@ -2309,7 +2314,6 @@ impl WindowsEnvironment {
                             CallOutcome::Landed(landing) => return self.land(engine, &landing),
                         }
                     }
-                    origins.record(frames.len(), establisher_read);
                     frames.push(frame);
                     current = unwound.context;
                 }
@@ -2329,6 +2333,7 @@ impl WindowsEnvironment {
                         pc,
                         rsp,
                         establisher_frame: rsp,
+                        establisher_read: None,
                         function_entry: None,
                         handler: None,
                         disposition: None,
@@ -2358,16 +2363,13 @@ impl WindowsEnvironment {
         }
 
         Ok(DetailedDispatch::Unhandled(Box::new(
-            DetailedUnhandledException::new(
-                UnhandledException {
-                    record,
-                    frames,
-                    ending,
-                    depth: self.state.exceptions.depth,
-                    engine_error: None,
-                },
-                origins,
-            ),
+            DetailedUnhandledException::new(UnhandledException {
+                record,
+                frames,
+                ending,
+                depth: self.state.exceptions.depth,
+                engine_error: None,
+            }),
         )))
     }
 
@@ -2441,6 +2443,7 @@ impl WindowsEnvironment {
                 pc: context.rip,
                 rsp: next,
                 establisher_frame: frame,
+                establisher_read: None,
                 function_entry: None,
                 handler: Some(handler),
                 disposition: None,
@@ -2551,16 +2554,13 @@ impl WindowsEnvironment {
         }
 
         Ok(DetailedDispatch::Unhandled(Box::new(
-            DetailedUnhandledException::new(
-                UnhandledException {
-                    record,
-                    frames,
-                    ending,
-                    depth: self.state.exceptions.depth,
-                    engine_error: None,
-                },
-                FrameOrigins::default(),
-            ),
+            DetailedUnhandledException::new(UnhandledException {
+                record,
+                frames,
+                ending,
+                depth: self.state.exceptions.depth,
+                engine_error: None,
+            }),
         )))
     }
 
@@ -3422,7 +3422,7 @@ impl WindowsEnvironment {
             .map(DetailedUnhandledException::into_exception)
     }
 
-    /// Take the same one-shot plain-hooks report, without projecting away frame evidence.
+    /// Take the same one-shot plain-hooks report, including its walk ending and frame evidence.
     pub fn take_unhandled_exception_detailed(&mut self) -> Option<DetailedUnhandledException> {
         self.state.exceptions.last_unhandled.take()
     }

@@ -19,75 +19,56 @@ impl fmt::Display for ReportedFrame<'_> {
     }
 }
 
-// Positional, not keyed by PC: a recursive walk can visit the same PC twice.
-// Empty walks and walks without a volatile read allocate no evidence storage.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct FrameOrigins(Vec<(usize, u8)>);
-
-impl FrameOrigins {
-    pub(super) fn record(&mut self, index: usize, register: Option<u8>) {
-        if let Some(register) = register {
-            debug_assert!(self.0.last().is_none_or(|&(previous, _)| previous < index));
-            self.0.push((index, register));
-        }
-    }
-}
-
 // An anyhow error supports the historical owned downcast. On the uncommon
-// marked path keep a snapshot of its frame sequence next to the evidence:
+// marked path keep the original frame sequence with its register evidence:
 // an outer context (or a downcast_mut to the legacy report) must never
 // attach one walk's register provenance to another sequence.
 #[derive(Debug)]
 struct CapturedFrames {
     frames: Vec<Frame>,
-    origins: FrameOrigins,
 }
 impl fmt::Display for CapturedFrames {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "volatile establisher reads in {} frame(s)",
-            self.origins.0.len()
-        )
+        let marked = self
+            .frames
+            .iter()
+            .filter(|f| f.establisher_read.is_some())
+            .count();
+        write!(f, "volatile establisher reads in {marked} frame(s)")
     }
 }
 impl std::error::Error for CapturedFrames {}
 
-fn views<'a>(
-    frames: &'a [Frame],
-    origins: &'a [(usize, u8)],
-) -> impl ExactSizeIterator<Item = ReportedFrame<'a>> + DoubleEndedIterator {
-    frames
-        .iter()
-        .enumerate()
-        .map(move |(i, frame)| ReportedFrame {
-            frame,
-            establisher_read: origins
-                .binary_search_by_key(&i, |&(index, _)| index)
-                .ok()
-                .map(|n| origins[n].1),
-        })
+fn views(
+    frames: &[Frame],
+) -> impl ExactSizeIterator<Item = ReportedFrame<'_>> + DoubleEndedIterator {
+    frames.iter().map(|frame| ReportedFrame {
+        frame,
+        establisher_read: frame.establisher_read,
+    })
 }
 
 /// An unhandled dispatch, owning the report and the evidence from the same walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailedUnhandledException {
     pub(super) exception: UnhandledException,
-    origins: FrameOrigins,
 }
 
 impl DetailedUnhandledException {
-    pub(super) fn new(mut exception: UnhandledException, origins: FrameOrigins) -> Self {
-        // Keep the legacy error text honest even after taking it out of its
-        // anyhow chain. No later reader parses this text to recover provenance.
-        for &(index, register) in &origins.0 {
-            let frame = ReportedFrame {
-                frame: &exception.frames[index],
-                establisher_read: Some(register),
-            };
-            write!(exception.ending, "; frame {index}: {frame}").expect("writing to String");
+    pub(super) fn new(mut exception: UnhandledException) -> Self {
+        for (index, frame) in exception.frames.iter().enumerate() {
+            if frame.establisher_read.is_some() {
+                write!(exception.ending, "; frame {index}: {frame}").expect("writing to String");
+            }
         }
-        Self { exception, origins }
+        Self { exception }
+    }
+
+    fn has_marked_frames(&self) -> bool {
+        self.exception
+            .frames
+            .iter()
+            .any(|f| f.establisher_read.is_some())
     }
 
     /// The legacy report; its text marks raw values from volatile registers.
@@ -97,16 +78,16 @@ impl DetailedUnhandledException {
 
     /// Iterate the frames with their typed provenance, innermost first.
     pub fn frames(&self) -> impl ExactSizeIterator<Item = ReportedFrame<'_>> + DoubleEndedIterator {
-        views(&self.exception.frames, &self.origins.0)
+        views(&self.exception.frames)
     }
 
-    /// Take the legacy report, discarding typed frame evidence.
+    /// Take the legacy report, retaining the typed register on each frame.
     pub fn into_exception(self) -> UnhandledException {
         self.exception
     }
 
     pub(super) fn into_run_error(self: Box<Self>) -> RunError {
-        if self.origins.0.is_empty() {
+        if !self.has_marked_frames() {
             RunError::Unhandled(Box::new(self.exception))
         } else {
             RunError::UnhandledWithFrameEvidence(self)
@@ -114,12 +95,11 @@ impl DetailedUnhandledException {
     }
 
     pub(crate) fn into_error(self) -> anyhow::Error {
-        if self.origins.0.is_empty() {
+        if !self.has_marked_frames() {
             anyhow::Error::new(self.exception)
         } else {
             let marked = CapturedFrames {
                 frames: self.exception.frames.clone(),
-                origins: self.origins,
             };
             anyhow::Error::new(marked).context(self.exception)
         }
@@ -128,10 +108,7 @@ impl DetailedUnhandledException {
 
 impl From<UnhandledException> for DetailedUnhandledException {
     fn from(exception: UnhandledException) -> Self {
-        Self {
-            exception,
-            origins: FrameOrigins::default(),
-        }
+        Self { exception }
     }
 }
 
@@ -149,9 +126,9 @@ impl UnhandledException {
         error: &anyhow::Error,
     ) -> Option<impl ExactSizeIterator<Item = ReportedFrame<'_>> + DoubleEndedIterator> {
         if let Some(marked) = error.downcast_ref::<CapturedFrames>() {
-            return Some(views(&marked.frames, &marked.origins.0));
+            return Some(views(&marked.frames));
         }
-        Some(views(&error.downcast_ref::<Self>()?.frames, &[]))
+        Some(views(&error.downcast_ref::<Self>()?.frames))
     }
 }
 
@@ -173,7 +150,7 @@ pub enum DetailedDispatch {
 }
 
 impl DetailedDispatch {
-    /// Project onto the original dispatch API, keeping raw frames but not evidence.
+    /// Project onto the original dispatch API, keeping the evidence on each raw frame.
     pub fn into_legacy(self) -> Dispatch {
         match self {
             Self::Continued => Dispatch::Continued,
@@ -202,6 +179,7 @@ mod tests {
             pc,
             rsp: 0x200,
             establisher_frame: 0x5151,
+            establisher_read: None,
             function_entry: Some(7),
             handler: None,
             disposition: None,
@@ -218,11 +196,10 @@ mod tests {
         }
     }
     fn marked() -> DetailedUnhandledException {
-        let mut origins = FrameOrigins::default();
-        origins.record(0, None);
-        origins.record(1, Some(1));
-        origins.record(2, Some(8));
-        DetailedUnhandledException::new(base(vec![raw(17); 4]), origins)
+        let mut frames = vec![raw(17); 4];
+        frames[1].establisher_read = Some(1);
+        frames[2].establisher_read = Some(8);
+        DetailedUnhandledException::new(base(frames))
     }
 
     #[test]
@@ -251,8 +228,14 @@ mod tests {
             panic!()
         };
         assert_eq!(frames, detail.exception().frames);
+        assert_eq!(frames[1].establisher_read, Some(1));
+        assert!(frames[2].to_string().contains("register 8, r8"));
         assert_eq!(record, detail.exception().record);
         let mut err = detail.into_error().context("outer");
+        assert!(
+            err.chain()
+                .any(|cause| cause.to_string() == "volatile establisher reads in 2 frame(s)")
+        );
         assert!(
             err.downcast_ref::<UnhandledException>()
                 .unwrap()

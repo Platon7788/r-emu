@@ -154,19 +154,21 @@ fn published_unknown_layout_is_exhaustively_constructible_and_matchable() {
         minor: 0,
         build: 22621,
         ntdll_timestamp: Some(17),
+        ntdll_size_of_image: Some(0),
     };
     let HeapRefusalReason::UnknownLayout {
         major,
         minor,
         build,
         ntdll_timestamp,
+        ntdll_size_of_image,
     } = reason
     else {
         panic!("wrong diagnostic kind")
     };
     assert_eq!(
-        (major, minor, build, ntdll_timestamp),
-        (10, 0, 22621, Some(17))
+        (major, minor, build, ntdll_timestamp, ntdll_size_of_image),
+        (10, 0, 22621, Some(17), Some(0))
     );
     assert_eq!(reason.code(), "PE0140");
 }
@@ -178,6 +180,7 @@ fn published_exception_frame_is_constructible_and_exhaustively_matchable() {
         pc: 11,
         rsp: 12,
         establisher_frame: 13,
+        establisher_read: Some(0),
         function_entry: Some(14),
         handler: None,
         disposition: None,
@@ -198,6 +201,7 @@ fn published_exception_frame_is_constructible_and_exhaustively_matchable() {
         pc,
         rsp,
         establisher_frame,
+        establisher_read,
         function_entry,
         handler,
         disposition,
@@ -208,12 +212,13 @@ fn published_exception_frame_is_constructible_and_exhaustively_matchable() {
             *pc,
             *rsp,
             *establisher_frame,
+            *establisher_read,
             *function_entry,
             *handler,
             *disposition,
             *registration
         ),
-        (11, 12, 13, Some(14), None, None, None)
+        (11, 12, 13, Some(0), Some(14), None, None, None)
     );
 }
 

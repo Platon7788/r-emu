@@ -1881,6 +1881,8 @@ mod oracle {
             .find(|frame| in_range(frame.frame.pc, caller.function, caller.end))
             .unwrap_or_else(|| panic!("the search went through the fragment: {report}"));
         assert_eq!(marked.frame.establisher_frame, STALE_RCX, "{report}");
+        assert_eq!(marked.frame.establisher_read, Some(1), "{report}");
+        assert_eq!(beyond.frame.establisher_read, None, "{report}");
         assert_eq!(
             marked.establisher_read,
             Some(1),

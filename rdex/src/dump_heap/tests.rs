@@ -952,6 +952,7 @@ pub(super) fn every_reason() -> Vec<HeapRefusalReason> {
             minor: 0,
             build: 22621,
             ntdll_timestamp: Some(0x1234_5678),
+            ntdll_size_of_image: None,
         },
         AmbiguousLayout,
         HeadInvalid,
@@ -2708,6 +2709,7 @@ mod facade {
                 minor: 0,
                 build: 22621,
                 ntdll_timestamp: Some(0x1234_5678),
+                ntdll_size_of_image: Some(measured_identity(width).1 as u32),
             };
             let heap = heap_of(&other, laid.base);
             let size = Some(measured_identity(width).1 as u32);
@@ -2743,6 +2745,7 @@ mod facade {
                     minor: 0,
                     build: 0,
                     ntdll_timestamp: Some(0x0BAD_0BAD),
+                    ntdll_size_of_image: Some(measured_identity(width).1 as u32),
                 }
             );
         }
@@ -3147,6 +3150,7 @@ mod facade {
             minor: 0,
             build,
             ntdll_timestamp,
+            ntdll_size_of_image: None,
         };
         let versioned = unknown(10, 22621, None).to_string();
         assert!(versioned.contains("10.0.22621"), "{versioned}");
@@ -3383,7 +3387,15 @@ fn published_refusal_wire_preserves_size_absence_zero_and_all_other_reasons() {
         let value: HeapRefusal = serde_json::from_value(source.clone()).unwrap();
         assert_eq!(value.ntdll_size_of_image(), size);
         assert_eq!(value.code(), "PE0140");
-        assert!(!value.reason.to_string().contains("SizeOfImage"));
+        let super::HeapRefusalReason::UnknownLayout {
+            ntdll_size_of_image,
+            ..
+        } = value.reason
+        else {
+            panic!("wrong refusal");
+        };
+        assert_eq!(ntdll_size_of_image, size);
+        assert!(value.reason.to_string().contains("SizeOfImage"));
         source["reason"]["UnknownLayout"]["ntdll_size_of_image"] = serde_json::json!(size);
         assert_eq!(serde_json::to_value(value).unwrap(), source);
     }

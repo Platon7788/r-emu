@@ -137,8 +137,8 @@ impl NtdllIdentity {
                 minor,
                 build,
                 ntdll_timestamp: self.timestamp,
+                ntdll_size_of_image: self.size_of_image,
             },
-            ntdll_size_of_image: self.size_of_image,
         }
     }
 }
