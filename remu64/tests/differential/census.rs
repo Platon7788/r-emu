@@ -430,7 +430,8 @@ const BYTES_MARKER: &str = "code-census-bytes:";
 /// **59 after `mode32_blind.rs`'s `cli_and_sti_fault_at_cpl3_in_the_mode`**
 /// (hardening wave 3, task 1): the two IOPL-gated instructions refused in the
 /// mode, the first privileged rows the oracle has compared at all.
-const MODE32_FLOOR: usize = 59;
+/// 60 suites / 669 cases after the four native Win32 MOVBE cases.
+const MODE32_FLOOR: usize = 60;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
@@ -476,7 +477,7 @@ const MODE32_FLOOR: usize = 59;
 /// surface -- so the `Code` census counts them under
 /// [`PRIVILEGED_REFUSAL_FLOOR`] rather than as `CODE32` coverage, and this
 /// number is the one that says the cases ran in the mode.
-const MODE32_CASE_FLOOR: usize = 665;
+const MODE32_CASE_FLOOR: usize = 669;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -1466,7 +1467,7 @@ fn first_missing_feature() -> Option<&'static str> {
 /// unrelated reasons -- four rows out of a harness exemption, two out of an
 /// engine-shaped one -- and the sum is what the census measures, not what either
 /// wave predicted alone.
-const CODE64_COVERED_FLOOR: usize = 2283;
+const CODE64_COVERED_FLOOR: usize = 2302;
 
 /// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and
 /// therefore holds on every host this suite runs on.
@@ -1582,7 +1583,7 @@ const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1783;
 /// `Push_imm16` are the scaffolding those blobs execute. The residue is still
 /// empty; what the seven measure is that the twin rule's blind spot has
 /// members beyond the two `mode32_residue.rs` found.
-const CODE32_COVERED_FLOOR: usize = 584;
+const CODE32_COVERED_FLOOR: usize = 588;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -1977,7 +1978,7 @@ const GAP_LIST_HEADER: &str = "\
 /// measured 21 for two commits, and writing the rule on the constant is what
 /// that defect's fix did. A floor and not a pin, so a wave that raises the
 /// number is not a red build.
-const CODE64_SOLO_FLOOR: usize = 2064;
+const CODE64_SOLO_FLOOR: usize = 2083;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 ///
@@ -2042,7 +2043,7 @@ const CODE64_SOLO_FLOOR: usize = 2064;
 /// which were twin-covered and are their own subject now. The string rows are
 /// not here: they were subjects already, at address size 32, and a second
 /// case at address size 16 is a second case and not a second row.
-const CODE32_SOLO_FLOOR: usize = 357;
+const CODE32_SOLO_FLOOR: usize = 361;
 
 /// The floor on `CODE32` rows that are **twin-covered** — X9's rule.
 ///
@@ -2126,7 +2127,7 @@ const CODE32_SOLO_FLOOR: usize = 357;
 /// residue was two rather than zero. That is the shape a future engine fix
 /// to a per-mode rule will take, and the answer is the one this file gave:
 /// a case in the mode, not a wider exemption.
-const CODE32_TWIN_FLOOR: usize = 1551;
+const CODE32_TWIN_FLOOR: usize = 1564;
 
 /// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
 /// holds on every host this suite runs on.
@@ -2271,7 +2272,7 @@ const BOUNDARY_REACHED_FLOOR: usize = 221;
 /// [`CODE32_TWIN_FLOOR`]: the two `VZERO*` rows the probe rejected mid-way
 /// through that file are covered by cases in the mode, so no probed row is
 /// left standing rejected.
-const CODE32_PROBED_FLOOR: usize = 1551;
+const CODE32_PROBED_FLOOR: usize = 1564;
 
 /// The floor on rows the oracle executed that are **outside the claimed set
 /// because they are privileged**, each the whole blob of a `.faulting()` case
@@ -3739,7 +3740,8 @@ fn hand_written_census() -> &'static HandWritten {
 /// binaries; pin the observed population instead of allowing nine to disappear.
 /// **136, measured on 2026-11-24**: `tests/trace_fpu_top_regression.rs` pins
 /// trace TOP validation; it adds a binary, not an instruction encoding.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 136;
+/// 152 binaries / 1,294 distinct encodings in the complete 2026-11-26 run.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 152;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
@@ -3797,7 +3799,7 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 136;
 ///
 /// **1,166, measured on 2026-11-23**: the same complete 135-binary census;
 /// pin the observed encodings instead of tolerating eighteen rows of silent loss.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1166;
+const HAND_WRITTEN_ROW_FLOOR: usize = 1294;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.

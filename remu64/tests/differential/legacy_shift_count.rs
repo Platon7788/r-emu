@@ -15,8 +15,8 @@
 //!   register-count rows (`psllw xmm0, xmm1`) go through the `OpKind::Register`
 //!   arm and never touch it.
 //! - **One width.** The legacy forms are `xmm` only, so the roster is eight
-//!   rows and not sixteen, and the roster-count test pins the count of
-//!   `packed_shift_count(inst` call sites to eight rather than doubling it.
+//!   rows and not sixteen, and the roster test pins the number of
+//!   handlers calling the shared shifter to eight rather than doubling it.
 //! - **`PSRAQ` is absent** on purpose: it is an AVX-512 mnemonic with no
 //!   legacy encoding, so there is nothing for this file to compare.
 //! - **`.wide()` still applies**, for the reason `legacy_sse_wide.rs` gives:
@@ -85,11 +85,7 @@ fn row(name: &str, lanes: u32, code: Code, bytes: Vec<u8>) -> Form {
 
 /// The eight rows, in the order `packed_misc.rs` defines the handlers.
 ///
-/// Derived from the reader rather than from the plan — this is the output of
-/// `grep -n "packed_shift_count(inst" remu64/src/engine/instructions/packed_misc.rs`
-/// on 2026-09-18, eight lines. [`the_roster_is_the_eight_rows_the_reader_serves`]
-/// holds the file to that count, so a ninth call site without a row here goes
-/// red by number.
+/// The test below binds these codes to the actual callers of the shared shifter.
 fn roster() -> Vec<Form> {
     let m = xmmword_ptr(rsp + COUNT);
     vec![
@@ -144,35 +140,44 @@ fn roster() -> Vec<Form> {
     ]
 }
 
-/// The handlers the engine routes through `packed_shift_count`, **counted in
-/// the engine's own source at test time**: every `packed_shift_count(inst`
-/// call site across `remu64/src/engine/instructions/*.rs`, comment lines
-/// excluded. The whole directory rather than `packed_misc.rs` alone, for the
-/// reason `vex_shift_count.rs::dispatched_mnemonics` gives: a call site that
-/// moved to a sibling file would otherwise leave a fixed-file count reading
-/// zero, and zero is what a renamed helper reads too — which is why
-/// [`the_roster_is_the_eight_rows_the_reader_serves`] also pins the count
-/// itself to eight and names the directory.
-fn served_handlers() -> usize {
+/// Check both edges of the current implementation: the instruction handlers
+/// call the shared shifter, and only that shifter reads the count. Compare
+/// caller identities, not just totals: replacing one handler with a second
+/// call from another must not pass. Search all sibling instruction modules.
+fn callers() -> (Vec<String>, Vec<String>) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/instructions");
-    let mut count = 0;
-    for entry in std::fs::read_dir(&dir).expect("read the engine instruction directory") {
-        let path = entry.expect("a directory entry").path();
+    let mut shifter = Vec::new();
+    let mut reader = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("read the engine instruction directory") {
+        let path = entry.expect("read directory entry").path();
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
-        let text = std::fs::read_to_string(&path).expect("read an engine source file");
-        count += text
-            .lines()
-            .map(str::trim_start)
-            .filter(|line| !line.starts_with("//") && line.contains("packed_shift_count(inst"))
-            .count();
+        let text = std::fs::read_to_string(path).expect("read engine instruction source");
+        let mut owner = None;
+        for line in text.lines() {
+            let code = line.split("//").next().unwrap();
+            if let Some((_, sig)) = code.split_once("fn ")
+                && let Some((name, _)) = sig.split_once('(')
+            {
+                owner = Some(name.trim());
+            }
+            for (method, found) in [
+                ("self.execute_packed_shift(", &mut shifter),
+                ("self.packed_shift_count(", &mut reader),
+            ] {
+                for _ in code.match_indices(method) {
+                    found.push(owner.expect("method call outside function").to_owned());
+                }
+            }
+        }
     }
-    count
+    shifter.sort();
+    reader.sort();
+    (shifter, reader)
 }
 
-/// The eight handlers [`served_handlers`] was built against. A count that
-/// moves either way is a red test with the directory in the message.
+/// Architectural roster: legacy has no packed arithmetic right shift of qwords.
 const SERVED: usize = 8;
 
 /// The eight rows against hardware. AVX is what the wide stub needs, not
@@ -189,29 +194,26 @@ fn the_legacy_forms_read_their_count_from_memory() {
     h.finish();
 }
 
-/// One row per handler the engine routes through `packed_shift_count` — the
-/// count taken from the engine's source, not from this file — each a distinct
-/// encoding, each assembling to the `Code` it claims, each with its count
-/// operand in memory.
-///
-/// Two assertions on the count, in both directions, as in the VEX file: the
-/// roster must be what the engine serves, so a ninth call site without a row
-/// here is red; and what the engine serves must be eight, so a call site
-/// removed, or the helper renamed so that the scan matches nothing, is red
-/// with the directory named rather than a roster that quietly shrank to match.
+/// Each memory-count mnemonic has one distinct native row and one real
+/// handler calling the shared shifter; the shared shifter still uses the reader.
 #[test]
 fn the_roster_is_the_eight_rows_the_reader_serves() {
-    let served = served_handlers();
-    assert_eq!(
-        served, SERVED,
-        "remu64/src/engine/instructions/*.rs has {served} `packed_shift_count(inst` call sites, not {SERVED}: a scalar-count shift handler was added or removed there, or the reader was renamed and this scan now matches nothing. Update SERVED and the roster together.",
-    );
     let forms = roster();
+    assert_eq!(forms.len(), SERVED);
+    let (handlers, readers) = callers();
+    let mut expected: Vec<_> = forms
+        .iter()
+        .map(|f| format!("execute_{:?}", f.code.mnemonic()).to_ascii_lowercase())
+        .collect();
+    expected.sort();
     assert_eq!(
-        forms.len(),
-        served,
-        "the engine serves {served} handlers through packed_shift_count, and this roster has {} rows",
-        forms.len()
+        handlers, expected,
+        "legacy shift handlers calling the shared shifter"
+    );
+    assert_eq!(
+        readers,
+        ["execute_packed_shift"],
+        "callers of the shared count reader"
     );
     let claimed: BTreeSet<Code> = forms.iter().map(|f| f.code).collect();
     assert_eq!(claimed.len(), forms.len(), "a Code is claimed twice");
