@@ -35,6 +35,25 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// An external application is never a checkout-discovered test dependency:
+/// check only a path that the operator explicitly supplied.
+pub fn configured_vectre_reference(
+    requested: Option<std::ffi::OsString>,
+    is_file: impl FnOnce(&Path) -> bool,
+) -> Option<PathBuf> {
+    let path = PathBuf::from(requested?);
+    assert!(
+        is_file(&path),
+        "RDEX_VECTRE_EXE names {}, which is not a file",
+        path.display()
+    );
+    Some(path)
+}
+
+pub fn vectre_reference() -> Option<PathBuf> {
+    configured_vectre_reference(std::env::var_os("RDEX_VECTRE_EXE"), Path::is_file)
+}
+
 /// ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION: another process holds
 /// the file.
 pub const HELD_CODES: [i32; 2] = [32, 33];

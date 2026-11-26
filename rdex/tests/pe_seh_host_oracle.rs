@@ -40,8 +40,8 @@
 //! The corpus: the eight x64 `System32` DLLs of the function-map oracle
 //! (PDBs from the local store), `seh.c` built by `cl.exe` x64 at `/Od`, `/O2`
 //! and `/MT` (the static CRT's nameless `__C_specific_handler`, identified
-//! by shape), `cxx_eh.cpp` (C++ handlers only), and `vectre.exe` when it is
-//! on this host.
+//! by shape), `cxx_eh.cpp` (C++ handlers only), and an optional external reference only when
+//! explicitly supplied via `RDEX_VECTRE_EXE`.
 //!
 //! # Host requirements
 //!
@@ -280,24 +280,6 @@ mod oracle {
     }
 }
 
-/// VectRE's release binary, as the function-map oracle finds it: optional,
-/// another repository's build output.
-#[allow(dead_code)]
-fn vectre_exe() -> Option<std::path::PathBuf> {
-    if let Ok(path) = std::env::var("RDEX_VECTRE_EXE") {
-        return Some(std::path::PathBuf::from(path)).filter(|p| p.is_file());
-    }
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .map(|dir| {
-            dir.join("VectRE")
-                .join("target")
-                .join("release")
-                .join("vectre.exe")
-        })
-        .find(|path| path.is_file())
-}
-
 /// Whether a handler the PDB names takes a `SCOPE_TABLE_AMD64`: a kind with
 /// one, or its `_noexcept` build (the same data, a handler that terminates
 /// rather than let an exception cross a `noexcept` boundary).
@@ -377,11 +359,12 @@ fn the_seh_reader_agrees_with_dumpbin_on_every_handler_and_scope_table() {
             Err(why) => why.require(REQUIRE_SEH_ORACLE),
         }
     }
-    match vectre_exe() {
+    match host_files::vectre_reference() {
         Some(exe) if exe.with_extension("pdb").is_file() => {
             subjects.push(("vectre.exe".to_string(), exe, false));
         }
-        _ => eprintln!("not compared: VectRE's release binary (with its PDB) is not on this host"),
+        Some(exe) => panic!("explicit reference {} has no adjacent PDB", exe.display()),
+        None => eprintln!("not compared: RDEX_VECTRE_EXE unset"),
     }
 
     let mut red: Vec<String> = Vec::new();
@@ -574,4 +557,17 @@ fn the_seh_reader_agrees_with_dumpbin_on_every_handler_and_scope_table() {
         red.len(),
         red.iter().take(30).cloned().collect::<Vec<_>>().join("\n")
     );
+}
+
+#[test]
+fn external_reference_lookup_only_probes_the_explicit_path() {
+    use std::ffi::OsString;
+    use std::path::Path;
+    assert!(host_files::configured_vectre_reference(None, |_| panic!("unexpected I/O")).is_none());
+    let supplied = OsString::from("requested-reference");
+    let result = host_files::configured_vectre_reference(Some(supplied.clone()), |p| {
+        assert_eq!(p, Path::new(&supplied));
+        true
+    });
+    assert_eq!(result.as_deref(), Some(Path::new(&supplied)));
 }

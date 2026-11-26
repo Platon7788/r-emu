@@ -3152,38 +3152,6 @@ fn rtti_data_symbols_sit_where_the_pdb_puts_them() {
 
 mod rust_fixture;
 
-/// `VectRE`'s release binary (Rust, its full PDB beside it). With
-/// `RDEX_VECTRE_EXE` set the leg is **required** (the path must exist and
-/// its tail must hold); unset, `VectRE/target/release/vectre.exe` in the
-/// first ancestor of this crate that has one is measured when it is there
-/// and the leg is a printed skip when it is not — another repository's
-/// build output never makes this gate red by being absent. Whatever build
-/// is found is a moving artifact: its tail floor is enforced only when its
-/// PDB GUID/age is one of [`VECTRE_TAIL_FLOORS`], the builds it was
-/// measured on. The strict non-MSVC leg is the Rust fixture built from this
-/// repository.
-#[allow(dead_code)]
-fn vectre_exe() -> Option<std::path::PathBuf> {
-    if let Ok(path) = std::env::var("RDEX_VECTRE_EXE") {
-        let path = std::path::PathBuf::from(path);
-        assert!(
-            path.is_file(),
-            "RDEX_VECTRE_EXE names {}, which is not a file",
-            path.display()
-        );
-        return Some(path);
-    }
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .map(|dir| {
-            dir.join("VectRE")
-                .join("target")
-                .join("release")
-                .join("vectre.exe")
-        })
-        .find(|path| path.is_file())
-}
-
 /// Floors on the fixtures this host compiles from the repo's sources
 /// (deterministic for a toolchain): start coverage per mille.
 ///
@@ -3428,7 +3396,7 @@ fn builders_of_the_rust_fixture_that_meet_on_a_cold_cache_each_get_a_whole_build
 /// **full** PDB (every function of a module with debug records a procedure
 /// record): `itanium_rtti.cpp` by clang for the gnu target at `-O0` and
 /// `-O2`, the Rust fixture (`tests/rust_fixture`, required under the strict
-/// variable), and `vectre.exe` when it is on this host. Per image: coverage,
+/// variable), and the optional binary explicitly named by `RDEX_VECTRE_EXE`. Per image: coverage,
 /// every discovery source's false starts (cap 0), reader-bug misses (cap 0),
 /// unexplained false starts (cap 0), and every PDB function a relocated
 /// pointer in read-only data names is a start or a candidate (cap 0). On the
@@ -3489,7 +3457,7 @@ fn images_beyond_msvc_are_measured_against_their_full_pdbs() {
     }
     let snapshot =
         Snapshot(std::env::temp_dir().join(format!("rdex-vectre-snapshot-{}", std::process::id())));
-    match vectre_exe() {
+    match host_files::vectre_reference() {
         Some(exe) => match vectre_snapshot(&exe, &snapshot.0) {
             Ok((image, pdb)) => subjects.push(("vectre.exe".to_string(), image, pdb)),
             Err(why) => {
@@ -3498,7 +3466,7 @@ fn images_beyond_msvc_are_measured_against_their_full_pdbs() {
             }
         },
         None => eprintln!(
-            "not measured: VectRE's release binary is not on this host (RDEX_VECTRE_EXE unset, no VectRE/target/release/vectre.exe above this crate)"
+            "not measured: optional external reference not requested (RDEX_VECTRE_EXE unset)"
         ),
     }
     let mut red = Vec::new();
