@@ -3119,6 +3119,82 @@ fn the_l2_toolchains_are_the_listed_toolsets_and_the_clang_cl_pin() {
     );
 }
 
+/// Probe every pinned compiler at both widths before deciding whether to
+/// build any fixtures. A partially removed toolset can affect both the MSVC
+/// compiler and the MSVC libraries used by clang-cl.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn l2_compiler_report(
+    mut probe: impl FnMut(cxx_fixture::Target) -> Result<String, cxx_fixture::Skip>,
+) -> (Vec<String>, Vec<String>) {
+    let mut ready = Vec::new();
+    let mut missing = Vec::new();
+    for &(tag, x64, x86) in &L2_TOOLCHAINS {
+        for (width, target) in [("x64", x64), ("x86", x86)] {
+            match probe(target) {
+                Ok(compiler) => ready.push(format!("{tag} {width}: {compiler}")),
+                Err(why) => missing.push(format!("{tag} {width}: {}", why.reason)),
+            }
+        }
+    }
+    (ready, missing)
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn l2_compilers_ready() -> bool {
+    let (ready, missing) = l2_compiler_report(cxx_fixture::probe);
+    for row in &ready {
+        eprintln!("L2 toolchain {row}");
+    }
+    if missing.is_empty() {
+        return true;
+    }
+    cxx_fixture::Skip {
+        reason: format!(
+            "{} of {} L2 compiler targets unavailable:\n  {}",
+            missing.len(),
+            ready.len() + missing.len(),
+            missing.join("\n  "),
+        ),
+    }
+    .require(STRICT);
+    false
+}
+
+/// To check a host without building the C/C++ fixture matrix, run only this
+/// test with RDEX_REQUIRE_CRT_HELPERS_ORACLE=1. This is a discovery check;
+/// only the full oracle compiles and compares the fixtures.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn l2_fixture_compiler_inventory() {
+    l2_compilers_ready();
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn l2_compiler_report_checks_all_widths_after_a_missing_row() {
+    let n = 2 * L2_TOOLCHAINS.len();
+    let mut calls = 0;
+    let (ready, missing) = l2_compiler_report(|_| {
+        calls += 1;
+        if calls == 1 || calls == n {
+            Err(cxx_fixture::Skip {
+                reason: "unavailable for this test".into(),
+            })
+        } else {
+            Ok("present".into())
+        }
+    });
+    assert_eq!(calls, n);
+    assert_eq!(ready.len(), n - 2);
+    assert_eq!(missing.len(), 2);
+    assert!(missing[0].starts_with(&format!("{} x64:", L2_TOOLCHAINS[0].0)));
+    assert!(missing[1].starts_with(&format!("{} x86:", L2_TOOLCHAINS.last().unwrap().0)));
+
+    let (ready, missing) = l2_compiler_report(|_| Ok("present".into()));
+    assert_eq!(ready.len(), n);
+    assert!(missing.is_empty());
+}
+
 /// The L2 matrix: every toolchain of [`L2_TOOLCHAINS`] over the same
 /// sources and flags: (source, build, label, toolchain tag). The label
 /// leads with the tag.
@@ -3445,21 +3521,7 @@ mod oracle {
     /// cold and cached, is printed.
     fn l2_subjects() -> (Vec<Subject>, bool) {
         let mut subjects = Vec::new();
-        let mut whole = true;
-        for &(tag, x64, x86) in &L2_TOOLCHAINS {
-            for target in [x64, x86] {
-                match cxx_fixture::probe(target) {
-                    Ok(compiler) => eprintln!("L2 toolchain {tag}: {compiler}"),
-                    Err(why) => {
-                        let why = cxx_fixture::Skip {
-                            reason: format!("the L2 toolchain {tag} is missing: {}", why.reason),
-                        };
-                        why.require(STRICT);
-                        whole = false;
-                    }
-                }
-            }
-        }
+        let mut whole = l2_compilers_ready();
         if !whole {
             return (subjects, whole);
         }
