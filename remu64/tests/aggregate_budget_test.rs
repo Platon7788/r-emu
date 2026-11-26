@@ -74,38 +74,66 @@ fn replace_and_clear_preserve_measured_work_and_refusals_change_nothing() {
 }
 #[test]
 fn repeated_work_resumes_against_absolute_ceilings() {
-    let mut e = owned();
-    e.set_budget(Budget {
+    check_rep_resume(EngineMode::Mode64, Register::RDI, Register::RCX);
+}
+
+#[test]
+fn repeated_work_resumes_against_absolute_ceilings_mode32() {
+    check_rep_resume(EngineMode::Mode32, Register::EDI, Register::ECX);
+}
+
+#[test]
+fn repeated_work_resumes_against_absolute_ceilings_mode16() {
+    check_rep_resume(EngineMode::Mode16, Register::DI, Register::CX);
+}
+
+fn check_rep_resume(mode: EngineMode, destination: Register, count: Register) {
+    let mut e = Engine::new_memory(mode, mem());
+    let policy = Budget {
         instructions: Some(2),
         ..limits()
-    })
-    .unwrap();
-    e.reg_write(Register::RDI, DATA);
-    e.reg_write(Register::RCX, 3);
-    assert!(matches!(
-        e.emu_start(IP + 1, 0, 0, 1),
-        Err(EmulatorError::BudgetExhausted {
-            resource: BudgetResource::Instructions,
-            spent: 2,
-            ..
-        })
-    ));
+    };
+    e.set_budget(policy).unwrap();
+    e.reg_write(destination, DATA);
+    e.reg_write(count, 3);
+    e.reg_write(Register::AL, 42);
+    e.memory.write(DATA, &[0xcc; 4]).unwrap();
+
+    let state = |e: &Engine<M, 64>| {
+        let mut bytes = [0; 4];
+        e.memory.read(DATA, &mut bytes).unwrap();
+        (
+            e.reg_read(Register::RIP),
+            e.reg_read(destination),
+            e.reg_read(count),
+            bytes,
+            e.budget_spent().unwrap().instructions,
+        )
+    };
+    let exhausted = |result, ceiling| {
+        assert!(
+            matches!(result, Err(EmulatorError::BudgetExhausted {
+                resource: BudgetResource::Instructions, limit, spent,
+            }) if (limit, spent) == (ceiling, ceiling)),
+            "{mode:?}: {result:?}"
+        );
+    };
+    exhausted(e.emu_start(IP + 1, 0, 0, 1), 2);
+    let stopped = (IP + 1, DATA + 2, 1, [42, 42, 0xcc, 0xcc], 2);
+    assert_eq!(state(&e), stopped);
+    exhausted(e.emu_resume_with_hooks(&mut NoHooks), 2);
+    assert_eq!(state(&e), stopped);
+
+    // A consumer can edit the completed prefix between runs. Resuming may
+    // write the third byte, but must not replay the first two or touch the guard.
+    e.memory.write(DATA, &[7, 8]).unwrap();
     e.set_budget(Budget {
         instructions: Some(3),
-        ..e.budget()
+        ..policy
     })
     .unwrap();
-    assert!(matches!(
-        e.emu_resume_with_hooks(&mut NoHooks),
-        Err(EmulatorError::BudgetExhausted {
-            resource: BudgetResource::Instructions,
-            spent: 3,
-            ..
-        })
-    ));
-    assert_eq!(e.reg_read(Register::RCX), 0);
-    assert_eq!(e.reg_read(Register::RDI), DATA + 3);
-    assert_eq!(e.budget_spent().unwrap().instructions, 3);
+    exhausted(e.emu_resume_with_hooks(&mut NoHooks), 3);
+    assert_eq!(state(&e), (IP + 3, DATA + 3, 0, [7, 8, 42, 0xcc], 3));
 }
 #[test]
 fn individual_setters_still_start_only_their_own_epochs() {
