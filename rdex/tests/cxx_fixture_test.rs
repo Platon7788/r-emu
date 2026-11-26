@@ -951,3 +951,30 @@ fn pinned_static_fixture_links_the_requested_msvc_libraries() {
         ["libcmt.lib".into(), "libvcruntime.lib".into()].into()
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn pinned_search_rewrites_only_installed_toolset_components() {
+    use std::path::Path;
+    let root = Path::new(r"C:\Build Tools\VC\Tools\MSVC");
+    let versions = [
+        "14.44.1".to_owned(),
+        "14.52.2".to_owned(),
+        "14.53.1".to_owned(),
+    ];
+    let chosen = root.join(&versions[0]);
+    let map = |s: &str| cxx_fixture::pinned_toolset_path(Path::new(s), root, &versions, &chosen);
+    for path in [
+        r"c:\build tools\vc\tools\msvc\14.52.2\lib\x86",
+        r"C:\Build Tools\VC\Tools\MSVC\14.53.1\lib\x86",
+    ] {
+        assert_eq!(map(path), chosen.join(r"lib\x86"));
+    }
+    for unrelated in [
+        r"C:\SDK\lib\x86",
+        r"C:\Build Tools\VC\Tools\MSVC-extra\14.52.2\lib",
+        r"C:\Build Tools\VC\Tools\MSVC\14.52.20\lib",
+    ] {
+        assert_eq!(map(unrelated), Path::new(unrelated));
+    }
+}

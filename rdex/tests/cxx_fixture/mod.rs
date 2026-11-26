@@ -473,6 +473,36 @@ fn find_msvc(target: &str) -> Result<Compiler, Skip> {
     Ok(Compiler { path, env, banner })
 }
 
+/// Repoint toolset search entries by path component: the Windows developer
+/// prompt need not spell the installation with the registry's ASCII case.
+pub(crate) fn pinned_toolset_path(
+    path: &Path,
+    root: &Path,
+    installed: &[String],
+    chosen: &Path,
+) -> PathBuf {
+    let mut rest = path.components();
+    if !root.components().all(|expected| {
+        rest.next().is_some_and(|actual| {
+            actual
+                .as_os_str()
+                .eq_ignore_ascii_case(expected.as_os_str())
+        })
+    }) {
+        return path.to_owned();
+    }
+    if rest.next().is_some_and(|version| {
+        installed.iter().any(|v| {
+            version
+                .as_os_str()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(v))
+        })
+    }) {
+        return chosen.join(rest.as_path());
+    }
+    path.to_owned()
+}
+
 /// The MSVC toolset `toolset` (`major.minor`) for `target`, by the direct
 /// path builder (module doc): `find_tool`'s environment with every path
 /// under the toolset it chose re-pointed at the named one's. `arch` is the
@@ -526,12 +556,7 @@ fn find_msvc_toolset(target: &str, toolset: &str) -> Result<Compiler, Skip> {
             ))
         })?;
     let chosen = root.join(&version);
-    let repoint = |path: &Path| -> PathBuf {
-        match path.strip_prefix(&chosen_by_find_tool) {
-            Ok(rest) => chosen.join(rest),
-            Err(_) => path.to_path_buf(),
-        }
-    };
+    let repoint = |p: &Path| pinned_toolset_path(p, &root, &installed, &chosen);
     let path = repoint(tool.path());
     if !path.is_file() {
         return Err(refuse(format!(
