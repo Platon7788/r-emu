@@ -136,6 +136,90 @@ fn check_rep_resume(mode: EngineMode, destination: Register, count: Register) {
     assert_eq!(state(&e), (IP + 3, DATA + 3, 0, [7, 8, 42, 0xcc], 3));
 }
 #[test]
+fn rep_budget_wraps_at_the_overridden_address_width_mode32() {
+    // addr16 updates DI/CX without clobbering the high halves of EDI/ECX.
+    check_wrapped_rep(EngineMode::Mode32, 0xffff, 0xabcd_0000, 0x1234_0000);
+}
+
+#[test]
+fn rep_budget_wraps_at_the_overridden_address_width_mode64() {
+    // addr32 writes EDI/ECX, zero-extending their results.
+    check_wrapped_rep(
+        EngineMode::Mode64,
+        0xffff_ffff,
+        0xaabb_ccdd_0000_0000,
+        0x1234_5678_0000_0000,
+    );
+}
+
+fn check_wrapped_rep(mode: EngineMode, mask: u64, di_high: u64, cx_high: u64) {
+    for backwards in [false, true] {
+        let mut e = Engine::new_memory(mode, M::new());
+        // Three small, disjoint guest pages, not a 4-GiB host allocation.
+        for page in [IP, 0, mask & !63] {
+            e.memory.map(page, 64, Permission::ALL).unwrap();
+        }
+        e.memory.write_code(IP, &[0x67, 0xf3, 0xaa]).unwrap();
+        e.memory.write(0, &[0xcc; 2]).unwrap();
+        e.memory.write(mask - 1, &[0xcc; 2]).unwrap();
+        let (first, second, next) = if backwards {
+            (0, mask, mask - 1)
+        } else {
+            (mask, 0, 1)
+        };
+        let (di_keep, cx_keep) = if mode == EngineMode::Mode32 {
+            (di_high, cx_high)
+        } else {
+            (0, 0)
+        };
+        e.cpu.rflags.set(remu64::Flags::DF, backwards);
+        e.reg_write(Register::RDI, di_high | first);
+        e.reg_write(Register::RCX, cx_high | 2);
+        e.reg_write(Register::AL, 42);
+        let policy = Budget {
+            instructions: Some(1),
+            ..Budget::default()
+        };
+        e.set_budget(policy).unwrap();
+
+        let state = |e: &Engine<M, 64>| {
+            let mut bytes = [0; 4];
+            for (byte, addr) in bytes.iter_mut().zip([first, second, 1, mask - 1]) {
+                e.memory.read(addr, std::slice::from_mut(byte)).unwrap();
+            }
+            (
+                e.reg_read(Register::RIP),
+                e.reg_read(Register::RDI),
+                e.reg_read(Register::RCX),
+                bytes,
+            )
+        };
+        let exhausted = |result, n| {
+            assert!(
+                matches!(result, Err(EmulatorError::BudgetExhausted {resource: BudgetResource::Instructions, limit, spent}) if (limit,spent)==(n,n)),
+                "{mode:?}, backwards={backwards}: {result:?}"
+            )
+        };
+        exhausted(e.emu_start(IP, 0, 0, 0), 1);
+        let stopped = (IP, di_keep | second, cx_keep | 1, [42, 0xcc, 0xcc, 0xcc]);
+        assert_eq!(state(&e), stopped);
+        exhausted(e.emu_resume_with_hooks(&mut NoHooks), 1);
+        assert_eq!(state(&e), stopped);
+        e.memory.write(first, &[7]).unwrap();
+        e.set_budget(Budget {
+            instructions: Some(2),
+            ..policy
+        })
+        .unwrap();
+        exhausted(e.emu_resume_with_hooks(&mut NoHooks), 2);
+        assert_eq!(
+            state(&e),
+            (IP + 3, di_keep | next, cx_keep, [7, 42, 0xcc, 0xcc])
+        );
+    }
+}
+
+#[test]
 fn individual_setters_still_start_only_their_own_epochs() {
     let mut e = owned();
     e.set_budget(limits()).unwrap();
