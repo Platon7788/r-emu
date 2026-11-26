@@ -2395,3 +2395,82 @@ fn dot_product_mxcsr_against_hardware() {
     assert_eq!(count, if avx { 12800 } else { 5120 });
     println!("dot: {count} hardware comparisons");
 }
+
+// Unlike the numerical approximation oracle, status has an exact reference:
+// every incoming sticky bit must survive. Check each side against the input
+// independently, so two implementations clearing the same bits cannot agree
+// their way through this test.
+#[test]
+fn reciprocal_status_preserves_every_sticky_mask() {
+    use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
+    use crate::state::{RSP_INDEX, X86State};
+
+    let avx = crate::avx::host_has_avx();
+    let mut forms = vec![
+        ("rcpps", false, asm(|a| a.rcpps(xmm0, xmm1))),
+        ("rsqrtps", false, asm(|a| a.rsqrtps(xmm0, xmm1))),
+        ("rcpss", false, asm(|a| a.rcpss(xmm0, xmm1))),
+        ("rsqrtss", false, asm(|a| a.rsqrtss(xmm0, xmm1))),
+    ];
+    if avx {
+        forms.extend([
+            ("vrcpps xmm", false, asm(|a| a.vrcpps(xmm0, xmm1))),
+            ("vrcpps ymm", true, asm(|a| a.vrcpps(ymm0, ymm1))),
+            ("vrsqrtps xmm", false, asm(|a| a.vrsqrtps(xmm0, xmm1))),
+            ("vrsqrtps ymm", true, asm(|a| a.vrsqrtps(ymm0, ymm1))),
+            ("vrcpss", false, asm(|a| a.vrcpss(xmm0, xmm0, xmm1))),
+            ("vrsqrtss", false, asm(|a| a.vrsqrtss(xmm0, xmm0, xmm1))),
+        ]);
+    }
+    let stack = vec![0; STACK_HI - STACK_LO];
+    // Rotate through the low lane as well: each scalar form sees the same
+    // zero, subnormal, NaN, infinity and finite inputs as the packed forms.
+    let lanes = [
+        0u32,
+        0x8000_0000,
+        1,
+        0x7f80_0001,
+        0x7f80_0000,
+        0xbf80_0000,
+        0x3f80_0000,
+        0x7f7f_ffff,
+    ];
+    let mut count = 0;
+    for (name, wide, bytes) in forms {
+        let mut oracle = NativeOracle::new();
+        oracle.compile(&bytes, wide).unwrap();
+        let mut input = X86State::zeroed();
+        input.gpr[RSP_INDEX] = oracle.stack_pointer();
+        let clean = input.mxcsr & !0x3f;
+        for offset in 0..lanes.len() {
+            let four = |start: usize| {
+                (0..4).fold(0u128, |v, i| {
+                    v | (u128::from(lanes[(start + i) % lanes.len()]) << (32 * i))
+                })
+            };
+            input.xmm[1] = four(offset);
+            if wide {
+                input.ymm_hi[1] = four(offset + 4);
+            }
+            for sticky in 0..64 {
+                input.mxcsr = clean | sticky;
+                let (host, _) = oracle.run(&input, &stack);
+                assert!(oracle.last_fault().is_none(), "{name} native fault");
+                let (guest, _, end) =
+                    crate::remu::run(&bytes, &input, oracle.data_base(), &stack, wide).unwrap();
+                assert_eq!(end, crate::remu::CODE_BASE + bytes.len() as u64);
+                assert_eq!(
+                    host.mxcsr, input.mxcsr,
+                    "{name} host seed={sticky:#x} offset={offset}"
+                );
+                assert_eq!(
+                    guest.mxcsr, input.mxcsr,
+                    "{name} guest seed={sticky:#x} offset={offset}"
+                );
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, if avx { 5120 } else { 2048 });
+    println!("reciprocal status: {count} exact host/guest input-mask comparisons");
+}
