@@ -198,17 +198,40 @@ fn all_injected_budgets_remain_non_windows_exceptions() {
 }
 
 #[test]
-fn observed_cleanup_allows_a_new_explicitly_reset_call_not_a_resume_claim() {
+fn restart_after_nested_stop_uses_the_recovery_policy_for_that_resource() {
     for at in [At::PreCode, At::Code] {
         for resource in RESOURCES {
             let (mut engine, mut environment) = setup();
+            // Only the pre-call COW fork is intact after an external HostMemory refusal.
+            let entry = engine.clone();
+            let entry_slot = entry.memory.read_u64(CALL_RSP).unwrap();
             let mut hooks = Inject::new(at, Some(resource));
-            let _error = environment
+            let error = environment
                 .call_guest(&mut engine, &mut hooks, CODE, &[], PURPOSE, None)
                 .unwrap_err();
+            payload(&error, resource);
             boundary(&engine, &environment, &hooks);
-            engine.reg_write(Register::RSP, ENTRY_RSP);
-            engine.reg_write(Register::RAX, 9);
+            if resource == BudgetResource::HostMemory {
+                assert!(engine.requires_discard(), "{at:?}");
+                assert_ne!(engine.memory.read_u64(CALL_RSP).unwrap(), entry_slot);
+                assert!(matches!(
+                    engine.emu_start(CODE, CODE + 3, 0, 1),
+                    Err(EmulatorError::InvalidArgument(ref why)) if why.contains("discard this worker")
+                ));
+                assert_eq!(engine.reg_read(Register::RAX), 9, "INC must not retire");
+                // Never clear or reuse the terminal worker. Restore CPU and memory together,
+                // with a fresh environment (this fixture installs no services).
+                engine = entry;
+                environment = WindowsEnvironment::new(0);
+                assert!(!engine.requires_discard());
+                assert_eq!(engine.memory.read_u64(CALL_RSP).unwrap(), entry_slot);
+                assert_eq!(engine.reg_read(Register::RSP), ENTRY_RSP);
+                assert_eq!(engine.reg_read(Register::RAX), 9);
+            } else {
+                assert!(!engine.requires_discard(), "{at:?} {resource:?}");
+                engine.reg_write(Register::RSP, ENTRY_RSP);
+                engine.reg_write(Register::RAX, 9);
+            }
             let result = environment
                 .call_guest(
                     &mut engine,
@@ -222,9 +245,7 @@ fn observed_cleanup_allows_a_new_explicitly_reset_call_not_a_resume_claim() {
             assert_eq!(result, CallOutcome::Returned(10));
             assert_eq!(engine.reg_read(Register::RSP), ENTRY_RSP);
             public_cleanup(&environment);
-            println!(
-                "FRESH_RESET_CALL at={at:?} resource={resource:?} returned=10; NOT_RESUME_PROOF"
-            );
+            println!("FRESH_CALL at={at:?} resource={resource:?} returned=10; NOT_RESUME_PROOF");
         }
     }
 }
