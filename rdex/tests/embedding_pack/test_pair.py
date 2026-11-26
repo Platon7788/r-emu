@@ -12,12 +12,14 @@ def exercise(minimal, default):
     verify(commit, minimal, default)
     checks = 0
 
-    def reject(label, change, expected=commit):
+    def reject(label, change, expected=commit, *, profile="default"):
         nonlocal checks
-        sample = copy.deepcopy(default)
-        change(sample)
+        pair = [minimal, default]
+        side = 0 if profile == "minimal" else 1
+        pair[side] = copy.deepcopy(pair[side])
+        change(pair[side])
         try:
-            verify(expected, minimal, sample)
+            verify(expected, *pair)
         except ValueError:
             checks += 1
         else:
@@ -107,10 +109,24 @@ def exercise(minimal, default):
     # skipped required downstream API contract into accepted evidence.
     def omit_controller_case(j, case):
         typed = j["controller_causes"]
+        count = len(typed["passed"])
         typed["passed"].remove(case)
         step = next(s for s in j["steps"] if typed["executable"] in s["command"])
         step["stdout"] = "\n".join(line for line in step["stdout"].splitlines()
                                    if line != f"test {case} ... ok")
+        step["stdout"] = step["stdout"].replace(f"running {count} tests", f"running {count-1} tests")
+        step["stdout"] = step["stdout"].replace(f"{count} passed;", f"{count-1} passed;")
+
+
+    for profile in ("minimal", "default"):
+        for case in (
+            "downstream::published_exception_frame_is_constructible_and_exhaustively_matchable",
+            "downstream::published_unknown_layout_is_exhaustively_constructible_and_matchable",
+            "downstream::frame_reporting::both_plain_hook_readers_take_the_same_report_exactly_once",
+            "downstream::frame_reporting::direct_detailed_and_legacy_dispatch_agree_on_an_authored_leaf",
+        ):
+            reject(f"{profile}: missing {case}",
+                   lambda j, case=case: omit_controller_case(j, case), profile=profile)
 
     reject("missing trace writer recovery", lambda j: omit_controller_case(j, "downstream::trace_output::executor_reports_trace_write_error_and_reuses_a_working_sink"))
     reject("pre-readback schema", lambda j: j.update(schema=14))

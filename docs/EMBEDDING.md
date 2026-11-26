@@ -188,6 +188,10 @@ Schema 17 retains the selected-thread check from schema 16 and requires the ordi
 snapshot call test. Its receipt pins the generated fixture bytes and records both Win32 thread results, the Win64
 result, the exact captured-only read refusal and the wrong-world refusal.
 Older reports cannot establish this path and must be regenerated, not relabelled.
+Both profiles must also execute the external Rust client's exhaustive construction
+and matching of `UnknownLayout` and `Frame`, the plain-hook one-shot report test,
+and the detailed-versus-legacy dispatch test. The checker reads the named test
+results, not just the total. Accept a pair only for the intended commit.
 The public API comparison uses the repository's semver baseline; an additive
 method needs no baseline move. Production readiness separately requires a
 passing `cargo xtask gate` and current performance evidence on the candidate.

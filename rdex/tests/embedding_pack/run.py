@@ -116,6 +116,10 @@ CONTROLLER_CASES = (
     "downstream::downstream_does_not_classify_success_as_a_fault",
     "downstream::executor_preserves_budget_resource_after_recovery",
     "downstream::executor_distinguishes_guest_exception_after_recovery",
+    "downstream::published_exception_frame_is_constructible_and_exhaustively_matchable",
+    "downstream::published_unknown_layout_is_exhaustively_constructible_and_matchable",
+    "downstream::frame_reporting::both_plain_hook_readers_take_the_same_report_exactly_once",
+    "downstream::frame_reporting::direct_detailed_and_legacy_dispatch_agree_on_an_authored_leaf",
     "downstream::trace_output::executor_routes_and_restores_trace_without_changing_mode_or_counter",
     "downstream::trace_output::executor_reports_trace_write_error_and_reuses_a_working_sink",
 )
