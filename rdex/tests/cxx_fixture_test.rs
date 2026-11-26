@@ -908,3 +908,46 @@ fn a_missing_toolset_is_refused_by_name() {
         }
     }
 }
+
+/// The compiler banner alone does not prove the static libraries came from
+/// the same toolset. In a developer prompt cc can return no environment
+/// overrides: without repointing inherited LIB, cl 14.44 links 14.52's CRT.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn pinned_static_fixture_links_the_requested_msvc_libraries() {
+    use pdb::FallibleIterator as _;
+    use std::path::Path;
+    let pin = "14.44";
+    let target = Target::MSVC_X64
+        .with_msvc_toolset(pin)
+        .with_flags(&["/MT"], &[]);
+    let Some(built) = build_or_skip("seh.c", target) else {
+        return;
+    };
+    let mut pdb = pdb::PDB::open(std::fs::File::open(built.pdb.unwrap()).unwrap()).unwrap();
+    let info = pdb.debug_information().unwrap();
+    let mut modules = info.modules().unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(module) = modules.next().unwrap() {
+        let object = module.object_file_name();
+        let path = Path::new(object.as_ref());
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let name = name.to_ascii_lowercase();
+        if !matches!(name.as_str(), "libcmt.lib" | "libvcruntime.lib") {
+            continue;
+        }
+        let expected = format!(r"\vc\tools\msvc\{pin}.");
+        let normalized = object.replace('/', "\\").to_ascii_lowercase();
+        assert!(
+            normalized.contains(&expected) && normalized.ends_with(&format!(r"\lib\x64\{name}")),
+            "pinned {pin} compiled the fixture but linked {object}"
+        );
+        seen.insert(name);
+    }
+    assert_eq!(
+        seen,
+        ["libcmt.lib".into(), "libvcruntime.lib".into()].into()
+    );
+}

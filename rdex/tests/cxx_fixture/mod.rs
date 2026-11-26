@@ -540,7 +540,21 @@ fn find_msvc_toolset(target: &str, toolset: &str) -> Result<Compiler, Skip> {
         )));
     }
     let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
-    for (key, value) in tool.get_envs() {
+    // find_tool may use an already configured developer prompt: an absent
+    // override means the child inherits that search list, not an empty list.
+    // Keep explicit target-width overrides ahead of the ambient environment.
+    let mut searches: Vec<_> = tool
+        .get_envs()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    for name in ["PATH", "LIB", "INCLUDE", "LIBPATH"] {
+        if !searches.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+            && let Some(value) = std::env::var_os(name)
+        {
+            searches.push((name.into(), value));
+        }
+    }
+    for (key, value) in &searches {
         let mut paths = Vec::new();
         for entry in std::env::split_paths(value) {
             let moved = repoint(&entry);
@@ -915,7 +929,13 @@ fn link_flags(target: Target) -> Vec<&'static str> {
 
 /// The cache key: SHA-256 over the source bytes, the flags, the compiler's
 /// path and its banner. The first sixteen hex digits name the directory.
-fn cache_key(source_bytes: &[u8], flags: &[String], link: &[&str], compiler: &Compiler) -> String {
+fn cache_key(
+    source_bytes: &[u8],
+    flags: &[String],
+    link: &[&str],
+    compiler: &Compiler,
+    pinned: bool,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(source_bytes);
     hasher.update(b"\0flags\0");
@@ -928,6 +948,24 @@ fn cache_key(source_bytes: &[u8], flags: &[String], link: &[&str], compiler: &Co
     hasher.update(compiler.path.to_string_lossy().as_bytes());
     hasher.update(b"\0");
     hasher.update(compiler.banner.as_bytes());
+    // Before this domain marker a pinned compiler could cache an image
+    // linked to the ambient CRT. Never reuse such an entry; hash the actual
+    // search lists so changes to the SDK or developer prompt are not hidden.
+    if pinned {
+        hasher.update(b"\0pinned-msvc-search-v1\0");
+        for name in ["PATH", "LIB", "INCLUDE", "LIBPATH"] {
+            if let Some((_, value)) = compiler
+                .env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            {
+                hasher.update(name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(value.as_encoded_bytes());
+                hasher.update(b"\0");
+            }
+        }
+    }
     let digest = hasher.finalize();
     let mut hex = String::new();
     for byte in &digest[..8] {
@@ -949,7 +987,18 @@ pub fn cache_directory(source: &str, target: Target) -> Result<PathBuf, Skip> {
         .unwrap_or_else(|error| panic!("reading {}: {error}", source_path.display()));
     let compiler = compiler_for(target)?;
     let flags = flags(target, &source_path);
-    let key = cache_key(&source_bytes, &flags, &link_flags(target), &compiler);
+    let pinned = target.msvc_toolset.is_some()
+        || matches!(
+            target.toolchain,
+            Toolchain::ClangClX64 | Toolchain::ClangClX86
+        );
+    let key = cache_key(
+        &source_bytes,
+        &flags,
+        &link_flags(target),
+        &compiler,
+        pinned,
+    );
     let stem = source_path
         .file_stem()
         .and_then(|s| s.to_str())
