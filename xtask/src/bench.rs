@@ -2,7 +2,7 @@
 
 use crate::gate::tree::{FNV_OFFSET, collect_inputs, fnv1a, workspace_relative};
 use crate::usage;
-use crate::util::{cargo_bin, fail_with, os_refused_to_start_it, workspace_root};
+use crate::util::{abnormal_exit_detail, cargo_bin, fail_with, workspace_root};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Instant;
@@ -542,15 +542,13 @@ fn take_one_measurement(
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
     if !output.status.success() {
         let code = output.status.code().unwrap_or(-1);
-        if let Some(why) = os_refused_to_start_it(code) {
-            return BenchRun::Broken(
-                "BENCH FAILED — the measurement never ran".to_string(),
-                format!("cargo exited with {code:#x}: {why}"),
-            );
-        }
+        let detail = abnormal_exit_detail(output.status.code())
+            .unwrap_or_else(|| format!("exited with {code}"));
+        // A failed run is never parsed as a measurement, but keep its output for diagnosis.
+        eprint!("{}", String::from_utf8_lossy(&output.stdout));
         return BenchRun::Broken(
             "BENCH FAILED — cargo did not finish".to_string(),
-            format!("`cargo {}` exited with {code}", cargo_args.join(" ")),
+            format!("`cargo {}` {detail}", cargo_args.join(" ")),
         );
     }
 
@@ -629,10 +627,9 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
         Ok(status) if status.success() => {}
         Ok(status) => {
             let code = status.code().unwrap_or(-1);
-            let detail = match os_refused_to_start_it(code) {
-                Some(why) => format!("cargo exited with {code:#x}: {why}"),
-                None => format!("`cargo {}` exited with {code}", BENCH_BUILD.join(" ")),
-            };
+            let exit = abnormal_exit_detail(status.code())
+                .unwrap_or_else(|| format!("exited with {code}"));
+            let detail = format!("`cargo {}` {exit}", BENCH_BUILD.join(" "));
             return fail_with("BENCH FAILED — the harness did not build", &detail, 1);
         }
         Err(err) => {

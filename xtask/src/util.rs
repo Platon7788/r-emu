@@ -52,33 +52,22 @@ pub(crate) fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Whether this exit code is one *Windows* produced for the process rather than
-/// one the process chose for itself — in which case nothing ran, and the step
-/// measured nothing.
-///
-/// Exact rather than a guess: every `NTSTATUS` failure has its top two bits set,
-/// so the range `0xC000_0000..=0xFFFF_FFFF` cannot collide with a cargo or
-/// libtest exit code, which are small positive integers.
-///
-/// **This is the failure this project has actually been bitten by.** With the
-/// temp drive nearly full, Windows could not start a process at all: a mutation
-/// run scored 192 of its 197 mutants `unviable` and reported `caught=3 missed=0`,
-/// passing every check it had. Nothing was measured, and it looked nothing like
-/// a failure. A gate that prints `exited with -1073741502` invites the same
-/// reading, so it says which condition this is instead.
-pub(crate) fn os_refused_to_start_it(code: i32) -> Option<&'static str> {
-    match code as u32 {
-        0xC000_0142 => Some(
-            "STATUS_DLL_INIT_FAILED — Windows could not initialise the process. \
-             The usual cause here is a nearly-full drive behind TMP/TEMP",
-        ),
-        0xC000_0135 => Some("STATUS_DLL_NOT_FOUND — a DLL the process needs is missing"),
-        0xC000_0017 => Some("STATUS_NO_MEMORY — the process could not be given memory"),
-        other if other >= 0xC000_0000 => Some(
-            "an NTSTATUS failure — the OS terminated the process rather than the process exiting",
-        ),
-        _ => None,
-    }
+/// Explain an abnormal child exit without claiming to know when it happened.
+/// A child may print results and then exit with any of these values. A spawn
+/// error is separate evidence; an exit code alone is not a startup verdict.
+pub(crate) fn abnormal_exit_detail(code: Option<i32>) -> Option<String> {
+    let Some(code) = code else {
+        return Some("terminated without a numeric exit code".into());
+    };
+    let status = code as u32;
+    let hint = match status {
+        0xC000_0142 => " (STATUS_DLL_INIT_FAILED; check DLL initialization and TMP/TEMP space)",
+        0xC000_0135 => " (STATUS_DLL_NOT_FOUND; check DLL dependencies)",
+        0xC000_0017 => " (STATUS_NO_MEMORY; check available memory)",
+        0xC000_0000.. => "",
+        _ => return None,
+    };
+    Some(format!("exited with status {status:#010x}{hint}"))
 }
 
 /// Squeeze a child's exit status into the byte this process can return.
@@ -170,34 +159,35 @@ mod tests {
         assert_eq!(exit_code_byte(0), 1);
     }
 
-    /// The codes a *test* produces must never be read as "the OS refused to
-    /// start it", and the code the OS produces must never be read as a test
-    /// result. Both directions, because only the second is the defect that bit
-    /// this project and only the first would break every ordinary red gate.
     #[test]
-    fn a_process_the_os_refused_to_start_is_not_a_failing_test() {
-        // The one actually observed here: a mutation run whose 192 unstartable
-        // mutants were scored `unviable` and reported clean.
-        let dll_init = os_refused_to_start_it(0xC000_0142u32 as i32)
-            .expect("STATUS_DLL_INIT_FAILED must be recognised");
-        assert!(
-            dll_init.contains("TMP/TEMP"),
-            "the message must name the host condition to fix, got: {dll_init}"
+    fn abnormal_exit_reports_the_status_not_a_startup_verdict() {
+        for (code, expected) in [
+            (
+                0xC000_0142_u32,
+                "exited with status 0xc0000142 (STATUS_DLL_INIT_FAILED; check DLL initialization and TMP/TEMP space)",
+            ),
+            (
+                0xC000_0135,
+                "exited with status 0xc0000135 (STATUS_DLL_NOT_FOUND; check DLL dependencies)",
+            ),
+            (
+                0xC000_0017,
+                "exited with status 0xc0000017 (STATUS_NO_MEMORY; check available memory)",
+            ),
+            (0xC000_0005, "exited with status 0xc0000005"),
+            (0xC000_0409, "exited with status 0xc0000409"),
+        ] {
+            assert_eq!(
+                abnormal_exit_detail(Some(code as i32)).as_deref(),
+                Some(expected)
+            );
+        }
+        for code in [0, 1, 101, 0x3fff_ffff] {
+            assert!(abnormal_exit_detail(Some(code)).is_none());
+        }
+        assert_eq!(
+            abnormal_exit_detail(None).as_deref(),
+            Some("terminated without a numeric exit code")
         );
-        assert!(os_refused_to_start_it(0xC000_0135u32 as i32).is_some());
-        assert!(os_refused_to_start_it(0xC000_0017u32 as i32).is_some());
-        // Any other NTSTATUS failure is still the OS terminating the process.
-        assert!(os_refused_to_start_it(0xC000_0409u32 as i32).is_some());
-
-        // And the ordinary exits a failing gate produces are left alone, or the
-        // gate would start calling real red runs "nothing was measured" -- the
-        // over-eager direction, which is worse than the gap it closes.
-        assert!(os_refused_to_start_it(1).is_none());
-        assert!(
-            os_refused_to_start_it(101).is_none(),
-            "libtest's failure code"
-        );
-        assert!(os_refused_to_start_it(0).is_none());
-        assert!(os_refused_to_start_it(0x3FFF_FFFF).is_none());
     }
 }

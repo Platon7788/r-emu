@@ -3,7 +3,7 @@
 
 use crate::gate::preflight::published_ref_present;
 use crate::gate::steps::Step;
-use crate::util::{git_in, os_refused_to_start_it, run_command_tee};
+use crate::util::{abnormal_exit_detail, git_in, run_command_tee};
 use std::path::Path;
 use std::process::Command;
 
@@ -434,13 +434,16 @@ fn semver_check(
     }
     let (status, captured) = run_command_tee(&mut command)
         .map_err(|error| format!("could not launch `{cargo}`: {error}"))?;
-    if let Some(what) = status.code().and_then(os_refused_to_start_it) {
+    semver_child_outcome(status.code(), &captured).map(|outcome| (outcome, captured))
+}
+
+fn semver_child_outcome(code: Option<i32>, captured: &str) -> Result<SemverOutcome, String> {
+    if let Some(detail) = abnormal_exit_detail(code) {
         return Err(format!(
-            "`cargo semver-checks` exited {:#010x}: {what}. Nothing was measured.",
-            status.code().unwrap_or(1)
+            "`cargo semver-checks` {detail}; the API comparison did not complete."
         ));
     }
-    parse_semver_summary(&captured).map(|outcome| (outcome, captured))
+    parse_semver_summary(captured)
 }
 
 /// `git rev-parse HEAD` in `workspace`.
@@ -901,6 +904,29 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn abnormal_semver_exit_is_not_an_api_verdict() {
+        let summary = "Summary no semver update required";
+        for code in [
+            Some(0xC000_0005_u32 as i32),
+            Some(0xC000_0142_u32 as i32),
+            None,
+        ] {
+            for captured in ["", "partial output", summary] {
+                let error = semver_child_outcome(code, captured).unwrap_err();
+                assert!(error.contains("API comparison did not complete"), "{error}");
+            }
+        }
+        assert_eq!(
+            semver_child_outcome(Some(0), summary),
+            Ok(SemverOutcome::Compatible)
+        );
+        assert_eq!(
+            semver_child_outcome(Some(1), "Summary semver requires new major version"),
+            Ok(SemverOutcome::Breaking)
+        );
     }
 
     /// The hook leak, held hermetically (2026-10-19): a child that inherits

@@ -28,7 +28,7 @@ use crate::gate::test_summary::parse_cargo_test_summary;
 use crate::gate::tree::{Tree, tree_digest};
 use crate::gate::x86_optout_host::x86_optout_host_pass_line;
 use crate::host_lock::{HELD_ENV, LockInfo};
-use crate::util::{cargo_bin, exit_code_byte, fail_with, os_refused_to_start_it, workspace_root};
+use crate::util::{abnormal_exit_detail, cargo_bin, exit_code_byte, fail_with, workspace_root};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -363,25 +363,12 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
 
         if !status.success() {
             let code = status.code().unwrap_or(1);
-            if let Some(what) = os_refused_to_start_it(code) {
-                return fail(
-                    step.name,
-                    &format!(
-                        "`{line}` exited with {code:#010x}: {what}.\n\n\
-                         **Nothing was measured.** This is not a failing test and not a \
-                         code defect — the process did not start, so the step proved \
-                         nothing either way. Do not read it as a red gate; fix the host \
-                         condition and run it again. Point TMP and TEMP at a drive with \
-                         room, then re-run `{line}`.{}",
-                        tree_attribution(&workspace, before)
-                    ),
-                    exit_code_byte(code),
-                );
-            }
+            let detail = abnormal_exit_detail(status.code())
+                .unwrap_or_else(|| format!("exited with {code}"));
             return fail(
                 step.name,
                 &format!(
-                    "`{line}` exited with {code}.\nThis step proves: {}.\nRe-run it \
+                    "`{line}` {detail}.\nThis step proves: {}.\nRe-run it \
                      on its own to see the failure in isolation.{}",
                     step.proves,
                     tree_attribution(&workspace, before)
