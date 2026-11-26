@@ -772,3 +772,38 @@ fn unnamed_cxx_handler_reports_uncertain_coverage_once() {
     assert_eq!(bare, cached);
     assert_eq!(cached_diag, diag);
 }
+
+#[test]
+fn function_map_preserves_uncertain_cxx_coverage() {
+    let image = PeImage::load(&handled_image()).unwrap();
+    let parsed = rdex::ParsedImage::new(&image);
+    let names = handled_names(&image);
+    let local = image.base() + u64::from(CXX_HANDLER_RVA);
+    let (_, seed_diag) =
+        cxx_seeds(&image, &|va| if va == local { None } else { names(va) }).unwrap();
+    let code = rdex::diagnostics::CXX_HANDLER_COVERAGE_UNKNOWN;
+    let matching = |diag: &rdex::diagnostics::Diagnostics| {
+        diag.iter()
+            .filter(|entry| entry.code == code)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let expected = matching(&seed_diag);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].severity, rdex::diagnostics::Severity::Degraded);
+    let direct = rdex::function_map::FunctionMap::of(&image, None);
+    let cached = rdex::function_map::FunctionMap::of_parsed(&parsed, None);
+    let observed = matching(direct.diagnostics());
+    let reused = matching(cached.diagnostics());
+    eprintln!(
+        "PE0032: seeds={} map={} parsed_map={}",
+        expected.len(),
+        observed.len(),
+        reused.len()
+    );
+    assert_eq!(
+        observed, expected,
+        "function map must preserve C++ coverage uncertainty"
+    );
+    assert_eq!(reused, expected);
+}

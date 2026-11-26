@@ -2005,7 +2005,14 @@ impl FunctionMap {
             }
             b.diagnostics.entries.extend(seh.diagnostics.entries);
             match crate::pe_seeds::cxx_seeds_under(parsed, &resolve, checkpoint) {
-                Ok((seeds, _)) => {
+                Ok((seeds, findings)) => {
+                    // As with RTTI, carry incomplete-source diagnostics into the
+                    // map; leave informational provenance with the source reader.
+                    b.diagnostics.entries.extend(
+                        findings.entries.into_iter().filter(|entry| {
+                            entry.severity >= crate::diagnostics::Severity::Degraded
+                        }),
+                    );
                     for seed in seeds {
                         let is_start = matches!(
                             seed.kind,
