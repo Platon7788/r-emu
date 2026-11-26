@@ -775,12 +775,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "the lengths of the caller-owned named and ellipsis vectors, plus the hidden return slot",
     ),
     (
-        "fastcall.rs",
-        "size",
-        1,
-        "the return block the caller asked for",
-    ),
-    (
         "function_map/discovery.rs",
         "functions: usize",
         1,
@@ -984,18 +978,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "entries.len()",
         1,
         "the Guard CF table already read: its entries whose bytes the image holds (read_guard_table leaves out an entry wholly in zero fill, task FUZZ-F1 round 1), at most MAX_GUARD_CF_ENTRIES",
-    ),
-    (
-        "vm_context.rs",
-        "padding_size",
-        1,
-        "at most 15 bytes of alignment padding",
-    ),
-    (
-        "win32_call.rs",
-        "size",
-        1,
-        "the return block the caller asked for",
     ),
     (
         "winapi/exceptions.rs",
