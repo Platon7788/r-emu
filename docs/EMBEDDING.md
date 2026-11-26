@@ -162,6 +162,18 @@ cargo +stable test --locked --offline --manifest-path examples/rdex-downstream/C
 if ($LASTEXITCODE) { throw "default quickstart failed" }
 ```
 
+To check binary16 conversion from a standalone Rust consumer, run:
+
+```powershell
+cargo +stable test --locked --offline --release --manifest-path examples/remu64-downstream/Cargo.toml --test f16c
+```
+
+This uses only the public `remu64` API. The cases exercise both guest modes:
+feature discovery, widening, rounding on narrowing, and a checked refusal
+without a destination write. They check guest state, not host F16C support
+or throughput. Use `emu_start_checked_mxcsr` if unmasked SIMD exceptions
+must be reported as unsupported rather than using masked execution semantics.
+
 For handoff, run the **paired** acceptance pack from a clean tracked tree:
 
 ```powershell
