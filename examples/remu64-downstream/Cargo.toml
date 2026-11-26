@@ -60,3 +60,7 @@ path="../../remu64/tests/aggregate_budget_test.rs"
 [[test]]
 name = "f16c"
 path = "../../remu64/tests/f16c_test.rs"
+
+[[test]]
+name = "fma_memory"
+path = "../../remu64/tests/fma_memory_test.rs"
