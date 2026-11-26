@@ -1660,3 +1660,16 @@ not-measured: remu64/src/engine/instructions/avx_arithmetic.rs -- 83 mutants, ~2
 not-measured: remu64/src/engine/instructions/packed_shuffle.rs -- 524 mutants, ~12.5 h. 29 CODE64 Executes rows carrying 524 mutants, mutants-per-line 0.61 -- the widest gap between code volume and encoding count in the tail, and the one row of this tier a shard could plausibly promote.
 not-measured: remu64/src/engine/instructions/packed_integer.rs -- 908 mutants, ~21.6 h. 118 CODE64 Executes rows; packed_misc.rs's nearest sibling by construction.
 not-measured: remu64/src/engine/instructions/avx2_integer.rs -- 1,015 mutants, ~24.1 h, the second-largest commitment in the queue and last in the order on purpose. 458 CODE64 and 456 CODE32 Executes rows, the most exhaustively oracle-covered file in the engine, and the closest sibling of the 3.2 % file.
+
+# Unranked additions: these entries record gaps, not scores or estimates.
+not-measured: remu64/src/engine/aggregate_budget.rs -- No file-level mutation run for combined run budgets is recorded; do not inherit a score from the surrounding module.
+not-measured: remu64/src/engine/call_budget.rs -- No file-level mutation run for nested call budgets is recorded; do not inherit a score from the surrounding module.
+not-measured: remu64/src/engine/host_refusal.rs -- No file-level mutation run for host resource refusals is recorded; do not inherit a score from the surrounding module.
+not-measured: remu64/src/engine/instruction_budget.rs -- No file-level mutation run for instruction accounting is recorded; do not inherit a score from the surrounding module.
+not-measured: remu64/src/engine/mxcsr_profile.rs -- No file-level mutation run for floating-point control state is recorded; do not inherit a score from the surrounding module.
+not-measured: remu64/src/engine/wall_time_budget.rs -- No file-level mutation run for wall-time budgets is recorded; do not inherit a score from the surrounding module.
+not-measured: remu64/src/memory/cow_payload.rs -- No file-level mutation run for copy-on-write payloads is recorded; do not inherit a score from the surrounding module.
+not-measured: remu64/src/memory/cow_payload/cpu_undo.rs -- No file-level mutation run for the CPU undo log is recorded; do not inherit a score from the surrounding module.
+not-measured: remu64/src/memory/host_payload.rs -- No file-level mutation run for retained host memory is recorded; do not inherit a score from the surrounding module.
+not-measured: remu64/src/memory/overlap_index_tests.rs -- Test module, not a shipped implementation; no standalone mutation score is recorded for these tests.
+not-measured: remu64/src/memory/write_watch.rs -- No file-level mutation run for memory write notifications is recorded; do not inherit a score from the surrounding module.
