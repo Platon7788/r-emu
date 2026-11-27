@@ -1509,28 +1509,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// look again is real. It is not by itself a reason to reverse, and the
     /// behaviour is unchanged.
     ///
-    /// What the re-examination did settle is **why the masking is safe, and
-    /// exactly when it stops being**. [`MXCSR_MASK`] is `0x0000_FFFF` here, and
-    /// that is not a chosen constant: `mxcsr_mask_test.rs` executes a real
-    /// `FXSAVE64` and `what_the_engine_reports_is_what_this_host_reports` fails
-    /// loudly if this host ever reports something else. At that value the bits
-    /// masking drops are exactly `MXCSR[31:16]`, which are reserved on every
-    /// x86 processor and control nothing — so dropping them cannot change an
-    /// arithmetic result, and a guest that cares can see the drop by reading
-    /// `STMXCSR` back. Masking is honest there in a way it would **not** be if
-    /// the constant were narrower. On a part that reports the SDM's P6-era
-    /// `0x0000_FFBF`, the dropped bit is `DAZ`: masking would silently stop
-    /// flushing denormals, which is a wrong number rather than a dropped
-    /// decoration, and this engine's fifth rule — refuse rather than guess —
-    /// would then require the `#GP`.
+    /// The fixed guest profile implements DAZ and does not advertise AMD
+    /// MisAlignSse. Its mask is therefore 0x0000_FFFF even on a host that
+    /// advertises MM (bit 17). See the CPUID and FXSAVE measurements in
+    /// `tests/mxcsr_mask_test.rs`. Do not copy a host-only control into the
+    /// guest mask: save, load, CPUID and instruction behaviour must agree.
     ///
-    /// **So the decision is conditional on a measurement, and the measurement
-    /// has a test.** If `what_the_engine_reports_is_what_this_host_reports`
-    /// ever goes red, whoever narrows `MXCSR_MASK` must flip `LDMXCSR` and
-    /// `FXRSTOR` to `#GP` in the same commit — at which point
-    /// `ldmxcsr_drops_the_reserved_upper_bits` and
-    /// `the_reported_mask_is_the_set_of_bits_a_guest_can_load` **invert rather
-    /// than disappear**, because the question they answer does not go away.
+    /// Masking unsupported controls on LDMXCSR/FXRSTOR is a known divergence
+    /// from hardware fault handling, not a claim that those bits are reserved
+    /// on every processor. XRSTOR below rejects unsupported controls. If the
+    /// guest profile ever drops a numeric control such as DAZ, revisit all
+    /// three load paths together rather than silently changing arithmetic.
     fn xrstor_mxcsr(
         &mut self,
         addr: u64,

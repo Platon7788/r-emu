@@ -43,12 +43,11 @@ pub(crate) const X87_LEGACY_REGISTER_AREA: std::ops::Range<usize> = 32..160;
 /// processor implements, and therefore the bits `LDMXCSR` will accept without
 /// raising `#GP`.
 ///
-/// **This value was measured, not read out of a manual.** The SDM says the
-/// field is processor-dependent, so the only honest way to fill it is to ask a
-/// CPU — `tests/mxcsr_mask_test.rs` executes a real `FXSAVE64` on the host and
-/// reads these four bytes back. It reported `0x0000_FFFF`: the sixteen defined
-/// bits (six exception flags, DAZ, six exception masks, RC and FTZ) present,
-/// and the reserved upper half zero.
+/// The original reference CPU reported 0x0000_FFFF. The guest implements those
+/// sixteen bits (six exception flags, DAZ, six exception masks, RC and FTZ).
+/// A host advertising AMD MisAlignSse can additionally report bit 17 (MM).
+/// This guest does not advertise or implement MM. The native FXSAVE/CPUID
+/// comparison in `tests/mxcsr_mask_test.rs` checks that distinction.
 ///
 /// It lives here, next to the rest of the legacy-image layout, because it is
 /// one field of one layout and it is written from two places — `FXSAVE` and

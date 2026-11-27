@@ -14,34 +14,12 @@
 //! the guest that saved it the other. That is the same shape as the x87 half
 //! of this image, which also had two implementations until they diverged.
 //!
-//! # How the disagreement was settled
-//!
-//! Not by argument. This project's second rule is that the reference sits
-//! outside the implementation, so [`host_mxcsr_mask`] executes a real
-//! `FXSAVE64` on the processor running this test and reads the four bytes back
-//! — the same "ask the silicon" the differential oracle is built on, in its
-//! smallest possible form. `FXSAVE` needs no state set up and no comparison
-//! harness: it reports a constant of the processor.
-//!
-//! On the machine this was written on it reported `0x0000_FFFF` — every one of
-//! the sixteen defined bits (the six exception flags, DAZ, the six exception
-//! masks, RC and FTZ) implemented, and the reserved upper half zero. So
-//! `XSAVEC64` was right and `FXSAVE` was wrong, and the upper half `FXSAVE`
-//! was setting is reserved-zero in the layout regardless.
-//!
-//! Both writers now read one `MXCSR_MASK` constant, and so does every path
-//! that *loads* MXCSR — `LDMXCSR`, `FXRSTOR` and `XRSTOR64` — which is what
-//! makes the reported value a fact about the engine rather than a decoration.
-//!
-//! # What this file can and cannot claim
-//!
-//! It cannot claim `0x0000_FFFF` is universal: the SDM is explicit that the
-//! field is processor-dependent, and an early P6-era part reports `0x0000_FFBF`
-//! (no DAZ). What it claims is narrower and checkable: the constant this engine
-//! compiles in is the value *this* host reports, both writers emit it, and it
-//! is exactly the set of bits the engine will let a guest load. If a future
-//! host disagrees, [`what_the_engine_reports_is_what_this_host_reports`] says so
-//! out loud instead of the emulator quietly reporting a foreign CPU's mask.
+//! The guest implements the sixteen standard controls including DAZ, independently
+//! of the host. AMD64 APM vol. 1, "Misaligned SSE Mode", also defines MXCSR bit
+//! 17 (MM) when extended CPUID advertises MisAlignSse. FXSAVE64 reports the
+//! availability of MM, not its current setting. This guest does not advertise it.
+//! Compare the full masks with exactly that independently enumerated difference;
+//! do not silently discard the upper half or inherit the host's optional modes.
 
 use iced_x86::code_asm::*;
 use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
@@ -72,49 +50,43 @@ mod mxcsr_mask;
 #[cfg(target_arch = "x86_64")]
 use mxcsr_mask::host_mxcsr_mask;
 
-/// What the emulator's `FXSAVE` reports is what this processor's `FXSAVE`
-/// reports — the same instruction, the same field, run twice.
-///
-/// This is the whole point of the file, and it is deliberately end to end
-/// rather than a comparison against the literal above: it reads the value out
-/// of the emulator the way a guest would, so nothing about it can be satisfied
-/// by the test and the engine sharing a constant.
-///
-/// It is allowed to fail on a processor that genuinely reports something else
-/// — that failure is a finding, not a flake, and the answer is to re-measure
-/// and say so rather than to loosen the assertion.
+// AMD64 APM vol. 1: CPUID.80000001H:ECX[7] enumerates MXCSR[17].
+#[cfg(target_arch = "x86_64")]
+const MISALIGN_SSE: u32 = 1 << 7;
+#[cfg(target_arch = "x86_64")]
+const MXCSR_MM: u32 = 1 << 17;
+
+#[cfg(target_arch = "x86_64")]
+fn host_mm_mask() -> u32 {
+    use std::arch::x86_64::__cpuid;
+    if __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).ecx & MISALIGN_SSE != 0 {
+        MXCSR_MM
+    } else {
+        0
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn what_the_engine_reports_is_what_this_host_reports() {
-    let host = host_mxcsr_mask();
-    let mut engine = engine();
-    let emulated = saved_mxcsr_mask(&mut engine, &assemble(|a| a.fxsave64(ptr(rsi))));
+fn fxsave_masks_differ_only_by_the_enumerated_host_extension() {
+    let mut e = engine();
+    let guest = saved_mxcsr_mask(&mut e, &assemble(|a| a.fxsave64(ptr(rsi))));
+    assert_eq!(guest, MEASURED_MXCSR_MASK);
+    assert_eq!(host_mxcsr_mask(), guest | host_mm_mask());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn guest_cpuid_and_fxsave_agree_on_misaligned_sse() {
+    let mut e = engine();
+    e.reg_write(Register::EAX, 0x8000_0001);
+    let cpuid = assemble(|a| a.cpuid());
+    e.memory.write(CODE, &cpuid).unwrap();
+    e.emu_start(CODE, CODE + cpuid.len() as u64, 0, 1).unwrap();
+    assert_eq!(e.reg_read(Register::ECX) as u32 & MISALIGN_SSE, 0);
     assert_eq!(
-        emulated, host,
-        "this host's FXSAVE reports MXCSR_MASK = {host:#010x} and remu64's reports \
-         {emulated:#010x}. One of them has to change, and the processor is not the \
-         one that can."
-    );
-}
-
-/// The upper half of the field is reserved, so the old `0xFFFF_FFFF` could not
-/// have been right on any processor.
-///
-/// Stated separately from the equality above because it is the part that does
-/// not depend on which machine this runs on: a processor may implement fewer
-/// bits than `0x0000_FFFF`, never more.
-#[cfg(target_arch = "x86_64")]
-fn host_mask_upper_half_is_zero() -> bool {
-    host_mxcsr_mask() & 0xFFFF_0000 == 0
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn no_processor_reports_bits_in_the_reserved_upper_half() {
-    assert!(
-        host_mask_upper_half_is_zero(),
-        "MXCSR's upper 16 bits are reserved; a mask claiming them is the bug \
-         FXSAVE used to ship"
+        saved_mxcsr_mask(&mut e, &assemble(|a| a.fxsave64(ptr(rsi)))) & MXCSR_MM,
+        0
     );
 }
 
