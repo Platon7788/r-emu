@@ -482,41 +482,59 @@ pub(crate) fn sse_min<T: SseFloat>(src1: T, src2: T) -> T {
 /// `0x00200000`. Which is the point of gating an approximation against silicon
 /// even though its value cannot be compared — the *classes* still can.
 pub(crate) fn sse_reciprocal(x: f32) -> f32 {
-    if x.is_nan() {
-        SseFloat::quieted(x)
-    } else if x.abs() < f32::MIN_POSITIVE {
-        f32::INFINITY.copysign(x)
-    } else if x.is_infinite() {
-        0.0f32.copysign(x)
-    } else {
-        let r = 1.0 / x;
-        if r.abs() < f32::MIN_POSITIVE {
-            0.0f32.copysign(x)
-        } else {
-            r
-        }
-    }
+    reciprocal_estimate(x, false)
 }
 
 /// One lane of `RSQRTPS`/`RSQRTSS` — [`sse_reciprocal`]'s argument, with the
-/// same error bound and the same reasoning about why an exact value is the
-/// honest thing to return.
+/// same error bound. We round the square root to binary32, then compute
+/// its rounded reciprocal; this is not a CPU-specific estimate table.
 ///
 /// Its result table differs where the sign does: a negative source is an
 /// invalid operation and gives the QNaN indefinite (`−∞` included), while `−0`
 /// still gives `−∞`, because a zero is a zero rather than a negative number.
 /// Denormals are again treated as the zero they are nearest to.
 pub(crate) fn sse_rsqrt(x: f32) -> f32 {
-    if x.is_nan() {
-        SseFloat::quieted(x)
-    } else if x.abs() < f32::MIN_POSITIVE {
-        f32::INFINITY.copysign(x)
-    } else if x < 0.0 {
-        f32::INDEFINITE
-    } else if x.is_infinite() {
-        0.0
+    reciprocal_estimate(x, true)
+}
+
+// These instructions neither consult guest rounding controls nor raise guest
+// exceptions. Host comparisons on sNaNs/subnormals and even an ordinary 1/x
+// can set the caller's sticky flags. Classify bits first; for finite normals
+// reuse the integer-backed arithmetic with fixed nearest-even rounding. Its
+// local flags are deliberately not committed to either floating environment.
+fn reciprocal_estimate(x: f32, sqrt: bool) -> f32 {
+    use fp_exceptions::{FpFlags, flagged_div, flagged_sqrt};
+
+    const INF: u32 = f32::INFINITY.to_bits();
+    const MIN: u32 = f32::MIN_POSITIVE.to_bits();
+    const NEAREST_MASKED: u32 = 0x1f80;
+    let bits = x.to_bits();
+    let sign = bits & 0x8000_0000;
+    let magnitude = bits & 0x7fff_ffff;
+    if magnitude > INF {
+        return x.quieted();
+    }
+    if magnitude < MIN {
+        return f32::from_bits(sign | INF);
+    }
+    if sqrt && sign != 0 {
+        return f32::INDEFINITE;
+    }
+    if magnitude == INF {
+        return f32::from_bits(sign);
+    }
+
+    let flags = FpFlags::new();
+    let denominator = if sqrt {
+        flagged_sqrt(&flags, NEAREST_MASKED, x)
     } else {
-        1.0 / x.sqrt()
+        x
+    };
+    let result = flagged_div(&flags, NEAREST_MASKED, 1.0, denominator);
+    if result.to_bits() & 0x7fff_ffff < MIN {
+        f32::from_bits(sign)
+    } else {
+        result
     }
 }
 

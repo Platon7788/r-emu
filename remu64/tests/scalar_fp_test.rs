@@ -415,7 +415,10 @@ fn test_movss_simple() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[path = "common/host_status.rs"]
 mod host_status;
 #[cfg(target_arch = "x86_64")]
@@ -653,6 +656,54 @@ pub(crate) fn float_format_conversions_use_only_guest_controls() {
                 ),
                 "ip={ip:x} src={src:x} host={host:x} guest={guest:x}"
             );
+        }
+    }
+}
+
+/// Arithmetic estimates raise no guest exceptions and must not signal into
+/// the embedding thread. Test default controls; vary only the host status.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+#[test]
+fn reciprocal_estimates_leave_both_fp_status_words_alone() {
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        let mut engine = Engine::new(mode);
+        let ip = 0x1000;
+        engine.memory.map(ip, 4096, Permission::ALL).unwrap();
+        for (opcode, sqrt) in [(0x53, false), (0x52, true)] {
+            engine
+                .memory
+                .write_code(ip, &[0xf3, 0x0f, opcode, 0xc1])
+                .unwrap();
+            // 3.0, minimum subnormal and a signalling NaN separately expose
+            // host precision, denormal-operand and invalid flags.
+            for (input, rcp, rsqrt) in [
+                (0x4040_0000u32, 0x3eaa_aaabu32, 0x3f13_cd3au32),
+                (1, 0x7f80_0000, 0x7f80_0000),
+                (0x7f80_0123, 0x7fc0_0123, 0x7fc0_0123),
+                (0xff80_0000, 0x8000_0000, 0xffc0_0000),
+                (0x7f7f_ffff, 0, 0x1f80_0001),
+            ] {
+                for host in [0, 4, 0x3f] {
+                    engine.xmm_write(Register::XMM1, u128::from(input));
+                    engine.cpu.mxcsr = 0xff84;
+                    let (ran, after) =
+                        host_status::with_host_status(host, || engine.emu_start(ip, ip + 4, 0, 1));
+                    ran.unwrap();
+                    assert_eq!(
+                        engine.xmm_read(Register::XMM0) as u32,
+                        if sqrt { rsqrt } else { rcp }
+                    );
+                    assert_eq!(engine.cpu.mxcsr, 0xff84);
+                    assert_eq!(
+                        after,
+                        0x1f80 | host,
+                        "{mode:?} opcode={opcode:x} input={input:x}"
+                    );
+                }
+            }
         }
     }
 }
