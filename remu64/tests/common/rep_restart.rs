@@ -146,3 +146,135 @@ mod retirement {
         }
     }
 }
+
+/// A completed hardware copy of length k is a memory witness for a longer
+/// copy paused after k elements, provided both start with the same disjoint
+/// arrays and direction. The matching Win32 program is fixtures/rep_i686.c.
+/// It observes only bytes; RIP, count and cursors below are separate API checks.
+#[test]
+fn paused_mode32_rep_memory_matches_each_i686_prefix() {
+    use remu64::{
+        Engine, EngineMode, HookAction, HookManager, OwnedMemory, Permission, Register, RunStop,
+        memory::MemoryTrait as _,
+    };
+
+    const IP: u64 = 0x1000;
+    const SRC: u64 = 0x3000;
+    const DST: u64 = 0x5000;
+    const COUNT: usize = 12;
+    struct Slice {
+        remaining: usize,
+        end: u64,
+    }
+    impl HookManager<OwnedMemory> for Slice {
+        fn on_rep_iteration(
+            &mut self,
+            _: &Engine<OwnedMemory>,
+            _: u64,
+        ) -> remu64::Result<HookAction> {
+            if self.remaining == 0 {
+                return Ok(HookAction::Stop);
+            }
+            self.remaining -= 1;
+            Ok(HookAction::Continue)
+        }
+        // Raw resume does not inherit the address stop from the first call.
+        fn on_pre_code(
+            &mut self,
+            _: &mut Engine<OwnedMemory>,
+            ip: u64,
+        ) -> remu64::Result<HookAction> {
+            Ok(if ip == self.end {
+                HookAction::Stop
+            } else {
+                HookAction::Continue
+            })
+        }
+    }
+
+    for salt in [0u32, 1, 127, 128, 255] {
+        for (width, copy, op) in [
+            (1usize, true, &[0xf3, 0xa4][..]),
+            (1, false, &[0xf3, 0xaa]),
+            (2, true, &[0x66, 0xf3, 0xa5]),
+            (2, false, &[0x66, 0xf3, 0xab]),
+            (4, true, &[0xf3, 0xa5]),
+            (4, false, &[0xf3, 0xab]),
+        ] {
+            let mut e = Engine::new(EngineMode::Mode32);
+            e.memory
+                .map(IP, 4096, Permission::READ | Permission::EXEC)
+                .unwrap();
+            for base in [SRC, DST] {
+                e.memory
+                    .map(base, 4096, Permission::READ | Permission::WRITE)
+                    .unwrap();
+            }
+            let end = IP + op.len() as u64;
+            e.memory.write_code(IP, op).unwrap();
+            e.memory.write_code(end, &[0x90]).unwrap(); // terminal instruction, never executed
+            let src: Vec<u8> = (0..16 * width as u32)
+                .map(|i| (37 * i + salt) as u8)
+                .collect();
+            let mut expected: Vec<u8> = (0..16 * width as u32)
+                .map(|i| (11 * i + 3 * salt + 7) as u8)
+                .collect();
+            let fill = (0x89ab_cdef ^ (salt * 0x0101_0101)).to_le_bytes();
+            e.memory.write(SRC, &src).unwrap();
+            e.memory.write(DST, &expected).unwrap();
+            let source_start = SRC + (2 * width) as u64;
+            let dest_start = DST + width as u64;
+            e.reg_write(Register::RSI, source_start);
+            e.reg_write(Register::RDI, dest_start);
+            e.reg_write(Register::RAX, u64::from(u32::from_le_bytes(fill)));
+            e.reg_write(Register::RCX, COUNT as u64);
+
+            let mut slice = Slice { remaining: 0, end };
+            assert_eq!(
+                e.emu_start_with_reason(IP, end, 0, 1, &mut slice).unwrap(),
+                RunStop::Stopped
+            );
+            let mut actual_src = vec![0; src.len()];
+            let mut actual_dst = vec![0; expected.len()];
+            for done in 0..=COUNT {
+                if done != 0 {
+                    slice.remaining = 1;
+                    e.emu_resume_with_hooks(&mut slice).unwrap();
+                    let src_offset = (done + 1) * width;
+                    let element = if copy {
+                        &src[src_offset..src_offset + width]
+                    } else {
+                        &fill[..width]
+                    };
+                    expected[done * width..(done + 1) * width].copy_from_slice(element);
+                }
+                let advance = (done * width) as u64;
+                assert_eq!(
+                    [Register::RIP, Register::RCX, Register::RSI, Register::RDI]
+                        .map(|reg| e.reg_read(reg)),
+                    [
+                        if done == COUNT { end } else { IP },
+                        (COUNT - done) as u64,
+                        if copy {
+                            source_start + advance
+                        } else {
+                            source_start
+                        },
+                        dest_start + advance
+                    ],
+                    "width={width} copy={copy} salt={salt} prefix={done}"
+                );
+                e.memory.read(SRC, &mut actual_src).unwrap();
+                e.memory.read(DST, &mut actual_dst).unwrap();
+                assert_eq!(
+                    actual_src, src,
+                    "source: width={width} copy={copy} salt={salt} prefix={done}"
+                );
+                assert_eq!(
+                    actual_dst, expected,
+                    "destination: width={width} copy={copy} salt={salt} prefix={done}"
+                );
+            }
+        }
+    }
+}
