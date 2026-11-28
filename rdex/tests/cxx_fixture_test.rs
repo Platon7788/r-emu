@@ -235,9 +235,7 @@ fn hierarchy_and_seh_build_for_x86_and_load() {
 /// `.text` at a four-byte stride through `resolve_symbol_with_offset` after
 /// one `resolve_address` has analysed the module (which is what loads the
 /// PDB the RSDS record names). Empty without the `pdb-symbols` feature —
-/// the symbolizer then keeps no procedure ranges at all, which the
-/// feature-off test below says out loud.
-#[cfg(feature = "pdb-symbols")]
+/// the symbolizer then keeps no PDB points or procedure ranges.
 fn pdb_procedure_names(built: &Built, first_export: &str) -> BTreeSet<String> {
     use rdex::pe_process::PeProcess;
     use rdex::pe_symbolizer::PeSymbolizer;
@@ -263,6 +261,22 @@ fn pdb_procedure_names(built: &Built, first_export: &str) -> BTreeSet<String> {
         .resolve_address(&*memory, base + rva)
         .expect("the export resolves");
     assert_eq!(resolved.symbol.name.as_deref(), Some(first_export));
+    if !cfg!(feature = "pdb-symbols") {
+        assert_eq!(
+            resolved.symbol.source,
+            rdex::symbolizer::SymbolSource::Image(rdex::function_map::NameSource::ExportTable)
+        );
+        eprintln!("export={:?}", resolved.symbol.source);
+    }
+    let expected_key = read_pe_debug_directory(&image)
+        .expect("file debug directory")
+        .into_iter()
+        .find_map(|entry| match entry.payload {
+            rdex::DebugPayload::CodeView(key) => Some(key),
+            _ => None,
+        })
+        .expect("fixture has an RSDS record");
+    assert_eq!(symbolizer.get_pdb_info(base), Some(&expected_key));
     let text = image
         .sections()
         .iter()
@@ -272,6 +286,7 @@ fn pdb_procedure_names(built: &Built, first_export: &str) -> BTreeSet<String> {
     let mut at = text.rva;
     while at < text.rva + text.virtual_size {
         if let Some(hit) = symbolizer.resolve_symbol_with_offset(base + u64::from(at))
+            && hit.symbol.source == rdex::symbolizer::SymbolSource::Pdb
             && let Some(name) = hit.symbol.name.as_deref()
         {
             seen.insert(name.to_string());
@@ -337,19 +352,27 @@ fn compiler_pdb_headers_match_only_their_own_same_named_image() {
     }
 }
 
-/// The PDB the builder wrote is read by the symbolizer: a `static` function
-/// that is in no export table is named through it.
-#[cfg(feature = "pdb-symbols")]
+/// The same file-backed symbolizer resolves exports in both configurations,
+/// but only the optional PDB reader supplies the private function name.
 #[test]
 fn the_pdb_names_a_function_that_is_only_in_the_pdb() {
     let Some(built) = build_or_skip("hierarchy.cpp", Target::MSVC_X64) else {
         return;
     };
-    let seen = pdb_procedure_names(&built, "rdex_call_static");
     assert!(
-        seen.contains("rdex_only_in_the_pdb"),
-        "the symbolizer read the PDB but never named `rdex_only_in_the_pdb`, which only the PDB knows; it named {seen:?}"
+        built.pdb.as_ref().is_some_and(|p| p.is_file()),
+        "both configurations require an actual PDB"
     );
+    let seen = pdb_procedure_names(&built, "rdex_call_static");
+    let private = seen.contains("rdex_only_in_the_pdb");
+    eprintln!("private={private}");
+    assert_eq!(private, cfg!(feature = "pdb-symbols"));
+    if !cfg!(feature = "pdb-symbols") {
+        assert!(
+            seen.is_empty(),
+            "feature-off must not emit PDB-sourced names: {seen:?}"
+        );
+    }
 }
 
 /// Every procedure in a PDB, read the way `PeSymbolizer::load_pdb_symbols`
@@ -463,16 +486,6 @@ fn every_pdb_is_read() {
                 .unwrap_or_default()
         );
     }
-}
-/// Without the feature the PDB is not read, and this test says so rather
-/// than silently passing: the RSDS record is still parsed (that is in
-/// `check_loads` above), the reading of the file is what the feature gates.
-#[cfg(not(feature = "pdb-symbols"))]
-#[test]
-fn the_pdb_names_a_function_that_is_only_in_the_pdb() {
-    eprintln!(
-        "built without `pdb-symbols`: the RSDS record is read and the PDB file is on disk, but reading it is the feature that is off, so the PDB half of this fixture is not exercised in this configuration"
-    );
 }
 
 /// Two processes on one cold cache build the same key once each and both
