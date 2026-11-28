@@ -756,6 +756,37 @@ mod oracle {
         paths
     }
 
+    /// A missing native reply is not a Windows refusal and cannot raise the
+    /// refusal count. The existing watchdog exemption applies only to a real
+    /// timeout. An unexpected exit on a file we accept still fails the gate.
+    #[derive(Default)]
+    struct LoadFailures {
+        refused: BTreeMap<u32, Vec<String>>,
+        no_verdict: Vec<String>,
+        unexpected: Vec<String>,
+    }
+
+    impl LoadFailures {
+        fn record(&mut self, name: &str, failure: LoadFailure, ours_accepts: bool) {
+            match failure {
+                LoadFailure::Refused(code) => {
+                    self.refused.entry(code).or_default().push(name.to_owned());
+                    if ours_accepts {
+                        self.unexpected
+                            .push(format!("{name} (GetLastError {code})"));
+                    }
+                }
+                LoadFailure::NoVerdict { code, timed_out } => {
+                    let reason = format!("{name} (exit code {code:?}, timed out: {timed_out})");
+                    if ours_accepts && !timed_out {
+                        self.unexpected.push(reason.clone());
+                    }
+                    self.no_verdict.push(reason);
+                }
+            }
+        }
+    }
+
     /// The tally of one corpus leg.
     #[derive(Default)]
     struct Tally {
@@ -764,10 +795,7 @@ mod oracle {
         other_bitness: usize,
         /// The files that could not be read (task HOSTREAD).
         unread: crate::host_files::HostFiles,
-        /// The host refused, by `GetLastError`, with the file names.
-        host_refused: BTreeMap<u32, Vec<String>>,
-        /// **Ceiling 0.** The host refused a file we load and read.
-        host_refused_we_load: Vec<String>,
+        load_failures: LoadFailures,
         /// .NET images: the host maps them, `PeImage` refuses them by
         /// design (`check_not_managed`) — counted by name, not a broken
         /// implication.
@@ -831,13 +859,18 @@ mod oracle {
 
         fn print(&self, leg: &str) {
             eprintln!(
-                "loader-parity {leg}: {} files seen ({} not a PE, {} the other bitness, {}), {} mapped by the host and compared, {} refused by the host, {} .NET images refused by design, {} unrelocatable images the host mapped away from their base; {} ordinals and {} names compared with GetProcAddress, {} forwarders ({} the host left unresolved), {} zero entries, {} name misses on unsorted tables, {} entries past the image; most relocation blocks in one file {} (MAX_RELOCATION_BLOCKS {})",
+                "loader-parity {leg}: {} files seen ({} not a PE, {} the other bitness, {}), {} mapped by the host and compared, {} refused by the host, {} without a host load verdict, {} .NET images refused by design, {} unrelocatable images the host mapped away from their base; {} ordinals and {} names compared with GetProcAddress, {} forwarders ({} the host left unresolved), {} zero entries, {} name misses on unsorted tables, {} entries past the image; most relocation blocks in one file {} (MAX_RELOCATION_BLOCKS {})",
                 self.seen,
                 self.not_a_pe,
                 self.other_bitness,
                 self.unread.summary(),
                 self.mapped,
-                self.host_refused.values().map(Vec::len).sum::<usize>(),
+                self.load_failures
+                    .refused
+                    .values()
+                    .map(Vec::len)
+                    .sum::<usize>(),
+                self.load_failures.no_verdict.len(),
                 self.managed.len(),
                 self.unrelocatable_mapped_elsewhere.len(),
                 self.ordinals,
@@ -850,17 +883,15 @@ mod oracle {
                 self.max_blocks,
                 rdex::MAX_RELOCATION_BLOCKS,
             );
-            for (error, files) in &self.host_refused {
-                let how = match *error {
-                    0 => "the child died without answering".to_string(),
-                    TIMED_OUT => "the watchdog killed the child after 60 s".to_string(),
-                    code => format!("GetLastError {code}"),
-                };
+            for (code, files) in &self.load_failures.refused {
                 eprintln!(
-                    "  host refused {} file(s) with {how}: {}",
+                    "  host refused {} file(s) with GetLastError {code}: {}",
                     files.len(),
                     files.join(", ")
                 );
+            }
+            for reason in &self.load_failures.no_verdict {
+                eprintln!("  no host load verdict: {reason}");
             }
             if self.unread.count() > 0 || !self.unread.cured().is_empty() {
                 eprintln!("  {}", self.unread.report());
@@ -902,17 +933,15 @@ mod oracle {
         }
     }
 
-    /// How a leg asks the host about one file: the base it mapped at and
-    /// the answers to `queries`, in order — or the host's `GetLastError`
-    /// (`None` when the asking process died).
-    type HostLoad = Result<(u64, Box<dyn FnMut(usize) -> HostAnswer>), Option<u32>>;
+    /// Reported base and per-query answers, or the observed reason no base was returned.
+    type HostLoad = Result<(u64, Box<dyn FnMut(usize) -> HostAnswer>), LoadFailure>;
 
-    /// The `GetLastError` slot of a host refusal when there was no host
-    /// answer at all because the watchdog killed the child: not a Win32
-    /// code, and printed by name.
-    const TIMED_OUT: u32 = u32::MAX - 1;
+    fn child_answers(load: ChildLoad) -> HostLoad {
+        let (_, result) = observe_load(load);
+        let module = result?;
+        Ok((module.base, Box::new(move |index| module.answer_at(index))))
+    }
 
-    /// Run one corpus leg over `paths`, `load` being how the host is asked.
     fn run_leg(
         paths: &[PathBuf],
         corpus: &[PathBuf],
@@ -956,22 +985,9 @@ mod oracle {
             let (base, mut host) = match load(path, queries) {
                 Ok(loaded) => loaded,
                 Err(error) => {
-                    let error = error.unwrap_or(0);
                     tally
-                        .host_refused
-                        .entry(error)
-                        .or_default()
-                        .push(name.clone());
-                    // A watchdog kill is not a verdict: the host said nothing
-                    // about the file, so it cannot count against the ceiling
-                    // below — on a loaded host that would make the gate flake
-                    // (task-8 re-review, R1). It stays in `host_refused` under
-                    // its own line so a slow run is visible by name.
-                    if ours_preferred.is_ok() && error != TIMED_OUT {
-                        tally
-                            .host_refused_we_load
-                            .push(format!("{name} (GetLastError {error})"));
-                    }
+                        .load_failures
+                        .record(&name, error, ours_preferred.is_ok());
                     continue;
                 }
             };
@@ -1047,10 +1063,10 @@ mod oracle {
                 .join("\n")
         );
         assert!(
-            tally.host_refused_we_load.is_empty(),
-            "{leg}: the host refused {} file(s) that rdex loads and reads (ceiling 0 — a rule the loader does not have): {}",
-            tally.host_refused_we_load.len(),
-            tally.host_refused_we_load.join(", ")
+            tally.load_failures.unexpected.is_empty(),
+            "{leg}: {} file(s) that rdex loads had a native refusal or an unexpected missing verdict (ceiling 0): {}",
+            tally.load_failures.unexpected.len(),
+            tally.load_failures.unexpected.join(", ")
         );
         assert!(
             tally.mapped >= floor,
@@ -1093,16 +1109,9 @@ mod oracle {
                 .iter()
                 .any(|reference| Path::new(reference) == path)
             {
-                return match run_child(exe, path, None, queries) {
-                    ChildLoad::Loaded(module) => {
-                        let base = module.base;
-                        Ok((base, Box::new(move |index| module.answer_at(index))))
-                    }
-                    ChildLoad::Refused(error, _) => Err(Some(error)),
-                    ChildLoad::Died { timed_out, .. } => Err(timed_out.then_some(TIMED_OUT)),
-                };
+                return child_answers(run_child(exe, path, None, queries));
             }
-            let mut module = InProcess::load(path).map_err(Some)?;
+            let mut module = InProcess::load(path).map_err(LoadFailure::Refused)?;
             let base = module.base();
             let answers: Vec<HostAnswer> = queries
                 .iter()
@@ -1134,19 +1143,9 @@ mod oracle {
         };
         let paths = system_dlls("SysWOW64");
         let corpus = corpus_files();
-        let tally = run_leg(
-            &paths,
-            &corpus,
-            MACHINE_I386,
-            |path, queries| match run_child(exe, path, None, queries) {
-                ChildLoad::Loaded(module) => {
-                    let base = module.base;
-                    Ok((base, Box::new(move |index| module.answer_at(index))))
-                }
-                ChildLoad::Refused(error, _) => Err(Some(error)),
-                ChildLoad::Died { timed_out, .. } => Err(timed_out.then_some(TIMED_OUT)),
-            },
-        );
+        let tally = run_leg(&paths, &corpus, MACHINE_I386, |path, queries| {
+            child_answers(run_child(exe, path, None, queries))
+        });
         assert_leg(&tally, "x86 (i686 child)", 300);
         if tally
             .corpus_seen
@@ -1297,6 +1296,34 @@ mod oracle {
                 (None, Err(LoadFailure::NoVerdict { code, timed_out }))
             }
         }
+    }
+
+    #[test]
+    fn corpus_watchdog_exemption_is_not_a_windows_error_code() {
+        let mut tally = LoadFailures::default();
+        for code in [0, 193, u32::MAX - 1, u32::MAX] {
+            let error = LoadFailure::Refused(code);
+            tally.record("accepted here", error, true);
+            tally.record("refused here", error, false);
+            assert_eq!(tally.refused[&code], ["accepted here", "refused here"]);
+        }
+        assert_eq!(tally.unexpected.len(), 4);
+        for timed_out in [false, true] {
+            for accepted in [false, true] {
+                tally.record(
+                    "missing",
+                    LoadFailure::NoVerdict {
+                        code: Some(0),
+                        timed_out,
+                    },
+                    accepted,
+                );
+            }
+        }
+        assert_eq!(tally.refused.len(), 4);
+        assert_eq!(tally.no_verdict.len(), 4);
+        assert_eq!(tally.unexpected.len(), 5);
+        assert!(tally.unexpected[4].contains("timed out: false"));
     }
 
     #[test]
