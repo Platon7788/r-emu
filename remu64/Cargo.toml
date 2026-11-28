@@ -2,6 +2,8 @@
 name = "remu64"
 version.workspace = true
 edition.workspace = true
+repository = "https://github.com/Platon7788/r-emu"
+readme = "README.md"
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
