@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -14,6 +15,50 @@ import package_core as kit
 
 
 class OfflineKit(unittest.TestCase):
+    def test_commit_identifies_the_builder_that_ran(self):
+        scratch = kit.ROOT / "target/verification/kit-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+            repo = Path(tmp)
+            source = repo / "xtask/package_core.py"
+            source.parent.mkdir()
+            pristine = Path(kit.__file__).read_bytes()
+            source.write_bytes(pristine)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo)
+
+            git("init", "--quiet")
+            git("add", "xtask/package_core.py")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "-c", "core.hooksPath=unused-hooks",
+                "commit", "-qm", "builder fixture")
+            head = git("rev-parse", "HEAD").decode().strip()
+
+            def probe(file):
+                return subprocess.run([sys.executable, "-B", "-c",
+                    "import runpy,sys; print(runpy.run_path(sys.argv[1])['clean_revision']())",
+                    str(file)], cwd=repo, capture_output=True, text=True)
+
+            self.assertEqual(probe(source).stdout.strip(), head)
+            copy = repo / "copy.py"
+            copy.write_bytes(pristine)
+            self.assertEqual(probe(copy).stdout.strip(), head)
+            changed = pristine.replace(b"This is a source kit", b"Changed kit description")
+            self.assertNotEqual(pristine, changed)
+            for file in (copy, source):
+                with self.subTest(file=file.name):
+                    file.write_bytes(changed)
+                    result = probe(file)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("running kit builder differs", result.stderr)
+            # An alternate clean copy must not hide a staged canonical change.
+            git("add", "xtask/package_core.py")
+            copy.write_bytes(pristine)
+            result = probe(copy)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("commit changes", result.stderr)
+
     def test_contract_manifest_is_not_silently_weakened(self):
         scratch = kit.ROOT / "target/verification/kit-tests"
         scratch.mkdir(parents=True, exist_ok=True)

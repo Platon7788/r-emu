@@ -23,7 +23,10 @@ python xtask/package_core.py remu64-kit.zip
 
 Requires Python 3.11+, Git, stable Cargo, and a Cargo cache already populated for
 the locked inputs. The builder stays offline and refuses to overwrite an existing
-ZIP. Extract the whole archive and, **from its `host/` directory**, run:
+ZIP. Commit changes to the engine, client and packaging script first: the script
+that runs must match the builder at the revision named in the ZIP. This checks
+local build provenance; it is not a signature. Extract the whole archive and,
+**from its `host/` directory**, run:
 
 ```text
 cargo +stable --config ../engine-kit/.cargo/config.toml run --locked --offline

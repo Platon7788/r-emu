@@ -60,11 +60,20 @@ def run(*args, cwd=ROOT):
 
 
 def clean_revision():
-    # Only brand an archive with a commit whose packaged inputs are clean.
-    inputs = ("Cargo.toml", "Cargo.lock", "remu64", CLIENT.as_posix())
+    # The builder generates shipped files (including README.md and Cargo.toml).
+    # Checking only the engine and consumer would let an edited copy of this
+    # script stamp a different ZIP with the same clean Git revision.
+    head = run("git", "rev-parse", "HEAD").decode().strip()
+    builder = "xtask/package_core.py"
+    expected = run("git", "rev-parse", f"{head}:{builder}").strip()
+    actual = run("git", "hash-object", f"--path={builder}", "--",
+                 str(Path(__file__).resolve())).strip()
+    if actual != expected:
+        raise ValueError("running kit builder differs from the committed builder")
+    inputs = ("Cargo.toml", "Cargo.lock", "remu64", CLIENT.as_posix(), builder)
     if run("git", "status", "--porcelain=v1", "--untracked-files=all", "--", *inputs):
-        raise ValueError("commit changes to engine and consumer inputs before packaging")
-    return run("git", "rev-parse", "HEAD").decode().strip()
+        raise ValueError("commit changes to engine, consumer and builder inputs before packaging")
+    return head
 
 
 def unpack_crate(archive, destination, head):
