@@ -3,11 +3,10 @@
 //!
 //! # What these add over the differential oracle, which also covers them now
 //!
-//! remu64 holds the FPU stack as `f64`, not the architectural 80-bit extended
-//! format (see `FpuState::st_regs` in `cpu.rs`). A host x87 computes a
-//! transcendental in 80 bits and then rounds, so its *value* cannot be
-//! reproduced bit-for-bit from an `f64` — there is no 80-bit intermediate here
-//! to round from. `tests/differential/x87.rs` therefore compares these against
+//! The register stack holds extended values. Most transcendental calculations
+//! still narrow their operands to binary64; exact powers in FYL2X have a
+//! separate extended path tested by x87_fyl2x_power_test. General finite
+//! results are not bit-exact. The differential suite compares these against
 //! the hardware under a split: every NaN, infinity and zero exactly, because
 //! the SDM pins those; finite values under a declared relative bound for
 //! `F2XM1`, `FYL2X`, `FYL2XP1` and `FPATAN`; and **not at all** for `FSIN`,

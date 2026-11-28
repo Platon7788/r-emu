@@ -1918,7 +1918,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_fyl2x(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
+        let (_, mode) = self.x87_rounding();
         let result = x87_binary(st0, st1, |x, y| {
+            // log2(2^n) is the integer n, even for the smallest extended
+            // subnormal. Narrowing either operand can turn a finite product
+            // into zero, infinity or NaN. PC does not narrow FYL2X.
+            if x.is_finite() && !x.is_sign_negative() && x.significand.is_power_of_two() {
+                let (exponent, _) = x.split_exponent();
+                return f80::mul(y, exponent, 64, mode);
+            }
             F80::from_f64(y.to_f64() * x.to_f64().log2())
         });
         self.note_transcendental_invalid(st0, st1, result);

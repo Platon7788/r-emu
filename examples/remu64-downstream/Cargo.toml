@@ -74,3 +74,7 @@ path = "../../remu64/tests/x87_rom_test.rs"
 name = "paired_shapes"
 path = "bench-support/paired_shapes.rs"
 crate-type = ["cdylib"]
+
+[[test]]
+name = "x87_fyl2x_power"
+path = "../../remu64/tests/x87_fyl2x_power_test.rs"
