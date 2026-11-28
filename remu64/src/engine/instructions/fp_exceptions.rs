@@ -95,7 +95,7 @@
 //!   and FMA implement masked FTZ on each final result; this is not general FTZ support.
 
 use std::cell::Cell;
-use std::ops::{Add, Div, Mul, Sub};
+use std::ops::{Add, Sub};
 
 use super::{
     IntegerStatus, RoundingMode, SseFloat, compare_predicate, float_to_int_checked, sse_binary,
@@ -550,9 +550,10 @@ fn result_flags_under<T: SseFloat>(ex: Exact, neg: bool, mode: RoundingMode) -> 
 /// Everything `ADDPS`/`SUBPS`/`MULPS`/`DIVPS` and their seven siblings raise for
 /// one lane.
 pub(crate) fn binary_flags<T: SseFloat>(op: FpOp, src1: T, src2: T) -> u32 {
-    let a = classify(src1);
-    let b = classify(src2);
+    classified_binary_flags::<T>(op, classify(src1), classify(src2))
+}
 
+fn classified_binary_flags<T: SseFloat>(op: FpOp, a: Operand, b: Operand) -> u32 {
     // SDM Vol. 1 §4.9.1.1: a signalling NaN operand is an invalid operation.
     // Measured on the host (`mxcsr_sticky_probe.rs`): it is the *only* thing
     // reported, even when the other operand is subnormal — the priority list
@@ -1345,13 +1346,46 @@ pub(super) fn with_masked_ftz<T: SseFloat>(
     }
 }
 
-/// One lane of a multiplication, and its exceptions.
-pub(crate) fn flagged_mul<T: SseFloat + Mul<Output = T>>(
+/// Deliver a product or quotient outside the finite arithmetic path. The
+/// guest has already applied DAZ. Re-evaluating the operands on the host
+/// would turn an unflushed subnormal into zero when the caller uses DAZ
+/// (for example, infinity * minsub would spuriously become invalid).
+fn special_mul_div<T: SseFloat>(
     flags: &FpFlags,
-    mxcsr: u32,
+    op: FpOp,
     x: T,
     y: T,
+    a: Operand,
+    b: Operand,
 ) -> T {
+    debug_assert!(matches!(op, FpOp::Mul | FpOp::Div));
+    debug_assert!(!a.is_finite() || !b.is_finite() || (op == FpOp::Div && b.is_zero()));
+    let raised = classified_binary_flags::<T>(op, a, b);
+    flags.raise(raised);
+    // Source order chooses the NaN payload; even a losing sNaN raises IE.
+    if a.is_nan() {
+        return x.quieted();
+    }
+    if b.is_nan() {
+        return y.quieted();
+    }
+    if raised & IE != 0 {
+        return T::INDEFINITE;
+    }
+
+    // The only valid zero here is finite / infinity. Every other surviving
+    // combination produces infinity, including infinity / signed zero.
+    let sign = 1_u128 << (T::LANE_BITS - 1);
+    let magnitude = if op == FpOp::Div && b.class == Class::Infinite {
+        0
+    } else {
+        sign - (1 << T::MANT_BITS)
+    };
+    T::from_lane(magnitude | if a.fin.neg ^ b.fin.neg { sign } else { 0 })
+}
+
+/// One lane of a multiplication, and its exceptions.
+pub(crate) fn flagged_mul<T: SseFloat>(flags: &FpFlags, mxcsr: u32, x: T, y: T) -> T {
     let (x, y) = (x.with_daz(mxcsr), y.with_daz(mxcsr));
     let mode = RoundingMode::from_mxcsr(mxcsr);
     with_masked_ftz(flags, mxcsr, |flags| {
@@ -1360,19 +1394,12 @@ pub(crate) fn flagged_mul<T: SseFloat + Mul<Output = T>>(
         if a.is_finite() && b.is_finite() {
             return pack_mul_div::<T>(flags, mode, a, b, exact_product);
         }
-        // Nonfinite operands keep x86 NaN precedence and invalid-operation rules.
-        flags.raise(binary_flags(FpOp::Mul, x, y));
-        sse_binary(x, y, |p, q| p * q)
+        special_mul_div(flags, FpOp::Mul, x, y, a, b)
     })
 }
 
 /// One lane of a division, and its exceptions.
-pub(crate) fn flagged_div<T: SseFloat + Div<Output = T>>(
-    flags: &FpFlags,
-    mxcsr: u32,
-    x: T,
-    y: T,
-) -> T {
+pub(crate) fn flagged_div<T: SseFloat>(flags: &FpFlags, mxcsr: u32, x: T, y: T) -> T {
     let (x, y) = (x.with_daz(mxcsr), y.with_daz(mxcsr));
     let mode = RoundingMode::from_mxcsr(mxcsr);
     with_masked_ftz(flags, mxcsr, |flags| {
@@ -1381,8 +1408,7 @@ pub(crate) fn flagged_div<T: SseFloat + Div<Output = T>>(
         if a.is_finite() && b.is_finite() && !b.is_zero() {
             return pack_mul_div::<T>(flags, mode, a, b, exact_quotient::<T>);
         }
-        flags.raise(binary_flags(FpOp::Div, x, y));
-        sse_binary(x, y, |p, q| p / q)
+        special_mul_div(flags, FpOp::Div, x, y, a, b)
     })
 }
 

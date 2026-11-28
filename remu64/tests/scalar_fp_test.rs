@@ -415,21 +415,38 @@ fn test_movss_simple() {
     }
 }
 
-/// Host rounding up changes the last bit of both operations if they escape
-/// the guest's nearest-even arithmetic. The upper lanes are not operands.
 #[cfg(target_arch = "x86_64")]
-#[test]
+#[path = "common/mxcsr_mask.rs"]
+mod mxcsr_mask;
+
+/// All exceptions stay masked. Restore the embedding thread even on unwind.
+#[cfg(target_arch = "x86_64")]
 #[allow(deprecated)]
-fn nearest_scalar_mul_div_ignore_the_host_rounding_mode() {
+fn with_host_controls<T>(controls: u32, run: impl FnOnce() -> T) -> (T, u32) {
     use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
     struct Restore(u32);
     impl Drop for Restore {
         fn drop(&mut self) {
-            // SAFETY: restore the original MXCSR of this very thread.
+            // SAFETY: this is the original state of the same thread.
             unsafe { _mm_setcsr(self.0) };
         }
     }
+    assert_eq!(controls & !0xe040, 0); // only RC, FTZ and DAZ
+    assert_eq!(controls & !mxcsr_mask::host_mxcsr_mask(), 0);
+    let restore = Restore(unsafe { _mm_getcsr() });
+    // SAFETY: SSE is baseline; optional control bits were checked above.
+    unsafe { _mm_setcsr(0x1f80 | controls) };
+    let result = run();
+    let after = unsafe { _mm_getcsr() };
+    drop(restore);
+    (result, after)
+}
 
+/// Host rounding up changes the last bit of both operations if they escape
+/// the guest's nearest-even arithmetic. The upper lanes are not operands.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn nearest_scalar_mul_div_ignore_the_host_rounding_mode() {
     let mut observed = Vec::new();
     for (opcode, left) in [(0x59, 0x3f800001), (0x5e, 0x3f800000)] {
         let mut e = Engine::new(EngineMode::Mode64);
@@ -438,14 +455,55 @@ fn nearest_scalar_mul_div_ignore_the_host_rounding_mode() {
         e.xmm_write(Register::XMM0, left);
         e.xmm_write(Register::XMM1, 0x3f800001);
         e.cpu.mxcsr = 0x1f80;
-        // SAFETY: SSE is baseline on x86-64. Only defined RC/mask bits
-        // are set; restore even on unwind, before inspecting the result.
-        let restore = Restore(unsafe { _mm_getcsr() });
-        unsafe { _mm_setcsr(0x5f80) };
-        let ran = e.emu_start(0x1000, 0x1004, 0, 1);
-        drop(restore);
+        let (ran, _) = with_host_controls(2 << 13, || e.emu_start(0x1000, 0x1004, 0, 1));
         ran.unwrap();
         observed.push((e.xmm_read(Register::XMM0), e.cpu.mxcsr));
     }
     assert_eq!(observed, [(0x3f800002, 0x1fa0), (0x3f7ffffe, 0x1fa0)]);
+}
+
+/// DAZ belongs to the guest, including lanes which produce an infinity, a
+/// signed zero or the indefinite NaN. Computing these lanes must not set
+/// exception flags on the embedding thread.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn exceptional_mul_div_use_guest_denormal_controls_only() {
+    let mask = mxcsr_mask::host_mxcsr_mask();
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    e.memory
+        .write(0x1000, &[0xf3, 0x0f, 0x59, 0xc1, 0xf3, 0x0f, 0x5e, 0xc1])
+        .unwrap();
+    const INF: u32 = 0x7f800000;
+    const SIGN: u32 = 1 << 31;
+    const INVALID: u32 = 0xffc00000;
+    let cases = [
+        // opcode address, left, right, expected (bits, flags) with DAZ off/on.
+        (0x1000, SIGN | 1, INF, [(SIGN | INF, 2), (INVALID, 1)]),
+        (0x1004, SIGN | 1, SIGN, [(INF, 4), (INVALID, 1)]),
+        (0x1004, 1, SIGN | INF, [(SIGN, 2), (SIGN, 0)]),
+        (0x1004, INF, SIGN, [(SIGN | INF, 0); 2]),
+        (0x1000, 0x7fc00123, 0x7f800456, [(0x7fc00123, 1); 2]),
+    ];
+    for host in [0x40, 0, 0x8000, 0x8040] {
+        if host & !mask != 0 {
+            continue;
+        }
+        for (ip, a, b, expected) in cases {
+            for (daz, (value, flags)) in expected.into_iter().enumerate() {
+                let guest = 0x1f90 | ((daz as u32) << 6); // UE already sticky
+                e.cpu.mxcsr = guest;
+                e.xmm_write(Register::XMM0, u128::from(a));
+                e.xmm_write(Register::XMM1, u128::from(b));
+                let (ran, after) = with_host_controls(host, || e.emu_start(ip, ip + 4, 0, 1));
+                ran.unwrap();
+                assert_eq!(
+                    (e.xmm_read(Register::XMM0), e.cpu.mxcsr),
+                    (u128::from(value), guest | flags),
+                    "ip={ip:x} host={host:x} guest={guest:x}"
+                );
+                assert_eq!(after, 0x1f80 | host, "guest instruction changed host MXCSR");
+            }
+        }
+    }
 }
