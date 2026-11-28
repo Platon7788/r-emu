@@ -64,14 +64,14 @@ fn check(expected: u128, emit: impl Fn(&mut CodeAssembler, bool) -> Result<(), I
 
 // Each row is a separate libtest case so a failure names its instruction.
 macro_rules! sha_case {
-    ($op:ident, $expected:expr $(, $imm:literal)?) => {
+    ($op:ident, $expected:expr ) => {
         #[test]
         fn $op() {
             check($expected, |a, memory| {
                 if memory {
-                    a.$op(xmm1, xmmword_ptr(rsi) $(, $imm)?)
+                    a.$op(xmm1, xmmword_ptr(rsi))
                 } else {
-                    a.$op(xmm1, xmm2 $(, $imm)?)
+                    a.$op(xmm1, xmm2)
                 }
             });
         }
@@ -80,7 +80,26 @@ macro_rules! sha_case {
 sha_case!(sha1msg1, 0xffffffff_ffffffff_e3f081d2_2f3c4596);
 sha_case!(sha1msg2, 0xb09665c2_0d6bc1a7_6b0da7c1_8d84afa5);
 sha_case!(sha1nexte, 0xdd750ca3_59687786_0f1e2d3c_4b5a6978);
-sha_case!(sha1rnds4, 0x6e863ca8_40fda896_61f06aa7_e6bd0716, 0);
+// The native register instruction supplies one answer per round function.
+#[test]
+fn sha1rnds4() {
+    const EXPECTED: [u128; 4] = [
+        0x6e863ca8_40fda896_61f06aa7_e6bd0716,
+        0x4aa3fe73_de5e10b6_639bb204_ac64864c,
+        0x18f289cd_bd4930d1_8cbbd371_b3e357e7,
+        0x8ca65067_69e3111a_56c49934_c346bbd9,
+    ];
+    // Exercise all encoded high bits, not just the four canonical immediates.
+    for imm in 0..=u8::MAX {
+        check(EXPECTED[usize::from(imm & 3)], |a, memory| {
+            if memory {
+                a.sha1rnds4(xmm1, xmmword_ptr(rsi), u32::from(imm))
+            } else {
+                a.sha1rnds4(xmm1, xmm2, u32::from(imm))
+            }
+        });
+    }
+}
 sha_case!(sha256msg1, 0x64c73092_a92bbc5d_3c3a86e4_76d443a1);
 sha_case!(sha256msg2, 0x19795b7e_53bdec97_99a7c0d5_ab79ef94);
 sha_case!(sha256rnds2, 0x5cf278b7_732a6262_de9cc2d5_f5b6e944);
