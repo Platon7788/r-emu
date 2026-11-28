@@ -1,0 +1,722 @@
+{
+  "schema": "remu64.unicorn-shapes.v1",
+  "collector_sha256": "ab358b659babc1366ac033e629d36c88f5a6f58ba2ab9484c5beb8fe8f8b8a0c",
+  "reference_sha256": "3a9a778f012886ae137ab70e07bda91fcc4cfa73a9a4938879edc0b0243c9585",
+  "engine": {
+    "name": "Unicorn",
+    "binding": "2.1.4",
+    "native_version": 33621247,
+    "arch": "x86-64",
+    "core_sha256": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1"
+  },
+  "gpr_order": [
+    "rax",
+    "rbx",
+    "rcx",
+    "rdx",
+    "rsi",
+    "rdi",
+    "rbp",
+    "rsp",
+    "r8",
+    "r9",
+    "r10",
+    "r11",
+    "r12",
+    "r13",
+    "r14",
+    "r15"
+  ],
+  "workloads": [
+    {
+      "profile": "ratios",
+      "shape": "Hot",
+      "page_size": 4096,
+      "initial": {
+        "rip": 0,
+        "rflags": 514,
+        "gprs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "regions": [
+          [
+            4096,
+            8191,
+            7
+          ]
+        ],
+        "memory_sha256": "c123e7f6cce9a663011cc45c89dc975a4cff5b02f4992e84ea740b08618c3dc3"
+      },
+      "passes": [
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 3000000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 4096,
+            "rflags": 530,
+            "gprs": [
+              1000000,
+              1000000,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                8191,
+                7
+              ]
+            ],
+            "memory_sha256": "c123e7f6cce9a663011cc45c89dc975a4cff5b02f4992e84ea740b08618c3dc3"
+          }
+        },
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 3000000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 4096,
+            "rflags": 530,
+            "gprs": [
+              2000000,
+              2000000,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                8191,
+                7
+              ]
+            ],
+            "memory_sha256": "c123e7f6cce9a663011cc45c89dc975a4cff5b02f4992e84ea740b08618c3dc3"
+          }
+        }
+      ]
+    },
+    {
+      "profile": "ratios",
+      "shape": "Straight",
+      "page_size": 4096,
+      "initial": {
+        "rip": 0,
+        "rflags": 514,
+        "gprs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "regions": [
+          [
+            4096,
+            8191,
+            7
+          ]
+        ],
+        "memory_sha256": "1205e1211b30191ad69db71387101d382e5857d60785980737d2df681f61450c"
+      },
+      "passes": [
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 3000000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 6646,
+            "rflags": 514,
+            "gprs": [
+              2997074,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                8191,
+                7
+              ]
+            ],
+            "memory_sha256": "1205e1211b30191ad69db71387101d382e5857d60785980737d2df681f61450c"
+          }
+        },
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 3000000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 6646,
+            "rflags": 514,
+            "gprs": [
+              5994148,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                8191,
+                7
+              ]
+            ],
+            "memory_sha256": "1205e1211b30191ad69db71387101d382e5857d60785980737d2df681f61450c"
+          }
+        }
+      ]
+    },
+    {
+      "profile": "ratios",
+      "shape": "Cold",
+      "page_size": 4096,
+      "initial": {
+        "rip": 0,
+        "rflags": 514,
+        "gprs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "regions": [
+          [
+            4096,
+            9007103,
+            7
+          ]
+        ],
+        "memory_sha256": "c00145d87a88e8c6013cc3ae6da0c02585244f8400e4a9f7fb053693c054cc2d"
+      },
+      "passes": [
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 3000000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 9004096,
+            "rflags": 534,
+            "gprs": [
+              3000000,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                9007103,
+                7
+              ]
+            ],
+            "memory_sha256": "c00145d87a88e8c6013cc3ae6da0c02585244f8400e4a9f7fb053693c054cc2d"
+          }
+        },
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 3000000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 9004096,
+            "rflags": 530,
+            "gprs": [
+              6000000,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                9007103,
+                7
+              ]
+            ],
+            "memory_sha256": "c00145d87a88e8c6013cc3ae6da0c02585244f8400e4a9f7fb053693c054cc2d"
+          }
+        }
+      ]
+    },
+    {
+      "profile": "criterion",
+      "shape": "Hot",
+      "page_size": 4096,
+      "initial": {
+        "rip": 0,
+        "rflags": 514,
+        "gprs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "regions": [
+          [
+            4096,
+            8191,
+            7
+          ]
+        ],
+        "memory_sha256": "c123e7f6cce9a663011cc45c89dc975a4cff5b02f4992e84ea740b08618c3dc3"
+      },
+      "passes": [
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 100000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 4099,
+            "rflags": 518,
+            "gprs": [
+              33334,
+              33333,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                8191,
+                7
+              ]
+            ],
+            "memory_sha256": "c123e7f6cce9a663011cc45c89dc975a4cff5b02f4992e84ea740b08618c3dc3"
+          }
+        },
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 100000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 4099,
+            "rflags": 518,
+            "gprs": [
+              66668,
+              66666,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                8191,
+                7
+              ]
+            ],
+            "memory_sha256": "c123e7f6cce9a663011cc45c89dc975a4cff5b02f4992e84ea740b08618c3dc3"
+          }
+        }
+      ]
+    },
+    {
+      "profile": "criterion",
+      "shape": "Straight",
+      "page_size": 4096,
+      "initial": {
+        "rip": 0,
+        "rflags": 514,
+        "gprs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "regions": [
+          [
+            4096,
+            8191,
+            7
+          ]
+        ],
+        "memory_sha256": "1205e1211b30191ad69db71387101d382e5857d60785980737d2df681f61450c"
+      },
+      "passes": [
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 100000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 5821,
+            "rflags": 518,
+            "gprs": [
+              99903,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                8191,
+                7
+              ]
+            ],
+            "memory_sha256": "1205e1211b30191ad69db71387101d382e5857d60785980737d2df681f61450c"
+          }
+        },
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 100000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 5821,
+            "rflags": 518,
+            "gprs": [
+              199806,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                8191,
+                7
+              ]
+            ],
+            "memory_sha256": "1205e1211b30191ad69db71387101d382e5857d60785980737d2df681f61450c"
+          }
+        }
+      ]
+    },
+    {
+      "profile": "criterion",
+      "shape": "Cold",
+      "page_size": 4096,
+      "initial": {
+        "rip": 0,
+        "rflags": 514,
+        "gprs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "regions": [
+          [
+            4096,
+            3006463,
+            7
+          ]
+        ],
+        "memory_sha256": "5ff2e2c6e98a9863295a7b1d6b96e5510d0db869a318042daf0b444e109dc850"
+      },
+      "passes": [
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 1000000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 3004096,
+            "rflags": 530,
+            "gprs": [
+              1000000,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                3006463,
+                7
+              ]
+            ],
+            "memory_sha256": "5ff2e2c6e98a9863295a7b1d6b96e5510d0db869a318042daf0b444e109dc850"
+          }
+        },
+        {
+          "start": {
+            "begin": 4096,
+            "until": 0,
+            "timeout": 0,
+            "count": 1000000
+          },
+          "outcome": "completed",
+          "after": {
+            "rip": 3004096,
+            "rflags": 530,
+            "gprs": [
+              2000000,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "regions": [
+              [
+                4096,
+                3006463,
+                7
+              ]
+            ],
+            "memory_sha256": "5ff2e2c6e98a9863295a7b1d6b96e5510d0db869a318042daf0b444e109dc850"
+          }
+        }
+      ]
+    }
+  ]
+}

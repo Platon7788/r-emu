@@ -2558,6 +2558,27 @@ different core or a mismatch does not count as a peer observation. The
 portable scripted controls in `test_shapes.py` do not count as one either.
 
 
+**Observed Windows x64 result (functional, not timed).** On engine
+`d807497c16923bfe66740cba96fe6467a6bca50b`, Unicorn 2.1.4 matched both
+consecutive starts for all six fixed arithmetic workloads (12/12). The check
+covers RIP, all 16 GPRs, RFLAGS, the mapped region and its permissions, and
+every mapped byte including padding. It does not cover SIMD, data hooks or
+compiler-generated workloads and does not authorize a speed ratio.
+
+The [Remu64 replay](evidence/unicorn-2.1.4-win64/shapes.jsonl) and
+[actual Unicorn observation](evidence/unicorn-2.1.4-win64/peer.json) can
+be compared offline, without installing or executing Unicorn:
+
+```powershell
+$e = 'docs/evidence/unicorn-2.1.4-win64'
+$core = '010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1'
+python -B remu64/tests/peer_receipt/peer_shapes.py "$e/shapes.jsonl" "$e/peer.json" --core-sha256 $core
+```
+
+SHA-256 of the Windows x64 wheel: `d7107500c64ce5c168fbff6bef9485b5db1350050036f4cea568650cf8bdbdf5`.
+Expected `peer_receipt_sha256`: `9695ad5d5986fc6f71190aa9f3b41888d0e255f66f6ed5671c3c7e979fee3434`.
+The original output uses CRLF. Do not rewrite either input before checking it.
+
 **Memory and data hooks, without timing.** Run
 `cargo +stable run --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --example memory_hooks`.
 The public client transforms 32 unaligned dwords in a bounded 256-instruction

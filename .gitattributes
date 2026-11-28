@@ -14,3 +14,6 @@
 
 # The class witness binaries (task CLASS-EVAL) are compiler output, never text.
 rdex/tests/class_witness/bin/*.bin binary
+
+# Acquisition stdout is pinned byte for byte, including its original CRLF.
+docs/evidence/unicorn-2.1.4-win64/peer.json binary
