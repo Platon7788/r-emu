@@ -52,3 +52,120 @@ fn wrong_machine_and_missing_exports_are_not_successful_calls() -> Result<()> {
     }
     Ok(())
 }
+
+// Unlike the Win64-only probe above, both ABIs must execute this ordinary C algorithm.
+// Never load the fixture DLL in the host: PeProcess reads it as data.
+#[test]
+fn crc32c_returns_each_prefix_in_both_msvc_abis_and_optimizations() -> Result<()> {
+    use cxx_fixture::Target;
+    use rdex::{
+        Abi, ArgumentType, Budget, FunctionExecutor, PeExportTarget, ReturnKind, Win32Argument,
+        read_pe_exports,
+    };
+
+    fn fold(mut crc: u32, bytes: &[u8]) -> u32 {
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0x82f6_3b78
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc
+    }
+
+    for (debug, machine) in [(Target::MSVC_X86, 0x14c), (Target::MSVC_X64, 0x8664)] {
+        for target in [debug, debug.optimized()] {
+            let built = match cxx_fixture::build("crc32c.c", target) {
+                Ok(built) => built,
+                Err(skip) => {
+                    skip.require("RDEX_REQUIRE_CXX_FIXTURES");
+                    continue;
+                }
+            };
+            let pe = PeProcess::open(&built.dll)?;
+            assert_eq!(pe.image().machine(), machine, "{target:?}");
+            let exports = read_pe_exports(pe.image())?;
+            let address = |name| -> Result<u64> {
+                let entry = exports
+                    .iter()
+                    .find(|x| x.names().any(|n| n == name))
+                    .ok_or_else(|| anyhow::anyhow!("missing CRC fixture export {name}"))?;
+                let PeExportTarget::Address { rva } = entry.target else {
+                    anyhow::bail!("non-local {name}")
+                };
+                Ok(pe
+                    .base()
+                    .checked_add(u64::from(rva))
+                    .expect("fixture export fits VA"))
+            };
+            let byte = address("crc_byte")?;
+            let word = address("crc_word")?;
+            let mut exec = FunctionExecutor::new(&pe)?;
+            exec.enable_tracing(false);
+            exec.set_budget(Budget {
+                instructions: Some(1_000_000),
+                ..Default::default()
+            })?;
+            let pattern: Vec<u8> = (0..31).map(|i| (101 * i + 37) as u8).collect();
+            let mut calls = 0u32;
+            for input in [
+                b"123456789".as_slice(),
+                pattern.as_slice(),
+                &[0xff],
+                &[0, 0xff, 0x80, 1],
+            ] {
+                for stride in [1, 4] {
+                    let mut crc = u32::MAX;
+                    let mut bytes = input;
+                    while !bytes.is_empty() {
+                        let (size, entry, arg) = if stride == 4 && bytes.len() >= 4 {
+                            (4, word, u32::from_le_bytes(bytes[..4].try_into()?))
+                        } else {
+                            (1, byte, u32::from(bytes[0]))
+                        };
+                        let expected = fold(crc, &bytes[..size]);
+                        let args = [crc, arg];
+                        crc = if machine == 0x14c {
+                            let out = exec.execute_win32_function(
+                                entry,
+                                Abi::Cdecl32,
+                                args.map(Win32Argument::Integer).to_vec(),
+                                ReturnKind::InRegister,
+                            )?;
+                            assert_eq!(out.esp_after, out.entry_esp + 4, "{target:?}");
+                            out.eax
+                        } else {
+                            exec.execute_function(
+                                entry,
+                                args.map(|v| ArgumentType::Integer(u64::from(v))).to_vec(),
+                            )?;
+                            exec.get_return_value() as u32 // The declared C return type is unsigned.
+                        };
+                        assert_eq!(
+                            crc,
+                            expected,
+                            "{target:?}, stride {stride}, remaining {}",
+                            bytes.len()
+                        );
+                        assert_eq!(
+                            exec.vm_context.engine.cpu.rip,
+                            exec.vm_context.layout.return_sentinel()
+                        );
+                        calls += 1;
+                        bytes = &bytes[size..];
+                    }
+                    if input == b"123456789" {
+                        assert_eq!(!crc, 0xe306_9283);
+                    }
+                }
+            }
+            assert_eq!(calls, 60);
+            eprintln!("{target:?}: {calls} checked CRC calls");
+        }
+    }
+    Ok(())
+}
