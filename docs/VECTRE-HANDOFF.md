@@ -2288,7 +2288,7 @@ flags poisoned, recorded as `Modelled`. Treat `may_clobber` as unverified after 
 `on_cpuid`, `on_rdtsc`, `on_xgetbv`, `on_descriptor_table_read`,
 `on_system_register_read`, `on_invalid`.
 
-What the engine *is*: an interpreter verified against the host CPU — CODE64
+The historical ISA coverage census records CODE64
 2283 encodings covered / 0 uncovered / 135 argued exemptions; CODE32 584
 covered / 1551 twin-covered / 132 exempt / **0 residue**. AVX/AVX2/FMA/BMI/
 SHA/AES/PCLMUL/x87/SSE4.2 implemented; **AVX-512 is refused by feature**
@@ -2296,6 +2296,20 @@ SHA/AES/PCLMUL/x87/SSE4.2 implemented; **AVX-512 is refused by feature**
 handler). Privileged instructions fault as on silicon at CPL 3: `CLI`/`STI`
 (since today), `IN`/`OUT` (unless a hook answers), `HLT`/`LGDT`/… are
 `UnsupportedInstruction`. `POPF` at CPL 3 keeps IF/IOPL and clears RF, as the SDM says.
+
+**Mode32 release status at `8f36d6ef` (2026-11-28): do not promote this candidate.**
+On a clean x64 Windows build, 8 of 12 string groups passed: all eight ran in
+long mode, including the address-size overrides. In each true Mode32 group
+(single, REP, REPE, REPNE), the hardware test rejected a register state it
+could not represent. That input was not compared with hardware; this is
+neither a confirmed engine mismatch nor a reason to disable Mode32 in VectRE.
+
+An optimized i686 client built offline from the packaged core matched an
+independent scalar model on 11,520 inputs across 36 forms. It detected both
+deliberately wrong expectations (count and memory). This verifies the package
+on a 32-bit host process; it does not replace the hardware comparison.
+Remu64 must resolve the native refusal, verify all four groups, and pass the
+unchanged strict gate before this candidate can be recommended for integration.
 
 Errors worth matching on: `EmulatorError::{UnmappedMemory{address,size,kind},
 PermissionDenied{address,size,kind}, FaultsInUserMode(String), UnsupportedInstruction(String),
