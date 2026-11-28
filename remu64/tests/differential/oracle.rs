@@ -1040,9 +1040,20 @@ impl Mode32Oracle {
     /// Run the compiled excursion against `state` over `stack` and report what
     /// the hardware produced.
     pub fn run(&mut self, state: &X86State, stack: &[u8]) -> (X86State, Vec<u8>) {
+        self.run_with_draw(state, stack, None)
+    }
+
+    /// Include the originating draw in admission failures. Direct callers
+    /// without a generated case keep the same checks and messages.
+    pub fn run_with_draw(
+        &mut self,
+        state: &X86State,
+        stack: &[u8],
+        draw: Option<(&str, usize)>,
+    ) -> (X86State, Vec<u8>) {
         assert!(self.compiled, "run() before compile()");
         assert_eq!(stack.len(), STACK_HI - STACK_LO);
-        assert_mode32_expressible(state);
+        assert_mode32_expressible(state, draw);
 
         unsafe {
             let in_ptr = self.data.offset(OFF_IN as isize) as *mut u64;
@@ -1128,12 +1139,18 @@ impl Mode32Oracle {
 /// in. Refusing such a state is the point: truncating it quietly would hand the
 /// hardware a *different* input than the one the case gave remu64, and the two
 /// would then agree about something nobody asked.
-fn assert_mode32_expressible(state: &X86State) {
+fn assert_mode32_expressible(state: &X86State, draw: Option<(&str, usize)>) {
+    // Only build the prefix on rejection, never on a successful draw.
+    let prefix = || match draw {
+        Some((name, iter)) => format!("{name} at iteration {iter}: "),
+        None => String::new(),
+    };
     for (i, &gpr) in state.gpr.iter().enumerate().take(8) {
         assert!(
             gpr <= u32::MAX as u64,
-            "{} is {:#x}: a 32-bit excursion carries 32 bits of it, so a state \
+            "{}{} is {:#x}: a 32-bit excursion carries 32 bits of it, so a state \
              holding more is one the two engines would not share",
+            prefix(),
             super::state::GPR_NAMES[i],
             state.gpr[i]
         );
@@ -1142,17 +1159,21 @@ fn assert_mode32_expressible(state: &X86State) {
         assert_eq!(
             state.gpr[i],
             0,
-            "{} does not exist in 32-bit mode and must be zero here",
+            "{}{} does not exist in 32-bit mode and must be zero here",
+            prefix(),
             super::state::GPR_NAMES[i]
         );
         assert_eq!(
-            state.xmm[i], 0,
-            "xmm{i} does not exist in 32-bit mode and must be zero here"
+            state.xmm[i],
+            0,
+            "{}xmm{i} does not exist in 32-bit mode and must be zero here",
+            prefix()
         );
     }
     assert!(
         state.ymm_hi.iter().all(|&hi| hi == 0),
-        "the Mode32 oracle transfers no YMM upper half"
+        "{}the Mode32 oracle transfers no YMM upper half",
+        prefix()
     );
 }
 
@@ -1518,4 +1539,41 @@ fn has_no_architectural_answer(code: Code) -> bool {
             | Code::Smsw_r32m16
             | Code::Smsw_r64m16
     )
+}
+
+#[cfg(test)]
+mod admission_context {
+    use super::{X86State, assert_mode32_expressible};
+
+    #[test]
+    fn valid_boundary_input_is_not_modified() {
+        let mut state = X86State::zeroed();
+        state.gpr[7] = u64::from(u32::MAX);
+        state.xmm[7] = u128::MAX;
+        let before = state;
+        assert_mode32_expressible(&state, Some(("valid", 3)));
+        assert!(state == before);
+    }
+
+    #[test]
+    fn every_refusal_keeps_the_draw_and_the_reason() {
+        for (index, reason) in ["rax", "r8", "xmm8", "YMM upper half"].iter().enumerate() {
+            let mut state = X86State::zeroed();
+            match index {
+                0 => state.gpr[0] = 1 << 32,
+                1 => state.gpr[8] = 1,
+                2 => state.xmm[8] = 1,
+                _ => state.ymm_hi[0] = 1,
+            }
+            let before = state;
+            let panic = std::panic::catch_unwind(|| {
+                assert_mode32_expressible(&state, Some(("fixture", index)));
+            })
+            .expect_err("unrepresentable state must still be refused");
+            let message = panic.downcast_ref::<String>().expect("formatted assertion");
+            assert!(message.contains(&format!("fixture at iteration {index}: ")));
+            assert!(message.contains(reason));
+            assert!(state == before);
+        }
+    }
 }

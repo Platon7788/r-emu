@@ -3972,7 +3972,7 @@ impl Harness {
                 .mode32
                 .as_mut()
                 .expect("the Mode32 oracle was built above")
-                .run(&input, &stack);
+                .run_with_draw(&input, &stack, Some((&case.name, iter)));
             let host_fault = self
                 .mode32
                 .as_ref()
