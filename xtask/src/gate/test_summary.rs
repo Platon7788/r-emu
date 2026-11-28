@@ -13,14 +13,25 @@ pub(crate) struct CargoTestSummary {
     passed: usize,
     failed: usize,
     ignored: usize,
+    failed_targets: usize,
 }
 
 impl CargoTestSummary {
     pub(crate) fn render(self) -> String {
-        format!(
-            "test-summary: {} binaries, {} passed, {} failed, {} ignored",
+        let unit = if self.binaries == 1 {
+            "binary"
+        } else {
+            "binaries"
+        };
+        let totals = format!(
+            "test-summary: {} {unit}, {} passed, {} failed, {} ignored",
             self.binaries, self.passed, self.failed, self.ignored
-        )
+        );
+        match self.failed_targets {
+            0 => totals,
+            1 => format!("{totals}; 1 failed target reported by Cargo"),
+            n => format!("{totals}; {n} failed targets reported by Cargo"),
+        }
     }
 }
 
@@ -40,7 +51,19 @@ fn count_before_word(fragment: &str, word: &str) -> Option<usize> {
 
 pub(crate) fn parse_cargo_test_summary(text: &str) -> CargoTestSummary {
     let mut summary = CargoTestSummary::default();
+    // libtest only prints totals on normal completion. Cargo also gives a
+    // rerun selector for each failed target (including doctests). These
+    // counts overlap: do not add them, or infer unreported test cases.
+    let mut failed_targets = std::collections::BTreeSet::new();
     for line in text.lines() {
+        if let Some(selector) = line
+            .strip_prefix("error: test failed, to rerun pass `")
+            .or_else(|| line.strip_prefix("error: doctest failed, to rerun pass `"))
+            .and_then(|s| s.strip_suffix('`'))
+            .filter(|s| !s.trim().is_empty() && !s.contains('`'))
+        {
+            failed_targets.insert(selector);
+        }
         let line = line.trim();
         let Some(rest) = line.strip_prefix("test result:") else {
             continue;
@@ -50,6 +73,7 @@ pub(crate) fn parse_cargo_test_summary(text: &str) -> CargoTestSummary {
         summary.failed += count_before_word(rest, "failed").unwrap_or(0);
         summary.ignored += count_before_word(rest, "ignored").unwrap_or(0);
     }
+    summary.failed_targets = failed_targets.len();
     summary
 }
 
@@ -91,6 +115,28 @@ mod tests {
             GATE.iter().filter(|step| step.name == "test").count(),
             1,
             "exactly one test step, or the summary would double-count"
+        );
+    }
+
+    #[test]
+    fn counts_distinct_cargo_failed_targets_independently_of_test_results() {
+        let log = concat!(
+            "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured\n",
+            "error: test failed, to rerun pass `-p a --test suite`\n",
+            "error: test failed, to rerun pass `-p a --test suite`\n",
+            "error: test failed, to rerun pass `-p b --test suite`\r\n",
+            "error: doctest failed, to rerun pass `-p a --doc`\n",
+            "  error: test failed, to rerun pass `-p ignored --lib`\n",
+            "error: test failed, to rerun pass ``\n",
+            "error: test failed, to rerun pass `-p truncated --lib\n",
+        );
+        assert_eq!(
+            parse_cargo_test_summary(log).render(),
+            "test-summary: 1 binary, 2 passed, 1 failed, 0 ignored; 3 failed targets reported by Cargo"
+        );
+        assert_eq!(
+            parse_cargo_test_summary("error: test failed, to rerun pass `--lib`").render(),
+            "test-summary: 0 binaries, 0 passed, 0 failed, 0 ignored; 1 failed target reported by Cargo"
         );
     }
 }
