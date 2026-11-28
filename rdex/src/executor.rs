@@ -795,9 +795,10 @@ impl<'a> FunctionExecutor<'a> {
 
     /// RAX as the last call left it — the Win64 return value.
     ///
-    /// Right for a 64-bit callee returning up to 64 bits, and for one
-    /// returning through a hidden pointer, which is required to hand the same
-    /// address back in RAX. **Wrong for a floating-point return**, which
+    /// For an integer, interpret only the bits defined by the Win64 callee's
+    /// declared return type: for example, use `as u32` for a C `uint32_t`.
+    /// The unused high bits need not be zero. A hidden-pointer return hands
+    /// the whole address back in RAX. **Wrong for a floating-point return**, which
     /// arrives in XMM0, and wrong for every 32-bit call — use
     /// [`Win32CallOutcome`] there, which captures all three candidate
     /// registers because the executor cannot know which one the callee

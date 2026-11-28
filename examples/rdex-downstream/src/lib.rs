@@ -9,7 +9,13 @@ mod pe_fixture;
 #[doc(hidden)]
 pub fn example_image(x86: bool) -> (rdex::PeProcess, u64, u64) {
     use pe_fixture::{Fixture, Section, TEXT_RVA};
-    let mut text = vec![0xb8, 42, 0, 0, 0, 0xc3]; // MOV EAX,42; RET
+    // uint32_t returns define only EAX. A caller must not depend on zero
+    // extension: on Win64 both a cleared and a nonzero high half are legal.
+    let mut text = if x86 {
+        vec![0xb8, 42, 0, 0, 0, 0xc3] // mov eax,42; ret
+    } else {
+        vec![0x48, 0xb8, 42, 0, 0, 0, 1, 0, 0, 0, 0xc3] // mov rax,0x1_0000_002a; ret
+    };
     text.resize(32, 0x90);
     if x86 {
         text.extend([0x8b, 0x44, 0x24, 4]); // first stack argument

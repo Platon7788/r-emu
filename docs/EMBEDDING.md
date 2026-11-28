@@ -112,26 +112,30 @@ architectural floating-point trap.
 
 Supply a `PeProcess` or `MinidumpLoader` as the process, and the **guest virtual
 addresses** of functions whose prototypes you know. This example's first
-function returns an unsigned integer; its second returns a three-byte structure
+function returns a C `uint32_t`; its second returns a three-byte structure
 via a hidden pointer. The Win32 fixture uses cdecl. These leaf functions need no
 imports, simulated Windows services, or synthesized pages.
+
+Read the width in the prototype: on Win64 the unused high bits of a narrow
+return register are unspecified ([Microsoft x64 ABI, return values](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170#return-values)).
+Keep the entire RAX for a `uint64_t` or a Win64 pointer, not for a `uint32_t`.
 
 ```rust
 use rdex::{Abi, FunctionExecutor, ProcessArchitecture, ProcessTrait, ReturnKind};
 
 fn read_pair(
     process: &dyn ProcessTrait, scalar_va: u64, struct_va: u64,
-) -> Result<(u64, [u8; 3]), Box<dyn std::error::Error>> {
+) -> Result<(u32, [u8; 3]), Box<dyn std::error::Error>> {
     let mut exec = FunctionExecutor::new(process)?;
     exec.enable_tracing(false);
     let arch = process.get_architecture();
     let scalar = match arch {
-        ProcessArchitecture::X86 => u64::from(exec.execute_win32_function(
+        ProcessArchitecture::X86 => exec.execute_win32_function(
             scalar_va, Abi::Cdecl32, vec![], ReturnKind::InRegister,
-        )?.eax),
+        )?.eax,
         ProcessArchitecture::X64 => {
             exec.execute_function(scalar_va, vec![])?;
-            exec.get_return_value()
+            exec.get_return_value() as u32
         }
         ProcessArchitecture::Arm64 => return Err("unsupported guest".into()),
     };
@@ -176,21 +180,32 @@ round-to-nearest and returns 2. The host floating-point state is not changed.
 
 ```rust
 # fn check(x86: bool) -> Result<(), Box<dyn std::error::Error>> {
-use rdex::FunctionExecutor;
+use rdex::{Abi, FunctionExecutor, ProcessArchitecture, ReturnKind};
 # let (image, entry) = rdex_downstream_smoke::rounding_example_image(x86);
+// This guest returns a C int. Use the call result appropriate to its ABI.
+let convert = |exec: &mut FunctionExecutor<'_>| -> Result<i32, Box<dyn std::error::Error>> {
+    Ok(match exec.vm_context.architecture() {
+        ProcessArchitecture::X86 => exec.execute_win32_function(
+            entry, Abi::Cdecl32, vec![], ReturnKind::InRegister,
+        )?.eax as i32,
+        ProcessArchitecture::X64 => {
+            exec.execute_function(entry, vec![])?;
+            exec.get_return_value() as i32
+        }
+        ProcessArchitecture::Arm64 => return Err("unsupported guest".into()),
+    })
+};
 let mut worker = FunctionExecutor::new(&image)?;
 # worker.enable_tracing(false);
 // Model a previous job that selected round-toward-zero (MXCSR bits 13:14).
 worker.vm_context.engine.cpu.mxcsr |= 3 << 13;
 worker.reset_for_reuse()?;
-worker.execute_function(entry, vec![])?;
-assert_eq!(worker.get_return_value(), 1);
+assert_eq!(convert(&mut worker)?, 1);
 
 let mut fresh = FunctionExecutor::new(&image)?;
 # fresh.enable_tracing(false);
 fresh.set_require_masked_simd(true);
-fresh.execute_function(entry, vec![])?;
-assert_eq!(fresh.get_return_value(), 2);
+assert_eq!(convert(&mut fresh)?, 2);
 # Ok(())
 # }
 # check(true)?;
