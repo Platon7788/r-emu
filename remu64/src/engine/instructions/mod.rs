@@ -597,7 +597,7 @@ pub(crate) fn sse_unary<T: SseFloat>(src: T, op: impl FnOnce(T) -> T) -> T {
 /// Non-NaN magnitudes increase with their unsigned encodings. Negating
 /// the magnitude for negative values reverses that order and maps both
 /// signed zeros to the same key without running a host FP comparison.
-fn sse_order<T: SseFloat>(a: T, b: T) -> Option<Ordering> {
+pub(super) fn sse_order<T: SseFloat>(a: T, b: T) -> Option<Ordering> {
     let sign = 1u64 << (T::LANE_BITS - 1);
     let infinity = sign - (1 << T::MANT_BITS);
     let key = |x: T| {
@@ -737,7 +737,7 @@ pub(crate) fn sse_rsqrt(x: f32) -> f32 {
 /// `imm8[4]` selects signalling versus quiet and nothing else. The SDM's table
 /// pairs every predicate with a twin sixteen values up — `EQ_OQ`/`EQ_OS`,
 /// `NEQ_UQ`/`NEQ_US`, `UNORD_Q`/`UNORD_S` — differing only in which class of
-/// NaN raises the invalid-operation exception, which remu64 does not model, so
+/// NaN raises the invalid-operation exception (handled by `compare_flags`), so
 /// the caller masks `imm8` to five bits and this masks it to four.
 ///
 /// **This replaced three tables, and one of them was wrong.** The AVX rows were
@@ -749,27 +749,28 @@ pub(crate) fn sse_rsqrt(x: f32) -> f32 {
 /// roster enumerated `imm8[2:0]`, so the sixteen values above 15 were never
 /// assembled. They are now, all of them, against the hardware.
 ///
-/// "Unordered" is `partial_cmp` returning nothing, which is what IEEE-754 means
-/// by it and what two `is_nan` calls were spelling out longhand.
-pub(crate) fn compare_predicate<T: PartialOrd>(a: T, b: T, imm: u8) -> bool {
-    let unordered = a.partial_cmp(&b).is_none();
-    match imm & 0x0F {
-        0x0 => a == b,                  // EQ_OQ    — false when unordered
-        0x1 => a < b,                   // LT_OS
-        0x2 => a <= b,                  // LE_OS
-        0x3 => unordered,               // UNORD_Q
-        0x4 => !(a == b),               // NEQ_UQ   — true when unordered
-        0x5 => !(a < b),                // NLT_US
-        0x6 => !(a <= b),               // NLE_US
-        0x7 => !unordered,              // ORD_Q
-        0x8 => a == b || unordered,     // EQ_UQ    — true when unordered
-        0x9 => !(a >= b),               // NGE_US
-        0xA => !(a > b),                // NGT_US
-        0xB => false,                   // FALSE_OQ
-        0xC => !(a == b) && !unordered, // NEQ_OQ   — false when unordered
-        0xD => a >= b,                  // GE_OS
-        0xE => a > b,                   // GT_OS
-        _ => true,                      // TRUE_UQ
+/// Order the guest lanes after guest DAZ has been applied. A host floating
+/// comparison here could silently equate a nonzero subnormal with zero.
+pub(crate) fn compare_predicate<T: SseFloat>(a: T, b: T, imm: u8) -> bool {
+    use Ordering::{Equal, Greater, Less};
+    let order = sse_order(a, b);
+    match imm & 0x0f {
+        0x0 => order == Some(Equal),                   // EQ_OQ
+        0x1 => order == Some(Less),                    // LT_OS
+        0x2 => matches!(order, Some(Less | Equal)),    // LE_OS
+        0x3 => order.is_none(),                        // UNORD_Q
+        0x4 => order != Some(Equal),                   // NEQ_UQ
+        0x5 => order != Some(Less),                    // NLT_US
+        0x6 => matches!(order, None | Some(Greater)),  // NLE_US
+        0x7 => order.is_some(),                        // ORD_Q
+        0x8 => matches!(order, None | Some(Equal)),    // EQ_UQ
+        0x9 => matches!(order, None | Some(Less)),     // NGE_US
+        0xa => order != Some(Greater),                 // NGT_US
+        0xb => false,                                  // FALSE_OQ
+        0xc => matches!(order, Some(Less | Greater)),  // NEQ_OQ
+        0xd => matches!(order, Some(Equal | Greater)), // GE_OS
+        0xe => order == Some(Greater),                 // GT_OS
+        _ => true,                                     // TRUE_UQ
     }
 }
 

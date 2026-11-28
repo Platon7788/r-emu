@@ -556,3 +556,48 @@ fn min_max_order_subnormals_using_guest_daz_only() {
         }
     }
 }
+
+/// The same subnormal controls both a mask and a subsequent branch. Guest
+/// DAZ may change both answers; the embedding thread's DAZ must change neither.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn compare_masks_and_conditions_follow_guest_daz_only() {
+    let mut e = Engine::new(EngineMode::Mode64);
+    const START: u64 = 0x1000;
+    let code = [
+        0xf3, 0x0f, 0xc2, 0xd1, 1, // cmpltss xmm2, xmm1
+        0x0f, 0x2f, 0xc1, // comiss xmm0, xmm1
+        0x0f, 0x92, 0xc0, // setb al
+        0x0f, 0x94, 0xc1, // sete cl
+    ];
+    e.memory.map(START, 0x1000, Permission::ALL).unwrap();
+    e.memory.write(START, &code).unwrap();
+    let supported = mxcsr_mask::host_mxcsr_mask();
+    for host in [0x40, 0, 0x8000, 0x8040] {
+        if host & !supported != 0 {
+            continue;
+        }
+        for (guest, mask, below, equal, status) in
+            [(0x1f80, u32::MAX, 1, 0, 2), (0x1fc0, 0, 0, 1, 0)]
+        {
+            e.xmm_write(Register::XMM0, 0);
+            e.xmm_write(Register::XMM1, 1); // smallest positive subnormal
+            e.xmm_write(Register::XMM2, 0);
+            e.cpu.mxcsr = guest;
+            let (ran, after) =
+                with_host_controls(host, || e.emu_start(START, START + code.len() as u64, 0, 4));
+            ran.unwrap();
+            assert_eq!(
+                (
+                    e.xmm_read(Register::XMM2),
+                    e.reg_read(Register::RAX) & 255,
+                    e.reg_read(Register::RCX) & 255,
+                    e.cpu.mxcsr
+                ),
+                (u128::from(mask), below, equal, guest | status),
+                "host={host:x} guest={guest:x}"
+            );
+            assert_eq!(after, host | 0x1f80, "host MXCSR changed");
+        }
+    }
+}

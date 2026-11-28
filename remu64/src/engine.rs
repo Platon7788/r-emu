@@ -24,16 +24,6 @@
 //! [crate root](crate), together with which of them fail loudly and which one
 //! does not.
 
-// `!(a < b)` is not `a >= b` when one operand is a NaN, and the SSE/AVX compare
-// predicates in `instructions/mod.rs` (`NLT_US`, `NLE_US`, `NGE_US`, `NGT_US`)
-// are defined by the SDM as exactly that negation — the four places this lint
-// fires. Taking its advice would change the answer for unordered operands.
-//
-// `expect` rather than `allow`: the day those four stop being written this way,
-// the attribute is stale and the compiler says so rather than the line staying
-// here suppressing a lint nothing raises.
-#![expect(clippy::neg_cmp_op_on_partial_ord)]
-
 mod aggregate_budget;
 mod call_budget;
 mod decode_cache;
@@ -3640,15 +3630,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Generic over the precision, like [`compare_floats`](Self::compare_floats)
     /// and for the same reason: `COMISD`/`UCOMISD` write this identical table
     /// over 64-bit operands, and a second copy is a second place for the
-    /// clearing of OF, SF and AF to be forgotten. "Unordered" is `partial_cmp`
-    /// returning nothing, which is exactly what IEEE-754 means by it and what
-    /// two `is_nan` calls were spelling out longhand.
-    fn set_comparison_flags<T: SseFloat + PartialOrd>(
-        &mut self,
-        a: T,
-        b: T,
-        quiet_nan_signals: bool,
-    ) {
+    /// clearing of OF, SF and AF to be forgotten. Compare the guest lane bits
+    /// so the embedding thread's DAZ cannot change a branch condition.
+    fn set_comparison_flags<T: SseFloat>(&mut self, a: T, b: T, quiet_nan_signals: bool) {
         // DAZ changes both the branch condition and denormal exception reporting.
         let mxcsr = self.engine.cpu.mxcsr;
         let (a, b) = (a.with_daz(mxcsr), b.with_daz(mxcsr));
@@ -3658,7 +3642,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             .rflags
             .remove(Flags::ZF | Flags::CF | Flags::PF | Flags::OF | Flags::SF | Flags::AF);
 
-        match a.partial_cmp(&b) {
+        match instructions::sse_order(a, b) {
             None => self
                 .engine
                 .cpu
