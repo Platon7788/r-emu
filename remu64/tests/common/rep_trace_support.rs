@@ -119,7 +119,8 @@ pub(crate) fn disk_round_trip(name: &str, trace: Trace) -> (Trace, Vec<u8>) {
     // the file system does not preserve.
     let path = std::env::temp_dir().join(format!("remu64-{name}-{}.rtrace", std::process::id()));
     {
-        let mut writer = BufWriter::new(std::fs::File::create(&path).expect("creates the trace file"));
+        let mut writer =
+            BufWriter::new(std::fs::File::create(&path).expect("creates the trace file"));
         trace.write_to(&mut writer).expect("writes the trace");
         writer.flush().expect("flushes the trace file");
     }
@@ -326,7 +327,10 @@ fn run_rep_trace<M: MemoryTrait>(mut e: Engine<M>, backing: &str) -> Vec<u8> {
     let mut seen = 0;
     let result = trace.visit_states(|i, state| {
         assert_eq!(i, seen);
-        assert_eq!(compare_states("restart boundary", state, expected[i]), CPU_STATE_FIELDS);
+        assert_eq!(
+            compare_states("restart boundary", state, expected[i]),
+            CPU_STATE_FIELDS
+        );
         seen += 1;
         std::ops::ControlFlow::<()>::Continue(())
     });
