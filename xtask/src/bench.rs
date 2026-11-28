@@ -386,6 +386,20 @@ fn parse_perf_record(text: &str) -> Result<PerfRecord, String> {
     Ok(record)
 }
 
+/// The per-pass work counts for stream v1. These are acceptance criteria,
+/// independent of the emitter: changing a loop's length must not silently
+/// change what an existing benchmark record is understood to measure.
+fn v1_work_units(workload: &str) -> Option<u64> {
+    Some(match workload {
+        "hot_loop" | "straight_line" | "cold_line" => 3_000_000,
+        "decode" => 12_000_000,
+        "fetch" => 30_000_000,
+        "inst_bytes_buf" => 100_000_000,
+        "exec_check" => 50_000_000,
+        _ => return None,
+    })
+}
+
 /// Read the bench's machine-readable stdout.
 fn parse_bench_stream(text: &str, expected_passes: usize) -> Result<Vec<Measured>, String> {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -416,11 +430,25 @@ fn parse_bench_stream(text: &str, expected_passes: usize) -> Result<Vec<Measured
         };
         match key.trim() {
             "workload" => {
-                let mut name = None;
+                let mut fields = value.split_whitespace();
+                let name = fields
+                    .next()
+                    .ok_or_else(|| format!("missing workload name in `{line}`"))?;
+                let expected = v1_work_units(name)
+                    .ok_or_else(|| format!("no v1 work count for workload `{name}`"))?;
+                let mut units = None;
                 let mut samples = None;
-                for field in value.split_whitespace() {
+                for field in fields {
                     match field.split_once('=') {
-                        None => name = Some(field.to_string()),
+                        Some(("insns", raw)) => {
+                            if units.is_some() {
+                                return Err(format!("duplicate insns for `{name}`"));
+                            }
+                            units = Some(
+                                raw.parse::<u64>()
+                                    .map_err(|_| format!("invalid insns=`{raw}` for `{name}`"))?,
+                            );
+                        }
                         Some(("samples", _)) if samples.is_some() => {
                             return Err(format!("duplicate samples in `{line}`"));
                         }
@@ -439,10 +467,16 @@ fn parse_bench_stream(text: &str, expected_passes: usize) -> Result<Vec<Measured
                             }
                             samples = Some(parsed);
                         }
-                        Some(_) => {}
+                        _ => return Err(format!("unexpected field `{field}` for `{name}`")),
                     }
                 }
-                let (Some(name), Some(samples)) = (name, samples) else {
+                let units = units.ok_or_else(|| format!("missing insns for `{name}`"))?;
+                if units != expected {
+                    return Err(format!(
+                        "`{name}` reports {units} work units per pass; expected {expected}"
+                    ));
+                }
+                let Some(samples) = samples else {
                     return Err(format!("incomplete `workload:` line `{line}`"));
                 };
                 if samples.len() != expected_passes {
@@ -454,7 +488,10 @@ fn parse_bench_stream(text: &str, expected_passes: usize) -> Result<Vec<Measured
                 if measured.iter().any(|m| m.name == name) {
                     return Err(format!("`{name}` appears twice in one run"));
                 }
-                measured.push(Measured { name, samples });
+                measured.push(Measured {
+                    name: name.to_string(),
+                    samples,
+                });
             }
             other => return Err(format!("unknown key `{other}` in the bench stream")),
         }
@@ -1242,7 +1279,7 @@ mod tests {
     #[test]
     fn a_workload_emitted_twice_is_refused() {
         let err = parse_bench_stream(
-            &stream("workload: a insns=1 samples=1,1,1\nworkload: a insns=1 samples=2,2,2\n"),
+            &stream("workload: hot_loop insns=3000000 samples=1,1,1\nworkload: hot_loop insns=3000000 samples=2,2,2\n"),
             3,
         )
         .expect_err("must be refused");
@@ -1257,7 +1294,7 @@ mod tests {
             );
             let row = |count| {
                 format!(
-                    "workload: a insns=1 samples={}\n",
+                    "workload: hot_loop insns=3000000 samples={}\n",
                     vec!["1.25"; count].join(",")
                 )
             };
@@ -1266,7 +1303,7 @@ mod tests {
             assert!(parse_bench_stream(&valid, other_mode).is_err());
             for bad_count in [passes - 1, passes + 1] {
                 // A complete first row must not mask a truncated later workload.
-                let last = row(bad_count).replace("workload: a", "workload: b");
+                let last = row(bad_count).replace("hot_loop", "straight_line");
                 assert!(parse_bench_stream(&format!("{valid}{last}"), passes).is_err());
             }
             for bad in [
@@ -1283,11 +1320,39 @@ mod tests {
     #[test]
     fn measurement_samples_are_finite_positive_costs() {
         for bad in ["NaN", "inf", "-inf", "0", "-0", "-2", "1e999", "1e-999"] {
-            let data = stream(&format!("workload: a insns=1 samples=1,{bad},1\n"));
+            let data = stream(&format!(
+                "workload: hot_loop insns=3000000 samples=1,{bad},1\n"
+            ));
             assert!(parse_bench_stream(&data, 3).is_err(), "{bad}");
         }
-        let duplicate = stream("workload: a samples=1,1 samples=1,1,1\n");
+        let duplicate = stream("workload: hot_loop insns=3000000 samples=1,1 samples=1,1,1\n");
         assert!(parse_bench_stream(&duplicate, 3).is_err());
+    }
+
+    #[test]
+    fn per_pass_work_units_are_required_and_bound_to_the_workload() {
+        let accepts = |fields| {
+            parse_bench_stream(&stream(&format!("workload: decode {fields}\n")), 3).is_ok()
+        };
+        assert!(accepts("samples=1,1,1 insns=12000000"));
+        for fields in [
+            "samples=1,1,1",
+            "insns=0 samples=1,1,1",
+            "insns=3000000 samples=1,1,1", // Valid for hot_loop, not decode.
+            "insns=12000000 insns=12000000 samples=1,1,1",
+            "insns=-1 samples=1,1,1",
+            "insns=1.2e7 samples=1,1,1",
+            "insns=18446744073709551616 samples=1,1,1",
+            "insns=12000000 fetch samples=1,1,1",
+        ] {
+            assert!(!accepts(fields), "accepted `{fields}`");
+        }
+        for (name, _) in perf().absolutes {
+            assert!(
+                v1_work_units(&name).is_some(),
+                "no work-unit contract for {name}"
+            );
+        }
     }
 
     #[test]
