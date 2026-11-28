@@ -6,6 +6,23 @@ This is the contract of the emulator checkout, not validation of an external
 application. The [detailed handoff](VECTRE-HANDOFF.md) records individual APIs
 and migrations; [CLAIMS.md](CLAIMS.md) gives the limits of the ISA and oracle evidence.
 
+## Distinguish a scheduling slice from a cumulative limit
+
+Run the [standalone core client](../examples/remu64-downstream/examples/cumulative_budget.rs)
+from this checkout:
+
+```console
+cargo run --locked --offline --manifest-path examples/remu64-downstream/Cargo.toml --example cumulative_budget
+```
+
+A one-instruction slice returns `Ok(RunStop::InstructionLimit)`. Starting
+again on the same engine does **not** replenish its cumulative allowance:
+the client gets `BudgetExhausted { limit: 2, spent: 2, .. }` with EAX still
+41. It extends the absolute ceiling to three with `set_budget` and resumes
+from the saved RIP. In both guest modes the final stop is `Until`, EAX is
+42, and exactly three instructions have retired. Use a fresh epoch setter
+only when you actually intend to discard the previous counter.
+
 ## Build and deploy
 
 Pin the **full Git revision** of this checkout. Keep its workspace layout,
