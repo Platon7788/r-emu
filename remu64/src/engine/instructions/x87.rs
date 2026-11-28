@@ -426,13 +426,28 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// FLD1 / FLDZ / FLDPI / FLDL2E / FLDL2T / FLDLG2 / FLDLN2: push a constant.
     ///
-    /// The five irrational ones are 80-bit constants in the hardware's own ROM,
-    /// so they are given here as the bit patterns the register holds rather than
-    /// as `f64`s widened — which is what an `f64` stack could not do, and what
-    /// makes `FLDPI; FSTP m80fp` give back the eleven low significand bits the
-    /// architecture says it should.
-    pub(crate) fn execute_fld_const(&mut self, value: F80) -> Result<()> {
-        self.engine.cpu.fpu.push(value);
+    /// Intel SDM Vol. 2: round the internal constant to extended precision
+    /// using RC, independently of PC. The public F80 constants are the
+    /// nearest values. Of the five inexact values, only log2(10) has its
+    /// nearest value at the lower endpoint. Zero and one are exact.
+    pub(crate) fn execute_fld_const(&mut self, nearest: F80) -> Result<()> {
+        use super::RoundingMode::{Down, Up, Zero};
+
+        let fpu = &mut self.engine.cpu.fpu;
+        let rc = super::RoundingMode::from_x87_control_word(fpu.control_word);
+        let significand = match (rc, nearest) {
+            (Down | Zero, F80::PI | F80::LOG2_E | F80::LOG10_2 | F80::LN_2) => {
+                nearest.significand - 1
+            }
+            (Up, F80::LOG2_10) => nearest.significand + 1,
+            _ => nearest.significand,
+        };
+        fpu.push(F80 {
+            significand,
+            ..nearest
+        });
+        // A successful constant load clears C1; rounding does not raise PE.
+        fpu.status_word &= !FPU_SW_C1;
         Ok(())
     }
 

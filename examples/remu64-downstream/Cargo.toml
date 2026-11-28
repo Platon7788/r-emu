@@ -64,6 +64,11 @@ path = "../../remu64/tests/f16c_test.rs"
 [[test]]
 name = "fma_memory"
 path = "../../remu64/tests/fma_memory_test.rs"
+
+[[test]]
+name = "x87_rom"
+path = "../../remu64/tests/x87_rom_test.rs"
+
 # Not an emulator ABI. Only used by the fixed Windows x64 paired benchmark driver.
 [[example]]
 name = "paired_shapes"

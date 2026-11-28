@@ -1509,9 +1509,8 @@ fn a_quotient_whose_only_tail_is_the_remainder() {
 /// width and cannot fail; they are the control that says the sequence itself is
 /// sound when one of the other five does fail.
 ///
-/// The SDM says the constants are rounded by the RC field. This engine gives the
-/// round-to-nearest value in every mode, so this test names round-to-nearest
-/// rather than sweeping RC — a documented limit, pinned as one.
+/// This native comparison exercises the nearest values. The standalone
+/// `x87_rom_test` checks the four RC choices, independent of precision control.
 #[test]
 fn constants_match_the_rom() {
     for (name, encode) in [

@@ -176,11 +176,8 @@ impl F80 {
     /// the instruction is the eleven significand bits an `f64` does not have:
     /// `FLDPI; FSTP m80fp` gives them back, and used not to.
     ///
-    /// The SDM says these are rounded per the RC field. This engine gives the
-    /// round-to-nearest values in every mode, which is a documented limit rather
-    /// than an oversight — `constants_match_the_rom` in the differential suite
-    /// pins all five against the host at round-to-nearest, which is the mode
-    /// every real caller is in.
+    /// These named values are the nearest encodings. The guest constant-load
+    /// instructions select the appropriate adjacent value under directed rounding.
     pub const PI: F80 = F80 {
         significand: 0xC90F_DAA2_2168_C235,
         sign_exponent: 0x4000,
