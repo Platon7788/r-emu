@@ -44,28 +44,55 @@ fn round_mode(imm8: u8, mxcsr: u32) -> RoundingMode {
     }
 }
 
-/// Round one single-precision lane to an integral value under `mode`. A NaN is
-/// returned quieted (SDM: a signalling NaN raises the masked invalid-operation
-/// exception and yields its quiet form; a quiet NaN is unchanged); every other
-/// value — including the infinities and denormals — is exact after rounding, so
-/// widening to `f64` to reuse [`RoundingMode::round`] and narrowing back is
-/// lossless.
-fn round_f32(value: f32, mode: RoundingMode) -> f32 {
-    if value.is_nan() {
-        value.quieted()
-    } else {
-        mode.round(value as f64) as f32
+/// Round an IEEE interchange encoding without executing host FP arithmetic.
+/// The guest status is accounted for separately by `flagged_round`.
+fn round_lane<T: SseFloat>(value: T, mode: RoundingMode) -> T {
+    let bits = value.to_lane() as u64;
+    let sign_bit = 1u64 << (T::LANE_BITS - 1);
+    let sign = bits & sign_bit;
+    let mag = bits & (sign_bit - 1);
+    let exp = (mag >> T::MANT_BITS) as i32 - T::EXP_BIAS;
+    if exp > T::EMAX {
+        return if mag & ((1 << T::MANT_BITS) - 1) != 0 {
+            value.quieted()
+        } else {
+            value // infinity
+        };
     }
-}
-
-/// Round one double-precision lane to an integral value under `mode`, with the
-/// same NaN-quieting rule as [`round_f32`].
-fn round_f64(value: f64, mode: RoundingMode) -> f64 {
-    if value.is_nan() {
-        value.quieted()
-    } else {
-        mode.round(value)
+    if mag == 0 || exp >= T::MANT_BITS as i32 {
+        return value; // signed zero, or no fractional positions
     }
+    let away = |nearest: bool| match mode {
+        RoundingMode::Nearest => nearest,
+        RoundingMode::Down => sign != 0,
+        RoundingMode::Up => sign == 0,
+        RoundingMode::Zero => false,
+    };
+    let rounded = if exp < 0 {
+        let half = ((T::EXP_BIAS - 1) as u64) << T::MANT_BITS;
+        // An exact half ties to signed zero.
+        if away(mag > half) {
+            (T::EXP_BIAS as u64) << T::MANT_BITS
+        } else {
+            0
+        }
+    } else {
+        let unit = 1u64 << (T::MANT_BITS - exp as u32);
+        let fraction = mag & (unit - 1);
+        if fraction == 0 {
+            return value;
+        }
+        let truncated = mag - fraction;
+        // At exponent zero the units bit is the implicit leading one.
+        let odd = exp == 0 || truncated & unit != 0;
+        let nearest = fraction > unit / 2 || (fraction == unit / 2 && odd);
+        if away(nearest) {
+            truncated + unit
+        } else {
+            truncated
+        }
+    };
+    T::from_lane(u128::from(sign | rounded))
 }
 
 /// Element `index` of a 256-bit value split into `bits`-wide elements.
@@ -703,13 +730,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         inst: &Instruction,
         what: &str,
         vex: bool,
-        round: impl Fn(T, RoundingMode) -> T + Copy,
     ) -> Result<()> {
         let imm8 = inst.immediate8();
         let mxcsr = self.engine.cpu.mxcsr;
         let mode = round_mode(imm8, mxcsr);
         let flags = FpFlags::new();
-        let lane = |src: T| flagged_round(&flags, src.with_daz(mxcsr), imm8, mode, round);
+        let lane = |src: T| flagged_round(&flags, src.with_daz(mxcsr), imm8, mode, round_lane);
         if vex {
             self.execute_vex_unop_imm(inst, what, |src, _| map_lanes(src, lane))?;
             self.raise_mxcsr(flags.take());
@@ -731,7 +757,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         inst: &Instruction,
         what: &str,
         vex: bool,
-        round: impl Fn(T, RoundingMode) -> T,
     ) -> Result<()> {
         let imm8 = inst.immediate8();
         let mxcsr = self.engine.cpu.mxcsr;
@@ -741,41 +766,41 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src = self.sse_scalar_source(inst, op, T::LANE_BITS, what)?;
         let flags = FpFlags::new();
         let input = T::from_lane(src).with_daz(mxcsr);
-        let value = flagged_round(&flags, input, imm8, mode, round).to_lane();
+        let value = flagged_round(&flags, input, imm8, mode, round_lane).to_lane();
         self.raise_mxcsr(flags.take());
         self.write_scalar_lane(inst, T::LANE_BITS, value, vex)
     }
 
     pub(crate) fn execute_roundps(&mut self, inst: &Instruction) -> Result<()> {
-        self.round_packed::<f32>(inst, "ROUNDPS", false, round_f32)
+        self.round_packed::<f32>(inst, "ROUNDPS", false)
     }
 
     pub(crate) fn execute_vroundps(&mut self, inst: &Instruction) -> Result<()> {
-        self.round_packed::<f32>(inst, "VROUNDPS", true, round_f32)
+        self.round_packed::<f32>(inst, "VROUNDPS", true)
     }
 
     pub(crate) fn execute_roundpd(&mut self, inst: &Instruction) -> Result<()> {
-        self.round_packed::<f64>(inst, "ROUNDPD", false, round_f64)
+        self.round_packed::<f64>(inst, "ROUNDPD", false)
     }
 
     pub(crate) fn execute_vroundpd(&mut self, inst: &Instruction) -> Result<()> {
-        self.round_packed::<f64>(inst, "VROUNDPD", true, round_f64)
+        self.round_packed::<f64>(inst, "VROUNDPD", true)
     }
 
     pub(crate) fn execute_roundss(&mut self, inst: &Instruction) -> Result<()> {
-        self.round_scalar::<f32>(inst, "ROUNDSS", false, round_f32)
+        self.round_scalar::<f32>(inst, "ROUNDSS", false)
     }
 
     pub(crate) fn execute_vroundss(&mut self, inst: &Instruction) -> Result<()> {
-        self.round_scalar::<f32>(inst, "VROUNDSS", true, round_f32)
+        self.round_scalar::<f32>(inst, "VROUNDSS", true)
     }
 
     pub(crate) fn execute_roundsd(&mut self, inst: &Instruction) -> Result<()> {
-        self.round_scalar::<f64>(inst, "ROUNDSD", false, round_f64)
+        self.round_scalar::<f64>(inst, "ROUNDSD", false)
     }
 
     pub(crate) fn execute_vroundsd(&mut self, inst: &Instruction) -> Result<()> {
-        self.round_scalar::<f64>(inst, "VROUNDSD", true, round_f64)
+        self.round_scalar::<f64>(inst, "VROUNDSD", true)
     }
 
     // -----------------------------------------------------------------------

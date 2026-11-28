@@ -707,3 +707,100 @@ fn reciprocal_estimates_leave_both_fp_status_words_alone() {
         }
     }
 }
+
+/// ROUND must update guest MXCSR and never set exception bits in the caller.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+#[test]
+fn round_integral_isolates_the_embedding_thread() {
+    let ip = 0x1000;
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(ip, 4096, Permission::ALL).unwrap();
+    // (single input/result, double input/result, imm8, guest controls, raised flags)
+    type Case = (u32, u32, u64, u64, u8, u32, u32);
+    let cases: &[Case] = &[
+        (
+            0x40200000,
+            0x40000000,
+            0x4004000000000000,
+            0x4000000000000000,
+            0,
+            0,
+            32,
+        ), // 2.5 -> 2
+        (
+            0x40600000,
+            0x40800000,
+            0x400c000000000000,
+            0x4010000000000000,
+            8,
+            0,
+            0,
+        ), // 3.5 -> 4, suppress PE
+        (
+            0xbf000000,
+            0x80000000,
+            0xbfe0000000000000,
+            0x8000000000000000,
+            0,
+            0,
+            32,
+        ), // -0.5 -> -0
+        (1, 0x3f800000, 1, 0x3ff0000000000000, 4, 0x4000, 32), // guest RC up
+        (
+            0x80000001,
+            0xbf800000,
+            0x8000000000000001,
+            0xbff0000000000000,
+            1,
+            0,
+            32,
+        ),
+        (
+            0x80000001,
+            0x80000000,
+            0x8000000000000001,
+            0x8000000000000000,
+            1,
+            0x40,
+            0,
+        ), // guest DAZ
+        (
+            0xff800123,
+            0xffc00123,
+            0xfff0000000000123,
+            0xfff8000000000123,
+            11,
+            0,
+            1,
+        ),
+        (
+            0x7f800000,
+            0x7f800000,
+            0x7ff0000000000000,
+            0x7ff0000000000000,
+            3,
+            0,
+            0,
+        ),
+    ];
+    for double in [false, true] {
+        let opcode = if double { 0x0b } else { 0x0a };
+        for &(s, sr, d, dr, imm, ctl, flags) in cases {
+            e.memory
+                .write_code(ip, &[0x66, 0x0f, 0x3a, opcode, 0xc1, imm])
+                .unwrap();
+            let input = if double { d } else { u64::from(s) };
+            let want = if double { dr } else { u64::from(sr) };
+            e.xmm_write(Register::XMM1, u128::from(input));
+            e.cpu.mxcsr = 0x1f84 | ctl;
+            let (ran, after) = host_status::with_host_status(4, || e.emu_start(ip, ip + 6, 0, 1));
+            ran.unwrap();
+            assert_eq!(e.xmm_read(Register::XMM0), u128::from(want));
+            assert_eq!(e.cpu.mxcsr, 0x1f84 | ctl | flags);
+            assert_eq!(after, 0x1f84, "input={input:x} double={double} imm={imm}");
+        }
+    }
+}
