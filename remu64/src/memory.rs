@@ -1507,7 +1507,7 @@ pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     write_watch: Option<Arc<write_watch::Page>>,
     // Drop payload references before their corresponding tickets.
     member: Option<cow_payload::Member>,
-    /// Bloom filter over page addresses, one bit per `(page >> 12) % 4096`.
+    /// Bloom filter over guest page numbers, one bit per `(address / PS) % 4096`.
     /// Held inline rather than on the heap: a clone copies 512 bytes and
     /// allocates nothing, and a test reads it without a pointer chase. Task
     /// COWSNAP measured the three candidates side by side (under load, three
@@ -1583,7 +1583,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     }
 
     fn bloom_hash(&self, page_addr: u64) -> usize {
-        ((page_addr >> 12) & (FILTER_BITS - 1)) as usize
+        ((page_addr >> PS.trailing_zeros()) & (FILTER_BITS - 1)) as usize
     }
 
     fn bloom_insert(&mut self, page_addr: u64) {
@@ -2839,6 +2839,29 @@ mod overlap_index_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cow_filter_indexes_guest_pages_at_the_configured_granularity() {
+        fn check<const P: u64>() {
+            let mut cow = CowMemory::new(OwnedMemory::<P>::new());
+            let address = |page: u64| (1u64 << 32) + page * P;
+            // Within one filter period distinct guest pages need not alias.
+            let inserted = 257;
+            for page in 0..inserted {
+                cow.bloom_insert(address(page));
+            }
+            for page in 0..FILTER_BITS {
+                assert_eq!(
+                    cow.bloom_might_contain(address(page)),
+                    page < inserted,
+                    "page size {P}, guest page {page}",
+                );
+            }
+        }
+        check::<64>();
+        check::<4096>();
+        check::<65536>();
+    }
 
     #[test]
     #[should_panic(expected = "page size must be a nonzero power of two")]
