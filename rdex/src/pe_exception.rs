@@ -1502,6 +1502,15 @@ pub enum HandlerKind {
     Other(String),
 }
 
+fn handler_symbol_leaf(name: &str) -> &str {
+    let bare = name.rsplit('!').next().unwrap_or(name);
+    bare.strip_prefix("__imp_").unwrap_or(bare)
+}
+
+fn has_handler_symbol(name: &str) -> bool {
+    !handler_symbol_leaf(name).trim().is_empty()
+}
+
 impl HandlerKind {
     /// The kind a handler *name* means — the bare name, an `__imp_` slot
     /// name, or a name the resolver decorated with a module prefix
@@ -1509,9 +1518,7 @@ impl HandlerKind {
     /// all resolve the same way; anything else is [`Other`](Self::Other)
     /// with the name kept.
     pub fn from_name(name: &str) -> HandlerKind {
-        let bare = name.rsplit('!').next().unwrap_or(name);
-        let bare = bare.strip_prefix("__imp_").unwrap_or(bare);
-        match bare {
+        match handler_symbol_leaf(name) {
             "__C_specific_handler" => HandlerKind::CSpecificHandler,
             "__GSHandlerCheck" => HandlerKind::GsHandlerCheck,
             "__GSHandlerCheck_SEH" => HandlerKind::GsHandlerCheckSeh,
@@ -1531,7 +1538,9 @@ impl HandlerKind {
         handler_names: &dyn Fn(u64) -> Option<String>,
     ) -> Option<HandlerKind> {
         let handler = base.checked_add(u64::from(info.handler_rva?))?;
-        handler_names(handler).map(|name| HandlerKind::from_name(&name))
+        handler_names(handler)
+            .filter(|name| has_handler_symbol(name))
+            .map(|name| HandlerKind::from_name(&name))
     }
 
     /// Whether this kind's handler data begins with a `SCOPE_TABLE_AMD64`.
@@ -1973,8 +1982,12 @@ impl<'a> HandlerNames<'a> {
     }
 
     /// [`resolve`](Self::resolve), the caller's `symbols` consulted first.
+    /// Blank labels, including a module or import prefix without a symbol,
+    /// carry no identity and do not shadow the image's import or export.
     pub fn resolve_with(&self, symbols: &dyn Fn(u64) -> Option<String>, va: u64) -> Option<String> {
-        symbols(va).or_else(|| self.resolve(va))
+        symbols(va)
+            .filter(|name| has_handler_symbol(name))
+            .or_else(|| self.resolve(va))
     }
 }
 
@@ -2294,7 +2307,7 @@ fn identify_handler(
     let mut rva = handler_rva;
     for _ in 0..=MAX_JMP_STUBS {
         let address = base.checked_add(u64::from(rva))?;
-        if let Some(name) = handler_names(address) {
+        if let Some(name) = handler_names(address).filter(|name| has_handler_symbol(name)) {
             return Some((HandlerKind::from_name(&name), None));
         }
         let mut window = [0u8; MAX_HANDLER_SHAPE_BYTES];

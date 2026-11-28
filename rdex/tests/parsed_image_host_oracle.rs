@@ -747,6 +747,43 @@ fn every_corpus_image_gives_the_same_seeds_tables_and_diagnostics_through_a_pars
 }
 
 #[test]
+fn blank_handler_labels_are_not_evidence() {
+    let image = PeImage::load(&handled_image()).unwrap();
+    let names = handled_names(&image);
+    let cxx = image.base() + u64::from(CXX_HANDLER_RVA);
+    let absent = |va| if va == cxx { None } else { names(va) };
+    let expected = cxx_seeds(&image, &absent).unwrap();
+    assert_eq!(expected.1.by_code("PE0032").len(), 1);
+
+    let imports = rdex::read_pe_imports(&image).unwrap();
+    let exports = rdex::read_pe_exports(&image).unwrap();
+    let file = HandlerNames::new(&image, &imports, &exports);
+    let thunk = image.base() + u64::from(THUNK_RVA);
+    let known = file.resolve(thunk).expect("the fixture's named import");
+    for blank in ["", " \t", "crt!", "__imp_", "crt!__imp_ "] {
+        let provider = |va| {
+            if va == cxx {
+                Some(blank.to_owned())
+            } else {
+                names(va)
+            }
+        };
+        assert_eq!(
+            file.resolve_with(&|_| Some(blank.to_owned()), thunk)
+                .as_deref(),
+            Some(known.as_str())
+        );
+        assert_eq!(cxx_seeds(&image, &provider).unwrap(), expected);
+    }
+    // A real caller label still takes precedence over the file name.
+    assert_eq!(
+        file.resolve_with(&|_| Some("custom".to_owned()), thunk)
+            .as_deref(),
+        Some("custom")
+    );
+}
+
+#[test]
 fn unnamed_cxx_handler_reports_uncertain_coverage_once() {
     let image = PeImage::load(&handled_image()).unwrap();
     let names = handled_names(&image);
