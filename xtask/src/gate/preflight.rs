@@ -5,7 +5,7 @@ use crate::facts::FACTS_CLONE_REFS;
 use crate::gate::metadata_store::{WIN32_METADATA_SOURCE, metadata_facts, metadata_store_root};
 use crate::gate::room::{
     BUILD_COLD_MEASURED, BUILD_COLD_NEEDED, BUILD_WARM_MEASURED, BUILD_WARM_NEEDED, Room,
-    SEMVER_SCRATCH_DEPTH, SEMVER_SCRATCH_MEASURED, TEMP_PATH_MAX, TEMP_ROOM_NEEDED, build_dir,
+    SEMVER_SCRATCH_DEPTH, SEMVER_SCRATCH_MEASURED, TEMP_PATH_MAX, TEMP_ROOM_NEEDED, cargo_dirs,
     dir_size, drive_of, gb, gb_up, path_units, temp_dir,
 };
 use crate::gate::symbol_store::{check_gate_pdbs, symbol_store_roots};
@@ -98,11 +98,13 @@ pub(crate) struct HostFacts {
     /// The store checked: `RDEX_WIN32_METADATA`, else the `DEFAULT_ROOT` of
     /// the same file.
     pub(crate) metadata_root: String,
-    /// The build directory (`CARGO_TARGET_DIR`, else `<workspace>/target`),
+    /// The intermediate build directory reported by Cargo,
     /// the free bytes on its drive and the host debug build credit (task
     /// HOSTGUARD): a drive that fills mid-build crashed rustc with an access
     /// violation that named no disk.
     pub(crate) build_room: Room,
+    /// Final artifact directory when Cargo separates it from intermediates.
+    pub(crate) artifact_room: Option<Room>,
     /// The temp directory (`TMP`, else `TEMP`, as Windows resolves it) under
     /// which the test step's api-scratch test checks out a worktree and runs
     /// `cargo-semver-checks` in it, and the free bytes on its drive; its
@@ -237,6 +239,7 @@ impl HostFacts {
         let (metadata_root, metadata) = metadata_facts(metadata_root);
         let symbol_roots = symbol_store_roots();
         let check = check_gate_pdbs(&symbol_roots);
+        let (build_room, artifact_room) = build_rooms(&workspace_root());
         HostFacts {
             windows: cfg!(windows),
             x86_64: cfg!(target_arch = "x86_64"),
@@ -256,7 +259,8 @@ impl HostFacts {
             metadata_problems: metadata.problems,
             verified_metadata: metadata.verified,
             metadata_root,
-            build_room: build_room(&workspace_root()),
+            build_room,
+            artifact_room,
             temp_room: Room::measure(&temp_dir(), 0),
             admin_share: admin_share_of(&admin_share_host(), &temp_dir()),
             dump_folder_corpus: dump_folder_corpus_of(
@@ -271,11 +275,61 @@ impl HostFacts {
     }
 }
 
-/// Measure free space on the target volume; estimate reuse only from the
-/// host debug directories the gate builds in.
-fn build_room(workspace: &Path) -> Room {
-    let dir = build_dir(workspace);
-    Room::measure(&dir, host_debug_credit(&dir))
+/// Measure the resolved output directories; count reusable files only where
+/// Cargo puts its intermediates, even when both directories share a drive.
+fn build_rooms(workspace: &Path) -> (Room, Option<Room>) {
+    match cargo_dirs(workspace) {
+        Ok((build, target)) => measure_build_rooms(&build, &target),
+        Err(why) => (
+            Room {
+                path: workspace.display().to_string(),
+                used: 0,
+                free: Err(why),
+            },
+            None,
+        ),
+    }
+}
+
+fn measure_build_rooms(build: &Path, target: &Path) -> (Room, Option<Room>) {
+    (
+        Room::measure(build, host_debug_credit(build)),
+        (target != build).then(|| Room::measure(target, 0)),
+    )
+}
+
+/// The measured bound covers both types of output together. On distinct
+/// volumes we don't know their individual peaks: allow for the full cold
+/// bound on the final-artifact volume rather than inventing a split ratio.
+fn artifact_problem(build: &Room, target: &Room, temp: &Room) -> Option<String> {
+    let drive = drive_of(&target.path);
+    // On a shared volume, compare both observations to the same bound. Do
+    // not charge it twice or silently ignore an unreadable target path.
+    let output_need = if drive == drive_of(&build.path) {
+        build_room_needed(build.used)
+    } else {
+        BUILD_COLD_NEEDED
+    };
+    let need = output_need
+        + if drive == drive_of(&temp.path) {
+            TEMP_ROOM_NEEDED
+        } else {
+            0
+        };
+    match &target.free {
+        Ok(free) if *free >= need => None,
+        available => {
+            let free = match available {
+                Ok(bytes) => gb(*bytes),
+                Err(why) => format!("unknown ({why})"),
+            };
+            Some(format!(
+                "  - split Cargo target directory {} on {drive}: {free} available; {} needed conservatively for final artifacts and any temp scratch on that volume",
+                target.path,
+                gb(need)
+            ))
+        }
+    }
 }
 
 fn host_debug_credit(dir: &Path) -> u64 {
@@ -395,7 +449,7 @@ pub(crate) fn room_pass_line(facts: &HostFacts) -> String {
         Ok(bytes) => gb(*bytes),
         Err(_) => "?".to_string(),
     };
-    format!(
+    let mut line = format!(
         "room: build directory {} on {} ({} free, {} needed, {} credited from host debug outputs); temp directory {} on {} ({} free, {} needed, {} of at most {TEMP_PATH_MAX} characters)",
         facts.build_room.path,
         drive_of(&facts.build_room.path),
@@ -407,7 +461,24 @@ pub(crate) fn room_pass_line(facts: &HostFacts) -> String {
         free(&facts.temp_room),
         gb(TEMP_ROOM_NEEDED),
         path_units(&facts.temp_room.path)
-    )
+    );
+    if let Some(target) = &facts.artifact_room {
+        let drive = drive_of(&target.path);
+        let requirement = if drive == drive_of(&facts.build_room.path) {
+            "covered by the build-volume requirement".to_string()
+        } else {
+            format!(
+                "{} free; {} cold artifact allowance, plus scratch if shared with temp",
+                free(target),
+                gb(BUILD_COLD_NEEDED)
+            )
+        };
+        line.push_str(&format!(
+            "; split Cargo target directory {} on {drive} ({requirement})",
+            target.path
+        ));
+    }
+    line
 }
 
 /// Whether any of [`FACTS_CLONE_REFS`] resolves to a commit in the
@@ -593,7 +664,12 @@ pub(crate) fn preflight(facts: HostFacts) -> Result<(), String> {
     if facts.x86_optout_host.is_err() {
         missing.push(&optout_line);
     }
-    let room_lines = room_problems(&facts.build_room, &facts.temp_room);
+    let mut room_lines = room_problems(&facts.build_room, &facts.temp_room);
+    if let Some(target) = &facts.artifact_room
+        && let Some(problem) = artifact_problem(&facts.build_room, target, &facts.temp_room)
+    {
+        room_lines.push(problem);
+    }
     missing.extend(room_lines.iter().map(String::as_str));
     if missing.is_empty() {
         return Ok(());
@@ -614,6 +690,70 @@ mod tests {
     use crate::gate::metadata_store::{METADATA_MANIFEST, check_metadata_store};
     use crate::gate::sha256::sha256_hex;
     use crate::test_support::{CAPABLE, ScratchStore};
+
+    #[test]
+    fn split_layout_credits_only_the_intermediate_tree() {
+        let root = std::env::temp_dir().join(format!("xtask-split-credit-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let _scratch = ScratchStore(root.clone());
+        let build = root.join("cold intermediates");
+        let target = root.join("final artifacts");
+        std::fs::create_dir(&build).unwrap();
+        std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+        std::fs::write(target.join("debug/deps/stale"), [0; 123]).unwrap();
+        let (intermediate, artifact) = measure_build_rooms(&build, &target);
+        assert_eq!(intermediate.path, build.display().to_string());
+        assert_eq!(intermediate.used, 0);
+        assert_eq!(artifact.unwrap().path, target.display().to_string());
+        let (together, artifact) = measure_build_rooms(&target, &target);
+        assert_eq!(together.used, 123);
+        assert!(artifact.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn split_volume_requires_room_on_each_drive_without_double_counting() {
+        let build = room(r"D:\intermediate", BUILD_COLD_NEEDED, 0);
+        let temp = room(r"C:\temp", u64::MAX, 0);
+        let target = |path, free| room(path, free, 0);
+        for (path, need) in [
+            (r"C:\target", BUILD_COLD_NEEDED + TEMP_ROOM_NEEDED),
+            (r"E:\target", BUILD_COLD_NEEDED),
+        ] {
+            assert!(artifact_problem(&build, &target(path, need), &temp).is_none());
+            assert!(artifact_problem(&build, &target(path, need - 1), &temp).is_some());
+            let unavailable = Room {
+                free: Err("unreadable".into()),
+                ..target(path, 0)
+            };
+            assert!(
+                artifact_problem(&build, &unavailable, &temp)
+                    .unwrap()
+                    .contains("unreadable")
+            );
+        }
+        assert!(artifact_problem(&build, &target(r"d:\other", BUILD_COLD_NEEDED), &temp).is_none());
+        let unreadable = Room {
+            free: Err("unknown space".into()),
+            ..target(r"d:\other", 0)
+        };
+        assert!(
+            artifact_problem(&build, &unreadable, &temp)
+                .unwrap()
+                .contains("unknown space")
+        );
+        let refusal = preflight(HostFacts {
+            build_room: build,
+            artifact_room: Some(target(r"C:\target", BUILD_COLD_NEEDED)),
+            temp_room: temp,
+            ..CAPABLE
+        })
+        .unwrap_err();
+        assert!(
+            refusal.contains(r"split Cargo target directory C:\target"),
+            "{refusal}"
+        );
+    }
 
     #[test]
     fn host_debug_credit_excludes_unrelated_outputs_from_mixed_targets() {
@@ -1023,6 +1163,7 @@ mod tests {
             metadata_problems: vec!["wdk.nupkg is missing from D:\\nowhere".to_string()],
             verified_metadata: 0,
             metadata_root: "D:\\nowhere".to_string(),
+            artifact_room: None,
             build_room: Room {
                 path: "D:\\wt\\target".to_string(),
                 free: Ok(0),
@@ -1261,7 +1402,9 @@ mod tests {
         let facts = HostFacts::detect();
         assert_eq!(
             facts.build_room.path,
-            build_dir(&crate::util::workspace_root())
+            cargo_dirs(&crate::util::workspace_root())
+                .unwrap()
+                .0
                 .display()
                 .to_string()
         );

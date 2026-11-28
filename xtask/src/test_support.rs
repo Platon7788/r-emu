@@ -23,6 +23,7 @@ pub(crate) const CAPABLE: HostFacts = HostFacts {
     verified_metadata: 0,
     metadata_root: String::new(),
     build_room: Room::PLENTY,
+    artifact_room: None,
     temp_room: Room::PLENTY,
     admin_share: Ok(String::new()),
     dump_folder_corpus: Ok(String::new()),

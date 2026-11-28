@@ -120,16 +120,54 @@ impl Room {
     }
 }
 
-/// The build directory cargo will use: `CARGO_TARGET_DIR` (or
-/// `CARGO_BUILD_TARGET_DIR`) when set, relative to `workspace` if relative,
-/// else `<workspace>/target`.
-pub(crate) fn build_dir(workspace: &Path) -> PathBuf {
-    let named = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
-        .iter()
-        .find_map(|key| std::env::var_os(key).filter(|value| !value.is_empty()));
-    match named {
-        Some(dir) => workspace.join(dir),
-        None => workspace.join("target"),
+/// Let Cargo resolve config files, environment overrides, and path templates
+/// exactly as it does for the subsequent commands. Never guess a warm cache.
+pub(crate) fn cargo_dirs(workspace: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let output = std::process::Command::new(crate::util::cargo_bin())
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--locked",
+            "--format-version=1",
+            "--manifest-path",
+        ])
+        .arg(workspace.join("Cargo.toml"))
+        .output()
+        .map_err(|e| format!("cannot run cargo metadata to locate its build outputs: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?;
+    parse_cargo_dirs(text)
+}
+
+fn parse_cargo_dirs(text: &str) -> Result<(PathBuf, PathBuf), String> {
+    let json = crate::corpus::json::parse(text)?;
+    let dir = |key: &str| {
+        json.get(key)
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| format!("cargo metadata did not report an absolute {key}"))
+    };
+    Ok((dir("build_directory")?, dir("target_directory")?))
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_with_missing_or_relative_paths_never_implies_a_workspace_cache() {
+    for input in [
+        "{}",
+        r#"{"target_directory":"target"}"#,
+        r#"{"target_directory":"dist","build_directory":"intermediate"}"#,
+        "not json",
+    ] {
+        assert!(parse_cargo_dirs(input).is_err(), "{input}");
     }
 }
 
