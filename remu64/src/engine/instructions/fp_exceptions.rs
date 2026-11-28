@@ -63,9 +63,9 @@
 //!   is measured, in `tests/mxcsr_sticky_probe.rs`, because it is the rule an
 //!   implementation is most likely to get backwards.
 //!
-//! For finite SSE/AVX addition, subtraction, multiplication and division,
-//! directed rounding packs the result and its sticky flags together using
-//! the guest MXCSR. Division retains the integer remainder until rounding;
+//! Finite SSE/AVX addition and subtraction pack the result and sticky flags
+//! using guest MXCSR in every rounding mode. Multiplication and division do
+//! so for directed rounding. Division retains the integer remainder until rounding;
 //! rounding a host quotient first would lose that information.
 //!
 //! Narrowing a double to a single can produce the same finite bits with
@@ -1147,11 +1147,11 @@ pub(crate) fn fma_flags<T: SseFloat>(
 // to name the same operation, and the ADC carry-out story in
 // `tests/differential/main.rs` is what happens when a rule has two encodings.
 
-/// Add two finite numbers under a directed rounding mode. Gradual underflow
+/// Add two finite numbers under the guest rounding mode. Gradual underflow
 /// requires no extra rounding: a sum of inputs on the subnormal grid stays
 /// on that grid. Nonfinite operands go through the existing x86 NaN and
 /// exception-priority path without changing the sign of a source NaN.
-fn directed_sum<T: SseFloat>(
+fn finite_sum<T: SseFloat>(
     flags: &FpFlags,
     x: T,
     y: T,
@@ -1191,7 +1191,12 @@ fn directed_sum<T: SseFloat>(
     if ex.mant == 0 {
         return Some(zero(mode == RoundingMode::Down));
     }
-    Some(pack_directed::<T>(flags, ex, negative, mode))
+    Some(if mode == RoundingMode::Nearest {
+        let rounded = round_rne(ex.mant, T::PREC, ex.sticky);
+        pack_rounded::<T>(flags, ex, negative, mode, rounded)
+    } else {
+        pack_directed::<T>(flags, ex, negative, mode)
+    })
 }
 
 /// Pack a nonzero finite magnitude in a directed mode, setting flags from
@@ -1199,7 +1204,6 @@ fn directed_sum<T: SseFloat>(
 /// with unbounded exponent before packing onto the coarser subnormal grid.
 fn pack_directed<T: SseFloat>(flags: &FpFlags, ex: Exact, negative: bool, mode: RoundingMode) -> T {
     debug_assert_ne!(mode, RoundingMode::Nearest);
-    let sign_bit = 1_u128 << (T::LANE_BITS - 1);
     // A sticky sum fills (at worst, all but one bit of) ALIGN_WINDOW:
     // cancellation large enough to make a short significand is exact.
     // A quotient also has guard bits by construction; a product has no tail.
@@ -1208,14 +1212,35 @@ fn pack_directed<T: SseFloat>(flags: &FpFlags, ex: Exact, negative: bool, mode: 
         (mode, negative),
         (RoundingMode::Up, false) | (RoundingMode::Down, true)
     );
-    let (q, drop) = round_directed(ex.mant, T::PREC, ex.sticky, away);
+    let rounded = round_directed(ex.mant, T::PREC, ex.sticky, away);
+    pack_rounded::<T>(flags, ex, negative, mode, rounded)
+}
+
+/// Encode the already precision-rounded magnitude. Only sums use nearest here:
+/// their inputs, and hence a subnormal sum, already lie on the subnormal grid.
+fn pack_rounded<T: SseFloat>(
+    flags: &FpFlags,
+    ex: Exact,
+    negative: bool,
+    mode: RoundingMode,
+    (q, drop): (u128, u32),
+) -> T {
+    let sign_bit = 1_u128 << (T::LANE_BITS - 1);
+    let away = matches!(
+        (mode, negative),
+        (RoundingMode::Up, false) | (RoundingMode::Down, true)
+    );
     let exp = ex.exp + drop as i32;
     let width = bits(q);
     let msb = exp + width as i32 - 1;
     let magnitude = if msb > T::EMAX {
         flags.raise(OE | PE);
         let inf = sign_bit - (1 << T::MANT_BITS);
-        if away { inf } else { inf - 1 }
+        if away || mode == RoundingMode::Nearest {
+            inf
+        } else {
+            inf - 1
+        }
     } else {
         if ex.sticky || !representable::<T>(ex.mant, ex.exp) {
             flags.raise(if msb < T::EMIN { UE | PE } else { PE });
@@ -1225,6 +1250,10 @@ fn pack_directed<T: SseFloat>(flags: &FpFlags, ex: Exact, negative: bool, mode: 
             // equal one rounding onto the coarser grid. Even minsub^2 fits:
             // if the shift exceeds the integer width, every bit is discarded.
             let shift = (T::MIN_SUB_EXP - exp) as u32;
+            // In nearest mode there must be no second rounding at this step.
+            debug_assert!(
+                mode != RoundingMode::Nearest || (!ex.sticky && q.trailing_zeros() >= shift)
+            );
             q.checked_shr(shift).unwrap_or(0) + u128::from(away && q.trailing_zeros() < shift)
         } else if msb < T::EMIN {
             q << (exp - T::MIN_SUB_EXP)
@@ -1259,17 +1288,15 @@ impl AddSub {
         }
     }
 
-    fn lane<T: SseFloat>(&self, x: T, y: T, op: FpOp, nearest: impl FnOnce(T, T) -> T) -> T {
+    fn lane<T: SseFloat>(&self, x: T, y: T, op: FpOp, nonfinite: impl FnOnce(T, T) -> T) -> T {
         // DAZ is applied to both *inputs*, not to the possibly subnormal sum.
         let (x, y) = (x.with_daz(self.mxcsr), y.with_daz(self.mxcsr));
         with_masked_ftz(&self.flags, self.mxcsr, |flags| {
-            if self.rounding != RoundingMode::Nearest
-                && let Some(v) = directed_sum(flags, x, y, self.rounding, matches!(op, FpOp::Sub))
-            {
+            if let Some(v) = finite_sum(flags, x, y, self.rounding, matches!(op, FpOp::Sub)) {
                 return v;
             }
             flags.raise(binary_flags(op, x, y));
-            sse_binary(x, y, nearest)
+            sse_binary(x, y, nonfinite)
         })
     }
 
@@ -1467,6 +1494,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_nearest_sums_do_not_consult_host_arithmetic() {
+        let op = AddSub::new(0x1f80);
+        let no_host = |_: f32, _: f32| -> f32 { panic!("finite ADD used host rounding") };
+        let above_one = f32::from_bits(0x3f80_0001);
+        let half_ulp = f32::from_bits(0x3380_0000);
+        let value = op.lane(above_one, half_ulp, FpOp::Add, no_host);
+        assert_eq!(value.to_bits(), 0x3f80_0002);
+        assert_eq!(op.flags(), PE);
+        let sub = AddSub::new(0x1f80);
+        let exact = sub.lane(f64::MIN_POSITIVE, f64::from_bits(1), FpOp::Sub, |_, _| {
+            panic!("finite SUB used host rounding")
+        });
+        assert_eq!(exact.to_bits(), f64::MIN_POSITIVE.to_bits() - 1);
+        assert_eq!(sub.flags(), DE);
+    }
 
     /// The decomposition is the foundation everything else stands on, so it is
     /// checked against values whose integer form can be written down by hand.
