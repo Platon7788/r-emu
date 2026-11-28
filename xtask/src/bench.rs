@@ -278,8 +278,20 @@ fn parse_perf_record(text: &str) -> Result<PerfRecord, String> {
         let (key, value) = (key.trim(), value.trim());
 
         match key {
-            "host" => record.host = Some(value.to_string()),
-            "measured" => record.measured = Some(value.to_string()),
+            "host" | "measured" => {
+                if value.is_empty() {
+                    return Err(format!("line {line_no}: empty `{key}:`"));
+                }
+                let slot = if key == "host" {
+                    &mut record.host
+                } else {
+                    &mut record.measured
+                };
+                if slot.is_some() {
+                    return Err(format!("line {line_no}: duplicate `{key}:`"));
+                }
+                *slot = Some(value.to_string());
+            }
             "engine-digest" => {
                 let mut parts = value.split_whitespace();
                 let (Some(hex), Some(count), None) = (parts.next(), parts.next(), parts.next())
@@ -1120,6 +1132,23 @@ mod tests {
         let text = "host: h\nmeasured: m\nratio: r 0.5 +/- 4\n";
         let err = parse_perf_record(text).expect_err("must be refused");
         assert!(err.contains('%'), "{err}");
+    }
+
+    #[test]
+    fn host_and_measurement_metadata_are_nonempty_and_unique() {
+        let valid = "host: h\nmeasured: m\nengine-digest: 0000000000000001 1\n";
+        assert!(parse_perf_record(valid).is_ok());
+        for (key, row) in [("host", "host: h"), ("measured", "measured: m")] {
+            for replacement in [
+                format!("{key}:  \t"),
+                format!("{row}\n{row}"),
+                format!("{row}\n{key}: different"),
+            ] {
+                let text = valid.replacen(row, &replacement, 1);
+                let err = parse_perf_record(&text).expect_err("ambiguous or empty provenance");
+                assert!(err.contains(key), "{err}");
+            }
+        }
     }
 
     #[test]
