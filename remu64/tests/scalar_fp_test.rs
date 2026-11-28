@@ -416,37 +416,15 @@ fn test_movss_simple() {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[path = "common/mxcsr_mask.rs"]
-mod mxcsr_mask;
-
-/// All exceptions stay masked. Restore the embedding thread even on unwind.
+#[path = "common/host_status.rs"]
+mod host_status;
 #[cfg(target_arch = "x86_64")]
-#[allow(deprecated)]
-fn with_host_controls<T>(controls: u32, run: impl FnOnce() -> T) -> (T, u32) {
-    use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
-    struct Restore(u32);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            // SAFETY: this is the original state of the same thread.
-            unsafe { _mm_setcsr(self.0) };
-        }
-    }
-    assert_eq!(controls & !0xe040, 0); // only RC, FTZ and DAZ
-    assert_eq!(controls & !mxcsr_mask::host_mxcsr_mask(), 0);
-    let restore = Restore(unsafe { _mm_getcsr() });
-    // SAFETY: SSE is baseline; optional control bits were checked above.
-    unsafe { _mm_setcsr(0x1f80 | controls) };
-    let result = run();
-    let after = unsafe { _mm_getcsr() };
-    drop(restore);
-    (result, after)
-}
+use host_status::with_host_status;
 
-/// Host rounding up changes the last bit of both operations if they escape
-/// the guest's nearest-even arithmetic. The upper lanes are not operands.
+/// The guest uses nearest-even; pre-existing caller exception flags survive.
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn nearest_scalar_mul_div_ignore_the_host_rounding_mode() {
+pub(crate) fn nearest_scalar_mul_div_preserve_caller_status() {
     let mut observed = Vec::new();
     for (opcode, left) in [(0x59, 0x3f800001), (0x5e, 0x3f800000)] {
         let mut e = Engine::new(EngineMode::Mode64);
@@ -455,8 +433,9 @@ fn nearest_scalar_mul_div_ignore_the_host_rounding_mode() {
         e.xmm_write(Register::XMM0, left);
         e.xmm_write(Register::XMM1, 0x3f800001);
         e.cpu.mxcsr = 0x1f80;
-        let (ran, _) = with_host_controls(2 << 13, || e.emu_start(0x1000, 0x1004, 0, 1));
+        let (ran, after) = with_host_status(4, || e.emu_start(0x1000, 0x1004, 0, 1));
         ran.unwrap();
+        assert_eq!(after, 0x1f84);
         observed.push((e.xmm_read(Register::XMM0), e.cpu.mxcsr));
     }
     assert_eq!(observed, [(0x3f800002, 0x1fa0), (0x3f7ffffe, 0x1fa0)]);
@@ -467,8 +446,7 @@ fn nearest_scalar_mul_div_ignore_the_host_rounding_mode() {
 /// exception flags on the embedding thread.
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn exceptional_mul_div_use_guest_denormal_controls_only() {
-    let mask = mxcsr_mask::host_mxcsr_mask();
+pub(crate) fn exceptional_mul_div_use_guest_denormal_controls_only() {
     let mut e = Engine::new(EngineMode::Mode64);
     e.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     e.memory
@@ -485,17 +463,14 @@ fn exceptional_mul_div_use_guest_denormal_controls_only() {
         (0x1004, INF, SIGN, [(SIGN | INF, 0); 2]),
         (0x1000, 0x7fc00123, 0x7f800456, [(0x7fc00123, 1); 2]),
     ];
-    for host in [0x40, 0, 0x8000, 0x8040] {
-        if host & !mask != 0 {
-            continue;
-        }
+    for host in [0, 1, 4, 0x10, 0x20, 0x3f] {
         for (ip, a, b, expected) in cases {
             for (daz, (value, flags)) in expected.into_iter().enumerate() {
                 let guest = 0x1f90 | ((daz as u32) << 6); // UE already sticky
                 e.cpu.mxcsr = guest;
                 e.xmm_write(Register::XMM0, u128::from(a));
                 e.xmm_write(Register::XMM1, u128::from(b));
-                let (ran, after) = with_host_controls(host, || e.emu_start(ip, ip + 4, 0, 1));
+                let (ran, after) = with_host_status(host, || e.emu_start(ip, ip + 4, 0, 1));
                 ran.unwrap();
                 assert_eq!(
                     (e.xmm_read(Register::XMM0), e.cpu.mxcsr),
@@ -512,7 +487,7 @@ fn exceptional_mul_div_use_guest_denormal_controls_only() {
 /// is not tied with zero unless the *guest* enables DAZ.
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn min_max_order_subnormals_using_guest_daz_only() {
+pub(crate) fn min_max_order_subnormals_using_guest_daz_only() {
     const SIGN: u32 = 1 << 31;
     const MIN: u64 = 0x1000;
     const MAX: u64 = MIN + 4;
@@ -521,7 +496,6 @@ fn min_max_order_subnormals_using_guest_daz_only() {
     e.memory
         .write(MIN, &[0xf3, 0x0f, 0x5d, 0xc1, 0xf3, 0x0f, 0x5f, 0xc1])
         .unwrap();
-    let supported = mxcsr_mask::host_mxcsr_mask();
     // (instruction, inputs, expected (result, raised status) without/with guest DAZ)
     let rows = [
         (MIN, SIGN | 1, SIGN, [(SIGN | 1, 2), (SIGN, 0)]),
@@ -533,10 +507,7 @@ fn min_max_order_subnormals_using_guest_daz_only() {
         (MIN, 0x7fc00001, 0x7f800002, [(0x7f800002, 1); 2]),
         (MAX, 0x7f800002, 0x3f800000, [(0x3f800000, 1); 2]),
     ];
-    for host in [0x40, 0, 0x8000, 0x8040] {
-        if host & !supported != 0 {
-            continue;
-        }
+    for host in [0, 1, 4, 0x10, 0x20, 0x3f] {
         for (ip, a, b, expected) in rows {
             for (daz, (value, flags)) in expected.into_iter().enumerate() {
                 let guest = 0x1f90 | ((daz as u32) << 6);
@@ -544,7 +515,7 @@ fn min_max_order_subnormals_using_guest_daz_only() {
                 e.cpu.mxcsr = guest;
                 e.xmm_write(Register::XMM0, upper | u128::from(a));
                 e.xmm_write(Register::XMM1, u128::from(b));
-                let (ran, after) = with_host_controls(host, || e.emu_start(ip, ip + 4, 0, 1));
+                let (ran, after) = with_host_status(host, || e.emu_start(ip, ip + 4, 0, 1));
                 ran.unwrap();
                 assert_eq!(
                     (e.xmm_read(Register::XMM0), e.cpu.mxcsr),
@@ -558,10 +529,10 @@ fn min_max_order_subnormals_using_guest_daz_only() {
 }
 
 /// The same subnormal controls both a mask and a subsequent branch. Guest
-/// DAZ may change both answers; the embedding thread's DAZ must change neither.
+/// DAZ may change both answers; the caller's sticky flags must change neither.
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn compare_masks_and_conditions_follow_guest_daz_only() {
+pub(crate) fn compare_masks_and_conditions_follow_guest_daz_only() {
     let mut e = Engine::new(EngineMode::Mode64);
     const START: u64 = 0x1000;
     let code = [
@@ -572,11 +543,7 @@ fn compare_masks_and_conditions_follow_guest_daz_only() {
     ];
     e.memory.map(START, 0x1000, Permission::ALL).unwrap();
     e.memory.write(START, &code).unwrap();
-    let supported = mxcsr_mask::host_mxcsr_mask();
-    for host in [0x40, 0, 0x8000, 0x8040] {
-        if host & !supported != 0 {
-            continue;
-        }
+    for host in [0, 1, 4, 0x10, 0x20, 0x3f] {
         for (guest, mask, below, equal, status) in
             [(0x1f80, u32::MAX, 1, 0, 2), (0x1fc0, 0, 0, 1, 0)]
         {
@@ -585,7 +552,7 @@ fn compare_masks_and_conditions_follow_guest_daz_only() {
             e.xmm_write(Register::XMM2, 0);
             e.cpu.mxcsr = guest;
             let (ran, after) =
-                with_host_controls(host, || e.emu_start(START, START + code.len() as u64, 0, 4));
+                with_host_status(host, || e.emu_start(START, START + code.len() as u64, 0, 4));
             ran.unwrap();
             assert_eq!(
                 (
@@ -602,15 +569,14 @@ fn compare_masks_and_conditions_follow_guest_daz_only() {
     }
 }
 
-/// A public embedding can choose a rounding direction or DAZ without changing
-/// the bytes its guest sees. Inexact guest roots must not dirty the host MXCSR.
+/// Check the guest result under its own rounding and DAZ controls. Inexact
+/// guest roots must not dirty the caller's exception status.
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn scalar_square_root_is_independent_of_embedding_mxcsr() {
+pub(crate) fn scalar_square_root_preserves_caller_status() {
     let mut e = Engine::new(EngineMode::Mode64);
     e.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     e.memory.write(0x1000, &[0xf3, 0x0f, 0x51, 0xc1]).unwrap();
-    let supported = mxcsr_mask::host_mxcsr_mask();
     let upper = 0xfedc_ba98_7654_3210_u128 << 64;
     // (guest input, controls, expected low bits, raised status)
     let rows: [(u32, u32, u32, u32); 8] = [
@@ -623,16 +589,13 @@ fn scalar_square_root_is_independent_of_embedding_mxcsr() {
         (0x7f800123, 0, 0x7fc00123, 1),         // quiet with payload preserved
         (0x40800000, 0, 0x40000000, 0),         // sqrt(4) exact
     ];
-    for host in [0x4000, 0x40, 0x8040, 0x2000, 0x6000, 0] {
-        if host & !supported != 0 {
-            continue;
-        }
+    for host in [0, 1, 4, 0x10, 0x20, 0x3f] {
         for (src, ctrl, expected, status) in rows {
             let guest = 0x1f90 | ctrl; // existing sticky UE survives
             e.cpu.mxcsr = guest;
             e.xmm_write(Register::XMM0, upper);
             e.xmm_write(Register::XMM1, u128::from(src));
-            let (ran, after) = with_host_controls(host, || e.emu_start(0x1000, 0x1004, 0, 1));
+            let (ran, after) = with_host_status(host, || e.emu_start(0x1000, 0x1004, 0, 1));
             ran.unwrap();
             assert_eq!(
                 (e.xmm_read(Register::XMM0), e.cpu.mxcsr, after),
@@ -647,7 +610,7 @@ fn scalar_square_root_is_independent_of_embedding_mxcsr() {
 /// status flags on the embedding thread.
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn float_format_conversions_use_only_guest_controls() {
+pub(crate) fn float_format_conversions_use_only_guest_controls() {
     const W: u64 = 0x1000;
     const N: u64 = W + 4;
     let mut e = Engine::new(EngineMode::Mode64);
@@ -655,7 +618,6 @@ fn float_format_conversions_use_only_guest_controls() {
     e.memory
         .write(W, &[0xf3, 0x0f, 0x5a, 0xc1, 0xf2, 0x0f, 0x5a, 0xc1])
         .unwrap();
-    let supported = mxcsr_mask::host_mxcsr_mask();
     // (instruction, input bits, guest controls, result bits, raised status)
     let rows: [(u64, u64, u32, u64, u32); 9] = [
         (W, 1, 0, 0x36a0000000000000, 2), // exact even with host DAZ
@@ -669,16 +631,13 @@ fn float_format_conversions_use_only_guest_controls() {
         (N, 0x8000000000000000, 0, 0x80000000, 0),
     ];
     let old = 0x2222_3333_4444_5555_abcd_abcd_eeee_ffffu128;
-    for host in [0x40, 0x4000, 0x8040, 0x2000, 0x6000, 0] {
-        if host & !supported != 0 {
-            continue;
-        }
+    for host in [0, 1, 4, 0x10, 0x20, 0x3f] {
         for (ip, src, ctrl, result, status) in rows {
             let guest = 0x1f84 | ctrl; // unrelated sticky ZE is preserved
             e.cpu.mxcsr = guest;
             e.xmm_write(Register::XMM0, old);
             e.xmm_write(Register::XMM1, u128::from(src));
-            let (ran, after) = with_host_controls(host, || e.emu_start(ip, ip + 4, 0, 1));
+            let (ran, after) = with_host_status(host, || e.emu_start(ip, ip + 4, 0, 1));
             ran.unwrap();
             let preserve = if ip == W {
                 !u128::from(u64::MAX)

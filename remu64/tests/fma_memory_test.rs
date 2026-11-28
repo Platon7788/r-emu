@@ -209,26 +209,19 @@ fn finite_matrix(halfway: bool) {
     }
 }
 
-/// Verify the integer halfway expectations while the embedding thread uses
-/// a different rounding direction. Restores this thread's state on unwind.
+#[cfg(target_arch = "x86_64")]
+#[path = "common/host_status.rs"]
+mod host_status;
+
+/// Guest FMA changes guest status, not the caller's sticky exception flags.
 #[cfg(target_arch = "x86_64")]
 #[test]
-#[allow(deprecated)]
-fn fused_memory_results_are_independent_of_host_rounding() {
-    use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
-
-    struct Restore(u32);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            // SAFETY: this value was read from MXCSR on this thread.
-            unsafe { _mm_setcsr(self.0) };
-        }
-    }
-    // SAFETY: SSE is baseline on x86-64; all exceptions stay masked.
-    let _restore = Restore(unsafe { _mm_getcsr() });
-    for host_rc in 0..4 {
-        unsafe { _mm_setcsr(0x1f80 | (host_rc << 13)) };
-        finite_matrix(true);
-        finite_matrix(false);
+pub(crate) fn fused_memory_results_preserve_caller_status() {
+    for sticky in [0, 1, 4, 0x10, 0x20, 0x3f] {
+        let (_, after) = host_status::with_host_status(sticky, || {
+            finite_matrix(true);
+            finite_matrix(false);
+        });
+        assert_eq!(after, 0x1f80 | sticky);
     }
 }

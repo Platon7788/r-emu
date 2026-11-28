@@ -624,6 +624,13 @@ The [standalone Win64 consumer](../examples/native-mxcsr) runs actual guest
 Reproduce from the repository root (MSVC x64, no VectRE checkout required):
 `cargo run --offline --locked --manifest-path examples/native-mxcsr/Cargo.toml`.
 
+The companion test runs the scalar and FMA guest matrices with each caller
+rounding direction and each DAZ/FTZ combination supported by this processor.
+It checks the complete set of caller profiles and restores the caller's
+sticky flags. Only the C++ boundary uses non-default controls; the Rust
+guest code always runs with default host controls. From the repository root:
+`cargo test --release --offline --locked --manifest-path examples/native-mxcsr/Cargo.toml --test normalized_caller --test normalized_fma`.
+
 **Win64 ellipsis arguments.** Use `execute_win64_variadic_function(va, named, tail, return_kind)`
 for a known variadic prototype. For example, for `score(float head, int tag, ...)`
 pass `[Float32(1.25), Integer(3)]` as named arguments and

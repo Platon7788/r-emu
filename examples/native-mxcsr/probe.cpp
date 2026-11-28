@@ -1,4 +1,7 @@
 #include <cstdio>
+#include <cstring>
+#include <intrin.h>
+#include <initializer_list>
 #include <xmmintrin.h>
 #include "remu64_mxcsr.hpp"
 
@@ -49,4 +52,34 @@ extern "C" int native_probe(guest_call call) {
     }
     _mm_setcsr(original);
     return failed;
+}
+
+
+// Exercise the guest checks under each supported combination of native
+// controls. Rust is entered only after restoring the default SSE controls.
+extern "C" int native_numeric_profiles(int (*callback)(unsigned)) {
+    alignas(16) unsigned char image[512]{};
+    _fxsave64(image);
+    unsigned supported = 0;
+    std::memcpy(&supported, image + 28, sizeof(supported));
+    if (!supported) supported = 0xffbf;
+    const unsigned original = _mm_getcsr();
+    int passed = 0;
+    for (unsigned rc = 0; rc < 4; ++rc) {
+        for (unsigned extra : {0u, 0x40u, 0x8000u, 0x8040u}) {
+            if (extra & ~supported) continue;
+            const unsigned caller = 0x1f84u | (rc << 13) | extra;
+            _mm_setcsr(caller);
+            int result = -1;
+            {
+                remu64_native::mxcsr_scope boundary;
+                if (_mm_getcsr() == 0x1f80u) result = callback(caller);
+            }
+            const unsigned restored = _mm_getcsr();
+            _mm_setcsr(original); // before reporting or returning to Rust
+            if (result != 0 || restored != caller) return -1;
+            ++passed;
+        }
+    }
+    return passed;
 }
