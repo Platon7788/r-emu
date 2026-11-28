@@ -417,3 +417,21 @@ offline with the same trusted reference and fixture pins using
 four instruction addresses/sizes, register state, mappings and page bytes.
 A missing peer or an unequal result is **not** a comparison win. No timing is
 performed or admitted by these checks.
+
+**Observed result (Windows x64).** On Remu64 `2dd9c762`, both the
+Win64 call and its four-instruction raw replay matched the five expected
+rotate/XOR outputs. The pinned Unicorn 2.1.4 core matched all five calls
+under the contract above. Flipping one final RAX bit was rejected; the
+undefined AF bit is not part of the verdict. No timing comparison was made.
+
+The [Remu64 reference](evidence/unicorn-2.1.4-win64/mix-reference.json)
+and [Unicorn observation](evidence/unicorn-2.1.4-win64/mix-peer.json)
+can be rechecked offline without loading either the DLL or Unicorn:
+
+```powershell
+$e = 'docs/evidence/unicorn-2.1.4-win64'
+$ref = 'ea162aa6209d4ebe7711aec5413705f4dbe7dc6ab492eb699c68d7eae5b28343'
+$dll = '28fa7f8cd5fcd05a0942073351cdb72cb750046d630423a6f13dc900869329f7'
+$core = '010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1'
+python -B remu64/tests/peer_receipt/compiled_mix.py "$e/mix-reference.json" --reference-sha256 $ref --fixture-sha256 $dll --core-sha256 $core --peer "$e/mix-peer.json"
+```

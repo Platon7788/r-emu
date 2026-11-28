@@ -17,3 +17,4 @@ rdex/tests/class_witness/bin/*.bin binary
 
 # Acquisition stdout is pinned byte for byte, including its original CRLF.
 docs/evidence/unicorn-2.1.4-win64/peer.json binary
+docs/evidence/unicorn-2.1.4-win64/mix-peer.json binary
