@@ -7,13 +7,10 @@
 //! nearest unconditionally; this exercises the RC-aware replacements.
 //!
 //! The oracle is the silicon: for each conversion and each of the four rounding
-//! modes, the host's own MXCSR is set to that mode (via `_mm_setcsr`, restored
-//! afterwards) and the matching intrinsic conversion computes the reference.
-//! remu64's `cpu.mxcsr` is set to the same mode and the real instruction is
-//! executed. The two results must match to the bit — these conversions are
-//! defined to reproduce the hardware exactly. Inputs pass through `black_box`
-//! so the compiler cannot const-fold the reference under the default mode and
-//! ignore the MXCSR we set at runtime.
+//! modes, the reference instruction and the temporary change of MXCSR run in
+//! one inline assembly block. The original register is restored before the
+//! compiler can schedule Rust code. The engine runs separately, under the
+//! ordinary host environment, with the corresponding guest control word.
 //!
 //! The whole file is x86-64 only and each test is additionally guarded by a
 //! runtime SSE2 check.
@@ -21,7 +18,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
-use std::hint::black_box;
+use std::arch::x86_64::{__m128d, __m128i};
 
 const CODE: u64 = 0x1000;
 
@@ -47,7 +44,7 @@ fn engine() -> Engine<remu64::OwnedMemory> {
 }
 
 /// MXCSR with all exceptions masked and rounding control set to `rc` (bits
-/// 13-14). The same encoding drives both remu64 and the host `_mm_setcsr`.
+/// 13-14). The same encoding drives the guest and the native reference instruction.
 fn mxcsr(rc: u32) -> u32 {
     0x1F80 | (rc << 13)
 }
@@ -65,76 +62,88 @@ fn run_xmm(rc: u32, code: &[u8], setup: impl FnOnce(&mut Engine<remu64::OwnedMem
 
 // ---- host oracle -----------------------------------------------------------
 
-/// Set the host MXCSR rounding control to `rc`, run `f`, restore the original.
-/// The intrinsics are `unsafe` only because they carry `#[target_feature]`;
-/// callers gate on `is_x86_feature_detected!("sse2")`, and on x86-64 SSE2 is a
-/// baseline feature.
-#[allow(deprecated)]
-fn with_host_rc<R>(rc: u32, f: impl FnOnce() -> R) -> R {
-    use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
-    let saved = unsafe { _mm_getcsr() };
-    // Preserve the host's exception mask/flags, override only RC (bits 13-14).
-    unsafe { _mm_setcsr((saved & !(0b11 << 13)) | (rc << 13)) };
-    let r = f();
-    unsafe { _mm_setcsr(saved) };
-    r
+// The source and requested controls are ready before the block starts. Do not
+// split this into a Rust callback between a pair of register writes: even if
+// it only calls an intrinsic, the optimizer assumes the ordinary FP controls.
+macro_rules! native_conversion {
+    ($rc:expr, $insn:literal, $class:ident, $src:expr) => {{
+        let requested = mxcsr($rc);
+        let mut saved = 0u32;
+        // SAFETY: SSE2 is baseline on x86-64. Zero the destination because the
+        // scalar instructions preserve its high lanes.
+        let mut dst = unsafe { std::arch::x86_64::_mm_setzero_si128() };
+        // SAFETY: Both MXCSR operands are live u32s. All exceptions stay masked;
+        // the original status and controls are restored in the very same block.
+        unsafe {
+            std::arch::asm!(
+                "stmxcsr [{saved}]",
+                "ldmxcsr [{requested}]",
+                $insn,
+                "ldmxcsr [{saved}]",
+                saved = in(reg) &mut saved,
+                requested = in(reg) &requested,
+                dst = inout(xmm_reg) dst,
+                src = in($class) $src,
+                options(nostack, preserves_flags),
+            );
+        }
+        dst
+    }};
 }
 
 fn host_cvtsd2ss(x: f64, rc: u32) -> u32 {
-    use std::arch::x86_64::*;
-    with_host_rc(rc, || unsafe {
-        let b = _mm_set_sd(black_box(x));
-        let r = _mm_cvtsd_ss(_mm_setzero_ps(), b);
-        _mm_cvtss_f32(r).to_bits()
-    })
+    let dst = native_conversion!(rc, "cvtsd2ss {dst}, {src}", xmm_reg, x);
+    // SAFETY: the four lanes are initialized bit patterns.
+    unsafe { std::mem::transmute::<__m128i, [u32; 4]>(dst)[0] }
 }
 
 fn host_cvtpd2ps(d0: f64, d1: f64, rc: u32) -> [u32; 2] {
-    use std::arch::x86_64::*;
-    with_host_rc(rc, || unsafe {
-        let a = _mm_set_pd(black_box(d1), black_box(d0)); // lane0=d0, lane1=d1
-        let r = _mm_cvtpd_ps(a);
-        let mut out = [0f32; 4];
-        _mm_storeu_ps(out.as_mut_ptr(), r);
-        [out[0].to_bits(), out[1].to_bits()]
-    })
+    // SAFETY: these are the two binary64 lanes in instruction order.
+    let src = unsafe { std::mem::transmute::<[f64; 2], __m128d>([d0, d1]) };
+    let dst = native_conversion!(rc, "cvtpd2ps {dst}, {src}", xmm_reg, src);
+    let [a, b, _, _] = unsafe { std::mem::transmute::<__m128i, [u32; 4]>(dst) };
+    [a, b]
 }
 
 fn host_cvtdq2ps(ints: [i32; 4], rc: u32) -> [u32; 4] {
-    use std::arch::x86_64::*;
-    with_host_rc(rc, || unsafe {
-        let a = _mm_set_epi32(
-            black_box(ints[3]),
-            black_box(ints[2]),
-            black_box(ints[1]),
-            black_box(ints[0]),
-        );
-        let r = _mm_cvtepi32_ps(a);
-        let mut out = [0f32; 4];
-        _mm_storeu_ps(out.as_mut_ptr(), r);
-        [
-            out[0].to_bits(),
-            out[1].to_bits(),
-            out[2].to_bits(),
-            out[3].to_bits(),
-        ]
-    })
+    let src = unsafe { std::mem::transmute::<[i32; 4], __m128i>(ints) };
+    let dst = native_conversion!(rc, "cvtdq2ps {dst}, {src}", xmm_reg, src);
+    unsafe { std::mem::transmute::<__m128i, [u32; 4]>(dst) }
 }
 
 fn host_cvtsi2ss(i: i64, rc: u32) -> u32 {
-    use std::arch::x86_64::*;
-    with_host_rc(rc, || unsafe {
-        let r = _mm_cvtsi64_ss(_mm_setzero_ps(), black_box(i));
-        _mm_cvtss_f32(r).to_bits()
-    })
+    let dst = native_conversion!(rc, "cvtsi2ss {dst}, {src:r}", reg, i);
+    unsafe { std::mem::transmute::<__m128i, [u32; 4]>(dst)[0] }
 }
 
 fn host_cvtsi2sd(i: i64, rc: u32) -> u64 {
-    use std::arch::x86_64::*;
-    with_host_rc(rc, || unsafe {
-        let r = _mm_cvtsi64_sd(_mm_setzero_pd(), black_box(i));
-        _mm_cvtsd_f64(r).to_bits()
-    })
+    let dst = native_conversion!(rc, "cvtsi2sd {dst}, {src:r}", reg, i);
+    unsafe { std::mem::transmute::<__m128i, [u64; 2]>(dst)[0] }
+}
+
+#[test]
+fn native_reference_rounds_both_signs_and_restores_caller_mxcsr() {
+    #[allow(deprecated)]
+    fn csr() -> u32 {
+        // SAFETY: reading the current SSE state does not change it.
+        unsafe { std::arch::x86_64::_mm_getcsr() }
+    }
+    let before = csr();
+    // Halfway above 1.0 and below -1.0: only a directed mode that rounds
+    // away from zero changes the final magnitude bit.
+    let x = f64::from_bits(0x3ff0_0000_1000_0000);
+    for rc in MODES {
+        let actual = host_cvtpd2ps(x, -x, rc);
+        let after = csr();
+        assert_eq!(
+            actual,
+            [
+                0x3f80_0000 + u32::from(rc == UP),
+                0xbf80_0000 + u32::from(rc == DOWN)
+            ]
+        );
+        assert_eq!(after, before);
+    }
 }
 
 // ---- instruction encodings -------------------------------------------------
