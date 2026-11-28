@@ -94,8 +94,8 @@ use crate::pe_seeds::{EntryKind, Seed, handler_data_seeds, push_checked};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ScopeRecognition {
-    /// The handler's name: `__C_specific_handler` or `__GSHandlerCheck_SEH`
-    /// (an import thunk's import, an export, the caller's symbols).
+    /// The handler's name establishes its scope-table layout (from an
+    /// import, an export, or the caller's symbols).
     Name,
     /// No name; the handler's code is a measured `__C_specific_handler` or
     /// `__GSHandlerCheck_SEH` body.
@@ -404,10 +404,7 @@ pub(crate) fn seh_targets_of(
             functions[member].handler_kind = kind.clone();
         }
         match &resolved {
-            Some((kind, toolset)) if !matches!(kind, HandlerKind::Other(_)) => {
-                if !kind.has_scope_table() {
-                    continue;
-                }
+            Some((kind, toolset)) if kind.has_scope_table() => {
                 let how = if toolset.is_some() {
                     ScopeRecognition::Shape
                 } else {
@@ -435,6 +432,9 @@ pub(crate) fn seh_targets_of(
                     }
                 }
             }
+            // A known non-scope layout (such as a C++ FuncInfo) must never
+            // be reinterpreted by the structural fallback.
+            Some((kind, _)) if !matches!(kind, HandlerKind::Other(_)) => continue,
             _ => {
                 // No name and no shape, or a name this crate does not
                 // know: the structure decides, for every member or none.

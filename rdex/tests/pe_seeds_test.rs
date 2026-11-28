@@ -991,6 +991,42 @@ fn good_record() -> ScopeEntry {
 }
 
 #[test]
+fn aggregate_scope_provenance_uses_the_known_layout_not_the_dispatch_kind() {
+    let (file, _) = scope_fixture();
+    let image = PeImage::load(&file).expect("fixture loads");
+    let handler = image.base() + u64::from(GS_SEH_HANDLER_RVA);
+    for (label, expected) in [
+        (
+            Some("__C_specific_handler_noexcept"),
+            Some(ScopeRecognition::Name),
+        ),
+        (Some("private_noexcept"), Some(ScopeRecognition::Structure)),
+        (None, Some(ScopeRecognition::Structure)),
+        (Some("__CxxFrameHandler4"), None),
+    ] {
+        let symbols = |va| {
+            if va == handler {
+                label.map(str::to_owned)
+            } else {
+                None
+            }
+        };
+        let targets = read_pe_seh_targets_with(&image, &symbols).expect("reads");
+        let row = targets
+            .functions
+            .iter()
+            .find(|f| f.handler_rva == GS_SEH_HANDLER_RVA)
+            .unwrap();
+        assert_eq!(row.recognised, expected, "{label:?}");
+        assert_eq!(row.handler_kind, label.map(HandlerKind::from_name));
+        match expected {
+            Some(_) => assert_eq!(row.scope_table.as_ref().unwrap().entries, [good_record()]),
+            None => assert!(row.scope_table.is_none()),
+        }
+    }
+}
+
+#[test]
 fn seh_targets_name_every_handler_and_read_a_table_only_when_something_says_it_is_one() {
     let (file, _) = scope_fixture();
     let image = PeImage::load(&file).expect("loads");

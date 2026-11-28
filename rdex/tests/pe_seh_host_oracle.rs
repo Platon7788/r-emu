@@ -33,9 +33,9 @@
 //! `dumpbin` knows the scope-table handlers by their exact names and prints
 //! no table for their `_noexcept` builds (`__C_specific_handler_noexcept`,
 //! `__GSHandlerCheck_SEH_noexcept`), which take the same data; the reader
-//! recognises those by structure, and the oracle holds each such table to the
-//! structural test and to the PDB's name being such a build (measured: 52,
-//! every one of them).
+//! may know a wrapper by its exported name. A second pass masks the names
+//! of the PDB-labelled noexcept handlers and requires the same tables by
+//! structure alone, including on images that now expose a known name.
 //!
 //! The corpus: the eight x64 `System32` DLLs of the function-map oracle
 //! (PDBs from the local store), `seh.c` built by `cl.exe` x64 at `/Od`, `/O2`
@@ -136,7 +136,7 @@ const NON_SCOPE_GROUPS_TESTED_FLOOR: usize = 32;
 #[allow(dead_code)]
 const BY_SHAPE_FLOOR: usize = 234;
 
-/// Scope tables this reader recognised by **structure** alone, each held to
+/// Scope tables this reader recognised by **structure** with the name masked, each held to
 /// the structural test and to the PDB's name for its handler being a
 /// scope-table handler's `_noexcept` build — tables `dumpbin` itself does
 /// not print (`ucrtbase`'s 45 functions under `__C_specific_handler_noexcept`
@@ -368,6 +368,7 @@ fn the_seh_reader_agrees_with_dumpbin_on_every_handler_and_scope_table() {
     }
 
     let mut red: Vec<String> = Vec::new();
+    let mut unaided_structure = 0usize;
     let (mut tables_compared, mut groups_tested, mut by_shape, mut by_structure) =
         (0usize, 0usize, 0usize, 0usize);
     for (label, path, counted) in &subjects {
@@ -468,7 +469,54 @@ fn the_seh_reader_agrees_with_dumpbin_on_every_handler_and_scope_table() {
                     by_shape += 1;
                 }
                 if how == ScopeRecognition::Structure && *counted {
+                    unaided_structure += 1;
+                }
+            }
+        }
+        // Test the original structural population even when the file alone
+        // now names a wrapper. Select it from the independent PDB/dumpbin
+        // reference, not from the reader's classification. An opaque name
+        // is intentional: returning None would allow the export fallback.
+        let noexcept_handlers: BTreeSet<u32> = names_by_handler
+            .iter()
+            .filter(|(_, names)| {
+                names.iter().any(|n| {
+                    matches!(
+                        n.as_str(),
+                        "__C_specific_handler_noexcept" | "__GSHandlerCheck_SEH_noexcept"
+                    )
+                })
+            })
+            .map(|(&handler, _)| handler)
+            .collect();
+        if *counted && !noexcept_handlers.is_empty() {
+            let masked = rdex::read_pe_seh_targets_with(&image, &|va| {
+                let rva = u32::try_from(va.checked_sub(image.base())?).ok()?;
+                noexcept_handlers
+                    .contains(&rva)
+                    .then(|| "oracle_unknown".to_owned())
+            })
+            .expect("scope tables with reference handler names masked");
+            let masked_rows: BTreeMap<_, _> =
+                masked.functions.iter().map(|f| (f.begin, f)).collect();
+            for (&begin, d) in &dumped {
+                let Some((handler, _)) = &d.handler else {
+                    continue;
+                };
+                if !noexcept_handlers.contains(handler) {
+                    continue;
+                }
+                let direct = ours.get(&begin).and_then(|f| f.scope_table.as_ref());
+                let verified = masked_rows.get(&begin).is_some_and(|f| {
+                    f.handler_rva == *handler
+                        && direct.is_some()
+                        && f.recognised == Some(ScopeRecognition::Structure)
+                        && f.scope_table.as_ref() == direct
+                });
+                if verified {
                     by_structure += 1;
+                } else {
+                    red.push(format!("{label}: masking the noexcept handler name changed or lost the structural scope table for {begin:#x}"));
                 }
             }
         }
@@ -531,7 +579,7 @@ fn the_seh_reader_agrees_with_dumpbin_on_every_handler_and_scope_table() {
         }
     }
     eprintln!(
-        "TOTAL: {tables_compared} scope tables equal to dumpbin's, {groups_tested} non-scope handler groups shown to fail the structure, {by_shape} tables recognised by the handler's shape, {by_structure} by structure alone"
+        "TOTAL: {tables_compared} scope tables equal to dumpbin's, {groups_tested} non-scope handler groups shown to fail the structure, {by_shape} tables recognised by the handler's shape, {unaided_structure} by structure alone in the file-only view, {by_structure} by structure alone with noexcept names masked"
     );
     for (value, floor, name) in [
         (
