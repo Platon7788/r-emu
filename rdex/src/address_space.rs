@@ -398,7 +398,7 @@ impl AddressSpaceLayout {
                 trampolines: Band {
                     name: "import trampolines",
                     base: DEFAULT_TRAMPOLINE_BASE,
-                    size: trampoline_region_size(DEFAULT_TRAMPOLINE_SLOTS),
+                    size: trampoline_region_size(DEFAULT_TRAMPOLINE_SLOTS)?,
                 },
                 virtual_alloc: Band {
                     name: "VirtualAlloc",
@@ -432,7 +432,7 @@ impl AddressSpaceLayout {
                 trampolines: Band {
                     name: "import trampolines",
                     base: TRAMPOLINE_BASE_32,
-                    size: trampoline_region_size(DEFAULT_TRAMPOLINE_SLOTS),
+                    size: trampoline_region_size(DEFAULT_TRAMPOLINE_SLOTS)?,
                 },
                 virtual_alloc: Band {
                     name: "VirtualAlloc",
@@ -460,7 +460,7 @@ impl AddressSpaceLayout {
     /// cannot hold its own address. X6's point exactly: the sizing and the band
     /// are one decision.
     pub fn with_trampoline_slots(mut self, slots: usize) -> Result<Self> {
-        self.trampolines.size = trampoline_region_size(slots);
+        self.trampolines.size = trampoline_region_size(slots)?;
         self.trampoline_slots = slots;
         self.validate()?;
         Ok(self)
@@ -1150,7 +1150,7 @@ impl AddressSpaceLayout {
             }
         }
 
-        let needed = trampoline_region_size(self.trampoline_slots);
+        let needed = trampoline_region_size(self.trampoline_slots)?;
         if self.trampolines.size < needed {
             bail!(
                 "the trampoline band is {:#x} bytes but {} slots at a {TRAMPOLINE_STRIDE}-byte \
@@ -1290,18 +1290,50 @@ pub fn highest_free_top(
 /// Bytes `slots` trampolines occupy, rounded up to a whole page the way
 /// [`Trampolines::with_slots`](crate::winapi::Trampolines::with_slots) rounds.
 ///
-/// Saturating, so a slot count that cannot be expressed in bytes produces a
-/// region that [`AddressSpaceLayout::validate`] then refuses by width, rather
-/// than a wrapped size that would pass every check.
-fn trampoline_region_size(slots: usize) -> u64 {
-    let bytes = (slots as u64).saturating_mul(TRAMPOLINE_STRIDE);
-    let page = remu64::DEFAULT_PAGE_SIZE;
-    bytes.next_multiple_of(page).max(page)
+/// The backing's byte count is a host `usize`. Check both the multiplication
+/// and page rounding in that width before handing the span to guest validation.
+fn trampoline_region_size(slots: usize) -> Result<u64> {
+    let page = remu64::DEFAULT_PAGE_SIZE as usize;
+    let bytes = slots
+        .checked_mul(TRAMPOLINE_STRIDE as usize)
+        .and_then(|n| n.checked_next_multiple_of(page))
+        .context("trampoline slot count exceeds the host's page-aligned byte range")?;
+    Ok(bytes.max(page) as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_sizing_matches_wide_arithmetic_at_host_page_boundaries() {
+        let page = u128::from(remu64::DEFAULT_PAGE_SIZE);
+        let stride = u128::from(TRAMPOLINE_STRIDE);
+        let per_page = (page / stride) as usize;
+        let last_page = (usize::MAX / page as usize) * per_page;
+        for slots in [
+            0,
+            1,
+            per_page - 1,
+            per_page,
+            per_page + 1,
+            last_page - 1,
+            last_page,
+            last_page + 1,
+            usize::MAX,
+        ] {
+            let wide = (slots as u128 * stride).div_ceil(page).max(1) * page;
+            let expected = usize::try_from(wide).ok().map(|n| n as u64);
+            assert_eq!(
+                trampoline_region_size(slots).ok(),
+                expected,
+                "{slots} slots"
+            );
+        }
+        for layout in layouts() {
+            assert!(layout.with_trampoline_slots(usize::MAX).is_err());
+        }
+    }
 
     fn layouts() -> [AddressSpaceLayout; 2] {
         [
