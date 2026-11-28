@@ -196,6 +196,36 @@ fn fail(step: &str, detail: &str, code: u8) -> ExitCode {
     fail_with(&format!("GATE FAILED at step `{step}`"), detail, code)
 }
 
+/// Check the same host prerequisites used by the gate, without running its steps.
+fn check_gate_host() -> Result<(), String> {
+    let facts = HostFacts::detect();
+    let store_line = symbol_store_pass_line(&facts);
+    let metadata_line = metadata_store_pass_line(&facts);
+    let room_line = room_pass_line(&facts);
+    let optout_line = x86_optout_host_pass_line(&facts);
+    preflight(facts)?;
+    eprintln!("{store_line}");
+    eprintln!("{metadata_line}");
+    eprintln!("{room_line}");
+    eprintln!("{optout_line}");
+    eprintln!(
+        "host: x86-64 Windows with AVX — differential oracle prerequisites detected; {}; pefile {}",
+        semver_checks_version().unwrap_or_else(|| "cargo-semver-checks (version unknown)".into()),
+        pefile_version().unwrap_or_else(|| "(version unknown)".into())
+    );
+    Ok(())
+}
+
+pub(crate) fn run_gate_host() -> ExitCode {
+    match check_gate_host() {
+        Ok(()) => {
+            eprintln!("Host preflight passed; gate and benchmarks were not run.");
+            ExitCode::SUCCESS
+        }
+        Err(why) => fail_with("HOST PREFLIGHT FAILED", &why, 1),
+    }
+}
+
 pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     let started = Instant::now();
     // The host lock's wait over every test run, and how many there were.
@@ -206,23 +236,9 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     let total = GATE.len() + 1;
 
     eprintln!("== [1/{total}] preflight ==");
-    let facts = HostFacts::detect();
-    let store_line = symbol_store_pass_line(&facts);
-    let metadata_line = metadata_store_pass_line(&facts);
-    let room_line = room_pass_line(&facts);
-    let optout_line = x86_optout_host_pass_line(&facts);
-    if let Err(why) = preflight(facts) {
+    if let Err(why) = check_gate_host() {
         return fail("preflight", &why, 1);
     }
-    eprintln!("{store_line}");
-    eprintln!("{metadata_line}");
-    eprintln!("{room_line}");
-    eprintln!("{optout_line}");
-    eprintln!(
-        "host: x86-64 Windows with AVX — the differential oracle will really run; {}; pefile {}",
-        semver_checks_version().unwrap_or_else(|| "cargo-semver-checks (version unknown)".into()),
-        pefile_version().unwrap_or_else(|| "(version unknown)".into())
-    );
 
     // Which tree was this result about? Measured before the first step and again
     // after the last, because a gate is routinely run beside worktrees that

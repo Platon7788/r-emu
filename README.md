@@ -343,6 +343,7 @@ See more in [`remu64/examples`](remu64/examples) and [`rdex/examples`](rdex/exam
 cargo build --workspace
 cargo test  --workspace          # unit + integration + the differential oracle
 cargo clippy --workspace --all-targets
+cargo xtask gate-host            # host prerequisites only; no tests, timing or release marker
 cargo xtask gate                 # preflight, fmt --check, clippy -D warnings, clippy-no-pdb, the suite, api
 ```
 

@@ -80,6 +80,7 @@ fn usage() {
          \x20           host lock (see host-lock); `gate --no-host-lock` skips the\n\
          \x20           lock, for task GATELOCK's own tests, and its pass line\n\
          \x20           says \"ran without the host lock\"\n\
+         \x20 gate-host  check gate host prerequisites only; no tests, benchmarks or gate pass.\n\
          \x20 coverage  measure instruction coverage against real shipped binaries.\n\
          \x20           With no arguments, runs the checked-in reference sample in\n\
          \x20           remu64-coverage/samples/; further arguments are forwarded:\n\
@@ -216,6 +217,13 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         // `--no-host-lock` is for task GATELOCK's own tests only: the pass
         // line says so, and such a gate never moves the facts marker.
+        Some("gate-host") => {
+            if args.len() != 1 {
+                eprintln!("xtask: gate-host takes no arguments");
+                return ExitCode::from(2);
+            }
+            crate::gate::run_gate_host()
+        }
         Some("gate") => match crate::gate::gate_mode(&args[1..]) {
             Ok(mode) => run_gate(mode),
             Err(why) => {
