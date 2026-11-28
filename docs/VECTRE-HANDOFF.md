@@ -3968,8 +3968,44 @@ the next pair. With `--rehearse`, criterion/Hot also goes through two untimed
 warm-up pairs and 30 untimed sample pairs (15 in each order). The campaign
 refuses an incorrect second state even when the first matched.
 
-The driver does **not** time starts, engine construction, snapshot checks,
-compilation, or IPC. There is no measured ratio in this report. Process
-startup and Windows-model costs are distinct from either of these start
-boundaries. Actual timing still requires host admission, load monitoring
-throughout the paired run, and separate cold-first and reused-context results.
+The default and `--rehearse` paths never clock a start or produce a speed ratio.
+
+**Opt-in timing (idle Windows x64 only).** Under the default machine-wide host
+lock, check occupancy without building or loading either emulator:
+
+```text
+cargo +stable xtask host-lock -- python -E -s -B remu64/tests/peer_receipt/paired_worker.py --check-host
+```
+
+A successful check describes that window only: it does not reserve a future
+one. On an idle machine, use a **new, unused** build directory and output
+filename for each measurement. Run in the pinned wheel environment:
+
+```text
+cargo +stable xtask host-lock -- python -E -s -B remu64/tests/peer_receipt/paired_worker.py --measure-hot --build-dir target/verification/paired-hot-run-01 > paired-hot-run-01.json
+python -B remu64/tests/peer_receipt/paired_worker.py --verify-hot paired-hot-run-01.json
+```
+
+The clocked mode first refuses competing builders, then builds from a clean
+checkout and checks all six shapes with the clock off. After nine consecutive
+five-second windows at no more than 2% total busy CPU, it runs **only**
+`criterion/Hot` (100,000 guest instructions per start). Two unclocked warmup
+pairs precede 30 clocked pairs, half in each execution order. A new context
+is created for each pair; *first* and *reused* mean the first and second start
+on that context, **not** cold and warm hardware caches. Engine setup, state
+snapshots, scheduling and load sampling are outside the clocked calls.
+
+The worker checks for builders at pair boundaries, bounds the gaps between
+observations, and checks system busy time minus this process's CPU time over
+overlapping windows (at least 250 ms) and over the whole campaign. This is a
+sampled load check on a single Windows processor group, not CPU isolation.
+Exit 75 means no accepted timing: a busy preflight starts no clocks, and a
+mid-run refusal discards all partial intervals. No bypass or retry is implied.
+
+The receipt contains both raw nanosecond intervals for each engine, verification
+of the fixed states, observed load, and separate first/reused summaries with
+medians by execution order. The ratio is **Unicorn time / Remu64 time** within
+each pair. It describes the specified public calls, not process startup, other
+workloads, VectRE, or the overall speed of either emulator. Offline replay
+checks the observations and recomputes the summaries; it cannot authenticate
+who produced a receipt and never runs commands from it.
