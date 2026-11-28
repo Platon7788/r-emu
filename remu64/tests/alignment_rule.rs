@@ -632,6 +632,56 @@ fn host_can_answer_everything() -> bool {
     complete
 }
 
+/// Keep the per-encoding comparisons on every host. Coverage floors and the
+/// zero-unmeasurable requirement apply only when the host advertises every feature.
+fn alignment_failures(
+    over_eager: &[String],
+    missing: &[String],
+    complete: bool,
+    unmeasurable: &[String],
+    positives: usize,
+    negatives: usize,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if !over_eager.is_empty() {
+        failures.push(format!(
+            "remu64 raises #GP where the hardware does not, which halts working \
+             code with an error indistinguishable from a real fault:\n    {}",
+            over_eager.join("\n    ")
+        ));
+    }
+    if !missing.is_empty() {
+        failures.push(format!(
+            "remu64 executes an encoding the hardware refuses:\n    {}",
+            missing.join("\n    ")
+        ));
+    }
+    if !complete {
+        return failures;
+    }
+    if !unmeasurable.is_empty() {
+        failures.push(format!(
+            "this host has every feature the population needs, yet {} encodings \
+             faulted at displacement 0 and were not classified:\n    {}",
+            unmeasurable.len(),
+            unmeasurable.join("\n    ")
+        ));
+    }
+    if positives < POSITIVE_FLOOR {
+        failures.push(format!(
+            "{positives} encodings refuse a misaligned operand, below the floor of \
+             {POSITIVE_FLOOR}"
+        ));
+    }
+    if negatives < NEGATIVE_FLOOR {
+        failures.push(format!(
+            "{negatives} encodings run at every displacement, below the floor of \
+             {NEGATIVE_FLOOR}"
+        ));
+    }
+    failures
+}
+
 /// The whole of it: build the population, ask both engines, compare.
 #[test]
 fn the_engine_agrees_with_the_host() {
@@ -658,10 +708,11 @@ fn the_engine_agrees_with_the_host() {
         population.push((name, code, inst, bytes));
     }
 
-    // `ALIGN_DUMP=1` lists the population by name. It is what turns a failing
+    // `ALIGN_DUMP=1` lists the population by name and prints each measured pair. It is what turns a failing
     // `POPULATION_FLOOR` from "one encoding went missing" into a diff naming
     // which one, and it is how the numbers in this file's header were read off.
-    if std::env::var("ALIGN_DUMP").as_deref() == Ok("1") {
+    let dump = std::env::var("ALIGN_DUMP").as_deref() == Ok("1");
+    if dump {
         for row in &population {
             println!("POP {}", row.0);
         }
@@ -716,6 +767,9 @@ fn the_engine_agrees_with_the_host() {
     let mut missing: Vec<String> = Vec::new();
     for (name, theirs) in &host_refusals {
         let ours = &engine_refusals[name];
+        if dump {
+            println!("ALIGN {name} host={theirs:?} guest={ours:?}");
+        }
         if ours == theirs {
             continue;
         }
@@ -744,42 +798,15 @@ fn the_engine_agrees_with_the_host() {
         unmeasurable.len()
     );
 
-    assert!(
-        over_eager.is_empty(),
-        "remu64 raises #GP where the hardware does not, which halts working \
-         code with an error indistinguishable from a real fault:\n    {}",
-        over_eager.join("\n    ")
+    let failures = alignment_failures(
+        &over_eager,
+        &missing,
+        complete,
+        &unmeasurable,
+        positives,
+        negatives,
     );
-    assert!(
-        missing.is_empty(),
-        "remu64 executes an encoding the hardware refuses:\n    {}",
-        missing.join("\n    ")
-    );
-
-    if !complete {
-        // The floors below were measured on a host that could run everything.
-        // Comparing them against a partial run is how a floor gets lowered to
-        // fit a machine rather than a change.
-        return;
-    }
-    assert!(
-        unmeasurable.is_empty(),
-        "this host has every feature the population needs, yet {} encodings \
-         faulted at displacement 0 and were not classified:\n    {}",
-        unmeasurable.len(),
-        unmeasurable.join("\n    ")
-    );
-    assert!(
-        positives >= POSITIVE_FLOOR,
-        "{positives} encodings refuse a misaligned operand, below the floor of \
-         {POSITIVE_FLOOR}"
-    );
-    assert!(
-        negatives >= NEGATIVE_FLOOR,
-        "{negatives} encodings run at every displacement, below the floor of \
-         {NEGATIVE_FLOOR} — a fall here is an over-eager #GP that the \
-         per-encoding comparison above should already have named"
-    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The displacements are the measurement, so a change to them is a change to
@@ -821,4 +848,40 @@ fn the_population_is_taken_from_the_surface_file() {
     // Refused by `engine/evex.rs`'s guard rather than executed, which is why
     // `VMOVDQA32`'s arm in `required_operand_alignment` is unreachable today.
     assert!(!executes.contains("EVEX_Vmovdqa32_xmm_k1z_xmmm128"));
+}
+
+/// Each cause is reported on the same run; partial coverage is not permission
+/// to ignore a disagreement on an encoding that was actually measured.
+#[test]
+fn alignment_report_preserves_every_independent_failure() {
+    let over = ["extra row".to_string()];
+    let missing = ["missing row".to_string()];
+    let unknown = ["unmeasured row".to_string()];
+    for bits in 0_u8..64 {
+        let set = |bit: u8| bits & (1 << bit) != 0;
+        let complete = set(0);
+        let issues = alignment_failures(
+            if set(1) { &over } else { &[] },
+            if set(2) { &missing } else { &[] },
+            complete,
+            if set(3) { &unknown } else { &[] },
+            POSITIVE_FLOOR - usize::from(set(4)),
+            NEGATIVE_FLOOR - usize::from(set(5)),
+        );
+        let text = issues.join("\n");
+        let expected = [
+            (set(1), "extra row"),
+            (set(2), "missing row"),
+            (complete && set(3), "unmeasured row"),
+            (complete && set(4), "encodings refuse a misaligned operand"),
+            (complete && set(5), "encodings run at every displacement"),
+        ];
+        assert_eq!(
+            issues.len(),
+            expected.iter().filter(|(yes, _)| *yes).count()
+        );
+        for (required, message) in expected {
+            assert_eq!(text.contains(message), required, "case {bits}: {text}");
+        }
+    }
 }
