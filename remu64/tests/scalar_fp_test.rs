@@ -507,3 +507,52 @@ fn exceptional_mul_div_use_guest_denormal_controls_only() {
         }
     }
 }
+
+/// MIN/MAX choose the second source on ties or NaNs, but a nonzero subnormal
+/// is not tied with zero unless the *guest* enables DAZ.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn min_max_order_subnormals_using_guest_daz_only() {
+    const SIGN: u32 = 1 << 31;
+    const MIN: u64 = 0x1000;
+    const MAX: u64 = MIN + 4;
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(MIN, 0x1000, Permission::ALL).unwrap();
+    e.memory
+        .write(MIN, &[0xf3, 0x0f, 0x5d, 0xc1, 0xf3, 0x0f, 0x5f, 0xc1])
+        .unwrap();
+    let supported = mxcsr_mask::host_mxcsr_mask();
+    // (instruction, inputs, expected (result, raised status) without/with guest DAZ)
+    let rows = [
+        (MIN, SIGN | 1, SIGN, [(SIGN | 1, 2), (SIGN, 0)]),
+        (MAX, 1, 0, [(1, 2), (0, 0)]),
+        (MAX, SIGN | 1, SIGN | 2, [(SIGN | 1, 2), (SIGN, 0)]),
+        (MIN, 2, 1, [(1, 2), (0, 0)]),
+        (MAX, 0, SIGN, [(SIGN, 0); 2]),
+        (MIN, SIGN, 0, [(0, 0); 2]),
+        (MIN, 0x7fc00001, 0x7f800002, [(0x7f800002, 1); 2]),
+        (MAX, 0x7f800002, 0x3f800000, [(0x3f800000, 1); 2]),
+    ];
+    for host in [0x40, 0, 0x8000, 0x8040] {
+        if host & !supported != 0 {
+            continue;
+        }
+        for (ip, a, b, expected) in rows {
+            for (daz, (value, flags)) in expected.into_iter().enumerate() {
+                let guest = 0x1f90 | ((daz as u32) << 6);
+                let upper = 0x1234_abcd_u128 << 96;
+                e.cpu.mxcsr = guest;
+                e.xmm_write(Register::XMM0, upper | u128::from(a));
+                e.xmm_write(Register::XMM1, u128::from(b));
+                let (ran, after) = with_host_controls(host, || e.emu_start(ip, ip + 4, 0, 1));
+                ran.unwrap();
+                assert_eq!(
+                    (e.xmm_read(Register::XMM0), e.cpu.mxcsr),
+                    (upper | u128::from(value), guest | flags),
+                    "ip={ip:x} host={host:x} guest={guest:x}"
+                );
+                assert_eq!(after, host | 0x1f80);
+            }
+        }
+    }
+}

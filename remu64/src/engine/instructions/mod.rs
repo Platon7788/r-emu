@@ -32,6 +32,7 @@ use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use iced_x86::{Instruction, OpKind};
+use std::cmp::Ordering;
 
 /// Mask covering the low `width` bytes (width is 2, 4, or 8).
 ///
@@ -592,6 +593,26 @@ pub(crate) fn sse_unary<T: SseFloat>(src: T, op: impl FnOnce(T) -> T) -> T {
     }
 }
 
+/// Compare IEEE binary32/binary64 lanes after application of guest DAZ.
+/// Non-NaN magnitudes increase with their unsigned encodings. Negating
+/// the magnitude for negative values reverses that order and maps both
+/// signed zeros to the same key without running a host FP comparison.
+fn sse_order<T: SseFloat>(a: T, b: T) -> Option<Ordering> {
+    let sign = 1u64 << (T::LANE_BITS - 1);
+    let infinity = sign - (1 << T::MANT_BITS);
+    let key = |x: T| {
+        let bits = x.to_lane() as u64;
+        let magnitude = bits & (sign - 1);
+        if magnitude > infinity {
+            None // unordered, including signaling NaNs; leave the source bits alone
+        } else {
+            let value = magnitude as i64;
+            Some(if bits & sign != 0 { -value } else { value })
+        }
+    };
+    Some(key(a)?.cmp(&key(b)?))
+}
+
 /// One lane of `MAXPS`/`MAXPD`/`MAXSS`/`MAXSD`, and of their VEX forms.
 ///
 /// **This is not `f64::max`, and the difference is the whole point.** The SDM's
@@ -620,15 +641,23 @@ pub(crate) fn sse_unary<T: SseFloat>(src: T, op: impl FnOnce(T) -> T) -> T {
 /// `f64::max` gets both wrong: it propagates the *non*-NaN operand, and its own
 /// documentation says that for inputs that compare equal — precisely the two
 /// zeros — "either input may be returned non-deterministically".
-pub(crate) fn sse_max<T: SseFloat + PartialOrd>(src1: T, src2: T) -> T {
-    if src1 > src2 { src1 } else { src2 }
+pub(crate) fn sse_max<T: SseFloat>(src1: T, src2: T) -> T {
+    if sse_order(src1, src2) == Some(Ordering::Greater) {
+        src1
+    } else {
+        src2
+    }
 }
 
 /// One lane of `MINPS`/`MINPD`/`MINSS`/`MINSD`. [`sse_max`]'s argument with the
 /// comparison reversed: `MIN(-0.0, +0.0)` is `+0.0`, and a NaN in either source
 /// returns the second operand as it stands.
-pub(crate) fn sse_min<T: SseFloat + PartialOrd>(src1: T, src2: T) -> T {
-    if src1 < src2 { src1 } else { src2 }
+pub(crate) fn sse_min<T: SseFloat>(src1: T, src2: T) -> T {
+    if sse_order(src1, src2) == Some(Ordering::Less) {
+        src1
+    } else {
+        src2
+    }
 }
 
 /// One lane of `RCPPS`/`RCPSS`.
