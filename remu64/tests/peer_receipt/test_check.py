@@ -27,10 +27,28 @@ class ReceiptTests(unittest.TestCase):
             check.pinned(check.HERE / "unicorn.jsonl.gz", check.INPUT_SHA)
 
     def test_no_missing_duplicate_or_relabelled_simd_rows(self):
-        rows = [f"backend=remu64 id={i} peer=unmeasured" for i in check.SIMD]
+        rows = self.rows()
+        self.assertEqual(check.unmeasured("\n".join(rows)), list(check.SIMD))
         for invalid in (rows[:-1], rows + rows[:1], [r.replace("unmeasured", "measured") for r in rows]):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 check.unmeasured("\n".join(invalid))
+
+    @staticmethod
+    def rows():
+        fields = "id code lhs rhs mxcsr_in xmm0 xmm1 mxcsr_out rip".split()
+        return ["backend=remu64 " + " ".join(f"{k}={v}" for k, v in zip(fields, row, strict=True))
+                + " peer=unmeasured" for row in check.columns(check.HERE / "simd-state.tsv")]
+
+    def test_each_input_and_result_field_is_required_and_checked(self):
+        rows = self.rows()
+        original = rows[0].split()
+        for idx in range(2, 10):  # opcode through RIP
+            key, value = original[idx].split("=")
+            changed = f"{key}={int(value, 16) ^ 1:0{len(value)}x}"
+            for replacement in ([changed], [], [changed, original[idx]]):
+                tokens = original[:idx] + replacement + original[idx + 1:]
+                with self.subTest(key=key, replacement=replacement), self.assertRaises(ValueError):
+                    check.unmeasured("\n".join([" ".join(tokens), *rows[1:]]))
 
 
 if __name__ == "__main__":

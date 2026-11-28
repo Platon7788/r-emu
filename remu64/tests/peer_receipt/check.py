@@ -90,13 +90,25 @@ def scalar_evidence(table=TABLE):
 
 
 def unmeasured(stdout):
+    # These are Remu64 observations checked against native SSE2, not peer data.
+    keys = "id code lhs rhs mxcsr_in xmm0 xmm1 mxcsr_out rip".split()
+    reference = columns(HERE / "simd-state.tsv")
+    if [r[0] for r in reference] != list(SIMD):
+        raise ValueError("missing, duplicate or reordered SIMD reference rows")
+    expected = {r[0]: dict(zip(keys, r, strict=True), backend="remu64", peer="unmeasured")
+                for r in reference}
     rows = []
     for line in stdout.splitlines():
         if line.startswith("backend=remu64 "):
-            fields = dict(token.split("=", 1) for token in line.split())
-            if fields.get("peer") != "unmeasured":
-                raise ValueError("unexpected SIMD peer evidence")
-            rows.append(fields["id"])
+            tokens = line.split()
+            fields = dict(token.split("=", 1) for token in tokens)
+            name = fields.get("id")
+            if len(fields) != len(tokens) or name not in expected or fields.keys() != expected[name].keys():
+                raise ValueError(f"{name}: invalid SIMD observation fields")
+            for key, value in expected[name].items():
+                if fields[key] != value:
+                    raise ValueError(f"{name}: SIMD {key} differs from reference")
+            rows.append(name)
     if sorted(rows) != sorted(SIMD):
         raise ValueError("missing, unknown or duplicate SIMD observations")
     return rows

@@ -2468,6 +2468,11 @@ from a checkout with the standalone consumer's stable dependencies cached.
 It authenticates the archived input and output bytes by their pinned SHA-256,
 checks that the checked-in scalar table describes the same initial state and
 observed final state, then runs the current standalone Rust consumer offline.
+For each of the eight SIMD rows it also checks the reported opcode, operands,
+incoming MXCSR, both XMM registers, outgoing MXCSR and RIP against the
+[native-checked Remu64 states](../remu64/tests/peer_receipt/simd-state.tsv).
+A missing, repeated or changed field fails the audit. These are not Unicorn
+observations.
 It outputs one JSON report. Audit success (exit 0) does **not** admit a timing
 row. Use `--require-timing-row ID` for that decision: exit 2 means the row
 is not admitted; exit 1 means no valid audit. Today all twelve rows are
