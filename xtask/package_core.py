@@ -24,6 +24,12 @@ linker first. Extract the entire archive, then run from the host/ directory:
     {RUN}
 
 The example distinguishes normal completion, refusal and an unmapped fetch.
+To check cross-page data access, data hook order, stop and resume, run:
+
+    {RUN} --example memory_hooks
+
+Expect eight JSON lines, covering owned and copy-on-write memory.
+
 To embed the core in another project, add remu64 as a path dependency pointing
 at engine-kit/remu64. Cargo reads source configuration from the caller, not
 from a dependency: pass --config with the path to engine-kit/.cargo/config.toml
@@ -89,9 +95,15 @@ def make_kit(output):
         meta = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))["package"]
         package = "\n".join(f"{k} = {json.dumps(meta[k])}"
                             for k in ("name", "version", "edition", "rust-version"))
+        # Preserve the example's module path into the Cargo-packaged engine tests.
+        example = CLIENT / "examples" / "memory_hooks.rs"
+        target = engine / example
+        target.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / example, target)
         (host / "Cargo.toml").write_text(
             f"[package]\n{package}\npublish = false\n\n[workspace]\nresolver = \"3\"\n"
-            '\n[dependencies]\nremu64 = { path = "../engine-kit/remu64" }\n',
+            '\n[dependencies]\nremu64 = { path = "../engine-kit/remu64" }\n'
+            f'\n[[example]]\nname = "memory_hooks"\npath = "../engine-kit/{example.as_posix()}"\n',
             encoding="utf-8", newline="\n")
         shutil.copyfile(source / "Cargo.lock", host / "Cargo.lock")
         shutil.copyfile(source / "examples/checked_run.rs", host / "src/main.rs")

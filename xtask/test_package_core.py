@@ -31,6 +31,8 @@ class OfflineKit(unittest.TestCase):
             self.assertEqual(status["commit"], kit.clean_revision())
             self.assertFalse(status["release_accepted"])
             self.assertIn(kit.RUN, (relocated / "README.md").read_text(encoding="utf-8"))
+            self.assertIn(kit.RUN + " --example memory_hooks",
+                          (relocated / "README.md").read_text(encoding="utf-8"))
             home, target = work / "empty-home", work / "build"
             home.mkdir()
             env = dict(os.environ, CARGO_HOME=str(home), CARGO_TARGET_DIR=str(target),
@@ -50,6 +52,15 @@ class OfflineKit(unittest.TestCase):
                 "completed eax=42", "declined rip=0x1003 mxcsr=0x1f00 prior_eax=41",
                 "unmapped fetch at 0x2000",
             ])
+            hooks = subprocess.check_output(
+                args + ["run", "--locked", "--offline", "--example", "memory_hooks"],
+                cwd=client, env=env, text=True)
+            rows = [json.loads(line) for line in hooks.splitlines()]
+            counts = {"off": 0, "on": 96, "on-off": 3, "off-on": 93}
+            self.assertCountEqual(
+                [(row["backing"], row["observer"], len(row["events"])) for row in rows],
+                [(backing, observer, count) for backing in ("owned", "cow")
+                 for observer, count in counts.items()])
             self.assertEqual(hashlib.sha256((client / "Cargo.lock").read_bytes()).hexdigest(),
                              status["consumer_lock_sha256"])
             self.assertFalse((home / "registry/cache").exists())
