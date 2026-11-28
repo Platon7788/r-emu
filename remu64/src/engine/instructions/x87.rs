@@ -39,31 +39,6 @@ pub(crate) const X87_LEGACY_CONTROL_AREA: std::ops::Range<usize> = 0..24;
 /// The eight ST slots — see [`X87_LEGACY_CONTROL_AREA`].
 pub(crate) const X87_LEGACY_REGISTER_AREA: std::ops::Range<usize> = 32..160;
 
-/// MXCSR_MASK, at offset 28 of the legacy save image: the bits of MXCSR this
-/// processor implements, and therefore the bits `LDMXCSR` will accept without
-/// raising `#GP`.
-///
-/// The original reference CPU reported 0x0000_FFFF. The guest implements those
-/// sixteen bits (six exception flags, DAZ, six exception masks, RC and FTZ).
-/// A host advertising AMD MisAlignSse can additionally report bit 17 (MM).
-/// This guest does not advertise or implement MM. The native FXSAVE/CPUID
-/// comparison in `tests/mxcsr_mask_test.rs` checks that distinction.
-///
-/// It lives here, next to the rest of the legacy-image layout, because it is
-/// one field of one layout and it is written from two places — `FXSAVE` and
-/// the XSAVE family's component-1 save. Those two used to hold two different
-/// constants, `0xFFFF_FFFF` and `0x0000_FFFF`, for the same four bytes at the
-/// same offset; the first was wrong, and the reason it could be wrong for as
-/// long as it was is that nothing tied the two together. The same lesson as
-/// the x87 half of this image, which had two implementations until they
-/// disagreed.
-///
-/// It is also the mask the engine applies when *loading* MXCSR — from
-/// `LDMXCSR`, `FXRSTOR` or `XRSTOR` — which is what makes the reported value
-/// true rather than decorative: a bit this constant says is unimplemented is a
-/// bit no guest can set.
-pub(crate) const MXCSR_MASK: u32 = 0x0000_FFFF;
-
 /// The sixteen XMM registers in the order `FXSAVE`/`FXRSTOR` lay them out —
 /// the same order, and the same 16-byte stride from offset 160, that the SSE
 /// component of an XSAVE area uses.
@@ -2410,7 +2385,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.store_x87_legacy_state(&mut image);
 
         image[24..28].copy_from_slice(&self.engine.cpu.mxcsr.to_le_bytes());
-        image[28..32].copy_from_slice(&MXCSR_MASK.to_le_bytes());
+        image[28..32].copy_from_slice(&self.engine.cpu.mxcsr_mask().to_le_bytes());
 
         let count = self.fxsave_xmm_registers();
         for (i, reg) in XMM_REGISTERS.into_iter().take(count).enumerate() {
@@ -2494,8 +2469,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // the field is reserved and an image carrying garbage there must not be
         // able to set them. Same constant this handler's inverse *reports* at
         // offset 28, so the claim and the enforcement cannot drift.
-        self.engine.cpu.mxcsr =
-            u32::from_le_bytes(image[24..28].try_into().expect("four bytes")) & MXCSR_MASK;
+        self.engine.cpu.mxcsr = u32::from_le_bytes(image[24..28].try_into().expect("four bytes"))
+            & self.engine.cpu.mxcsr_mask();
 
         let count = self.fxsave_xmm_registers();
         for (i, reg) in XMM_REGISTERS.into_iter().take(count).enumerate() {

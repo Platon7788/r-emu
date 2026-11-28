@@ -935,6 +935,15 @@ impl Default for CpuState {
 }
 
 impl CpuState {
+    /// MXCSR control and status bits supported by this virtual CPU.
+    ///
+    /// This is the mask reported by FXSAVE, not the current value of MXCSR
+    /// or a property of the host. Use it when serializing guest CPU state.
+    /// The fixed guest includes DAZ and does not advertise AMD MisAlignSse (MM).
+    pub const fn mxcsr_mask(&self) -> u32 {
+        0x0000_ffff
+    }
+
     /// The state a user-mode thread actually starts in, not an all-zero
     /// struct.
     ///

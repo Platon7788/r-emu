@@ -143,12 +143,6 @@ pub const CONTEXT_FULL: u32 = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATI
 /// `CONTEXT_FULL | CONTEXT_SEGMENTS` (`0x10000f`), measured 2026-09-18.
 pub const CAPTURED_CONTEXT_FLAGS: u32 = CONTEXT_FULL | CONTEXT_SEGMENTS;
 
-/// `MXCSR_MASK` as the host's FXSAVE reports it: the sixteen defined bits.
-/// `remu64` measured the same value on this CPU for its own `FXSAVE`
-/// (`remu64/tests/mxcsr_mask_test.rs`), and the capture writes it into the
-/// image's mask slot as the host's capture does.
-const MXCSR_MASK: u32 = 0x0000_ffff;
-
 /// The segment selectors of a 64-bit user-mode thread, in the order the
 /// record stores them: `CS`, `DS`, `ES`, `FS`, `GS`, `SS`. Read from the
 /// engine, whose x64 selectors [`crate::VMContext::new`] sets to the values
@@ -304,7 +298,7 @@ pub fn write_full(
     let mxcsr_at = (CONTEXT_FLT_SAVE_MXCSR - CONTEXT_FLT_SAVE) as usize;
     let mask_at = (CONTEXT_FLT_SAVE_MXCSR_MASK - CONTEXT_FLT_SAVE) as usize;
     flt_save[mxcsr_at..mxcsr_at + 4].copy_from_slice(&mxcsr.to_le_bytes());
-    flt_save[mask_at..mask_at + 4].copy_from_slice(&MXCSR_MASK.to_le_bytes());
+    flt_save[mask_at..mask_at + 4].copy_from_slice(&engine.cpu.mxcsr_mask().to_le_bytes());
     let mut st = [[0u8; 16]; 8];
     for (index, slot) in st.iter_mut().enumerate() {
         slot[..10].copy_from_slice(&fpu.read_st(index as u8).to_bytes());

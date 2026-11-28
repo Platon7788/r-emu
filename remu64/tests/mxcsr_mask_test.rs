@@ -121,6 +121,20 @@ fn saved_mxcsr_mask(engine: &mut Engine<remu64::OwnedMemory>, code: &[u8]) -> u3
     engine.memory.read_u32(AREA + 28).unwrap()
 }
 
+/// The public capability describes the guest CPU, not its current rounding mode,
+/// sticky flags, or the machine running remu64. Keep the saved value independent.
+#[test]
+fn public_mxcsr_mask_is_independent_of_live_state() {
+    let mut e = engine();
+    let save = assemble(|a| a.fxsave64(ptr(rsi)));
+    for live in [0, 0x1f80, 0xffc1] {
+        e.cpu.mxcsr = live;
+        assert_eq!(e.cpu.mxcsr_mask(), MEASURED_MXCSR_MASK);
+        assert_eq!(saved_mxcsr_mask(&mut e, &save), e.cpu.mxcsr_mask());
+        assert_eq!(e.memory.read_u32(AREA + 24).unwrap(), live);
+    }
+}
+
 /// `FXSAVE64` reports the measured mask — it used to report `0xFFFF_FFFF`.
 #[test]
 fn fxsave_reports_the_measured_mxcsr_mask() {

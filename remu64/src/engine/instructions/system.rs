@@ -1,4 +1,4 @@
-use super::x87::{MXCSR_MASK, X87_LEGACY_CONTROL_AREA, X87_LEGACY_REGISTER_AREA, XMM_REGISTERS};
+use super::x87::{X87_LEGACY_CONTROL_AREA, X87_LEGACY_REGISTER_AREA, XMM_REGISTERS};
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
@@ -997,7 +997,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         let addr = self.calculate_memory_address(inst, 0)?;
         let value = self.read_memory_32(addr)?;
-        self.engine.cpu.mxcsr = value & MXCSR_MASK;
+        self.engine.cpu.mxcsr = value & self.engine.cpu.mxcsr_mask();
         Ok(())
     }
 
@@ -1234,7 +1234,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.write_memory_sized(addr + 24, mxcsr as u64, 4)?;
         // The same constant FXSAVE writes to the same four bytes of the same
         // layout; see `MXCSR_MASK`, which was settled by executing FXSAVE.
-        self.write_memory_sized(addr + 28, MXCSR_MASK as u64, 4)
+        self.write_memory_sized(addr + 28, u64::from(self.engine.cpu.mxcsr_mask()), 4)
     }
 
     /// How many XMM/YMM registers the XSAVE family saves and restores in the
@@ -1540,10 +1540,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             return Ok(());
         }
         let mxcsr = self.read_memory_32(addr + 24)?;
-        if mxcsr & !MXCSR_MASK != 0 {
+        let mask = self.engine.cpu.mxcsr_mask();
+        if mxcsr & !mask != 0 {
             return Err(EmulatorError::FaultsInUserMode(format!(
                 "XRSTOR of an image whose MXCSR = {mxcsr:#010x} sets bits outside \
-                 MXCSR_MASK = {MXCSR_MASK:#010x}, which this processor reports as \
+                 MXCSR_MASK = {mask:#010x}, which this processor reports as \
                  unimplemented (#GP)"
             )));
         }
