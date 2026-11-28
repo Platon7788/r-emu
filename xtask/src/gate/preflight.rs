@@ -99,7 +99,7 @@ pub(crate) struct HostFacts {
     /// the same file.
     pub(crate) metadata_root: String,
     /// The build directory (`CARGO_TARGET_DIR`, else `<workspace>/target`),
-    /// the free bytes on its drive and the bytes already under it (task
+    /// the free bytes on its drive and the host debug build credit (task
     /// HOSTGUARD): a drive that fills mid-build crashed rustc with an access
     /// violation that named no disk.
     pub(crate) build_room: Room,
@@ -271,17 +271,31 @@ impl HostFacts {
     }
 }
 
-/// The room under the build directory, with the bytes already in it: a
-/// warm directory needs only what a gate run adds, a cold one what a whole
-/// build writes ([`build_room_needed`]).
+/// Measure free space on the target volume; estimate reuse only from the
+/// host debug directories the gate builds in.
 fn build_room(workspace: &Path) -> Room {
     let dir = build_dir(workspace);
-    let used = if dir.is_dir() { dir_size(&dir).0 } else { 0 };
-    Room::measure(&dir, used)
+    Room::measure(&dir, host_debug_credit(&dir))
+}
+
+fn host_debug_credit(dir: &Path) -> u64 {
+    // Check each entry point before descending: dir_size skips links inside
+    // a tree, but read_dir on a junction at its root would follow it.
+    let plain_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+    let debug = dir.join("debug");
+    if !plain_dir(dir) || !plain_dir(&debug) {
+        return 0;
+    }
+    ["deps", "build"]
+        .map(|name| debug.join(name))
+        .iter()
+        .filter(|p| plain_dir(p))
+        .map(|p| dir_size(p).0)
+        .fold(0, u64::saturating_add)
 }
 
 /// What the build directory's drive must have free: what a cold gate run
-/// writes less what is already there, but never less than what a warm run
+/// writes less the host debug credit, but never less than what a warm run
 /// was measured to add — both with their margin.
 pub(crate) fn build_room_needed(used: u64) -> u64 {
     BUILD_COLD_NEEDED
@@ -314,7 +328,7 @@ pub(crate) fn room_problems(build: &Room, temp: &Room) -> Vec<String> {
         match &build.free {
             Err(why) => lines.push(unreadable(build, why, need)),
             Ok(free) if *free < need => lines.push(format!(
-                "  - {build_drive} has {} free and the gate needs {} there: the build directory {} needs {} (it holds {} now) and the temp directory {}, where the test step's api-scratch test builds a worktree with cargo-semver-checks, needs {}; a drive that fills mid-run crashes rustc with an access violation or fails that test with os error 112, and neither names the disk. Free {} on {build_drive}; {fix_build}; or {fix_temp}",
+                "  - {build_drive} has {} free and the gate needs {} there: the build directory {} needs {} ({} credited from host debug outputs) and the temp directory {}, where the test step's api-scratch test builds a worktree with cargo-semver-checks, needs {}; a drive that fills mid-run crashes rustc with an access violation or fails that test with os error 112, and neither names the disk. Free {} on {build_drive}; {fix_build}; or {fix_temp}",
                 gb(*free),
                 gb(need),
                 build.path,
@@ -330,7 +344,7 @@ pub(crate) fn room_problems(build: &Room, temp: &Room) -> Vec<String> {
         match &build.free {
             Err(why) => lines.push(unreadable(build, why, build_need)),
             Ok(free) if *free < build_need => lines.push(format!(
-                "  - {build_drive} has {} free and the gate needs {} there: the build directory {} holds {} and a cold gate run fills it to {} (a warm one adds up to {}), and a drive that fills mid-build crashes rustc with an access violation that names no disk. Free {} on {build_drive}; {fix_build}",
+                "  - {build_drive} has {} free and the gate needs {} there: the build directory {} has {} of host debug credit and a cold gate run needs {} (a warm one adds up to {}), and a drive that fills mid-build crashes rustc with an access violation that names no disk. Free {} on {build_drive}; {fix_build}",
                 gb(*free),
                 gb(build_need),
                 build.path,
@@ -382,7 +396,7 @@ pub(crate) fn room_pass_line(facts: &HostFacts) -> String {
         Err(_) => "?".to_string(),
     };
     format!(
-        "room: build directory {} on {} ({} free, {} needed, {} there now); temp directory {} on {} ({} free, {} needed, {} of at most {TEMP_PATH_MAX} characters)",
+        "room: build directory {} on {} ({} free, {} needed, {} credited from host debug outputs); temp directory {} on {} ({} free, {} needed, {} of at most {TEMP_PATH_MAX} characters)",
         facts.build_room.path,
         drive_of(&facts.build_room.path),
         free(&facts.build_room),
@@ -600,6 +614,59 @@ mod tests {
     use crate::gate::metadata_store::{METADATA_MANIFEST, check_metadata_store};
     use crate::gate::sha256::sha256_hex;
     use crate::test_support::{CAPABLE, ScratchStore};
+
+    #[test]
+    fn host_debug_credit_excludes_unrelated_outputs_from_mixed_targets() {
+        let dir = std::env::temp_dir().join(format!("xtask-credit-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _scratch = ScratchStore(dir.clone());
+        assert_eq!(host_debug_credit(&dir), 0);
+        for (name, size) in [
+            ("verification/kit.zip", 117),
+            ("release/deps/lib.rlib", 29),
+            ("i686-pc-windows-msvc/debug/deps/lib.rlib", 61),
+            ("debug/incremental/old", 37),
+            ("debug/deps/libnative.rlib", 193),
+            ("debug/build/fixture/out/result", 107),
+        ] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0u8; size]).unwrap();
+        }
+        assert_eq!(host_debug_credit(&dir), 300);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_debug_credit_does_not_enter_directory_junctions() {
+        let root = std::env::temp_dir().join(format!("xtask-credit-links-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let _scratch = ScratchStore(root.clone());
+        let source = root.join("source");
+        let debug = source.join("debug");
+        let deps = debug.join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        std::fs::write(deps.join("lib.rlib"), [0u8; 97]).unwrap();
+        assert_eq!(host_debug_credit(&source), 97);
+        let target = root.join("target");
+        let profile = target.join("debug");
+        // Work from the leaves outward; each junction is removed before
+        // its parent is tested. Build paths with native separators for mklink.
+        for (link, dest) in [
+            (profile.join("deps"), &deps),
+            (profile.join("build"), &deps),
+            (profile.clone(), &debug),
+            (target.clone(), &source),
+        ] {
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            if link.is_dir() {
+                std::fs::remove_dir(&link).unwrap();
+            }
+            crate::worktrees::make_junction(&link, dest).unwrap();
+            assert_eq!(host_debug_credit(&target), 0, "followed {}", link.display());
+            std::fs::remove_dir(&link).unwrap();
+        }
+    }
 
     #[test]
     fn a_capable_host_passes_preflight() {

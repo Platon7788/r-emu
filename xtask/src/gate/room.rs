@@ -92,7 +92,7 @@ pub(crate) struct Room {
     pub(crate) path: String,
     /// Free bytes on its drive, or why they could not be read.
     pub(crate) free: Result<u64, String>,
-    /// Bytes already under it (the build directory only; 0 for the temp
+    /// Estimated reusable host debug bytes (the build directory only; 0 for the temp
     /// directory). A warm build directory needs less room than a cold one.
     pub(crate) used: u64,
 }
