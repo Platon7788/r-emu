@@ -498,8 +498,11 @@ fn a_stdcall_callee_that_pops_its_own_arguments_satisfies_the_esp_check() {
     let mut executor = executor();
     let body = assemble32(|a| {
         a.mov(eax, dword_ptr(esp + 4))?;
-        a.add(eax, dword_ptr(esp + 8))?;
-        a.add(eax, dword_ptr(esp + 12))?;
+        // Give each byte-sized test value its own position; a sum hides a swap.
+        a.shl(eax, 8i32)?;
+        a.or(eax, dword_ptr(esp + 8))?;
+        a.shl(eax, 8i32)?;
+        a.or(eax, dword_ptr(esp + 12))?;
         a.ret_1(12u32)
     });
     executor
@@ -523,8 +526,8 @@ fn a_stdcall_callee_that_pops_its_own_arguments_satisfies_the_esp_check() {
         .unwrap();
 
     assert_eq!(
-        outcome.eax, 7,
-        "the callee reads [ESP+4], [ESP+8], [ESP+12]"
+        outcome.eax, 0x01_02_04,
+        "stack slots stay in argument order"
     );
     assert_eq!(outcome.marshalled.expected_callee_pop, 12);
     assert_eq!(
