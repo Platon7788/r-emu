@@ -65,6 +65,15 @@ const _: () = {
     assert_send_sync::<CowMemory<OwnedMemory>>();
 };
 
+// Alignment and COW page lookup use a mask. Validate its precondition when
+// the backing is constructed, rather than on every memory access.
+fn assert_valid_page_size(page_size: u64) {
+    assert!(
+        page_size.is_power_of_two(),
+        "page size must be a nonzero power of two, got {page_size}"
+    );
+}
+
 fn assert_valid_region(addr: u64, size: usize, page_size: u64, operation: &str) {
     assert_eq!(
         addr & (page_size - 1),
@@ -75,7 +84,7 @@ fn assert_valid_region(addr: u64, size: usize, page_size: u64, operation: &str) 
     );
     assert!(size > 0, "{}() size must > 0: {:#x}", operation, addr);
     assert_eq!(
-        size & (page_size as usize - 1),
+        (size as u64) & (page_size - 1),
         0,
         "{}() size must be page-aligned: {:#x}",
         operation,
@@ -1251,7 +1260,11 @@ impl<const PS: u64> Default for OwnedMemory<PS> {
 
 impl<const PS: u64> OwnedMemory<PS> {
     /// An address space with nothing mapped, where every access faults.
+    ///
+    /// # Panics
+    /// Panics if `PS` is not a nonzero power of two.
     pub fn new() -> Self {
+        assert_valid_page_size(PS);
         Self {
             regions: BTreeMap::new(),
             payload: None,
@@ -1539,7 +1552,11 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// requires [`MemoryTrait::materialize_run`] on the backing. A backing
     /// that returns Unsupported still serves ordinary reads, but operations
     /// requiring a copy return a diagnostic [`EmulatorError::InternalError`].
+    ///
+    /// # Panics
+    /// Panics if `PS` is not a nonzero power of two, regardless of the base backing.
     pub fn new(base: T) -> Self {
+        assert_valid_page_size(PS);
         Self {
             base,
             overlay: Arc::default(),
@@ -2822,6 +2839,33 @@ mod overlap_index_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "page size must be a nonzero power of two")]
+    fn page_geometry_rejects_zero_on_owned_default() {
+        let _ = OwnedMemory::<0>::default();
+    }
+
+    #[test]
+    #[should_panic(expected = "page size must be a nonzero power of two")]
+    fn page_geometry_checked_by_overlay_itself() {
+        // Isolate the overlay check: a caller's native MemoryTrait backing
+        // need not have run OwnedMemory::new or enforced its preconditions.
+        let unchecked_base = OwnedMemory::<6> {
+            regions: BTreeMap::new(),
+            payload: None,
+            last_hit: AtomicU64::new(NO_REGION),
+        };
+        let _ = CowMemory::new(unchecked_base);
+    }
+
+    #[test]
+    #[should_panic(expected = "size must be page-aligned")]
+    fn page_geometry_alignment_uses_the_guest_width() {
+        // Even on a 32-bit host, a small (misaligned) length for a valid
+        // 4-GiB page is a normal alignment error, not arithmetic overflow.
+        assert_valid_region(0, 1, 1 << 32, "map");
+    }
 
     // Offers no stretch hint and can decline to lend bytes. Its individual
     // permission and read answers still identify a ragged off-head mapping.
