@@ -742,6 +742,10 @@ fn materialize_local(
 /// arguments must be page-aligned — `OwnedMemory` *asserts* this rather than
 /// returning an error, because a misaligned map is a caller bug and not a
 /// runtime condition. Reads and writes are byte-granular and unaffected.
+///
+/// An erased backing in a `Box`, `Rc`, or `Arc` can borrow from its caller;
+/// the adapter cannot outlive that borrow. The erased `Arc` backing also
+/// requires `Send + Sync`. An embedding API may require a longer lifetime.
 pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// Internal precise-store capability. Transparent adapters may forward it
     /// only for the same stable backing to which they forward all guest stores.
@@ -2395,7 +2399,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
 }
 
 // Implementation for Box<dyn MemoryTrait> to enable trait object usage
-impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + 'static> {
+impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + '_> {
     fn cpu_store_surface(&mut self) -> Option<CpuStoreSurface<'_>> {
         (**self).cpu_store_surface()
     }
@@ -2574,7 +2578,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::rc::Rc<M> {
 }
 
 // Implementation for Rc<dyn MemoryTrait> to enable trait object usage with cloning
-impl<const PS: u64> MemoryTrait<PS> for std::rc::Rc<dyn MemoryTrait<PS> + 'static> {
+impl<const PS: u64> MemoryTrait<PS> for std::rc::Rc<dyn MemoryTrait<PS> + '_> {
     shared_payload_limit!(std::rc::Rc::get_mut);
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         (**self).find_region(addr)
@@ -2749,9 +2753,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::sync::Arc<M> {
 }
 
 // Implementation for Arc<dyn MemoryTrait> to enable trait object usage with cloning
-impl<const PS: u64> MemoryTrait<PS>
-    for std::sync::Arc<dyn MemoryTrait<PS> + Send + Sync + 'static>
-{
+impl<const PS: u64> MemoryTrait<PS> for std::sync::Arc<dyn MemoryTrait<PS> + Send + Sync + '_> {
     shared_payload_limit!(std::sync::Arc::get_mut);
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         (**self).find_region(addr)
@@ -2839,6 +2841,29 @@ mod overlap_index_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn erased_memory_adapters_accept_a_caller_scoped_lifetime() {
+        fn sample<M: MemoryTrait<64>>(mut m: M) -> Result<u8> {
+            m.map(0, 64, Permission::READ | Permission::WRITE)?;
+            m.write_u8(1, 37)?;
+            m.read_u8(1)
+        }
+        // The body must type-check for any 'a, not just for a 'static object.
+        fn check<'a>(
+            boxed: Box<dyn MemoryTrait<64> + 'a>,
+            local: std::rc::Rc<dyn MemoryTrait<64> + 'a>,
+            threaded: Arc<dyn MemoryTrait<64> + Send + Sync + 'a>,
+        ) -> Result<[u8; 3]> {
+            Ok([sample(boxed)?, sample(local)?, sample(threaded)?])
+        }
+        let result = check(
+            Box::new(OwnedMemory::<64>::new()),
+            std::rc::Rc::new(OwnedMemory::<64>::new()),
+            Arc::new(OwnedMemory::<64>::new()),
+        );
+        assert_eq!(result.unwrap(), [37; 3]);
+    }
 
     #[test]
     fn cow_filter_indexes_guest_pages_at_the_configured_granularity() {
