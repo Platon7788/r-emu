@@ -131,19 +131,6 @@ fn xtime(b: u8) -> u8 {
     (b << 1) ^ if b & 0x80 != 0 { 0x1b } else { 0 }
 }
 
-/// Multiply two elements of GF(2^8): shift-and-XOR, never an integer multiply.
-fn gmul(mut a: u8, mut b: u8) -> u8 {
-    let mut product = 0u8;
-    while b != 0 {
-        if b & 1 != 0 {
-            product ^= a;
-        }
-        a = xtime(a);
-        b >>= 1;
-    }
-    product
-}
-
 /// `SubBytes`: the S-box applied to each of the sixteen bytes independently.
 fn sub_bytes(s: [u8; 16]) -> [u8; 16] {
     s.map(|b| SBOX[b as usize])
@@ -181,29 +168,38 @@ fn inv_shift_rows(s: [u8; 16]) -> [u8; 16] {
 
 /// `MixColumns`: each four-byte column is multiplied by the fixed polynomial
 /// `{03}x³ + {01}x² + {01}x + {02}` in GF(2^8). Columns do not interact.
-fn mix_columns(s: [u8; 16]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    for c in 0..4 {
-        let a = [s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]];
-        out[4 * c] = gmul(a[0], 2) ^ gmul(a[1], 3) ^ a[2] ^ a[3];
-        out[4 * c + 1] = a[0] ^ gmul(a[1], 2) ^ gmul(a[2], 3) ^ a[3];
-        out[4 * c + 2] = a[0] ^ a[1] ^ gmul(a[2], 2) ^ gmul(a[3], 3);
-        out[4 * c + 3] = gmul(a[0], 3) ^ a[1] ^ a[2] ^ gmul(a[3], 2);
-    }
-    out
+fn mix_column(col: [u8; 4]) -> [u8; 4] {
+    // Little-endian packing makes rotate_right(8) select the next byte,
+    // independently of host endianness. Each lane needs 2*(x[i]^x[i+1]).
+    let x = u32::from_le_bytes(col);
+    let pairs = x ^ x.rotate_right(8);
+    let parity = pairs ^ pairs.rotate_right(16);
+    (x ^ parity ^ double_lanes(pairs)).to_le_bytes()
 }
 
-/// `InvMixColumns`: the inverse polynomial, `{0b}x³ + {0d}x² + {09}x + {0e}`.
-fn inv_mix_columns(s: [u8; 16]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    for c in 0..4 {
-        let a = [s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]];
-        out[4 * c] = gmul(a[0], 14) ^ gmul(a[1], 11) ^ gmul(a[2], 13) ^ gmul(a[3], 9);
-        out[4 * c + 1] = gmul(a[0], 9) ^ gmul(a[1], 14) ^ gmul(a[2], 11) ^ gmul(a[3], 13);
-        out[4 * c + 2] = gmul(a[0], 13) ^ gmul(a[1], 9) ^ gmul(a[2], 14) ^ gmul(a[3], 11);
-        out[4 * c + 3] = gmul(a[0], 11) ^ gmul(a[1], 13) ^ gmul(a[2], 9) ^ gmul(a[3], 14);
+// The byte mask keeps shifts inside their lanes. Each retained high bit
+// contributes 0x1b to its own lane; multiplying the 0/1 bytes cannot carry.
+fn double_lanes(x: u32) -> u32 {
+    ((x & 0x7f7f_7f7f) << 1) ^ (((x >> 7) & 0x0101_0101) * 0x1b)
+}
+
+fn mix_columns(mut s: [u8; 16]) -> [u8; 16] {
+    for col in s.as_chunks_mut::<4>().0 {
+        *col = mix_column(*col);
     }
-    out
+    s
+}
+
+/// Inverse mixing is forward mixing after adding 4*(a^c) to the even
+/// bytes and 4*(b^d) to the odd bytes (multiplication in the AES field).
+fn inv_mix_columns(mut s: [u8; 16]) -> [u8; 16] {
+    for col in s.as_chunks_mut::<4>().0 {
+        let [a, b, c, d] = *col;
+        let even = xtime(xtime(a ^ c));
+        let odd = xtime(xtime(b ^ d));
+        *col = mix_column([a ^ even, b ^ odd, c ^ even, d ^ odd]);
+    }
+    s
 }
 
 /// One AES encryption round on one 128-bit lane: `ShiftRows`, `SubBytes`,
@@ -410,5 +406,50 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// reason as `VAESIMC`.
     pub(crate) fn execute_vaeskeygenassist(&mut self, inst: &Instruction) -> Result<()> {
         self.execute_vex_unop_imm(inst, "VAESKEYGENASSIST", keygen_assist)
+    }
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::{inv_mix_columns, mix_columns};
+
+    // Independent polynomial multiplication: first carryless multiply, then
+    // reduce mod x^8 + x^4 + x^3 + x + 1. Do not use the production xtime.
+    fn multiply(a: u8, b: u8) -> u8 {
+        let mut product = 0_u16;
+        for bit in 0..8 {
+            if b & (1 << bit) != 0 {
+                product ^= u16::from(a) << bit;
+            }
+        }
+        for bit in (8..=14).rev() {
+            if product & (1 << bit) != 0 {
+                product ^= 0x11b << (bit - 8);
+            }
+        }
+        product as u8
+    }
+
+    #[test]
+    fn aes_column_matrices_match_each_input_bit() {
+        // Both transforms are linear over GF(2). The 128 one-bit inputs
+        // check the entire map, including byte order and isolation of columns.
+        for i in 0..16 {
+            for bit in 0..8 {
+                let mut input = [0u8; 16];
+                input[i] = 1 << bit;
+                for (first_row, actual) in [
+                    ([2, 3, 1, 1], mix_columns(input)),
+                    ([14, 11, 13, 9], inv_mix_columns(input)),
+                ] {
+                    let mut expected = [0; 16];
+                    for row in 0..4 {
+                        let coefficient = first_row[(i % 4 + 4 - row) % 4];
+                        expected[i / 4 * 4 + row] = multiply(input[i], coefficient);
+                    }
+                    assert_eq!(actual, expected, "byte {i}, bit {bit}, row {first_row:?}");
+                }
+            }
+        }
     }
 }
