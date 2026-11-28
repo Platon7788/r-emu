@@ -508,18 +508,42 @@ fn parse_bench_stream(text: &str, expected_passes: usize) -> Result<Vec<Measured
     Ok(measured)
 }
 
-/// The ratios that moved in **both** of two measurements.
-///
-/// This is the whole content of the confirmation below, so it is a function
-/// with a test rather than an `if` in the middle of a command: a ratio that
-/// moved once and not again is a transient, and a ratio that moved twice is a
-/// claim about the code.
-fn moved_in_both(first: &[String], second: &[String]) -> Vec<String> {
-    first
-        .iter()
-        .filter(|name| second.iter().any(|other| other == *name))
-        .cloned()
-        .collect()
+/// Return a non-passing verdict if the same ratio left its band twice.
+fn confirmation_report(
+    first: &[RatioObservation],
+    second: &[RatioObservation],
+) -> Option<(&'static str, String)> {
+    let mut details = Vec::new();
+    let mut any_same_direction = false;
+    for a in first.iter().filter(|a| a.moved()) {
+        let Some(b) = second
+            .iter()
+            .find(|b| b.ratio.name == a.ratio.name && b.moved())
+        else {
+            continue;
+        };
+        let same_direction = a.drift().is_sign_positive() == b.drift().is_sign_positive();
+        any_same_direction |= same_direction;
+        let direction = if same_direction {
+            "same direction"
+        } else {
+            "opposite directions"
+        };
+        details.push(format!(
+            "{}: first {:.4} ({:+.1}%), confirmation {:.4} ({:+.1}%); recorded {:.4} +/- {:.0}% ({direction})",
+            a.ratio.name, a.value, a.drift(), b.value, b.drift(), a.was, a.tolerance
+        ));
+    }
+    if details.is_empty() {
+        return None;
+    }
+    // A contradictory row must not hide a reproducible one, in either row order.
+    let headline = if any_same_direction {
+        "BENCH FAILED: an out-of-band direction was reproduced"
+    } else {
+        "BENCH INCONCLUSIVE: repeated deviations had opposite directions"
+    };
+    Some((headline, details.join("\n")))
 }
 
 /// The minimum number of passes that must have reproduced a workload's fastest
@@ -882,10 +906,7 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
         }
     }
 
-    // A ratio outside its band is measured a second time before it is believed,
-    // and the argument is the same one the record makes for everything else in
-    // it: **a transient is not reproduced and a regression is.** The alternative
-    // on this host was measured rather than guessed. Over 47 believed runs of
+    // A single excursion outside the band is not enough. Over 47 runs of
     // the code this was written against, `modelled_share` landed outside its 4%
     // band three times, and every one of those three had `decode`, `fetch`,
     // `inst_bytes_buf` and `exec_check` at their ordinary costs while the three
@@ -897,14 +918,11 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
     // sixteen costs the whole ratchet, which is the failure this file exists to
     // prevent.
     //
-    // What it does NOT do is soften a real regression: a slower engine is slower
-    // in the second measurement too, which is exactly what `moved_in_both`
-    // checks and what the `bench` entry in `benches/perf.recorded` records
-    // having been verified with an injected `spin_loop`.
+    // A repeated deviation blocks acceptance even if it changes sign. Two
+    // runs can establish direction, but cannot establish the cause.
     if !failures.is_empty() {
         eprintln!(
-            "\n{} outside its band. Measuring again — a transient is not reproduced \
-             and a regression is.",
+            "\n{} outside the recorded band. Checking whether the deviation repeats.",
             if moved.len() == 1 {
                 format!("`{}` is", moved[0])
             } else {
@@ -939,13 +957,12 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
             }
         };
 
-        let mut moved_again: Vec<String> = Vec::new();
         eprintln!("\nconfirmation:");
         eprintln!(
             "  {:<17} {:>9} {:>9} {:>9} {:>7}",
             "ratio", "measured", "recorded", "band", "verdict"
         );
-        let observations = match assess_run(&record, &confirmation) {
+        let second = match assess_run(&record, &confirmation) {
             Ok(rows) => rows,
             Err(why) => {
                 return fail_with(
@@ -955,49 +972,20 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
                 );
             }
         };
-        for row in observations {
+        for row in &second {
             row.print();
-            if row.moved() {
-                moved_again.push(row.ratio.name.to_string());
-            }
         }
-
-        let confirmed = moved_in_both(&moved, &moved_again);
-        if confirmed.is_empty() {
-            eprintln!(
-                "\nnot reproduced — {} moved once and not again, so this run is a \
-                 transient rather than a regression. Nothing failed; if you were \
-                 expecting a change, take the record with the run that made it.",
-                moved.join(", ")
-            );
-        } else {
-            let confirmed_failures: Vec<&String> = failures
-                .iter()
-                .filter(|f| confirmed.iter().any(|name| f.starts_with(name.as_str())))
-                .collect();
-            let detail = if confirmed_failures.is_empty() {
-                failures.join("\n\n")
-            } else {
-                confirmed_failures
-                    .iter()
-                    .map(|f| f.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            };
-            return fail_with(
-                "BENCH FAILED — a recorded ratio moved, in two measurements",
-                &format!(
-                    "{detail}\n\nThese moved in the confirmation run as well, so it is \
-                     not the host: {}",
-                    confirmed.join(", ")
-                ),
-                1,
-            );
+        if let Some((headline, detail)) = confirmation_report(&observations, &second) {
+            return fail_with(headline, &detail, 1);
         }
+        eprintln!(
+            "\nnot reproduced: {} returned inside the recorded band.",
+            moved.join(", ")
+        );
     }
 
     eprintln!(
-        "\nok — {} ratios inside their recorded bands, in {:.1}s",
+        "\nok — {} ratios checked, no repeated out-of-band deviation, in {:.1}s",
         BENCH_RATIOS.len(),
         started.elapsed().as_secs_f64()
     );
@@ -1495,33 +1483,53 @@ mod tests {
         assert!(err.contains("decode"), "{err}");
     }
 
-    /// A ratio that moved once and not again is a transient; a ratio that moved
-    /// twice is a claim about the code. Both directions, because getting this
-    /// backwards turns the gate into either a liar or a nuisance.
-    #[test]
-    fn only_a_ratio_that_moved_twice_is_a_failure() {
-        let once = vec!["modelled_share".to_string()];
-        let other = vec!["decode_share".to_string()];
-        let both = vec!["decode_share".to_string(), "modelled_share".to_string()];
+    fn obs(ratio: &'static Ratio, value: f64) -> RatioObservation {
+        RatioObservation {
+            ratio,
+            value,
+            was: 1.0,
+            tolerance: 10.0,
+        }
+    }
 
-        assert!(
-            moved_in_both(&once, &[]).is_empty(),
-            "a ratio the confirmation found inside its band is not a failure"
-        );
-        assert!(
-            moved_in_both(&once, &other).is_empty(),
-            "two different ratios moving in two different runs confirms neither"
-        );
-        assert_eq!(
-            moved_in_both(&once, &both),
-            once,
-            "a ratio outside in both runs is the failure, and only it"
-        );
-        assert_eq!(
-            moved_in_both(&both, &both),
-            both,
-            "everything that moved twice is reported, not just the first"
-        );
+    #[test]
+    fn confirmation_reports_both_signed_drifts_without_assigning_a_cause() {
+        let r = &BENCH_RATIOS[0];
+        for (a, b, first_pct, second_pct, verdict) in [
+            (1.2, 0.8, "+20.0%", "-20.0%", "BENCH INCONCLUSIVE"),
+            (0.8, 1.2, "-20.0%", "+20.0%", "BENCH INCONCLUSIVE"),
+            (1.2, 1.3, "+20.0%", "+30.0%", "BENCH FAILED"),
+            (0.8, 0.7, "-20.0%", "-30.0%", "BENCH FAILED"),
+        ] {
+            let (headline, detail) = confirmation_report(&[obs(r, a)], &[obs(r, b)]).unwrap();
+            assert!(headline.starts_with(verdict), "{headline}");
+            assert!(
+                detail.contains(&format!(
+                    "first {a:.4} ({first_pct}), confirmation {b:.4} ({second_pct})"
+                )),
+                "{detail}"
+            );
+            assert!(!detail.contains("not the host"));
+        }
+    }
+
+    #[test]
+    fn confirmation_matches_names_and_does_not_hide_a_repeated_direction() {
+        let (x, y) = (&BENCH_RATIOS[0], &BENCH_RATIOS[1]);
+        let first = [obs(x, 1.2), obs(y, 1.0)];
+        assert!(confirmation_report(&first, &[obs(y, 1.2), obs(x, 1.0)]).is_none());
+        for first in [[obs(x, 1.2), obs(y, 0.8)], [obs(y, 0.8), obs(x, 1.2)]] {
+            let (headline, detail) =
+                confirmation_report(&first, &[obs(y, 0.7), obs(x, 0.8)]).unwrap();
+            assert!(headline.starts_with("BENCH FAILED"), "{headline}");
+            assert_eq!(detail.lines().count(), 2);
+            assert!(detail.lines().any(|line| line.starts_with(x.name) && line.ends_with("(opposite directions)")));
+            assert!(
+                detail
+                    .lines()
+                    .any(|line| line.starts_with(y.name) && line.ends_with("(same direction)"))
+            );
+        }
     }
 
     /// The confirmation must be the *same* measurement taken again. If it ever
