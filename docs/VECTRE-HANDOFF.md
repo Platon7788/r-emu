@@ -3943,3 +3943,33 @@ differ, and three cannot supply the required post-read hook. Only a matching
 contract is a candidate for a *separately validated* timing setup. The replay
 neither times nor authorizes a ratio; any profile outside the fixed set
 (in particular Windows modeling or trace serialization) has no timing result.
+
+**Same-process native qualification (Windows x64, clock off).** In the trusted
+Python environment containing the pinned Unicorn 2.1.4 Windows x64 wheel, run:
+
+```text
+cargo +stable xtask host-lock -- python -E -s -B remu64/tests/peer_receipt/paired_worker.py --rehearse
+```
+
+The driver builds the checkout's opt-in `paired_shapes` release DLL using
+locked, offline Cargo. It checks both loaded module paths and hashes. Python
+sets up both engines and calls their native start functions directly with the
+same begin, end, timeout and instruction count. The Remu64 entry has a small
+fixed-fixture argument check and a thread-local lookup; comparison of these
+calls is a **public-call** comparison, not an isolated interpreter-loop result.
+This test-only DLL is not a public Remu64 ABI and is not in the integration kit.
+
+Six frozen arithmetic shapes run in both execution orders. Each engine gets
+two consecutive starts without resetting registers or memory. Initial state
+and both results must agree with the pinned witness: all GPRs, RIP, flags,
+mapped bytes (including padding) and access rights. The Remu64 charged
+instruction count is also read from the engine. A fresh context is used for
+the next pair. With `--rehearse`, criterion/Hot also goes through two untimed
+warm-up pairs and 30 untimed sample pairs (15 in each order). The campaign
+refuses an incorrect second state even when the first matched.
+
+The driver does **not** time starts, engine construction, snapshot checks,
+compilation, or IPC. There is no measured ratio in this report. Process
+startup and Windows-model costs are distinct from either of these start
+boundaries. Actual timing still requires host admission, load monitoring
+throughout the paired run, and separate cold-first and reused-context results.
