@@ -64,7 +64,7 @@ fn check(expected: u128, emit: impl Fn(&mut CodeAssembler, bool) -> Result<(), I
 
 // Each row is a separate libtest case so a failure names its instruction.
 macro_rules! sha_case {
-    ($op:ident, $expected:expr ) => {
+    ($op:ident, $expected:expr) => {
         #[test]
         fn $op() {
             check($expected, |a, memory| {
@@ -103,3 +103,141 @@ fn sha1rnds4() {
 sha_case!(sha256msg1, 0x64c73092_a92bbc5d_3c3a86e4_76d443a1);
 sha_case!(sha256msg2, 0x19795b7e_53bdec97_99a7c0d5_ab79ef94);
 sha_case!(sha256rnds2, 0x5cf278b7_732a6262_de9cc2d5_f5b6e944);
+
+/// One compression block: four groups seed the rolling schedule, then SHA1MSG1,
+/// XOR and SHA1MSG2 expand it. XMM0 holds A..D and XMM1 carries the E term.
+fn sha1_compression_block() -> Vec<u8> {
+    let mut a = CodeAssembler::new(64).unwrap();
+    let queue = [xmm4, xmm5, xmm6, xmm7];
+    for group in 0..20 {
+        let q = queue[group % 4];
+        if group >= 4 {
+            a.sha1msg1(q, queue[(group + 1) % 4]).unwrap();
+            a.pxor(q, queue[(group + 2) % 4]).unwrap();
+            a.sha1msg2(q, queue[(group + 3) % 4]).unwrap();
+        }
+        if group == 0 {
+            a.paddd(xmm1, q).unwrap();
+        } else {
+            a.sha1nexte(xmm1, q).unwrap();
+        }
+        a.movdqa(xmm2, xmm0).unwrap();
+        a.sha1rnds4(xmm0, xmm1, (group / 5) as u32).unwrap();
+        a.movdqa(xmm1, xmm2).unwrap();
+    }
+    a.paddd(xmm0, xmm8).unwrap();
+    a.sha1nexte(xmm1, xmm9).unwrap();
+    a.assemble(CODE).unwrap()
+}
+
+#[test]
+fn sha1_complete_messages_match_across_budgeted_resumes() {
+    use iced_x86::{Decoder, DecoderOptions};
+    use remu64::{RunStop, hooks::NoHooks};
+
+    let code = sha1_compression_block();
+    let end = CODE + code.len() as u64;
+    let ends: Vec<_> = Decoder::with_ip(64, &code, CODE, DecoderOptions::NONE)
+        .into_iter()
+        .map(|inst| inst.next_ip())
+        .collect();
+    assert_eq!(ends.len(), 130);
+    let mut em = Engine::<OwnedMemory>::new(EngineMode::Mode64);
+    em.memory
+        .map(CODE, 4096, Permission::READ | Permission::EXEC)
+        .unwrap();
+    em.memory.write_code(CODE, &code).unwrap();
+    // Frozen digests from hashlib over the unpadded inputs. Padding and loading
+    // the block are host-side; the guest expands the schedule and computes the digest state.
+    for (label, data, expected) in [
+        (
+            "empty",
+            Vec::<u8>::new(),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+        ),
+        (
+            "abc",
+            b"abc".to_vec(),
+            "a9993e364706816aba3e25717850c26c9cd0d89d",
+        ),
+        (
+            "len55",
+            (0..55u8).collect(),
+            "8ae2d46729cfe68ff927af5eec9c7d1b66d65ac2",
+        ),
+        (
+            "len56",
+            (0..56u8).collect(),
+            "636e2ec698dac903498e648bd2f3af641d3c88cb",
+        ),
+        (
+            "len64",
+            (0..64u8).collect(),
+            "c6138d514ffa2135bfce0ed0b8fac65669917ec7",
+        ),
+        (
+            "len255",
+            (0..255u8).collect(),
+            "fa2c27c443e60a0bcd8a1eb82d20fec20759c03e",
+        ),
+    ] {
+        for budget in [256, 17] {
+            let mut abcd = 0x67452301_efcdab89_98badcfe_10325476u128;
+            let mut e = 0xc3d2e1f0u128 << 96;
+            let n = (data.len() as u64) * 8;
+            let mut data = data.to_vec();
+            data.push(0x80);
+            while data.len() % 64 != 56 {
+                data.push(0);
+            }
+            data.extend_from_slice(&n.to_be_bytes());
+            for block in data.as_chunks::<64>().0 {
+                for (reg, part) in [
+                    Register::XMM4,
+                    Register::XMM5,
+                    Register::XMM6,
+                    Register::XMM7,
+                ]
+                .into_iter()
+                .zip(block.as_chunks::<16>().0)
+                {
+                    em.xmm_write(reg, u128::from_be_bytes(*part));
+                }
+                for (reg, value) in [
+                    (Register::XMM0, abcd),
+                    (Register::XMM8, abcd),
+                    (Register::XMM1, e),
+                    (Register::XMM9, e),
+                ] {
+                    em.xmm_write(reg, value);
+                }
+                // Resume at the observed RIP, retaining the engine and its register state.
+                let mut ip = CODE;
+                for chunk in ends.chunks(budget) {
+                    let stop = em
+                        .emu_start_with_reason(ip, end, 0, budget, &mut NoHooks)
+                        .unwrap();
+                    ip = em.reg_read(Register::RIP);
+                    assert_eq!(
+                        ip,
+                        *chunk.last().unwrap(),
+                        "wrong resume RIP: {label}, budget {budget}"
+                    );
+                    let expected_stop = if ip == end {
+                        RunStop::Until
+                    } else {
+                        RunStop::InstructionLimit
+                    };
+                    assert_eq!(stop, expected_stop, "{label}, budget {budget}");
+                }
+                abcd = em.xmm_read(Register::XMM0);
+                e = em.xmm_read(Register::XMM1) & (u128::MAX << 96);
+            }
+            assert_eq!(
+                format!("{abcd:032x}{:08x}", e >> 96),
+                expected,
+                "{label}, budget {budget}"
+            );
+        }
+    }
+}
