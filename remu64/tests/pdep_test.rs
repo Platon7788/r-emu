@@ -244,21 +244,21 @@ fn clang_cl_morton_leaves_match_independent_bit_interleaving() {
     check_morton_leaves(&clang);
 }
 
+fn pack(coords: &[u64], bits: u32) -> u64 {
+    let mut word = 0;
+    for i in 0..bits {
+        for (axis, &coordinate) in coords.iter().enumerate() {
+            word |= ((coordinate >> i) & 1) << (i as usize * coords.len() + axis);
+        }
+    }
+    word
+}
+fn unpack(word: u64, dims: u32, axis: u32, bits: u32) -> u64 {
+    (0..bits).fold(0, |out, i| out | (((word >> (dims * i + axis)) & 1) << i))
+}
+
 fn check_morton_leaves(leaves: &[&[u8]; 6]) {
     use remu64::{RunStop, hooks::NoHooks};
-
-    fn pack(coords: &[u64], bits: u32) -> u64 {
-        let mut word = 0;
-        for i in 0..bits {
-            for (axis, &coordinate) in coords.iter().enumerate() {
-                word |= ((coordinate >> i) & 1) << (i as usize * coords.len() + axis);
-            }
-        }
-        word
-    }
-    fn unpack(word: u64, dims: u32, axis: u32, bits: u32) -> u64 {
-        (0..bits).fold(0, |out, i| out | (((word >> (dims * i + axis)) & 1) << i))
-    }
 
     let mut e = Engine::new(EngineMode::Mode64);
     const CODE: u64 = 0x1000;
@@ -326,6 +326,77 @@ fn check_morton_leaves(leaves: &[&[u8]; 6]) {
                 wanted[i],
                 "leaf {i}, args {arg:x} {y:x} {z:x}"
             );
+        }
+    }
+}
+
+// The complete, relocation-free MSVC x86 /O2 /Oi /Gy sections from
+// tests/fixtures/morton.c. Win32 cdecl takes both arguments on the stack;
+// using a 32-bit *host* to run Win64 leaves does not test this ABI.
+#[test]
+fn msvc_win32_morton_leaves_match_independent_bit_interleaving() {
+    use remu64::{RunStop, hooks::NoHooks};
+    const LEAVES: [&[u8]; 2] = [
+        &[
+            0x8b, 0x44, 0x24, 0x04, 0xb9, 0x55, 0x55, 0x55, 0x55, 0xc4, 0xe2, 0x7b, 0xf5, 0xc1,
+            0x8b, 0x4c, 0x24, 0x08, 0xba, 0xaa, 0xaa, 0xaa, 0xaa, 0xc4, 0xe2, 0x73, 0xf5, 0xca,
+            0x0b, 0xc1, 0xc3,
+        ],
+        &[
+            0x8b, 0x4c, 0x24, 0x04, 0xb8, 0xaa, 0xaa, 0xaa, 0xaa, 0xc4, 0xe2, 0x72, 0xf5, 0xc0,
+            0xba, 0x55, 0x55, 0x55, 0x55, 0xc1, 0xe0, 0x10, 0xc4, 0xe2, 0x72, 0xf5, 0xca, 0x0b,
+            0xc1, 0xc3,
+        ],
+    ];
+    const CODE: u64 = 0x1000;
+    const DONE: u64 = CODE + 0xf00;
+    const SP: u64 = 0x380c;
+    let mut e = Engine::new(EngineMode::Mode32);
+    e.memory
+        .map(CODE, 4096, Permission::READ | Permission::EXEC)
+        .unwrap();
+    e.memory
+        .map(0x3000, 4096, Permission::READ | Permission::WRITE)
+        .unwrap();
+    for (i, bytes) in LEAVES.iter().enumerate() {
+        e.memory.write_code(CODE + 256 * i as u64, bytes).unwrap();
+    }
+    let basis = (0..32).map(|b| (1u64 << b, 1u64 << ((b + 11) % 32), 1u64 << b));
+    let saved = [Register::EBX, Register::EBP, Register::ESI, Register::EDI];
+    for (x, y, q) in basis.chain([
+        (0, 0, 0),
+        (0xffffffff, 0xffffffff, 0xffffffff),
+        (0x123456, 0xabcd, 0x6dab4913),
+    ]) {
+        let answers = [
+            pack(&[x, y], 16),
+            unpack(q, 2, 0, 16) | (unpack(q, 2, 1, 16) << 16),
+        ];
+        for (i, arg) in [x, q].into_iter().enumerate() {
+            let cookie = 0xa5c01234 ^ arg;
+            for (j, r) in saved.into_iter().enumerate() {
+                e.reg_write(r, cookie ^ j as u64);
+            }
+            e.reg_write(Register::EAX, !cookie & 0xffff_ffff);
+            e.reg_write(Register::ESP, SP);
+            e.memory.write_u32(SP, DONE as u32).unwrap();
+            e.memory.write_u32(SP + 4, arg as u32).unwrap();
+            e.memory.write_u32(SP + 8, y as u32).unwrap();
+            let stop = e
+                .emu_start_with_reason(CODE + 256 * i as u64, DONE, 0, 64, &mut NoHooks)
+                .unwrap();
+            assert_eq!(stop, RunStop::Until);
+            // RIP is the public instruction-pointer register in every guest mode.
+            assert_eq!(e.reg_read(Register::RIP), DONE);
+            assert_eq!(e.reg_read(Register::ESP), SP + 4);
+            assert_eq!(
+                e.reg_read(Register::EAX),
+                answers[i],
+                "Win32 leaf {i}, args {arg:x}, {y:x}"
+            );
+            for (j, r) in saved.into_iter().enumerate() {
+                assert_eq!(e.reg_read(r), cookie ^ j as u64);
+            }
         }
     }
 }
