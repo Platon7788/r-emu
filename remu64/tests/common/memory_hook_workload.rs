@@ -149,6 +149,7 @@ fn one<M: MemoryTrait>(
     mut e: Engine<M>,
     mode: Mode,
     backing: &str,
+    include_pause_state: bool,
     out: &mut impl Write,
 ) -> io::Result<CpuState> {
     let mut regs = std::array::from_fn(|i| 0x1234_0000_0000_0000u64 + i as u64);
@@ -162,6 +163,7 @@ fn one<M: MemoryTrait>(
     e.reg_write(Register::RFLAGS, 0x603);
     let mut hooks = Observer::default();
     let mut pause = None;
+    let mut pause_state = None;
     let finish = match mode {
         Mode::Plain => e.emu_start_with_reason(PC, END, 0, N * 8, &mut NoHooks),
         Mode::Full => e.emu_start_with_reason(PC, END, 0, N * 8, &mut hooks),
@@ -199,6 +201,17 @@ fn one<M: MemoryTrait>(
             );
             pause = Some(next);
             check_memory(&e.memory, 1);
+            if include_pause_state {
+                let gprs = GPRS.map(|r| e.reg_read(r));
+                let rflags = e.reg_read(Register::RFLAGS);
+                let spent = e.budget_spent().unwrap().instructions;
+                let event_count = hooks.0.len();
+                let first = e.memory.read_u32(DST).unwrap();
+                let second = e.memory.read_u32(DST + 4).unwrap();
+                pause_state = Some(format!(
+                    r#"{{"rip":{next},"rflags":{rflags},"gprs":{gprs:?},"instructions":{spent},"events":{event_count},"destination_prefix":[{first},{second}]}}"#
+                ));
+            }
             if matches!(mode, Mode::Suffix) {
                 e.emu_start_with_reason(next, END, 0, N * 8 - 3, &mut hooks)
             } else {
@@ -253,12 +266,25 @@ fn one<M: MemoryTrait>(
             Event::Write(a, v) => write!(out, r#"["write",{a},4,{v}]"#)?,
         }
     }
-    writeln!(out, "]}}")?;
+    out.write_all(b"]")?;
+    if include_pause_state {
+        write!(
+            out,
+            r#","pause_state":{}"#,
+            pause_state.as_deref().unwrap_or("null")
+        )?;
+    }
+    writeln!(out, "}}")?;
     Ok(e.context_save())
 }
 
 /// Each restarts from the same deterministic memory image and register seed.
-pub fn verify(mut out: impl Write) -> io::Result<()> {
+pub fn verify(out: impl Write) -> io::Result<()> {
+    verify_options(out, false)
+}
+
+/// Include the actual state at the pause, without altering the legacy JSONL stream by default.
+pub fn verify_options(mut out: impl Write, include_pause_state: bool) -> io::Result<()> {
     let base = Arc::new(image());
     let mut reference = None;
     for mode in [Mode::Plain, Mode::Full, Mode::Prefix, Mode::Suffix] {
@@ -266,12 +292,14 @@ pub fn verify(mut out: impl Write) -> io::Result<()> {
             Engine::new_memory(EngineMode::Mode64, image()),
             mode,
             "owned",
+            include_pause_state,
             &mut out,
         )?;
         let cow = one(
             Engine::new_memory(EngineMode::Mode64, CowMemory::new(Arc::clone(&base))),
             mode,
             "cow",
+            include_pause_state,
             &mut out,
         )?;
         assert!(

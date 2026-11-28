@@ -27,6 +27,7 @@ The example distinguishes normal completion, refusal and an unmapped fetch.
 To check cross-page data access, data hook order, stop and resume, run:
 
     {RUN} --example memory_hooks
+    {RUN} --example memory_hooks -- --pause-state
 
 Expect eight JSON lines, covering owned and copy-on-write memory.
 

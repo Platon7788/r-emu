@@ -3888,3 +3888,58 @@ takes the snapshot at the end of the arithmetic instruction, then checks
 the separately stored status. The historical four-row debug-CRT scalar report
 is independent. These cases do not establish speed, all-ISA accuracy or
 release acceptance; no row was timed.
+
+### Raw data hooks and a resumed cross-page loop (Windows x64)
+
+For a client that needs the **bytes actually read**, Remu64 emits a post-read
+callback distinct from the read attempt. On the pinned Unicorn 2.1.4 Windows
+x64 wheel, registering `UC_HOOK_MEM_READ_AFTER` for this x86-64 client returned
+`UC_ERR_ARG` (15). Re-reading memory at the earlier attempt is not equivalent
+and is not counted as a post-read.
+
+The fixture copies 32 transformed dwords across page boundaries in 256 guest
+instructions. In the split schedules the client stops after the first store,
+changes which hooks are active, and resumes from the returned RIP without
+resetting the engine. On both Windows host widths, Remu64 gave the same reports
+for owned and copy-on-write memory. With the pinned x64 peer:
+
+| Data hooks | Remu64 required events | Unicorn observed | Full callback equivalence |
+|---|---:|---:|---|
+| Off | 0 | 0 | Yes, on this fixture |
+| Throughout | 96 | 64 | No post-read |
+| First 3 instructions only | 3 | 2 | No post-read |
+| After the first 3 instructions | 93 | 62 | No post-read |
+
+For events both engines supplied, order, address, access size and write values
+matched. All schedules matched on final GPRs, RIP, flags and page contents.
+Both split schedules also matched on those fields at the pause (RIP 0x1006).
+This is not a timing result. Do not compare performance for the three schedules
+that require a callback the peer cannot supply.
+
+To see the split state from a checkout, use
+`cargo +stable run --locked --offline --manifest-path examples/remu64-downstream/Cargo.toml --example memory_hooks -- --pause-state`.
+The default output is unchanged. Replay the recorded comparison without Unicorn:
+
+```powershell
+$e = 'docs/evidence/unicorn-2.1.4-win64'
+python -B remu64/tests/peer_receipt/memory_hooks.py --compare "$e/memory-hooks-peer.json" --remu "$e/memory-hooks-remu.jsonl"
+```
+
+Exit 1 means at least one complete contract differs or is unavailable; exit 2
+means invalid inputs. To repeat acquisition use the pinned Windows x64 Python
+environment and `memory_hooks.py --collect`. The peer's refused registration and
+raw events remain in the receipt; no callback is synthesized.
+
+**Fixed comparison set before timing.** Run
+`python -B remu64/tests/peer_receipt/comparison_matrix.py` from a clean checkout.
+The replay verifies the eight published input/output files and invokes each
+family's state comparison without loading Unicorn. It classifies 31 named
+contracts: six arithmetic benchmark shapes (two consecutive starts each),
+five inputs to one compiled function, eight SSE2 inputs under two access
+methods, and four hook schedules. These are not 31 independent programs.
+
+Fourteen contracts match on their specified fields, fourteen SSE2 contracts
+differ, and three cannot supply the required post-read hook. Only a matching
+contract is a candidate for a *separately validated* timing setup. The replay
+neither times nor authorizes a ratio; any profile outside the fixed set
+(in particular Windows modeling or trace serialization) has no timing result.

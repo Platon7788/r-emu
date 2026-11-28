@@ -61,6 +61,13 @@ class OfflineKit(unittest.TestCase):
                 [(row["backing"], row["observer"], len(row["events"])) for row in rows],
                 [(backing, observer, count) for backing in ("owned", "cow")
                  for observer, count in counts.items()])
+            paused = subprocess.check_output(
+                args + ["run", "--locked", "--offline", "--example", "memory_hooks",
+                        "--", "--pause-state"], cwd=client, env=env, text=True)
+            recorded = kit.ROOT / "docs/evidence/unicorn-2.1.4-win64/memory-hooks-remu.jsonl"
+            self.assertEqual([json.loads(s) for s in paused.splitlines()],
+                             [json.loads(s) for s in recorded.read_bytes().splitlines()])
+            self.assertTrue(all("pause_state" not in row for row in rows))
             self.assertEqual(hashlib.sha256((client / "Cargo.lock").read_bytes()).hexdigest(),
                              status["consumer_lock_sha256"])
             self.assertFalse((home / "registry/cache").exists())
