@@ -123,6 +123,24 @@ pub struct PdbInfo {
     pub filename: String,
 }
 
+impl PdbInfo {
+    /// Whether a PDB header belongs to this PE, independent of its path.
+    /// Supply the GUID in RSDS (little-endian) byte order. The PDB
+    /// information-stream age may advance after linking, but cannot predate
+    /// the image. If the DBI stream records the linker's age, it must match
+    /// exactly. Use `None` for an absent age, not for a DBI parse failure.
+    pub fn matches_pdb_identity(
+        &self,
+        guid: [u8; 16],
+        information_age: u32,
+        linker_age: Option<u32>,
+    ) -> bool {
+        guid == self.guid
+            && information_age >= self.age
+            && linker_age.is_none_or(|age| age == self.age)
+    }
+}
+
 /// What one debug directory entry's payload decodes to, by its `Type`.
 ///
 /// `#[non_exhaustive]`, so a `match` in a consumer carries a wildcard arm;

@@ -290,6 +290,53 @@ fn pdb_procedure_names(built: &Built, first_export: &str) -> BTreeSet<String> {
     seen
 }
 
+/// The two PDBs have the same basename; provenance comes from the PE and
+/// PDB headers alone. No subject code or symbols from a peer are needed.
+#[cfg(feature = "pdb-symbols")]
+#[test]
+fn compiler_pdb_headers_match_only_their_own_same_named_image() {
+    let target = Target::MSVC_X64.optimized();
+    let Some(a) = build_or_skip(
+        "hierarchy.cpp",
+        target.with_flags(&["/MT"], &["/OPT:NOICF"]),
+    ) else {
+        return;
+    };
+    let Some(b) = build_or_skip("hierarchy.cpp", target.with_flags(&["/MT"], &["/OPT:ICF"])) else {
+        return;
+    };
+    let ids = |built: &Built| {
+        let image = PeImage::load(&built.bytes()).unwrap();
+        let key = read_pe_debug_directory(&image)
+            .unwrap()
+            .into_iter()
+            .find_map(|entry| match entry.payload {
+                rdex::DebugPayload::CodeView(key) => Some(key),
+                _ => None,
+            })
+            .expect("fixture must have an RSDS identity");
+        let path = built.pdb.as_deref().expect("fixture PDB");
+        let mut db = pdb::PDB::open(std::fs::File::open(path).unwrap()).unwrap();
+        let info = db.pdb_information().unwrap();
+        let id = (
+            info.guid.to_bytes_le(),
+            info.age,
+            db.debug_information().unwrap().age(),
+        );
+        (key, id)
+    };
+    assert_eq!(
+        a.pdb.as_ref().unwrap().file_name(),
+        b.pdb.as_ref().unwrap().file_name()
+    );
+    let (ka, ia) = ids(&a);
+    let (kb, ib) = ids(&b);
+    for (key, own, peer) in [(ka, ia, ib), (kb, ib, ia)] {
+        assert!(key.matches_pdb_identity(own.0, own.1, own.2));
+        assert!(!key.matches_pdb_identity(peer.0, peer.1, peer.2));
+    }
+}
+
 /// The PDB the builder wrote is read by the symbolizer: a `static` function
 /// that is in no export table is named through it.
 #[cfg(feature = "pdb-symbols")]

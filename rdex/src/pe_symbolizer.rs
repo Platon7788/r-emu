@@ -561,7 +561,7 @@ impl PeSymbolizer {
                 &mut self.procedure_buckets,
                 module_name,
                 module_path,
-                &pdb_info.filename,
+                pdb_info,
                 base_address,
             );
         }
@@ -768,20 +768,38 @@ impl PeSymbolizer {
     }
 }
 
+// Validate the same open handle that supplies the symbols. A stale or
+// unreadable build-machine path must not shadow a matching adjacent PDB.
+#[cfg(feature = "pdb-symbols")]
+fn open_matching_pdb(path: &Path, expected: &PdbInfo) -> Option<pdb::PDB<'static, std::fs::File>> {
+    if !path.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut pdb = pdb::PDB::open(file).ok()?;
+    let info = pdb.pdb_information().ok()?;
+    let guid = info.guid.to_bytes_le();
+    let information_age = info.age;
+    let linker_age = pdb.debug_information().ok()?.age();
+    expected
+        .matches_pdb_identity(guid, information_age, linker_age)
+        .then_some(pdb)
+}
+
 #[cfg(feature = "pdb-symbols")]
 fn load_pdb_symbols(
     cache: &mut SymbolCache,
     procedure_buckets: &mut RangeBuckets,
     module_name: &str,
     module_path: Option<&str>,
-    pdb_filename: &str,
+    expected: &PdbInfo,
     base_address: u64,
 ) -> Result<()> {
     // Where the PDB may be: the RSDS path as written; its file name beside
     // the module (an RSDS record that carries a bare name — rustc's, so
     // every `cargo test` binary's — resolves there; wave 6 task 6); the
     // file name in the current directory.
-    let rsds = Path::new(pdb_filename);
+    let rsds = Path::new(&expected.filename);
     let file_name = rsds
         .file_name()
         .ok_or_else(|| anyhow!("Invalid PDB filename"))?;
@@ -790,12 +808,12 @@ fn load_pdb_symbols(
         candidates.push(directory.join(file_name));
     }
     candidates.push(Path::new(".").join(file_name));
-    let Some(pdb_path) = candidates.into_iter().find(|p| p.is_file()) else {
+    let Some(mut pdb) = candidates
+        .into_iter()
+        .find_map(|path| open_matching_pdb(&path, expected))
+    else {
         return Ok(());
     };
-
-    let file = std::fs::File::open(&pdb_path)?;
-    let mut pdb = pdb::PDB::open(file)?;
 
     // Get address map for RVA translation
     let address_map = pdb.address_map()?;

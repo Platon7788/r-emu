@@ -1202,3 +1202,29 @@ fn an_image_read_back_without_its_entries_page_refuses_the_directory() {
         "{file_door:?}"
     );
 }
+
+#[test]
+fn pdb_identity_uses_the_linker_age_and_not_just_the_filename() {
+    let key = PdbInfo {
+        guid: [0x34; 16],
+        age: 4,
+        filename: "sample.pdb".into(),
+    };
+    for (guid, information_age, linker_age, expected) in [
+        (key.guid, 4, Some(4), true),
+        (key.guid, 5, Some(4), true),
+        (key.guid, 3, Some(4), false),
+        (key.guid, 5, Some(5), false),
+        (key.guid, 4, Some(3), false),
+        (key.guid, 4, None, true),
+        (key.guid, 5, None, true),
+        (key.guid, 3, None, false),
+        ([0x35; 16], 4, Some(4), false),
+        ([0x35; 16], 5, None, false),
+    ] {
+        assert_eq!(
+            key.matches_pdb_identity(guid, information_age, linker_age),
+            expected
+        );
+    }
+}
