@@ -6,7 +6,7 @@ from pathlib import Path, PureWindowsPath
 import re
 
 from hook_rows import checked_memory_hooks
-from run import CHECKED_TEST_ARGS, CHECKED_TESTS
+from run import CHECKED_TEST_ARGS, CHECKED_TESTS, cache_args, checkout_target
 from run import CAPTURE_INPUTS, CAPTURE_SOURCE, checked_capture_calls
 from run import (CANCEL_SOURCE, checked_guest_cancel, BUDGET_SOURCE, checked_resource_budget, HOOK_SOURCE, CASES, CONTROLLER_CASES, CORE_MANIFEST, FORK_ARGS, FORK_SOURCE, REP_ARGS, SCHEMA, SOURCES,
                  checked_cases, checked_downstream, checked_fork_reset, checked_rep_trace,
@@ -35,6 +35,27 @@ def unique_keys(pairs):
 def load(path):
     # json.loads(bytes) accepts UTF-8 and PowerShell's UTF-16/BOM redirection.
     return json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
+
+
+def checked_cache(root, base, steps):
+    base = PureWindowsPath(base)
+    require(base.is_absolute() and ".." not in base.parts, "invalid Cargo cache base")
+    directory = checkout_target(root, base)
+    target, path, config, setting = cache_args(directory)
+    builds = 0
+    for step in steps:
+        args = step["command"]
+        if args[:3] == ["cargo", "+stable", "build"]:
+            builds += 1
+            for flag, value in ((target, path), (config, setting)):
+                require(args.count(flag) == 1 and not any(a.startswith(flag + "=") for a in args)
+                        and args[args.index(flag) + 1:args.index(flag) + 2] == [value],
+                        f"build must use the checkout-specific {flag}")
+        if args[1:3] == ["host-lock", "--"]:
+            paths = [PureWindowsPath(p) for p in (args[0], args[3])]
+            require(all(directory in p.parents and ".." not in p.parts for p in paths),
+                    "launch outside the checkout cache")
+    require(builds > 0, "no scoped Cargo build")
 
 
 def profile(j, name, commit):
@@ -69,6 +90,7 @@ def profile(j, name, commit):
     pin(client["rdex"])
 
     steps = j["steps"]
+    checked_cache(root, j["cargo_cache_base"], steps)
     require(steps and all(type(s["exit"]) is int and s["exit"] == 0 for s in steps), "failed step")
     heads = [s["stdout"].strip() for s in steps if s["command"] == ["git", "rev-parse", "HEAD"]]
     require(heads == [commit, commit], "missing start/end commit witnesses")

@@ -33,7 +33,7 @@ CASES = {
 }
 
 # Shared with the offline receipt-pair verifier. Generated binaries have separate pins.
-SCHEMA = 17
+SCHEMA = 18
 SIMD_SOURCE = "examples/rdex-downstream/tests/masked_simd.rs"
 SNAPSHOT_CALL_SOURCE = "examples/rdex-downstream/tests/snapshot_call.rs"
 CHECKED_TEST_ARGS = ["--test-threads=1", "--color", "never", "--show-output"]
@@ -350,8 +350,20 @@ def artifact(rows, name, kind):
     return found[0]
 
 
+def checkout_target(root, base):
+    # Local Cargo package identities can match in different checkouts. Keep
+    # both compiler intermediates and final binaries private to one checkout.
+    key = hashlib.sha256(root.as_posix().encode("utf-8")).hexdigest()[:20]
+    return base / "rdex-embed" / key
+
+
+def cache_args(directory):
+    return ["--target-dir", str(directory), "--config",
+            "build.build-dir=" + json.dumps(directory.as_posix(), ensure_ascii=False)]
+
+
 def execute(profile, report):
-    root = Path.cwd()
+    root = Path.cwd().resolve()
     if not (root / "rdex/tests/probe_fixture/probe_fns.c").is_file():
         raise ValueError("run from the remu64 repository root")
     env = dict(os.environ, RDEX_REQUIRE_PROBE_ORACLE="1", RDEX_REQUIRE_CXX_FIXTURES="1")
@@ -370,10 +382,17 @@ def execute(profile, report):
 
     def cargo(*args):
         proc = command(["cargo", "+stable", "build", "--locked", "--offline", "--jobs", "1",
-                        "--message-format=json", *args], cargo_json=True)
+                        "--message-format=json", *cache_args(target_dir), *args], cargo_json=True)
         rows = [json.loads(line) for line in proc.stdout.splitlines()]
         if not rows or rows[-1] != {"reason": "build-finished", "success": True}:
             raise ValueError("no successful Cargo build-finished event")
+        for row in rows:
+            if row["reason"] == "compiler-artifact":
+                paths = list(row["filenames"])
+                if row.get("executable"):
+                    paths.append(row["executable"])
+                if any(not Path(p).resolve().is_relative_to(target_dir) for p in paths):
+                    raise ValueError("Cargo selected an artifact outside the checkout cache")
         return rows
 
     pins = {}
@@ -402,7 +421,10 @@ def execute(profile, report):
                                    "--no-deps", "--format-version", "1", "--manifest-path", path],
                                   cargo_json=True).stdout)
 
-    target_dir = metadata(root / "Cargo.toml")["target_directory"]
+    base = Path(metadata(root / "Cargo.toml")["target_directory"]).resolve()
+    report["cargo_cache_base"] = str(base)
+    target_dir = checkout_target(root, base)
+    env.update(CARGO_TARGET_DIR=str(target_dir), CARGO_BUILD_BUILD_DIR=str(target_dir))
     meta = metadata(manifest)
     consumer_id = isolated_package(meta, directory, root / "rdex")
     runner = pin(artifact(cargo("-p", "xtask", "--bin", "xtask"), "xtask", "bin")["executable"])
@@ -440,7 +462,7 @@ def execute(profile, report):
     external = cargo("--bin", CONSUMER, "--example", "snapshot_origins", "--example", "win32_calls",
                      "--example", "resource_budget", "--example", "capture_calls", "--test", "controller_causes",
                      *(arg for _, target, *_ in CHECKED_TESTS for arg in ("--test", target)),
-                     "--manifest-path", manifest, "--target-dir", target_dir, *opts)
+                     "--manifest-path", manifest, *opts)
     captured = artifact(external, "capture_calls", "example")
     build_step = report["steps"][-1]
     for _, target, field, source, _ in CHECKED_TESTS:
@@ -527,7 +549,7 @@ def execute(profile, report):
     # The execution probe is an optional rdex door. Do not enable oracle on
     # the ordinary consumer or mislabel an oracle-enabled run as minimal.
     option = "probe-oracle" if profile == "minimal" else "probe-oracle,rdex-defaults"
-    extra = cargo("--example", "guest_cancel", "--manifest-path", manifest, "--target-dir", target_dir,
+    extra = cargo("--example", "guest_cancel", "--manifest-path", manifest,
                   "--features", option)
     optional = artifact(extra, "rdex", "lib")
     opt_features = sorted(optional["features"])
@@ -553,7 +575,7 @@ def execute(profile, report):
     core_manifest = root / CORE_MANIFEST
     core_id = isolated_package(metadata(core_manifest), core_manifest.parent, root / "remu64", defaults=True)
     core_build = cargo("--test", "rep_restart", "--test", "forked_calls", "--example", "memory_hooks",
-                       "--manifest-path", core_manifest, "--target-dir", target_dir)
+                       "--manifest-path", core_manifest)
     core_lib = artifact(core_build, "remu64", "lib")
     workspace_core = artifact(rows, "remu64", "lib")
     if (core_lib["package_id"] != workspace_core["package_id"]

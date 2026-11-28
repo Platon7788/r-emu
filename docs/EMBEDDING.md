@@ -308,7 +308,13 @@ and after an unmodelled import. The pair verifier requires the fixture bytes,
 a successful modelled return, a typed named refusal at its bound slot, the
 original file slot restored on reset, and a successful return after rebinding.
 This tests import handling, not arbitrary DLL initialization or application rollback.
-Schema 17 retains the selected-thread check from schema 16 and requires the ordinary client in each profile to run the selected-thread
+Schema 18 builds the acceptance pack in a checkout-specific subdirectory of
+Cargo's configured target directory. Both dependencies and executables reuse
+that directory on later runs from the same checkout; different checkouts do
+not share it. This avoids accepting a same-named client binary built from
+another copy. No cache is deleted. Old receipts do not establish isolation.
+
+Schema 17 retained the selected-thread check from schema 16 and requires the ordinary client in each profile to run the selected-thread
 snapshot call test. Its receipt pins the generated fixture bytes and records both Win32 thread results, the Win64
 result, the exact captured-only read refusal and the wrong-world refusal.
 Older reports cannot establish this path and must be regenerated, not relabelled.
