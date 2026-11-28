@@ -367,3 +367,41 @@ fn sqrt_boundary_max_finite_and_sticky_precision() {
         }
     }
 }
+
+/// A residual at this magnitude can underflow even though the input is normal.
+/// These three adjacent binary64 inputs straddle two different rounding
+/// midpoints. The reference bits come from integer square root: compare four
+/// times the scaled radicand with the square of twice the lower root plus one.
+#[test]
+fn vsqrtpd_tiny_normal_rounds_each_lane_in_the_guest_mode() {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    // vsqrtpd ymm0, ymm1
+    engine
+        .memory
+        .write_code(0x1000, &[0xc5, 0xfd, 0x51, 0xc1])
+        .unwrap();
+    let x = 0x0027_48ba_5bb7_14e6u64;
+    let r = 0x200b_4bdd_eb87_20e1u64;
+    let pack = |a: u64, b: u64| u128::from(a) | (u128::from(b) << 64);
+    let src = [pack(x - 1, x), pack(x + 1, 4f64.to_bits())];
+    engine.ymm_write(Register::YMM1, src);
+    for (rc, roots) in [
+        (0, [r, r, r + 1]),
+        (1, [r - 1, r, r]),
+        (2, [r, r + 1, r + 1]),
+        (3, [r - 1, r, r]),
+    ] {
+        let initial = 0x1f84 | (rc << 13); // keep an unrelated sticky ZE
+        engine.cpu.mxcsr = initial;
+        engine.ymm_write(Register::YMM0, [u128::MAX; 2]);
+        engine.emu_start(0x1000, 0, 0, 1).unwrap();
+        assert_eq!(
+            engine.ymm_read(Register::YMM0),
+            [pack(roots[0], roots[1]), pack(roots[2], 2f64.to_bits())],
+            "rc={rc}"
+        );
+        assert_eq!(engine.cpu.mxcsr, initial | 0x20, "rc={rc}");
+        assert_eq!(engine.ymm_read(Register::YMM1), src);
+    }
+}
