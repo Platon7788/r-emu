@@ -1,7 +1,7 @@
 # How often each cancellable door asks its probe over one full run, on
 # fixed inputs (task R8 fix round 1, F2). Generated: never edit by hand.
 #   RDEX_CANCEL_ASKS_BLESS=1 cargo test -p rdex --test cancel_latency every_door_asks
-sources-digest: 22f75ec9d4827fe11c68cdc4c2a4e506a8fe5a91763b4ea89e1d23377dfc3a3a
+sources-digest: b369b7976a5ef7be8f76fe8b29d661a8957cbe5751446070feb38c47b87c1ac1
 input mshtml.dll: 24035328 bytes, sha256 2234aa7836d8f3fd
 input SysWOW64/mshtml.dll: 17790464 bytes, sha256 b13dd3bf57d5483b
 input mscorlib.dll: 5495096 bytes, sha256 94715f6991e2b9dc
