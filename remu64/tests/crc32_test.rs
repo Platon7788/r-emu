@@ -1,34 +1,85 @@
-//! CRC32 (SSE4.2): accumulates a running CRC-32C (Castagnoli, polynomial
-//! 0x82F63B78) checksum into the low 32 bits of a GPR destination.
-//!
-//! `tests/differential/cases.rs::crc32c` already differentials the five
-//! register/register-source forms against this host's actual CRC32
-//! hardware. What that harness cannot build is a memory-operand case (its
-//! `Case`/`asm` plumbing only assembles register/immediate operands), and it
-//! only asserts "remu64 matches the host", not that either one implements
-//! the documented algorithm. This file closes both gaps directly against
-//! the host CPU's own instruction via the four stable
-//! `std::arch::x86_64::_mm_crc32_u*` intrinsics — each one *is* the CRC32
-//! instruction for its source width, so matching it is matching silicon,
-//! not a second implementation of the same formula.
-//!
-//! Two things the SDM pins down that get an explicit assertion here rather
-//! than just riding along inside an equality check:
-//! * source bytes are folded in low-to-high (byte 0 first);
-//! * the r64 destination forms zero-extend: the result occupies the low 32
-//!   bits of the 64-bit destination, and bits 63:32 are architecturally
-//!   zero. `_mm_crc32_u64` already reflects this for the r64,r/m64 form; the
-//!   r64,r/m8 form has no dedicated intrinsic (Intel only exposes u8/u16/u32
-//!   sources at a 32-bit accumulator width, plus one u64/u64 pair), so its
-//!   expected low 32 bits come from `_mm_crc32_u8` — architecturally
-//!   identical to the r32,r/m8 form's per-byte step, since the running CRC
-//!   never depends on the destination's own width — and the zero upper half
-//!   is asserted separately.
+//! CRC-32C operand semantics and sliced execution, via the public engine API.
+//! A bitwise Castagnoli reference needs no host SIMD. On x86-64 with SSE4.2,
+//! also check each single-instruction result against the matching native
+//! intrinsic. REMU64_REQUIRE_SSE42=1 requires that independent hardware check.
 
-#![cfg(target_arch = "x86_64")]
+use remu64::{
+    Budget, Engine, EngineMode, Permission, Register, RunStop, hooks::NoHooks,
+    memory::MemoryTrait as _,
+};
 
-use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
-use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u16, _mm_crc32_u32, _mm_crc32_u64};
+// Unfinalized CRC: consume one little-endian operand or an entire prefix.
+fn fold(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    crc
+}
+
+#[cfg(target_arch = "x86_64")]
+fn native_crc(crc: u32, bytes: &[u8]) -> Option<u32> {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u16, _mm_crc32_u32, _mm_crc32_u64};
+    if !std::is_x86_feature_detected!("sse4.2") {
+        return None;
+    }
+    // SAFETY: all four intrinsics require SSE4.2, checked above.
+    Some(unsafe {
+        match bytes.len() {
+            1 => _mm_crc32_u8(crc, bytes[0]),
+            2 => _mm_crc32_u16(crc, u16::from_le_bytes(bytes.try_into().unwrap())),
+            4 => _mm_crc32_u32(crc, u32::from_le_bytes(bytes.try_into().unwrap())),
+            8 => _mm_crc32_u64(
+                u64::from(crc),
+                u64::from_le_bytes(bytes.try_into().unwrap()),
+            ) as u32,
+            _ => unreachable!("CRC32 source widths are 1, 2, 4 or 8 bytes"),
+        }
+    })
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn native_crc(_: u32, _: &[u8]) -> Option<u32> {
+    None
+}
+
+fn check_oracle(reference: u32, hardware: Option<u32>, required: bool) -> u32 {
+    match hardware {
+        Some(observed) => assert_eq!(
+            reference, observed,
+            "CRC32C reference disagrees with hardware"
+        ),
+        None => assert!(!required, "REMU64_REQUIRE_SSE42=1: no x86-64 SSE4.2 oracle"),
+    }
+    reference
+}
+
+fn expected_crc(crc: u32, bytes: &[u8]) -> u32 {
+    check_oracle(
+        fold(crc, bytes),
+        native_crc(crc, bytes),
+        std::env::var("REMU64_REQUIRE_SSE42").as_deref() == Ok("1"),
+    )
+}
+
+#[test]
+fn portable_oracle_still_checks_without_hardware() {
+    assert_eq!(check_oracle(0x1234, None, false), 0x1234);
+}
+
+#[test]
+#[should_panic(expected = "REMU64_REQUIRE_SSE42=1")]
+fn strict_oracle_refuses_missing_hardware() {
+    check_oracle(0, None, true);
+}
+
+#[test]
+#[should_panic(expected = "reference disagrees with hardware")]
+fn hardware_disagreement_is_not_ignored_in_nonstrict_mode() {
+    check_oracle(0, Some(1), false);
+}
 
 const CODE: u64 = 0x1000;
 const DATA: u64 = 0x6000;
@@ -68,7 +119,7 @@ fn crc32_r32_r8_matches_the_host() {
             e.reg_write(Register::ECX, byte as u64);
             run(&mut e, &CRC32_EAX_CL);
 
-            let expected = unsafe { _mm_crc32_u8(crc, byte) };
+            let expected = expected_crc(crc, &byte.to_le_bytes());
             assert_eq!(
                 e.reg_read(Register::RAX),
                 expected as u64,
@@ -95,7 +146,7 @@ fn crc32_r32_r16_matches_the_host_and_feeds_the_low_byte_first() {
             e.reg_write(Register::ECX, word as u64);
             run(&mut e, &CRC32_EAX_CX);
 
-            let expected = unsafe { _mm_crc32_u16(crc, word) };
+            let expected = expected_crc(crc, &word.to_le_bytes());
             assert_eq!(
                 e.reg_read(Register::RAX),
                 expected as u64,
@@ -119,7 +170,7 @@ fn crc32_r32_r32_matches_the_host() {
             e.reg_write(Register::ECX, src as u64);
             run(&mut e, &CRC32_EAX_ECX);
 
-            let expected = unsafe { _mm_crc32_u32(crc, src) };
+            let expected = expected_crc(crc, &src.to_le_bytes());
             assert_eq!(
                 e.reg_read(Register::RAX),
                 expected as u64,
@@ -150,7 +201,7 @@ fn crc32_r64_r8_matches_the_host_low_32_bits_and_zeroes_the_high_32() {
             // identical regardless of destination width (the algorithm never
             // reads bits above 31 of the accumulator), so _mm_crc32_u8 is
             // still the exact host oracle for the low 32 result bits.
-            let expected_low32 = unsafe { _mm_crc32_u8(crc, byte) };
+            let expected_low32 = expected_crc(crc, &byte.to_le_bytes());
             let result = e.reg_read(Register::RAX);
             assert_eq!(
                 result, expected_low32 as u64,
@@ -183,7 +234,7 @@ fn crc32_r64_r64_matches_the_host_and_feeds_bytes_low_to_high() {
             e.reg_write(Register::RCX, src);
             run(&mut e, &CRC32_RAX_RCX);
 
-            let expected = unsafe { _mm_crc32_u64(crc as u64, src) };
+            let expected = u64::from(expected_crc(crc, &src.to_le_bytes()));
             assert_eq!(
                 e.reg_read(Register::RAX),
                 expected,
@@ -209,7 +260,7 @@ fn crc32_r32_dword_memory_operand_matches_the_host() {
     e.reg_write(Register::RBX, DATA);
     run(&mut e, &CODE_BYTES);
 
-    let expected = unsafe { _mm_crc32_u32(crc, src) };
+    let expected = expected_crc(crc, &src.to_le_bytes());
     assert_eq!(e.reg_read(Register::RAX), expected as u64);
     // The instruction must not have touched its source.
     assert_eq!(e.memory.read_u32(DATA).unwrap(), src);
@@ -228,7 +279,7 @@ fn crc32_r64_qword_memory_operand_matches_the_host() {
     e.reg_write(Register::RBX, DATA);
     run(&mut e, &CODE_BYTES);
 
-    let expected = unsafe { _mm_crc32_u64(crc as u64, src) };
+    let expected = u64::from(expected_crc(crc, &src.to_le_bytes()));
     assert_eq!(e.reg_read(Register::RAX), expected);
     assert_eq!(e.memory.read_u64(DATA).unwrap(), src);
 }
@@ -246,6 +297,95 @@ fn crc32_r32_byte_memory_operand_matches_the_host() {
     e.reg_write(Register::RBX, DATA);
     run(&mut e, &CODE_BYTES);
 
-    let expected = unsafe { _mm_crc32_u8(crc, src) };
+    let expected = expected_crc(crc, &src.to_le_bytes());
     assert_eq!(e.reg_read(Register::RAX), expected as u64);
+}
+
+fn check_slices(mode: EngineMode, bytes: &[u8], grouped: bool, slice: usize) -> remu64::Result<()> {
+    const BASE: u64 = 0x1000;
+    const INPUT: u64 = 0x3003;
+    let mut e = Engine::new(mode);
+    let mut code = Vec::new();
+    let mut ends = Vec::new();
+    let mut used = 0;
+    while used < bytes.len() {
+        let dword = grouped && bytes.len() - used >= 4;
+        // crc32 eax, byte/dword ptr [esi/rsi + disp8]
+        code.extend_from_slice(&[
+            0xf2,
+            0x0f,
+            0x38,
+            if dword { 0xf1 } else { 0xf0 },
+            0x46,
+            i8::try_from(used).expect("fixture offset fits disp8") as u8,
+        ]);
+        used += if dword { 4 } else { 1 };
+        ends.push((code.len(), u64::from(fold(u32::MAX, &bytes[..used]))));
+    }
+    code.extend_from_slice(&[0xf7, 0xd0]); // not eax: finalize
+    ends.push((code.len(), u64::from(!fold(u32::MAX, bytes))));
+    let until = BASE + code.len() as u64;
+    e.memory
+        .map(BASE, 4096, Permission::READ | Permission::EXEC)?;
+    e.memory.write_code(BASE, &code)?;
+    e.memory
+        .map(0x3000, 4096, Permission::READ | Permission::WRITE)?;
+    if !bytes.is_empty() {
+        e.memory.write(INPUT, bytes)?;
+    }
+    e.reg_write(Register::ESI, INPUT);
+    e.reg_write(Register::EAX, u32::MAX as u64);
+    e.set_budget(Budget {
+        instructions: Some(64),
+        ..Budget::default()
+    })?;
+    let mut ip = BASE;
+    for (n, chunk) in ends.chunks(slice).enumerate() {
+        let (off, eax) = *chunk.last().unwrap();
+        // One unused instruction of allowance on final call avoids a stop-priority tie.
+        let last = off == code.len();
+        let reason =
+            e.emu_start_with_reason(ip, until, 0, chunk.len() + usize::from(last), &mut NoHooks)?;
+        assert_eq!(
+            reason,
+            if last {
+                RunStop::Until
+            } else {
+                RunStop::InstructionLimit
+            }
+        );
+        ip = e.reg_read(Register::RIP);
+        assert_eq!((ip, e.reg_read(Register::EAX)), (BASE + off as u64, eax));
+        assert_eq!(
+            e.budget_spent()?.instructions,
+            (n * slice + chunk.len()) as u64
+        );
+    }
+    assert_eq!(e.reg_read(Register::ESI), INPUT);
+    Ok(())
+}
+
+#[test]
+fn crc32c_sliced_public_client_matches_every_prefix() -> remu64::Result<()> {
+    assert_eq!(!fold(u32::MAX, b""), 0);
+    assert_eq!(!fold(u32::MAX, b"123456789"), 0xe3069283);
+    let patterned: Vec<u8> = (0..32).map(|n| (n * 101 + 37) as u8).collect();
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        for bytes in [
+            &b""[..],
+            &b"123456789"[..],
+            &patterned[..3],
+            &patterned[..4],
+            &patterned[..5],
+            &patterned[..16],
+            &patterned[..31],
+        ] {
+            for grouped in [false, true] {
+                for slice in [1, 3, 64] {
+                    check_slices(mode, bytes, grouped, slice)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
