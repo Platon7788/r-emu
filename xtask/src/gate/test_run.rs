@@ -126,6 +126,22 @@ fn after_status<'a>(line: &'a str, word: &str) -> Option<&'a str> {
     rest.strip_prefix(' ')
 }
 
+/// Cargo wraps the path in a final pair of parentheses. A component such
+/// as `Program Files (x86)` has its own pair; it is part of the path.
+fn status_path(rest: &str) -> Option<&str> {
+    let body = rest.trim_end().strip_suffix(')')?;
+    let mut nested = 0;
+    for (index, byte) in body.bytes().enumerate().rev() {
+        match byte {
+            b')' => nested += 1,
+            b'(' if nested > 0 => nested -= 1,
+            b'(' => return body[..index].ends_with(' ').then_some(&body[index + 1..]),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The paths cargo names on its `word` status lines, and how many such
 /// lines carried no `(<path>)` to read.
 pub(crate) fn listed_paths(output: &str, word: &str) -> (BTreeSet<String>, usize) {
@@ -135,11 +151,7 @@ pub(crate) fn listed_paths(output: &str, word: &str) -> (BTreeSet<String>, usize
         let Some(rest) = after_status(line, word) else {
             continue;
         };
-        let path = rest
-            .trim_end()
-            .strip_suffix(')')
-            .and_then(|r| r.rsplit_once('(').map(|(_, p)| p));
-        match path {
+        match status_path(rest) {
             Some(path) if !path.is_empty() => {
                 paths.insert(normalise(path));
             }
@@ -345,6 +357,20 @@ mod tests {
             no_run_args(&["test", "-p", "x", "--", "--nocapture"]),
             ["test", "-p", "x", "--no-run", "--", "--nocapture"]
         );
+    }
+
+    #[test]
+    fn status_paths_keep_parentheses_inside_the_binary_directory() {
+        let label = "tests/suite (fast).rs";
+        let path = r"target\Rust (native (x86))\debug\sample.exe";
+        for word in ["Executable", "Running"] {
+            let line = format!("{word:>12} {label} ({path})");
+            assert_eq!(
+                listed_paths(&line, word),
+                (BTreeSet::from([normalise(path)]), 0)
+            );
+        }
+        assert_eq!(status_path("label (unclosed) tail"), None);
     }
 
     #[test]
