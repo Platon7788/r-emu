@@ -20,7 +20,7 @@
 //! cases, a second place for them to be *differently* wrong.
 
 use super::fp_exceptions::{
-    AddSub, FpFlags, flagged_float_to_int, flagged_mul, flagged_round, int_to_float_flags,
+    AddSub, FpFlags, flagged_float_to_int, flagged_int_to_float, flagged_mul, flagged_round,
     narrow_with_flags, widen_with_flags,
 };
 use super::sse_arithmetic::map_lanes;
@@ -341,34 +341,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// conversion cannot round. Its `ps` sibling genuinely can, which is why
     /// that one takes a mode and this one does not.
     fn cvtdq2pd(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
-        // The flags are derived rather than skipped even though this direction
-        // cannot raise one: an `i32` is at most 32 significant bits against a
-        // double's 53, so `int_to_float_flags` returns zero for every input.
-        // Writing the derivation anyway is what makes that a measured property
-        // of the rule rather than a claim in a comment - and it is the one
-        // conversion of the eight for which the oracle's agreement proves the
-        // *absence* of a flag.
-        let flags = FpFlags::new();
+        // Every i32 fits in binary64 exactly, independent of RC, without PE.
         self.convert_packed(inst, "CVTDQ2PD", 32, 64, vex, |v| {
-            let int = i64::from(v as u32 as i32);
-            flags.raise(int_to_float_flags::<f64>(int));
-            (int as f64).to_bits()
-        })?;
-        self.raise_mxcsr(flags.take());
-        Ok(())
+            (v as u32 as i32 as f64).to_bits()
+        })
     }
 
     /// `CVTDQ2PS`: signed doublewords to singles. Unlike `CVTDQ2PD` this really
     /// can round — an `i32` above 2^24 does not fit an `f32`'s significand — so
-    /// it honours MXCSR.RC, through the exact bracketing `round_i64_to_f32`
-    /// does rather than through the host's mode.
+    /// it rounds the integer magnitude under guest MXCSR.RC.
     fn cvtdq2ps(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
         let flags = FpFlags::new();
         self.convert_packed(inst, "CVTDQ2PS", 32, 32, vex, |v| {
             let int = i64::from(v as u32 as i32);
-            flags.raise(int_to_float_flags::<f32>(int));
-            u64::from(mode.round_i64_to_f32(int).to_bits())
+            u64::from(flagged_int_to_float::<f32>(&flags, int, mode).to_bits())
         })?;
         self.raise_mxcsr(flags.take());
         Ok(())
@@ -553,8 +540,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let op = Self::scalar_source_index(inst);
         let int = self.read_signed_integer_source(inst, op)?;
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        self.raise_mxcsr(int_to_float_flags::<f32>(int));
-        let value = mode.round_i64_to_f32(int);
+        let flags = FpFlags::new();
+        let value = flagged_int_to_float::<f32>(&flags, int, mode);
+        self.raise_mxcsr(flags.take());
         self.write_scalar_lane(inst, 32, u128::from(value.to_bits()), vex)
     }
 
@@ -564,8 +552,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let op = Self::scalar_source_index(inst);
         let int = self.read_signed_integer_source(inst, op)?;
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        self.raise_mxcsr(int_to_float_flags::<f64>(int));
-        let value = mode.round_i64_to_f64(int);
+        let flags = FpFlags::new();
+        let value = flagged_int_to_float::<f64>(&flags, int, mode);
+        self.raise_mxcsr(flags.take());
         self.write_scalar_lane(inst, 64, u128::from(value.to_bits()), vex)
     }
 

@@ -656,22 +656,25 @@ pub(crate) fn narrow_with_flags(src: f64, mxcsr: u32) -> (f32, u32) {
     (value, flags.take())
 }
 
-/// Everything `CVTSI2SS`/`CVTSI2SD`/`CVTDQ2PS`/`CVTDQ2PD` and their VEX forms
-/// raise: `PE`, when the integer does not fit the destination's significand,
-/// and nothing else.
-///
-/// There is no operand to be a NaN, an infinity or a denormal, and no `i64` is
-/// large enough to overflow a single — `2^63` against a maximum of about
-/// `2^128` — so the `OE` and `UE` arms of [`result_flags`] are unreachable from
-/// here. Going through it anyway rather than writing "inexact if the integer has
-/// more than `PREC` significant bits" keeps one encoding of the representability
-/// rule instead of two, which is the same argument the lane helpers below make.
-pub(crate) fn int_to_float_flags<D: SseFloat>(int: i64) -> u32 {
-    result_flags::<D>(Exact {
-        mant: u128::from(int.unsigned_abs()),
-        exp: 0,
-        sticky: false,
-    })
+/// Convert the exact integer magnitude directly into the destination encoding.
+pub(crate) fn flagged_int_to_float<D: SseFloat>(
+    flags: &FpFlags,
+    int: i64,
+    mode: RoundingMode,
+) -> D {
+    if int == 0 {
+        return D::from_lane(0);
+    }
+    pack_exact(
+        flags,
+        Exact {
+            mant: u128::from(int.unsigned_abs()),
+            exp: 0,
+            sticky: false,
+        },
+        int < 0,
+        mode,
+    )
 }
 
 /// Everything `CVT[T]SS2SI`, `CVT[T]SD2SI`, `CVT[T]PS2DQ` and `CVT[T]PD2DQ`
@@ -1765,18 +1768,23 @@ mod tests {
     /// significand.
     #[test]
     fn an_integer_is_inexact_exactly_when_it_does_not_fit_the_significand() {
-        assert_eq!(int_to_float_flags::<f64>(0), 0);
-        assert_eq!(int_to_float_flags::<f64>(1), 0);
-        assert_eq!(int_to_float_flags::<f64>(-1), 0);
-        assert_eq!(int_to_float_flags::<f64>(1 << 53), 0);
-        assert_eq!(int_to_float_flags::<f64>((1 << 53) + 1), PE);
-        assert_eq!(int_to_float_flags::<f64>(-((1 << 53) + 1)), PE);
-        assert_eq!(int_to_float_flags::<f64>(i64::MIN), 0, "-2^63 is one bit");
-        assert_eq!(int_to_float_flags::<f64>(i64::MAX), PE);
-        assert_eq!(int_to_float_flags::<f32>(1 << 24), 0);
-        assert_eq!(int_to_float_flags::<f32>((1 << 24) + 1), PE);
+        fn flags<D: SseFloat>(int: i64) -> u32 {
+            let raised = FpFlags::new();
+            flagged_int_to_float::<D>(&raised, int, RoundingMode::Nearest);
+            raised.take()
+        }
+        assert_eq!(flags::<f64>(0), 0);
+        assert_eq!(flags::<f64>(1), 0);
+        assert_eq!(flags::<f64>(-1), 0);
+        assert_eq!(flags::<f64>(1 << 53), 0);
+        assert_eq!(flags::<f64>((1 << 53) + 1), PE);
+        assert_eq!(flags::<f64>(-((1 << 53) + 1)), PE);
+        assert_eq!(flags::<f64>(i64::MIN), 0, "-2^63 is one bit");
+        assert_eq!(flags::<f64>(i64::MAX), PE);
+        assert_eq!(flags::<f32>(1 << 24), 0);
+        assert_eq!(flags::<f32>((1 << 24) + 1), PE);
         assert_eq!(
-            int_to_float_flags::<f32>(i64::MAX) & (OE | UE),
+            flags::<f32>(i64::MAX) & (OE | UE),
             0,
             "no i64 is large enough to overflow a single, so those arms are unreachable"
         );

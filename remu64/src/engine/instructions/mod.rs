@@ -225,66 +225,6 @@ impl RoundingMode {
         };
         T::from_lane(u128::from(sign | rounded))
     }
-
-    /// Convert a signed 64-bit integer to `f32` under this rounding mode — the
-    /// directed rounding `CVTSI2SS` and `CVTDQ2PS` need.
-    ///
-    /// `i as f32` is the nearest value. Bracketing against the *exact* integer
-    /// (`i as i128`, which every i64 fits without loss) is what keeps a 64-bit
-    /// source correct: routing through `i as f64` first would round twice.
-    /// `|i64|` never reaches `f32`'s overflow threshold, so no infinity edge
-    /// arises here.
-    pub(crate) fn round_i64_to_f32(self, i: i64) -> f32 {
-        let n = i as f32;
-        if (n as i128) == (i as i128) {
-            return n; // exact — every mode agrees
-        }
-        let (lo, hi) = if (n as i128) < (i as i128) {
-            (n, n.next_up())
-        } else {
-            (n.next_down(), n)
-        };
-        match self {
-            RoundingMode::Nearest => n,
-            RoundingMode::Down => lo,
-            RoundingMode::Up => hi,
-            RoundingMode::Zero => {
-                if i >= 0 {
-                    lo
-                } else {
-                    hi
-                }
-            }
-        }
-    }
-
-    /// Convert a signed 64-bit integer to `f64` under this rounding mode — the
-    /// directed rounding the 64-bit `CVTSI2SD` needs. Only `|i| > 2^53` can
-    /// round; smaller values are exact and returned as-is. `|i64|` never reaches
-    /// `f64`'s overflow threshold.
-    pub(crate) fn round_i64_to_f64(self, i: i64) -> f64 {
-        let n = i as f64;
-        if (n as i128) == (i as i128) {
-            return n; // exact — every mode agrees
-        }
-        let (lo, hi) = if (n as i128) < (i as i128) {
-            (n, n.next_up())
-        } else {
-            (n.next_down(), n)
-        };
-        match self {
-            RoundingMode::Nearest => n,
-            RoundingMode::Down => lo,
-            RoundingMode::Up => hi,
-            RoundingMode::Zero => {
-                if i >= 0 {
-                    lo
-                } else {
-                    hi
-                }
-            }
-        }
-    }
 }
 
 /// The IEEE-754 interchange formats SSE and AVX arithmetic work in.

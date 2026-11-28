@@ -885,3 +885,62 @@ fn float_to_signed_int_keeps_precision_and_invalid_in_guest_only() {
         }
     }
 }
+
+/// The register source may need rounding even when every exception is masked.
+/// Only the guest accumulates precision; preexisting caller flags must survive.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+#[test]
+fn signed_integer_to_float_keeps_precision_in_guest_only() {
+    let ip = 0x1000;
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(ip, 4096, Permission::ALL).unwrap();
+    // (operand width, destination precision, input, guest RC, expected encoding, raised flags)
+    let cases: &[(bool, bool, i64, u32, u64, u32)] = &[
+        (false, false, 16_777_217, 0, 0x4b800000, 32),
+        (false, false, 16_777_217, 2, 0x4b800001, 32),
+        (false, false, -16_777_217, 1, 0xcb800001, 32),
+        (false, false, 16_777_219, 0, 0x4b800002, 32),
+        (true, true, (1 << 53) + 1, 0, 0x4340000000000000, 32),
+        (true, true, (1 << 53) + 1, 2, 0x4340000000000001, 32),
+        (true, true, i64::MAX, 3, 0x43dfffffffffffff, 32),
+        (true, false, i64::MAX, 0, 0x5f000000, 32),
+        (true, false, i64::MIN, 1, 0xdf000000, 0),
+        (true, true, i64::MIN, 2, 0xc3e0000000000000, 0),
+        (false, true, -1, 0, 0xbff0000000000000, 0),
+        (true, true, 0, 1, 0, 0),
+    ];
+    for &(wide, double, input, rc, result, status) in cases {
+        let mut code = vec![if double { 0xf2 } else { 0xf3 }];
+        if wide {
+            code.push(0x48)
+        }
+        code.extend([0x0f, 0x2a, 0xc1]);
+        e.memory.write_code(ip, &code).unwrap();
+        for sticky in [0, 4] {
+            e.cpu.mxcsr = 0x1f84 | (rc << 13);
+            e.reg_write(Register::RCX, input as u64);
+            e.xmm_write(Register::XMM0, u128::MAX);
+            let (ran, after) = host_status::with_host_status(sticky, || {
+                e.emu_start(ip, ip + code.len() as u64, 0, 1)
+            });
+            ran.unwrap();
+            let upper = if double {
+                !u128::from(u64::MAX)
+            } else {
+                !u128::from(u32::MAX)
+            };
+            assert_eq!(
+                (e.xmm_read(Register::XMM0), e.cpu.mxcsr),
+                (upper | u128::from(result), 0x1f84 | (rc << 13) | status)
+            );
+            assert_eq!(
+                after,
+                0x1f80 | sticky,
+                "input={input} wide={wide} double={double} rc={rc}"
+            );
+        }
+    }
+}
