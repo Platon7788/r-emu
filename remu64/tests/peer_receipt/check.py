@@ -118,7 +118,11 @@ def profile(stdout):
     rows = [line for line in stdout.splitlines() if line.startswith("peer_profile ")]
     if len(rows) != 1:
         raise ValueError("expected exactly one scalar run profile")
-    return dict(token.split("=", 1) for token in rows[0].split()[1:])
+    tokens = rows[0].split()[1:]
+    fields = dict(token.split("=", 1) for token in tokens)
+    if len(fields) != len(tokens):
+        raise ValueError("duplicate scalar run profile field")
+    return fields
 
 
 def audit():

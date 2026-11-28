@@ -22,6 +22,13 @@ class ReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "scalar_imul: initial_gprs"):
                 check.scalar_evidence(table=changed)
 
+    def test_scalar_profile_rejects_duplicate_keys_even_if_values_agree(self):
+        valid = "peer_profile mode=Mode64 count_fuse=100000"
+        self.assertEqual(check.profile(valid), {"mode": "Mode64", "count_fuse": "100000"})
+        for extra in ("mode=Mode32", "mode=Mode64", "count_fuse=0", "count_fuse=100000"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "duplicate scalar"):
+                check.profile(valid.replace("peer_profile ", f"peer_profile {extra} ", 1))
+
     def test_archives_are_not_interchangeable(self):
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             check.pinned(check.HERE / "unicorn.jsonl.gz", check.INPUT_SHA)
