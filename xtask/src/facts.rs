@@ -196,14 +196,9 @@ fn message_has_breaking_line(message: &str) -> bool {
 /// What `cargo semver-checks` said, read from its `Summary` line rather
 /// than its exit code.
 ///
-/// The tool exits 1 both for "semver requires new major version" and for
-/// every error it cannot recover from — a baseline rev it cannot check out,
-/// a rustdoc of the baseline that fails, an installed version that does not
-/// know the rustdoc JSON format of the `stable` this project deliberately
-/// moves. One bit cannot tell those apart, and treating a crash as a break
-/// is the wrong diagnosis in the common case and a **green** in the
-/// declared-break case. So the output is teed and the `Summary` line is the
-/// measurement; no `Summary` is no measurement.
+/// A version bump requested by the tool is not itself a tool failure. The
+/// gate classifies the textual summary and the child status together before
+/// applying project policy (in particular, an additive minor bump is allowed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SemverOutcome {
     /// `Summary no semver update required`.
@@ -212,22 +207,34 @@ enum SemverOutcome {
     Breaking,
 }
 
-/// The `Summary` line of one `cargo semver-checks check-release` run.
-fn parse_semver_summary(output: &str) -> Result<SemverOutcome, String> {
-    let summary = output
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SemverSummary {
+    NoUpdate,
+    Minor,
+    Major,
+}
+
+/// Each invocation selects one package. Two summaries, even identical ones,
+/// cannot unambiguously attest to that single comparison.
+fn parse_semver_summary(output: &str) -> Result<SemverSummary, String> {
+    let mut summaries = output
         .lines()
         .map(str::trim)
-        .find_map(|line| line.strip_prefix("Summary "))
-        .ok_or_else(|| {
-            "cargo semver-checks did not finish (no `Summary` line in its output); nothing was measured. This is a tool failure, not a verdict on the API: read its output above, and if it says the rustdoc format is unsupported, update the tool (`cargo install cargo-semver-checks --locked`)".to_string()
-        })?;
-    if summary.starts_with("no semver update required") {
-        Ok(SemverOutcome::Compatible)
-    } else if summary.starts_with("semver requires new major version") {
-        Ok(SemverOutcome::Breaking)
-    } else if summary.starts_with("semver requires new minor version") {
-        // A minor bump is additive: not a break for a consumer.
-        Ok(SemverOutcome::Compatible)
+        .filter_map(|line| line.strip_prefix("Summary "));
+    let summary = summaries.next().ok_or_else(|| {
+        "cargo semver-checks did not finish (no `Summary` line in its output); nothing was measured. This is a tool failure, not a verdict on the API: read its output above, and if it says the rustdoc format is unsupported, update the tool (`cargo install cargo-semver-checks --locked`)".to_string()
+    })?;
+    if summaries.next().is_some() {
+        return Err("cargo semver-checks printed multiple `Summary` lines for one package; nothing was measured".to_string());
+    }
+    // The bump verdict may be followed by counts after a colon.
+    let verdict = summary.split_once(": ").map_or(summary, |(label, _)| label);
+    if summary == "no semver update required" {
+        Ok(SemverSummary::NoUpdate)
+    } else if verdict == "semver requires new major version" {
+        Ok(SemverSummary::Major)
+    } else if verdict == "semver requires new minor version" {
+        Ok(SemverSummary::Minor)
     } else {
         Err(format!(
             "cargo semver-checks printed a `Summary` this gate does not know how to read: `{summary}`; nothing was measured. Teach parse_semver_summary the new wording rather than guessing"
@@ -443,7 +450,18 @@ fn semver_child_outcome(code: Option<i32>, captured: &str) -> Result<SemverOutco
             "`cargo semver-checks` {detail}; the API comparison did not complete."
         ));
     }
-    parse_semver_summary(captured)
+    let summary = parse_semver_summary(captured)?;
+    // 0.51 uses 100 for lint findings and 101 for tool failures. Older
+    // releases used 1 for both: require a bump summary as well in that case.
+    match (code, summary) {
+        (Some(0), SemverSummary::NoUpdate) | (Some(1 | 100), SemverSummary::Minor) => {
+            Ok(SemverOutcome::Compatible)
+        }
+        (Some(1 | 100), SemverSummary::Major) => Ok(SemverOutcome::Breaking),
+        _ => Err(format!(
+            "cargo semver-checks status {code:?} disagrees with summary {summary:?}; nothing was measured"
+        )),
+    }
 }
 
 /// `git rev-parse HEAD` in `workspace`.
@@ -904,6 +922,34 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn semver_status_and_single_package_summary_must_agree() {
+        let clean = "Summary no semver update required";
+        let major = "Summary semver requires new major version: 2 major and 0 minor checks failed";
+        let minor = "Summary semver requires new minor version: 0 major and 1 minor checks failed";
+        for code in [1, 100] {
+            assert_eq!(
+                semver_child_outcome(Some(code), major),
+                Ok(SemverOutcome::Breaking)
+            );
+            assert_eq!(
+                semver_child_outcome(Some(code), minor),
+                Ok(SemverOutcome::Compatible)
+            );
+            assert!(semver_child_outcome(Some(code), clean).is_err());
+        }
+        for code in [2, 101] {
+            for summary in [clean, minor, major] {
+                assert!(semver_child_outcome(Some(code), summary).is_err());
+            }
+        }
+        assert!(semver_child_outcome(Some(0), major).is_err());
+        assert!(semver_child_outcome(Some(0), minor).is_err());
+        for second in [clean, major] {
+            assert!(semver_child_outcome(Some(0), &format!("{clean}\n{second}")).is_err());
+        }
     }
 
     #[test]
@@ -1716,19 +1762,19 @@ mod tests {
             parse_semver_summary(
                 "    Checked [0.06s] 196 checks\n     Summary no semver update required\n    Finished [63s] rdex\n"
             ),
-            Ok(SemverOutcome::Compatible)
+            Ok(SemverSummary::NoUpdate)
         );
         assert_eq!(
             parse_semver_summary(
                 "--- failure function_missing ---\n     Summary semver requires new major version: 3 major and 0 minor checks failed\n"
             ),
-            Ok(SemverOutcome::Breaking)
+            Ok(SemverSummary::Major)
         );
         assert_eq!(
             parse_semver_summary(
                 "     Summary semver requires new minor version: 0 major and 1 minor checks failed\n"
             ),
-            Ok(SemverOutcome::Compatible)
+            Ok(SemverSummary::Minor)
         );
         let crash = parse_semver_summary(
             "     Cloning deadbeefdead\nerror: failed to clone: revision not found\n",
