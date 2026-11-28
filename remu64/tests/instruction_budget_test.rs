@@ -71,6 +71,71 @@ fn rep_stops_before_the_next_effect_and_resumes_only_the_suffix() {
     assert_eq!(bytes, [7, 42, 42]);
     assert_eq!(e.instruction_budget(), Some((1, 1)));
 }
+
+#[test]
+fn backward_overlap_observes_each_committed_store() {
+    use remu64::RunStop;
+
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        for grant in [None, Some(1usize), Some(3), Some(8)] {
+            let mut e = Engine::new(mode);
+            e.memory.map(IP, 4096, Permission::ALL).unwrap();
+            e.memory.write_code(IP, &[0xfd, 0xf3, 0xa4, 0xfc]).unwrap(); // STD; REP MOVSB; CLD
+            let mut expected = [0xa5; 24]; // includes guards on both sides
+            expected[8..16].copy_from_slice(b"ABCDEFGH");
+            e.memory.write(DATA, &expected).unwrap();
+            e.reg_write(Register::RSI, DATA + 15);
+            e.reg_write(Register::RDI, DATA + 13);
+            e.reg_write(Register::RCX, 8);
+            e.emu_start(IP, IP + 1, 0, 1).unwrap();
+            let mut done = 0;
+            while done < 8 {
+                e.set_instruction_budget(grant.map(|n| n as u64)).unwrap();
+                let run = |e: &mut Engine<OwnedMemory>| {
+                    e.emu_start_with_reason(IP + 1, IP + 3, 0, 1, &mut NoHooks)
+                };
+                let step = grant.unwrap_or(8).min(8 - done);
+                // MOVSB reads live memory, not a snapshot of the initial source.
+                for i in done..done + step {
+                    expected[13 - i] = expected[15 - i];
+                }
+                done += step;
+                let result = run(&mut e);
+                let verify = |e: &Engine<OwnedMemory>| {
+                    let mut actual = [0; 24];
+                    e.memory.read(DATA, &mut actual).unwrap();
+                    assert_eq!(actual, expected, "{mode:?} {grant:?} after {done}");
+                    assert_eq!(e.reg_read(Register::RSI), DATA + 15 - done as u64);
+                    assert_eq!(e.reg_read(Register::RDI), DATA + 13 - done as u64);
+                    assert_eq!(e.reg_read(Register::RCX), 8 - done as u64);
+                    assert_eq!(
+                        e.reg_read(Register::RIP),
+                        if done == 8 { IP + 3 } else { IP + 1 }
+                    );
+                    assert!(e.cpu.rflags.contains(Flags::DF));
+                    assert_eq!(
+                        e.instruction_budget(),
+                        grant.map(|n| (n as u64, step as u64))
+                    );
+                };
+                if done == 8 {
+                    assert_eq!(result.unwrap(), RunStop::Until);
+                    verify(&e);
+                } else {
+                    exhausted(result, step as u64);
+                    verify(&e);
+                    exhausted(run(&mut e), step as u64); // no new allowance: no second store
+                    verify(&e);
+                }
+            }
+            assert_eq!(&expected[6..16], b"GHGHGHGHGH");
+            e.set_instruction_budget(None).unwrap();
+            e.emu_start(IP + 3, IP + 4, 0, 1).unwrap();
+            assert!(!e.cpu.rflags.contains(Flags::DF));
+        }
+    }
+}
+
 #[test]
 fn repeated_zero_and_faulting_elements_do_not_retire() {
     for op in [0xa4, 0xaa, 0xac, 0xa6, 0xae] {
