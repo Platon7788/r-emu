@@ -804,3 +804,84 @@ fn round_integral_isolates_the_embedding_thread() {
         }
     }
 }
+
+/// Identical signed-minimum results can mean success, inexact, or invalid.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+#[test]
+fn float_to_signed_int_keeps_precision_and_invalid_in_guest_only() {
+    let ip = 0x1000;
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(ip, 4096, Permission::ALL).unwrap();
+    let min32 = 1u64 << 31;
+    let min64 = 1u64 << 63;
+    // Operand prefix, wide destination, truncate, bits, guest controls, result, exceptions.
+    let cases = [
+        (0xf3, false, false, 1u64, 0x4000, 1, 32), // smallest f32, up
+        (0xf3, false, false, 1, 0x4040, 0, 0),     // same input, DAZ
+        (0xf3, true, true, 0xff800001, 0, min64, 1), // signalling NaN, i64 indefinite
+        (
+            0xf2,
+            false,
+            false,
+            (-2147483648.0f64).to_bits(),
+            0,
+            min32,
+            0,
+        ),
+        (
+            0xf2,
+            false,
+            false,
+            (-2147483648.5f64).to_bits(),
+            0,
+            min32,
+            32,
+        ),
+        (
+            0xf2,
+            false,
+            false,
+            (-2147483648.5f64).to_bits(),
+            0x2000,
+            min32,
+            1,
+        ),
+        (
+            0xf2,
+            false,
+            true,
+            (-2147483648.5f64).to_bits(),
+            0x2000,
+            min32,
+            32,
+        ),
+        (0xf2, true, false, 0xc3e0000000000000, 0, min64, 0),
+        (0xf2, true, false, 0x43e0000000000000, 0, min64, 1),
+        (0xf2, true, false, 0x43dfffffffffffff, 0, min64 - 1024, 0),
+    ];
+    for (prefix, wide, truncate, bits, ctrl, result, flags) in cases {
+        let mut code = vec![prefix];
+        if wide {
+            code.push(0x48);
+        }
+        code.extend([0x0f, if truncate { 0x2c } else { 0x2d }, 0xc1]);
+        e.memory.write_code(ip, &code).unwrap();
+        for sticky in [0, 4] {
+            e.cpu.mxcsr = 0x1f84 | ctrl;
+            e.reg_write(Register::RAX, u64::MAX);
+            e.xmm_write(Register::XMM1, u128::from(bits));
+            let (ran, after) = host_status::with_host_status(sticky, || {
+                e.emu_start(ip, ip + code.len() as u64, 0, 1)
+            });
+            ran.unwrap();
+            assert_eq!(
+                (e.reg_read(Register::RAX), e.cpu.mxcsr),
+                (result, 0x1f84 | ctrl | flags)
+            );
+            assert_eq!(after, 0x1f80 | sticky, "input={bits:x} width64={wide}");
+        }
+    }
+}

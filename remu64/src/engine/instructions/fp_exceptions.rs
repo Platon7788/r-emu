@@ -681,19 +681,17 @@ pub(crate) fn int_to_float_flags<D: SseFloat>(int: i64) -> u32 {
 /// An invalid lane raises IE, not IE | PE, even if rounding changed it.
 /// Flags from other lanes or earlier instructions are not discarded.
 ///
-///
-/// Apply DAZ in the original precision, before a subnormal single can
-/// become a normal double. After that step widening is exact, so both widths
-/// can share rounding, range checks and inexact classification. With DAZ off,
-/// a subnormal source raises PE, not DE; with DAZ on it is an exact zero.
-pub(crate) fn flagged_float_to_int<T: SseFloat + Into<f64>>(
+/// Apply DAZ in the source precision and keep that encoding through the
+/// conversion. With DAZ off a subnormal source raises PE, not DE; with DAZ
+/// on it is an exact zero.
+pub(crate) fn flagged_float_to_int<T: SseFloat>(
     flags: &FpFlags,
     src: T,
     dst_bits: u32,
     mode: RoundingMode,
     mxcsr: u32,
 ) -> i64 {
-    let value = src.with_daz(mxcsr).into();
+    let value = src.with_daz(mxcsr);
     let (int, status) = float_to_int_checked(value, dst_bits, mode);
     flags.raise(match status {
         IntegerStatus::Exact => 0,
@@ -1422,15 +1420,9 @@ pub(crate) fn flagged_compare<T: SseFloat + PartialOrd>(
 }
 
 /// One lane of a `ROUND*`, and its exceptions.
-pub(crate) fn flagged_round<T: SseFloat>(
-    flags: &FpFlags,
-    x: T,
-    imm8: u8,
-    mode: RoundingMode,
-    round: impl Fn(T, RoundingMode) -> T,
-) -> T {
+pub(crate) fn flagged_round<T: SseFloat>(flags: &FpFlags, x: T, imm8: u8, mode: RoundingMode) -> T {
     flags.raise(round_flags(x, imm8));
-    round(x, mode)
+    mode.round_lane(x)
 }
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {

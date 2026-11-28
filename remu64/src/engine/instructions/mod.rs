@@ -82,27 +82,45 @@ pub(crate) enum IntegerStatus {
 /// A valid minimum and the masked-invalid integer indefinite have identical
 /// bits. Range therefore takes priority over precision; do not infer status
 /// from the output integer. The x87 path makes its own check in F80 precision.
-pub(crate) fn float_to_int_checked(
-    value: f64,
+pub(crate) fn float_to_int_checked<T: SseFloat>(
+    value: T,
     dst_bits: u32,
     mode: RoundingMode,
 ) -> (i64, IntegerStatus) {
-    let rounded = mode.round(value);
-    let min = integer_indefinite(dst_bits);
-    // Signed minima are powers of two and exactly representable even for
-    // i64::MIN. Negate *after* conversion for the exclusive upper bound:
-    // i64::MAX cannot be represented exactly in f64. NaNs fail this test.
-    let lower = min as f64;
-    if rounded >= lower && rounded < -lower {
-        let status = if rounded == value {
-            IntegerStatus::Exact
-        } else {
-            IntegerStatus::Inexact
-        };
-        (rounded as i64, status)
-    } else {
-        (min, IntegerStatus::Invalid)
+    debug_assert!(matches!(dst_bits, 16 | 32 | 64));
+    let bits = mode.round_lane(value).to_lane() as u64;
+    let sign = 1u64 << (T::LANE_BITS - 1);
+    let mag = bits & (sign - 1);
+    // Nonnegative IEEE encodings are ordered by magnitude. Exact -2^(N-1)
+    // fits; its positive twin, infinities and all NaNs are out of range.
+    let bound = ((T::EXP_BIAS as u64) + u64::from(dst_bits - 1)) << T::MANT_BITS;
+    if mag > bound || (mag == bound && bits & sign == 0) {
+        return (integer_indefinite(dst_bits), IntegerStatus::Invalid);
     }
+    let magnitude = if mag == 0 {
+        0
+    } else {
+        // The rounded nonzero value is an integer with exponent 0..=63.
+        let exp = (mag >> T::MANT_BITS) as u32 - T::EXP_BIAS as u32;
+        let one = 1u64 << T::MANT_BITS;
+        let mant = one | (mag & (one - 1));
+        if exp >= T::MANT_BITS {
+            mant << (exp - T::MANT_BITS)
+        } else {
+            mant >> (T::MANT_BITS - exp)
+        }
+    };
+    let signed = if bits & sign == 0 {
+        magnitude
+    } else {
+        magnitude.wrapping_neg()
+    };
+    let status = if bits == value.to_lane() as u64 {
+        IntegerStatus::Exact
+    } else {
+        IntegerStatus::Inexact
+    };
+    (signed as i64, status)
 }
 
 /// IEEE-754 rounding-control. The same two-bit encoding is used by the SSE
@@ -157,17 +175,55 @@ impl RoundingMode {
         }
     }
 
-    /// Round `value` to an integral `f64` under this mode. A NaN or infinity
-    /// stays a NaN or infinity, so `float_to_int_checked`'s range test routes it
-    /// to the integer indefinite exactly as before, and the `ROUND*` handlers route a
-    /// NaN through the SDM's quieting rule before ever reaching here.
-    pub(crate) fn round(self, value: f64) -> f64 {
-        match self {
-            RoundingMode::Nearest => value.round_ties_even(),
-            RoundingMode::Down => value.floor(),
-            RoundingMode::Up => value.ceil(),
-            RoundingMode::Zero => value.trunc(),
+    /// Round an IEEE interchange encoding without executing host FP arithmetic.
+    /// Keep the source precision and NaN payload. Guest status is handled by the caller.
+    fn round_lane<T: SseFloat>(self, value: T) -> T {
+        let bits = value.to_lane() as u64;
+        let sign_bit = 1u64 << (T::LANE_BITS - 1);
+        let sign = bits & sign_bit;
+        let mag = bits & (sign_bit - 1);
+        let exp = (mag >> T::MANT_BITS) as i32 - T::EXP_BIAS;
+        if exp > T::EMAX {
+            return if mag & ((1 << T::MANT_BITS) - 1) != 0 {
+                value.quieted()
+            } else {
+                value // infinity
+            };
         }
+        if mag == 0 || exp >= T::MANT_BITS as i32 {
+            return value; // signed zero, or no fractional positions
+        }
+        let away = |nearest: bool| match self {
+            RoundingMode::Nearest => nearest,
+            RoundingMode::Down => sign != 0,
+            RoundingMode::Up => sign == 0,
+            RoundingMode::Zero => false,
+        };
+        let rounded = if exp < 0 {
+            let half = ((T::EXP_BIAS - 1) as u64) << T::MANT_BITS;
+            // An exact half ties to signed zero.
+            if away(mag > half) {
+                (T::EXP_BIAS as u64) << T::MANT_BITS
+            } else {
+                0
+            }
+        } else {
+            let unit = 1u64 << (T::MANT_BITS - exp as u32);
+            let fraction = mag & (unit - 1);
+            if fraction == 0 {
+                return value;
+            }
+            let truncated = mag - fraction;
+            // At exponent zero the units bit is the implicit leading one.
+            let odd = exp == 0 || truncated & unit != 0;
+            let nearest = fraction > unit / 2 || (fraction == unit / 2 && odd);
+            if away(nearest) {
+                truncated + unit
+            } else {
+                truncated
+            }
+        };
+        T::from_lane(u128::from(sign | rounded))
     }
 
     /// Convert a signed 64-bit integer to `f32` under this rounding mode — the

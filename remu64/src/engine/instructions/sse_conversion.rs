@@ -44,57 +44,6 @@ fn round_mode(imm8: u8, mxcsr: u32) -> RoundingMode {
     }
 }
 
-/// Round an IEEE interchange encoding without executing host FP arithmetic.
-/// The guest status is accounted for separately by `flagged_round`.
-fn round_lane<T: SseFloat>(value: T, mode: RoundingMode) -> T {
-    let bits = value.to_lane() as u64;
-    let sign_bit = 1u64 << (T::LANE_BITS - 1);
-    let sign = bits & sign_bit;
-    let mag = bits & (sign_bit - 1);
-    let exp = (mag >> T::MANT_BITS) as i32 - T::EXP_BIAS;
-    if exp > T::EMAX {
-        return if mag & ((1 << T::MANT_BITS) - 1) != 0 {
-            value.quieted()
-        } else {
-            value // infinity
-        };
-    }
-    if mag == 0 || exp >= T::MANT_BITS as i32 {
-        return value; // signed zero, or no fractional positions
-    }
-    let away = |nearest: bool| match mode {
-        RoundingMode::Nearest => nearest,
-        RoundingMode::Down => sign != 0,
-        RoundingMode::Up => sign == 0,
-        RoundingMode::Zero => false,
-    };
-    let rounded = if exp < 0 {
-        let half = ((T::EXP_BIAS - 1) as u64) << T::MANT_BITS;
-        // An exact half ties to signed zero.
-        if away(mag > half) {
-            (T::EXP_BIAS as u64) << T::MANT_BITS
-        } else {
-            0
-        }
-    } else {
-        let unit = 1u64 << (T::MANT_BITS - exp as u32);
-        let fraction = mag & (unit - 1);
-        if fraction == 0 {
-            return value;
-        }
-        let truncated = mag - fraction;
-        // At exponent zero the units bit is the implicit leading one.
-        let odd = exp == 0 || truncated & unit != 0;
-        let nearest = fraction > unit / 2 || (fraction == unit / 2 && odd);
-        if away(nearest) {
-            truncated + unit
-        } else {
-            truncated
-        }
-    };
-    T::from_lane(u128::from(sign | rounded))
-}
-
 /// Element `index` of a 256-bit value split into `bits`-wide elements.
 ///
 /// Elements are naturally aligned and `bits` is 32 or 64, so no element
@@ -735,7 +684,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let mxcsr = self.engine.cpu.mxcsr;
         let mode = round_mode(imm8, mxcsr);
         let flags = FpFlags::new();
-        let lane = |src: T| flagged_round(&flags, src.with_daz(mxcsr), imm8, mode, round_lane);
+        let lane = |src: T| flagged_round(&flags, src.with_daz(mxcsr), imm8, mode);
         if vex {
             self.execute_vex_unop_imm(inst, what, |src, _| map_lanes(src, lane))?;
             self.raise_mxcsr(flags.take());
@@ -766,7 +715,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src = self.sse_scalar_source(inst, op, T::LANE_BITS, what)?;
         let flags = FpFlags::new();
         let input = T::from_lane(src).with_daz(mxcsr);
-        let value = flagged_round(&flags, input, imm8, mode, round_lane).to_lane();
+        let value = flagged_round(&flags, input, imm8, mode).to_lane();
         self.raise_mxcsr(flags.take());
         self.write_scalar_lane(inst, T::LANE_BITS, value, vex)
     }
