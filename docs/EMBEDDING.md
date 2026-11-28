@@ -40,6 +40,40 @@ and a target linker. Use the consumer's own Cargo.lock: in the in-repository
 workspace lock. Fetch locked dependencies before going offline. An offline run
 with an empty cache is not an emulator failure.
 
+### Build the example consumer without a registry cache
+
+Keep the full checkout, including its two in-tree demanglers. To transfer the
+other dependency sources, start in a **new, empty staging directory** on the
+preparation machine. In PowerShell 7, set `$manifest` to the absolute path of
+`examples/rdex-downstream/Cargo.toml` in that checkout. The preparation
+machine must already have the locked sources available to Cargo.
+
+```powershell
+$rules = cargo +stable vendor --locked --offline --versioned-dirs --manifest-path $manifest sources
+if ($LASTEXITCODE -ne 0) { throw 'Could not stage the locked consumer sources' }
+New-Item -ItemType Directory .cargo -ErrorAction Stop | Out-Null
+$rules | Set-Content -LiteralPath .cargo/config.toml -Encoding utf8
+```
+
+Transfer **both** `sources/` and `.cargo/config.toml` together. Keep the full
+configuration Cargo printed: the default profile needs a replacement for
+the pinned Git PDB dependency as well as one for crates.io. Do not replace
+the checkout's own `vendor/` directory or the application's lockfile.
+
+On the build machine, set `$manifest` to the matching checkout's manifest.
+**Run from the transferred staging directory** so Cargo discovers its
+configuration; passing `--manifest-path` does not change that directory.
+With the toolchain and linker installed, either profile can build offline:
+
+```powershell
+cargo +stable build --locked --offline --manifest-path $manifest --lib
+cargo +stable build --locked --offline --manifest-path $manifest --lib --features rdex-defaults
+```
+
+These commands verify the checked-in example consumer. For an application
+with its own manifest, prepare from **its** locked graph instead: even the
+same rdex revision can resolve different transitive versions.
+
 | Cargo selection | What changes |
 |---|---|
 | `remu64` | Core CPU/memory API; no crate feature switches for guest bitness or vector instruction sets. |
