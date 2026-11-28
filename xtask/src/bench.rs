@@ -327,6 +327,11 @@ fn parse_perf_record(text: &str) -> Result<PerfRecord, String> {
                 let ns: f64 = ns
                     .parse()
                     .map_err(|_| format!("line {line_no}: `{ns}` is not a number"))?;
+                if !ns.is_finite() || ns <= 0.0 {
+                    return Err(format!(
+                        "line {line_no}: absolute cost for `{name}` must be positive and finite, got `{ns}`"
+                    ));
+                }
                 if record.absolute(name).is_some() {
                     return Err(format!(
                         "line {line_no}: `{name}` already has an `absolute:`"
@@ -1157,6 +1162,21 @@ mod tests {
         assert!(err.contains("host"), "{err}");
         let err = parse_perf_record("host: h\nratio: r 0.5 +/- 4%\n").expect_err("must be refused");
         assert!(err.contains("measured"), "{err}");
+    }
+
+    #[test]
+    fn recorded_absolute_costs_must_be_positive_and_finite() {
+        let head = "host: h\nmeasured: m\nengine-digest: 0000000000000001 1\n";
+        for value in ["NaN", "inf", "-inf", "0", "-0", "-1", "1e999", "1e-999"] {
+            let text = format!("{head}absolute: hot_loop {value}\n");
+            let err = parse_perf_record(&text).expect_err(value);
+            assert!(err.contains("line 4") && err.contains("hot_loop"), "{err}");
+        }
+        let text = format!("{head}absolute: hot_loop 0.125\n");
+        assert_eq!(
+            parse_perf_record(&text).unwrap().absolute("hot_loop"),
+            Some(0.125)
+        );
     }
 
     #[test]
