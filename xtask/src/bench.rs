@@ -387,7 +387,7 @@ fn parse_perf_record(text: &str) -> Result<PerfRecord, String> {
 }
 
 /// Read the bench's machine-readable stdout.
-fn parse_bench_stream(text: &str) -> Result<Vec<Measured>, String> {
+fn parse_bench_stream(text: &str, expected_passes: usize) -> Result<Vec<Measured>, String> {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     match lines.next() {
         Some(first) if first == BENCH_STREAM_VERSION => {}
@@ -402,28 +402,40 @@ fn parse_bench_stream(text: &str) -> Result<Vec<Measured>, String> {
         None => return Err("the bench printed nothing at all".to_string()),
     }
 
+    // The emitter's version-1 protocol has one warm-up and interleaved passes.
+    // Never let a smoke run (or a truncated row) supply a full run's evidence.
+    let protocol = format!("protocol: warmup=1 passes={expected_passes} interleaved=1");
+    if lines.next() != Some(protocol.as_str()) {
+        return Err(format!("expected bench protocol header `{protocol}`"));
+    }
+
     let mut measured: Vec<Measured> = Vec::new();
     for line in lines {
         let Some((key, value)) = line.split_once(':') else {
             return Err(format!("no `key: value` on `{line}`"));
         };
         match key.trim() {
-            // Echoed for the report and not otherwise used: the pass count is
-            // visible in the sample counts themselves.
-            "protocol" => {}
             "workload" => {
                 let mut name = None;
                 let mut samples = None;
                 for field in value.split_whitespace() {
                     match field.split_once('=') {
                         None => name = Some(field.to_string()),
+                        Some(("samples", _)) if samples.is_some() => {
+                            return Err(format!("duplicate samples in `{line}`"));
+                        }
                         Some(("samples", list)) => {
                             let mut parsed = Vec::new();
                             for one in list.split(',') {
-                                parsed.push(
-                                    one.parse::<f64>()
-                                        .map_err(|_| format!("`{one}` is not a number"))?,
-                                );
+                                let sample: f64 = one
+                                    .parse()
+                                    .map_err(|_| format!("`{one}` is not a number"))?;
+                                if !sample.is_finite() || sample <= 0.0 {
+                                    return Err(format!(
+                                        "expected positive finite sample, got `{one}`"
+                                    ));
+                                }
+                                parsed.push(sample);
                             }
                             samples = Some(parsed);
                         }
@@ -433,8 +445,11 @@ fn parse_bench_stream(text: &str) -> Result<Vec<Measured>, String> {
                 let (Some(name), Some(samples)) = (name, samples) else {
                     return Err(format!("incomplete `workload:` line `{line}`"));
                 };
-                if samples.is_empty() {
-                    return Err(format!("`{name}` reported no samples"));
+                if samples.len() != expected_passes {
+                    return Err(format!(
+                        "`{name}` reported {} samples; expected {expected_passes}",
+                        samples.len()
+                    ));
                 }
                 if measured.iter().any(|m| m.name == name) {
                     return Err(format!("`{name}` appears twice in one run"));
@@ -552,7 +567,12 @@ fn take_one_measurement(
         );
     }
 
-    let measured = match parse_bench_stream(&String::from_utf8_lossy(&output.stdout)) {
+    let passes = if cargo_args.iter().any(|a| a == "--quick") {
+        3
+    } else {
+        9
+    };
+    let measured = match parse_bench_stream(&String::from_utf8_lossy(&output.stdout), passes) {
         Ok(measured) => measured,
         Err(why) => {
             return BenchRun::Broken("BENCH FAILED — the run cannot be read".to_string(), why);
@@ -1225,7 +1245,7 @@ mod tests {
 
     #[test]
     fn a_stream_from_a_different_protocol_is_refused() {
-        let err = parse_bench_stream("remu64-bench 2\nworkload: a samples=1.0\n")
+        let err = parse_bench_stream("remu64-bench 2\nworkload: a samples=1.0\n", 3)
             .expect_err("must be refused");
         assert!(err.contains(BENCH_STREAM_VERSION), "{err}");
     }
@@ -1235,17 +1255,59 @@ mod tests {
     /// below it passes vacuously.
     #[test]
     fn a_stream_with_no_workloads_is_refused() {
-        let err = parse_bench_stream(&stream("")).expect_err("must be refused");
+        let err = parse_bench_stream(&stream(""), 3).expect_err("must be refused");
         assert!(err.contains("NOTHING"), "{err}");
     }
 
     #[test]
     fn a_workload_emitted_twice_is_refused() {
-        let err = parse_bench_stream(&stream(
-            "workload: a insns=1 samples=1.0\nworkload: a insns=1 samples=2.0\n",
-        ))
+        let err = parse_bench_stream(
+            &stream("workload: a insns=1 samples=1,1,1\nworkload: a insns=1 samples=2,2,2\n"),
+            3,
+        )
         .expect_err("must be refused");
         assert!(err.contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn measurement_protocol_requires_the_requested_mode_and_complete_rows() {
+        for (passes, other_mode) in [(3, 9), (9, 3)] {
+            let header = format!(
+                "{BENCH_STREAM_VERSION}\nprotocol: warmup=1 passes={passes} interleaved=1\n"
+            );
+            let row = |count| {
+                format!(
+                    "workload: a insns=1 samples={}\n",
+                    vec!["1.25"; count].join(",")
+                )
+            };
+            let valid = format!("{header}{}", row(passes));
+            assert!(parse_bench_stream(&valid, passes).is_ok());
+            assert!(parse_bench_stream(&valid, other_mode).is_err());
+            for bad_count in [passes - 1, passes + 1] {
+                // A complete first row must not mask a truncated later workload.
+                let last = row(bad_count).replace("workload: a", "workload: b");
+                assert!(parse_bench_stream(&format!("{valid}{last}"), passes).is_err());
+            }
+            for bad in [
+                valid.replace("warmup=1", "warmup=0"),
+                valid.replace("interleaved=1", "interleaved=0"),
+                format!("{BENCH_STREAM_VERSION}\n{}", row(passes)),
+                format!("{header}{}", valid.split_once('\n').unwrap().1),
+            ] {
+                assert!(parse_bench_stream(&bad, passes).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn measurement_samples_are_finite_positive_costs() {
+        for bad in ["NaN", "inf", "-inf", "0", "-0", "-2", "1e999", "1e-999"] {
+            let data = stream(&format!("workload: a insns=1 samples=1,{bad},1\n"));
+            assert!(parse_bench_stream(&data, 3).is_err(), "{bad}");
+        }
+        let duplicate = stream("workload: a samples=1,1 samples=1,1,1\n");
+        assert!(parse_bench_stream(&duplicate, 3).is_err());
     }
 
     #[test]
