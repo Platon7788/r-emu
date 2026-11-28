@@ -184,14 +184,54 @@ pub enum RunStop {
 /// itself are the ones a caller cannot see: `mode` and the stop flag are
 /// private.
 ///
-/// `Clone` is derived, so an engine is cloneable exactly when its backing is —
-/// and [`OwnedMemory`] is **not** `Clone`, which means the default `Engine` is
-/// not either. [`CowMemory`](crate::CowMemory) is, and that is the combination
-/// that makes "fork the run here" affordable: the clone copies the overlay and
-/// clones the base, which in every consumer in this workspace is an `Rc` and so
-/// costs a refcount rather than an address space. It is what `remu64-tui` does
-/// every few instructions so that seeking backwards does not mean replaying
-/// from zero.
+/// # Fork a stopped execution
+///
+/// Clone the **engine**, not just its CPU, when a branch needs the registers,
+/// instruction pointer and guest writes from the same stop. The default
+/// [`OwnedMemory`] is not cloneable. With [`CowMemory`](crate::CowMemory),
+/// clones share the overlay until a write; cloning the base costs whatever
+/// its own `Clone` costs. An `Arc` to an immutable base shares that base
+/// without duplicating its bytes. Host callback side effects are not part
+/// of the snapshot.
+///
+/// Here the first load has retired when the engine stops. Changing both
+/// input vectors in a branch affects its *next* load, not the value already
+/// in XMM0 or the saved engine's memory.
+///
+/// ```
+/// use remu64::{CowMemory, Engine, EngineMode, OwnedMemory, Permission, Register, RunStop};
+/// use remu64::{hooks::NoHooks, memory::MemoryTrait};
+/// use std::sync::Arc;
+///
+/// let mut base = OwnedMemory::<4096>::new();
+/// let start = 0x1000;
+/// let data = 0x2000;
+/// // movdqu xmm0,[rsi]; movdqu xmm1,[rsi+16]; pavgb xmm0,xmm1
+/// let code = [0xf3,0x0f,0x6f,0x06, 0xf3,0x0f,0x6f,0x4e,0x10, 0x66,0x0f,0xe0,0xc1];
+/// let end = start + code.len() as u64;
+/// base.map(start, 4096, Permission::READ | Permission::EXEC)?;
+/// base.write_code(start, &code)?;
+/// base.map(data, 4096, Permission::READ | Permission::WRITE)?;
+/// base.write(data, &[10; 16])?;
+/// base.write(data + 16, &[20; 16])?;
+///
+/// let mut saved = Engine::new_memory(EngineMode::Mode64, CowMemory::new(Arc::new(base)));
+/// saved.reg_write(Register::RSI, data);
+/// assert_eq!(saved.emu_start_with_reason(start, end, 0, 1, &mut NoHooks)?,
+///            RunStop::InstructionLimit);
+/// let resume = saved.reg_read(Register::RIP);
+/// assert_eq!(resume, start + 4);
+///
+/// let mut branch = saved.clone();
+/// branch.memory.write(data, &[100; 16])?;
+/// branch.memory.write(data + 16, &[50; 16])?;
+/// for (engine, expected) in [(&mut branch, 30), (&mut saved, 15)] {
+///     assert_eq!(engine.emu_start_with_reason(resume, end, 0, 2, &mut NoHooks)?,
+///                RunStop::Until);
+///     assert_eq!(engine.ymm_read(Register::YMM0)[0], u128::from_le_bytes([expected; 16]));
+/// }
+/// # Ok::<(), remu64::EmulatorError>(())
+/// ```
 #[derive(Clone)]
 pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// Architectural state: registers, flags, segments, x87, the TSC. Written
