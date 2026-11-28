@@ -3,6 +3,16 @@
 For an external client with an empty Cargo home, build the [offline integration
 kit](../README.md#offline-integration-kit). It contains the packaged core, its
 locked runtime dependencies and a standalone caller; it does not modify VectRE.
+From the extracted kit's `host/` directory, run the same cumulative-budget
+example offline, without adding any source files:
+
+```text
+cargo +stable --config ../engine-kit/.cargo/config.toml run --locked --offline --example cumulative_budget
+```
+
+In both Mode32 and Mode64 the client distinguishes an ordinary slice stop
+from an exhausted cumulative limit, then resumes from the saved RIP after
+raising the limit. The final register is 42 and exactly three instructions retire.
 
 Use **rdex** to call a Windows function from a PE or a captured process. Use
 **remu64** directly if you supply the CPU state, memory and stop conditions.

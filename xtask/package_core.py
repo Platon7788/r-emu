@@ -31,6 +31,11 @@ To check cross-page data access, data hook order, stop and resume, run:
 
 Expect eight JSON lines, covering owned and copy-on-write memory.
 
+To see a slice, an exhausted cumulative instruction limit and a successful
+resume after raising the limit in both guest modes, run:
+
+    {RUN} --example cumulative_budget
+
 To embed the core in another project, add remu64 as a path dependency pointing
 at engine-kit/remu64. Cargo reads source configuration from the caller, not
 from a dependency: pass --config with the path to engine-kit/.cargo/config.toml
@@ -108,6 +113,10 @@ def make_kit(output):
             encoding="utf-8", newline="\n")
         shutil.copyfile(source / "Cargo.lock", host / "Cargo.lock")
         shutil.copyfile(source / "examples/checked_run.rs", host / "src/main.rs")
+        # This standalone example has no out-of-tree modules: Cargo can
+        # discover it by name directly in the relocated client.
+        (host / "examples").mkdir()
+        shutil.copyfile(source / "examples/cumulative_budget.rs", host / "examples/cumulative_budget.rs")
         config = run("cargo", "+stable", "vendor", "--offline", "--locked",
                      "--manifest-path", str(host / "Cargo.toml"), "vendor", cwd=engine)
         sources = tomllib.loads(config.decode())["source"]

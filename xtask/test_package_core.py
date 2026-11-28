@@ -68,6 +68,17 @@ class OfflineKit(unittest.TestCase):
             self.assertEqual([json.loads(s) for s in paused.splitlines()],
                              [json.loads(s) for s in recorded.read_bytes().splitlines()])
             self.assertTrue(all("pause_state" not in row for row in rows))
+            self.assertIn(kit.RUN + " --example cumulative_budget",
+                          (relocated / "README.md").read_text(encoding="utf-8"))
+            budgets = subprocess.check_output(
+                args + ["run", "--locked", "--offline", "--example", "cumulative_budget"],
+                cwd=client, env=env, text=True)
+            self.assertEqual(budgets.splitlines(), [
+                f"{mode}: slice -> budget(2/2) -> until; eax=42 retired=3"
+                for mode in ("Mode32", "Mode64")])
+            # The fixed performance adapter belongs to the benchmark checkout, not the kit.
+            client_package, = (p for p in meta["packages"] if p["name"] == "remu64-downstream-smoke")
+            self.assertNotIn("paired_shapes", [t["name"] for t in client_package["targets"]])
             self.assertEqual(hashlib.sha256((client / "Cargo.lock").read_bytes()).hexdigest(),
                              status["consumer_lock_sha256"])
             self.assertFalse((home / "registry/cache").exists())
