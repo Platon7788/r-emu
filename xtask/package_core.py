@@ -16,6 +16,7 @@ ROOT = Path(subprocess.check_output(
     text=True).strip()).resolve()
 CLIENT = Path("examples/remu64-downstream")
 RUN = "cargo +stable --config ../engine-kit/.cargo/config.toml run --locked --offline"
+TEST = "cargo +stable --config ../engine-kit/.cargo/config.toml test --locked --offline --tests"
 README = f"""# Remu64 integration kit
 
 This is a source kit, not a certified release. Install stable Rust and a native
@@ -35,6 +36,14 @@ To see a slice, an exhausted cumulative instruction limit and a successful
 resume after raising the limit in both guest modes, run:
 
     {RUN} --example cumulative_budget
+
+To check the public contracts on the machine where you will embed Remu64,
+run the following from host/. The test targets use the packaged engine,
+the same locked dependencies as the client, and no maintainer-only tools:
+
+    {TEST} -- --test-threads=1
+
+STATUS.json lists the public test targets. This is not the full release gate.
 
 To embed the core in another project, add remu64 as a path dependency pointing
 at engine-kit/remu64. Cargo reads source configuration from the caller, not
@@ -78,6 +87,27 @@ def unpack_crate(archive, destination, head):
         raise ValueError("Cargo package provenance differs from source revision")
 
 
+def public_contracts(manifest, source, packaged):
+    """Resolve the standalone client's explicit test roots into the packaged crate."""
+    roots = {}
+    for spec in manifest.get("test", []):
+        # Never turn a feature-gated or custom-harness target into a different test.
+        if set(spec) != {"name", "path"}:
+            raise ValueError(f"unsupported public test target declaration: {spec!r}")
+        name = spec["name"]
+        if not name or name in roots:
+            raise ValueError(f"empty or duplicate public test name: {name!r}")
+        original = (source / spec["path"]).resolve(strict=True)
+        rel = original.relative_to(ROOT / "remu64" / "tests")
+        target = packaged / "tests" / rel
+        if not target.is_file() or target.read_bytes() != original.read_bytes():
+            raise ValueError(f"public test does not match packaged source: {name}")
+        roots[name] = (Path("../engine-kit/remu64/tests") / rel).as_posix()
+    if not roots:
+        raise ValueError("no public contract tests declared")
+    return roots
+
+
 def make_kit(output):
     if not output.resolve().is_relative_to(ROOT):
         raise ValueError("write the kit inside the checkout, then copy it to its destination")
@@ -98,7 +128,12 @@ def make_kit(output):
         unpack_crate(archive, engine / "remu64", head)
 
         source = ROOT / CLIENT
-        meta = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+        manifest = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))
+        meta = manifest["package"]
+        contracts = public_contracts(manifest, source, engine / "remu64")
+        test_targets = "".join(
+            f"\n[[test]]\nname = {json.dumps(name)}\npath = {json.dumps(path)}\n"
+            for name, path in contracts.items())
         package = "\n".join(f"{k} = {json.dumps(meta[k])}"
                             for k in ("name", "version", "edition", "rust-version"))
         # Preserve the example's module path into the Cargo-packaged engine tests.
@@ -109,7 +144,7 @@ def make_kit(output):
         (host / "Cargo.toml").write_text(
             f"[package]\n{package}\npublish = false\n\n[workspace]\nresolver = \"3\"\n"
             '\n[dependencies]\nremu64 = { path = "../engine-kit/remu64" }\n'
-            f'\n[[example]]\nname = "memory_hooks"\npath = "../engine-kit/{example.as_posix()}"\n',
+            f'\n[[example]]\nname = "memory_hooks"\npath = "../engine-kit/{example.as_posix()}"\n' + test_targets,
             encoding="utf-8", newline="\n")
         shutil.copyfile(source / "Cargo.lock", host / "Cargo.lock")
         shutil.copyfile(source / "examples/checked_run.rs", host / "src/main.rs")
@@ -128,6 +163,7 @@ def make_kit(output):
         (kit / "README.md").write_text(README, encoding="utf-8", newline="\n")
         (kit / "STATUS.json").write_text(json.dumps({
             "commit": head, "release_accepted": False, "host_command": RUN,
+            "public_test_targets": list(contracts), "public_test_command": TEST,
             "consumer_lock_sha256": hashlib.sha256((host / "Cargo.lock").read_bytes()).hexdigest(),
         }, indent=2) + "\n", encoding="utf-8", newline="\n")
         if clean_revision() != head:

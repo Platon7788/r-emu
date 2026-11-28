@@ -32,7 +32,18 @@ cargo +stable --config ../engine-kit/.cargo/config.toml run --locked --offline
 This external client reports completion (`eax=42`), a refused SIMD control, and
 an unmapped fetch separately. Use `engine-kit/remu64` as the path dependency for
 your own client; see the archive README for Cargo source configuration. The ZIP
-identifies the source commit, not a passed release gate. Maintainers can test
+identifies the source commit, not a passed release gate. From the extracted
+`host/` directory you can run the same public API contracts without the
+repository, a registry download or changes to the manifest:
+
+```text
+cargo +stable --config ../engine-kit/.cargo/config.toml test --locked --offline --tests -- --test-threads=1
+```
+
+The included suite covers both memory backings, budget and resume behavior,
+typed refusals and numerical state. Its named targets are listed in
+`STATUS.json`; it is not the engine's full maintainer or performance gate.
+Maintainers can test
 the build and relocation with `python xtask/test_package_core.py`.
 
 ---

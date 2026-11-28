@@ -2,9 +2,11 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
 import zipfile
 
@@ -12,6 +14,26 @@ import package_core as kit
 
 
 class OfflineKit(unittest.TestCase):
+    def test_contract_manifest_is_not_silently_weakened(self):
+        scratch = kit.ROOT / "target/verification/kit-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        source = kit.ROOT / kit.CLIENT
+        row = {"name": "call_budget", "path": "../../remu64/tests/call_budget_test.rs"}
+        with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+            packaged = Path(tmp)
+            (packaged / "tests").mkdir()
+            dst = packaged / "tests/call_budget_test.rs"
+            dst.write_bytes((source / row["path"]).read_bytes())
+            self.assertEqual(kit.public_contracts({"test": [row]}, source, packaged),
+                             {"call_budget": "../engine-kit/remu64/tests/call_budget_test.rs"})
+            for cases in ([], [row, row], [dict(row, harness=False)],
+                          [dict(row, path="../../remu64/src/lib.rs")]):
+                with self.assertRaises(ValueError):
+                    kit.public_contracts({"test": cases}, source, packaged)
+            dst.write_bytes(b"not the declared test")
+            with self.assertRaisesRegex(ValueError, "does not match packaged source"):
+                kit.public_contracts({"test": [row]}, source, packaged)
+
     def test_rebuild_and_relocate(self):
         scratch = kit.ROOT / "target" / "verification" / "kit-tests"
         scratch.mkdir(parents=True, exist_ok=True)
@@ -79,6 +101,20 @@ class OfflineKit(unittest.TestCase):
             # The fixed performance adapter belongs to the benchmark checkout, not the kit.
             client_package, = (p for p in meta["packages"] if p["name"] == "remu64-downstream-smoke")
             self.assertNotIn("paired_shapes", [t["name"] for t in client_package["targets"]])
+            expected_tests = {t["name"] for t in tomllib.loads(
+                (kit.ROOT / kit.CLIENT / "Cargo.toml").read_text(encoding="utf-8"))["test"]}
+            self.assertTrue(expected_tests)
+            self.assertEqual(expected_tests, {t["name"] for t in client_package["targets"]
+                                               if "test" in t["kind"]})
+            self.assertCountEqual(status["public_test_targets"], expected_tests)
+            self.assertIn(status["public_test_command"], (relocated / "README.md").read_text("utf-8"))
+            contracts = subprocess.check_output(
+                args + ["test", "--locked", "--offline", "--tests", "--", "--test-threads=1"],
+                cwd=client, env=env, text=True)
+            summaries = re.findall(
+                r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+                contracts, re.MULTILINE)
+            self.assertEqual(sum(int(n) > 0 for n in summaries), len(expected_tests))
             self.assertEqual(hashlib.sha256((client / "Cargo.lock").read_bytes()).hexdigest(),
                              status["consumer_lock_sha256"])
             self.assertFalse((home / "registry/cache").exists())
