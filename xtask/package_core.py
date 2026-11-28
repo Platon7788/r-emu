@@ -1,0 +1,140 @@
+"""Build a relocatable Remu64 source kit using Git, Python 3.11+ and stable Cargo."""
+import argparse
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import tomllib
+import zipfile
+
+
+ROOT = Path(subprocess.check_output(
+    ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "--show-toplevel"],
+    text=True).strip()).resolve()
+CLIENT = Path("examples/remu64-downstream")
+RUN = "cargo +stable --config ../engine-kit/.cargo/config.toml run --locked --offline"
+README = f"""# Remu64 integration kit
+
+This is a source kit, not a certified release. Install stable Rust and a native
+linker first. Extract the entire archive, then run from the host/ directory:
+
+    {RUN}
+
+The example distinguishes normal completion, refusal and an unmapped fetch.
+To embed the core in another project, add remu64 as a path dependency pointing
+at engine-kit/remu64. Cargo reads source configuration from the caller, not
+from a dependency: pass --config with the path to engine-kit/.cargo/config.toml
+to use the bundled vendor directory. An existing application's other crates
+are not vendored by this kit; reconcile source configuration in that workspace.
+The engine package retains its upstream tests; the offline lock and vendor set
+are for building the engine as a dependency, not for running its maintainer suite.
+"""
+
+
+def run(*args, cwd=ROOT):
+    return subprocess.check_output(args, cwd=cwd)
+
+
+def clean_revision():
+    # Only brand an archive with a commit whose packaged inputs are clean.
+    inputs = ("Cargo.toml", "Cargo.lock", "remu64", CLIENT.as_posix())
+    if run("git", "status", "--porcelain=v1", "--untracked-files=all", "--", *inputs):
+        raise ValueError("commit changes to engine and consumer inputs before packaging")
+    return run("git", "rev-parse", "HEAD").decode().strip()
+
+
+def unpack_crate(archive, destination, head):
+    with tarfile.open(archive, "r:gz") as tar:
+        for entry in tar:
+            name = PurePosixPath(entry.name)
+            if (len(name.parts) < 2 or name.parts[0] != archive.stem
+                    or ".." in name.parts or ":" in entry.name or "\\" in entry.name):
+                raise ValueError(f"unexpected package path: {entry.name}")
+            path = destination.joinpath(*name.parts[1:])
+            if entry.isdir():
+                continue
+            if not entry.isfile():
+                raise ValueError(f"non-file in package: {entry.name}")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(entry) as source, path.open("xb") as output:
+                shutil.copyfileobj(source, output)
+    vcs = json.loads((destination / ".cargo_vcs_info.json").read_bytes())["git"]
+    if vcs.get("dirty") or vcs["sha1"] != head:
+        raise ValueError("Cargo package provenance differs from source revision")
+
+
+def make_kit(output):
+    if not output.resolve().is_relative_to(ROOT):
+        raise ValueError("write the kit inside the checkout, then copy it to its destination")
+    if output.exists():
+        raise FileExistsError(f"refusing to replace {output}")
+    head = clean_revision()
+    scratch = ROOT / "target" / "verification" / "kit-packing"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="build-") as tmp:
+        work = Path(tmp)
+        kit = work / "kit"
+        engine = kit / "engine-kit"
+        host = kit / "host"
+        (host / "src").mkdir(parents=True)
+        run("cargo", "+stable", "package", "-p", "remu64", "--locked", "--offline",
+            "--no-verify", "--target-dir", str(work / "package-build"))
+        archive, = (work / "package-build/package").glob("remu64-*.crate")
+        unpack_crate(archive, engine / "remu64", head)
+
+        source = ROOT / CLIENT
+        meta = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+        package = "\n".join(f"{k} = {json.dumps(meta[k])}"
+                            for k in ("name", "version", "edition", "rust-version"))
+        (host / "Cargo.toml").write_text(
+            f"[package]\n{package}\npublish = false\n\n[workspace]\nresolver = \"3\"\n"
+            '\n[dependencies]\nremu64 = { path = "../engine-kit/remu64" }\n',
+            encoding="utf-8", newline="\n")
+        shutil.copyfile(source / "Cargo.lock", host / "Cargo.lock")
+        shutil.copyfile(source / "examples/checked_run.rs", host / "src/main.rs")
+        config = run("cargo", "+stable", "vendor", "--offline", "--locked",
+                     "--manifest-path", str(host / "Cargo.toml"), "vendor", cwd=engine)
+        sources = tomllib.loads(config.decode())["source"]
+        replacement = sources["crates-io"]["replace-with"]
+        if sources[replacement].get("directory") != "vendor":
+            raise ValueError("Cargo did not emit a relocatable vendor configuration")
+        (engine / ".cargo").mkdir()
+        (engine / ".cargo/config.toml").write_bytes(config.replace(b"\r\n", b"\n"))
+        (kit / "README.md").write_text(README, encoding="utf-8", newline="\n")
+        (kit / "STATUS.json").write_text(json.dumps({
+            "commit": head, "release_accepted": False, "host_command": RUN,
+            "consumer_lock_sha256": hashlib.sha256((host / "Cargo.lock").read_bytes()).hexdigest(),
+        }, indent=2) + "\n", encoding="utf-8", newline="\n")
+        if clean_revision() != head:
+            raise ValueError("source revision changed during packaging")
+        built = work / "kit.zip"
+        with zipfile.ZipFile(built, "w") as out:
+            for p in sorted(kit.rglob("*"), key=lambda f: f.relative_to(kit).as_posix()):
+                if p.is_symlink():
+                    raise ValueError(f"cannot ship a link: {p}")
+                if p.is_file():
+                    entry = zipfile.ZipInfo(p.relative_to(kit).as_posix())
+                    entry.create_system = 3
+                    entry.external_attr = 0o100644 << 16
+                    out.writestr(entry, p.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+        # Exclusive creation, including on filesystems without hard links.
+        with built.open("rb") as src, output.open("xb") as dst:
+            try:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+            except BaseException:
+                dst.close()
+                output.unlink()
+                raise
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path, help="new ZIP path in an existing directory")
+    try:
+        make_kit(parser.parse_args().output.absolute())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"package_core: {error}\n")

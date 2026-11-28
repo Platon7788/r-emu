@@ -13,6 +13,28 @@
 
 </div>
 
+## Offline integration kit
+
+From a clean engine checkout, run:
+
+```text
+python xtask/package_core.py remu64-kit.zip
+```
+
+Requires Python 3.11+, Git, stable Cargo, and a Cargo cache already populated for
+the locked inputs. The builder stays offline and refuses to overwrite an existing
+ZIP. Extract the whole archive and, **from its `host/` directory**, run:
+
+```text
+cargo +stable --config ../engine-kit/.cargo/config.toml run --locked --offline
+```
+
+This external client reports completion (`eax=42`), a refused SIMD control, and
+an unmapped fetch separately. Use `engine-kit/remu64` as the path dependency for
+your own client; see the archive README for Cargo source configuration. The ZIP
+identifies the source commit, not a passed release gate. Maintainers can test
+the build and relocation with `python xtask/test_package_core.py`.
+
 ---
 
 [Embedding guide: supported modes, Cargo features, ABI examples and acceptance](docs/EMBEDDING.md).

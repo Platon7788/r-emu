@@ -1,0 +1,60 @@
+"""Exercise the checked-in builder, not a previously produced archive."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+import zipfile
+
+import package_core as kit
+
+
+class OfflineKit(unittest.TestCase):
+    def test_rebuild_and_relocate(self):
+        scratch = kit.ROOT / "target" / "verification" / "kit-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch, prefix="kit-test-") as tmp:
+            work = Path(tmp)
+            first, second = work / "a.zip", work / "b.zip"
+            kit.make_kit(first)
+            kit.make_kit(second)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            with self.assertRaises(FileExistsError):
+                kit.make_kit(first)
+            relocated = work / "different location"
+            with zipfile.ZipFile(first) as archive:
+                self.assertIsNone(archive.testzip())
+                archive.extractall(relocated)
+            status = json.loads((relocated / "STATUS.json").read_bytes())
+            self.assertEqual(status["commit"], kit.clean_revision())
+            self.assertFalse(status["release_accepted"])
+            self.assertIn(kit.RUN, (relocated / "README.md").read_text(encoding="utf-8"))
+            home, target = work / "empty-home", work / "build"
+            home.mkdir()
+            env = dict(os.environ, CARGO_HOME=str(home), CARGO_TARGET_DIR=str(target),
+                       CARGO_BUILD_BUILD_DIR=str(target), CARGO_NET_OFFLINE="true",
+                       CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0")
+            client = relocated / "host"
+            args = ["cargo", "+stable", "--config", "../engine-kit/.cargo/config.toml"]
+            meta = json.loads(subprocess.check_output(
+                args + ["metadata", "--format-version=1", "--locked", "--offline"],
+                cwd=client, env=env))
+            for pkg in meta["packages"]:
+                self.assertTrue(Path(pkg["manifest_path"]).resolve().is_relative_to(relocated),
+                                pkg["manifest_path"])
+            stdout = subprocess.check_output(args + ["run", "--locked", "--offline"],
+                                             cwd=client, env=env, text=True)
+            self.assertEqual(stdout.splitlines(), [
+                "completed eax=42", "declined rip=0x1003 mxcsr=0x1f00 prior_eax=41",
+                "unmapped fetch at 0x2000",
+            ])
+            self.assertEqual(hashlib.sha256((client / "Cargo.lock").read_bytes()).hexdigest(),
+                             status["consumer_lock_sha256"])
+            self.assertFalse((home / "registry/cache").exists())
+            self.assertFalse((home / "registry/src").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
