@@ -784,6 +784,49 @@ fn blank_handler_labels_are_not_evidence() {
 }
 
 #[test]
+fn opaque_handler_names_do_not_certify_cpp_coverage() {
+    let image = PeImage::load(&handled_image()).unwrap();
+    let parsed = ParsedImage::new(&image);
+    let names = handled_names(&image);
+    let cxx = image.base() + u64::from(CXX_HANDLER_RVA);
+    let scope = image.base() + u64::from(THUNK_RVA);
+
+    let (complete, known) = cxx_seeds(&image, &names).unwrap();
+    assert_eq!(complete.len(), 2);
+    assert!(known.degraded().is_empty());
+
+    let (partial, missing) =
+        cxx_seeds(&image, &|va| if va == cxx { None } else { names(va) }).unwrap();
+    assert!(partial.is_empty());
+    assert_eq!(missing.by_code("PE0032").len(), 1);
+
+    let opaque = |va| {
+        if va == cxx {
+            Some("private_language_handler".to_owned())
+        } else {
+            names(va)
+        }
+    };
+    for (seeds, diagnostics) in [
+        cxx_seeds(&image, &opaque).unwrap(),
+        cxx_seeds_from_parsed(&parsed, &opaque).unwrap(),
+    ] {
+        assert_eq!(seeds, partial);
+        assert_eq!(diagnostics, missing, "a label is not proof of a layout");
+    }
+
+    // This spelling remains Other for dispatch but has a known C scope layout.
+    let known_scope = |va| {
+        if va == scope {
+            Some("__C_specific_handler_noexcept".to_owned())
+        } else {
+            names(va)
+        }
+    };
+    assert_eq!(cxx_seeds(&image, &known_scope).unwrap(), (complete, known));
+}
+
+#[test]
 fn unnamed_cxx_handler_reports_uncertain_coverage_once() {
     let image = PeImage::load(&handled_image()).unwrap();
     let names = handled_names(&image);

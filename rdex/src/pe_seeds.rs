@@ -621,7 +621,8 @@ pub fn cxx_handler_data_seeds(info: &CxxFuncInfo, base: u64) -> Vec<Seed> {
 /// knows and a shape identifies is a `PE0030` note, once per handler,
 /// saying which shape and how many functions use it — that is how a `/MT`
 /// binary's nameless CRT, or `ucrtbase.dll`'s, gets its funclets read. A
-/// handler that remains unnamed and unclassified leaves C++ coverage uncertain:
+/// handler with neither a known layout nor a recognised code shape leaves
+/// C++ coverage uncertain:
 /// `PE0032` reports the affected counts once per result, without assuming
 /// that each unknown handler is C++. A
 /// `FuncInfo` the reader refuses is a `PE0031` `Degraded` entry naming the
@@ -739,7 +740,12 @@ pub(crate) fn cxx_seeds_under(
     let mut unknown_handlers = 0usize;
     let mut affected_functions = 0usize;
     for (handler_rva, (kind, toolset, functions)) in &handlers {
-        if kind.is_none() {
+        // An arbitrary provider label identifies an address, not a metadata
+        // layout. Keep a known scope layout distinct from an opaque name.
+        if kind
+            .as_ref()
+            .is_none_or(|kind| matches!(kind, HandlerKind::Other(_)) && !kind.has_scope_table())
+        {
             unknown_handlers += 1;
             affected_functions += functions;
         }
