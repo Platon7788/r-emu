@@ -2164,6 +2164,20 @@ const HANDLER_SHAPES: &[HandlerShape] = &[
         ],
         wrapped_rel32_at: Some(96),
     },
+    // PDB-labelled x64 /MT seh.c, 14.52.37025 and 14.53.36930.
+    // This is a second layout, not a replacement for earlier 14.52 CRTs.
+    // Only the displacement of the first direct call is link-dependent.
+    HandlerShape {
+        kind: ShapeKind::CSpecificHandler,
+        toolset: "14.52.37025/14.53.36930",
+        bytes: &[
+            "40 53 55 56 57 41 54 41 55 41 56 41 57 48 83 EC",
+            "48 4C 8B F1 4D 8B E1 49 8B C8 49 8B F8 4C 8B EA",
+            "E8 ?? ?? ?? ?? 4D 8B 7C 24 08 49 8B 2C 24 49 8B",
+            "5C 24 38 49 2B EF 41 F6 46 04 66 41 8B 74 24 48",
+        ],
+        wrapped_rel32_at: None,
+    },
     HandlerShape {
         kind: ShapeKind::CSpecificHandler,
         toolset: "14.51/14.52",
