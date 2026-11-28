@@ -333,21 +333,21 @@ fn check_morton_leaves(leaves: &[&[u8]; 6]) {
 // The complete, relocation-free MSVC x86 /O2 /Oi /Gy sections from
 // tests/fixtures/morton.c. Win32 cdecl takes both arguments on the stack;
 // using a 32-bit *host* to run Win64 leaves does not test this ABI.
+const MSVC_WIN32_MORTON: [&[u8]; 2] = [
+    &[
+        0x8b, 0x44, 0x24, 0x04, 0xb9, 0x55, 0x55, 0x55, 0x55, 0xc4, 0xe2, 0x7b, 0xf5, 0xc1, 0x8b,
+        0x4c, 0x24, 0x08, 0xba, 0xaa, 0xaa, 0xaa, 0xaa, 0xc4, 0xe2, 0x73, 0xf5, 0xca, 0x0b, 0xc1,
+        0xc3,
+    ],
+    &[
+        0x8b, 0x4c, 0x24, 0x04, 0xb8, 0xaa, 0xaa, 0xaa, 0xaa, 0xc4, 0xe2, 0x72, 0xf5, 0xc0, 0xba,
+        0x55, 0x55, 0x55, 0x55, 0xc1, 0xe0, 0x10, 0xc4, 0xe2, 0x72, 0xf5, 0xca, 0x0b, 0xc1, 0xc3,
+    ],
+];
+
 #[test]
 fn msvc_win32_morton_leaves_match_independent_bit_interleaving() {
     use remu64::{RunStop, hooks::NoHooks};
-    const LEAVES: [&[u8]; 2] = [
-        &[
-            0x8b, 0x44, 0x24, 0x04, 0xb9, 0x55, 0x55, 0x55, 0x55, 0xc4, 0xe2, 0x7b, 0xf5, 0xc1,
-            0x8b, 0x4c, 0x24, 0x08, 0xba, 0xaa, 0xaa, 0xaa, 0xaa, 0xc4, 0xe2, 0x73, 0xf5, 0xca,
-            0x0b, 0xc1, 0xc3,
-        ],
-        &[
-            0x8b, 0x4c, 0x24, 0x04, 0xb8, 0xaa, 0xaa, 0xaa, 0xaa, 0xc4, 0xe2, 0x72, 0xf5, 0xc0,
-            0xba, 0x55, 0x55, 0x55, 0x55, 0xc1, 0xe0, 0x10, 0xc4, 0xe2, 0x72, 0xf5, 0xca, 0x0b,
-            0xc1, 0xc3,
-        ],
-    ];
     const CODE: u64 = 0x1000;
     const DONE: u64 = CODE + 0xf00;
     const SP: u64 = 0x380c;
@@ -358,7 +358,7 @@ fn msvc_win32_morton_leaves_match_independent_bit_interleaving() {
     e.memory
         .map(0x3000, 4096, Permission::READ | Permission::WRITE)
         .unwrap();
-    for (i, bytes) in LEAVES.iter().enumerate() {
+    for (i, bytes) in MSVC_WIN32_MORTON.iter().enumerate() {
         e.memory.write_code(CODE + 256 * i as u64, bytes).unwrap();
     }
     let basis = (0..32).map(|b| (1u64 << b, 1u64 << ((b + 11) % 32), 1u64 << b));
@@ -396,6 +396,125 @@ fn msvc_win32_morton_leaves_match_independent_bit_interleaving() {
             );
             for (j, r) in saved.into_iter().enumerate() {
                 assert_eq!(e.reg_read(r), cookie ^ j as u64);
+            }
+        }
+    }
+}
+
+/// Compare each budget stop to a fresh engine run directly to the independently
+/// decoded boundary. Matching the final scalar alone would miss transient damage
+/// to registers, flags or the stack that a later instruction happens to overwrite.
+#[test]
+fn sliced_morton_pack2_matches_address_stops_at_each_boundary() {
+    use Register::*;
+    use iced_x86::{Decoder, DecoderOptions};
+    use remu64::{RunStop, hooks::NoHooks};
+
+    const START: u64 = 0x1000;
+    const DONE: u64 = START + 0xf00;
+    const STACK: u64 = 0x3000;
+    let regs = [
+        RAX, RBX, RCX, RDX, RSI, RDI, RBP, RSP, R8, R9, R10, R11, R12, R13, R14, R15, RIP, RFLAGS,
+    ];
+    for (width, mode, code, sp) in [
+        (32, EngineMode::Mode32, MSVC_WIN32_MORTON[0], STACK + 0x80c),
+        (64, EngineMode::Mode64, MSVC_MORTON[0], STACK + 0x808),
+    ] {
+        // Both leaves are straight-line arithmetic followed by a return.
+        let mut decoder = Decoder::with_ip(width, code, START, DecoderOptions::NONE);
+        let mut boundaries = Vec::new();
+        while decoder.can_decode() {
+            let insn = decoder.decode();
+            assert!(!insn.is_invalid());
+            boundaries.push(insn.ip());
+        }
+        let instructions = boundaries.len();
+        assert!(instructions > 3);
+        boundaries.push(DONE);
+
+        for (x, y) in [
+            (0u32, 0u32),
+            (1, 2),
+            (0xffff, 0xaaaa),
+            (0x123456, 0xabcd),
+            (u32::MAX, u32::MAX),
+        ] {
+            let fresh = || {
+                let mut e = Engine::new(mode);
+                e.memory
+                    .map(START, 4096, Permission::READ | Permission::EXEC)
+                    .unwrap();
+                e.memory
+                    .map(STACK, 4096, Permission::READ | Permission::WRITE)
+                    .unwrap();
+                e.memory.write_code(START, code).unwrap();
+                e.memory.write(STACK, &[0x5a; 4096]).unwrap();
+                for (i, r) in [RBX, RBP, RSI, RDI].into_iter().enumerate() {
+                    e.reg_write(r, 0xa5c0_0000 + i as u64);
+                }
+                if width == 64 {
+                    e.reg_write(RCX, x.into());
+                    e.reg_write(RDX, y.into());
+                    e.reg_write(RSP, sp);
+                    e.memory.write_u64(sp, DONE).unwrap();
+                } else {
+                    e.reg_write(ESP, sp);
+                    e.memory.write_u32(sp, DONE as u32).unwrap();
+                    e.memory.write_u32(sp + 4, x).unwrap();
+                    e.memory.write_u32(sp + 8, y).unwrap();
+                }
+                e
+            };
+            for budget in 1..=3 {
+                let mut sliced = fresh();
+                let mut retired = 0;
+                let mut pc = START;
+                while retired < instructions {
+                    retired = (retired + budget).min(instructions);
+                    let target = boundaries[retired];
+                    let reason = sliced
+                        .emu_start_with_reason(pc, DONE, 0, budget, &mut NoHooks)
+                        .unwrap();
+                    let expected_stop = if target == DONE {
+                        RunStop::Until
+                    } else {
+                        RunStop::InstructionLimit
+                    };
+                    assert_eq!(
+                        reason, expected_stop,
+                        "width={width}, budget={budget}, retired={retired}"
+                    );
+                    pc = sliced.reg_read(RIP);
+                    assert_eq!(
+                        pc, target,
+                        "width={width}, budget={budget}, retired={retired}"
+                    );
+
+                    let mut reference = fresh();
+                    assert_eq!(
+                        reference
+                            .emu_start_with_reason(START, target, 0, instructions + 1, &mut NoHooks)
+                            .unwrap(),
+                        RunStop::Until
+                    );
+                    for reg in regs {
+                        assert_eq!(
+                            sliced.reg_read(reg),
+                            reference.reg_read(reg),
+                            "{reg:?}: width={width}, budget={budget}, retired={retired}"
+                        );
+                    }
+                    let mut actual = [0; 4096];
+                    let mut expected = [0; 4096];
+                    sliced.memory.read(STACK, &mut actual).unwrap();
+                    reference.memory.read(STACK, &mut expected).unwrap();
+                    assert!(
+                        actual == expected,
+                        "stack: width={width}, budget={budget}, retired={retired}"
+                    );
+                }
+                assert_eq!(sliced.reg_read(EAX), pack(&[x.into(), y.into()], 16));
+                assert_eq!(sliced.reg_read(RSP), sp + u64::from(width / 8));
             }
         }
     }
