@@ -64,7 +64,7 @@
 //!    sentinel — the executor's for the outermost run, the nested-call
 //!    sentinel for a handler's — which is where the thread's stack ends
 //!    here, at a frame the unwinder cannot read, or at
-//!    [`MAX_UNWIND_FRAMES`](super::unwind::MAX_UNWIND_FRAMES).
+//!    [`MAX_UNWIND_FRAMES`].
 //! 4. **Calls the unhandled-exception filter** `SetUnhandledExceptionFilter`
 //!    installed, if any, with the `EXCEPTION_POINTERS`; `-1` continues, any
 //!    other value is what the kernel32 top-level frame would have done with
@@ -194,11 +194,11 @@
 //!    `ExceptionNestedException`, `ExceptionCollidedUnwind` and any other
 //!    value are refused by name, as on x64. The `_except_handler3` and
 //!    `_except_handler4` that MSVC names as handlers are **the guest's own
-//!    CRT code** and run as guest code; what they reach is [`WindowsEnvironment::rtl_unwind`].
+//!    CRT code** and run as guest code; what they reach is `WindowsEnvironment::rtl_unwind`.
 //! 4. The unhandled-exception filter, then [`Dispatch::Unhandled`] with the
 //!    records walked, as on x64.
 //!
-//! [`WindowsEnvironment::rtl_unwind`] is the x86 `RtlUnwind(TargetFrame,
+//! `WindowsEnvironment::rtl_unwind` is the x86 `RtlUnwind(TargetFrame,
 //! TargetIp, ExceptionRecord, ReturnValue)`: the unwind pass. **Measured
 //! 2026-09-18** — `TargetIp` is ignored on x86: the host captures its
 //! caller's context (`ContextFlags 0x10007`, `Eax = ReturnValue`), calls the
@@ -1733,7 +1733,7 @@ impl GuestStack {
     }
 }
 
-/// Where a chain record may lie — see [`WindowsEnvironment::stack_bounds`].
+/// Where a chain record may lie — see `WindowsEnvironment::stack_bounds`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StackBounds {
     /// `[NtTib.StackLimit, NtTib.StackBase)` as the TEB carries them, or

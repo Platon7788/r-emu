@@ -82,8 +82,8 @@
 //! back by the same `lookup` with the same assumptions.
 //!
 //! So neither door builds an [`ApiSetMap`] itself: both hand their parts
-//! to [`ApiSetMap::assembled`], which is where the version, the entry
-//! ceiling, [`check_hash_table`] and [`check_entries`] live. Two lists of
+//! to `ApiSetMap::assembled`, which is where the version, the entry
+//! ceiling, `check_hash_table` and `check_entries` live. Two lists of
 //! checks that have to be kept in step by hand is how fix rounds 1, 2 and
 //! 3 each found the same defect one field over — the ordering, then the
 //! table's length, then `hashed_units`. One constructor cannot drift.
@@ -424,7 +424,7 @@ pub struct ApiSetMap {
 /// `serde`: a cached map is checked on the way in **exactly** as a map
 /// read out of bytes is (fix round 1, L7; completed in fix round 3, R6) —
 /// not by a parallel list of checks but by the same
-/// [`ApiSetMap::assembled`] the byte door calls. The wire is an untrusted
+/// `ApiSetMap::assembled` the byte door calls. The wire is an untrusted
 /// input path: a stale or hand-edited cache would otherwise mis-resolve in
 /// silence, and `lookup` cannot tell a wrong `hashed_units` from a
 /// contract the map does not hold.

@@ -10,7 +10,7 @@
 //!    (`pdb-symbols` feature): procedure records with their extents, public
 //!    and data symbols. A PDB name always wins.
 //! 2. **The module's own tables**, assembled by
-//!    [`FunctionMap`](crate::function_map::FunctionMap) (wave 6 task 11):
+//!    [`FunctionMap`] (wave 6 task 11):
 //!    function extents from `.pdata`, starts from the entry point, the TLS
 //!    callbacks, the Guard CF and SafeSEH tables, the scope and C++ EH
 //!    funclets, the exports, the import thunks and the RTTI vtables — with
@@ -34,7 +34,7 @@
 //! # One reader per table
 //!
 //! The module is read out of guest memory once, as a
-//! [`PeImage`](crate::pe_image::PeImage) ([`PeImage::from_mapped_memory`]),
+//! [`PeImage`] ([`PeImage::from_mapped_memory`]),
 //! and every table is read through the crate's one reader for it, with that
 //! reader's ceilings and refusals — `pe_exports` for the export directory
 //! (the ordinal `Base` held to `u16`, `MAX_EXPORT_ENTRIES`), `pe_imports`

@@ -222,7 +222,7 @@ impl BandRescue {
 /// | every trampoline address must fit in 32 bits | **done** — the *placement* now comes from [`AddressSpaceLayout`] for **this image's** architecture, whose 32-bit trampoline band is `0x7040_0000` with its extent derived from the slot count; the *check* at the store stays, because a loud backstop for an invariant is not redundant with the invariant |
 /// | the relocation type is `HIGHLOW`, not `DIR64` | **done by 5.3, confirmed not re-implemented** — `PeImage::relocate` applies both and refuses every other type by name, and `rewrite_mapped_image_base` refuses a PE32 image asked for a base above 4 GiB rather than truncating the field a guest reads to find itself |
 /// | `LoadLibraryExW` cannot be the oracle for a 32-bit image | **settled, and split.** `LOAD_LIBRARY_AS_IMAGE_RESOURCE` *does* map a 32-bit SysWOW64 image from this 64-bit process, relocated; `DONT_RESOLVE_DLL_REFERENCES` refuses one with `ERROR_BAD_EXE_FORMAT`. So bytes and relocations are hardware-checked here and **page rights are not**. Both halves are assertions in `rdex/tests/pe_process_host_oracle.rs` |
-/// | the TLS directory and load-config are 32-bit structures | **done for both** — [`PeImage::tls_directory`] parses the TLS directory at the image's own width and exposes the callback list without running it, which is what Stage 5's non-goal actually promised; [`read_pe_load_config`](crate::pe_load_config::read_pe_load_config) reads the load config at its own width as far as its own `Size` goes, and this type initialises the `/GS` cookie it names four bytes wide at PE32 and eight at PE32+ — see [`PeProcess::security_cookie`] |
+/// | the TLS directory and load-config are 32-bit structures | **done for both** — [`PeImage::tls_directory`] parses the TLS directory at the image's own width and exposes the callback list without running it, which is what Stage 5's non-goal actually promised; [`read_pe_load_config`] reads the load config at its own width as far as its own `Size` goes, and this type initialises the `/GS` cookie it names four bytes wide at PE32 and eight at PE32+ — see [`PeProcess::security_cookie`] |
 ///
 /// ## What a 32-bit `PeProcess` still cannot do, and whose it is
 ///
@@ -300,7 +300,7 @@ impl PeProcess {
     ///
     /// **This is the constructor that rescues an image the others refuse.**
     /// Every other constructor runs
-    /// [`check_synthetic_bands_clear_the_image`](Self::check_synthetic_bands_clear_the_image)
+    /// `check_synthetic_bands_clear_the_image`
     /// before it returns, so an image mapped across the layout's synthetic TEB
     /// or PEB never becomes a `PeProcess` at all — and
     /// [`with_teb_base`](Self::with_teb_base), which the refusal used to name,
@@ -631,7 +631,7 @@ impl PeProcess {
     ///
     /// Taken from [`AddressSpaceLayout`], which is also where the band it sits
     /// in comes from, so the address and the field offsets can only ever
-    /// describe the same guest. See [`build_memory`](Self::build_memory).
+    /// describe the same guest. See `build_memory`.
     pub fn teb_layout(&self) -> TebLayout {
         AddressSpaceLayout::for_architecture(self.get_architecture())
             .expect("PeProcess refuses any image whose architecture rdex cannot lay out")

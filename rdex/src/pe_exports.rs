@@ -4,7 +4,7 @@
 //! [`read_pe_exports`] reads a [`PeImage`]; [`read_pe_exports_from_memory`]
 //! reads a module **mapped in guest memory** — a dump's module, or one an
 //! engine holds — through the crate's one PE header walk over guest memory
-//! ([`crate::pe_image::mapped_headers`]). Both are [`walk_exports`] over a
+//! ([`crate::pe_image::mapped_headers`]). Both are `walk_exports` over a
 //! module source (`crate::module_source`; task ARCH-AUDIT-3b: until then each backing had its own
 //! private byte abstraction, and the file's zero-filled a page an image read
 //! back out of memory did not hold), so they return the same [`PeExport`]s
@@ -76,7 +76,7 @@ use crate::pe_load_note::{ExportTable, LoadNote};
 pub(crate) const EXPORT_DIRECTORY_SIZE: u32 = 40;
 
 /// Why an export directory was refused — one variant per refusal
-/// [`walk_exports`] makes (wave 6 task 1, VectRE item 4; the conversion
+/// `walk_exports` makes (wave 6 task 1, VectRE item 4; the conversion
 /// route is `crate::diagnostics`'s). `Display` is the sentence the `anyhow`
 /// door printed before, substring for substring. Since wave 5 task 8 an
 /// unsorted name table and an entry or name past the image are **notes**

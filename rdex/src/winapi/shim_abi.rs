@@ -7,7 +7,7 @@
 //! `ret imm16` at the end of the real function is where the byte count lives.
 //! An emulated import has no such instruction — it is one `INT3` byte and a
 //! Rust handler — so
-//! [`service_trampoline`](super::WindowsEnvironment::service_trampoline) has to
+//! `service_trampoline` has to
 //! do the pop by hand, and the trampoline table has no idea how many arguments
 //! an API takes.
 //!

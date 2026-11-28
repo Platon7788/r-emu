@@ -524,7 +524,7 @@ impl<'a> FunctionExecutor<'a> {
     /// call starts" and no caller has to keep a copy of it.
     ///
     /// The alignment half of that rule lives one level further out still, in
-    /// [`call_site_rsp`](crate::vm_context::call_site_rsp), because a caller
+    /// [`call_site_rsp`], because a caller
     /// outside this type did keep a copy of it and dropped the `& !0xf` from
     /// it — `remu64-tui`, whose headroom is a config-file field and so need not
     /// be a multiple of 16.

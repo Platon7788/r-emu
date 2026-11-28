@@ -18,8 +18,8 @@
 //!   applied by `chunks` and `read_into`, and is a
 //!   [`GapKind::Relocated`] gap to `slice`.
 //! * [`ModuleBytes`] — a module mapped at a base in any
-//!   [`MemoryTrait`](remu64::memory::MemoryTrait), RVA-indexed too, read
-//!   through [`MemoryTrait::stretch_at`](remu64::memory::MemoryTrait::stretch_at):
+//!   [`MemoryTrait`], RVA-indexed too, read
+//!   through [`MemoryTrait::stretch_at`]:
 //!   what the memory holds is [`Chunk::Held`], what it maps as zeros
 //!   [`Chunk::Zero`], and what it does not map — a page a dump did not
 //!   capture — [`Chunk::Absent`].
@@ -60,7 +60,7 @@
 //! # The three doors
 //!
 //! * [`ByteSource::chunks`] (and [`ByteSource::chunks_with`], which asks a
-//!   [`CancelProbe`](crate::cancel::CancelProbe) at every chunk): a range of
+//!   [`CancelProbe`] at every chunk): a range of
 //!   any size, in order. A stretch of zero fill or of absent bytes is one
 //!   piece, whatever its length; held bytes are borrowed where the source
 //!   lends them (a `SparseImage` always does; a memory does where its

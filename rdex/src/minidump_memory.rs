@@ -791,7 +791,7 @@ impl<'a> MinidumpMemory<'a> {
     /// The regions this view holds, borrowed for no longer than the view.
     ///
     /// The item is `&MemoryRegionRef<'_>` and **not** `&MemoryRegionRef<'a>`,
-    /// deliberately. For a view built by [`from_arc`](Self::from_arc) `'a` is
+    /// deliberately. For a view built by `from_arc` `'a` is
     /// `'static`, and `MemoryRegionRef::data` is a public `Copy` field of type
     /// `&'a [u8]`, so the wider signature let a caller copy a `&'static [u8]`
     /// out of the iterator and read it after the view — and with it the mapping
@@ -842,7 +842,7 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
 
     /// This thread's last hit if it still holds `addr`, else one binary search
     /// over the region starts: O(log n), no allocation, and no write to
-    /// anything another thread reads (see `regions` and [`THREAD_HINT`]).
+    /// anything another thread reads (see `regions` and `THREAD_HINT`).
     ///
     /// The slot is one per thread across **all** views, not one per view: a
     /// caller that alternates reads between two views on one thread (code
@@ -947,7 +947,7 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
     /// as an [`AccessKind::Write`], that being the kind that describes
     /// modifying the mapping.
     ///
-    /// Nothing caches a region's permissions: [`THREAD_HINT`] holds an index
+    /// Nothing caches a region's permissions: `THREAD_HINT` holds an index
     /// and bounds, and a hit returns the region as the view holds it now, so
     /// a re-protected one is seen by the very next lookup. (A by-value clone
     /// of the last region hit once lived here and had to be cleared by this

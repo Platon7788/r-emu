@@ -189,7 +189,7 @@ fn with_path(prefix: &str, raw: &str, tail: &str, path: &[&str]) -> Option<Strin
 /// `??_7<qualified>6B<path>@`, or `None` for a non-class name. `path` is
 /// the qualified base names (`Base@fx@@`) of the vfptr path, empty for a
 /// class with one vfptr; identifiers already seen become back-references
-/// ([`BackRefs`]).
+/// (`BackRefs`).
 pub fn vftable(raw: &str, path: &[&str]) -> Option<String> {
     with_path("??_7", raw, "6B", path)
 }

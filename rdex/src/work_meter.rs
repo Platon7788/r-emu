@@ -19,13 +19,13 @@
 //! # Where it counts
 //!
 //! * **Bytes**: every read a `data_map` reader makes of an image goes
-//!   through [`MeteredImage`] (the module's own source test,
+//!   through `MeteredImage` (the module's own source test,
 //!   `data_map::tests::every_image_read_and_decode_in_the_data_map_is_metered`,
 //!   refuses a direct one), and the dump door's reads of a dump and of the
 //!   module's file are charged where they are made.
 //! * **Decodes**: each instruction the data map's own decoders and the code
 //!   scan it runs (`rtti/code_scan.rs`, shared with the object census)
-//!   decode is charged through [`decode_out`] and [`decode`].
+//!   decode is charged through `decode_out` and `decode`.
 //! * **Emulation**: each instruction a certificate run executes.
 //!
 //! The readers the map calls for its artifacts — type recovery, the function

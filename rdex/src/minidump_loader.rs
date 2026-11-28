@@ -484,7 +484,7 @@ impl<'a> MinidumpLoader<'a> {
     /// Unlike [`load`](Self::load) this cannot check the dump's streams against
     /// the length of the file they came from: the caller owns the mapping and
     /// the `minidump` crate exposes no way to ask a `Minidump` how many bytes it
-    /// is over. The per-stream checks in [`from_handle`](Self::from_handle)
+    /// is over. The per-stream checks in `from_handle`
     /// still apply, so a stream that fails to parse is still a refusal; what is
     /// not caught here is a file cut in a place where every stream this loader
     /// reads still happens to parse.
@@ -656,7 +656,7 @@ impl<'a> MinidumpLoader<'a> {
 
     /// The module `name` refers to, by the rule Windows' own loader uses.
     ///
-    /// See [`module_name_matches`] for the rule and for what it replaced.
+    /// See `module_name_matches` for the rule and for what it replaced.
     /// The first module in the dump's order wins, which matters only when a
     /// process has two images with the same file name loaded from different
     /// directories; `GetModuleHandleW` resolves that the same way, by load
@@ -749,7 +749,7 @@ impl<'a> MinidumpLoader<'a> {
     /// a process that unloaded nothing, or a stream that failed to parse
     /// (the `minidump` crate refuses the whole list over one entry whose
     /// `SizeOfImage` is zero). The core streams — thread list, module list,
-    /// the memory lists — are the ones [`from_handle`](Self::from_handle)
+    /// the memory lists — are the ones `from_handle`
     /// refuses at load, because an empty answer from those is the dangerous
     /// reading; this one is auxiliary and must not make an analyst's dump
     /// unusable over an unload record.
@@ -789,7 +789,7 @@ impl<'a> MinidumpLoader<'a> {
     /// `None` means absent *or unreadable*: a dump written without an
     /// exception record, or an `ExceptionStream` that failed to parse. The
     /// core streams — thread list, module list, the memory lists — are the
-    /// ones [`from_handle`](Self::from_handle) refuses at load, because an
+    /// ones `from_handle` refuses at load, because an
     /// empty answer from those is the dangerous reading; this one is
     /// auxiliary, and a damaged exception record must not make an analyst's
     /// dump unusable — the thread list still has a context for every thread,
@@ -833,7 +833,7 @@ impl<'a> MinidumpLoader<'a> {
     /// dynamic tables, or a stream this crate refused (the reason is what
     /// `parse_function_table_stream` returns, for a caller that wants it).
     /// The core streams — thread list, module list, the memory lists — are
-    /// the ones [`from_handle`](Self::from_handle) refuses at load; this one
+    /// the ones `from_handle` refuses at load; this one
     /// is auxiliary, and a JIT's unwind data must not make an analyst's dump
     /// unusable.
     ///
@@ -996,8 +996,8 @@ impl<'a> MinidumpLoader<'a> {
     ///
     /// **The elision here is load-bearing.** `&MmapMinidump` means
     /// `&'_ MmapMinidump` tied to `&self`, *not* `&'a MmapMinidump`: `'a` is
-    /// the caller's mapping in the [`Borrowed`](DumpHandle::Borrowed) case and
-    /// unconstrained in the [`Owned`](DumpHandle::Owned) one, where the mapping
+    /// the caller's mapping in the `Borrowed` case and
+    /// unconstrained in the `Owned` one, where the mapping
     /// dies with the loader. Widening the return to the struct's `'a` would
     /// hand out a borrow that outlives what backs it whenever the loader owns
     /// its `Arc`.
@@ -1007,7 +1007,7 @@ impl<'a> MinidumpLoader<'a> {
     /// `Arc` this struct owns cannot satisfy an arbitrary `'a`. So this is not
     /// a latent bug — it is a trap for whoever tries to *fix* that compile
     /// error. The tempting fix is the `Arc::as_ptr` lifetime extension
-    /// [`MinidumpMemory::from_arc`](crate::MinidumpMemory::from_arc) uses,
+    /// `MinidumpMemory::from_arc` uses,
     /// which would silence the borrow checker and produce exactly the
     /// use-after-unmap the checker was refusing. Do not reach for it. That
     /// extension is sound only inside `from_arc`, where the value it is handed
@@ -1285,7 +1285,7 @@ impl<'a> MinidumpLoader<'a> {
     ///
     /// Empty means the dump carries no `ThreadListStream` — not that the stream
     /// could not be read. That distinction is only true because
-    /// [`from_handle`](Self::from_handle) already refused a dump whose thread
+    /// `from_handle` already refused a dump whose thread
     /// list fails to parse; this signature has no error channel and could not
     /// have told the caller either way.
     pub fn thread_ids(&self) -> Vec<u32> {
@@ -1316,7 +1316,7 @@ impl<'a> MinidumpLoader<'a> {
     /// Empty means absent *or unreadable*: no names stream, no named thread,
     /// or a stream that failed to parse. The core streams (thread list,
     /// module list, the memory lists) are the ones
-    /// [`from_handle`](Self::from_handle) refuses at load; this one is
+    /// `from_handle` refuses at load; this one is
     /// auxiliary — a trace that cannot name its threads costs a label, not
     /// the dump — and must not make a dump unusable.
     ///
@@ -1688,7 +1688,7 @@ impl<'a> MinidumpLoader<'a> {
     /// Empty means absent *or unreadable*: a dump written without the flag,
     /// or a stream that failed to parse. Same rule as
     /// [`thread_names`](Self::thread_names): the core streams are the ones
-    /// [`from_handle`](Self::from_handle) refuses at load, and this one is
+    /// `from_handle` refuses at load, and this one is
     /// auxiliary — an analyst's dump must not become unusable over one
     /// damaged handle record.
     ///
@@ -2004,7 +2004,7 @@ where
         MinidumpLoader::dynamic_function_tables(self)
     }
     /// What the dump's `SystemInfoStream` said, read at load. See
-    /// [`architecture_of`].
+    /// `architecture_of`.
     fn get_architecture(&self) -> ProcessArchitecture {
         self.architecture
     }

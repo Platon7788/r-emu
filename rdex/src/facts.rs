@@ -217,8 +217,8 @@
 //!   [`Census`]; each has a `name()`, and [`write_facts`] is their string
 //!   projection, so the corpus format is unchanged (stage GREEN part 2).
 //!   [`ObjectTier`] is the method's three tiers and not
-//!   [`Tier`](crate::evidence::Tier): that one carries an
-//!   [`ObservedEvidence`](crate::evidence::ObservedEvidence) inside `Observed`
+//!   [`Tier`]: that one carries an
+//!   [`ObservedEvidence`] inside `Observed`
 //!   and has an `Inferred` tier the census never uses, while a census
 //!   object's `observed` names no witness. [`ThreadRoots`]`::no_context` holds
 //!   the [`Wow64ContextRefusal`] itself. Every struct and every enum is

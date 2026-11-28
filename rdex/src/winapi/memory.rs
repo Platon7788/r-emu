@@ -22,7 +22,7 @@
 //!   layer could do are both lies — dropping the bit hands back a page whose
 //!   guard silently never fires, and honouring it as `Permission::NONE` traps
 //!   *every* access rather than the first. `protection_to_permission` collapses
-//!   any guard protection to `NONE`, and [`protect`] turns an empty permission
+//!   any guard protection to `NONE`, and `protect` turns an empty permission
 //!   that is not `PAGE_NOACCESS` into `STATUS_INVALID_PAGE_PROTECTION`, so the
 //!   call fails naming itself. That is the failing direction, which costs a run
 //!   and says why. (This paragraph used to claim the bit was "accepted and

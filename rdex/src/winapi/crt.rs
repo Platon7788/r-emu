@@ -12,7 +12,7 @@
 //! # Chunked at the page, because the memory layer commits at the page
 //!
 //! Nothing here allocates a host buffer the size of the guest's request. A
-//! copy moves at most [`CHUNK`] bytes at a time, so `memcpy(dst, src, 1 << 30)`
+//! copy moves at most `CHUNK` bytes at a time, so `memcpy(dst, src, 1 << 30)`
 //! costs one page of host memory rather than a gigabyte, and a fault partway
 //! through is reported at the address that faulted.
 //!
@@ -26,7 +26,7 @@
 //! have written were silently not written, and a guest whose handler caught the
 //! fault and read its own buffer saw them missing. Cutting at the page puts
 //! every store inside one region again, which restores the byte semantics and
-//! costs fewer region lookups rather than more — see [`step_to_page_end`].
+//! costs fewer region lookups rather than more — see `step_to_page_end`.
 //!
 //! The *reads* are not cut: `read` walks regions, transfers what it can and
 //! reports what it could not, so a straddling read is already honest and

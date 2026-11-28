@@ -162,7 +162,7 @@
 //!    because the only code that could signal the object is the code that is
 //!    blocked in the wait. So `WAIT_TIMEOUT` is not a plausible answer here, it
 //!    is the only reachable one. The emulated clock advances by the full
-//!    interval through [`clock::sleep`](super::clock::sleep) — the same
+//!    interval through [`clock::sleep`] — the same
 //!    decision `Sleep` makes, so a guest that measures elapsed time around its
 //!    own wait sees the interval it asked for — and the run itself takes no
 //!    longer.
@@ -175,7 +175,7 @@
 //!    **stops**, naming the API and the object it was waiting on.
 //!
 //! Case 4 is where this module differs from
-//! [`clock::sleep`](super::clock::sleep), which lets `Sleep(INFINITE)` return
+//! [`clock::sleep`], which lets `Sleep(INFINITE)` return
 //! after adding 49.7 days to the emulated clock. That is not an inconsistency:
 //! `Sleep` returns `void`. It has no answer to invent — the only thing a guest
 //! learns from it is the clock, and the clock's arithmetic is well defined for
@@ -230,8 +230,8 @@
 //!
 //! # The pseudo-handles are not table handles, and are answered anyway
 //!
-//! [`CURRENT_PROCESS_HANDLE`](super::CURRENT_PROCESS_HANDLE) and
-//! [`CURRENT_THREAD_HANDLE`](super::CURRENT_THREAD_HANDLE) are `-1` and `-2`:
+//! [`CURRENT_PROCESS_HANDLE`] and
+//! [`CURRENT_THREAD_HANDLE`] are `-1` and `-2`:
 //! sentinels, not table entries. Two of this module's operations still have an
 //! exact answer for them, and it is exact rather than convenient:
 //!
@@ -1094,7 +1094,7 @@ impl HandleTable {
     }
 
     /// `CreateSemaphoreW`/`CreateSemaphoreExW`. The caller has already checked
-    /// the counts; see [`create_semaphore_api`].
+    /// the counts; see `create_semaphore_api`.
     pub fn create_semaphore(
         &mut self,
         initial: i64,
@@ -1894,7 +1894,7 @@ pub fn wait_for_single_object(call: &mut ApiCall<'_>) -> Result<u64> {
 /// BOOL bAlertable)` — three arguments.
 ///
 /// `bAlertable` is read and does not change the answer, and that is the same
-/// call [`clock::sleep_ex`](super::clock::sleep_ex) makes: the other outcome it
+/// call [`clock::sleep_ex`] makes: the other outcome it
 /// enables is `WAIT_IO_COMPLETION`, which means an APC ran during the wait, and
 /// this environment has no APC queue for anything to have been queued on.
 pub fn wait_for_single_object_ex(call: &mut ApiCall<'_>) -> Result<u64> {

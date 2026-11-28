@@ -504,7 +504,7 @@ pub struct SetModule {
     pub size: u64,
     /// Which source showed it.
     pub provenance: ModuleProvenance,
-    /// What decided its header. See [`header_verdict`].
+    /// What decided its header. See `header_verdict`.
     pub header_verdict: HeaderVerdict,
     /// `size` with what confirms it. An image whose extent is not proven is
     /// reported with a `PE0227`, and its claimed range suppresses no evidence of

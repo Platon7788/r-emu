@@ -1310,7 +1310,7 @@ impl WindowsEnvironment {
     ///
     /// [`FunctionExecutor::install_windows_environment`](crate::FunctionExecutor::install_windows_environment)
     /// calls this once with
-    /// [`ProcessTrait::handles`](crate::ProcessTrait::handles), which is empty
+    /// [`ProcessTrait::handles`], which is empty
     /// for every source but a dump written with `MiniDumpWithHandleData`, so
     /// a caller building the environment by hand seeds nothing unless it
     /// asks. Returns how many entries were bound. A value the table cannot
@@ -1338,7 +1338,7 @@ impl WindowsEnvironment {
     /// # `abi` is not optional, and that is the point
     ///
     /// A Win32 API is `__stdcall`: the callee pops its own arguments, and
-    /// [`service_trampoline`](Self::service_trampoline) has to do that pop by
+    /// `service_trampoline` has to do that pop by
     /// hand because the trampoline page holds one `INT3` byte and not a
     /// `ret imm16` carrying the number. So the count is a **parameter of
     /// registration**, written down beside the handler whose signature it came
@@ -1389,7 +1389,7 @@ impl WindowsEnvironment {
     /// the *call*, naming the API. Failing at resolve time instead would send
     /// the guest down its error path and hide what it actually wanted.
     /// No [`ShimAbi`] is recorded, and none is needed: the failure happens at
-    /// the moment of the call, in [`invoke`](Self::invoke), before any stack
+    /// the moment of the call, in `invoke`, before any stack
     /// arithmetic. An import this layer cannot service has no stack discipline
     /// to honour because it never returns to the guest at all.
     pub fn declare(&mut self, name: &str) -> Result<u64> {

@@ -1408,7 +1408,7 @@ impl FunctionMapOptions {
     }
 
     /// Ask `probe` between pieces of the build, and return
-    /// [`Cancelled`](crate::cancel::Cancelled) once it answers `true` — see
+    /// [`Cancelled`] once it answers `true` — see
     /// [`crate::cancel`] for the contract.
     pub fn with_cancel(mut self, probe: crate::cancel::CancelProbe) -> Self {
         self.cancel = Some(crate::cancel::HeldProbe(probe));
@@ -1540,7 +1540,7 @@ impl FunctionMap {
     }
 
     /// [`of`](Self::of) under `options`: the same map, or
-    /// [`Cancelled`](crate::cancel::Cancelled) once the options' probe
+    /// [`Cancelled`] once the options' probe
     /// answers `true` (task R8) — never a map built in part.
     pub fn of_with(
         image: &PeImage,
@@ -1551,7 +1551,7 @@ impl FunctionMap {
     }
 
     /// [`of_parsed`](Self::of_parsed) under `options`: the same map, or
-    /// [`Cancelled`](crate::cancel::Cancelled) once the options' probe
+    /// [`Cancelled`] once the options' probe
     /// answers `true` (task R8) — never a map built in part. A cancel leaves
     /// `parsed` as it found it or with whole directories read: nothing
     /// cached in the context is read under the probe.
@@ -2570,7 +2570,7 @@ impl FunctionMap {
 
     /// [`of_with_type_recovery`](Self::of_with_type_recovery) under
     /// `options` (task R8): the same map, or
-    /// [`Cancelled`](crate::cancel::Cancelled) once the options' probe
+    /// [`Cancelled`] once the options' probe
     /// answers `true` — during the type recovery or the build — never a map
     /// built in part, and never a map "built without vtables" because the
     /// recovery was cancelled.
@@ -2686,7 +2686,7 @@ impl FunctionMap {
 
     /// [`of_mapped_memory`](Self::of_mapped_memory) under `options` (task
     /// R8): the same map, or an error whose root is
-    /// [`Cancelled`](crate::cancel::Cancelled) once the options' probe
+    /// [`Cancelled`] once the options' probe
     /// answers `true` — while the module's pages are read back, or during
     /// the build — never a map built in part.
     pub fn of_mapped_memory_with(
@@ -2744,7 +2744,7 @@ impl FunctionMap {
     }
 
     /// [`of_file`](Self::of_file) under `options` (task R8): the same map,
-    /// or an error whose root is [`Cancelled`](crate::cancel::Cancelled)
+    /// or an error whose root is [`Cancelled`]
     /// once the options' probe answers `true` — while the metadata or the
     /// image is read, during the type recovery or the build — never a map
     /// built in part.

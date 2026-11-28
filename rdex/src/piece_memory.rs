@@ -10,7 +10,7 @@
 //!
 //! VectRE measured reading every piece into private memory at +1172 MiB on
 //! a full scan of a 1.2 GB dumper folder (AdenLand, 3,930 regions). A safe
-//! *windowed* backing (a bounded cache of copies, [`window`]) keeps private
+//! *windowed* backing (a bounded cache of copies, `window`) keeps private
 //! memory down too, and it is a `MemoryTrait` (it is this type's own
 //! fallback below). What it loses is zero-copy lending: `find_region` lends
 //! bytes tied to `&self`, which a window that may be evicted cannot keep
@@ -29,7 +29,7 @@
 //! # The `unsafe`
 //!
 //! `memmap2::Mmap::map` is an argued `#[expect(unsafe_code)]` of `rdex`;
-//! its argument is beside it ([`Mapping::open`]) and rests on three facts
+//! its argument is beside it (`Mapping::open`) and rests on three facts
 //! of the host, each measured by a test against the OS
 //! (`tests/piece_memory_share_mode.rs`): a deny-write open is refused while
 //! any handle holds write access; a write open is refused while ours lives;
@@ -44,9 +44,9 @@
 //! A file on a share, on removable media, on a volume the query cannot
 //! place, and every file on a host that is not Windows (the owner's ruling
 //! Q7, 2026-10-16: share modes are a Windows facility) is read safely,
-//! through a bounded cache of windows of the file ([`window`], fix round 2):
+//! through a bounded cache of windows of the file (`window`, fix round 2):
 //! every read is a copy out of a window read by a positioned read, at most
-//! [`WINDOW_COUNT`] windows of [`WINDOW_PAGE`] bytes are held at once, so
+//! `WINDOW_COUNT` windows of `WINDOW_PAGE` bytes are held at once, so
 //! the private memory it costs is bounded whatever the size of the files.
 //! Such a piece lends no region (`find_region` is `None` over it, which
 //! `MemoryTrait` allows; callers read). A piece a read of which failed is

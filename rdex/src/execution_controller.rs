@@ -371,7 +371,7 @@ impl ExecutionController {
     /// The engine reports a fault as an `Err`; on Windows the same fault is
     /// delivered to the thread's own handlers first, and only one nothing
     /// handles ends the process. So when `hooks` carries an environment, the
-    /// run is owned by [`WindowsEnvironment::run_guest`]: every fault the
+    /// run is owned by `WindowsEnvironment::run_guest`: every fault the
     /// engine raises is translated to the `EXCEPTION_RECORD` the host would
     /// have built ([`crate::winapi::exceptions::record_for_fault`]) and
     /// offered to the guest's vectored handlers, frame handlers and unhandled

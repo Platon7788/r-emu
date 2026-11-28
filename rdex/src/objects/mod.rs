@@ -120,7 +120,7 @@
 //!   follow-up, and why the state is a candidate.
 //! - **(b)** `F` writes that vptr through its incoming `this`, **at the
 //!   head's own offset**, on every path from its entry to that call
-//!   ([`dataflow`]): a `lea` of the head that no store writes is not a store
+//!   (`dataflow`): a `lea` of the head that no store writes is not a store
 //!   (review finding 2), and a store at another offset is a member's or an
 //!   inlined base's (fix round G3). A function that stores the head through
 //!   `this` only after the call, and stores it through nothing on any path
@@ -700,7 +700,7 @@ impl ObjectState {
 }
 
 /// How well an object is proven (task K2, rulings R6 and R7; see
-/// [`tier_of`]).
+/// `tier_of`).
 ///
 /// This is **not** [`crate::evidence::Tier`]: that one carries an
 /// [`ObservedEvidence`](crate::evidence::ObservedEvidence) inside `Observed`

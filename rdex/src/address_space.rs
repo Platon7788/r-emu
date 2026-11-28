@@ -117,11 +117,11 @@ pub const DEFAULT_TRAMPOLINE_BASE: u64 = 0x0000_7FFE_0000_0000;
 ///
 /// Chosen to sit in the one gap the emulated environment's own bands leave. In
 /// ascending order those are: `VirtualAlloc`'s placement band from
-/// [`DEFAULT_VIRTUAL_BASE`](crate::winapi::DEFAULT_VIRTUAL_BASE)
+/// [`DEFAULT_VIRTUAL_BASE`]
 /// (`0x7FF0_0000_0000`) upwards, the process heap at
-/// [`DEFAULT_HEAP_BASE`](crate::winapi::DEFAULT_HEAP_BASE)
+/// [`DEFAULT_HEAP_BASE`]
 /// (`0x7FFC_0000_0000`), the API trampolines at
-/// [`DEFAULT_TRAMPOLINE_BASE`](crate::winapi::DEFAULT_TRAMPOLINE_BASE)
+/// [`DEFAULT_TRAMPOLINE_BASE`]
 /// (`0x7FFE_0000_0000`); the executor's stack ended at `0x7FFF_F000_0000`
 /// until wave 6 task BAND and now sits below all of them, under
 /// `0x7000_0000_0000`. `0x7FFD_0000_0000` is between the heap and the
@@ -340,7 +340,7 @@ impl Band {
 /// |---|---|---|---|
 /// | stack | `0x6FFF_F000_0000..0x7000_0000_0000` | no | [`with_stack_placed`](Self::with_stack_placed), run by `VMContext::new`, `WindowsEnvironment::from_process` and `remu64-tui`: the band moves down past every captured range and module (byte-exact, walked as ranges) and every mapped page, unbounded down to 4 GiB, and a process that leaves no room is an error naming the span |
 /// | `VirtualAlloc` | `0x7FF0_0000_0000..0x7FFC_0000_0000` | the EXE range and the bottom of the DLL range | nothing needs to: it is a range `VirtualAlloc(NULL, …)` *searches*, page by page with `is_mapped`, and nothing is mapped until a guest asks |
-/// | heap | `0x7FFC_0000_0000`, 1 MiB | the DLL range | [`with_heap_placed`](Self::with_heap_placed) (H10), run by `VMContext::new` and `WindowsEnvironment::from_process` after the stack: the stack's search, so a heap anything overlaps lands under the `VirtualAlloc` band with a [`PLACEMENT_GUARD`] between them (`0x7FEF_FFE0_0000` when that slot is free), below the image range; `HeapAllocator::install`'s retry (64 steps of 1 MiB up) stays as a net for memory mapped after placement, and `WindowsEnvironment::install` adopts its move into the layout or refuses a move into another band |
+/// | heap | `0x7FFC_0000_0000`, 1 MiB | the DLL range | [`with_heap_placed`](Self::with_heap_placed) (H10), run by `VMContext::new` and `WindowsEnvironment::from_process` after the stack: the stack's search, so a heap anything overlaps lands under the `VirtualAlloc` band with a `PLACEMENT_GUARD` between them (`0x7FEF_FFE0_0000` when that slot is free), below the image range; `HeapAllocator::install`'s retry (64 steps of 1 MiB up) stays as a net for memory mapped after placement, and `WindowsEnvironment::install` adopts its move into the layout or refuses a move into another band |
 /// | synthetic TEB, PEB | `0x7FFD_0000_0000`, `0x7FFD_0010_0000` | the DLL range | used only by `PeProcess`, which has no other image mapped; it checks both against its own image and [`with_synthetic_bands_clear_of`](Self::with_synthetic_bands_clear_of) moves them |
 /// | trampolines | `0x7FFE_0000_0000`, 64 KiB | the DLL range | [`with_trampolines_placed`](Self::with_trampolines_placed) (H10), after the heap: the same search, so the region lands under whatever covers its base; `Trampolines::install`'s retry (256 steps of 64 KiB up) stays as a net |
 ///
@@ -551,7 +551,7 @@ impl AddressSpaceLayout {
     /// TEB dropped at `0x0040_1000` would be clear of *this* image while
     /// sitting exactly where the next one wants to be. The result is
     /// page-aligned, clear of the other band, and under this guest's ceiling —
-    /// and it is passed through [`validate`](Self::validate) before it is
+    /// and it is passed through `validate` before it is
     /// returned, so nothing this search gets wrong can leave the module.
     ///
     /// An image that leaves no room is an **error**, not a placement below the
@@ -710,7 +710,7 @@ impl AddressSpaceLayout {
     /// [`TYPICAL_IMAGE_BASE_32`] for a 32-bit one — and a process that leaves
     /// no room above it is an **error** naming the band, the span searched and
     /// the floor, never a stack mapped over something. The result goes through
-    /// [`validate`](Self::validate) before it is returned.
+    /// `validate` before it is returned.
     ///
     /// A band nothing is in comes back unchanged, which is the common case and
     /// what makes this safe to call unconditionally.
@@ -758,7 +758,7 @@ impl AddressSpaceLayout {
     ///
     /// Down from the band's current top, stepping over captured ranges and
     /// modules (byte-exact, walked as ranges), mapped pages, and every other
-    /// band, keeping [`PLACEMENT_GUARD`] under any band above it — so a 64-bit
+    /// band, keeping `PLACEMENT_GUARD` under any band above it — so a 64-bit
     /// heap that anything overlaps, by as little as a byte, lands under the
     /// `VirtualAlloc` band, below the whole range Windows puts images in, and
     /// a 32-bit one lands under whatever covers `0x7000_0000`, never in the

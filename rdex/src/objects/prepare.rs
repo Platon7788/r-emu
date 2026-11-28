@@ -429,7 +429,7 @@ impl Prepared {
     /// On a map that holds starts alone (x86) this is the nearest start,
     /// which is not a proof: a start discovery missed puts the address in
     /// the function before it. The census asks
-    /// [`flow_from`] before it believes an unmeasured answer.
+    /// `flow_from` before it believes an unmeasured answer.
     #[must_use]
     pub fn function_of(&self, address: u64) -> Option<u64> {
         let span = self

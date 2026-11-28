@@ -2262,7 +2262,7 @@ impl PeImage {
     ///
     /// Public because it is the one range of a relocated image that differs
     /// from the file for a reason that is not a base relocation — see
-    /// [`rewrite_mapped_image_base`](Self::rewrite_mapped_image_base) — and a
+    /// `rewrite_mapped_image_base` — and a
     /// test comparing two bases has to know that.
     pub fn image_base_field(&self) -> (usize, usize) {
         self.image_base_field
@@ -2501,7 +2501,7 @@ impl PeImage {
     /// Every field above the last two is a **VA**, not an RVA — the one place
     /// in the PE format where the directory holds absolute addresses — which is
     /// why an image with a TLS directory always carries base relocations for
-    /// them. This runs after [`relocate`](Self::relocate), so the values read
+    /// them. This runs after `relocate`, so the values read
     /// here are relative to [`base`](Self::base) and not to
     /// [`preferred_base`](Self::preferred_base). The conversions below subtract
     /// `base` for exactly that reason, and refuse a value that does not land
@@ -3419,7 +3419,7 @@ pub(crate) fn directory_slot(
 /// maps such a section `PAGE_EXECUTE`, and on x86-64 `PAGE_EXECUTE` *is*
 /// readable: paging has no execute-only bit without EPT/MBEC. The same fact is
 /// already recorded one layer down in
-/// [`protection_to_permission`](crate::minidump_memory::protection_to_permission),
+/// [`protection_to_permission`],
 /// which is why this function goes through the `PAGE_*` table rather than
 /// mapping the three characteristic bits onto the three permission bits
 /// directly: there is then exactly one place in the crate that decides what

@@ -299,7 +299,7 @@ pub struct MarshalledWin32Call {
 /// the 4-byte minimum is required.
 ///
 /// Register arguments are taken from [`Abi::register_bank`] by a **cursor**:
-/// each argument that [`Win32Argument::is_register_eligible`] accepts consumes
+/// each argument that `Win32Argument::is_register_eligible` accepts consumes
 /// the next register, and one that does not goes to the stack without consuming
 /// anything. Under [`Abi::Thiscall32`] the bank is positional instead — ECX is
 /// `this`, so an ineligible first argument is a refusal rather than a slide.

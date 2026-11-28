@@ -185,7 +185,7 @@
 //!   a frame whose info carries an unwind handler calls that handler as a
 //!   guest function, and the guest-call machinery is the dispatcher's. Its
 //!   walk uses the same table cache [`rtl_lookup_function_entry`] keeps,
-//!   through [`find_function_entry`]. What task 2 measured of it stands and
+//!   through `find_function_entry`. What task 2 measured of it stands and
 //!   is restated there: the frame that continues is the target's own, the
 //!   `ContextRecord` left behind is the context one unwind past the target
 //!   with `Rax = ReturnValue`, and the refusals by name (a `NULL` target, a

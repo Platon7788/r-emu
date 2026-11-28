@@ -29,7 +29,7 @@
 //!   Rich block whose key verifies — the Microsoft linker; the MinGW-w64
 //!   runtime's strings — GNU ld) and carries **no Rust evidence** (the
 //!   standard library's panic-location paths or the core `unwrap`
-//!   messages, [`RUST_EVIDENCE`]) has every header refused, the count
+//!   messages, `RUST_EVIDENCE`) has every header refused, the count
 //!   named under `PE0040`. An image that names no producer (lld, a
 //!   hand-built image such as the blind fixture) is judged by the shape
 //!   alone, and the summary says which of the three held. The limit this
