@@ -2484,11 +2484,15 @@ Decode, fetch, buffer-building and permission microbenchmarks do not execute a
 guest program and are not peer instruction-throughput rows.
 
 **Portable untimed replay.** Export the six actual engine input images and their
-observed states (two starts each), with no Criterion sampling or ratios timer:
+observed states (two starts each), with no Criterion sampling or ratios timer.
+Use PowerShell 7.4 or later for the native stdout redirection below. The peer
+receipt identifies the **exact bytes** of this file: a text pipeline can
+change line endings without changing any register value. Transfer the file
+as-is; do not reserialize it on the comparison machine.
 
 ```powershell
-cargo +stable run --offline --locked --release -p remu64 --example verify_bench_shapes -- --replay-jsonl | Set-Content -Encoding utf8 shapes.jsonl
-# Require cargo exit zero before using its output.
+cargo +stable run --offline --locked --release -p remu64 --example verify_bench_shapes -- --replay-jsonl > shapes.jsonl
+if ($LASTEXITCODE) { throw "discard incomplete Remu64 reference" }
 python -B remu64/tests/peer_receipt/shapes.py shapes.jsonl --images guest-pages
 python -B remu64/tests/peer_receipt/test_shapes.py shapes.jsonl
 ```
