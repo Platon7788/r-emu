@@ -842,6 +842,7 @@ mod shim_oracle {
     const CONTEXT_RIP: usize = 0xf8;
     /// `FltSave.ControlWord`, the x87 control word inside the FXSAVE image.
     const CONTEXT_FCW: usize = 0x100;
+    const CONTEXT_MXCSR_MASK: usize = 0x11c;
     const CONTEXT_XMM0: usize = 0x1a0;
     const CONTEXT_XMM6: usize = CONTEXT_XMM0 + 6 * 16;
     /// `CONTEXT_FULL | CONTEXT_SEGMENTS`, what the host's capture writes.
@@ -1721,12 +1722,41 @@ mod shim_oracle {
     /// host that changed is reported by name.
     const HOST_INITIAL_FCW: u16 = 0x27f;
 
+    /// Translate the one CPU-profile field in an otherwise byte-exact capture.
+    /// AMD64 APM vol. 1: CPUID.80000001H:ECX[7] adds MXCSR bit 17 (MM).
+    /// Validate the complete native mask before projecting it; do not ignore
+    /// the field or derive the expected guest value from the shim under test.
+    fn project_capture_mask(host: &mut [u8], misalign_sse: bool) {
+        const GUEST_MASK: u32 = 0x0000_ffff;
+        let host_mask = GUEST_MASK | if misalign_sse { 1 << 17 } else { 0 };
+        assert_eq!(
+            u32_at(host, CONTEXT_MXCSR_MASK),
+            host_mask,
+            "native FltSave.MxCsr_Mask disagrees with the host CPUID profile"
+        );
+        host[CONTEXT_MXCSR_MASK..CONTEXT_MXCSR_MASK + 4].copy_from_slice(&GUEST_MASK.to_le_bytes());
+    }
+
+    #[test]
+    fn capture_mask_projects_only_the_enumerated_bit() {
+        let mut guest = vec![0xa5; CONTEXT_SIZE];
+        guest[CONTEXT_MXCSR_MASK..CONTEXT_MXCSR_MASK + 4]
+            .copy_from_slice(&0x0000_ffff_u32.to_le_bytes());
+        for (mm, mask) in [(false, 0x0000_ffff_u32), (true, 0x0002_ffff)] {
+            let mut host = guest.clone();
+            host[CONTEXT_MXCSR_MASK..CONTEXT_MXCSR_MASK + 4].copy_from_slice(&mask.to_le_bytes());
+            project_capture_mask(&mut host, mm);
+            assert_eq!(host, guest);
+        }
+    }
+
     /// The shim's captured record is the host's, byte for byte — the flags
     /// (`CONTEXT_FULL | CONTEXT_SEGMENTS`), the segment selectors, the flags
     /// register, every GPR including the volatiles and `Rax`, `Rcx` as the
     /// record's own address, `Rip` as the return address, the whole FXSAVE
     /// image, and every byte the host leaves alone left alone — with `Rsp`
-    /// compared to each side's own stack pointer at the call.
+    /// compared to each side's own stack pointer at the call, and the MXCSR
+    /// mask compared against the respective CPU profile.
     #[test]
     fn the_captured_context_is_the_hosts_byte_for_byte() {
         if !super::host_can_run_the_oracle() {
@@ -1840,9 +1870,14 @@ mod shim_oracle {
             "the shim's Rsp is not the caller's stack pointer at the call ({guest_rsp_at_call:#x})"
         );
         let rsp_only = std::slice::from_ref(&(CONTEXT_RSP..CONTEXT_RSP + 8));
-        assert_records_agree(&ours, &theirs, rsp_only, "RtlCaptureContext");
+        use std::arch::x86_64::__cpuid;
+        let misalign_sse =
+            __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).ecx & (1 << 7) != 0;
+        let mut expected = theirs;
+        project_capture_mask(&mut expected, misalign_sse);
+        assert_records_agree(&ours, &expected, rsp_only, "RtlCaptureContext");
         eprintln!(
-            "context oracle (RtlCaptureContext): {} of {CONTEXT_SIZE} bytes agree with the host's capture (Rsp compared per side: host {host_rsp_at_call:#x}, guest {guest_rsp_at_call:#x}; FCW {HOST_INITIAL_FCW:#x} on both since wave 5 task 3); ContextFlags {:#x}, Rip {return_address:#x}",
+            "context oracle (RtlCaptureContext): {} of {CONTEXT_SIZE} bytes agree with the guest-profile expectation (host MXCSR mask checked before projection; Rsp compared per side: host {host_rsp_at_call:#x}, guest {guest_rsp_at_call:#x}; FCW {HOST_INITIAL_FCW:#x} on both since wave 5 task 3); ContextFlags {:#x}, Rip {return_address:#x}",
             CONTEXT_SIZE - 8,
             u32_at(&ours, CONTEXT_FLAGS)
         );
