@@ -242,3 +242,41 @@ fn dot_masks_select_work_not_flags() {
         );
     }
 }
+
+/// A cancelling sum in the low half and subnormal operands in the high half.
+/// The four rows are result bits from native VDPPS with DAZ and FTZ off.
+/// Only the first element in each half is written; status combines both halves.
+#[test]
+fn vdpps_ymm_rounds_each_half_and_accumulates_both_halves_status() {
+    let mut e = engine();
+    e.memory
+        .write(CODE, &[0xc4, 0xe3, 0x75, 0x40, 0xc2, 0xf1])
+        .unwrap();
+    e.ymm_write(
+        Register::YMM1,
+        [
+            0x3380_0000_bf80_0000_3380_0000_3f80_0001,
+            0x8080_0000_807f_ffff_0080_0000_0000_0001,
+        ],
+    );
+    e.ymm_write(
+        Register::YMM2,
+        [
+            0x3f80_0000_3f80_0000_3f80_0000_3f80_0001,
+            0x3f00_0000_3f00_0000_3f00_0000_3f80_0000,
+        ],
+    );
+    for (rc, low, high) in [
+        (0, 0x34a0_0000, 0x803f_ffff),
+        (1, 0x34a0_0000, 0x803f_ffff),
+        (2, 0x3510_0000, 0x803f_fffe),
+        (3, 0x34a0_0000, 0x803f_fffe),
+    ] {
+        let initial = 0x1f84 | (rc << 13); // unrelated sticky ZE already set
+        e.cpu.mxcsr = initial;
+        e.ymm_write(Register::YMM0, [u128::MAX; 2]);
+        e.emu_start(CODE, 0, 0, 1).unwrap();
+        assert_eq!(e.ymm_read(Register::YMM0), [low, high], "rc={rc}");
+        assert_eq!(e.cpu.mxcsr, initial | 0x32, "rc={rc}"); // DE | UE | PE
+    }
+}
