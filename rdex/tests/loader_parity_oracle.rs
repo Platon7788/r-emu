@@ -390,8 +390,7 @@ mod oracle {
         /// The child exited without saying whether it loaded: its exit
         /// code, and whether the watchdog killed it (fix round 1, L7).
         Died {
-            #[allow(dead_code)]
-            code: i32,
+            code: Option<i32>,
             timed_out: bool,
         },
     }
@@ -470,13 +469,13 @@ mod oracle {
         let died = (!status.success()).then(|| status.code().unwrap_or(-1));
         if timed_out {
             return ChildLoad::Died {
-                code: died.unwrap_or(-1),
+                code: status.code(),
                 timed_out: true,
             };
         }
         let Some(first) = first else {
             return ChildLoad::Died {
-                code: died.unwrap_or(-1),
+                code: status.code(),
                 timed_out: false,
             };
         };
@@ -1282,13 +1281,64 @@ mod oracle {
     // Leg 3: the leniency fixtures, host-measured
     // -----------------------------------------------------------------------
 
+    /// A loader refusal is a Windows error. A child that emitted no loader
+    /// verdict has no such error; preserve the status and watchdog evidence.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LoadFailure {
+        Refused(u32),
+        NoVerdict { code: Option<i32>, timed_out: bool },
+    }
+
+    fn observe_load(child: ChildLoad) -> (Option<String>, Result<ChildModule, LoadFailure>) {
+        match child {
+            ChildLoad::Loaded(mut module) => (module.reserved.take(), Ok(module)),
+            ChildLoad::Refused(error, reserved) => (reserved, Err(LoadFailure::Refused(error))),
+            ChildLoad::Died { code, timed_out } => {
+                (None, Err(LoadFailure::NoVerdict { code, timed_out }))
+            }
+        }
+    }
+
+    #[test]
+    fn child_status_is_not_a_windows_loader_refusal() {
+        let module = ChildModule {
+            base: 17,
+            answers: Vec::new(),
+            queries: Vec::new(),
+            died: None,
+            reserved: Some("reserved".into()),
+        };
+        let (reserved, loaded) = observe_load(ChildLoad::Loaded(module));
+        assert_eq!(reserved.as_deref(), Some("reserved"));
+        assert_eq!(loaded.unwrap().base, 17);
+        for code in [0, 193, u32::MAX - 1, u32::MAX] {
+            let (reserved, refused) =
+                observe_load(ChildLoad::Refused(code, Some("reserved".into())));
+            assert_eq!(reserved.as_deref(), Some("reserved"));
+            assert_eq!(refused.err(), Some(LoadFailure::Refused(code)));
+        }
+        for (code, timed_out) in [
+            (None, false),
+            (Some(0), false),
+            (Some(-1), false),
+            (Some(37), false),
+            (Some(37), true),
+        ] {
+            let (reserved, missing) = observe_load(ChildLoad::Died { code, timed_out });
+            assert_eq!(reserved, None);
+            assert_eq!(
+                missing.err(),
+                Some(LoadFailure::NoVerdict { code, timed_out })
+            );
+        }
+    }
+
     /// What the host did with one fixture, at one width.
     #[derive(Debug)]
     struct Measured {
         reserved: Option<String>,
-        /// `Ok(base)` or `Err(GetLastError)`; `Err(u32::MAX)` when the child
-        /// died loading it.
-        load: Result<u64, u32>,
+        /// The reported base or the reason no base was obtained.
+        load: Result<u64, LoadFailure>,
         ordinals: Vec<(u16, HostAnswer)>,
         names: Vec<(String, HostAnswer)>,
         /// `(rva, host bytes, our bytes)`.
@@ -1320,11 +1370,12 @@ mod oracle {
         // The relocation fixtures reserve their preferred base first, so
         // the loader has to relocate and therefore has to read the table.
         let reserve = (!fixture.probes.is_empty()).then_some((preferred, 0x10_0000));
-        let (reserved, load, module) = match run_child(exe, &path, reserve, queries) {
-            ChildLoad::Loaded(module) => (module.reserved.clone(), Ok(module.base), Some(module)),
-            ChildLoad::Refused(error, reserved) => (reserved, Err(error), None),
-            ChildLoad::Died { .. } => (None, Err(u32::MAX), None),
-        };
+        let (reserved, observation) = observe_load(run_child(exe, &path, reserve, queries));
+        let load = observation
+            .as_ref()
+            .map(|module| module.base)
+            .map_err(|reason| *reason);
+        let module = observation.ok();
         let mut measured = Measured {
             reserved,
             load,
@@ -1571,8 +1622,12 @@ mod oracle {
                 eprintln!("   reserve: {:?}", m.reserved);
                 match m.load {
                     Ok(base) => eprintln!("   host load: loaded at {base:#x}"),
-                    Err(u32::MAX) => eprintln!("   host load: the child died"),
-                    Err(error) => eprintln!("   host load: refused with GetLastError {error}"),
+                    Err(LoadFailure::NoVerdict { code, timed_out }) => eprintln!(
+                        "   host load: no verdict (exit code {code:?}, timed out: {timed_out})"
+                    ),
+                    Err(LoadFailure::Refused(error)) => {
+                        eprintln!("   host load: refused with GetLastError {error}")
+                    }
                 }
                 for (ordinal, answer) in &m.ordinals {
                     eprintln!("   host ordinal {ordinal}: {answer:?}");
@@ -1594,7 +1649,7 @@ mod oracle {
                 match verdict(fixture.name) {
                     Verdict::Refused { x64, x86 } => {
                         let expected = if is_64_bit { x64 } else { x86 };
-                        if m.load != Err(expected) {
+                        if m.load != Err(LoadFailure::Refused(expected)) {
                             fail(format!(
                                 "the host was measured to refuse with GetLastError {expected} and said {:?}",
                                 m.load
@@ -1820,7 +1875,9 @@ mod oracle {
                         eprintln!("   ntdll: refused with GetLastError {error}")
                     }
                     ChildLoad::Died { code, timed_out } => {
-                        eprintln!("   ntdll: the child died (exit {code}, timed out: {timed_out})")
+                        eprintln!(
+                            "   ntdll: no loader verdict (exit code {code:?}, timed out: {timed_out})"
+                        )
                     }
                 }
                 match &ours {
@@ -2033,14 +2090,14 @@ mod oracle {
         bits: u32,
         file: &[u8],
         probes: &[u32],
-    ) -> (Result<u64, u32>, Vec<HostReading>) {
+    ) -> (Result<u64, LoadFailure>, Vec<HostReading>) {
         let path = dir.join(format!("{name}-{bits}.dll"));
         std::fs::write(&path, file).unwrap();
         let queries: Vec<String> = probes.iter().map(|rva| format!("v {rva:#x}")).collect();
-        let module = match run_child(exe, &path, None, queries) {
-            ChildLoad::Loaded(module) => module,
-            ChildLoad::Refused(error, _) => return (Err(error), Vec::new()),
-            ChildLoad::Died { .. } => return (Err(u32::MAX), Vec::new()),
+        let (_, observation) = observe_load(run_child(exe, &path, None, queries));
+        let module = match observation {
+            Ok(module) => module,
+            Err(reason) => return (Err(reason), Vec::new()),
         };
         let mut answers = Vec::new();
         for (index, &rva) in probes.iter().enumerate() {
@@ -2105,7 +2162,12 @@ mod oracle {
                 };
                 let mut fail = |what: String| failures.push(format!("{name} ({bits}-bit): {what}"));
                 match load {
-                    Err(error) => {
+                    Err(LoadFailure::NoVerdict { code, timed_out }) => {
+                        fail(format!(
+                            "no host load verdict (exit code {code:?}, timed out: {timed_out}); no host reading compared"
+                        ));
+                    }
+                    Err(LoadFailure::Refused(error)) => {
                         if error != ERROR_BAD_EXE_FORMAT {
                             fail(format!("the host refused with {error}, measured 193"));
                         }
