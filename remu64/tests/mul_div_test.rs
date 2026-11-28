@@ -240,3 +240,46 @@ fn idiv_quotients_on_both_ends_of_the_destination_range_do_not_fault() {
     assert_eq!(quotient as i8, -128);
     assert_eq!(remainder, 0);
 }
+
+#[test]
+fn word_divides_preserve_upper_registers_in_both_guest_modes() {
+    use Register::{EAX, EBX, EDX, RAX, RBX, RDX};
+
+    for (mode, a, h, divisor, visible) in [
+        (EngineMode::Mode32, EAX, EDX, EBX, u64::from(u32::MAX)),
+        (EngineMode::Mode64, RAX, RDX, RBX, u64::MAX),
+    ] {
+        let mut engine = Engine::new(mode);
+        let ip = 0x1000;
+        engine.memory.map(ip, 0x1000, Permission::ALL).unwrap();
+        // DIV BX; IDIV BX. Run each on its own double-word dividend.
+        engine
+            .memory
+            .write(ip, &[0x66, 0xf7, 0xf3, 0x66, 0xf7, 0xfb])
+            .unwrap();
+        let a_high = 0x2288_aabb_4433_0000 & visible;
+        let h_high = 0x1177_eedd_6688_0000 & visible;
+        let b_in = 0x1133_7755_99aa_0007 & visible;
+        for (offset, dividend, quotient, remainder) in [
+            // 229377 = 32768 * 7 + 1.
+            (0, 0x0003_8001_u32, 0x8000, 1),
+            // -229382 = -32768 * 7 - 6; remainder has the dividend's sign.
+            (3, 0xfffc_7ffa_u32, 0x8000, 0xfffa),
+        ] {
+            engine.reg_write(a, a_high | u64::from(dividend as u16));
+            engine.reg_write(h, h_high | u64::from(dividend >> 16));
+            engine.reg_write(divisor, b_in);
+            engine
+                .emu_start(ip + offset, ip + offset + 3, 0, 0)
+                .unwrap();
+            assert_eq!(
+                (
+                    engine.reg_read(a),
+                    engine.reg_read(h),
+                    engine.reg_read(divisor)
+                ),
+                (a_high | quotient, h_high | remainder, b_in)
+            );
+        }
+    }
+}
