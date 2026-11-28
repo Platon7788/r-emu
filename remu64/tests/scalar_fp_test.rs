@@ -601,3 +601,44 @@ fn compare_masks_and_conditions_follow_guest_daz_only() {
         }
     }
 }
+
+/// A public embedding can choose a rounding direction or DAZ without changing
+/// the bytes its guest sees. Inexact guest roots must not dirty the host MXCSR.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn scalar_square_root_is_independent_of_embedding_mxcsr() {
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    e.memory.write(0x1000, &[0xf3, 0x0f, 0x51, 0xc1]).unwrap();
+    let supported = mxcsr_mask::host_mxcsr_mask();
+    let upper = 0xfedc_ba98_7654_3210_u128 << 64;
+    // (guest input, controls, expected low bits, raised status)
+    let rows: [(u32, u32, u32, u32); 8] = [
+        (1, 0, 0x1a3504f3, 0x22),               // positive subnormal, nearest
+        (1, 0x40, 0, 0),                        // guest DAZ
+        (0x40000000, 0x4000, 0x3fb504f4, 0x20), // sqrt(2), round up
+        (0x40000000, 0x2000, 0x3fb504f3, 0x20), // sqrt(2), round down
+        (0x80000001, 0, 0xffc00000, 1),         // invalid, not DE
+        (0x80000001, 0x40, 0x80000000, 0),      // DAZ preserves sign
+        (0x7f800123, 0, 0x7fc00123, 1),         // quiet with payload preserved
+        (0x40800000, 0, 0x40000000, 0),         // sqrt(4) exact
+    ];
+    for host in [0x4000, 0x40, 0x8040, 0x2000, 0x6000, 0] {
+        if host & !supported != 0 {
+            continue;
+        }
+        for (src, ctrl, expected, status) in rows {
+            let guest = 0x1f90 | ctrl; // existing sticky UE survives
+            e.cpu.mxcsr = guest;
+            e.xmm_write(Register::XMM0, upper);
+            e.xmm_write(Register::XMM1, u128::from(src));
+            let (ran, after) = with_host_controls(host, || e.emu_start(0x1000, 0x1004, 0, 1));
+            ran.unwrap();
+            assert_eq!(
+                (e.xmm_read(Register::XMM0), e.cpu.mxcsr, after),
+                (upper | u128::from(expected), guest | status, host | 0x1f80),
+                "sqrt src={src:x} guest={guest:x} host={host:x}"
+            );
+        }
+    }
+}

@@ -286,121 +286,6 @@ impl RoundingMode {
             }
         }
     }
-
-    /// Pick between the two `f32` values bracketing a **positive** exact
-    /// result, given whether `candidate` fell below it. Round-toward-zero is
-    /// therefore round-down; the only callers are the square roots, whose
-    /// result is never negative.
-    fn bracket_positive_f32(self, candidate: f32, below: bool) -> f32 {
-        let (lo, hi) = if below {
-            (candidate, candidate.next_up())
-        } else {
-            (candidate.next_down(), candidate)
-        };
-        match self {
-            RoundingMode::Nearest => candidate,
-            RoundingMode::Down | RoundingMode::Zero => lo,
-            RoundingMode::Up => hi,
-        }
-    }
-
-    /// The same for `f64`.
-    fn bracket_positive_f64(self, candidate: f64, below: bool) -> f64 {
-        let (lo, hi) = if below {
-            (candidate, candidate.next_up())
-        } else {
-            (candidate.next_down(), candidate)
-        };
-        match self {
-            RoundingMode::Nearest => candidate,
-            RoundingMode::Down | RoundingMode::Zero => lo,
-            RoundingMode::Up => hi,
-        }
-    }
-
-    /// Square root of an `f32` under this rounding mode — what `SQRTPS` and
-    /// `SQRTSS` compute, which the SDM says obeys MXCSR.RC like any other SSE
-    /// result.
-    ///
-    /// `f32::sqrt` is the round-to-nearest answer and nothing else, so the
-    /// directed modes need to know which side of the exact root it fell on.
-    /// That question is answerable *exactly* here: `c` has a 24-bit
-    /// significand, so `c²` needs at most 48 bits and an `f64` holds it with
-    /// room to spare, while `x` widens to `f64` losslessly. So `c²` compared
-    /// against `x` in `f64` is the exact comparison, not an approximation of
-    /// one, and the bracket it selects is the true one.
-    ///
-    /// Everything that is not a positive finite value returns `c` unchanged: a
-    /// NaN, a negative (whose root is a NaN the caller turns into the
-    /// indefinite), an infinity, and either zero — where every mode agrees,
-    /// `SQRT(-0)` being `-0`.
-    pub(crate) fn sqrt_f32(self, x: f32) -> f32 {
-        let c = x.sqrt();
-        if self == RoundingMode::Nearest || !c.is_finite() || c == 0.0 {
-            return c;
-        }
-        let (wide, exact) = (f64::from(c), f64::from(x));
-        let square = wide * wide; // exact: 24 + 24 significand bits fit in 53
-        if square == exact {
-            return c; // the root is representable, so every mode agrees
-        }
-        self.bracket_positive_f32(c, square < exact)
-    }
-
-    /// Square root of an `f64` under this rounding mode — `SQRTPD`/`SQRTSD`.
-    ///
-    /// The `f32` form's trick does not survive the widening: `c²` needs 106
-    /// significand bits and no primitive holds them. What does hold them is a
-    /// fused multiply-add, which rounds once: `p = c * c` is the rounded square
-    /// and `e = fma(c, c, -p)` is *exactly* the part `p` dropped, so
-    /// `c² = p + e` with no error at all. `c` is within an ulp of the root, so
-    /// `p` is within a factor of two of `x` and Sterbenz makes `p - x` exact
-    /// too; `(p - x) + e` is then a sum of two `f64`s whose exact value is
-    /// `c² - x`, and rounding that sum to nearest can only produce zero if it
-    /// *is* zero. So its sign is the exact sign of `c² - x`.
-    ///
-    /// The one place that argument breaks is the bottom of the exponent range.
-    /// `e` is around 53 binades below `p`, so once `p` falls near `2^-1021` the
-    /// bits `e` has to carry fall off the end of the format and it underflows
-    /// to zero — which reads as "the root was exact" and returns the wrong
-    /// neighbour. **This was measured, not foreseen**: `SQRTPD` under
-    /// round-toward-`+∞` on `0x002748BA5BB714E6`, a perfectly normal `2^-1020`,
-    /// came back an ulp low against the hardware after 3869 draws of the
-    /// differential oracle. The first version of this guard tested `x` for
-    /// being *subnormal*, which that input is not.
-    ///
-    /// So anything below `2^-500` — hundreds of binades of margin, rather than
-    /// the handful the failure needed — is scaled up by `2^600` first, its root
-    /// taken there, and the answer scaled back down by `2^300`. Every step is
-    /// exact: the scale factors are powers of two, the scaled operand stays far
-    /// inside the normal range, and the root of any `f64` down to the smallest
-    /// subnormal is at least `2^-537` and so normal both before and after the
-    /// scaling down. The `f64` grid is scale-invariant across normals, so the
-    /// mode picks the same neighbour either way.
-    pub(crate) fn sqrt_f64(self, x: f64) -> f64 {
-        /// `2^-500`, `2^600` and `2^300`, built from the exponent field because
-        /// `powi` is not a `const fn`.
-        const SMALL: f64 = f64::from_bits((1023 - 500) << 52);
-        const UP: f64 = f64::from_bits((1023 + 600) << 52);
-        const DOWN: f64 = f64::from_bits((1023 + 300) << 52);
-
-        let c = x.sqrt();
-        if self == RoundingMode::Nearest || !c.is_finite() || c == 0.0 {
-            return c;
-        }
-        if x < SMALL {
-            // The scaled operand lands at or above 2^-474, so this recurses
-            // exactly once.
-            return self.sqrt_f64(x * UP) / DOWN;
-        }
-        let p = c * c;
-        let e = c.mul_add(c, -p); // exact residual: c * c == p + e
-        let diff = (p - x) + e; // exact sign of c² - x
-        if diff == 0.0 {
-            return c; // the root is representable, so every mode agrees
-        }
-        self.bracket_positive_f64(c, diff < 0.0)
-    }
 }
 
 /// The IEEE-754 interchange formats SSE and AVX arithmetic work in.
@@ -472,13 +357,6 @@ pub(crate) trait SseFloat: Copy {
         }
         self
     }
-    /// This value's square root under `mode`, at this type's own precision.
-    ///
-    /// [`RoundingMode`] already carries `sqrt_f32` and `sqrt_f64`; what this
-    /// adds is the ability to say "the square root" in code that is generic
-    /// over the precision, which is what lets one `flagged_sqrt` serve all
-    /// eight `SQRT*` handlers instead of four pairs each naming their own.
-    fn sqrt_rounded(self, mode: RoundingMode) -> Self;
 }
 
 impl SseFloat for f32 {
@@ -502,10 +380,6 @@ impl SseFloat for f32 {
     fn to_lane(self) -> u128 {
         self.to_bits() as u128
     }
-
-    fn sqrt_rounded(self, mode: RoundingMode) -> f32 {
-        mode.sqrt_f32(self)
-    }
 }
 
 impl SseFloat for f64 {
@@ -528,10 +402,6 @@ impl SseFloat for f64 {
 
     fn to_lane(self) -> u128 {
         self.to_bits() as u128
-    }
-
-    fn sqrt_rounded(self, mode: RoundingMode) -> f64 {
-        mode.sqrt_f64(self)
     }
 }
 
@@ -563,28 +433,6 @@ pub(crate) fn sse_binary<T: SseFloat>(src1: T, src2: T, op: impl FnOnce(T, T) ->
         // invalid operation, whose answer is the indefinite rather than
         // whatever the host chose to produce.
         let result = op(src1, src2);
-        if result.is_nan() {
-            T::INDEFINITE
-        } else {
-            result
-        }
-    }
-}
-
-/// One lane of a *single*-source SSE/AVX floating-point operation — the square
-/// roots and the reciprocal approximations — with the architecture's NaN rules
-/// applied rather than the host's.
-///
-/// [`sse_binary`]'s rule with one operand instead of two: a NaN source comes
-/// back quieted, and an invalid operation on a source that is *not* a NaN —
-/// `SQRT` of a negative number is the one that matters here — produces the QNaN
-/// indefinite rather than whatever the host's own NaN happens to be. Rust's
-/// `f64::sqrt(-1.0)` is a NaN, but nothing in the language pins which one.
-pub(crate) fn sse_unary<T: SseFloat>(src: T, op: impl FnOnce(T) -> T) -> T {
-    if src.is_nan() {
-        src.quieted()
-    } else {
-        let result = op(src);
         if result.is_nan() {
             T::INDEFINITE
         } else {
@@ -635,7 +483,7 @@ pub(super) fn sse_order<T: SseFloat>(a: T, b: T) -> Option<Ordering> {
 /// - either operand a NaN, quiet or signalling, returns `src2` **unquieted**.
 ///   The SDM says so explicitly ("If only one value is a NaN (SNaN or QNaN) for
 ///   this instruction, the second operand ... is written to the result"), which
-///   is why this does not go through [`sse_unary`]-style quieting.
+///   is why this does not quiet its selected operand.
 /// - `MAX(+0.0, -0.0)` is `-0.0` and `MAX(-0.0, +0.0)` is `+0.0`.
 ///
 /// `f64::max` gets both wrong: it propagates the *non*-NaN operand, and its own

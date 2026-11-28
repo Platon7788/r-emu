@@ -181,13 +181,8 @@ fn square_roots() {
 /// The same four under each of MXCSR's three *directed* rounding modes — down,
 /// up, and toward zero — which the round-to-nearest cases above cannot reach.
 ///
-/// This is where the interesting half of `RoundingMode::sqrt_f64` is: deciding
-/// which side of the exact root the nearest answer fell on, which needs the
-/// exact sign of `c² - x` and cannot be had from a comparison in the working
-/// precision. Round-to-nearest exercises none of it — it returns the host's
-/// `sqrt` unchanged — so without these twelve cases the fused-multiply-add
-/// residual, the subnormal rescaling and the choice between the two bracketing
-/// neighbours would be gated by nothing but their author's reading of them.
+/// These cases check the rounding of an inexact root between two adjacent
+/// representable values; a nearest-even oracle alone does not cover it.
 ///
 /// Round-to-zero is not redundant with round-down: the two agree here only
 /// because a square root is never negative, and that is an argument about the

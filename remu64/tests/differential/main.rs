@@ -2023,22 +2023,8 @@ impl Case {
 
     /// Run this case with MXCSR's rounding-control field set to `rc`.
     ///
-    /// **Almost nothing may use this, and the reason is a real limitation
-    /// rather than a harness one.** remu64's ordinary floating-point arithmetic
-    /// is Rust `f32`/`f64` operations, which on this target compile to the very
-    /// SSE instructions under test and so inherit the *host process's* rounding
-    /// mode — not the emulated MXCSR. Pointing a case at a directed mode would
-    /// therefore report a divergence on every draw for ADDPS and its relatives,
-    /// which is why the module header says MXCSR is pinned and why it stays
-    /// pinned for every case that does not name this.
-    ///
-    /// The square roots are the exception: `RoundingMode::sqrt_f32` and
-    /// `sqrt_f64` take the nearest result the host computed and *derive* the
-    /// directed one from it, exactly, without depending on the host's mode at
-    /// all. So for those four instructions the emulated MXCSR is genuinely
-    /// honoured, and pinning the harness to round-to-nearest would leave three
-    /// quarters of that code — the fma residual, the subnormal rescaling, the
-    /// choice of neighbour — gated by nothing but its author's own reading.
+    /// Cases that request a directed mode check it against native hardware;
+    /// otherwise the harness leaves its default at nearest-even.
     pub fn rounding(mut self, rc: u32) -> Self {
         self.mxcsr = (MXCSR_DEFAULT & !0x6000) | (rc << 13);
         self

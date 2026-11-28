@@ -685,10 +685,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     // -----------------------------------------------------------------------
-    // The square roots. These are the arithmetic in this file that MXCSR's
-    // rounding control actually reaches in remu64 — see `RoundingMode::sqrt_f32`
-    // — and the two-operand forms whose *whole* destination comes from the
-    // source rather than from itself.
+    // Packed square roots replace the destination; scalar forms preserve its
+    // upper lanes. Both use the same guest-rounded lane operation.
     // -----------------------------------------------------------------------
 
     pub(crate) fn execute_sqrtps(&mut self, inst: &Instruction) -> Result<()> {

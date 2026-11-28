@@ -99,7 +99,7 @@ use std::ops::{Add, Sub};
 
 use super::{
     IntegerStatus, RoundingMode, SseFloat, compare_predicate, float_to_int_checked, sse_binary,
-    sse_max, sse_min, sse_unary,
+    sse_max, sse_min,
 };
 use crate::HookManager;
 use crate::engine::ExecutionContext;
@@ -617,32 +617,6 @@ fn classified_binary_flags<T: SseFloat>(op: FpOp, a: Operand, b: Operand) -> u32
         None => flags | PE,
         Some(ex) => flags | result_flags::<T>(ex),
     }
-}
-
-/// Everything `SQRTPS`/`SQRTPD`/`SQRTSS`/`SQRTSD` and their VEX forms raise for
-/// one lane.
-pub(crate) fn sqrt_flags<T: SseFloat>(src: T) -> u32 {
-    let a = classify(src);
-    if a.class == Class::SignallingNan {
-        return IE;
-    }
-    if a.is_nan() {
-        return 0;
-    }
-    // SDM SQRTSD: "*If the source value is a negative value (other than -0) ...
-    // the invalid operation exception is signalled*". Negative zero roots to
-    // itself and raises nothing, which the host confirms.
-    if a.fin.neg && !a.is_zero() {
-        return IE;
-    }
-    if !a.is_finite() || a.is_zero() {
-        return 0;
-    }
-    let mut flags = 0;
-    if a.subnormal {
-        flags |= DE;
-    }
-    flags | result_flags::<T>(exact_sqrt::<T>(a.fin))
 }
 
 // ---------------------------------------------------------------------------
@@ -1416,9 +1390,35 @@ pub(crate) fn flagged_div<T: SseFloat>(flags: &FpFlags, mxcsr: u32, x: T, y: T) 
 pub(crate) fn flagged_sqrt<T: SseFloat>(flags: &FpFlags, mxcsr: u32, x: T) -> T {
     // With DAZ, a negative subnormal is -0, not an invalid negative radicand.
     let x = x.with_daz(mxcsr);
-    let mode = RoundingMode::from_mxcsr(mxcsr);
-    flags.raise(sqrt_flags(x));
-    sse_unary(x, |v| v.sqrt_rounded(mode))
+    let a = classify(x);
+    if a.is_nan() {
+        if a.class == Class::SignallingNan {
+            flags.raise(IE);
+        }
+        return x.quieted();
+    }
+    if a.is_zero() {
+        return x; // SQRT(-0) is -0.
+    }
+    if a.fin.neg {
+        flags.raise(IE);
+        return T::INDEFINITE;
+    }
+    if !a.is_finite() {
+        return x; // +infinity
+    }
+    if a.subnormal {
+        flags.raise(DE);
+    }
+    // The root of any nonzero finite lane is normal, including the root
+    // of the smallest subnormal. Round the integer root and its remainder
+    // just once, using guest controls for both the result and precision flag.
+    pack_exact::<T>(
+        flags,
+        exact_sqrt::<T>(a.fin),
+        false,
+        RoundingMode::from_mxcsr(mxcsr),
+    )
 }
 
 /// One MIN/MAX instruction's input mode and accumulated lane exceptions.

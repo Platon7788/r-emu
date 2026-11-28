@@ -251,9 +251,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    // The square roots are two-operand — the whole destination comes from the
-    // source — and are the one family here that MXCSR's rounding control
-    // actually reaches; see `RoundingMode::sqrt_f64`.
+    // Packed square roots take all result lanes from a single source.
 
     pub(crate) fn execute_vsqrtps(&mut self, inst: &Instruction) -> Result<()> {
         let mxcsr = self.engine.cpu.mxcsr;
