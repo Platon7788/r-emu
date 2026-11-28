@@ -531,6 +531,64 @@ fn compute_ratio(ratio: &Ratio, measured: &[Measured]) -> Result<f64, String> {
     Ok(numerator / best(ratio.over)?)
 }
 
+struct RatioObservation {
+    ratio: &'static Ratio,
+    value: f64,
+    was: f64,
+    tolerance: f64,
+}
+
+impl RatioObservation {
+    fn drift(&self) -> f64 {
+        (self.value - self.was) / self.was * 100.0
+    }
+
+    fn moved(&self) -> bool {
+        self.drift().abs() > self.tolerance
+    }
+
+    fn print(&self) {
+        eprintln!(
+            "  {:<17} {:>9.4} {:>9.4} {:>8.0}% {:>7}",
+            self.ratio.name,
+            self.value,
+            self.was,
+            self.tolerance,
+            if self.moved() { "MOVED" } else { "ok" }
+        );
+    }
+}
+
+/// A missing observation is not evidence that a deviation went away. Compare
+/// both runs against the same record before considering any ratio a transient.
+fn assess_run(record: &PerfRecord, measured: &[Measured]) -> Result<Vec<RatioObservation>, String> {
+    for m in measured {
+        if record.absolute(&m.name).is_none() {
+            return Err(format!("unrecorded workload `{}`", m.name));
+        }
+    }
+    for (name, _) in &record.absolutes {
+        if !measured.iter().any(|m| m.name == *name) {
+            return Err(format!("missing recorded workload `{name}`"));
+        }
+    }
+    for (name, _, _) in &record.ratios {
+        if !BENCH_RATIOS.iter().any(|r| r.name == name) {
+            return Err(format!("no computation for recorded ratio `{name}`"));
+        }
+    }
+    BENCH_RATIOS.iter().map(|ratio| {
+        let (was, tolerance) = record.ratio(ratio.name)
+            .ok_or_else(|| format!("no recorded expectation for ratio `{}`", ratio.name))?;
+        let value = compute_ratio(ratio, measured)?;
+        if !value.is_finite() || value <= 0.0 || !was.is_finite() || was <= 0.0
+            || !tolerance.is_finite() || tolerance < 0.0 {
+            return Err(format!("invalid comparison for ratio `{}`: measured {value}, recorded {was}, tolerance {tolerance}%", ratio.name));
+        }
+        Ok(RatioObservation { ratio, value, was, tolerance })
+    }).collect()
+}
+
 /// Run the harness once and decide whether what came back is a measurement.
 ///
 /// stdout is captured because it *is* the measurement; stderr is printed
@@ -735,6 +793,11 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
         }
     };
 
+    let observations = match assess_run(&record, &measured) {
+        Ok(rows) => rows,
+        Err(why) => return fail_with("BENCH FAILED — cannot compare this run", &why, 1),
+    };
+
     // Absolutes: printed against the record and never compared. See the
     // record's preamble for the argument — a failure here would mean "this
     // machine is busier than the machine that took the record", which is not a
@@ -744,64 +807,16 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
         "  {:<16} {:>10} {:>10} {:>9}",
         "workload", "measured", "recorded", "drift"
     );
-    let mut unrecorded: Vec<&str> = Vec::new();
     for m in &measured {
-        match record.absolute(&m.name) {
-            Some(was) => eprintln!(
+        if let Some(was) = record.absolute(&m.name) {
+            eprintln!(
                 "  {:<16} {:>10.2} {:>10.2} {:>8.1}%",
                 m.name,
                 m.best(),
                 was,
                 (m.best() - was) / was * 100.0
-            ),
-            None => {
-                unrecorded.push(&m.name);
-                eprintln!(
-                    "  {:<16} {:>10.2} {:>10} {:>9}",
-                    m.name,
-                    m.best(),
-                    "-",
-                    "unrecorded"
-                );
-            }
+            );
         }
-    }
-    if !unrecorded.is_empty() {
-        return fail_with(
-            "BENCH FAILED — a workload this run measured is not in the record",
-            &format!(
-                "{}\n\nEvery workload the bench emits must have an `absolute:` line in \
-                 {}. A workload added to the harness and left out of the record is a \
-                 measurement nobody agreed to, and the next person to read the file \
-                 would not know it existed.",
-                unrecorded.join(", "),
-                PERF_RECORD_PATH
-            ),
-            1,
-        );
-    }
-
-    // And the same in the other direction. A recorded workload the harness no
-    // longer emits is a figure nothing re-takes sitting in a file whose whole
-    // claim is that everything in it is re-takeable — the `not-measured:`
-    // failure `mutants.recorded` guards against, one measurement along.
-    let vanished: Vec<&str> = record
-        .absolutes
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .filter(|name| !measured.iter().any(|m| m.name == *name))
-        .collect();
-    if !vanished.is_empty() {
-        return fail_with(
-            "BENCH FAILED — the record names a workload this run did not measure",
-            &format!(
-                "{}\n\nThe harness no longer emits it, so the figure in {} is one nothing \
-                 re-takes. Delete the line, or put the workload back.",
-                vanished.join(", "),
-                PERF_RECORD_PATH
-            ),
-            1,
-        );
     }
 
     eprintln!("\ngated ratios:");
@@ -811,52 +826,21 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
     );
     let mut failures: Vec<String> = Vec::new();
     let mut moved: Vec<String> = Vec::new();
-    for ratio in BENCH_RATIOS {
-        let value = match compute_ratio(ratio, &measured) {
-            Ok(value) => value,
-            Err(why) => {
-                failures.push(why);
-                continue;
-            }
-        };
-        let Some((was, tol)) = record.ratio(ratio.name) else {
+    for row in &observations {
+        row.print();
+        if row.moved() {
+            moved.push(row.ratio.name.to_string());
             failures.push(format!(
-                "`{}` is a ratio this command computes and {PERF_RECORD_PATH} does not \
-                 record. A gate with no recorded expectation is not a gate.",
-                ratio.name
-            ));
-            continue;
-        };
-        let drift = (value - was) / was * 100.0;
-        let inside = drift.abs() <= tol;
-        eprintln!(
-            "  {:<17} {:>9.4} {:>9.4} {:>8.0}% {:>7}",
-            ratio.name,
-            value,
-            was,
-            tol,
-            if inside { "ok" } else { "MOVED" }
-        );
-        if !inside {
-            moved.push(ratio.name.to_string());
-            failures.push(format!(
-                "{}: measured {value:.4}, recorded {was:.4} +/- {tol:.0}% ({drift:+.1}%)\n    \
+                "{}: measured {:.4}, recorded {:.4} +/- {:.0}% ({:+.1}%)\n    \
                  what it means: {}\n    If this is a deliberate change, re-take the record \
                  with the run that made it — nine runs, idle machine — rather than widening \
                  the band.",
-                ratio.name, ratio.means
-            ));
-        }
-    }
-
-    // A ratio in the record that this command does not compute is the same
-    // failure the other way round: the file would go on asserting something
-    // nothing re-takes, which is the definition of a diary.
-    for (name, _, _) in &record.ratios {
-        if !BENCH_RATIOS.iter().any(|r| r.name == *name) {
-            failures.push(format!(
-                "`{name}` is recorded in {PERF_RECORD_PATH} and nothing computes it, so \
-                 no run can ever disagree with it. Delete the line or add the ratio."
+                row.ratio.name,
+                row.value,
+                row.was,
+                row.tolerance,
+                row.drift(),
+                row.ratio.means
             ));
         }
     }
@@ -924,25 +908,21 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
             "  {:<17} {:>9} {:>9} {:>9} {:>7}",
             "ratio", "measured", "recorded", "band", "verdict"
         );
-        for ratio in BENCH_RATIOS {
-            let (Ok(value), Some((was, tol))) = (
-                compute_ratio(ratio, &confirmation),
-                record.ratio(ratio.name),
-            ) else {
-                continue;
-            };
-            let inside = ((value - was) / was * 100.0).abs() <= tol;
-            if !inside {
-                moved_again.push(ratio.name.to_string());
+        let observations = match assess_run(&record, &confirmation) {
+            Ok(rows) => rows,
+            Err(why) => {
+                return fail_with(
+                    "BENCH INCONCLUSIVE — cannot compare the confirmation run",
+                    &why,
+                    1,
+                );
             }
-            eprintln!(
-                "  {:<17} {:>9.4} {:>9.4} {:>8.0}% {:>7}",
-                ratio.name,
-                value,
-                was,
-                tol,
-                if inside { "ok" } else { "MOVED" }
-            );
+        };
+        for row in observations {
+            row.print();
+            if row.moved() {
+                moved_again.push(row.ratio.name.to_string());
+            }
         }
 
         let confirmed = moved_in_both(&moved, &moved_again);
@@ -1308,6 +1288,50 @@ mod tests {
         }
         let duplicate = stream("workload: a samples=1,1 samples=1,1,1\n");
         assert!(parse_bench_stream(&duplicate, 3).is_err());
+    }
+
+    #[test]
+    fn both_runs_require_all_recorded_workloads_and_ratios() {
+        let mut record = perf();
+        let mut samples: Vec<_> = record.absolutes.iter().map(|(n, v)| one(n, *v)).collect();
+        samples.reverse(); // Order is not part of the contract.
+        let rows = assess_run(&record, &samples).unwrap();
+        assert_eq!(rows.len(), BENCH_RATIOS.len());
+        assert!(rows.iter().all(|r| !r.moved()));
+        let missing = samples.pop().unwrap();
+        let rejects = |r: &PerfRecord, s: &[Measured], what: &str| {
+            assert!(
+                assess_run(r, s).is_err_and(|why| why.contains(what)),
+                "expected a diagnostic naming {what}"
+            )
+        };
+        rejects(&record, &samples, &missing.name);
+        samples.push(missing);
+        samples.push(one("unexpected", 1.0));
+        rejects(&record, &samples, "unexpected");
+        samples.pop();
+        record.ratios.push(("unknown".to_string(), 1.0, 5.0));
+        rejects(&record, &samples, "unknown");
+        record.ratios.pop();
+        let (name, _, _) = record.ratios.pop().unwrap();
+        rejects(&record, &samples, &name);
+    }
+
+    #[test]
+    fn nonfinite_ratio_comparisons_cannot_confirm_recovery() {
+        let mut record = perf();
+        let mut samples: Vec<_> = record.absolutes.iter().map(|(n, v)| one(n, *v)).collect();
+        record.ratios[0].2 = f64::INFINITY;
+        assert!(assess_run(&record, &samples).is_err());
+        record = perf();
+        for sample in &mut samples {
+            sample.samples = vec![if sample.name == "hot_loop" {
+                f64::MIN_POSITIVE
+            } else {
+                f64::MAX
+            }];
+        }
+        assert!(assess_run(&record, &samples).is_err());
     }
 
     #[test]
