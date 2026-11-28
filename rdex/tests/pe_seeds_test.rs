@@ -758,6 +758,33 @@ fn scope_fixture() -> (Vec<u8>, u32) {
 }
 
 #[test]
+fn named_noexcept_scope_metadata_does_not_alias_dispatch_identity() {
+    let (file, _) = scope_fixture();
+    let image = PeImage::load(&file).expect("fixture loads");
+    let base = image.base();
+    let memory = image.as_memory();
+    let info = read_unwind_info(&memory, base, INFO_C_SPECIFIC).expect("unwind info");
+    let read = |label: &str| {
+        scope_table_of(&memory, base, &info, &|_| Some(label.to_owned())).expect("scope metadata")
+    };
+    let reference = read("__C_specific_handler").expect("ordinary scope table");
+    assert_eq!(reference.entries.len(), 3);
+    for label in [
+        "__C_specific_handler_noexcept",
+        "crt!__imp___C_specific_handler_noexcept",
+    ] {
+        assert_eq!(read(label).as_ref(), Some(&reference));
+        assert_eq!(
+            HandlerKind::from_name(label),
+            HandlerKind::Other("__C_specific_handler_noexcept".to_owned()),
+            "a shared table layout is not shared dispatch behavior"
+        );
+    }
+    assert_eq!(read("__C_specific_handler_noexcept_extra"), None);
+    assert_eq!(read("vendor_noexcept"), None);
+}
+
+#[test]
 fn the_import_thunk_names_the_handler_and_the_scope_table_is_read_behind_it() {
     let (file, _) = scope_fixture();
     let image = PeImage::load(&file).expect("loads");

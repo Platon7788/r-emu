@@ -1466,7 +1466,7 @@ pub(crate) fn resolve_indirect(
 /// | [`GsHandlerCheckSeh`](Self::GsHandlerCheckSeh) | `SCOPE_TABLE_AMD64`, **then** `GS_HANDLER_DATA` |
 /// | [`GsHandlerCheckEh`](Self::GsHandlerCheckEh) / [`GsHandlerCheckEh4`](Self::GsHandlerCheckEh4) | the `FuncInfo` RVA, then `GS_HANDLER_DATA` (task 3 reads the `FuncInfo`) |
 /// | [`CxxFrameHandler3`](Self::CxxFrameHandler3) / [`CxxFrameHandler4`](Self::CxxFrameHandler4) | the `FuncInfo` RVA (task 3) |
-/// | [`Other`](Self::Other) | not this crate's to read |
+/// | [`Other`](Self::Other) | unknown, except for the named `__C_specific_handler_noexcept` scope-table layout |
 ///
 /// **The GS data is a suffix, not a prefix.** The wave-6 brief said
 /// `scope_table_of` skips an 8-byte GS prefix before the scope table;
@@ -1544,11 +1544,13 @@ impl HandlerKind {
     }
 
     /// Whether this kind's handler data begins with a `SCOPE_TABLE_AMD64`.
+    /// The named CRT noexcept wrapper shares the C scope-table layout, not
+    /// its dispatch semantics. Keep its distinct name in [`Self::Other`].
     pub fn has_scope_table(&self) -> bool {
         matches!(
             self,
             HandlerKind::CSpecificHandler | HandlerKind::GsHandlerCheckSeh
-        )
+        ) || matches!(self, HandlerKind::Other(name) if name == "__C_specific_handler_noexcept")
     }
 
     /// Whether this kind's handler data carries a `GS_HANDLER_DATA`.
@@ -1796,7 +1798,7 @@ pub fn read_gs_handler_data(memory: &dyn MemoryTrait, address: u64) -> Result<Gs
 
 /// The scope table of the function `info` describes: `Some` exactly when
 /// the handler resolves, through the caller's `handler_names`, to a kind
-/// whose data begins with a `SCOPE_TABLE_AMD64` — `__C_specific_handler` or
+/// whose data begins with a `SCOPE_TABLE_AMD64` — `__C_specific_handler`, its named noexcept wrapper, or
 /// `__GSHandlerCheck_SEH` — read at `info.language_data_rva` above `base`.
 /// `None` for an info without a handler, a handler the resolver cannot
 /// name, and every other kind (a C++ `FuncInfo` is task 3's; a plain
