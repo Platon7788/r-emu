@@ -2064,6 +2064,19 @@ const HANDLER_SHAPES: &[HandlerShape] = &[
         ],
         wrapped_rel32_at: None,
     },
+    // PDB-labelled x64 /MT __CxxFrameHandler4 in the newer static CRT.
+    // Match the complete setup before its first call (no relocated operands).
+    HandlerShape {
+        kind: ShapeKind::CxxFrameHandler4,
+        toolset: "14.52.37025/14.53.36930",
+        bytes: &[
+            "48 8B C4 53 55 56 57 48 83 EC 68 49 8B 59 08 49",
+            "8B F9 49 8B F0 C6 40 B8 00 48 8B E9 48 C7 40 BC",
+            "00 00 00 00 48 C7 40 C4 00 00 00 00 C7 40 CC 00",
+            "00 00 00 48 89 50 08",
+        ],
+        wrapped_rel32_at: None,
+    },
     HandlerShape {
         kind: ShapeKind::CxxFrameHandler4,
         toolset: "14.51/14.52",

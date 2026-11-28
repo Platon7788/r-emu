@@ -1590,6 +1590,44 @@ mod host {
         );
     }
 
+    /// A separate optimized translation unit, with the PDB used only for the
+    /// expected identity. Equality for *every* handler reference checks both
+    /// directions: a real FH4 cannot disappear and another kind cannot become FH4.
+    #[test]
+    fn optimized_static_fixture_identifies_only_the_pdb_named_frame_handler4() {
+        let Some(built) = build_or_skip("cxx_eh.cpp", MT.optimized()) else {
+            return;
+        };
+        let names = Names::read(built.pdb.as_deref().expect("PDB"));
+        if !names.available {
+            cxx_fixture::skip_decision(
+                REQUIRE_CXX_EH_ORACLE,
+                crate::strict(),
+                "the optimized static fixture needs pdb-symbols for its reference identity",
+            );
+            return;
+        }
+        let expected = names
+            .rva_of("__CxxFrameHandler4")
+            .expect("fixture must link FH4");
+        let image = PeImage::load(&built.bytes()).unwrap();
+        let targets = rdex::read_pe_seh_targets(&image).unwrap();
+        let mut positives = 0;
+        for function in &targets.functions {
+            let is_fh4 = function.handler_rva == expected;
+            assert_eq!(
+                function.handler_kind == Some(HandlerKind::CxxFrameHandler4),
+                is_fh4,
+                "handler identity differs from the optimized fixture's PDB"
+            );
+            positives += usize::from(is_fh4);
+        }
+        assert!(
+            positives > 0 && positives < targets.functions.len(),
+            "fixture must exercise FH4 and other handlers"
+        );
+    }
+
     /// The `/MT` build: every CRT handler is statically linked and nameless
     /// without the PDB. The PDB is the ground truth; the shape
     /// identification is held to it with the PDB withheld.
