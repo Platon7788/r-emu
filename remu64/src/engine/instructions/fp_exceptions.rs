@@ -401,15 +401,6 @@ fn rounded_msb<T: SseFloat>(ex: Exact) -> i32 {
     ex.exp + drop as i32 + bits(q) as i32 - 1
 }
 
-/// [`rounded_msb`] under an arbitrary rounding mode.
-fn rounded_msb_under<T: SseFloat>(ex: Exact, away: Option<bool>) -> i32 {
-    let (q, drop) = match away {
-        None => round_rne(ex.mant, T::PREC, ex.sticky),
-        Some(away) => round_directed(ex.mant, T::PREC, ex.sticky, away),
-    };
-    ex.exp + drop as i32 + bits(q) as i32 - 1
-}
-
 /// The largest product of two binary64 significands is only 106 bits.
 fn exact_product(a: Fin, b: Fin) -> Exact {
     Exact {
@@ -517,36 +508,6 @@ fn result_flags<T: SseFloat>(ex: Exact) -> u32 {
     }
 }
 
-/// [`result_flags`] under an arbitrary rounding mode, for a result whose sign
-/// is `neg`.
-///
-/// **`PE` is mode-independent and `OE`/`UE` are not.** A value either is one the
-/// format can hold or it is not, whichever way a mode would have rounded it —
-/// so [`representable`] is asked unchanged. But overflow and underflow are both
-/// statements about where the *rounded* value's leading bit lands, and the
-/// mode decides that: a magnitude a hair above the largest finite rounds back
-/// down to it under round-to-nearest and does not overflow, and rounds up to an
-/// infinity under round-away and does.
-///
-/// FMA and format conversion use this for flags. Directed arithmetic
-/// computes flags while packing its value in [`pack_directed`].
-fn result_flags_under<T: SseFloat>(ex: Exact, neg: bool, mode: RoundingMode) -> u32 {
-    if ex.mant == 0 && !ex.sticky {
-        return 0;
-    }
-    if !ex.sticky && representable::<T>(ex.mant, ex.exp) {
-        return 0;
-    }
-    let msb = rounded_msb_under::<T>(ex, away_from_zero(mode, neg));
-    if msb > T::EMAX {
-        PE | OE
-    } else if msb < T::EMIN {
-        PE | UE
-    } else {
-        PE
-    }
-}
-
 /// Everything `ADDPS`/`SUBPS`/`MULPS`/`DIVPS` and their seven siblings raise for
 /// one lane.
 pub(crate) fn binary_flags<T: SseFloat>(op: FpOp, src1: T, src2: T) -> u32 {
@@ -623,17 +584,9 @@ fn classified_binary_flags<T: SseFloat>(op: FpOp, a: Operand, b: Operand) -> u32
 // The conversions.
 // ---------------------------------------------------------------------------
 //
-// Three directions with three different rules, and the warning in task 103's
-// brief — "do not assume one helper covers all three; if one does, prove it" —
-// is answered here rather than assumed either way. **Two of the three share
-// [`result_flags`] and the third cannot**, and the measurement that settles it
-// is in `tests/mxcsr_sticky_probe.rs`:
-//
-// * float to float and integer to float both ask "is this exact value one the
-//   destination format can hold, and if not, where does it round to" — which is
-//   [`result_flags`]'s whole question, unchanged. `CVTSD2SS` of the largest
-//   subnormal double reports `DE|UE|PE` and of `2^-140` reports nothing at all,
-//   which is the same tiny-but-exact rule `MULSD MIN_POSITIVE, 0.5` obeys.
+// Float-format narrowing and integer-to-float both ask whether the target can
+// represent the exact magnitude; widening is exact even for subnormal inputs.
+// The exception rules for conversions to integer differ:
 // * float to *integer* cannot, and differs in two ways that are not
 //   presentational. It raises **no `DE`** — `CVTSD2SI` of the largest subnormal
 //   double reports `PE` alone, and `CVTPS2DQ` of a subnormal single likewise —
@@ -642,67 +595,63 @@ fn classified_binary_flags<T: SseFloat>(op: FpOp, a: Operand, b: Operand) -> u32
 //   rule in this file treats `OE` and `UE` as implying `PE`; this one treats
 //   `IE` as replacing it.
 
-/// Everything `CVTSS2SD`/`CVTSD2SS`/`CVTPS2PD`/`CVTPD2PS` and their VEX forms
-/// raise for one lane: a value changing format from `S` to `D`.
-///
-/// The widening direction is the same code and is always quiet for a finite
-/// operand, because every `S` value is exactly a `D` value — [`representable`]
-/// says so for all three of its conditions at once, and a test below pins it.
-/// It is *not* always quiet overall: a subnormal single is a denormal operand
-/// if DAZ is clear, and `CVTSS2SD` of one then reports `DE`.
-fn convert_float_flags<S: SseFloat, D: SseFloat>(mode: RoundingMode, src: S) -> u32 {
+/// Convert guest IEEE lanes without executing a host floating-point cast.
+fn convert_float_lane<S: SseFloat, D: SseFloat>(flags: &FpFlags, mode: RoundingMode, src: S) -> D {
     let a = classify(src);
-    if a.class == Class::SignallingNan {
-        return IE;
-    }
-    if a.is_nan() {
-        // Propagated, quieted, and nothing raised — the same rule the binary
-        // operations follow.
-        return 0;
-    }
-    let mut flags = 0;
-    if a.subnormal {
-        flags |= DE;
-    }
+    let sign = (a.fin.neg as u128) << (D::LANE_BITS - 1);
     if !a.is_finite() {
-        // An infinity converts to an infinity. `subnormal` is false here, so
-        // this returns nothing; it is written as `flags` rather than `0`
-        // because the reason is that there is nothing to add, not that the
-        // denormal test above did not happen.
-        return flags;
+        let infinity = (1u128 << (D::LANE_BITS - 1)) - (1 << D::MANT_BITS);
+        if !a.is_nan() {
+            return D::from_lane(sign | infinity);
+        }
+        if a.class == Class::SignallingNan {
+            flags.raise(IE);
+        }
+        // Align the high payload bits and force the destination quiet bit.
+        // A signalling NaN is still a NaN if all its payload bits were discarded.
+        let fraction = src.to_lane() & ((1 << S::MANT_BITS) - 1);
+        let payload = (fraction << D::MANT_BITS) >> S::MANT_BITS;
+        return D::from_lane(sign | infinity | payload | (1 << (D::MANT_BITS - 1)));
     }
-    flags
-        | result_flags_under::<D>(
-            Exact {
-                mant: a.fin.mant,
-                exp: a.fin.exp,
-                sticky: false,
-            },
-            a.fin.neg,
-            mode,
-        )
+    if a.is_zero() {
+        return D::from_lane(sign);
+    }
+    if a.subnormal {
+        flags.raise(DE);
+    }
+    if D::PREC > S::PREC {
+        // Even the smallest binary32 subnormal is normal in binary64.
+        // Rebase the exponent and left-align the significand; no rounding.
+        let width = if a.subnormal {
+            bits(a.fin.mant)
+        } else {
+            S::PREC
+        };
+        let biased = a.fin.exp + width as i32 - 1 + D::EXP_BIAS;
+        let fraction = (a.fin.mant ^ (1 << (width - 1))) << (D::PREC - width);
+        return D::from_lane(sign | ((biased as u128) << D::MANT_BITS) | fraction);
+    }
+    let exact = Exact {
+        mant: a.fin.mant,
+        exp: a.fin.exp,
+        sticky: false,
+    };
+    pack_exact::<D>(flags, exact, a.fin.neg, mode)
 }
 
-/// All finite f32 values widen exactly: no RC read is necessary. Signalling
-/// NaNs and denormal operands can still raise flags.
+/// All finite f32 values widen exactly; only denormal operands or signalling
+/// NaNs can raise flags. Guest DAZ acts on the original format.
 pub(crate) fn widen_with_flags(src: f32, mxcsr: u32) -> (f64, u32) {
-    // A subnormal f32 becomes normal when widened: apply guest DAZ first.
-    let src = src.with_daz(mxcsr);
-    (
-        f64::from(src),
-        convert_float_flags::<f32, f64>(RoundingMode::Nearest, src),
-    )
+    let flags = FpFlags::new();
+    let value = convert_float_lane(&flags, RoundingMode::Nearest, src.with_daz(mxcsr));
+    (value, flags.take())
 }
 
-/// Keep scalar and packed lanes on the same policy: decode RC once and use
-/// it for both the delivered bits and their OE/UE/PE classification.
+/// Scalar and packed narrowing share guest rounding and lane-local FTZ.
 pub(crate) fn narrow_with_flags(src: f64, mxcsr: u32) -> (f32, u32) {
-    let src = src.with_daz(mxcsr);
-    let mode = RoundingMode::from_mxcsr(mxcsr);
     let flags = FpFlags::new();
     let value = with_masked_ftz(&flags, mxcsr, |lane| {
-        lane.raise(convert_float_flags::<f64, f32>(mode, src));
-        mode.narrow_f64_to_f32(src)
+        convert_float_lane(lane, RoundingMode::from_mxcsr(mxcsr), src.with_daz(mxcsr))
     });
     (value, flags.take())
 }
@@ -1734,15 +1683,8 @@ mod tests {
         assert!(exact_sqrt::<f64>(classify(2.0f64).fin).sticky);
     }
 
-    /// **The claim task 103's brief asked to be proved rather than assumed:**
-    /// one helper serves float-to-float in *both* directions, and it is the
-    /// same [`result_flags`] the arithmetic uses.
-    ///
-    /// Widening is always exact for a finite operand — not by a special case in
-    /// [`convert_float_flags`], but because every single-precision value passes
-    /// all three of [`representable`]'s tests at double precision. That is
-    /// checked here at the significand's widest, at the top of the range and at
-    /// the very bottom of it, so the property is measured rather than restated.
+    /// Check the extremes of the source significand and exponent as well
+    /// as the denormal-operand exception on exact widening.
     #[test]
     fn widening_is_exact_for_every_finite_single_and_narrowing_is_not() {
         for value in [
@@ -1754,51 +1696,33 @@ mod tests {
             -0.0,
         ] {
             assert_eq!(
-                convert_float_flags::<f32, f64>(RoundingMode::Nearest, value) & (PE | OE | UE),
+                widen_with_flags(value, 0x1f80).1 & (PE | OE | UE),
                 0,
                 "{value:e} is exactly a double, so widening it rounds nothing"
             );
         }
         assert_eq!(
-            convert_float_flags::<f32, f64>(RoundingMode::Nearest, f32::from_bits(1)),
+            widen_with_flags(f32::from_bits(1), 0x1f80).1,
             DE,
             "a subnormal single is a denormal operand however wide the destination is"
         );
         // And the same function narrowing, where all four of the numeric flags
         // are reachable.
+        assert_eq!(narrow_with_flags(1.0, 0x1f80).1, 0);
+        assert_eq!(narrow_with_flags(1.0 / 3.0, 0x1f80).1, PE);
+        assert_eq!(narrow_with_flags(f64::MAX, 0x1f80).1, PE | OE);
         assert_eq!(
-            convert_float_flags::<f64, f32>(RoundingMode::Nearest, 1.0),
-            0
-        );
-        assert_eq!(
-            convert_float_flags::<f64, f32>(RoundingMode::Nearest, 1.0 / 3.0),
-            PE
-        );
-        assert_eq!(
-            convert_float_flags::<f64, f32>(RoundingMode::Nearest, f64::MAX),
-            PE | OE
-        );
-        assert_eq!(
-            convert_float_flags::<f64, f32>(
-                RoundingMode::Nearest,
-                f64::from_bits(0x3370_0000_0000_0000)
-            ),
+            narrow_with_flags(f64::from_bits(0x3370_0000_0000_0000), 0x1f80).1,
             PE | UE,
             "2^-200 is far below the smallest single and flushes to zero"
         );
         assert_eq!(
-            convert_float_flags::<f64, f32>(
-                RoundingMode::Nearest,
-                f64::from_bits(0x3730_0000_0000_0000)
-            ),
+            narrow_with_flags(f64::from_bits(0x3730_0000_0000_0000), 0x1f80).1,
             0,
             "2^-140 is tiny at single precision and exactly a subnormal one, so it is not an underflow - the same rule MULSD MIN_POSITIVE, 0.5 obeys"
         );
         assert_eq!(
-            convert_float_flags::<f64, f32>(
-                RoundingMode::Nearest,
-                f64::from_bits(0x000F_FFFF_FFFF_FFFF)
-            ),
+            narrow_with_flags(f64::from_bits(0x000F_FFFF_FFFF_FFFF), 0x1f80).1,
             DE | UE | PE,
             "the largest subnormal double is a denormal operand *and* underflows to zero"
         );
@@ -1815,7 +1739,7 @@ mod tests {
             IE
         );
         assert_eq!(
-            convert_float_flags::<f64, f32>(RoundingMode::Nearest, f64::NAN),
+            narrow_with_flags(f64::NAN, 0x1f80).1,
             0,
             "a conversion propagates a quiet NaN and raises nothing"
         );

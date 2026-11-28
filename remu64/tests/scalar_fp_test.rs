@@ -642,3 +642,58 @@ fn scalar_square_root_is_independent_of_embedding_mxcsr() {
         }
     }
 }
+
+/// Both conversion directions must honor the guest MXCSR without setting
+/// status flags on the embedding thread.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn float_format_conversions_use_only_guest_controls() {
+    const W: u64 = 0x1000;
+    const N: u64 = W + 4;
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(W, 0x1000, Permission::ALL).unwrap();
+    e.memory
+        .write(W, &[0xf3, 0x0f, 0x5a, 0xc1, 0xf2, 0x0f, 0x5a, 0xc1])
+        .unwrap();
+    let supported = mxcsr_mask::host_mxcsr_mask();
+    // (instruction, input bits, guest controls, result bits, raised status)
+    let rows: [(u64, u64, u32, u64, u32); 9] = [
+        (W, 1, 0, 0x36a0000000000000, 2), // exact even with host DAZ
+        (W, 0x80000001, 0x40, 0x8000000000000000, 0), // DAZ retains the sign
+        (W, 0xff800001, 0, 0xfff8000020000000, 1), // preserve NaN sign and payload
+        (N, 0x3ff0000010000000, 0, 0x3f800000, 0x20), // half-ulp tie -> even
+        (N, 0x3ff0000010000000, 0x4000, 0x3f800001, 0x20),
+        (N, 0x36a0000000000000, 0, 1, 0), // exact subnormal result
+        (N, 0x36a0000000000000, 0x8000, 0, 0x30), // FTZ flushes this lane
+        (N, 0xfff0000000000001, 0, 0xffc00000, 1), // discarded low NaN payload
+        (N, 0x8000000000000000, 0, 0x80000000, 0),
+    ];
+    let old = 0x2222_3333_4444_5555_abcd_abcd_eeee_ffffu128;
+    for host in [0x40, 0x4000, 0x8040, 0x2000, 0x6000, 0] {
+        if host & !supported != 0 {
+            continue;
+        }
+        for (ip, src, ctrl, result, status) in rows {
+            let guest = 0x1f84 | ctrl; // unrelated sticky ZE is preserved
+            e.cpu.mxcsr = guest;
+            e.xmm_write(Register::XMM0, old);
+            e.xmm_write(Register::XMM1, u128::from(src));
+            let (ran, after) = with_host_controls(host, || e.emu_start(ip, ip + 4, 0, 1));
+            ran.unwrap();
+            let preserve = if ip == W {
+                !u128::from(u64::MAX)
+            } else {
+                !u128::from(u32::MAX)
+            };
+            assert_eq!(
+                (e.xmm_read(Register::XMM0), e.cpu.mxcsr, after),
+                (
+                    (old & preserve) | u128::from(result),
+                    guest | status,
+                    0x1f80 | host
+                ),
+                "ip={ip:x} src={src:x} host={host:x} guest={guest:x}"
+            );
+        }
+    }
+}

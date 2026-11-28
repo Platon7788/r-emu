@@ -344,9 +344,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// `CVTPD2PS`: double-precision lanes narrowed to single, under MXCSR.RC —
-    /// which `x as f32` (round-to-nearest only) cannot give. See
-    /// [`RoundingMode::narrow_f64_to_f32`].
+    /// `CVTPD2PS`: narrow packed double lanes under guest RC and FTZ.
     fn cvtpd2ps(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
         let mxcsr = self.engine.cpu.mxcsr;
         let flags = FpFlags::new();
