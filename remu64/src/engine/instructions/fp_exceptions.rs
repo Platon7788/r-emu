@@ -1058,92 +1058,85 @@ fn exact_sum(product: Fin, addend: Fin) -> (Exact, bool) {
     )
 }
 
-/// Everything one lane of the FMA family raises.
-///
-/// `m1` and `m2` are the multiplicands and `addend` the third operand, in the
-/// arithmetic roles `fma::Order::roles` sorts the encoded operands into.
-/// `negate_product` and `negate_addend` are the form's own negations — the
-/// `VFNMADD`/`VFMSUB`/`VFNMSUB` rows, and `VFMADDSUB`'s per-lane parity — and
-/// they matter here for exactly one reason: they decide whether an infinite
-/// product and an infinite addend are opposite, and whether the finite sum
-/// cancels.
-pub(crate) fn fma_flags<T: SseFloat>(
+/// Compute one fused lane in arithmetic role order (after DAZ, before FTZ).
+/// NaN payload priority is independent of which source raised invalid.
+pub(super) fn flagged_fma<T: SseFloat>(
+    flags: &FpFlags,
     m1: T,
     m2: T,
     addend: T,
     negate_product: bool,
     negate_addend: bool,
     mode: RoundingMode,
-) -> u32 {
+) -> T {
     let a = classify(m1);
     let b = classify(m2);
     let c = classify(addend);
-
-    if a.class == Class::SignallingNan
-        || b.class == Class::SignallingNan
-        || c.class == Class::SignallingNan
-    {
-        return IE;
-    }
     if a.is_nan() || b.is_nan() || c.is_nan() {
-        // Measured: `inf*0 + qnan` reports nothing at all. A NaN operand beats
-        // both the invalid operation the product would have been and the
-        // denormal report of any operand beside it.
-        return 0;
+        if [a.class, b.class, c.class].contains(&Class::SignallingNan) {
+            flags.raise(IE);
+        }
+        return (if a.is_nan() {
+            m1
+        } else if b.is_nan() {
+            m2
+        } else {
+            addend
+        })
+        .quieted();
     }
 
-    let product_neg = (a.fin.neg != b.fin.neg) != negate_product;
-    let addend_neg = c.fin.neg != negate_addend;
-    let product_infinite = (!a.is_finite() && !b.is_zero()) || (!b.is_finite() && !a.is_zero());
-    let product_invalid = (!a.is_finite() && b.is_zero()) || (a.is_zero() && !b.is_finite());
-    if product_invalid || (product_infinite && !c.is_finite() && product_neg != addend_neg) {
-        return IE;
+    let pn = a.fin.neg ^ b.fin.neg ^ negate_product;
+    let cn = c.fin.neg ^ negate_addend;
+    let pinf = !a.is_finite() || !b.is_finite();
+    if (pinf && (a.is_zero() || b.is_zero())) || (pinf && !c.is_finite() && pn != cn) {
+        flags.raise(IE);
+        return T::INDEFINITE;
     }
-
-    let mut flags = 0;
     if a.subnormal || b.subnormal || c.subnormal {
-        flags |= DE;
+        flags.raise(DE);
     }
-    if product_infinite || !c.is_finite() {
-        // An infinity in and an infinity out, exactly. Measured:
-        // `sub*1 + inf` still reports the subnormal operand.
-        return flags;
+    let sign = 1_u128 << (T::LANE_BITS - 1);
+    let signed = |mag: u128, neg: bool| T::from_lane(mag | if neg { sign } else { 0 });
+    if pinf || !c.is_finite() {
+        return signed(sign - (1 << T::MANT_BITS), if pinf { pn } else { cn });
     }
 
-    let product = Fin {
+    let p = Fin {
         mant: a.fin.mant * b.fin.mant,
         exp: a.fin.exp + b.fin.exp,
-        neg: product_neg,
+        neg: pn,
     };
-    let c_term = Fin {
-        mant: c.fin.mant,
-        exp: c.fin.exp,
-        neg: addend_neg,
-    };
-    // A zero on either side leaves the other as the whole answer, and both of
-    // them are already representable — the addend by being an operand, the
-    // product only after rounding, which is why it still goes through
-    // `result_flags`.
-    let (exact, neg) = match (product.mant, c_term.mant) {
-        (0, _) => (
+    let c = Fin { neg: cn, ..c.fin };
+    if p.mant == 0 && c.mant == 0 {
+        return signed(
+            0,
+            if pn == cn {
+                pn
+            } else {
+                mode == RoundingMode::Down
+            },
+        );
+    }
+    if p.mant == 0 {
+        return T::from_lane(addend.to_lane() ^ if negate_addend { sign } else { 0 });
+    }
+    let (ex, neg) = if c.mant == 0 {
+        (
             Exact {
-                mant: c_term.mant,
-                exp: c_term.exp,
+                mant: p.mant,
+                exp: p.exp,
                 sticky: false,
             },
-            c_term.neg,
-        ),
-        (_, 0) => (
-            Exact {
-                mant: product.mant,
-                exp: product.exp,
-                sticky: false,
-            },
-            product.neg,
-        ),
-        _ => exact_sum(product, c_term),
+            pn,
+        )
+    } else {
+        exact_sum(p, c)
     };
-    flags | result_flags_under::<T>(exact, neg, mode)
+    if ex.mant == 0 {
+        return signed(0, mode == RoundingMode::Down);
+    }
+    pack_exact::<T>(flags, ex, neg, mode)
 }
 
 // ---------------------------------------------------------------------------
@@ -1480,6 +1473,72 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fma_flags<T: SseFloat>(
+        m1: T,
+        m2: T,
+        addend: T,
+        np: bool,
+        nc: bool,
+        mode: RoundingMode,
+    ) -> u32 {
+        let f = FpFlags::new();
+        flagged_fma(&f, m1, m2, addend, np, nc, mode);
+        f.take()
+    }
+
+    #[test]
+    fn fused_far_tail_survives_the_alignment_window() {
+        let f = FpFlags::new();
+        // One minus the smallest subnormal lies just below one; a nearest
+        // host seed cannot tell which direction the exact value lies.
+        let v = flagged_fma(
+            &f,
+            1.0_f64,
+            1.0,
+            f64::from_bits(1),
+            false,
+            true,
+            RoundingMode::Down,
+        );
+        assert_eq!(v.to_bits(), 1.0_f64.to_bits() - 1);
+        assert_eq!(f.take(), DE | PE);
+    }
+
+    #[test]
+    fn fused_product_keeps_all_106_bits_through_cancellation() {
+        // (1+2^-52)(1-2^-52) - 1 = -2^-104 exactly.
+        let f = FpFlags::new();
+        let a = f64::from_bits(1.0_f64.to_bits() + 1);
+        let b = f64::from_bits(1.0_f64.to_bits() - 2);
+        let v = flagged_fma(&f, a, b, 1.0, false, true, RoundingMode::Nearest);
+        assert_eq!(v.to_bits(), (1_u64 << 63) | (919_u64 << 52));
+        assert_eq!(f.take(), 0);
+    }
+
+    #[test]
+    fn fused_equal_and_opposite_signed_zeros_obey_guest_control() {
+        for mode in [
+            RoundingMode::Nearest,
+            RoundingMode::Down,
+            RoundingMode::Up,
+            RoundingMode::Zero,
+        ] {
+            for pn in [false, true] {
+                for cn in [false, true] {
+                    let f = FpFlags::new();
+                    let v = flagged_fma(&f, 0.0_f32, 1.0, 0.0, pn, cn, mode);
+                    let neg = if pn == cn {
+                        pn
+                    } else {
+                        mode == RoundingMode::Down
+                    };
+                    assert_eq!(v.to_bits(), u32::from(neg) << 31);
+                    assert_eq!(f.take(), 0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn nearest_tiny_product_and_quotient_round_once_on_the_final_grid() {
