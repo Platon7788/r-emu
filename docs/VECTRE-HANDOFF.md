@@ -2489,9 +2489,11 @@ A missing, repeated or changed field fails the audit. These are not Unicorn
 observations.
 It outputs one JSON report. Audit success (exit 0) does **not** admit a timing
 row. Use `--require-timing-row ID` for that decision: exit 2 means the row
-is not admitted; exit 1 means no valid audit. Today all twelve rows are
-excluded: four have functional-only debug CRT evidence and eight have no SIMD
-peer observations. No Unicorn executable is bundled or run.
+is not admitted; exit 1 means no valid audit. This archived-profile report
+excludes all twelve rows: four are functional-only debug CRT observations, and
+that archive contains no SIMD observations. For the separately measured release
+wheel see [the SSE2 comparison](#scalar-sse2-api-state-versus-guest-visible-mxcsr-windows-x64).
+The offline replay does not load Unicorn.
 
 **Before comparing benchmark times**, validate the actual workload generators:
 `cargo test -p remu64 --test bench_shape_contract` checks the jump, page and
@@ -3851,3 +3853,38 @@ fallible reader with a borrowed slice.
 This contract is not a claim that all ISA, budget or Windows models are
 complete, that performance has been re-measured, or that an actual VectRE
 consumer smoke has passed. Those are separate readiness checkpoints.
+
+### Scalar SSE2: API state versus guest-visible MXCSR (Windows x64)
+
+On the eight fixed binary64 MULSD/DIVSD rows in
+`remu64/tests/peer_receipt/simd-state.tsv`, the external Remu64 client and a
+native SSE2 oracle agreed on the numerical result and exception flags in all
+eight. A second Remu64 run initialized MXCSR with a guest LDMXCSR and saved
+it using STMXCSR into a sentinel-filled destination: all eight stores matched.
+
+With the pinned Windows x64 Unicorn 2.1.4 wheel, **1/8** rows matched the full
+compared state (`exact_tiny`). On seven, MXCSR retained its input instead of
+acquiring the status bits seen on this CPU. This difference was visible both
+through the register API and in memory written by the guest STMXCSR. Two of
+those seven, `flush_exact` and `flush_tiny_before_round`, also differed in the
+low binary64 result. For example, the first produced negative zero on Remu64
+and the native CPU, but a negative subnormal on this Unicorn build. This
+matters to a client that resumes a computation and reads its exception flags
+or branches on a subsequent computation using that result.
+
+Replay offline (standard Python; no Unicorn import needed for comparison):
+
+```text
+python remu64/tests/peer_receipt/simd_peer.py --compare docs/evidence/unicorn-2.1.4-win64/sse2-register.json
+python remu64/tests/peer_receipt/simd_peer.py --compare docs/evidence/unicorn-2.1.4-win64/sse2-guest.json
+cargo +stable test --offline --locked --manifest-path examples/remu64-downstream/Cargo.toml --test peer_state fp_state_rows:: -- --show-output
+```
+
+Replay exit 1 means a **measured difference**, 0 means complete agreement,
+and 2 means invalid evidence. To remeasure from the pinned Windows x64 wheel
+use the same Python script with `--collect --access register` or
+`--collect --access guest`; its output is a new receipt. The guest profile
+takes the snapshot at the end of the arithmetic instruction, then checks
+the separately stored status. The historical four-row debug-CRT scalar report
+is independent. These cases do not establish speed, all-ISA accuracy or
+release acceptance; no row was timed.

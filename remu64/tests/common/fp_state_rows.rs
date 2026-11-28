@@ -65,6 +65,15 @@ fn pair(lo: u64, hi: u64) -> u128 {
 
 #[test]
 fn remu64_simd_state_frontier() {
+    verify_rows(false);
+}
+
+#[test]
+fn guest_memory_round_trips_simd_status() {
+    verify_rows(true);
+}
+
+fn verify_rows(guest_csr: bool) {
     for row in rows() {
         let mut e = Engine::new(EngineMode::Mode64);
         let code = [0xf2, 0x0f, row.opcode, 0xc1];
@@ -75,7 +84,24 @@ fn remu64_simd_state_frontier() {
         e.ymm_write(Register::YMM0, [pair(row.lhs, HIGH), u128::MAX]);
         e.ymm_write(Register::YMM1, [pair(row.rhs, !HIGH), 0x5678]);
         e.reg_write(Register::RFLAGS, 0xed7);
-        e.cpu.mxcsr = row.csr;
+        if guest_csr {
+            // Keep the arithmetic at CODE in both profiles. LDMXCSR from DATA
+            // and STMXCSR to DATA+4 are fixed RIP-relative instructions.
+            e.memory
+                .map(DATA, PAGE, Permission::READ | Permission::WRITE)
+                .unwrap();
+            e.memory.write_u32(DATA, row.csr).unwrap();
+            e.memory.write_u32(DATA + 4, 0xdeadbeef).unwrap();
+            for (at, modrm, address) in [(CODE + 16, 0x15, DATA), (CODE + 4, 0x1d, DATA + 4)] {
+                let mut op = vec![0x0f, 0xae, modrm];
+                op.extend_from_slice(&i32::try_from(address - at - 7).unwrap().to_le_bytes());
+                e.memory.write_code(at, &op).unwrap();
+            }
+            e.emu_start(CODE + 16, CODE + 23, 0, 1).unwrap();
+            assert_eq!(e.cpu.mxcsr, row.csr, "{}: load", row.id);
+        } else {
+            e.cpu.mxcsr = row.csr;
+        }
         let end = CODE + code.len() as u64;
         e.emu_start(CODE, end, 0, 1).unwrap();
         let dst = e.ymm_read(Register::YMM0);
@@ -95,6 +121,20 @@ fn remu64_simd_state_frontier() {
             "{}",
             row.id
         );
+        if guest_csr {
+            e.emu_start(end, end + 7, 0, 1).unwrap();
+            assert_eq!(
+                (
+                    e.cpu.rip,
+                    e.memory.read_u32(DATA).unwrap(),
+                    e.memory.read_u32(DATA + 4).unwrap()
+                ),
+                (end + 7, row.csr, row.csr | row.raised),
+                "{}: guest store",
+                row.id
+            );
+            continue;
+        }
         println!(
             "backend=remu64 id={} code=f20f{:02x}c1 lhs={:016x} rhs={:016x} mxcsr_in={:04x} xmm0={:032x} xmm1={:032x} mxcsr_out={:04x} rip={:x} peer=unmeasured",
             row.id, row.opcode, row.lhs, row.rhs, row.csr, dst[0], src[0], e.cpu.mxcsr, e.cpu.rip
