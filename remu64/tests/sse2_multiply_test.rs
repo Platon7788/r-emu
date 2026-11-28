@@ -289,3 +289,91 @@ fn test_pmullw_memory_operand() {
     assert_eq!(u16::from_le_bytes([result[12], result[13]]), 560); // 70 * 8 = 560
     assert_eq!(u16::from_le_bytes([result[14], result[15]]), 720); // 80 * 9 = 720
 }
+
+#[test]
+fn rounded_word_mix_resumes_with_the_architectural_upper_half() {
+    use Register::{RFLAGS, RIP, YMM0, YMM1, YMM2, YMM3};
+    use remu64::{RunStop, hooks::NoHooks};
+
+    // Put the same eight inputs in reverse order in the upper half. A
+    // duplicated low-half result must not pass for a 256-bit calculation.
+    fn halves(words: [i16; 8]) -> [u128; 2] {
+        let pack = |v: [i16; 8]| {
+            v.iter()
+                .enumerate()
+                .fold(0, |bits, (i, w)| bits | (u128::from(*w as u16) << (16 * i)))
+        };
+        let mut reversed = words;
+        reversed.reverse();
+        [pack(words), pack(reversed)]
+    }
+
+    let a = halves([i16::MIN, 32767, 16384, -16384, 1, -1, 24576, -24576]);
+    let b = halves([i16::MIN, 32767, 1, 1, 16383, 16385, 24576, 24576]);
+    let bias = halves([-1, 2, 32767, i16::MIN, 17, -1, 20000, -20000]);
+    // PMULHRSW returns the low word of the rounded result: MIN * MIN
+    // wraps, and +0.5 / -0.5 round to 1 / 0. PADDSW then saturates.
+    let product = halves([i16::MIN, 32766, 1, 0, 0, -1, 18432, -18432]);
+    let mixed = halves([i16::MIN, 32767, 32767, i16::MIN, 17, -2, 32767, i16::MIN]);
+    let sentinel = 0x112233445566778899aabbccddeeff00;
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        for (code, dst, mid_hi, end_hi) in [
+            // Legacy xmm0 *= xmm1, then xmm0 += xmm3: preserve YMM0 high.
+            (
+                [0x66, 0x0f, 0x38, 0x0b, 0xc1, 0x66, 0x0f, 0xed, 0xc3],
+                [a[0], sentinel],
+                sentinel,
+                sentinel,
+            ),
+            // VEX xmm0 = xmm2 * xmm1, then xmm0 += xmm3: zero YMM0 high.
+            (
+                [0xc4, 0xe2, 0x69, 0x0b, 0xc1, 0xc5, 0xf9, 0xed, 0xc3],
+                [0, sentinel],
+                0,
+                0,
+            ),
+            // VEX.256 operates on both halves independently.
+            (
+                [0xc4, 0xe2, 0x6d, 0x0b, 0xc1, 0xc5, 0xfd, 0xed, 0xc3],
+                [0, sentinel],
+                product[1],
+                mixed[1],
+            ),
+        ] {
+            let mut e = Engine::new(mode);
+            let base = 0x1000;
+            let end = base + code.len() as u64;
+            e.memory
+                .map(base, 4096, Permission::READ | Permission::EXEC)
+                .unwrap();
+            e.memory.write_code(base, &code).unwrap();
+            e.ymm_write(YMM0, dst);
+            e.ymm_write(YMM1, b);
+            e.ymm_write(YMM2, a);
+            e.ymm_write(YMM3, bias);
+            e.reg_write(RFLAGS, 0x8d7);
+            let flags = e.reg_read(RFLAGS);
+            e.cpu.mxcsr = 0x1fb5;
+
+            let stop = e
+                .emu_start_with_reason(base, end, 0, 1, &mut NoHooks)
+                .unwrap();
+            assert_eq!(stop, RunStop::InstructionLimit);
+            let ip = e.reg_read(RIP);
+            assert_eq!(ip, base + 5);
+            assert_eq!(e.ymm_read(YMM0), [product[0], mid_hi]);
+            assert_eq!((e.reg_read(RFLAGS), e.cpu.mxcsr), (flags, 0x1fb5));
+
+            let stop = e
+                .emu_start_with_reason(ip, end, 0, 2, &mut NoHooks)
+                .unwrap();
+            assert_eq!((stop, e.reg_read(RIP)), (RunStop::Until, end));
+            assert_eq!(e.ymm_read(YMM0), [mixed[0], end_hi]);
+            assert_eq!((e.reg_read(RFLAGS), e.cpu.mxcsr), (flags, 0x1fb5));
+            assert_eq!(
+                (e.ymm_read(YMM1), e.ymm_read(YMM2), e.ymm_read(YMM3)),
+                (b, a, bias)
+            );
+        }
+    }
+}
