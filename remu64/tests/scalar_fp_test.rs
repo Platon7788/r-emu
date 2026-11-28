@@ -414,3 +414,38 @@ fn test_movss_simple() {
         Err(e) => panic!("Execution failed: {:?}", e),
     }
 }
+
+/// Host rounding up changes the last bit of both operations if they escape
+/// the guest's nearest-even arithmetic. The upper lanes are not operands.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[allow(deprecated)]
+fn nearest_scalar_mul_div_ignore_the_host_rounding_mode() {
+    use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+    struct Restore(u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: restore the original MXCSR of this very thread.
+            unsafe { _mm_setcsr(self.0) };
+        }
+    }
+
+    let mut observed = Vec::new();
+    for (opcode, left) in [(0x59, 0x3f800001), (0x5e, 0x3f800000)] {
+        let mut e = Engine::new(EngineMode::Mode64);
+        e.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+        e.memory.write(0x1000, &[0xf3, 0x0f, opcode, 0xc1]).unwrap();
+        e.xmm_write(Register::XMM0, left);
+        e.xmm_write(Register::XMM1, 0x3f800001);
+        e.cpu.mxcsr = 0x1f80;
+        // SAFETY: SSE is baseline on x86-64. Only defined RC/mask bits
+        // are set; restore even on unwind, before inspecting the result.
+        let restore = Restore(unsafe { _mm_getcsr() });
+        unsafe { _mm_setcsr(0x5f80) };
+        let ran = e.emu_start(0x1000, 0x1004, 0, 1);
+        drop(restore);
+        ran.unwrap();
+        observed.push((e.xmm_read(Register::XMM0), e.cpu.mxcsr));
+    }
+    assert_eq!(observed, [(0x3f800002, 0x1fa0), (0x3f7ffffe, 0x1fa0)]);
+}

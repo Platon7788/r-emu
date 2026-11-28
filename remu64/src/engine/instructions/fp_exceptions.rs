@@ -63,9 +63,8 @@
 //!   is measured, in `tests/mxcsr_sticky_probe.rs`, because it is the rule an
 //!   implementation is most likely to get backwards.
 //!
-//! Finite SSE/AVX addition and subtraction pack the result and sticky flags
-//! using guest MXCSR in every rounding mode. Multiplication and division do
-//! so for directed rounding. Division retains the integer remainder until rounding;
+//! Finite SSE/AVX sums, products and quotients pack results and sticky flags
+//! using guest MXCSR in every rounding mode. Division retains the integer remainder until rounding;
 //! rounding a host quotient first would lose that information.
 //!
 //! Narrowing a double to a single can produce the same finite bits with
@@ -337,13 +336,23 @@ fn round_rne(m: u128, prec: u32, sticky: bool) -> (u128, u32) {
         return (m, 0);
     }
     let drop = b - prec;
-    let low = m & ((1u128 << drop) - 1);
+    (shift_nearest_even(m, drop, sticky), drop)
+}
+
+/// Round on the requested binary grid. A shift of 128 can still be a tie;
+/// a larger shift places even the largest magnitude below half a unit.
+fn shift_nearest_even(m: u128, drop: u32, sticky: bool) -> u128 {
+    debug_assert!(drop > 0);
+    if drop > u128::BITS {
+        return 0;
+    }
     let half = 1u128 << (drop - 1);
-    let mut q = m >> drop;
+    let low = m & (half | (half - 1));
+    let mut q = m.checked_shr(drop).unwrap_or(0);
     if low > half || (low == half && (sticky || q & 1 == 1)) {
         q += 1;
     }
-    (q, drop)
+    q
 }
 
 /// Round a non-zero magnitude `m` to `prec` significant bits **away from zero**
@@ -1191,52 +1200,29 @@ fn finite_sum<T: SseFloat>(
     if ex.mant == 0 {
         return Some(zero(mode == RoundingMode::Down));
     }
-    Some(if mode == RoundingMode::Nearest {
-        let rounded = round_rne(ex.mant, T::PREC, ex.sticky);
-        pack_rounded::<T>(flags, ex, negative, mode, rounded)
-    } else {
-        pack_directed::<T>(flags, ex, negative, mode)
-    })
+    Some(pack_exact::<T>(flags, ex, negative, mode))
 }
 
-/// Pack a nonzero finite magnitude in a directed mode, setting flags from
-/// the same exact value as the result. Tininess is tested at full precision
-/// with unbounded exponent before packing onto the coarser subnormal grid.
-fn pack_directed<T: SseFloat>(flags: &FpFlags, ex: Exact, negative: bool, mode: RoundingMode) -> T {
-    debug_assert_ne!(mode, RoundingMode::Nearest);
+/// Classify tininess at destination precision with an unbounded exponent.
+/// Pack a tiny result directly on the destination subnormal grid.
+fn pack_exact<T: SseFloat>(flags: &FpFlags, ex: Exact, negative: bool, mode: RoundingMode) -> T {
     // A sticky sum fills (at worst, all but one bit of) ALIGN_WINDOW:
     // cancellation large enough to make a short significand is exact.
     // A quotient also has guard bits by construction; a product has no tail.
     debug_assert!(!ex.sticky || bits(ex.mant) > T::PREC);
-    let away = matches!(
-        (mode, negative),
-        (RoundingMode::Up, false) | (RoundingMode::Down, true)
-    );
-    let rounded = round_directed(ex.mant, T::PREC, ex.sticky, away);
-    pack_rounded::<T>(flags, ex, negative, mode, rounded)
-}
-
-/// Encode the already precision-rounded magnitude. Only sums use nearest here:
-/// their inputs, and hence a subnormal sum, already lie on the subnormal grid.
-fn pack_rounded<T: SseFloat>(
-    flags: &FpFlags,
-    ex: Exact,
-    negative: bool,
-    mode: RoundingMode,
-    (q, drop): (u128, u32),
-) -> T {
+    let direction = away_from_zero(mode, negative);
+    let (q, drop) = match direction {
+        None => round_rne(ex.mant, T::PREC, ex.sticky),
+        Some(away) => round_directed(ex.mant, T::PREC, ex.sticky, away),
+    };
     let sign_bit = 1_u128 << (T::LANE_BITS - 1);
-    let away = matches!(
-        (mode, negative),
-        (RoundingMode::Up, false) | (RoundingMode::Down, true)
-    );
     let exp = ex.exp + drop as i32;
     let width = bits(q);
     let msb = exp + width as i32 - 1;
     let magnitude = if msb > T::EMAX {
         flags.raise(OE | PE);
         let inf = sign_bit - (1 << T::MANT_BITS);
-        if away || mode == RoundingMode::Nearest {
+        if direction != Some(false) {
             inf
         } else {
             inf - 1
@@ -1245,18 +1231,22 @@ fn pack_rounded<T: SseFloat>(
         if ex.sticky || !representable::<T>(ex.mant, ex.exp) {
             flags.raise(if msb < T::EMIN { UE | PE } else { PE });
         }
-        if msb < T::EMIN && exp < T::MIN_SUB_EXP {
-            // Two roundings in the same directed mode onto nested grids
-            // equal one rounding onto the coarser grid. Even minsub^2 fits:
-            // if the shift exceeds the integer width, every bit is discarded.
-            let shift = (T::MIN_SUB_EXP - exp) as u32;
-            // In nearest mode there must be no second rounding at this step.
-            debug_assert!(
-                mode != RoundingMode::Nearest || (!ex.sticky && q.trailing_zeros() >= shift)
-            );
-            q.checked_shr(shift).unwrap_or(0) + u128::from(away && q.trailing_zeros() < shift)
-        } else if msb < T::EMIN {
-            q << (exp - T::MIN_SUB_EXP)
+        if msb < T::EMIN {
+            // Start from the exact magnitude, NOT the precision-rounded q:
+            // two nearest-even roundings can turn a near tie into a tie.
+            if ex.exp >= T::MIN_SUB_EXP {
+                debug_assert!(!ex.sticky);
+                ex.mant << (ex.exp - T::MIN_SUB_EXP)
+            } else {
+                let shift = (T::MIN_SUB_EXP - ex.exp) as u32;
+                match direction {
+                    None => shift_nearest_even(ex.mant, shift, ex.sticky),
+                    Some(away) => {
+                        ex.mant.checked_shr(shift).unwrap_or(0)
+                            + u128::from(away && (ex.sticky || ex.mant.trailing_zeros() < shift))
+                    }
+                }
+            }
         } else {
             // Rounding can add a carry bit. Otherwise restore the implicit
             // leading one to its canonical position before dropping it.
@@ -1330,7 +1320,7 @@ fn pack_mul_div<T: SseFloat>(
     if a.is_zero() || b.is_zero() {
         return T::from_lane(u128::from(negative) << (T::LANE_BITS - 1));
     }
-    pack_directed::<T>(flags, magnitude(a.fin, b.fin), negative, mode)
+    pack_exact::<T>(flags, magnitude(a.fin, b.fin), negative, mode)
 }
 
 /// Apply masked FTZ to this lane only. A tiny exact subnormal raises UE|PE
@@ -1372,12 +1362,10 @@ pub(crate) fn flagged_mul<T: SseFloat + Mul<Output = T>>(
     let (x, y) = (x.with_daz(mxcsr), y.with_daz(mxcsr));
     let mode = RoundingMode::from_mxcsr(mxcsr);
     with_masked_ftz(flags, mxcsr, |flags| {
-        if mode != RoundingMode::Nearest {
-            let a = classify(x);
-            let b = classify(y);
-            if a.is_finite() && b.is_finite() {
-                return pack_mul_div::<T>(flags, mode, a, b, exact_product);
-            }
+        let a = classify(x);
+        let b = classify(y);
+        if a.is_finite() && b.is_finite() {
+            return pack_mul_div::<T>(flags, mode, a, b, exact_product);
         }
         // Nonfinite operands keep x86 NaN precedence and invalid-operation rules.
         flags.raise(binary_flags(FpOp::Mul, x, y));
@@ -1395,12 +1383,10 @@ pub(crate) fn flagged_div<T: SseFloat + Div<Output = T>>(
     let (x, y) = (x.with_daz(mxcsr), y.with_daz(mxcsr));
     let mode = RoundingMode::from_mxcsr(mxcsr);
     with_masked_ftz(flags, mxcsr, |flags| {
-        if mode != RoundingMode::Nearest {
-            let a = classify(x);
-            let b = classify(y);
-            if a.is_finite() && b.is_finite() && !b.is_zero() {
-                return pack_mul_div::<T>(flags, mode, a, b, exact_quotient::<T>);
-            }
+        let a = classify(x);
+        let b = classify(y);
+        if a.is_finite() && b.is_finite() && !b.is_zero() {
+            return pack_mul_div::<T>(flags, mode, a, b, exact_quotient::<T>);
         }
         flags.raise(binary_flags(FpOp::Div, x, y));
         sse_binary(x, y, |p, q| p / q)
@@ -1494,6 +1480,26 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearest_tiny_product_and_quotient_round_once_on_the_final_grid() {
+        let flags = FpFlags::new();
+        // (1+2^-23)(1-2^-24) * 2^-150 is just ABOVE half a minsub.
+        // Rounding first to 24 significant bits would create an exact tie.
+        let a = f32::from_bits((52 << 23) + 1);
+        let b = f32::from_bits((52 << 23) - 1);
+        assert_eq!(flagged_mul(&flags, 0x1f80, a, b).to_bits(), 1);
+        assert_eq!(flags.take(), UE | PE);
+        for (n, expected) in [(1, 0), (3, 2), (5, 2), (7, 4)] {
+            let flags = FpFlags::new();
+            let x = f64::from_bits((1u64 << 63) | n);
+            assert_eq!(
+                flagged_div(&flags, 0x1f80, x, 2.0).to_bits(),
+                (1u64 << 63) | expected
+            );
+            assert_eq!(flags.take(), DE | UE | PE);
+        }
+    }
 
     #[test]
     fn finite_nearest_sums_do_not_consult_host_arithmetic() {
