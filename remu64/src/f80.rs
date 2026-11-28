@@ -1012,6 +1012,111 @@ pub(crate) fn mul(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
     )
 }
 
+/// Finite positive x, other than a power of two: approximate log2(x) as
+/// sign * magnitude * 2^scale. Keep guard bits for the final multiply by y.
+fn log2_parts(x: F80) -> (bool, u128, i32) {
+    const Q: u128 = 1 << 96;
+    // round((2/ln(2)) * 2^96)
+    const TWO_LOG2_E: u128 = 0x2_e2a8_eca5_705f_c2ee_fa1f_fb42;
+
+    // Q96 operands below 3. Multiplication in two 48-bit limbs gives the
+    // upper product exactly, without a 256-bit dependency.
+    fn product(a: u128, b: u128) -> u128 {
+        const MASK: u128 = (1 << 48) - 1;
+        let (ah, al) = (a >> 48, a & MASK);
+        let (bh, bl) = (b >> 48, b & MASK);
+        ah * bh + ((ah * bl + al * bh + ((al * bl) >> 48)) >> 48)
+    }
+
+    let (_, mut e, sig) = x.decompose();
+    let sig = u128::from(sig);
+    // x = 2^e * m, with 3/4 <= m <= 3/2. Around one the *integer*
+    // subtraction is exact on both sides; neither neighbour collapses to one.
+    let below = sig > (3 << 62);
+    let unit = if below {
+        e += 1;
+        1u128 << 64
+    } else {
+        1u128 << 63
+    };
+    let delta = sig.abs_diff(unit) as u64;
+    debug_assert_ne!(delta, 0);
+    let shift = delta.leading_zeros();
+    let denom = sig + unit;
+    // z = |m-1|/(m+1) <= 1/5. Normalize the numerator *before*
+    // division so tiny z has the same relative precision as ordinary z.
+    let mut rem = u128::from(delta << shift);
+    let mut zn = 0;
+    for _ in 0..3 {
+        rem <<= 32;
+        zn = (zn << 32) | (rem / denom);
+        rem %= denom;
+    }
+    let z = zn >> shift;
+    let z2 = product(z, z);
+    // atanh(z)/z = 1 + z^2/3 + z^4/5 + ... . Positive terms decrease
+    // by at least a factor of 25; stop when the contribution is below Q96.
+    let mut sum = Q;
+    let mut power = z2;
+    let mut odd = 3;
+    while power >= odd {
+        sum += power / odd;
+        power = product(power, z2);
+        odd += 2;
+    }
+    let frac = product(product(zn, sum), TWO_LOG2_E);
+    if e == 0 {
+        return (below, frac, -96 - shift as i32);
+    }
+    let frac = (frac >> shift) as i128;
+    let total = (i128::from(e) << 96) + if below { -frac } else { frac };
+    (total < 0, total.unsigned_abs(), -96)
+}
+
+/// y * log2(x) for operands already screened for NaNs and unsupported
+/// encodings. Only the final result is packed to guest precision.
+pub(crate) fn mul_log2(x: F80, y: F80, mode: RoundingMode) -> F80 {
+    if x.is_zero() {
+        return mul(y, F80::NEG_INFINITY, 64, mode);
+    }
+    if x.is_sign_negative() {
+        return F80::INDEFINITE;
+    }
+    if x.is_infinite() {
+        return mul(y, F80::INFINITY, 64, mode);
+    }
+    if x.significand.is_power_of_two() {
+        return mul(y, x.split_exponent().0, 64, mode);
+    }
+    let negative = x.biased_exponent() < BIAS as u16;
+    let sign = y.is_sign_negative() ^ negative;
+    if y.is_zero() {
+        return F80::zero_with_sign(sign);
+    }
+    if y.is_infinite() {
+        return F80::infinity_with_sign(sign);
+    }
+    let (log_sign, mag, scale) = log2_parts(x);
+    debug_assert_eq!(log_sign, negative);
+    let (_, ye, ym) = y.decompose();
+    let shift = mag.leading_zeros();
+    let log = mag << shift;
+    // 128 x 64 -> 192 bits. Keep the low limb for the normalization bit
+    // and sticky tail: narrowing log2(x) before multiplying rounds twice.
+    let lo = u128::from(log as u64) * u128::from(ym);
+    let hi = (log >> 64) * u128::from(ym) + (lo >> 64);
+    let lo = lo as u64;
+    let norm = hi.leading_zeros();
+    debug_assert!(norm <= 1);
+    let exp = ye + scale + 128 - shift as i32 - norm as i32;
+    let (sig, sticky) = if norm == 0 {
+        (hi, lo != 0)
+    } else {
+        ((hi << 1) | u128::from(lo >> 63), (lo << 1) != 0)
+    };
+    round_pack(sign, exp, sig, sticky, 64, mode)
+}
+
 pub(crate) fn div(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
     let (ca, cb) = (a.class(), b.class());
     let sign = a.is_sign_negative() != b.is_sign_negative();

@@ -4,8 +4,8 @@
 //! # What these add over the differential oracle, which also covers them now
 //!
 //! The register stack holds extended values. Most transcendental calculations
-//! still narrow their operands to binary64; exact powers in FYL2X have a
-//! separate extended path tested by x87_fyl2x_power_test. General finite
+//! still narrow their operands to binary64. FYL2X uses extended operands and
+//! has separate raw-value tests in x87_fyl2x_power_test. Transcendental
 //! results are not bit-exact. The differential suite compares these against
 //! the hardware under a split: every NaN, infinity and zero exactly, because
 //! the SDM pins those; finite values under a declared relative bound for

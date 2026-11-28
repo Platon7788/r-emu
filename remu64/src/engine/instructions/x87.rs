@@ -1852,18 +1852,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// F2XM1: ST(0) := 2^ST(0) − 1 (Intel SDM Vol. 2, F2XM1).
     ///
-    /// # Precision (shared by every transcendental below)
+    /// # Precision
     ///
-    /// The FPU stack is now the architectural 80-bit format, but **the
-    /// transcendentals still compute in `f64`** and then widen the answer: Rust
-    /// has no 80-bit `exp_m1`, `log2` or `atan2` to call, so a transcendental's
-    /// *value* remains a correct `f64` approximation rather than a bit-for-bit
-    /// match for a host x87 computing at 64 significand bits. What changed with
-    /// the register file is the ordinary arithmetic around them, not this.
-    ///
-    /// It is the same standing limitation as before and is recorded in the same
-    /// place — `FpuState::st_regs` — alongside `FPREM`, which is in this
-    /// position for the same reason.
+    /// Most transcendental operations narrow to binary64 before the host
+    /// library call. FYL2X instead works on the extended input and keeps
+    /// guard bits until the final product is rounded (see `f80::mul_log2`).
     ///
     /// The **special-value rows** are a different matter, and are not
     /// approximate at all: every case where the architecture names the result --
@@ -1904,7 +1897,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     /// FYL2X: compute ST(1) * log2(ST(0)), then pop — so the result ends up in
-    /// the new ST(0). See `execute_f2xm1` for the precision note.
+    /// the new ST(0). The integer log kernel does not narrow either operand.
     ///
     /// Routed through [`x87_binary`] rather than computed directly, because
     /// every rule that function encodes applies here unchanged and getting them
@@ -1919,16 +1912,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
         let (_, mode) = self.x87_rounding();
-        let result = x87_binary(st0, st1, |x, y| {
-            // log2(2^n) is the integer n, even for the smallest extended
-            // subnormal. Narrowing either operand can turn a finite product
-            // into zero, infinity or NaN. PC does not narrow FYL2X.
-            if x.is_finite() && !x.is_sign_negative() && x.significand.is_power_of_two() {
-                let (exponent, _) = x.split_exponent();
-                return f80::mul(y, exponent, 64, mode);
-            }
-            F80::from_f64(y.to_f64() * x.to_f64().log2())
-        });
+        let result = x87_binary(st0, st1, |x, y| f80::mul_log2(x, y, mode));
         self.note_transcendental_invalid(st0, st1, result);
         // Write into ST(1) — the slot that becomes ST(0) once the pop discards
         // the old top — then pop.
