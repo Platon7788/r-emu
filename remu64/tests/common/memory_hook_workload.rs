@@ -174,6 +174,29 @@ fn one<M: MemoryTrait>(
             assert_eq!(stop.unwrap(), RunStop::InstructionLimit);
             let next = e.cpu.rip;
             assert_eq!(next, PC + 6);
+            // The first load, ADD and store have retired, but none of the
+            // loop's pointer/counter updates have. Later iterations overwrite
+            // EAX and the arithmetic flags, so a final-state check misses a
+            // stale value returned to a client at this stop.
+            let mut at_split = regs;
+            at_split[0] = u64::from(output(0));
+            assert_eq!(
+                GPRS.map(|r| e.reg_read(r)),
+                at_split,
+                "{backing}: split GPRs"
+            );
+            // 0 + 0xfffffff8: SF set, odd low-byte parity, no carry or
+            // overflow; the preexisting IF and DF are unchanged.
+            assert_eq!(
+                e.reg_read(Register::RFLAGS),
+                0x682,
+                "{backing}: split flags"
+            );
+            assert_eq!(
+                e.budget_spent().unwrap().instructions,
+                3,
+                "{backing}: split work"
+            );
             pause = Some(next);
             check_memory(&e.memory, 1);
             if matches!(mode, Mode::Suffix) {
@@ -184,6 +207,7 @@ fn one<M: MemoryTrait>(
         }
     };
     assert_eq!(finish.unwrap(), RunStop::Until);
+    assert_eq!(e.budget_spent().unwrap().instructions, (N * 8) as u64);
     check_memory(&e.memory, N);
     regs[0] = u64::from(output(N - 1));
     regs[2] = 0;
