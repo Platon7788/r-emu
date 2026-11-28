@@ -23,6 +23,59 @@ from the saved RIP. In both guest modes the final stop is `Until`, EAX is
 42, and exactly three instructions have retired. Use a fresh epoch setter
 only when you actually intend to discard the previous counter.
 
+## Transfer the standalone core and its test client
+
+Use this route when the host supplies guest memory and registers and needs
+`remu64`, not `rdex`. The builder needs a clean, pinned checkout, stable Rust,
+Git, tar, and a Cargo cache populated for the packaging and client commands.
+The receiving machine needs the toolchain and target linker, **not** that cache.
+
+From the checkout root in PowerShell 7.4+, set `$stage` to an absolute path
+that does not exist yet (for example, `$stage = Join-Path $PWD 'target/core-export'`).
+A failed build leaves its staging directory for inspection; use a new path for
+a new attempt.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+if (-not [IO.Path]::IsPathFullyQualified($stage)) { throw 'Use an absolute staging path' }
+$null = New-Item -ItemType Directory -Path $stage
+$kit = Join-Path $stage 'kit'
+$build = Join-Path $stage 'build'
+$null = New-Item -ItemType Directory -Path "$kit/remu64", "$kit/.cargo"
+
+cargo +stable package --locked --offline -p remu64 --target-dir $build
+$crate = @(Get-ChildItem -LiteralPath "$build/package" -Filter 'remu64-*.crate' -File)
+if ($crate.Count -ne 1) { throw 'Expected one packaged core' }
+tar -xf $crate[0].FullName -C "$kit/remu64" --strip-components=1
+$rev = (git rev-parse HEAD).Trim()
+$vcs = Get-Content -LiteralPath "$kit/remu64/.cargo_vcs_info.json" -Raw | ConvertFrom-Json
+if ($vcs.git.sha1 -ne $rev -or $vcs.git.dirty) { throw 'Packaged core does not match HEAD' }
+
+git archive --format=tar "--output=$stage/client.tar" $rev examples/remu64-downstream
+tar -xf "$stage/client.tar" -C $kit
+cargo +stable vendor --locked --offline --versioned-dirs --manifest-path examples/remu64-downstream/Cargo.toml "$kit/sources"
+@('[source.crates-io]', 'replace-with = "bundled"', '[source.bundled]', 'directory = "sources"') |
+    Set-Content -LiteralPath "$kit/.cargo/config.toml" -Encoding ascii
+```
+
+Transfer **only `kit/`**, including its hidden `.cargo/` directory. The client
+manifest, lockfile and example sources are unchanged: their relative paths
+now lead to the packaged library and its tests. On the receiving machine
+run **from the kit directory** so Cargo finds the source replacement:
+
+```powershell
+$client = 'examples/remu64-downstream/Cargo.toml'
+cargo +stable run --locked --offline --manifest-path $client --example cumulative_budget
+cargo +stable test --locked --offline --manifest-path $client --tests
+```
+
+The example finishes with `eax=42 retired=3` in both guest modes. For a host
+application, point its `remu64` path dependency at the transferred `remu64/`.
+The supplied sources cover the example client's locked graph only: keep the
+host application's own lockfile and vendor its full graph if it must work offline.
+The following deployment instructions are for **rdex**.
+
 ## Build and deploy
 
 Pin the **full Git revision** of this checkout. Keep its workspace layout,
