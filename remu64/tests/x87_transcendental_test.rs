@@ -3,20 +3,11 @@
 //!
 //! # What these add over the differential oracle, which also covers them now
 //!
-//! The register stack holds extended values. Most transcendental calculations
-//! still narrow their operands to binary64. FYL2X and in-domain FYL2XP1 use extended
-//! operands, tested separately in x87_fyl2x_power_test. Transcendental
-//! results are not bit-exact. The differential suite compares these against
-//! the hardware under a split: every NaN, infinity and zero exactly, because
-//! the SDM pins those; finite values under a declared relative bound for
-//! `F2XM1`, `FYL2X`, `FYL2XP1` and `FPATAN`; and **not at all** for `FSIN`,
-//! `FCOS`, `FSINCOS` and `FPTAN`, because x87 reduces their argument against a
-//! 66-bit approximation to pi and its error grows with the operand without
-//! bound — the host is not a reference for those numbers.
-//!
-//! Which is what these hand tests are for, and why they stay. They check the
-//! values against the *mathematically correct* answer on chosen arguments,
-//! which is a real reference where the host is not, and they read back the
+//! For trigonometric operations the reference depends on the operand: using
+//! true pi for large arguments can disagree in leading digits with a real x87.
+//! The reduced-angle cases below use the 66-bit x87 pi; ordinary finite tests
+//! use mathematical values in their stated domains. Neither is a promise of
+//! universal bit identity with every processor. These tests also check the
 //! stack pointer and the condition codes directly rather than through a store.
 //! The oracle covers the input population; these cover the arithmetic. This is
 //! the same division of labour the `DPPS`/`DPPD` NaN case documents, and it is
@@ -456,6 +447,88 @@ fn primary_trig_preserves_extended_results_through_one_radian() {
                 e.cpu.fpu.pop();
                 if let Some(y) = second {
                     assert_eq!(e.cpu.fpu.read_st(0), y);
+                    e.cpu.fpu.pop();
+                }
+                assert_eq!(e.cpu.fpu.top, top);
+            }
+        }
+    }
+}
+
+/// Reduced against x87's finite pi, not a host binary64 or true-pi libm.
+#[test]
+fn reduced_trig_keeps_quadrant_and_pole_neighbours() {
+    use remu64::f80::F80;
+    let bits = |w: u128| F80::new(w >> 79 != 0, ((w >> 64) as u16) & 0x7fff, w as u64);
+    let mut e = engine();
+    for (x, rc, s, c, t) in [
+        (
+            0x3fffc90fdaa22168c234u128,
+            0,
+            0x3fff8000000000000000u128,
+            0x3fbfc000000000000000u128,
+            0x403eaaaaaaaaaaaaaaabu128,
+        ),
+        (
+            0x3fffc90fdaa22168c235u128,
+            1,
+            0x3ffeffffffffffffffffu128,
+            0xbfbe8000000000000000u128,
+            0xc0408000000000000000u128,
+        ),
+        (
+            0x3fffc90fdaa22168c236u128,
+            2,
+            0x3fff8000000000000000u128,
+            0xbfc09fffffffffffffffu128,
+            0xc03dccccccccccccccccu128,
+        ),
+        (
+            0xc000c90fdaa22168c236u128,
+            2,
+            0x3fc1a000000000000000u128,
+            0xbffeffffffffffffffffu128,
+            0xbfc1a000000000000000u128,
+        ),
+        (
+            0x4007c9d8ea7cc38a2af6u128,
+            3,
+            0x3ffeffffffffffffffffu128,
+            0x3fc7f4bfffffffffffffu128,
+            0x403685e230a32bab46ddu128,
+        ),
+        (
+            0xc02ec90fdaa2216a5455u128,
+            1,
+            0xbffeffffffffda68872eu128,
+            0xbfee8abbbd2e74cc17d1u128,
+            0x400fec31b0865ead32f7u128,
+        ),
+        (
+            0xc03cc90fdaa22168c23cu128,
+            2,
+            0xbffef88ef923316d66f6u128,
+            0xbffcf51a089fd39474a8u128,
+            0x400181ce24d7a35d50beu128,
+        ),
+    ] {
+        for pc in [0, 2, 3] {
+            e.cpu.fpu.control_word = 0x007f | (pc << 8) | (rc << 10);
+            for (op, first, second) in [
+                (0xfe, bits(s), None),
+                (0xff, bits(c), None),
+                (0xfb, bits(c), Some(bits(s))),
+                (0xf2, F80::ONE, Some(bits(t))),
+            ] {
+                let top = e.cpu.fpu.top;
+                e.cpu.fpu.push(bits(x));
+                e.cpu.fpu.status_word |= FPU_SW_C2;
+                run(&mut e, &[0xd9, op], 1);
+                assert_eq!(e.cpu.fpu.read_st(0), first, "op={op:x} x={x:x} rc={rc}");
+                assert_eq!(e.cpu.fpu.status_word & FPU_SW_C2, 0);
+                e.cpu.fpu.pop();
+                if let Some(b) = second {
+                    assert_eq!(e.cpu.fpu.read_st(0), b);
                     e.cpu.fpu.pop();
                 }
                 assert_eq!(e.cpu.fpu.top, top);

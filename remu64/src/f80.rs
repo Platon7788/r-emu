@@ -1025,8 +1025,7 @@ fn product_q96(a: u128, b: u128) -> u128 {
 #[derive(Clone, Copy)]
 pub(crate) enum TrigArgument {
     Tiny(F80, RoundingMode),
-    Primary(F80, RoundingMode),
-    Ordinary(f64),
+    Series(F80, RoundingMode),
 }
 
 impl TrigArgument {
@@ -1037,18 +1036,15 @@ impl TrigArgument {
         let exp = x.biased_exponent();
         if exp < (BIAS - 32) as u16 || (exp == (BIAS - 32) as u16 && x.significand == 1 << 63) {
             Self::Tiny(x, mode)
-        } else if exp < BIAS as u16 || (exp == BIAS as u16 && x.significand == 1 << 63) {
-            Self::Primary(x, mode)
         } else {
-            Self::Ordinary(x.to_f64())
+            Self::Series(x, mode)
         }
     }
 
     pub(crate) fn sin(self) -> F80 {
         match self {
             Self::Tiny(x, mode) => just_beside(x, false, mode),
-            Self::Primary(x, mode) => primary_trig::single(x, mode, true),
-            Self::Ordinary(x) => F80::from_f64(x.sin()),
+            Self::Series(x, mode) => primary_trig::Phase::new(x).single(true, mode),
         }
     }
 
@@ -1056,14 +1052,16 @@ impl TrigArgument {
         match self {
             Self::Tiny(x, _) if x.is_zero() => F80::ONE,
             Self::Tiny(_, mode) => just_beside(F80::ONE, false, mode),
-            Self::Primary(x, mode) => primary_trig::single(x, mode, false),
-            Self::Ordinary(x) => F80::from_f64(x.cos()),
+            Self::Series(x, mode) => primary_trig::Phase::new(x).single(false, mode),
         }
     }
 
     pub(crate) fn sin_cos(self) -> (F80, F80) {
         match self {
-            Self::Primary(x, mode) => primary_trig::pair(x, mode),
+            Self::Series(x, mode) => {
+                let p = primary_trig::Phase::new(x);
+                (p.single(true, mode), p.single(false, mode))
+            }
             _ => (self.sin(), self.cos()),
         }
     }
@@ -1071,8 +1069,7 @@ impl TrigArgument {
     pub(crate) fn tan(self) -> F80 {
         match self {
             Self::Tiny(x, mode) => just_beside(x, true, mode),
-            Self::Primary(x, mode) => primary_trig::tangent(x, mode),
-            Self::Ordinary(x) => F80::from_f64(x.tan()),
+            Self::Series(x, mode) => primary_trig::Phase::new(x).tangent(mode),
         }
     }
 }
@@ -1174,7 +1171,7 @@ mod primary_trig {
             Self(w)
         }
 
-        fn pack(self, sign: bool, mode: RoundingMode) -> F80 {
+        fn pack(self, sign: bool, scale: i32, mode: RoundingMode) -> F80 {
             let i = self
                 .0
                 .iter()
@@ -1189,7 +1186,7 @@ mod primary_trig {
             let sticky = self.0[..i.saturating_sub(1)].iter().any(|&a| a != 0);
             round_pack(
                 sign,
-                i as i32 * 64 - 192 + 63 - shift as i32,
+                i as i32 * 64 - 192 + 63 - shift as i32 + scale,
                 window << shift,
                 sticky,
                 64,
@@ -1197,10 +1194,13 @@ mod primary_trig {
             )
         }
 
-        fn ratio(mut self, d: Self, sign: bool, mode: RoundingMode) -> F80 {
-            // sin/cos is positive and below 2 for |x| <= 1. Extract 64
-            // significant bits and a guard directly, not from rounded F80s.
-            let mut e = 0;
+        fn ratio(mut self, mut d: Self, sign: bool, mut e: i32, mode: RoundingMode) -> F80 {
+            // Extract the guard bit and sticky remainder before rounding. The
+            // two series have independent scales near odd multiples of pi/2.
+            while self.at_least(d.add(d)) {
+                d = d.add(d);
+                e += 1;
+            }
             while !self.at_least(d) {
                 self = self.add(self);
                 e -= 1;
@@ -1243,25 +1243,86 @@ mod primary_trig {
         }
     }
 
-    pub(super) fn single(x: F80, mode: RoundingMode, sine: bool) -> F80 {
-        let a = Fixed::argument(x);
-        series(a, a.mul(a), sine).pack(sine && x.is_sign_negative(), mode)
+    /// Evaluate the short sine/cosine series in the correct quadrant. Keep
+    /// the scale of the odd series separately: next to a pole its leading
+    /// operand may be 2^-65, but its relative guard precision must not shrink.
+    pub(super) struct Phase {
+        square: Fixed,
+        sine_lead: Fixed,
+        sine_scale: i32,
+        swap: bool,
+        sin_negative: bool,
+        cos_negative: bool,
     }
 
-    fn both(x: F80) -> (Fixed, Fixed) {
-        let a = Fixed::argument(x);
-        let square = a.mul(a);
-        (series(a, square, true), series(a, square, false))
-    }
+    impl Phase {
+        pub(super) fn new(x: F80) -> Self {
+            let (negative, e, m) = x.decompose();
+            if e < 0 || (e == 0 && m == 1 << 63) {
+                let a = Fixed::argument(x);
+                return Self {
+                    square: a.mul(a),
+                    sine_lead: a,
+                    sine_scale: 0,
+                    swap: false,
+                    sin_negative: negative,
+                    cos_negative: false,
+                };
+            }
 
-    pub(super) fn pair(x: F80, mode: RoundingMode) -> (F80, F80) {
-        let (s, c) = both(x);
-        (s.pack(x.is_sign_negative(), mode), c.pack(false, mode))
-    }
+            // Intel SDM vol. 1 section 8.3.8: Pi = 0.C90FDAA22168C234C * 2^2.
+            // In units of 2^-65 its half is an odd 66-bit integer. The caller
+            // handled |x| >= 2^63, so the entire dividend fits in u128.
+            const HALF_PI: u128 = 0x3_243f_6a88_85a3_08d3;
+            debug_assert!((0..63).contains(&e));
+            let dividend = u128::from(m) << (e + 2);
+            let q = dividend / HALF_PI;
+            let rem = dividend % HALF_PI;
+            let upper = rem * 2 > HALF_PI;
+            let quadrant = ((q + u128::from(upper)) & 3) as u8;
+            let r = if upper { HALF_PI - rem } else { rem };
+            // No nonzero F80 input is an exact pole or zero of this model:
+            // the odd divisor cannot divide a 64-bit significand times 2^n.
+            debug_assert_ne!(r, 0);
 
-    pub(super) fn tangent(x: F80, mode: RoundingMode) -> F80 {
-        let (s, c) = both(x);
-        s.ratio(c, x.is_sign_negative(), mode)
+            // Exact residual r*2^-65, and its normalized mantissa in [1,2),
+            // both on the 192-fraction-bit grid. r has at most 65 bits.
+            let a = Fixed([0, (r as u64) << 63, (r >> 1) as u64, 0]);
+            let shift = r.leading_zeros();
+            let norm = r << shift;
+            let lead = Fixed([0, (norm as u64) << 1, (norm >> 63) as u64, 1]);
+            let swap = quadrant & 1 != 0;
+            Self {
+                square: a.mul(a),
+                sine_lead: lead,
+                sine_scale: 127 - shift as i32 - 65,
+                swap,
+                sin_negative: negative ^ (quadrant & 2 != 0) ^ (!swap && upper),
+                cos_negative: ((quadrant + 1) & 2 != 0) ^ (swap && upper),
+            }
+        }
+
+        fn component(&self, sine: bool) -> (Fixed, i32, bool) {
+            let odd = sine ^ self.swap;
+            (
+                series(self.sine_lead, self.square, odd),
+                if odd { self.sine_scale } else { 0 },
+                if sine {
+                    self.sin_negative
+                } else {
+                    self.cos_negative
+                },
+            )
+        }
+        pub(super) fn single(&self, sine: bool, mode: RoundingMode) -> F80 {
+            let (m, e, sign) = self.component(sine);
+            m.pack(sign, e, mode)
+        }
+        pub(super) fn tangent(&self, mode: RoundingMode) -> F80 {
+            let (s, se, ss) = self.component(true);
+            let (c, ce, cs) = self.component(false);
+            s.ratio(c, ss ^ cs, se - ce, mode)
+        }
     }
 }
 

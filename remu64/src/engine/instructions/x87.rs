@@ -182,7 +182,7 @@ enum FpuOp {
 /// `ExecutionContext::trig_operand`, which argues the three cases out from the
 /// hardware rather than from the SDM's pseudocode, because the two disagree.
 enum TrigOperand {
-    /// A finite magnitude below 2^63, retaining extended operands through one radian.
+    /// A finite magnitude below 2^63, retaining extended operands through quadrant reduction.
     InRange(f80::TrigArgument),
     /// A NaN, or an infinity — which is an invalid operand and becomes the
     /// QNaN indefinite. The instruction still writes, and where it pushes it
@@ -1891,7 +1891,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// FSIN: ST(0) := sin(ST(0)) when the operand is in range, clearing C2;
     /// otherwise the argument reduction cannot run, so ST(0) is left unchanged
     /// and C2 is set. See [`Self::trig_operand`] for what "in range" means;
-    /// only magnitudes greater than one radian use the host binary64 approximation.
+    /// large finite angles are reduced against the x87 approximation of pi.
     pub(crate) fn execute_fsin(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         match self.trig_operand(st0) {
