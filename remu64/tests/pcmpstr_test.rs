@@ -4,7 +4,7 @@
 //! Each case builds two 16-byte operands, loads them into XMM1/XMM2 with
 //! MOVDQA (XMM0 is left for the mask forms to write), sets EAX/EDX for the
 //! explicit-length forms, and executes the instruction under remu64. The exact
-//! same operands (and lengths) are fed to the matching `std::arch::x86_64`
+//! same operands (and lengths) are fed to the matching native x86 or x86-64
 //! intrinsic, and remu64's ECX / XMM0 / flags are asserted equal to what the
 //! silicon produced. The oracle is the hardware, so no result is hand-computed
 //! here — the inputs only have to *reach* each imm8 mode and output form.
@@ -12,16 +12,39 @@
 //! The imm8 must be a compile-time constant for the intrinsics, so the cases
 //! are enumerated with literal imm8 bytes rather than looped.
 
-#![cfg(target_arch = "x86_64")]
+#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 
 use remu64::{Engine, EngineMode, Flags, Permission, Register, memory::MemoryTrait as _};
+#[cfg(target_arch = "x86")]
+use std::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-/// Whether this host can run the SSE4.2 string intrinsics. If not (rare on
-/// x86-64), the cases below skip: they compare against instructions the host
-/// cannot execute.
+/// Optional on hosts without SSE4.2, unless this is a strict hardware run.
+fn admit_oracle(available: bool, required: bool) -> bool {
+    assert!(
+        available || !required,
+        "REMU64_REQUIRE_SSE42=1: no packed-text oracle"
+    );
+    available
+}
+
 fn host_has_sse42() -> bool {
-    is_x86_feature_detected!("sse4.2")
+    admit_oracle(
+        is_x86_feature_detected!("sse4.2"),
+        std::env::var("REMU64_REQUIRE_SSE42").as_deref() == Ok("1"),
+    )
+}
+
+#[test]
+fn optional_run_without_sse42_does_not_enter_native_code() {
+    assert!(!admit_oracle(false, false));
+}
+
+#[test]
+#[should_panic(expected = "no packed-text oracle")]
+fn strict_run_without_sse42_refuses_the_comparison() {
+    admit_oracle(false, true);
 }
 
 /// Pad a short byte sequence out to 16 bytes with `filler`.
@@ -70,14 +93,36 @@ fn run(instr: [u8; 6], a: [u8; 16], b: [u8; 16], eax: u32, edx: u32) -> (u64, u1
     engine.memory.write(a_addr, &a).unwrap();
     engine.memory.write(b_addr, &b).unwrap();
     engine.reg_write(Register::RIP, CODE_BASE);
-    // Upper halves stay zero; the explicit forms read only EAX/EDX.
-    engine.reg_write(Register::RAX, eax as u64);
-    engine.reg_write(Register::RDX, edx as u64);
+    // Distinct sentinels expose a partial ECX write or a write to the wrong
+    // destination. These legacy encodings read only EAX/EDX as lengths.
+    const SAVED_RCX: u64 = 0xaaaa_bbbb_cccc_dddd;
+    const SAVED_XMM0: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+    engine.reg_write(Register::RCX, SAVED_RCX);
+    engine.xmm_write(Register::XMM0, SAVED_XMM0);
+    engine.cpu.rflags |= Flags::AF | Flags::PF | Flags::DF;
+    engine.reg_write(Register::RAX, 0x1234_5678_0000_0000 | u64::from(eax));
+    engine.reg_write(Register::RDX, 0x4321_8765_0000_0000 | u64::from(edx));
 
     engine
         .emu_start(CODE_BASE, CODE_BASE + CODE_LEN, 0, 0)
         .unwrap();
 
+    assert!(
+        engine.cpu.rflags.contains(Flags::DF),
+        "comparison cleared DF"
+    );
+    match instr[3] {
+        0x61 | 0x63 => {
+            assert_eq!(
+                engine.reg_read(Register::RCX) >> 32,
+                0,
+                "index must zero-extend ECX"
+            );
+            assert_eq!(engine.xmm_read(Register::XMM0), SAVED_XMM0);
+        }
+        0x60 | 0x62 => assert_eq!(engine.reg_read(Register::RCX), SAVED_RCX),
+        _ => unreachable!("not a packed string comparison"),
+    }
     (
         engine.reg_read(Register::RCX),
         engine.xmm_read(Register::XMM0),
@@ -410,4 +455,35 @@ fn estrm_bit_and_expanded_masks() {
     check_estrm!(wa, 4, wb, 6, 0x01); // bit mask, word
     check_estrm!(wa, 4, wb, 6, 0x41); // expanded mask, word
     check_estrm!(wa, 100, wb, 100, 0x49); // Equal Each, expanded word, saturate
+}
+
+/// The same element bits can describe an ordered signed range (-2..=1)
+/// or an empty unsigned range (MAX-1..=1). Explicit forms must also count
+/// a zero element as data when it falls inside the declared length.
+#[test]
+fn ranges_across_zero_distinguish_signed_and_unsigned_elements() {
+    if !host_has_sse42() {
+        return;
+    }
+    let limits = padded(&[0xfe, 1], 0);
+    let input = padded(&[0x80, 0xff, 1, 0, 2], 0);
+    check_istri!(limits, input, 0x04);
+    check_istri!(limits, input, 0x06);
+    check_istrm!(limits, input, 0x44);
+    check_istrm!(limits, input, 0x46);
+    check_estri!(limits, 2, input, 5, 0x04);
+    check_estri!(limits, 2, input, 5, 0x06);
+    check_estrm!(limits, 2, input, 5, 0x34);
+    check_estrm!(limits, 2, input, 5, 0x36);
+
+    let limits = words(&[0xfffe, 1]);
+    let input = words(&[0x8000, 0xffff, 1, 0, 2]);
+    check_istri!(limits, input, 0x05);
+    check_istri!(limits, input, 0x07);
+    check_istrm!(limits, input, 0x45);
+    check_istrm!(limits, input, 0x47);
+    check_estri!(limits, 2, input, 5, 0x05);
+    check_estri!(limits, 2, input, 5, 0x07);
+    check_estrm!(limits, 2, input, 5, 0x35);
+    check_estrm!(limits, 2, input, 5, 0x37);
 }

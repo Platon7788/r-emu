@@ -98,3 +98,7 @@ path = "../../remu64/tests/x87_context_test.rs"
 [[test]]
 name = "crc32c"
 path = "../../remu64/tests/crc32_test.rs"
+
+[[test]]
+name = "packed_text"
+path = "../../remu64/tests/pcmpstr_test.rs"

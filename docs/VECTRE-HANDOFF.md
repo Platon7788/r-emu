@@ -551,6 +551,13 @@ the portable reference alone. A native Win32 process checks an eight-byte
 operand with two SSE4.2 dword updates, low-address dword first. Win64 uses a
 single qword update. The two modes do not claim the same host encoding.
 
+**Packed text comparisons (offline kit).** On an SSE4.2 Windows x86 or x64
+host, run `cargo +stable test --locked --offline --test packed_text` from
+`host/`. Set `REMU64_REQUIRE_SSE42=1` to reject a missing hardware oracle.
+Both host widths exercise a Mode64 guest: index and mask forms, explicit and
+zero-terminated lengths, and signed versus unsigned byte and word ranges.
+This is a correctness test, not a throughput measurement.
+
 **Compiler-generated C ABI calls (offline kit).** From `host/`, run
 `cargo +stable test --locked --offline --test compiled_mix_slices`.
 The Rust array fixture calls separate Win32 cdecl and Win64 code bodies. One
