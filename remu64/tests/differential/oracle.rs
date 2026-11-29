@@ -96,17 +96,10 @@
 //!   to a register — is what makes the difference irrelevant, and it is followed
 //!   here for the same reason.
 //!
-//! The fault contract is unchanged **here, and only here**: a #GP or a #UD
-//! inside the excursion takes the process down rather than failing a test,
-//! which is why the far jump is only ever attempted on a host whose descriptor
-//! has already been read. [`super::veh`]'s net is armed by
-//! [`NativeOracle::run`] and by nothing else, for two reasons that would both
-//! have to be answered to extend it: resuming from a compatibility-mode fault
-//! means repairing `CS` as well as `RIP` in the `CONTEXT` and re-entering the
-//! 64-bit trampoline, and the excursion's private stack has even less room
-//! below it for the exception dispatch than the 64-bit stub's did before
-//! [`DISPATCH_HEADROOM`] was added. That is what keeps `INTO` exempt, and the
-//! exemption says so in those words.
+//! Both oracle variants arm the per-thread fault observer. The Mode32 wrapper
+//! uses a separate read/write stack for its control frames. Dispatch on that
+//! stack must never overwrite the guest window or the host state needed for
+//! recovery; see [`CompatStack`].
 
 use iced_x86::Code;
 use iced_x86::code_asm::*;
@@ -124,6 +117,7 @@ unsafe extern "system" {
         fl_allocation_type: u32,
         fl_protect: u32,
     ) -> *mut c_void;
+    fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
     fn FlushInstructionCache(h_process: *mut c_void, base: *const c_void, size: usize) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
 }
@@ -164,7 +158,7 @@ pub const DATA_SIZE: usize = 2 * PAGE_SIZE;
 ///
 /// The search walks upward in allocation-granularity steps and takes the first
 /// base that is free. Every test function builds its own `Harness`, and the
-/// pages are never released, so a fixed shortlist of bases runs out; asking for
+/// data and code pages live for the process lifetime; asking for
 /// the next free one instead scales with however many cases the suite grows.
 const LOW_SEARCH_START: usize = 0x2000_0000;
 const LOW_SEARCH_END: usize = 0x8000_0000;
@@ -242,26 +236,48 @@ const OFF_HOST_YMM: i32 = 0x1800;
 /// reading a dispatch frame instead would return to nowhere with seven
 /// corrupted registers.
 ///
-/// Above `OFF_HOST_YMM` and below `OFF_COMPAT_STACK`, both pinned by the
-/// compile-time assertion at the bottom of this file.
+/// Above `OFF_HOST_YMM` in the data reservation, never in the private
+/// control stack's reservation.
 const OFF_HOST: i32 = 0x1940;
 
-/// The private stack a compatibility-mode excursion runs its *own* control flow
-/// on, and the one thing `Mode32Oracle` needs from the data page that
-/// `NativeOracle` does not.
-///
-/// The excursion returns with `push 0x33; push imm32; retf`, and those pushes
-/// have to land somewhere. The obvious somewhere — the ESP the instruction
-/// under test left behind — is inside the compared window, so eight bytes of
-/// return address would show up as a memory divergence in every single case.
-/// The obvious other somewhere — the host's RSP — does not exist in 32-bit
-/// mode, which is the whole problem. So the body restores ESP to here, *after*
-/// recording the ESP the instruction produced and before pushing anything.
-///
-/// It sits in the second page, which remu64 never maps and nothing compares,
-/// above every transfer area defined there — pinned by a compile-time
-/// assertion at the bottom of this file.
-const OFF_COMPAT_STACK: i32 = 0x1F00;
+/// Space for the wrapper's ordinary pushes in addition to (not taken out of)
+/// the exception dispatch budget. Top is one past the read/write allocation.
+const COMPAT_STACK_BYTES: usize = DISPATCH_HEADROOM + PAGE_SIZE;
+
+struct CompatStack {
+    base: std::ptr::NonNull<u8>,
+}
+
+impl CompatStack {
+    fn new() -> Self {
+        let base = alloc_low(
+            COMPAT_STACK_BYTES,
+            0,
+            PAGE_READWRITE,
+            "control stack",
+            "the wrapper needs its own low stack, separate from guest data and host saves",
+        );
+        Self {
+            base: std::ptr::NonNull::new(base).expect("alloc_low returns a non-null reservation"),
+        }
+    }
+
+    fn top(&self) -> u32 {
+        // alloc_low checked the end of the whole reservation fits in u32.
+        (self.base.as_ptr() as usize + COMPAT_STACK_BYTES) as u32
+    }
+}
+
+impl Drop for CompatStack {
+    fn drop(&mut self) {
+        const MEM_RELEASE: u32 = 0x8000;
+        // SAFETY: sole owner; with no headroom, base is VirtualAlloc's
+        // original reservation address. MEM_RELEASE requires a zero size.
+        unsafe {
+            VirtualFree(self.base.as_ptr().cast(), 0, MEM_RELEASE);
+        }
+    }
+}
 
 /// Window of the data page that both engines treat as the scratch stack and
 /// that gets compared after every run.
@@ -753,6 +769,7 @@ const OFF_TRAMPOLINE: usize = 0x1000;
 pub struct Mode32Oracle {
     data: *mut u8,
     code: *mut u8,
+    control_stack: CompatStack,
     compiled: bool,
     /// What the host did instead of finishing the last [`Self::run`].
     /// Same contract as [`NativeOracle::last_fault`].
@@ -781,6 +798,7 @@ impl Mode32Oracle {
         Self {
             data,
             code,
+            control_stack: CompatStack::new(),
             compiled: false,
             fault: None,
         }
@@ -800,9 +818,9 @@ impl Mode32Oracle {
         self.data as u64 + STACK_OFF as u64
     }
 
-    /// Top of the excursion's private stack. See [`OFF_COMPAT_STACK`].
+    /// Top of the excursion's private stack. See [`CompatStack`].
     fn compat_stack(&self) -> u32 {
-        (self.data as usize + OFF_COMPAT_STACK as usize) as u32
+        self.control_stack.top()
     }
 
     /// JIT the whole excursion around `insn` and leave it ready to run. One
@@ -1088,12 +1106,6 @@ impl Mode32Oracle {
                 STACK_HI - STACK_LO,
             );
 
-            // Landing is the 64-bit trampoline. Whether that is legal depends
-            // on CONTEXT.SegCs at the fault, which [`HostFault::cs`] records:
-            // if the VEH sees long-mode CS, this pad is the same as
-            // NativeOracle's; if it still sees COMPAT32_CS, the pad is decoded
-            // as 32-bit and the process dies — and that death is the
-            // measurement that chooses the 32-bit retf landing instead.
             // Landing is the 64-bit trampoline. Measured: CONTEXT.SegCs is
             // COMPAT32_CS at the fault, but CONTINUE_EXECUTION with only Rip
             // rewritten resumes long-mode code; a 32-bit retf gadget dies #GP.
@@ -1268,20 +1280,8 @@ impl HostSelectors {
     }
 }
 
-/// The excursion's private stack must be in the second page — the one remu64
-/// never maps and nothing compares — and it must not grow down into any
-/// transfer area defined there.
-///
-/// It is a compile-time check rather than a test because it is a claim about
-/// constants and because the failure it guards against is silent: a new
-/// transfer area placed above `OFF_HOST_YMM`, or the stack moved down to make
-/// room for one, would let the far-return frame overwrite saved host state on
-/// every run, and the symptom would be a corrupted host register rather than a
-/// failed comparison. Whoever writes that line should not be able to build.
+/// Regain the host only from storage outside both dispatch stacks.
 const _: () = {
-    // The highest byte any transfer area occupies: the 256-bit host-save block,
-    // ten registers of thirty-two bytes.
-    const HIGHEST_TRANSFER_BYTE: i32 = OFF_HOST + 0x48;
     assert!(
         OFF_HOST >= OFF_HOST_YMM + 10 * 32,
         "the host-save block must sit above every transfer area"
@@ -1293,20 +1293,9 @@ const _: () = {
          it -- see DISPATCH_HEADROOM"
     );
 
-    assert!(
-        OFF_COMPAT_STACK as usize >= PAGE_SIZE,
-        "the excursion's private stack must be in the second data page, which \
-         remu64 never maps and nothing compares"
-    );
-    assert!(
-        OFF_COMPAT_STACK as usize <= DATA_SIZE,
-        "the excursion's private stack must be inside the data allocation"
-    );
-    assert!(
-        OFF_COMPAT_STACK - HIGHEST_TRANSFER_BYTE >= 256,
-        "the excursion's private stack grows down out of its headroom and into \
-         a transfer area"
-    );
+    assert!(OFF_HOST as usize + 0x48 <= DATA_SIZE);
+    assert!(COMPAT_STACK_BYTES >= DISPATCH_HEADROOM + 8);
+    assert!(COMPAT_STACK_BYTES.is_multiple_of(16));
 };
 
 /// The exemptions this file owns: encodings **no case can be written for**
@@ -1544,6 +1533,22 @@ fn has_no_architectural_answer(code: Code) -> bool {
 #[cfg(test)]
 mod admission_context {
     use super::{X86State, assert_mode32_expressible};
+
+    #[test]
+    fn private_control_stack_keeps_its_full_dispatch_budget_outside_the_data_reservation() {
+        use super::{COMPAT_STACK_BYTES, DATA_SIZE, DISPATCH_HEADROOM, Mode32Oracle};
+        // Construction only: test Windows' actual placements, with no stub or
+        // exception. Do not write into a suspect overlap in order to detect it.
+        let oracle = Mode32Oracle::new();
+        let top = oracle.compat_stack() as usize;
+        let private = oracle.control_stack.base.as_ptr() as usize..top;
+        let data = oracle.data as usize;
+        let shared = data - DISPATCH_HEADROOM..data + DATA_SIZE;
+        assert_eq!(private.len(), COMPAT_STACK_BYTES);
+        assert_eq!(top % 16, 0);
+        assert!(private.contains(&(top - 8 - DISPATCH_HEADROOM)));
+        assert!(private.end <= shared.start || shared.end <= private.start);
+    }
 
     #[test]
     fn valid_boundary_input_is_not_modified() {
