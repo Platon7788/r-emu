@@ -758,6 +758,33 @@ fn scope_fixture() -> (Vec<u8>, u32) {
 }
 
 #[test]
+fn gs_seh_noexcept_keeps_its_name_and_reads_both_metadata_records() {
+    let (file, _) = scope_fixture();
+    let image = PeImage::load(&file).unwrap();
+    let base = image.base();
+    let memory = image.as_memory();
+    let info = read_unwind_info(&memory, base, INFO_GS_SEH).unwrap();
+    let read = |label: &str| {
+        let resolve = |_| Some(label.to_owned());
+        (
+            scope_table_of(&memory, base, &info, &resolve).unwrap(),
+            gs_handler_data_of(&memory, base, &info, &resolve).unwrap(),
+        )
+    };
+    let reference = read("__GSHandlerCheck_SEH");
+    assert_eq!(reference.0.as_ref().unwrap().entries.len(), 1);
+    assert_eq!(reference.1.as_ref().unwrap().cookie_offset, 0x60);
+    let name = "ucrtbase!__imp___GSHandlerCheck_SEH_noexcept";
+    assert_eq!(
+        HandlerKind::from_name(name).to_string(),
+        "__GSHandlerCheck_SEH_noexcept"
+    );
+    assert_eq!(read(name), reference);
+    assert_eq!(read("__GSHandlerCheck_SEH_noexcept_extra"), (None, None));
+    assert!(read("__C_specific_handler_noexcept").1.is_none());
+}
+
+#[test]
 fn named_noexcept_scope_metadata_does_not_alias_dispatch_identity() {
     let (file, _) = scope_fixture();
     let image = PeImage::load(&file).expect("fixture loads");

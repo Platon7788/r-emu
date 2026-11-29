@@ -2092,6 +2092,13 @@ mod host {
         let mut named = 0;
         for (rva, functions) in &handlers {
             let kind = identify_handler_by_code(&memory, base, *rva);
+            if matches!(&kind, Some(HandlerKind::Other(name)) if name == "__GSHandlerCheck_SEH_noexcept")
+            {
+                // Same real wrapper, contradicted delegate. A byte match alone
+                // must not grant the scope/GS layout to an unrelated handler.
+                let reject = |va| (va != base + u64::from(*rva)).then(|| "unrelated".to_owned());
+                assert_eq!(resolve_handler_kind(&memory, base, *rva, &reject), None);
+            }
             // ucrtbase.dll exports `__CxxFrameHandler3` and
             // `__C_specific_handler` (measured — the brief expected them
             // nameless): where a name exists, the shape must agree with it,

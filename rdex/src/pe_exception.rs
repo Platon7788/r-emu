@@ -1466,7 +1466,7 @@ pub(crate) fn resolve_indirect(
 /// | [`GsHandlerCheckSeh`](Self::GsHandlerCheckSeh) | `SCOPE_TABLE_AMD64`, **then** `GS_HANDLER_DATA` |
 /// | [`GsHandlerCheckEh`](Self::GsHandlerCheckEh) / [`GsHandlerCheckEh4`](Self::GsHandlerCheckEh4) | the `FuncInfo` RVA, then `GS_HANDLER_DATA` (task 3 reads the `FuncInfo`) |
 /// | [`CxxFrameHandler3`](Self::CxxFrameHandler3) / [`CxxFrameHandler4`](Self::CxxFrameHandler4) | the `FuncInfo` RVA (task 3) |
-/// | [`Other`](Self::Other) | unknown, except for the named `__C_specific_handler_noexcept` scope-table layout |
+/// | [`Other`](Self::Other) | unknown, except for the exact C and GS/SEH noexcept metadata layouts |
 ///
 /// **The GS data is a suffix, not a prefix.** The wave-6 brief said
 /// `scope_table_of` skips an 8-byte GS prefix before the scope table;
@@ -1543,6 +1543,11 @@ impl HandlerKind {
             .map(|name| HandlerKind::from_name(&name))
     }
 
+    // Preserve the noexcept dispatch identity; only its metadata layout is shared.
+    fn is_gs_seh_noexcept(&self) -> bool {
+        matches!(self, Self::Other(name) if name == "__GSHandlerCheck_SEH_noexcept")
+    }
+
     /// Whether this kind's handler data begins with a `SCOPE_TABLE_AMD64`.
     /// The named CRT noexcept wrapper shares the C scope-table layout, not
     /// its dispatch semantics. Keep its distinct name in [`Self::Other`].
@@ -1550,7 +1555,8 @@ impl HandlerKind {
         matches!(
             self,
             HandlerKind::CSpecificHandler | HandlerKind::GsHandlerCheckSeh
-        ) || matches!(self, HandlerKind::Other(name) if name == "__C_specific_handler_noexcept")
+        ) || self.is_gs_seh_noexcept()
+            || matches!(self, HandlerKind::Other(name) if name == "__C_specific_handler_noexcept")
     }
 
     /// Whether this kind's handler data carries a `GS_HANDLER_DATA`.
@@ -1561,7 +1567,7 @@ impl HandlerKind {
                 | HandlerKind::GsHandlerCheckSeh
                 | HandlerKind::GsHandlerCheckEh
                 | HandlerKind::GsHandlerCheckEh4
-        )
+        ) || self.is_gs_seh_noexcept()
     }
 }
 
@@ -1798,8 +1804,8 @@ pub fn read_gs_handler_data(memory: &dyn MemoryTrait, address: u64) -> Result<Gs
 
 /// The scope table of the function `info` describes: `Some` exactly when
 /// the handler resolves, through the caller's `handler_names`, to a kind
-/// whose data begins with a `SCOPE_TABLE_AMD64` — `__C_specific_handler`, its named noexcept wrapper, or
-/// `__GSHandlerCheck_SEH` — read at `info.language_data_rva` above `base`.
+/// whose data begins with a `SCOPE_TABLE_AMD64` — `__C_specific_handler`, `__GSHandlerCheck_SEH`,
+/// or their measured noexcept wrappers — read at `info.language_data_rva` above `base`.
 /// `None` for an info without a handler, a handler the resolver cannot
 /// name, and every other kind (a C++ `FuncInfo` is task 3's; a plain
 /// `__GSHandlerCheck` has no scopes). An unreadable or over-ceiling table
@@ -1862,7 +1868,7 @@ pub fn gs_handler_data_of(
     })?;
     let skip = match kind {
         HandlerKind::GsHandlerCheck => 0,
-        HandlerKind::GsHandlerCheckSeh => read_scope_table(memory, data)
+        ref scoped if scoped.has_scope_table() => read_scope_table(memory, data)
             .with_context(|| {
                 format!(
                     "reading the scope table before {kind}'s GS data in the module at {base:#x}"
@@ -2045,6 +2051,7 @@ struct HandlerShape {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShapeKind {
+    GsHandlerCheckSehNoexcept,
     CSpecificHandlerNoexcept,
     CxxFrameHandler3,
     CxxFrameHandler4,
@@ -2061,6 +2068,21 @@ pub use crate::limits::{MAX_HANDLER_SHAPE_BYTES, MAX_HANDLER_WRAP_DEPTH};
 /// The measured shapes — see [`HandlerShape`]. Byte lists from `dumpbin
 /// /disasm` of the builds named there, `rel32`s masked.
 const HANDLER_SHAPES: &[HandlerShape] = &[
+    // Entire ucrtbase body, labelled by Microsoft public symbols (PDB GUID
+    // 66a3e8df-b8b8-8614-6544-529e6a6dd4f4). Rel32 call operands move;
+    // the first call must resolve to the ordinary GS/SEH metadata consumer.
+    HandlerShape {
+        kind: ShapeKind::GsHandlerCheckSehNoexcept,
+        toolset: "ucrtbase (66a3e8df)",
+        bytes: &[
+            "48 89 5C 24 08 57 48 83 EC 20 49 8B F8 48 8B D9",
+            "E8 ?? ?? ?? ?? F6 43 04 66 75 0D 81 3B 63 73 6D",
+            "E0 75 05 83 F8 01 74 0B 48 8B 5C 24 30 48 83 C4",
+            "20 5F C3 E8 ?? ?? ?? ?? 48 89 18 E8 ?? ?? ?? ??",
+            "48 89 38 E8 ?? ?? ?? ?? CC",
+        ],
+        wrapped_rel32_at: Some(17),
+    },
     // Full PDB-named /MT body; independently identical (apart from call
     // displacements) to the named ucrtbase export. Verify the delegate too.
     HandlerShape {
@@ -2347,7 +2369,9 @@ fn identify_handler(
             ShapeKind::CSpecificHandler => HandlerKind::CSpecificHandler,
             ShapeKind::GsHandlerCheck => HandlerKind::GsHandlerCheck,
             ShapeKind::GsHandlerCheckSeh => HandlerKind::GsHandlerCheckSeh,
-            ShapeKind::GsHandlerCheckEhEither | ShapeKind::CSpecificHandlerNoexcept => {
+            ShapeKind::GsHandlerCheckEhEither
+            | ShapeKind::CSpecificHandlerNoexcept
+            | ShapeKind::GsHandlerCheckSehNoexcept => {
                 // The wrap budget, spent here: a wrapper reached from a
                 // wrapper is not identified, so a cycle cannot recurse.
                 let wraps_left = wraps_left.checked_sub(1)?;
@@ -2357,6 +2381,9 @@ fn identify_handler(
                     u32::try_from(i64::from(rva) + at as i64 + 4 + i64::from(disp)).ok()?;
                 let callee = wrapped_kind(memory, base, target, handler_names, wraps_left)?;
                 match (shape.kind, callee) {
+                    (ShapeKind::GsHandlerCheckSehNoexcept, HandlerKind::GsHandlerCheckSeh) => {
+                        HandlerKind::from_name("__GSHandlerCheck_SEH_noexcept")
+                    }
                     (ShapeKind::CSpecificHandlerNoexcept, HandlerKind::CSpecificHandler) => {
                         // The two calls that obtain the CRT context must resolve
                         // to the same address in both measured bodies.
