@@ -1,36 +1,28 @@
+//! The same immediate selects different counts for 32- and 64-bit RORX.
 use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait};
 
-fn main() {
-    let mut engine = Engine::new(EngineMode::Mode64);
-    engine.memory.map(0x1000, 0x2000, Permission::ALL).unwrap();
-
-    // Test basic rotation: rotate 0x12345678 right by 4 bits
-    // Expected: 0x81234567
-    let code = vec![
-        0x48, 0xC7, 0xC0, 0x78, 0x56, 0x34, 0x12, // mov rax, 0x12345678
-        0xC4, 0xE3, 0xFB, 0xF0, 0xD8, 0x04, // rorx rbx, rax, 4
-    ];
-
-    engine.memory.write(0x1000, &code).unwrap();
-
-    println!("Before execution:");
-    println!("RAX: 0x{:016x}", engine.reg_read(Register::RAX));
-    println!("RBX: 0x{:016x}", engine.reg_read(Register::RBX));
-
-    engine
-        .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
-        .unwrap();
-
-    println!("\nAfter execution:");
-    println!("RAX: 0x{:016x}", engine.reg_read(Register::RAX));
-    println!("RBX: 0x{:016x}", engine.reg_read(Register::RBX));
-
-    // Manual calculation
-    let src = 0x12345678u64;
-    let result = src.rotate_right(4);
-    println!("\nExpected RBX: 0x{:016x}", result);
-    println!(
-        "Expected (32-bit): 0x{:016x}",
-        (0x12345678u32).rotate_right(4) as u64
-    );
+#[test]
+fn operand_width_controls_count_and_destination_writeback() {
+    let src = 0xfedc_ba98_1234_5678_u64;
+    for (vex, expected) in [
+        (0x7b, u64::from((src as u32).rotate_right(36))),
+        (0xfb, src.rotate_right(36)),
+    ] {
+        let mut engine = Engine::new(EngineMode::Mode64);
+        // rorx ebx, eax, 36 / rorx rbx, rax, 36
+        let code = [0xc4, 0xe3, vex, 0xf0, 0xd8, 36];
+        engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+        engine.memory.write_code(0x1000, &code).unwrap();
+        engine.reg_write(Register::RAX, src);
+        engine.reg_write(Register::RBX, u64::MAX);
+        engine
+            .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 1)
+            .unwrap();
+        assert_eq!(
+            engine.reg_read(Register::RBX),
+            expected,
+            "VEX byte {vex:#x}"
+        );
+        assert_eq!(engine.reg_read(Register::RAX), src);
+    }
 }

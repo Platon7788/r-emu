@@ -744,11 +744,25 @@ fn listed_tests(stdout: &str) -> Option<usize> {
 /// one iteration per case makes most of this binary's coverage checks unmet, so
 /// a *correct* census run exits non-zero — but libtest's result line can.
 ///
-/// This is the test for **this binary's own** census child only. A
-/// hand-written sibling has no such excuse, and [`crate::census_sibling::child_failed`]
+/// Both census paths require at least one completed test, not merely libtest
+/// starting. A hand-written sibling additionally has to pass, and [`crate::census_sibling::child_failed`]
 /// holds it to a pass.
 fn ran_a_suite(text: &str) -> bool {
-    text.lines().any(|line| line.starts_with("test result:"))
+    text.lines().any(|line| {
+        let Some(counts) = line
+            .strip_prefix("test result: ok. ")
+            .or_else(|| line.strip_prefix("test result: FAILED. "))
+        else {
+            return false;
+        };
+        let mut fields = counts.split("; ");
+        let count =
+            |field: Option<&str>, suffix: &str| field?.strip_suffix(suffix)?.parse::<usize>().ok();
+        matches!(
+            (count(fields.next(), " passed"), count(fields.next(), " failed")),
+            (Some(passed), Some(failed)) if passed > 0 || failed > 0
+        )
+    })
 }
 
 /// The rows a child said on stderr it could not write to its census file
@@ -893,7 +907,7 @@ fn census_run() -> &'static CensusRun {
         );
         assert!(
             ran_a_suite(&stdout) || ran_a_suite(&stderr),
-            "the census run produced no libtest result line, so it did not run \
+            "the census run reported no completed libtest tests, so it did not run \
              the suite and its count of {} names means nothing.\nstdout:\n\
              {stdout}\nstderr:\n{stderr}",
             census_names(&census).len()
@@ -3402,7 +3416,7 @@ struct HandWritten {
     /// higher, a number taken over a tree that no longer exists would have been
     /// reported as the tree's own.
     stale: Vec<String>,
-    /// Binaries that produced no libtest result line, so they did not run.
+    /// Binaries that did not report any completed libtest tests.
     /// Must be empty, for the reason [`census_run`] gives about its own child.
     silent: Vec<String>,
     /// Binaries that ran but did not pass, each with why
@@ -4026,7 +4040,7 @@ fn the_population_nothing_checks() {
     );
     assert!(
         hand.silent.is_empty(),
-        "these test binaries produced no libtest result line, so they did not \
+        "these test binaries reported no completed libtest tests, so they did not \
          run and the encodings they would have executed are being reported as \
          checked by nothing: {:?}",
         hand.silent
@@ -4428,11 +4442,18 @@ mode32-census: counters32::the_loop_family_counts_in_ecx\tloop
         assert!(lost[0].contains("Access is denied"), "{lost:?}");
     }
 
-    /// This binary's own census child's exit status is ignored, so this line
-    /// is the only evidence that its suite ran at all.
+    /// A result must count executed tests; ignored or filtered tests do not count.
     #[test]
     fn a_result_line_is_what_proves_the_child_ran() {
         assert!(ran_a_suite("test result: FAILED. 84 passed; 185 failed\n"));
+        assert!(ran_a_suite(
+            "test result: ok. 1 passed; 0 failed; 0 ignored"
+        ));
+        assert!(ran_a_suite("test result: FAILED. 0 passed; 1 failed"));
+        assert!(!ran_a_suite(
+            "test result: ok. 0 passed; 0 failed; 2 ignored; 9 filtered out"
+        ));
+        assert!(!ran_a_suite("test result: ok. invalid passed; 1 failed"));
         assert!(!ran_a_suite("error[E0432]: unresolved import\n"));
     }
 
