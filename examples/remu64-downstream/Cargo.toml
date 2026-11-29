@@ -78,3 +78,7 @@ crate-type = ["cdylib"]
 [[test]]
 name = "x87_fyl2x_power"
 path = "../../remu64/tests/x87_fyl2x_power_test.rs"
+
+[[test]]
+name = "compiled_mix_slices"
+path = "../../remu64/tests/compiled_mix_slices_test.rs"

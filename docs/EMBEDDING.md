@@ -419,6 +419,20 @@ stack, not a clone of the process. XOR's undefined final AF is recorded but
 excluded from equality. The until address (a Win64 return sentinel) is a
 64-bit integer: do not parse the JSON with a binary64-only number type.
 
+The core kit also tests pausing inside this leaf without the DLL or Unicorn.
+From the extracted `host/` directory, run:
+
+```text
+cargo +stable --config ../engine-kit/.cargo/config.toml test --locked --offline --release --test compiled_mix_slices
+```
+
+The guest is Win64 on either Windows host width. For each of 581 argument
+pairs the test starts from the same two page images, then either runs to the
+return address or stops after instruction 1, 2 or 3 and continues from the
+reported RIP. It checks the register state, defined flags and cumulative
+instruction count at the stop, and both complete page images at return. This
+is an arithmetic and resume check, not a fresh compiler or peer measurement.
+
 On an approved host, pass `--collect --core-sha256 $approvedCoreSha` to the
 Python command and redirect its stdout to `mix-peer.json`. Accept only exit
 zero. The core pin comes from outside the receipt. Verify that acquisition
