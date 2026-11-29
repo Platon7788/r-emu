@@ -165,7 +165,7 @@ fn v1_keys_and_vectres_entries_are_vectres_on_every_folder() {
             }
             continue;
         }
-        let (_, snapshot) = open(root, folder);
+        let (loaded, snapshot) = open(root, folder);
         let (lines, rgn, _) = snapshot.legacy_plan_for_oracle().unwrap().unwrap();
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
         if lines.len() != theirs.p_lines || sha256_hex(&text) != theirs.p_hash {
@@ -204,11 +204,8 @@ fn v1_keys_and_vectres_entries_are_vectres_on_every_folder() {
             matched += 1;
         }
         let rgn: BTreeMap<String, u64> = rgn.into_iter().collect();
-        if rgn != theirs.rgn {
-            wrong.push(format!(
-                "{folder}: replayed RGN {rgn:?}, VectRE's {:?}",
-                theirs.rgn
-            ));
+        if let Some(reason) = rgn_difference(&rgn, &theirs.rgn, loaded.diagnostics()) {
+            wrong.push(format!("{folder}: {reason}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -219,6 +216,53 @@ fn v1_keys_and_vectres_entries_are_vectres_on_every_folder() {
 // ---------------------------------------------------------------------------
 // The RGN → PE table (HANDOFF section 1, "Opening a dumper folder")
 // ---------------------------------------------------------------------------
+
+/// Keep the reference comparison exact. If its file-read count changed, include
+/// the loader's already bounded file findings: a count or hash alone cannot
+/// distinguish an absent input from a denied read. These are context, not an
+/// alternative source of expected counts, and require no additional filesystem I/O.
+fn rgn_difference(
+    observed: &BTreeMap<String, u64>,
+    expected: &BTreeMap<String, u64>,
+    diagnostics: &rdex::Diagnostics,
+) -> Option<String> {
+    use std::fmt::Write as _;
+    if observed == expected {
+        return None;
+    }
+    let mut reason = format!("replayed RGN {observed:?}, VectRE's {expected:?}");
+    if observed.get("RGN0011") != expected.get("RGN0011") {
+        for entry in diagnostics.by_code(rdex::diagnostics::DUMP_FOLDER_FILE_UNUSABLE) {
+            write!(reason, "; loader {}: {}", entry.code, entry.message).unwrap();
+        }
+    }
+    Some(reason)
+}
+
+#[test]
+fn file_read_context_explains_a_mismatch_but_never_changes_the_verdict() {
+    let empty = BTreeMap::new();
+    let reads = BTreeMap::from([("RGN0011".to_string(), 1)]);
+    let other = BTreeMap::from([("RGN0012".to_string(), 1)]);
+    let mut diagnostics = rdex::Diagnostics::new();
+    diagnostics.push(rdex::diagnostics::Refusal::degraded(
+        "dump folder",
+        "fixture input unavailable",
+        rdex::diagnostics::DUMP_FOLDER_FILE_UNUSABLE,
+    ));
+    assert!(rgn_difference(&reads, &reads, &diagnostics).is_none());
+    let read = rgn_difference(&reads, &empty, &diagnostics).unwrap();
+    assert!(
+        read.contains("loader PE0282: fixture input unavailable"),
+        "{read}"
+    );
+    assert!(
+        !rgn_difference(&other, &empty, &diagnostics)
+            .unwrap()
+            .contains("loader")
+    );
+    assert!(rgn_difference(&reads, &empty, &rdex::Diagnostics::new()).is_some());
+}
 
 /// How many one aggregated finding of `code` counted, over every entry
 /// whose message holds `reason` (the count is the first ` (N: ` or ` (N)`
