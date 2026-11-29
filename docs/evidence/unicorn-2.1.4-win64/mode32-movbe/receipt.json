@@ -1,0 +1,33 @@
+{
+  "main": "846d1e3793346c90acdb8f918e88d773cf911a2a",
+  "peer_version": "2.1.4",
+  "dll_sha256": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1",
+  "mode": 32,
+  "clocked": false,
+  "hardware": "PE32 i386 compile-time MOVBE instructions",
+  "covered": "EAX, six defined status flags, 24 bytes including guards, guest EDX and next EIP; four register/memory forms, 256 seeded operands per form",
+  "inputs_sha256": "28cfd0cef24352263ec8f60969c95fba6323487ed21c136d5b0262d64bb232a9",
+  "witness_sha256": "e91e849410c7ce00abbc7dd2d7c215fb681072281b953f1358fbb74962bdd109",
+  "profiles": {
+    "default": {
+      "model_ids": [
+        19
+      ],
+      "outcomes": {
+        "match": 1024
+      },
+      "examples": []
+    },
+    "Haswell": {
+      "model_ids": [
+        19
+      ],
+      "outcomes": {
+        "match": 1024
+      },
+      "examples": []
+    }
+  },
+  "rows_sha256": "fdc0a66ac3adeb4ce8c5ffa6e3f1d5e774804a1a01653a95fb2faad0601fbb24",
+  "unique_peer_models": 1
+}
