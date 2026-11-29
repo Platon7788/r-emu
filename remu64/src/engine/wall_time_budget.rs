@@ -38,10 +38,7 @@ impl WallTimeBudget {
             self.since = None;
         }
     }
-    fn check(&self) -> Result<()> {
-        let Some(limit) = self.limit else {
-            return Ok(());
-        };
+    fn check_active(&self, limit: Duration) -> Result<()> {
         let spent = self.elapsed();
         if spent >= limit {
             return Err(EmulatorError::BudgetExhausted {
@@ -103,8 +100,12 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     pub fn wall_time_budget(&self) -> Option<(Duration, Duration)> {
         self.wall.limit.map(|limit| (limit, self.wall.elapsed()))
     }
+    #[inline]
     pub(super) fn check_wall_time(&self) -> Result<()> {
-        self.wall.check()
+        match self.wall.limit {
+            None => Ok(()),
+            Some(limit) => self.wall.check_active(limit),
+        }
     }
 }
 
