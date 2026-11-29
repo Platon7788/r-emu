@@ -413,19 +413,47 @@ struct DumpFile(std::path::PathBuf);
 
 impl DumpFile {
     fn new(name: &str, bytes: &[u8]) -> Self {
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "rdex-test-{}-{}-{name}.dmp",
-            std::process::id(),
-            // Distinguish concurrently-running tests within one process.
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, bytes).expect("write fixture dump");
-        DumpFile(path)
+        Self(Self::write_unique(name, bytes))
     }
+
+    fn write_unique(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir();
+        let pid = std::process::id();
+        Self::write_first_available(
+            bytes,
+            std::iter::repeat_with(|| {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                root.join(format!("rdex-test-{pid}-{id}-{name}.dmp"))
+            }),
+        )
+    }
+
+    fn write_first_available(
+        bytes: &[u8],
+        candidates: impl IntoIterator<Item = std::path::PathBuf>,
+    ) -> std::path::PathBuf {
+        use std::io::{ErrorKind, Write};
+        for path in candidates {
+            // A counter separates concurrent callers. Exclusive creation also
+            // protects an existing fixture left by an earlier process with this PID.
+            let mut file = match std::fs::File::create_new(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("creating fixture {}: {e}", path.display()),
+            };
+            let result = file.write_all(bytes);
+            drop(file);
+            if let Err(e) = result {
+                let _ = std::fs::remove_file(&path);
+                panic!("writing fixture {}: {e}", path.display());
+            }
+            return path;
+        }
+        panic!("no unused dump fixture path");
+    }
+
     fn path(&self) -> &std::path::Path {
         &self.0
     }
@@ -435,6 +463,26 @@ impl Drop for DumpFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+#[test]
+fn two_dump_fixtures_cannot_overwrite_or_remove_each_other() {
+    // Reserve a real candidate, then deliberately offer it to a second writer.
+    // No scheduler timing or clock precision is needed to exercise the retry.
+    let first = DumpFile::new("collision", b"first");
+    let spare = DumpFile::new("collision", b"spare");
+    let next = spare.path().to_owned();
+    drop(spare);
+    let second = DumpFile(DumpFile::write_first_available(
+        b"second",
+        [first.path().to_owned(), next.clone()],
+    ));
+    assert_eq!(second.path(), next);
+    assert_eq!(std::fs::read(first.path()).unwrap(), b"first");
+    assert_eq!(std::fs::read(second.path()).unwrap(), b"second");
+    drop(second);
+    assert!(!next.try_exists().unwrap());
+    assert_eq!(std::fs::read(first.path()).unwrap(), b"first");
 }
 
 const CODE_BASE: u64 = 0x0001_0000;
@@ -1701,16 +1749,7 @@ fn the_mapping_lives_exactly_as_long_as_the_things_that_use_it() {
     // outlive the loader).
     //
     // Deliberately not a `DumpFile`: this test owns the file's lifetime.
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "rdex-test-{}-{}-owned.dmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::write(&path, build_minidump(&standard_spec(ARCH_AMD64, true))).unwrap();
+    let path = DumpFile::write_unique("owned", &build_minidump(&standard_spec(ARCH_AMD64, true)));
 
     let memory = {
         let loader = MinidumpLoader::load(&path).unwrap();
