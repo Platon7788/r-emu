@@ -531,7 +531,16 @@ fields are restored. A store that completed before a later error remains in
 memory. To reuse a clean memory image, reset an appropriate CoW overlay
 separately; this discards **all** its changes, not just this call's stores.
 For a deliberately checkpointed or resumable run, keep using the explicit
-`context_save` / `context_restore` pair instead.
+`context_save` / `context_restore` pair instead. Save after a completed instruction and
+resume at the saved RIP. A separately initialized engine needs its own code
+and memory mappings: the CPU context includes the live x87 stack, tags and
+control word, not the pointed-to bytes. The offline ZIP contains a test that
+resumes after `FSINCOS` and checks the exact bytes of a ten-byte store spanning
+two mapped pages. Run it from `host/`:
+
+```text
+cargo +stable --config ../engine-kit/.cargo/config.toml test --locked --offline --test x87_context
+```
 
 **Forking both CPU and memory.** If independent numerical calls need the
 parent's *current* registers and dirty pages, clone the configured

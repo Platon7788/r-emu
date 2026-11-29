@@ -43,6 +43,14 @@ the same locked dependencies as the client, and no maintainer-only tools:
 
     {TEST} -- --test-threads=1
 
+To exercise an x87 CPU checkpoint followed by a ten-byte store across two
+mapped pages, run just the downstream context contract:
+
+    cargo +stable --config ../engine-kit/.cargo/config.toml test --locked --offline --test x87_context
+
+Restoring registers does not restore memory. Supply the destination engine
+with the code and data it should see before resuming at the saved RIP.
+
 STATUS.json lists the public test targets. This is not the full release gate.
 
 To embed the core in another project, add remu64 as a path dependency pointing
