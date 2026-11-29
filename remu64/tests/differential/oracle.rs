@@ -1093,21 +1093,9 @@ impl Mode32Oracle {
         self.fault = record;
     }
 
-    /// Run the compiled excursion against `state` over `stack` and report what
-    /// the hardware produced.
-    pub fn run(&mut self, state: &X86State, stack: &[u8]) -> (X86State, Vec<u8>) {
-        self.run_with_draw(state, stack, None)
-    }
-
-    /// Include the originating draw in admission failures. Direct callers
-    /// without a generated case keep the same checks and messages.
-    pub fn run_with_draw(
-        &mut self,
-        state: &X86State,
-        stack: &[u8],
-        draw: Option<(&str, usize)>,
-    ) -> (X86State, Vec<u8>) {
-        let guest_start = self.guest_start.expect("run() before successful compile()");
+    /// Serialize exactly what the 32-bit preparation sequence will read.
+    /// Separate from entering native code so the boundary can be checked as data.
+    fn stage_input(&mut self, state: &X86State, stack: &[u8], draw: Option<(&str, usize)>) {
         assert_eq!(stack.len(), STACK_HI - STACK_LO);
         assert_mode32_expressible(state, draw);
 
@@ -1143,7 +1131,27 @@ impl Mode32Oracle {
                 self.data.add(STACK_LO),
                 STACK_HI - STACK_LO,
             );
+        }
+    }
 
+    /// Run the compiled excursion against `state` over `stack` and report what
+    /// the hardware produced.
+    pub fn run(&mut self, state: &X86State, stack: &[u8]) -> (X86State, Vec<u8>) {
+        self.run_with_draw(state, stack, None)
+    }
+
+    /// Include the originating draw in admission failures. Direct callers
+    /// without a generated case keep the same checks and messages.
+    pub fn run_with_draw(
+        &mut self,
+        state: &X86State,
+        stack: &[u8],
+        draw: Option<(&str, usize)>,
+    ) -> (X86State, Vec<u8>) {
+        let guest_start = self.guest_start.expect("run() before successful compile()");
+        self.stage_input(state, stack, draw);
+
+        unsafe {
             // Landing is the 64-bit trampoline. Measured: CONTEXT.SegCs is
             // COMPAT32_CS at the fault, but CONTINUE_EXECUTION with only Rip
             // rewritten resumes long-mode code; a 32-bit retf gadget dies #GP.
@@ -1653,6 +1661,110 @@ mod admission_context {
         };
         o.publish_guest_fault(Some(guest), first, None);
         assert_eq!(o.last_fault(), Some(guest));
+    }
+
+    /// Exercise both halves of setup (the Rust writer and the assembled reader).
+    /// Stop before MOVBE, never enter compatibility mode on the host, and give
+    /// simulated setup no write access to the oracle's transfer or guest data.
+    #[test]
+    fn movbe_store_inputs_reach_the_guest_boundary_intact() {
+        use super::{
+            DATA_SIZE, Mode32Oracle, OFF_BODY32, OFF_TRAMPOLINE, PAGE_SIZE, RFLAGS_BASE, STACK_HI,
+            STACK_LO, STATE_FLAGS,
+        };
+        use crate::state::{GPR_REGS, XMM_REGS};
+        use crate::{
+            Case, DEFAULT_SEED, Rng, X87_SRC_B, apply_pins, asm32, gen_state, narrow_to_mode32,
+            seed_for,
+        };
+        use iced_x86::code_asm::{dword_ptr, eax, esp};
+        use remu64::memory::MemoryTrait as _;
+        use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register};
+
+        let mut o = Mode32Oracle::new();
+        let case = Case::mode32(
+            "mode32 movbe m32,eax",
+            asm32(|a| a.movbe(dword_ptr(esp + X87_SRC_B + 1), eax)),
+        );
+        let data = o.data_base();
+        let code = o.code as u64;
+        let begin = code + OFF_BODY32 as u64;
+        let (bytes, end) = o
+            .body32_stub(&case.insn, begin, code + OFF_TRAMPOLINE as u64)
+            .unwrap();
+        let prefix = &bytes[..(end - begin) as usize];
+        let private_top = u64::from(o.compat_stack());
+        let mut stack = vec![0; STACK_HI - STACK_LO];
+        let mut rng = Rng::new(seed_for(DEFAULT_SEED, &case.name));
+        for draw in 0..256 {
+            let mut wanted = narrow_to_mode32(&gen_state(
+                &mut rng,
+                o.stack_pointer(),
+                case.lanes,
+                case.kind,
+                false,
+            ));
+            apply_pins(&case, &mut wanted);
+            for chunk in stack.chunks_mut(8) {
+                chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
+            }
+            if draw == 29 {
+                assert_eq!(
+                    [
+                        wanted.gpr[0],
+                        wanted.gpr[1],
+                        wanted.gpr[2],
+                        wanted.gpr[3],
+                        wanted.gpr[5],
+                        wanted.gpr[6],
+                        wanted.gpr[7]
+                    ],
+                    [0xaaaaaaaa, 0, 0xfffffffd, 0x7ffffffe, 0x1f, 0xf, 0x7f],
+                    "not the recorded MOVBE stream"
+                );
+            }
+            o.stage_input(&wanted, &stack, Some((&case.name, draw)));
+            // SAFETY: the oracle owns a VirtualAlloc-initialized DATA_SIZE-byte
+            // region, still live here, without concurrent access.
+            let staged = unsafe { std::slice::from_raw_parts(o.data, DATA_SIZE) };
+            let rw = Permission::READ | Permission::WRITE;
+            let mut e: Engine<OwnedMemory> = Engine::new(EngineMode::Mode32);
+            e.memory.map(code, PAGE_SIZE, rw).unwrap();
+            e.memory.write(begin, prefix).unwrap();
+            e.memory
+                .protect(code, PAGE_SIZE, Permission::READ | Permission::EXEC)
+                .unwrap();
+            e.memory.map(data, DATA_SIZE, rw).unwrap();
+            e.memory.write(data, staged).unwrap();
+            e.memory.protect(data, DATA_SIZE, Permission::READ).unwrap();
+            e.memory
+                .map(private_top - PAGE_SIZE as u64, PAGE_SIZE, rw)
+                .unwrap();
+            e.reg_write(Register::ESP, private_top);
+            e.emu_start(begin, end, 0, 64).unwrap();
+            assert_eq!(
+                e.reg_read(Register::RIP),
+                end,
+                "draw {draw}: setup did not finish"
+            );
+            for (i, r) in GPR_REGS[..8].iter().enumerate() {
+                assert_eq!(e.reg_read(*r), wanted.gpr[i], "draw {draw}: GPR {i}");
+            }
+            for (i, r) in XMM_REGS[..8].iter().enumerate() {
+                assert_eq!(e.xmm_read(*r), wanted.xmm[i], "draw {draw}: XMM {i}");
+            }
+            assert_eq!(
+                e.flags_read().bits(),
+                RFLAGS_BASE | (wanted.rflags & STATE_FLAGS),
+                "draw {draw}: EFLAGS"
+            );
+            assert_eq!(e.cpu.mxcsr, wanted.mxcsr, "draw {draw}: MXCSR");
+            assert_eq!(
+                &staged[STACK_LO..STACK_HI],
+                stack.as_slice(),
+                "draw {draw}: staged guest stack"
+            );
+        }
     }
 
     #[test]
