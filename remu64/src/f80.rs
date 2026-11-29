@@ -1012,9 +1012,9 @@ pub(crate) fn mul(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
     )
 }
 
-/// Finite positive x, other than a power of two: approximate log2(x) as
-/// sign * magnitude * 2^scale. Keep guard bits for the final multiply by y.
-fn log2_parts(x: F80) -> (bool, u128, i32) {
+/// Given z = (zn / 2^96) / 2^shift, return 2*atanh(z)/ln(2)
+/// in units of 2^(-96-shift). Retain relative precision even for tiny z.
+fn atanh_log2(zn: u128, shift: u32) -> u128 {
     const Q: u128 = 1 << 96;
     // round((2/ln(2)) * 2^96)
     const TWO_LOG2_E: u128 = 0x2_e2a8_eca5_705f_c2ee_fa1f_fb42;
@@ -1028,6 +1028,24 @@ fn log2_parts(x: F80) -> (bool, u128, i32) {
         ah * bh + ((ah * bl + al * bh + ((al * bl) >> 48)) >> 48)
     }
 
+    let z = zn.checked_shr(shift).unwrap_or(0);
+    let z2 = product(z, z);
+    // atanh(z)/z = 1 + z^2/3 + z^4/5 + ... . Positive terms decrease
+    // by at least a factor of 9 (z <= 1/3); stop when the contribution is below Q96.
+    let mut sum = Q;
+    let mut power = z2;
+    let mut odd = 3;
+    while power >= odd {
+        sum += power / odd;
+        power = product(power, z2);
+        odd += 2;
+    }
+    product(product(zn, sum), TWO_LOG2_E)
+}
+
+/// Finite positive x, other than a power of two: approximate log2(x) as
+/// sign * magnitude * 2^scale. Keep guard bits for the final multiply by y.
+fn log2_parts(x: F80) -> (bool, u128, i32) {
     let (_, mut e, sig) = x.decompose();
     let sig = u128::from(sig);
     // x = 2^e * m, with 3/4 <= m <= 3/2. Around one the *integer*
@@ -1052,19 +1070,7 @@ fn log2_parts(x: F80) -> (bool, u128, i32) {
         zn = (zn << 32) | (rem / denom);
         rem %= denom;
     }
-    let z = zn >> shift;
-    let z2 = product(z, z);
-    // atanh(z)/z = 1 + z^2/3 + z^4/5 + ... . Positive terms decrease
-    // by at least a factor of 25; stop when the contribution is below Q96.
-    let mut sum = Q;
-    let mut power = z2;
-    let mut odd = 3;
-    while power >= odd {
-        sum += power / odd;
-        power = product(power, z2);
-        odd += 2;
-    }
-    let frac = product(product(zn, sum), TWO_LOG2_E);
+    let frac = atanh_log2(zn, shift);
     if e == 0 {
         return (below, frac, -96 - shift as i32);
     }
@@ -1098,6 +1104,11 @@ pub(crate) fn mul_log2(x: F80, y: F80, mode: RoundingMode) -> F80 {
     }
     let (log_sign, mag, scale) = log2_parts(x);
     debug_assert_eq!(log_sign, negative);
+    scaled_log_product(y, sign, mag, scale, mode)
+}
+
+/// Multiply a finite nonzero y by the unrounded logarithm magnitude.
+fn scaled_log_product(y: F80, sign: bool, mag: u128, scale: i32, mode: RoundingMode) -> F80 {
     let (_, ye, ym) = y.decompose();
     let shift = mag.leading_zeros();
     let log = mag << shift;
@@ -1115,6 +1126,50 @@ pub(crate) fn mul_log2(x: F80, y: F80, mode: RoundingMode) -> F80 {
         ((hi << 1) | u128::from(lo >> 63), (lo << 1) != 0)
     };
     round_pack(sign, exp, sig, sticky, 64, mode)
+}
+
+/// FYL2XP1 with already-screened operands. Its specified finite interval
+/// is contained in |x| < 1/2. Outside that half-unit window preserve the
+/// existing host approximation; no numerical accuracy is promised there.
+pub(crate) fn mul_log2p1(x: F80, y: F80, mode: RoundingMode) -> F80 {
+    if x.biased_exponent() >= (BIAS - 1) as u16 {
+        return F80::from_f64(y.to_f64() * x.to_f64().ln_1p() / std::f64::consts::LN_2);
+    }
+    if x.is_zero() || y.is_zero() || y.is_infinite() {
+        // log2(1+x) has the sign of x, including either signed zero.
+        return mul(x, y, 64, mode);
+    }
+
+    // log2(1+x) = 2*atanh(x/(2+x))/ln(2). Keep x's exponent separate
+    // rather than form 1+x. Even the smallest subnormal x can be paired
+    // with a large y to produce an ordinary, nonzero final answer.
+    let (negative, e, sig) = x.decompose();
+    let shift = (-1 - e) as u32;
+    const Q: u128 = 1 << 96;
+    let num = u128::from(sig) << 32; // Q96 times the normalized mantissa / 2
+    let x_q96 = num.checked_shr(shift).unwrap_or(0);
+    let denom = if negative {
+        2 * Q - x_q96
+    } else {
+        2 * Q + x_q96
+    };
+    // zn/Q ~= (mantissa/2)/(2+x). Four base-2^24 quotient digits keep
+    // the shifted remainder below 2^123, even at the largest denominator.
+    let mut rem = num;
+    let mut zn = 0;
+    for _ in 0..4 {
+        rem <<= 24;
+        zn = (zn << 24) | (rem / denom);
+        rem %= denom;
+    }
+    let mag = atanh_log2(zn, shift);
+    scaled_log_product(
+        y,
+        negative ^ y.is_sign_negative(),
+        mag,
+        -96 - shift as i32,
+        mode,
+    )
 }
 
 pub(crate) fn div(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {

@@ -1921,16 +1921,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// FYL2XP1: compute ST(1) * log2(ST(0) + 1), then pop. `ln_1p` keeps the
-    /// accuracy near ST(0) = 0 that `(st0 + 1.0).log2()` would throw away, then
-    /// the divide by `ln 2` converts to base 2. See `execute_f2xm1`, and
-    /// `execute_fyl2x` on why this goes through [`x87_binary`].
+    /// FYL2XP1: compute ST(1) * log2(1 + ST(0)), then pop. The log kernel
+    /// keeps the small operand rather than rounding 1 + ST(0) first.
     pub(crate) fn execute_fyl2xp1(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
-        let result = x87_binary(st0, st1, |x, y| {
-            F80::from_f64(y.to_f64() * x.to_f64().ln_1p() / std::f64::consts::LN_2)
-        });
+        let (_, mode) = self.x87_rounding();
+        let result = x87_binary(st0, st1, |x, y| f80::mul_log2p1(x, y, mode));
         self.note_transcendental_invalid(st0, st1, result);
         self.engine.cpu.fpu.write_st(1, result);
         self.engine.cpu.fpu.pop();

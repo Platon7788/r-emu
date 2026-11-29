@@ -90,12 +90,44 @@ fn fyl2x_keeps_the_full_domain_and_signed_special_values() {
         (0x3fff, 0x8000000000000001, 0x7fff, 0x8000000000000000, 0x7fff, 0x8000000000000000),
         (0x3ffe, 0xffffffffffffffff, 0x8000, 0x0000000000000000, 0x0000, 0x0000000000000000),
     ];
+    check_log_rows(0xf1, rows);
+}
+
+// Independent high-precision log1p(x)/ln(2), rounded to nearest.
+// Includes the nearest in-domain points at both ends, signed zero, tiny
+// subnormals and opposing exponents that would first overflow or underflow f64.
+#[test]
+fn fyl2xp1_keeps_tiny_inputs_until_the_final_product() {
+    #[rustfmt::skip]
+    let rows = &[
+        (0x305f, 0x8000000000000000, 0x4f9f, 0x8000000000000000, 0x3fff, 0xb8aa3b295c17f0bc),
+        (0xb05f, 0x8000000000000000, 0x4f9f, 0x8000000000000000, 0xbfff, 0xb8aa3b295c17f0bc),
+        (0x3ffd, 0xd413cccfe7799211, 0x3fff, 0x8000000000000000, 0x3ffe, 0x8000000000000000),
+        (0xbffd, 0x95f619980c4336f7, 0x3fff, 0x8000000000000000, 0xbffd, 0xffffffffffffffff),
+        (0x0000, 0x0000000000000001, 0x7ffe, 0x8000000000000000, 0x3fc1, 0xb8aa3b295c17f0bc),
+        (0x8000, 0x0000000000000001, 0x7ffe, 0x8000000000000001, 0xbfc1, 0xb8aa3b295c17f0bd),
+        (0x0001, 0x8000000000000000, 0x0001, 0x8000000000000000, 0x0000, 0x0000000000000000),
+        (0x3ffc, 0x8000000000000001, 0x0000, 0x0000000000000001, 0x0000, 0x0000000000000000),
+        (0x3feb, 0x8000000000000001, 0x4002, 0xffffffffffffffff, 0x3fef, 0xb8aa35640a7c33ed),
+        (0x3fbe, 0x8000000000000000, 0x3fff, 0x8000000000000000, 0x3fbe, 0xb8aa3b295c17f0bc),
+        (0x3f9f, 0x8000000000000000, 0xbfff, 0x8000000000000000, 0xbf9f, 0xb8aa3b295c17f0bc),
+        (0x3f9e, 0xffffffffffffffff, 0x3fff, 0x8000000000000000, 0x3f9f, 0xb8aa3b295c17f0bb),
+        (0x0000, 0x0000000000000000, 0x3fff, 0x8000000000000000, 0x0000, 0x0000000000000000),
+        (0x8000, 0x0000000000000000, 0x3fff, 0x8000000000000000, 0x8000, 0x0000000000000000),
+        (0x0000, 0x0000000000000000, 0x7fff, 0x8000000000000000, 0xffff, 0xc000000000000000),
+        (0xb05f, 0x8000000000000000, 0x7fff, 0x8000000000000000, 0xffff, 0x8000000000000000),
+        (0x305f, 0x8000000000000000, 0x8000, 0x0000000000000000, 0x8000, 0x0000000000000000),
+    ];
+    check_log_rows(0xf9, rows);
+}
+
+fn check_log_rows(opcode: u8, rows: &[(u16, u64, u16, u64, u16, u64)]) {
     for mode in [EngineMode::Mode32, EngineMode::Mode64] {
         let mut e: Engine<OwnedMemory> = Engine::new(mode);
         e.memory
             .map(4096, 4096, Permission::READ | Permission::EXEC)
             .unwrap();
-        e.memory.write_code(4096, &[0xd9, 0xf1]).unwrap();
+        e.memory.write_code(4096, &[0xd9, opcode]).unwrap();
         for &(xe, xs, ye, ys, ze, zs) in rows {
             let reg = |se: u16, s| F80::new(se >> 15 != 0, se & 0x7fff, s);
             e.cpu.fpu.push(reg(ye, ys));
