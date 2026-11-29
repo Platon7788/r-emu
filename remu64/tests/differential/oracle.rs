@@ -770,8 +770,8 @@ pub struct Mode32Oracle {
     data: *mut u8,
     code: *mut u8,
     control_stack: CompatStack,
-    /// Absolute first guest byte, from the final assembler layout.
-    guest_start: Option<u64>,
+    /// Half-open extent of the guest bytes in the final assembler layout.
+    guest_bounds: Option<(u64, u64)>,
     /// What the host did instead of finishing the last [`Self::run`].
     /// Same contract as [`NativeOracle::last_fault`].
     fault: Option<HostFault>,
@@ -800,7 +800,7 @@ impl Mode32Oracle {
             data,
             code,
             control_stack: CompatStack::new(),
-            guest_start: None,
+            guest_bounds: None,
             fault: None,
         }
     }
@@ -834,7 +834,7 @@ impl Mode32Oracle {
     /// faults inside the stub. The net is armed around [`Self::run`], so that
     /// fault is a [`super::veh::HostFault`] rather than a process death.
     pub fn compile(&mut self, insn: &[u8]) -> Result<(), IcedError> {
-        self.guest_start = None;
+        self.guest_bounds = None;
         self.fault = None;
         let code = self.code as u64;
         let body32 = code + OFF_BODY32 as u64;
@@ -871,7 +871,9 @@ impl Mode32Oracle {
                 MODE32_CODE_SIZE,
             );
         }
-        self.guest_start = Some(guest_start);
+        // body32_stub emits the input verbatim with db(); the slot check above
+        // bounds the entire encoded body, including this range.
+        self.guest_bounds = Some((guest_start, guest_start + insn.len() as u64));
         Ok(())
     }
 
@@ -1073,25 +1075,34 @@ impl Mode32Oracle {
     fn publish_guest_fault(
         &mut self,
         record: Option<HostFault>,
-        guest_start: u64,
+        guest_bounds: (u64, u64),
         draw: Option<(&str, usize)>,
     ) {
         self.fault = None;
         // offset alone is ambiguous: for an out-of-window event the VEH
         // puts the absolute address there. Use ExceptionAddress instead.
-        // A failure in setup is never evidence that a guest encoding
-        // faults, even when Remu also refused it.
+        // Neither the setup nor the code that captures results and returns
+        // to the host belongs to the guest. An external fetch (for example
+        // after a truncated near branch) still follows normal case policy.
+        let base = self.code as u64;
+        let (first, end) = guest_bounds;
         if let Some(f) = record
-            && (self.code as u64..guest_start).contains(&f.address)
+            && (base..base + MODE32_CODE_SIZE as u64).contains(&f.address)
+            && !(first..end).contains(&f.address)
         {
+            let phase = if f.address < first {
+                "setup"
+            } else {
+                "capture_or_return"
+            };
             let (case, iter) = draw.unzip();
             let _ = crate::write_native_witness(
                 &mut std::io::stderr().lock(),
-                format_args!("mode=32 phase=setup case={case:?} draw={iter:?}"),
+                format_args!("mode=32 phase={phase} case={case:?} draw={iter:?}"),
                 &f,
             );
             panic!(
-                "Mode32 oracle setup fault, not a guest result: case={case:?} draw={iter:?} code={:#010x} address={:#x} rip={:#x} stub_offset={:#x} first_guest={guest_start:#x}",
+                "Mode32 oracle {phase} fault, not a guest result: case={case:?} draw={iter:?} code={:#010x} address={:#x} rip={:#x} stub_offset={:#x} guest=[{first:#x},{end:#x})",
                 f.code, f.address, f.rip, f.offset
             );
         }
@@ -1153,7 +1164,9 @@ impl Mode32Oracle {
         stack: &[u8],
         draw: Option<(&str, usize)>,
     ) -> (X86State, Vec<u8>) {
-        let guest_start = self.guest_start.expect("run() before successful compile()");
+        let guest_bounds = self
+            .guest_bounds
+            .expect("run() before successful compile()");
         self.stage_input(state, stack, draw);
 
         unsafe {
@@ -1168,7 +1181,7 @@ impl Mode32Oracle {
             );
             let stub: extern "C" fn() = std::mem::transmute(self.code.add(OFF_ENTRY));
             stub();
-            self.publish_guest_fault(super::veh::disarm(), guest_start, draw);
+            self.publish_guest_fault(super::veh::disarm(), guest_bounds, draw);
 
             let out_base = self.data.offset(OFF_OUT as isize);
             let mut out = X86State::zeroed();
@@ -1629,11 +1642,15 @@ mod admission_context {
     }
 
     #[test]
-    fn setup_refusal_clears_the_last_guest_fault_without_hiding_external_events() {
+    fn harness_faults_clear_the_last_guest_fault_without_hiding_external_events() {
         use super::{HostFault, Mode32Oracle, OFF_BODY32};
         let mut o = Mode32Oracle::new();
         let base = o.code as u64;
-        let first = base + OFF_BODY32 as u64 + 128;
+        let insn = [0xb8, 0x78, 0x56, 0x34, 0x12];
+        o.compile(&insn).unwrap(); // Obtain the real layout; never call the stub.
+        let bounds @ (first, end) = o.guest_bounds.unwrap();
+        assert!(first > base + OFF_BODY32 as u64);
+        assert_eq!(end - first, insn.len() as u64);
         let offset = 17;
         let external = HostFault {
             in_stub: false,
@@ -1650,7 +1667,7 @@ mod admission_context {
             cs: 0,
             ss: 0,
         };
-        o.publish_guest_fault(Some(external), first, None);
+        o.publish_guest_fault(Some(external), bounds, None);
         assert_eq!(o.last_fault(), Some(external));
         let setup = HostFault {
             in_stub: true,
@@ -1658,7 +1675,7 @@ mod admission_context {
             ..external
         };
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            o.publish_guest_fault(Some(setup), first, Some(("fixture", 1)))
+            o.publish_guest_fault(Some(setup), bounds, Some(("fixture", 1)))
         }));
         assert!(refused.is_err());
         assert_eq!(o.last_fault(), None);
@@ -1667,8 +1684,24 @@ mod admission_context {
             address: first,
             ..external
         };
-        o.publish_guest_fault(Some(guest), first, None);
+        o.publish_guest_fault(Some(guest), bounds, None);
         assert_eq!(o.last_fault(), Some(guest));
+        // At the exclusive end the guest has finished. Accepting an AV in
+        // output capture as a guest refusal can produce false hardware parity.
+        for address in [end, base + super::OFF_TRAMPOLINE as u64] {
+            let event = HostFault {
+                code: 0xc0000005,
+                address,
+                rip: address,
+                offset: address - base,
+                ..guest
+            };
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                o.publish_guest_fault(Some(event), bounds, None)
+            }));
+            assert!(refused.is_err());
+            assert_eq!(o.last_fault(), None);
+        }
     }
 
     /// Exercise both halves of setup (the Rust writer and the assembled reader).
