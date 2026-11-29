@@ -1012,6 +1012,15 @@ pub(crate) fn mul(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
     )
 }
 
+// Q96 operands below 3. Multiplication in two 48-bit limbs gives the
+// upper product exactly, without a 256-bit dependency.
+fn product_q96(a: u128, b: u128) -> u128 {
+    const MASK: u128 = (1 << 48) - 1;
+    let (ah, al) = (a >> 48, a & MASK);
+    let (bh, bl) = (b >> 48, b & MASK);
+    ah * bh + ((ah * bl + al * bh + ((al * bl) >> 48)) >> 48)
+}
+
 /// Given z = (zn / 2^96) / 2^shift, return 2*atanh(z)/ln(2)
 /// in units of 2^(-96-shift). Retain relative precision even for tiny z.
 fn atanh_log2(zn: u128, shift: u32) -> u128 {
@@ -1019,17 +1028,8 @@ fn atanh_log2(zn: u128, shift: u32) -> u128 {
     // round((2/ln(2)) * 2^96)
     const TWO_LOG2_E: u128 = 0x2_e2a8_eca5_705f_c2ee_fa1f_fb42;
 
-    // Q96 operands below 3. Multiplication in two 48-bit limbs gives the
-    // upper product exactly, without a 256-bit dependency.
-    fn product(a: u128, b: u128) -> u128 {
-        const MASK: u128 = (1 << 48) - 1;
-        let (ah, al) = (a >> 48, a & MASK);
-        let (bh, bl) = (b >> 48, b & MASK);
-        ah * bh + ((ah * bl + al * bh + ((al * bl) >> 48)) >> 48)
-    }
-
     let z = zn.checked_shr(shift).unwrap_or(0);
-    let z2 = product(z, z);
+    let z2 = product_q96(z, z);
     // atanh(z)/z = 1 + z^2/3 + z^4/5 + ... . Positive terms decrease
     // by at least a factor of 9 (z <= 1/3); stop when the contribution is below Q96.
     let mut sum = Q;
@@ -1037,10 +1037,10 @@ fn atanh_log2(zn: u128, shift: u32) -> u128 {
     let mut odd = 3;
     while power >= odd {
         sum += power / odd;
-        power = product(power, z2);
+        power = product_q96(power, z2);
         odd += 2;
     }
-    product(product(zn, sum), TWO_LOG2_E)
+    product_q96(product_q96(zn, sum), TWO_LOG2_E)
 }
 
 /// Finite positive x, other than a power of two: approximate log2(x) as
@@ -1107,7 +1107,7 @@ pub(crate) fn mul_log2(x: F80, y: F80, mode: RoundingMode) -> F80 {
     scaled_log_product(y, sign, mag, scale, mode)
 }
 
-/// Multiply a finite nonzero y by the unrounded logarithm magnitude.
+/// Multiply a finite nonzero y by the fixed-point magnitude mag * 2^scale.
 fn scaled_log_product(y: F80, sign: bool, mag: u128, scale: i32, mode: RoundingMode) -> F80 {
     let (_, ye, ym) = y.decompose();
     let shift = mag.leading_zeros();
@@ -1126,6 +1126,37 @@ fn scaled_log_product(y: F80, sign: bool, mag: u128, scale: i32, mode: RoundingM
         ((hi << 1) | u128::from(lo >> 63), (lo << 1) != 0)
     };
     round_pack(sign, exp, sig, sticky, 64, mode)
+}
+
+/// F2XM1 on nonzero finite inputs with |x| < 1. Factor out x before
+/// evaluating the exponential so even an extended subnormal keeps its
+/// own exponent up to the final rounding.
+pub(crate) fn exp2_minus_one(x: F80, mode: RoundingMode) -> F80 {
+    const Q: u128 = 1 << 96;
+    const LN2: u128 = 0xb172_17f7_d1cf_79ab_c9e3_b398; // round(ln(2) * Q)
+    let (negative, e, sig) = x.decompose();
+    debug_assert!(e < 0);
+    let abs_x = (u128::from(sig) << 33)
+        .checked_shr((-e) as u32)
+        .unwrap_or(0);
+    let z = product_q96(abs_x, LN2);
+    // exprel(t) = (exp(t)-1)/t = 1 + t/2! + t^2/3! + ...
+    // |t| <= ln(2) and successive absolute terms decrease. The negative
+    // series alternates; subtracting its first term cannot exhaust Q.
+    let mut factor = Q;
+    let mut term = Q;
+    for n in 2.. {
+        term = product_q96(term, z) / n;
+        if term == 0 {
+            break;
+        }
+        if negative && n % 2 == 0 {
+            factor -= term;
+        } else {
+            factor += term;
+        }
+    }
+    scaled_log_product(x, negative, product_q96(LN2, factor), -96, mode)
 }
 
 /// FYL2XP1 with already-screened operands. Its specified finite interval

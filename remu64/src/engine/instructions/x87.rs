@@ -1877,19 +1877,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let st0 = self.engine.cpu.fpu.read_st(0);
         let result = if st0.is_nan() {
             self.quiet_nan_operand(st0)
+        } else if st0.is_zero() {
+            st0
+        } else if st0 == F80::ONE {
+            F80::ONE
+        } else if st0 == -F80::ONE {
+            F80::new(true, F80::ONE.biased_exponent() - 1, 1 << 63)
+        } else if !st0.is_unsupported() && st0.biased_exponent() < F80::ONE.biased_exponent() {
+            let mode = super::RoundingMode::from_x87_control_word(self.engine.cpu.fpu.control_word);
+            f80::exp2_minus_one(st0, mode)
         } else {
-            // `2^x - 1`, computed as `expm1(x ln 2)` and *not* as
-            // `exp2(x) - 1.0`. Subtracting one is exactly the cancellation this
-            // instruction exists to avoid: for any `|x|` below about 2^-53,
-            // `exp2(x)` is already 1.0 and the subtraction returns a flat zero,
-            // throwing away every significant digit of an answer that is
-            // approximately `x ln 2`. Measured against the hardware, which
-            // answers `-1.43e-308` for an operand near `-1e-304` where the
-            // subtraction answered `+0.0`.
-            //
-            // `expm1` also carries the signed zero through — `exp2(-0.0) - 1.0`
-            // is `+0.0`, and the architecture wants `-0.0` — so this needs no
-            // separate zero case.
+            // Preserve the previous behavior outside the finite defined domain.
             F80::from_f64((st0.to_f64() * std::f64::consts::LN_2).exp_m1())
         };
         self.engine.cpu.fpu.write_st(0, result);
