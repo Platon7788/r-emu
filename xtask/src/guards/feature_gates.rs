@@ -110,11 +110,6 @@ const DOC_ONLY_ARMS: usize = 1;
 /// rdex. A line whose site is gone, or no longer refused, is red.
 pub(super) const UNRUN_CFG_ALLOWED: &[(&str, &str, &str)] = &[
     (
-        "rdex/tests/cxx_fixture_test.rs",
-        "fn the_pdb_names_a_function_that_is_only_in_the_pdb",
-        "prints that the PDB half of the fixture is not exercised without pdb-symbols; asserts nothing",
-    ),
-    (
         "rdex/tests/frame_facts_host_oracle.rs",
         "fn pdb_publics",
         "returns the error string its caller reports when pdb-symbols is off",
@@ -344,6 +339,8 @@ fn host_atom(key: &str, value: Option<&str>, test: bool) -> Result<bool, String>
         // The gate host builds with the MSVC toolchain (review D LOW-1: an
         // example gates a link-time test on it).
         ("target_env", Some(v)) => v == "msvc",
+        // SSE2 is part of the gate's x86-64 compilation target, not a runtime CPU probe.
+        ("target_feature", Some("sse2")) => true,
         ("target_pointer_width", Some(v)) => v == "64",
         _ => {
             let atom = match value {
@@ -1890,6 +1887,7 @@ mod rules {
         );
         let why = parse_pred("all(windows, target_vendor = \"pc\")").unwrap_err();
         assert!(why.contains("target_vendor = \"pc\""), "{why}");
+        assert!(parse_pred("target_feature = \"unreviewed\"").is_err());
         assert!(parse_pred("not(a, b)").is_err());
         assert!(parse_pred("all(windows").is_err());
     }
@@ -1903,6 +1901,7 @@ mod rules {
             ("target_arch = \"x86_64\"", true),
             ("target_arch = \"x86\"", false),
             ("target_pointer_width = \"32\"", false),
+            ("target_feature = \"sse2\"", true),
             ("debug_assertions", true),
             ("doc", false),
             ("not(all(windows, target_arch = \"x86_64\"))", false),
