@@ -542,6 +542,14 @@ two mapped pages. Run it from `host/`:
 cargo +stable --config ../engine-kit/.cargo/config.toml test --locked --offline --test x87_context
 ```
 
+**Compiler-generated C ABI calls (offline kit).** From `host/`, run
+`cargo +stable --config ../engine-kit/.cargo/config.toml test --locked --offline --test compiled_mix_slices`.
+The Rust array fixture calls separate Win32 cdecl and Win64 code bodies. One
+schedule pauses after a partial output store and moves the CPU context **and**
+the guest memory to a fresh engine. The test checks the return, stack, preserved
+registers, output words and surrounding bytes; it is not a speed measurement.
+The source and compiler provenance are in `remu64/tests/common/rust_fold/`.
+
 **Forking both CPU and memory.** If independent numerical calls need the
 parent's *current* registers and dirty pages, clone the configured
 `Engine<CowMemory<Arc<OwnedMemory>>>` for each call. Build and populate

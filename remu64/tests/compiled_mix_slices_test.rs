@@ -131,3 +131,6 @@ fn compiler_mix_retains_state_at_each_instruction_boundary() {
     }
     assert_eq!(cases.len(), 581);
 }
+
+#[path = "common/rust_fold/mod.rs"]
+mod rust_fold;
