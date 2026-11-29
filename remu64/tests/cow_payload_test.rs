@@ -274,3 +274,42 @@ fn discard_a_failed_worker_then_retry_from_the_intact_engine_checkpoint() {
     assert_eq!(saved.memory.read_u64(0x2040).unwrap(), 0x55);
     assert_eq!(saved.memory.read_u64(0x2038).unwrap(), 0x2040);
 }
+
+/// Detaching one page buys private access only to that page. A distant page
+/// still belongs to both snapshots, even though the first write succeeded.
+#[test]
+fn detaching_one_page_does_not_buy_mutable_access_to_another() {
+    let mut parent = empty();
+    let pages = 256;
+    let size = P as u64;
+    let limit = (pages + 1) * size;
+    let far = (pages - 1) * size;
+    parent.set_host_byte_limit(Some(limit)).unwrap();
+    for i in 0..pages {
+        parent
+            .map(i * size, P, Permission::READ | Permission::WRITE)
+            .unwrap();
+    }
+
+    let mut child = parent.clone();
+    child.write_u8(0, 11).unwrap();
+    assert_eq!(parent.host_byte_usage(), Some(limit));
+    assert!(child.find_region_mut(far).is_none());
+    refusal(child.write_u8(far, 22), limit);
+    // A write to the already-private page is still legal at the same limit.
+    child.write_u8(1, 33).unwrap();
+    assert_eq!(child.host_byte_usage(), Some(limit));
+    assert_eq!(child.read_u8(0).unwrap(), 11);
+    assert_eq!(child.read_u8(1).unwrap(), 33);
+    assert_eq!(child.read_u8(far).unwrap(), 0);
+    assert_eq!(parent.read_u8(0).unwrap(), 0);
+    assert_eq!(parent.read_u8(1).unwrap(), 0);
+    assert_eq!(parent.read_u8(far).unwrap(), 0);
+
+    drop(child);
+    assert_eq!(parent.host_byte_usage(), Some(pages * size));
+    assert!(parent.find_region_mut(far).is_some());
+    parent.write_u8(far, 22).unwrap();
+    assert_eq!(parent.read_u8(far).unwrap(), 22);
+    assert_eq!(parent.host_byte_usage(), Some(pages * size));
+}
