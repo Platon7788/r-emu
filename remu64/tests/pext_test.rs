@@ -174,10 +174,7 @@ fn test_pext_memory_source() {
     assert_eq!(engine.cpu.read_reg(Register::RCX), 0xFF);
 }
 
-// TODO: Fix this test - PEXT result is incorrect (0x13 instead of 0x1234)
-// This is likely an issue with the VEX encoding or operand ordering
 #[test]
-#[ignore]
 fn test_pext_pdep_inverse() {
     let mut engine = setup_engine();
 
@@ -189,7 +186,7 @@ fn test_pext_pdep_inverse() {
         0x48, 0xB8, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rax, 0x1234
         0x48, 0xBB, 0xF0, 0xF0, 0xF0, 0xF0, 0x00, 0x00, 0x00, 0x00, // mov rbx, 0xF0F0F0F0
         0xC4, 0xE2, 0xFB, 0xF5, 0xCB, // pdep rcx, rax, rbx
-        0xC4, 0xE2, 0xFA, 0xF5, 0xD3, // pext rdx, rcx, rbx
+        0xC4, 0xE2, 0xF2, 0xF5, 0xD3, // pext rdx, rcx, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
     engine.cpu.write_reg(Register::RIP, 0x1000);
@@ -198,6 +195,8 @@ fn test_pext_pdep_inverse() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    // PEXT should extract back the original value
+    // PDEP places one nibble in the high half of each byte. PEXT must read
+    // that intermediate (RCX), not the original input (RAX).
+    assert_eq!(engine.cpu.read_reg(Register::RCX), 0x1020_3040);
     assert_eq!(engine.cpu.read_reg(Register::RDX), 0x1234);
 }
