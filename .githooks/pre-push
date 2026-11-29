@@ -45,4 +45,12 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 echo "pre-push: running the full gate (cargo xtask gate); --no-verify skips it."
-exec cargo xtask gate
+gate_status=0
+cargo xtask gate || gate_status=$?
+# Retention is maintenance, never an alternative gate or a reason to fail it.
+if command -v python3 >/dev/null 2>&1; then
+    python3 -IB xtask/target_budget.py || :
+elif command -v python >/dev/null 2>&1; then
+    python -IB xtask/target_budget.py || :
+fi
+exit "$gate_status"

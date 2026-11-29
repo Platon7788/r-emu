@@ -321,6 +321,8 @@ decrypted: 'this is an encrypted string'
 
 ## Сборка и тесты
 
+Мягкий бюджет `target/` — **75 ГБ**. Работающую сборку не прерываем; после завершения чистим только воспроизводимый кэш. [Настройка, команды и правила хранения](docs/TARGET-BUDGET.md).
+
 ```bash
 cargo build --workspace
 cargo test  --workspace          # юнит + интеграционные + дифференциальный оракул

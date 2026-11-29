@@ -1,0 +1,3 @@
+# Approved policy: soft 75 GB, cleanup after build
+Measure logical bytes in the entire checkout target without following links. Above 75 GB prune towards 65 GB for hysteresis. Maintain only identifiable Cargo profiles under target or target/qa-cache. Preserve final outputs, SDKs, evidence and unknown trees. Lock profiles for the full removal; do not kill jobs or replace their exit codes.
+Integrate the Python helper into pre-push and a Cargo wrapper. On Windows use a current-user, limited privilege, 15-minute idle fallback for plain Cargo invocations. Unit tests use small byte thresholds; do not fill the actual drive. The original gate's independent free-space preflight is unchanged.

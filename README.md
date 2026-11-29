@@ -353,6 +353,8 @@ See more in [`remu64/examples`](remu64/examples) and [`rdex/examples`](rdex/exam
 
 ## Build & test
 
+The checkout has a **75 GB soft target budget**. Maintenance runs after builds, never as a size-based build veto. See [cache retention and Windows setup](docs/TARGET-BUDGET.md).
+
 ```bash
 cargo build --workspace
 cargo test  --workspace          # unit + integration + the differential oracle

@@ -1,0 +1,5 @@
+- [x] 1.1 Inspect checkout, Cargo locks and whole-target removal risk.
+- [x] 1.2 Owner approved a soft 75 GB limit, no build cancellation or veto.
+- [x] 2.1 Implement measured post-build maintenance, shared QA cache policy and pre-push integration.
+- [x] 2.2 Install limited-user recurring Windows task; verify its action, cadence and actual first run.
+- [x] 3.1 Exercise thresholds, modern and legacy Cargo layouts, links, locked profiles, preserved outputs and build exit behaviour.
