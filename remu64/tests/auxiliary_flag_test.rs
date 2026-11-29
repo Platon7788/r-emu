@@ -212,3 +212,90 @@ fn popfd_still_restores_the_status_flags() {
     assert!(flags.contains(Flags::ZF));
     assert!(flags.contains(Flags::SF));
 }
+
+/// Independent reference for the five flags owned by INC/DEC. Exercise every
+/// byte and the carry, sign and wrap boundaries of all three wider operands.
+#[test]
+fn inc_dec_register_result_and_flags_across_widths() {
+    const OWNED: u64 = 0x08d4; // OF, SF, ZF, AF, PF
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    for bits in [8u32, 16, 32, 64] {
+        let modulus = 1i128 << bits;
+        let sign = modulus / 2;
+        let mask = (modulus - 1) as u64;
+        let values = if bits == 8 {
+            (0..=255).collect::<Vec<u64>>()
+        } else {
+            [
+                0,
+                1,
+                15,
+                16,
+                255,
+                256,
+                sign - 1,
+                sign,
+                sign + 1,
+                modulus - 2,
+                modulus - 1,
+            ]
+            .map(|x| x as u64)
+            .to_vec()
+        };
+        for delta in [-1i128, 1] {
+            let reg = if delta == 1 { 0xc0 } else { 0xc8 };
+            let code: &[u8] = match bits {
+                8 => &[0xfe, reg],
+                16 => &[0x66, 0xff, reg],
+                32 => &[0xff, reg],
+                64 => &[0x48, 0xff, reg],
+                _ => unreachable!(),
+            };
+            e.memory.write(CODE, code).unwrap();
+            for &v in &values {
+                let raw = i128::from(v);
+                let signed = if raw >= sign { raw - modulus } else { raw };
+                let next = (raw + delta).rem_euclid(modulus) as u64;
+                let dst = (0xa55a_c33c_f00f_beefu64 & !mask) | v;
+                let whole = if bits < 32 { dst & !mask | next } else { next };
+                let aux = if delta == 1 {
+                    v % 16 == 15
+                } else {
+                    v % 16 == 0
+                };
+                // Toggle on each one, instead of using the engine's population count.
+                let parity = (0..8).fold(true, |even, b| even ^ ((next >> b) & 1 != 0));
+                let mut flags = 0;
+                for (bit, on) in [
+                    (0x800, !(-sign..sign).contains(&(signed + delta))),
+                    (0x80, i128::from(next) >= sign),
+                    (0x40, next == 0),
+                    (0x10, aux),
+                    (4, parity),
+                ] {
+                    if on {
+                        flags |= bit;
+                    }
+                }
+                for carry in [0, 1] {
+                    for old in [0, OWNED] {
+                        e.reg_write(Register::RAX, dst);
+                        e.reg_write(Register::RFLAGS, 0x602 | carry | old);
+                        let entry = e.reg_read(Register::RFLAGS);
+                        e.emu_start(CODE, CODE + code.len() as u64, 0, 1).unwrap();
+                        assert_eq!(
+                            (
+                                e.reg_read(Register::RAX),
+                                e.reg_read(Register::RFLAGS),
+                                e.reg_read(Register::RIP)
+                            ),
+                            (whole, (entry & !OWNED) | flags, CODE + code.len() as u64),
+                            "bits={bits} delta={delta} operand={v:#x} entry={entry:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
