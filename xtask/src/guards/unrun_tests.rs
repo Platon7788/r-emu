@@ -69,7 +69,7 @@ use super::feature_gates::{
     Pred, Scan, UNRUN_CFG_ALLOWED, cfg_gates_at, eval, normalise, parent, satisfiable, scan,
     strings_in, toml_entries,
 };
-use crate::gate::steps::{GATE, Step};
+use crate::gate::steps::{CLIENT_MANIFESTS, GATE, Step, client_dir};
 use crate::test_support::masked;
 use crate::util::{git_in, workspace_root};
 use std::collections::{BTreeMap, BTreeSet};
@@ -312,6 +312,7 @@ impl Package {
 /// What one `cargo test` command of the gate selects.
 #[derive(Debug, Clone, Default)]
 struct Command {
+    client: Option<&'static str>,
     label: String,
     workspace: bool,
     packages: Vec<String>,
@@ -368,6 +369,12 @@ fn test_commands(gate: &[Step]) -> Result<Vec<Command>, String> {
                         .ok_or_else(|| format!("`{label}`: `{arg}` has no value"))
                 };
                 match arg {
+                    "--manifest-path" => {
+                        let dir = client_dir(&value()?)?;
+                        if command.client.replace(dir).is_some() {
+                            return Err(format!("`{label}`: repeated --manifest-path"));
+                        }
+                    }
                     "--workspace" | "--all" => command.workspace = true,
                     "-p" | "--package" => command.packages.push(value()?),
                     "-F" | "--features" => command.features.push(value()?),
@@ -387,6 +394,11 @@ fn test_commands(gate: &[Step]) -> Result<Vec<Command>, String> {
                     }
                 }
                 i += 1;
+            }
+            if command.client.is_some() && (command.workspace || !command.packages.is_empty()) {
+                return Err(format!(
+                    "`{label}`: client package selection is not modelled"
+                ));
             }
             out.push(command);
         }
@@ -409,7 +421,7 @@ impl Command {
                         on.insert(f.to_string());
                     }
                     Some(_) => {}
-                    None if self.packages == [package.name.clone()] => {
+                    None if self.client.is_some() || self.packages == [package.name.clone()] => {
                         on.insert(feature.to_string());
                     }
                     None => {}
@@ -423,8 +435,17 @@ impl Command {
     /// each with the package features the command turns on and its harness
     /// filters (a filtered command makes no file "run"; it runs the
     /// `#[test]`s its filters name).
-    fn run_roots(&self, package: &Package) -> Vec<(String, Way)> {
-        if !(self.workspace || self.packages.contains(&package.name)) {
+    fn run_roots(&self, dir: &str, package: &Package) -> Vec<(String, Way)> {
+        let selected = match self.client {
+            Some(client) => dir == client,
+            None => {
+                !CLIENT_MANIFESTS
+                    .iter()
+                    .any(|m| m.strip_suffix("/Cargo.toml") == Some(dir))
+                    && (self.workspace || self.packages.contains(&package.name))
+            }
+        };
+        if !selected {
             return Vec::new();
         }
         let on = self.features_of(package);
@@ -720,7 +741,7 @@ fn judge(
     for (dir, manifest) in members {
         let package = parse_package(dir, manifest, &names)?;
         for command in &commands {
-            for root in command.run_roots(&package) {
+            for root in command.run_roots(dir, &package) {
                 if root.1.filters.is_empty() {
                     judgement
                         .roots
@@ -840,6 +861,7 @@ fn members_on_disk() -> Vec<(String, String)> {
         .map(|(_, _, value)| strings_in(&value))
         .expect("the root Cargo.toml lists its members")
         .into_iter()
+        .chain(CLIENT_MANIFESTS.map(|m| client_dir(m).unwrap().to_owned()))
         .map(|m| {
             let text = read(&format!("{m}/Cargo.toml"));
             (m, text)
@@ -922,6 +944,60 @@ const TEST_STEP: Step = Step {
 };
 
 const TESTED: &str = "#[cfg(test)]\nmod tests {\n#[test]\nfn t() {}\n}\n";
+
+/// A workspace run must not credit the standalone client. Conversely, the
+/// named client target must not cover a same-named workspace or sibling target.
+#[test]
+fn client_target_selection_is_scoped_to_its_manifest() {
+    let client = client_dir(crate::gate::steps::NATIVE_CLIENT).unwrap();
+    let tested = "tests/shared.rs";
+    let files = tree(&[
+        ("p/tests/shared.rs", TESTED),
+        ("examples/native-mxcsr/tests/shared.rs", TESTED),
+        ("examples/native-mxcsr/tests/other.rs", TESTED),
+    ]);
+    let manifest = "[package]\nname = \"p\"\n".to_owned();
+    let members = vec![
+        ("p".to_owned(), manifest.clone()),
+        (client.to_owned(), manifest),
+    ];
+    let client_step = Step {
+        args: &[
+            "test",
+            "--manifest-path",
+            crate::gate::steps::NATIVE_CLIENT,
+            "--test",
+            "shared",
+        ],
+        ..TEST_STEP
+    };
+    let missing = |gate: &[Step]| {
+        judge(&files, &members, gate, &[], &[])
+            .unwrap()
+            .unrun
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        missing(&[TEST_STEP]),
+        [
+            format!("{client}/tests/other.rs"),
+            format!("{client}/{tested}")
+        ]
+    );
+    assert_eq!(
+        missing(&[client_step]),
+        [format!("{client}/tests/other.rs"), format!("p/{tested}")]
+    );
+    assert!(
+        test_commands(&[Step {
+            args: &["test", "--manifest-path", "unknown/Cargo.toml"],
+            ..TEST_STEP
+        }])
+        .is_err()
+    );
+}
 
 /// Red first: a build script's tests and an example's without
 /// `test = true` are named; `test = true` and a `#[path]` module are not.

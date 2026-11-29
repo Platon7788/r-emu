@@ -2,6 +2,24 @@
 
 use crate::gate::strict_env::ORACLE_STRICT_ENV;
 
+// Each client is a separate Cargo workspace with its own lockfile.
+pub(crate) const NATIVE_CLIENT: &str = "examples/native-mxcsr/Cargo.toml";
+pub(crate) const DOWNSTREAM_CLIENT: &str = "examples/remu64-downstream/Cargo.toml";
+
+#[cfg(test)]
+pub(crate) const CLIENT_MANIFESTS: [&str; 2] = [NATIVE_CLIENT, DOWNSTREAM_CLIENT];
+
+/// The coverage guards model only these standalone, single-package clients.
+/// Never credit a different manifest with running tests of the root workspace.
+#[cfg(test)]
+pub(crate) fn client_dir(manifest: &str) -> Result<&'static str, String> {
+    CLIENT_MANIFESTS
+        .into_iter()
+        .find(|path| *path == manifest)
+        .and_then(|path| path.strip_suffix("/Cargo.toml"))
+        .ok_or_else(|| format!("unsupported standalone client manifest: {manifest}"))
+}
+
 /// One command in the gate, in the order it runs.
 pub(crate) struct Step {
     /// Short name used in the banners and in the failure line.
@@ -220,7 +238,26 @@ pub(crate) const GATE: &[Step] = &[
             "--no-fail-fast",
         ],
         env: ORACLE_STRICT_ENV,
-        then: &[],
+        then: &[
+            &[
+                "test",
+                "--locked",
+                "--manifest-path",
+                NATIVE_CLIENT,
+                "--test",
+                "normalized_caller",
+                "--test",
+                "normalized_fma",
+            ],
+            &[
+                "test",
+                "--locked",
+                "--manifest-path",
+                DOWNSTREAM_CLIENT,
+                "--example",
+                "paired_shapes",
+            ],
+        ],
     },
     // Wave 6, task 0 (audit decision D6): the VectRE contract is checked by
     // a tool, not by grep. `cargo semver-checks` compares the public API of
@@ -258,20 +295,12 @@ pub(crate) const GATE: &[Step] = &[
 /// documentation uses for `REMU64_REQUIRE_AVX`, and it keeps the failure
 /// message copy-pasteable in the Git Bash the hook runs under.
 pub(crate) fn describe(step: &Step) -> String {
-    let mut line = String::new();
-    for (key, value) in step.env {
-        line.push_str(key);
-        line.push('=');
-        line.push_str(value);
-        line.push(' ');
-    }
-    line.push_str("cargo ");
-    line.push_str(&step.args.join(" "));
-    for then in step.then {
-        line.push_str(" && cargo ");
-        line.push_str(&then.join(" "));
-    }
-    line
+    let prefix: String = step.env.iter().map(|(k, v)| format!("{k}={v} ")).collect();
+    std::iter::once(step.args)
+        .chain(step.then.iter().copied())
+        .map(|args| format!("{prefix}cargo {}", args.join(" ")))
+        .collect::<Vec<_>>()
+        .join(" && ")
 }
 
 #[cfg(test)]
@@ -361,9 +390,11 @@ mod tests {
             "{}",
             describe(step)
         );
-        // No other step has a follow-up: this is the one step that proves
-        // the shapes the workspace build hides, in four commands.
-        for other in GATE.iter().filter(|s| s.name != "clippy-no-pdb") {
+        // The test step additionally runs the standalone clients.
+        for other in GATE
+            .iter()
+            .filter(|s| !matches!(s.name, "clippy-no-pdb" | "test"))
+        {
             assert!(other.then.is_empty(), "{} has a follow-up", other.name);
         }
     }
@@ -509,7 +540,11 @@ mod tests {
             .collect();
         assert_eq!(
             describe(step("test")),
-            format!("{expected_env}cargo test --workspace --features rdex/oracle --no-fail-fast")
+            [
+                format!("{expected_env}cargo test --workspace --features rdex/oracle --no-fail-fast"),
+                format!("{expected_env}cargo test --locked --manifest-path examples/native-mxcsr/Cargo.toml --test normalized_caller --test normalized_fma"),
+                format!("{expected_env}cargo test --locked --manifest-path examples/remu64-downstream/Cargo.toml --example paired_shapes"),
+            ].join(" && ")
         );
         assert_eq!(describe(step("fmt")), "cargo fmt --all --check");
     }

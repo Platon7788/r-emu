@@ -87,7 +87,7 @@
 
 #![cfg(test)]
 
-use crate::gate::steps::{GATE, Step};
+use crate::gate::steps::{GATE, Step, client_dir};
 use crate::test_support::masked;
 use crate::util::workspace_root;
 use std::collections::{BTreeMap, BTreeSet};
@@ -693,6 +693,7 @@ fn configs_of(
         // neither the lib built as a test nor a test target; it only makes
         // the command name its targets (its own sites are outside this guard).
         let mut example = false;
+        let mut client = false;
         let mut i = 0;
         while i < cargo.len() {
             let arg = cargo[i].as_str();
@@ -704,6 +705,10 @@ fn configs_of(
                     .ok_or_else(|| format!("`{label}`: `{arg}` has no value"))
             };
             match arg {
+                "--manifest-path" => {
+                    client_dir(&value()?)?;
+                    client = true;
+                }
                 "--workspace" | "--all" => workspace = true,
                 "-p" | "--package" => packages.push(value()?),
                 "-F" | "--features" => features.push(value()?),
@@ -729,7 +734,7 @@ fn configs_of(
             i += 1;
         }
         let builds_rdex = workspace || packages.is_empty() || packages.iter().any(|p| p == "rdex");
-        if !builds_rdex {
+        if client || !builds_rdex {
             continue;
         }
         let mut on: BTreeSet<String> = if no_default {
