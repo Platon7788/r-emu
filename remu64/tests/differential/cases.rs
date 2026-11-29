@@ -988,10 +988,7 @@ fn the_adx_roster_covers_the_encodings_it_claims() {
     }
 }
 
-/// Unaligned big-endian buffer loads and stores; the harness compares native
-/// registers, flags and scratch memory on the same random inputs.
-#[test]
-fn movbe_loads_and_stores() {
+fn host_supports_movbe() -> bool {
     if !std::arch::is_x86_feature_detected!("movbe") {
         assert_ne!(
             std::env::var("REMU64_REQUIRE_MOVBE").as_deref(),
@@ -999,6 +996,15 @@ fn movbe_loads_and_stores() {
             "required MOVBE hardware differential unavailable"
         );
         eprintln!("MOVBE hardware differential skipped: host lacks MOVBE");
+        return false;
+    }
+    true
+}
+
+/// Keep the 64-bit verdict independent of whether the host can run Mode32.
+#[test]
+fn movbe_loads_and_stores() {
+    if !host_supports_movbe() {
         return;
     }
     let mut h = Harness::new();
@@ -1028,9 +1034,15 @@ fn movbe_loads_and_stores() {
             asm(|a| a.movbe(qword_ptr(rsp + X87_SRC_B + 1), rax)),
         ),
     ]);
-    if !crate::mode32::host_supports_mode32() {
+    h.finish();
+}
+
+#[test]
+fn mode32_movbe_loads_and_stores() {
+    if !host_supports_movbe() || !crate::mode32::host_supports_mode32() {
         return;
     }
+    let mut h = Harness::new();
     h.run_all(vec![
         Case::mode32(
             "mode32 movbe ax,m16",
@@ -1049,4 +1061,5 @@ fn movbe_loads_and_stores() {
             crate::asm32(|a| a.movbe(dword_ptr(esp + X87_SRC_B + 1), eax)),
         ),
     ]);
+    h.finish();
 }
