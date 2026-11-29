@@ -1503,6 +1503,48 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
 /// Metered range edits and writes publish no changes on error. Retaining an
 /// old buffer until the whole operation commits can require temporary headroom.
 /// External base storage, region bookkeeping and allocator overhead are excluded.
+///
+/// # Branching from a fixed, unmetered checkpoint
+///
+/// If many writers start from the same fixed checkpoint, a fresh overlay over
+/// an `Arc` to that checkpoint starts with an empty page index. Its first write
+/// does not copy the checkpoint's index; reads of unchanged bytes go through
+/// an extra layer. This also changes what it means to reset the branch:
+///
+/// ```
+/// use std::sync::Arc;
+/// use remu64::{CowMemory, OwnedMemory, Permission, memory::MemoryTrait};
+///
+/// let mut image = OwnedMemory::<4096>::new();
+/// image.map(0x1000, 8192, Permission::READ | Permission::WRITE)?;
+/// let mut checkpoint = CowMemory::new(Arc::new(image));
+/// checkpoint.write(0x1fff, &[1, 2])?; // one byte on each of two pages
+/// let checkpoint = Arc::new(checkpoint);
+///
+/// let mut direct = (*checkpoint).clone();
+/// let mut layer = CowMemory::new(Arc::clone(&checkpoint));
+/// direct.write(0x1fff, &[3, 4])?;
+/// layer.write(0x1fff, &[5, 6])?;
+/// let mut bytes = [0; 2];
+/// direct.read(0x1fff, &mut bytes)?;
+/// assert_eq!(bytes, [3, 4]);
+/// layer.read(0x1fff, &mut bytes)?;
+/// assert_eq!(bytes, [5, 6]);
+/// checkpoint.read(0x1fff, &mut bytes)?;
+/// assert_eq!(bytes, [1, 2]);
+///
+/// direct.reset_to_base();
+/// direct.read(0x1fff, &mut bytes)?;
+/// assert_eq!(bytes, [0, 0]); // its base is the original image
+/// layer.reset_to_base();
+/// layer.read(0x1fff, &mut bytes)?;
+/// assert_eq!(bytes, [1, 2]); // its base is the dirty checkpoint
+/// # Ok::<(), remu64::EmulatorError>(())
+/// ```
+///
+/// This layers memory only; it does not copy CPU state. A new overlay is not
+/// a member of the inner overlay's payload-budget family. If writers must
+/// share a ceiling, set it before forking and clone that family instead.
 pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     base: T,
     /// The overlay's regions by start address. Shared between clones until one
