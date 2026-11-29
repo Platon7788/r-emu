@@ -17,49 +17,84 @@ const Z: u128 = 0xaf023dc5261bd90a_ef01ca9821312817; // implicit XMM0 for SHA256
 const HIGH: u128 = 0x1122334455667788_99aabbccddeeff00;
 
 fn check(expected: u128, emit: impl Fn(&mut CodeAssembler, bool) -> Result<(), IcedError>) {
-    for offset in [None, Some(0), Some(4), Some(8), Some(16), Some(32)] {
-        let mut e = Engine::<OwnedMemory>::new(EngineMode::Mode64);
-        e.memory.map(CODE, 4096, Permission::ALL).unwrap();
-        e.memory
-            .map(DATA, 4096, Permission::READ | Permission::WRITE)
-            .unwrap();
-        let addr = DATA + offset.unwrap_or(0);
-        e.reg_write(Register::RSI, addr);
-        // Poison the source not named by this operand form.
-        let (reg, mem) = if offset.is_some() { (!Y, Y) } else { (Y, !Y) };
-        e.memory.write(addr, &mem.to_le_bytes()).unwrap();
-        e.ymm_write(Register::YMM0, [Z, !HIGH]);
-        e.ymm_write(Register::YMM1, [X, HIGH]);
-        e.ymm_write(Register::YMM2, [reg, HIGH]);
-        let mut a = CodeAssembler::new(64).unwrap();
-        emit(&mut a, offset.is_some()).unwrap();
-        let code = a.assemble(CODE).unwrap();
-        e.memory.write(CODE, &code).unwrap();
-        let outcome = e.emu_start(CODE, CODE + code.len() as u64, 0, 1);
-        if matches!(offset, Some(4 | 8)) {
-            assert!(
-                matches!(&outcome, Err(EmulatorError::FaultsInUserMode(s)) if s.contains("16-byte aligned")),
-                "offset {offset:?}: {outcome:?}"
-            );
+    for policy in [
+        remu64::ShaMemoryAlignment::Require16,
+        remu64::ShaMemoryAlignment::AllowUnaligned,
+    ] {
+        for offset in [None, Some(0), Some(4), Some(8), Some(16), Some(32)] {
+            let default = Engine::<OwnedMemory>::new(EngineMode::Mode64);
             assert_eq!(
-                e.ymm_read(Register::YMM1),
-                [X, HIGH],
-                "refused operand at {offset:?} changed destination"
+                default.sha_memory_alignment(),
+                remu64::ShaMemoryAlignment::Require16
             );
-        } else {
-            outcome.unwrap();
-            assert_eq!(
-                e.ymm_read(Register::YMM1),
-                [expected, HIGH],
-                "operand {offset:?}"
-            );
+            let mut e = default.with_sha_memory_alignment(policy);
+            e.memory.map(CODE, 4096, Permission::ALL).unwrap();
+            e.memory
+                .map(DATA, 4096, Permission::READ | Permission::WRITE)
+                .unwrap();
+            let addr = DATA + offset.unwrap_or(0);
+            e.reg_write(Register::RSI, addr);
+            // Poison the source not named by this operand form.
+            let (reg, mem) = if offset.is_some() { (!Y, Y) } else { (Y, !Y) };
+            e.memory.write(addr, &mem.to_le_bytes()).unwrap();
+            e.ymm_write(Register::YMM0, [Z, !HIGH]);
+            e.ymm_write(Register::YMM1, [X, HIGH]);
+            e.ymm_write(Register::YMM2, [reg, HIGH]);
+            let mut a = CodeAssembler::new(64).unwrap();
+            emit(&mut a, offset.is_some()).unwrap();
+            let code = a.assemble(CODE).unwrap();
+            e.memory.write(CODE, &code).unwrap();
+            let outcome = e.emu_start(CODE, CODE + code.len() as u64, 0, 1);
+            if policy == remu64::ShaMemoryAlignment::Require16 && matches!(offset, Some(4 | 8)) {
+                assert!(
+                    matches!(&outcome, Err(EmulatorError::FaultsInUserMode(s)) if s.contains("16-byte aligned")),
+                    "offset {offset:?}: {outcome:?}"
+                );
+                assert_eq!(
+                    e.ymm_read(Register::YMM1),
+                    [X, HIGH],
+                    "refused operand at {offset:?} changed destination"
+                );
+            } else {
+                outcome.unwrap();
+                assert_eq!(
+                    e.ymm_read(Register::YMM1),
+                    [expected, HIGH],
+                    "operand {offset:?}"
+                );
+            }
+            assert_eq!(e.ymm_read(Register::YMM0), [Z, !HIGH]);
+            assert_eq!(e.ymm_read(Register::YMM2), [reg, HIGH]);
+            let mut bytes = [0; 16];
+            e.memory.read(addr, &mut bytes).unwrap();
+            assert_eq!(bytes, mem.to_le_bytes());
         }
-        assert_eq!(e.ymm_read(Register::YMM0), [Z, !HIGH]);
-        assert_eq!(e.ymm_read(Register::YMM2), [reg, HIGH]);
-        let mut bytes = [0; 16];
-        e.memory.read(addr, &mut bytes).unwrap();
-        assert_eq!(bytes, mem.to_le_bytes());
     }
+}
+
+#[test]
+fn relaxed_sha_alignment_is_local_and_still_requires_readable_memory() {
+    use remu64::ShaMemoryAlignment::{AllowUnaligned, Require16};
+    let original = Engine::new_memory(
+        EngineMode::Mode64,
+        remu64::CowMemory::new(std::sync::Arc::new(OwnedMemory::<4096>::new())),
+    );
+    let mut e = original.clone().with_sha_memory_alignment(AllowUnaligned);
+    assert_eq!(original.sha_memory_alignment(), Require16);
+    assert_eq!(e.clone().sha_memory_alignment(), AllowUnaligned);
+    e.memory.map(CODE, 4096, Permission::ALL).unwrap();
+    e.memory.map(DATA, 4096, Permission::WRITE).unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.sha1msg1(xmm1, xmmword_ptr(rsi)).unwrap();
+    let code = a.assemble(CODE).unwrap();
+    e.memory.write(CODE, &code).unwrap();
+    e.reg_write(Register::RSI, DATA + 1);
+    e.ymm_write(Register::YMM1, [X, HIGH]);
+    assert!(matches!(
+        e.emu_start(CODE, CODE + code.len() as u64, 0, 1),
+        Err(EmulatorError::PermissionDenied { .. })
+    ));
+    assert_eq!(e.ymm_read(Register::YMM1), [X, HIGH]);
 }
 
 // Each row is a separate libtest case so a failure names its instruction.

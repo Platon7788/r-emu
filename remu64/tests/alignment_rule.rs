@@ -16,7 +16,7 @@
 //! remu64 the same question the same way. The comparison is
 //!
 //! > for every encoding in the population, the set of displacements at which
-//! > the host raised an exception is exactly the set at which remu64 refused
+//! > the host raised an exception is exactly the set at which the guest configured for this reference refused
 //! > for alignment
 //!
 //! and it is an equality, not an implication, which is what makes it see the
@@ -101,7 +101,7 @@ use iced_x86::{
     OpKind, Register as IcedReg,
 };
 use remu64::memory::MemoryTrait;
-use remu64::{EmulatorError, Engine, EngineMode, Permission, Register};
+use remu64::{EmulatorError, Engine, EngineMode, Permission, Register, ShaMemoryAlignment};
 
 // ---------------------------------------------------------------------------
 // The ratchets
@@ -682,6 +682,24 @@ fn alignment_failures(
     failures
 }
 
+// Bind the measured hardware signature before looking at any result. Do not
+// generalise a single sample to all AMD hosts or infer the expected policy
+// from the observation under test. Unknown signatures retain the original check.
+fn measured_sha_reference() -> ShaMemoryAlignment {
+    use std::arch::x86_64::__cpuid;
+    let id = __cpuid(0);
+    if id.ebx.to_le_bytes() == *b"Auth"
+        && id.edx.to_le_bytes() == *b"enti"
+        && id.ecx.to_le_bytes() == *b"cAMD"
+        && __cpuid(1).eax == 0x00b4_0f40
+        && std::is_x86_feature_detected!("sha")
+    {
+        ShaMemoryAlignment::AllowUnaligned
+    } else {
+        ShaMemoryAlignment::Require16
+    }
+}
+
 /// The whole of it: build the population, ask both engines, compare.
 #[test]
 fn the_engine_agrees_with_the_host() {
@@ -729,7 +747,14 @@ fn the_engine_agrees_with_the_host() {
 
     // ---- ask both engines.
     let host = HostProbe::new();
+    let alignment = measured_sha_reference();
     let mut engine = EngineProbe::new();
+    engine.engine = engine.engine.with_sha_memory_alignment(alignment);
+    let mut default_guest =
+        (alignment == ShaMemoryAlignment::AllowUnaligned).then(EngineProbe::new);
+    let mut sha_rows = 0;
+    let mut default_positive = 0;
+    let mut default_negative = 0;
 
     let mut host_refusals: BTreeMap<String, Refusals> = BTreeMap::new();
     let mut engine_refusals: BTreeMap<String, Refusals> = BTreeMap::new();
@@ -754,6 +779,47 @@ fn the_engine_agrees_with_the_host() {
                 ours.insert(displacement);
             }
         }
+        if let Some(default) = &mut default_guest {
+            // Independent roster (decoded Code, not the production mnemonic rule).
+            let sha = matches!(
+                inst.code(),
+                Code::Sha1msg1_xmm_xmmm128
+                    | Code::Sha1msg2_xmm_xmmm128
+                    | Code::Sha1nexte_xmm_xmmm128
+                    | Code::Sha1rnds4_xmm_xmmm128_imm8
+                    | Code::Sha256msg1_xmm_xmmm128
+                    | Code::Sha256msg2_xmm_xmmm128
+                    | Code::Sha256rnds2_xmm_xmmm128
+            );
+            if sha || !theirs.contains(&0) {
+                let actual: Refusals = DISPLACEMENTS
+                    .into_iter()
+                    .filter(|&off| default.refuses_for_alignment(bytes, off))
+                    .collect();
+                if actual.is_empty() {
+                    default_negative += 1;
+                } else {
+                    default_positive += 1;
+                }
+                if sha {
+                    assert!(
+                        theirs.is_empty(),
+                        "{name}: measured hardware SHA profile changed: {theirs:?}"
+                    );
+                    assert_eq!(
+                        actual,
+                        Refusals::from([4, 8]),
+                        "{name}: default guest SHA alignment changed"
+                    );
+                    sha_rows += 1;
+                } else {
+                    assert_eq!(
+                        actual, ours,
+                        "{name}: SHA profile changed an unrelated encoding"
+                    );
+                }
+            }
+        }
         if theirs.contains(&0) {
             continue;
         }
@@ -761,6 +827,15 @@ fn the_engine_agrees_with_the_host() {
         engine_refusals.insert(name.clone(), ours);
     }
 
+    if default_guest.is_some() {
+        assert_eq!(
+            sha_rows, 7,
+            "every SHA row needs a hardware and a default-guest verdict"
+        );
+        println!(
+            "SHA reference: {alignment:?}; {sha_rows} SHA rows checked under both guest policies."
+        );
+    }
     // ---- compare. An equality per encoding, so the report names both
     // directions and says which one it found.
     let mut over_eager: Vec<String> = Vec::new();
@@ -798,13 +873,29 @@ fn the_engine_agrees_with_the_host() {
         unmeasurable.len()
     );
 
+    // The historic 219/807 thresholds describe the default alignment profile.
+    // Keep them on independently executed default-guest rows, and separately
+    // enforce the hardware counts measured on the identified Ryzen reference.
+    let floor_counts = if default_guest.is_some() {
+        assert_eq!(default_positive + default_negative, host_refusals.len());
+        if complete {
+            assert!(
+                positives >= 212 && negatives >= 829,
+                "Ryzen hardware coverage regressed: {positives} refusing and {negatives} accepting encodings"
+            );
+        }
+        println!("Default guest: {default_positive} refusing, {default_negative} accepting.");
+        (default_positive, default_negative)
+    } else {
+        (positives, negatives)
+    };
     let failures = alignment_failures(
         &over_eager,
         &missing,
         complete,
         &unmeasurable,
-        positives,
-        negatives,
+        floor_counts.0,
+        floor_counts.1,
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

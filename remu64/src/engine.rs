@@ -134,6 +134,18 @@ pub enum EngineMode {
     Mode64,
 }
 
+/// Alignment policy for the seven legacy SHA-1/SHA-256 memory-source
+/// instructions. This is a guest property, never inferred from the host.
+/// It does not change CPUID, memory permissions, or any other SIMD operand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShaMemoryAlignment {
+    /// Default guest: a memory source must be aligned to 16 bytes.
+    #[default]
+    Require16,
+    /// Accept byte-aligned memory, as observed on the Ryzen 9 9950X3D.
+    AllowUnaligned,
+}
+
 /// Which code segment `selector` names in `mode`: without its RPL bits in the
 /// protected modes, exactly itself in the flat `Mode16`. See
 /// [`Engine::set_code_segment_width`].
@@ -238,6 +250,7 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     stop_requested: bool,
     host_worker: Worker,
     simd_profile: mxcsr_profile::Admission,
+    sha_memory_alignment: ShaMemoryAlignment,
     work: InstructionBudget,
     calls: call_budget::CallBudget,
     wall: wall_time_budget::WallTimeBudget,
@@ -287,6 +300,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             stop_requested: false,
             host_worker: Worker::Ready,
             simd_profile: Default::default(),
+            sha_memory_alignment: ShaMemoryAlignment::default(),
             work: InstructionBudget::default(),
             calls: Default::default(),
             wall: Default::default(),
@@ -335,6 +349,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             stop_requested: false,
             host_worker: Worker::Ready,
             simd_profile: Default::default(),
+            sha_memory_alignment: ShaMemoryAlignment::default(),
             work: InstructionBudget::default(),
             calls: Default::default(),
             wall: Default::default(),
@@ -697,6 +712,18 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             EngineMode::Mode32 => 4,
             EngineMode::Mode16 => 2,
         }
+    }
+
+    /// Choose how this guest handles legacy SHA memory operands. Cloning the
+    /// engine preserves this choice; changing it does not alter operand data.
+    pub fn with_sha_memory_alignment(mut self, alignment: ShaMemoryAlignment) -> Self {
+        self.sha_memory_alignment = alignment;
+        self
+    }
+
+    /// The legacy SHA memory alignment selected for this engine.
+    pub fn sha_memory_alignment(&self) -> ShaMemoryAlignment {
+        self.sha_memory_alignment
     }
 
     /// The mode this engine decodes and executes in.
@@ -3924,7 +3951,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///   (`isa_surface.expected` does not record them as executing), so they
     ///   were outside the population and are not claimed here. A wave that
     ///   adds one has to measure it.
-    fn required_operand_alignment(inst: &Instruction) -> Option<u64> {
+    fn required_operand_alignment(&self, inst: &Instruction) -> Option<u64> {
         match inst.mnemonic() {
             // The state-save family, whose operand is one region rather than a
             // vector and whose requirement therefore does not come from a
@@ -3975,6 +4002,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // load-bearing for, and removing them turns the test red naming
             // each one.
             EncodingKind::Legacy => match inst.mnemonic() {
+                Mnemonic::Sha1msg1
+                | Mnemonic::Sha1msg2
+                | Mnemonic::Sha1nexte
+                | Mnemonic::Sha1rnds4
+                | Mnemonic::Sha256msg1
+                | Mnemonic::Sha256msg2
+                | Mnemonic::Sha256rnds2
+                    if self.engine.sha_memory_alignment == ShaMemoryAlignment::AllowUnaligned =>
+                {
+                    None
+                }
                 Mnemonic::Movups
                 | Mnemonic::Movupd
                 | Mnemonic::Movdqu
@@ -4033,7 +4071,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             ));
         }
         let addr = self.effective_address(inst, operand_idx)?;
-        if let Some(align) = Self::required_operand_alignment(inst)
+        if let Some(align) = self.required_operand_alignment(inst)
             && addr & (align - 1) != 0
         {
             return Err(EmulatorError::FaultsInUserMode(format!(
