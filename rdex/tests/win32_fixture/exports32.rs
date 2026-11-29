@@ -47,6 +47,8 @@ type Handle = *mut c_void;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetErrorMode() -> u32;
+    fn SetErrorMode(mode: u32) -> u32;
     fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
     fn FreeLibrary(module: Handle) -> i32;
     fn GetProcAddress(module: Handle, name: *const u8) -> *mut u8;
@@ -81,6 +83,13 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn main() {
+    // This disposable child answers over pipes, not through a Windows
+    // critical-error dialog. Preserve its inherited settings and let the
+    // loader return its own error; do not change crash handling or the parent.
+    const SEM_FAILCRITICALERRORS: u32 = 1;
+    // SAFETY: these functions use only the current process and a flag word.
+    unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS) };
+
     let args: Vec<String> = std::env::args().collect();
     let path = args.get(1).expect("usage: exports32 <path> [reserve <base> <size>]");
     let stdout = std::io::stdout();
