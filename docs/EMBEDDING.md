@@ -331,6 +331,23 @@ worker isolation policy. Inspect typed causes rather than error text:
 | `MaskedSimdRunError::Unmasked` | The checked call refused the guest profile; inspect RIP and MXCSR. |
 | Ordinary output validation failure | A successful call need not have a readable aggregate of the size requested. Do not reuse stale output. |
 
+**Retrying a scalar memory access through the direct engine API.** The
+`address` in a data-read or data-write error is the failing **data byte**, not
+the instruction to retry. Keep the instruction-start PC separately (the
+`on_code` address for a multi-instruction run). Do not infer it by subtracting
+a guessed instruction length. In a 32-bit guest, failed scalar MOV loads and
+stores and a PUSH with an unreadable source left EIP *after* the instruction
+in Remu64; Unicorn 2.1.4 left EIP *on* it. The error kind, byte and width
+agreed in all 12 checks (three forms, two page failures, two inputs).
+
+For those operations, supplying the missing guest data or correcting its
+permissions and starting at the saved PC produced matching registers and
+pages. Only retry when the page contents and access rights are known and no
+already-committed work would be repeated. This is not a generic rollback
+guarantee for other instructions, external hooks or Windows exception
+dispatch. In particular, a partially completed REP has its own restart
+contract: keep its updated count and pointers.
+
 Run from the checkout root after provisioning dependencies. The quickstart
 executes the Rust example above on two in-memory guest images, in both profiles:
 
