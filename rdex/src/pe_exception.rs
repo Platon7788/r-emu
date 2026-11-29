@@ -2045,6 +2045,7 @@ struct HandlerShape {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShapeKind {
+    CSpecificHandlerNoexcept,
     CxxFrameHandler3,
     CxxFrameHandler4,
     CSpecificHandler,
@@ -2060,6 +2061,20 @@ pub use crate::limits::{MAX_HANDLER_SHAPE_BYTES, MAX_HANDLER_WRAP_DEPTH};
 /// The measured shapes — see [`HandlerShape`]. Byte lists from `dumpbin
 /// /disasm` of the builds named there, `rel32`s masked.
 const HANDLER_SHAPES: &[HandlerShape] = &[
+    // Full PDB-named /MT body; independently identical (apart from call
+    // displacements) to the named ucrtbase export. Verify the delegate too.
+    HandlerShape {
+        kind: ShapeKind::CSpecificHandlerNoexcept,
+        toolset: "MSVC 14.52.37025 /MT and ucrtbase",
+        bytes: &[
+            "48 89 5C 24 08 57 48 83 EC 20 49 8B F8 48 8B D9",
+            "E8 ?? ?? ?? ?? F6 43 04 66 75 0D 81 3B 63 73 6D",
+            "E0 75 05 83 F8 01 74 0B 48 8B 5C 24 30 48 83 C4",
+            "20 5F C3 E8 ?? ?? ?? ?? 48 89 58 20 E8 ?? ?? ??",
+            "?? 48 89 78 28 E8 ?? ?? ?? ?? CC",
+        ],
+        wrapped_rel32_at: Some(17),
+    },
     HandlerShape {
         kind: ShapeKind::CxxFrameHandler3,
         toolset: "14.51/14.52",
@@ -2332,7 +2347,7 @@ fn identify_handler(
             ShapeKind::CSpecificHandler => HandlerKind::CSpecificHandler,
             ShapeKind::GsHandlerCheck => HandlerKind::GsHandlerCheck,
             ShapeKind::GsHandlerCheckSeh => HandlerKind::GsHandlerCheckSeh,
-            ShapeKind::GsHandlerCheckEhEither => {
+            ShapeKind::GsHandlerCheckEhEither | ShapeKind::CSpecificHandlerNoexcept => {
                 // The wrap budget, spent here: a wrapper reached from a
                 // wrapper is not identified, so a cycle cannot recurse.
                 let wraps_left = wraps_left.checked_sub(1)?;
@@ -2340,9 +2355,24 @@ fn identify_handler(
                 let disp = i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
                 let target =
                     u32::try_from(i64::from(rva) + at as i64 + 4 + i64::from(disp)).ok()?;
-                match wrapped_kind(memory, base, target, handler_names, wraps_left)? {
-                    HandlerKind::CxxFrameHandler3 => HandlerKind::GsHandlerCheckEh,
-                    HandlerKind::CxxFrameHandler4 => HandlerKind::GsHandlerCheckEh4,
+                let callee = wrapped_kind(memory, base, target, handler_names, wraps_left)?;
+                match (shape.kind, callee) {
+                    (ShapeKind::CSpecificHandlerNoexcept, HandlerKind::CSpecificHandler) => {
+                        // The two calls that obtain the CRT context must resolve
+                        // to the same address in both measured bodies.
+                        let first = i32::from_le_bytes(bytes.get(52..56)?.try_into().ok()?);
+                        let second = i32::from_le_bytes(bytes.get(61..65)?.try_into().ok()?);
+                        if i64::from(first) != i64::from(second) + 9 {
+                            return None;
+                        }
+                        HandlerKind::from_name("__C_specific_handler_noexcept")
+                    }
+                    (ShapeKind::GsHandlerCheckEhEither, HandlerKind::CxxFrameHandler3) => {
+                        HandlerKind::GsHandlerCheckEh
+                    }
+                    (ShapeKind::GsHandlerCheckEhEither, HandlerKind::CxxFrameHandler4) => {
+                        HandlerKind::GsHandlerCheckEh4
+                    }
                     _ => return None,
                 }
             }

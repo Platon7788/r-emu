@@ -1681,15 +1681,25 @@ mod host {
             let combined = handler_names.resolve_or_identify(base + u64::from(*rva));
             let expected = HandlerKind::from_name(&truth);
             match (&by_code, &expected) {
-                (Some(kind), HandlerKind::Other(_)) => {
+                (Some(kind), HandlerKind::Other(_)) if !expected.has_scope_table() => {
                     panic!("{rva:#x} is {truth} in the PDB and the shape says {kind}")
                 }
                 (Some(kind), expected) => {
                     assert_eq!(kind, expected, "{rva:#x} ({truth})");
                     assert_eq!(combined.as_deref(), Some(kind.to_string().as_str()));
+                    if truth == "__C_specific_handler_noexcept" {
+                        // Keep the measured wrapper bytes unchanged but contradict
+                        // its delegate identity. The shape alone must not suffice.
+                        let reject_delegate =
+                            |va| (va != base + u64::from(*rva)).then(|| "unrelated".to_owned());
+                        assert_eq!(
+                            resolve_handler_kind(&memory, base, *rva, &reject_delegate),
+                            None
+                        );
+                    }
                     recovered += functions;
                 }
-                (None, HandlerKind::Other(_)) => {}
+                (None, HandlerKind::Other(_)) if !expected.has_scope_table() => {}
                 (None, expected) => unknown.push(format!(
                     "{rva:#x} {truth} ({expected}), {functions} functions"
                 )),
