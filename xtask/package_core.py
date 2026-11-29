@@ -15,8 +15,8 @@ ROOT = Path(subprocess.check_output(
     ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "--show-toplevel"],
     text=True).strip()).resolve()
 CLIENT = Path("examples/remu64-downstream")
-RUN = "cargo +stable --config ../engine-kit/.cargo/config.toml run --locked --offline"
-TEST = "cargo +stable --config ../engine-kit/.cargo/config.toml test --locked --offline --tests"
+RUN = "cargo +stable run --locked --offline"
+TEST = "cargo +stable test --locked --offline --tests"
 README = f"""# Remu64 integration kit
 
 This is a source kit, not a certified release. Install stable Rust and a native
@@ -46,18 +46,24 @@ the same locked dependencies as the client, and no maintainer-only tools:
 To exercise an x87 CPU checkpoint followed by a ten-byte store across two
 mapped pages, run just the downstream context contract:
 
-    cargo +stable --config ../engine-kit/.cargo/config.toml test --locked --offline --test x87_context
+    cargo +stable test --locked --offline --test x87_context
 
 Restoring registers does not restore memory. Supply the destination engine
 with the code and data it should see before resuming at the saved RIP.
+
+Cargo and installed subcommands such as Clippy discover host/.cargo/config.toml
+when launched from host/ or its subdirectories. For example, with Clippy installed:
+
+    cargo +stable clippy --locked --offline --bin remu64-downstream-smoke
 
 STATUS.json lists the public test targets. This is not the full release gate.
 
 To embed the core in another project, add remu64 as a path dependency pointing
 at engine-kit/remu64. Cargo reads source configuration from the caller, not
-from a dependency: pass --config with the path to engine-kit/.cargo/config.toml
-to use the bundled vendor directory. An existing application's other crates
-are not vendored by this kit; reconcile source configuration in that workspace.
+from a dependency. For Cargo's built-in commands you can pass --config with the
+path to engine-kit/.cargo/config.toml. For external subcommands, merge the source
+replacement into your own workspace's .cargo/config.toml and adjust the vendor
+path to suit that workspace. This kit does not vendor your other dependencies.
 The engine package retains its upstream tests; the offline lock and vendor set
 are for building the engine as a dependency, not for running its maintainer suite.
 """
@@ -125,6 +131,27 @@ def public_contracts(manifest, source, packaged):
     return roots
 
 
+def install_vendor_configs(engine, host, config):
+    """Let Cargo and its subcommands discover the source map from host/.
+
+    Keep the engine-local config usable independently (and via --config).
+    Only the vendor path is relative to a different root in the host copy.
+    """
+    config = config.replace(b"\r\n", b"\n")
+    expected = tomllib.loads(config.decode())
+    sources = expected["source"]
+    vendor = sources[sources["crates-io"]["replace-with"]]
+    if vendor.get("directory") != "vendor":
+        raise ValueError("Cargo did not emit a relocatable vendor configuration")
+    vendor["directory"] = "../engine-kit/vendor"
+    host_config = config.replace(b'directory = "vendor"', b'directory = "../engine-kit/vendor"')
+    if tomllib.loads(host_config.decode()) != expected:
+        raise ValueError("cannot rebase Cargo's vendor configuration for the host")
+    for root, content in ((engine, config), (host, host_config)):
+        (root / ".cargo").mkdir()
+        (root / ".cargo/config.toml").write_bytes(content)
+
+
 def make_kit(output):
     if not output.resolve().is_relative_to(ROOT):
         raise ValueError("write the kit inside the checkout, then copy it to its destination")
@@ -171,12 +198,7 @@ def make_kit(output):
         shutil.copyfile(source / "examples/cumulative_budget.rs", host / "examples/cumulative_budget.rs")
         config = run("cargo", "+stable", "vendor", "--offline", "--locked",
                      "--manifest-path", str(host / "Cargo.toml"), "vendor", cwd=engine)
-        sources = tomllib.loads(config.decode())["source"]
-        replacement = sources["crates-io"]["replace-with"]
-        if sources[replacement].get("directory") != "vendor":
-            raise ValueError("Cargo did not emit a relocatable vendor configuration")
-        (engine / ".cargo").mkdir()
-        (engine / ".cargo/config.toml").write_bytes(config.replace(b"\r\n", b"\n"))
+        install_vendor_configs(engine, host, config)
         (kit / "README.md").write_text(README, encoding="utf-8", newline="\n")
         (kit / "STATUS.json").write_text(json.dumps({
             "commit": head, "release_accepted": False, "host_command": RUN,

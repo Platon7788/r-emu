@@ -536,14 +536,16 @@ resume at the saved RIP. A separately initialized engine needs its own code
 and memory mappings: the CPU context includes the live x87 stack, tags and
 control word, not the pointed-to bytes. The offline ZIP contains a test that
 resumes after `FSINCOS` and checks the exact bytes of a ten-byte store spanning
-two mapped pages. Run it from `host/`:
+two mapped pages. Run it from `host/`, where Cargo and installed subcommands discover the bundled
+registry configuration. Using only `--manifest-path` from another directory does
+not select that configuration:
 
 ```text
-cargo +stable --config ../engine-kit/.cargo/config.toml test --locked --offline --test x87_context
+cargo +stable test --locked --offline --test x87_context
 ```
 
 **Compiler-generated C ABI calls (offline kit).** From `host/`, run
-`cargo +stable --config ../engine-kit/.cargo/config.toml test --locked --offline --test compiled_mix_slices`.
+`cargo +stable test --locked --offline --test compiled_mix_slices`.
 The Rust array fixture calls separate Win32 cdecl and Win64 code bodies. One
 schedule pauses after a partial output store and moves the CPU context **and**
 the guest memory to a fresh engine. The test checks the return, stack, preserved

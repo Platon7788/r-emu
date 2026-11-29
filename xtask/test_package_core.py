@@ -59,6 +59,20 @@ class OfflineKit(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("commit changes", result.stderr)
 
+    def test_invalid_vendor_rebase_writes_no_partial_configs(self):
+        scratch = kit.ROOT / "target/verification/kit-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+            engine, host = (Path(tmp) / n for n in ("engine-kit", "host"))
+            engine.mkdir()
+            host.mkdir()
+            bad = (b'[source.crates-io]\nreplace-with = "kit"\n'
+                   b'[source.kit]\ndirectory = "/different/vendor"\n')
+            with self.assertRaisesRegex(ValueError, "relocatable"):
+                kit.install_vendor_configs(engine, host, bad)
+            for root in (engine, host):
+                self.assertFalse((root / ".cargo").exists())
+
     def test_contract_manifest_is_not_silently_weakened(self):
         scratch = kit.ROOT / "target/verification/kit-tests"
         scratch.mkdir(parents=True, exist_ok=True)
@@ -106,10 +120,23 @@ class OfflineKit(unittest.TestCase):
                        CARGO_BUILD_BUILD_DIR=str(target), CARGO_NET_OFFLINE="true",
                        CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0")
             client = relocated / "host"
-            args = ["cargo", "+stable", "--config", "../engine-kit/.cargo/config.toml"]
+            args = ["cargo", "+stable"]
             meta = json.loads(subprocess.check_output(
                 args + ["metadata", "--format-version=1", "--locked", "--offline"],
                 cwd=client, env=env))
+            # Built-in commands still accept the documented external caller flag.
+            # Compare full resolved package identities, not just the engine version.
+            explicit = json.loads(subprocess.check_output(
+                args + ["--config", str(relocated / "engine-kit/.cargo/config.toml"),
+                        "metadata", "--manifest-path", str(client / "Cargo.toml"),
+                        "--format-version=1", "--locked", "--offline"], cwd=work, env=env))
+            self.assertCountEqual([p["id"] for p in meta["packages"]],
+                                  [p["id"] for p in explicit["packages"]])
+            # Unlike a built-in Cargo command, Clippy starts another Cargo
+            # process. It too must find the vendor without a global config.
+            subprocess.run(args + ["clippy", "--locked", "--offline", "--bin",
+                                   "remu64-downstream-smoke", "--", "-D", "warnings"],
+                           cwd=client, env=env, check=True)
             for pkg in meta["packages"]:
                 self.assertTrue(Path(pkg["manifest_path"]).resolve().is_relative_to(relocated),
                                 pkg["manifest_path"])
