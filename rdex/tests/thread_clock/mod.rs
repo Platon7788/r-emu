@@ -537,6 +537,44 @@ fn the_thread_clock_measures_this_threads_own_work() {
     );
 }
 
+/// Read the reference *outside* both thread snapshots. A query can take its
+/// snapshot before it returns; that tail is charged to the thread. Starting
+/// the reference after the first query would miss those ticks.
+fn sample_cycle_deltas(
+    reference: impl Fn() -> u64,
+    thread: impl Fn() -> u64,
+    work: impl FnOnce(),
+) -> (u64, u64) {
+    let reference_before = reference();
+    let thread_before = thread();
+    work();
+    let thread_after = thread();
+    let reference_after = reference();
+    (
+        thread_after.saturating_sub(thread_before),
+        reference_after.saturating_sub(reference_before),
+    )
+}
+
+#[test]
+fn the_reference_encloses_a_thread_query_that_returns_late() {
+    use std::cell::Cell;
+    let ticks = Cell::new(0u64);
+    let first = Cell::new(true);
+    let deltas = sample_cycle_deltas(
+        || ticks.get(),
+        || {
+            let snapshot = ticks.get();
+            if first.replace(false) {
+                ticks.set(snapshot + 250_000);
+            }
+            snapshot
+        },
+        || ticks.set(ticks.get() + 10_000_000),
+    );
+    assert_eq!(deltas, (10_250_000, 10_250_000));
+}
+
 /// **The calibration does not need this thread to run, and the clock never
 /// runs ahead of the counter it is calibrated on** (FUZZ merge gate,
 /// 2026-09-28, and its review).
@@ -582,13 +620,11 @@ fn the_calibration_reads_the_same_rate_whether_this_thread_runs_or_not() {
         );
     }
     for _ in 0..20 {
-        let thread_before = thread_cycles().expect("QueryThreadCycleTime failed on Windows");
-        let counter_before = counter();
-        spin_for(Duration::from_millis(5));
-        let thread_after = thread_cycles().expect("QueryThreadCycleTime failed on Windows");
-        let counter_after = counter();
-        let thread_moved = thread_after.saturating_sub(thread_before);
-        let counter_moved = counter_after.saturating_sub(counter_before);
+        let (thread_moved, counter_moved) = sample_cycle_deltas(
+            counter,
+            || thread_cycles().expect("QueryThreadCycleTime failed on Windows"),
+            || spin_for(Duration::from_millis(5)),
+        );
         assert!(
             thread_moved as f64 <= counter_moved as f64 * 1.001 + 20_000.0,
             "this thread's cycle count moved {thread_moved} while the time-stamp counter moved {counter_moved} across the same 5 ms spin: the thread clock runs ahead of the counter it is calibrated on, so it does not count that counter's ticks"
