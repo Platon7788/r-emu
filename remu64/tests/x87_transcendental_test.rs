@@ -311,6 +311,159 @@ fn tiny_trig_rounds_on_the_correct_side_of_the_extended_operand() {
     }
 }
 
+// Independent references: bound alternating sine/cosine Taylor sums with
+// rational endpoints and divide the intervals before rounding the tangent.
+// Includes the first value above 2^-32, the endpoint 1 and directed modes.
+#[test]
+fn primary_trig_preserves_extended_results_through_one_radian() {
+    use remu64::f80::F80;
+    let cases = [
+        (
+            F80 {
+                sign_exponent: 0x3fdf,
+                significand: 0x8000000000000001,
+            },
+            0,
+            F80 {
+                sign_exponent: 0x3fdf,
+                significand: 0x8000000000000001,
+            },
+            F80 {
+                sign_exponent: 0x3ffe,
+                significand: 0xffffffffffffffff,
+            },
+            F80 {
+                sign_exponent: 0x3fdf,
+                significand: 0x8000000000000001,
+            },
+        ),
+        (
+            F80 {
+                sign_exponent: 0xbfe0,
+                significand: 0x8000000000000000,
+            },
+            1,
+            F80 {
+                sign_exponent: 0xbfe0,
+                significand: 0x8000000000000000,
+            },
+            F80 {
+                sign_exponent: 0x3ffe,
+                significand: 0xfffffffffffffffe,
+            },
+            F80 {
+                sign_exponent: 0xbfe0,
+                significand: 0x8000000000000001,
+            },
+        ),
+        (
+            F80 {
+                sign_exponent: 0x3ff3,
+                significand: 0xb0b9e7a30f70eaca,
+            },
+            2,
+            F80 {
+                sign_exponent: 0x3ff3,
+                significand: 0xb0b9e76ae9a4c079,
+            },
+            F80 {
+                sign_exponent: 0x3ffe,
+                significand: 0xffffff0bffb52522,
+            },
+            F80 {
+                sign_exponent: 0x3ff3,
+                significand: 0xb0b9e8135b099fc1,
+            },
+        ),
+        (
+            F80 {
+                sign_exponent: 0xbffc,
+                significand: 0x8000000000000000,
+            },
+            3,
+            F80 {
+                sign_exponent: 0xbffb,
+                significand: 0xff5577743771ae50,
+            },
+            F80 {
+                sign_exponent: 0x3ffe,
+                significand: 0xfe00aa93eade9b6d,
+            },
+            F80 {
+                sign_exponent: 0xbffc,
+                significand: 0x80abbd78a88d2702,
+            },
+        ),
+        (
+            F80 {
+                sign_exponent: 0x3ffe,
+                significand: 0xffffffffffffffff,
+            },
+            0,
+            F80 {
+                sign_exponent: 0x3ffe,
+                significand: 0xd76aa47848677020,
+            },
+            F80 {
+                sign_exponent: 0x3ffe,
+                significand: 0x8a51407da8345c93,
+            },
+            F80 {
+                sign_exponent: 0x3fff,
+                significand: 0xc75922e5f71d2dc4,
+            },
+        ),
+        (
+            F80 {
+                sign_exponent: 0x3fff,
+                significand: 0x8000000000000000,
+            },
+            0,
+            F80 {
+                sign_exponent: 0x3ffe,
+                significand: 0xd76aa47848677021,
+            },
+            F80 {
+                sign_exponent: 0x3ffe,
+                significand: 0x8a51407da8345c92,
+            },
+            F80 {
+                sign_exponent: 0x3fff,
+                significand: 0xc75922e5f71d2dc5,
+            },
+        ),
+    ];
+    let mut e = engine();
+    for (x, rc, sin, cos, tan) in cases {
+        for pc in [0, 2, 3] {
+            e.cpu.fpu.control_word = 0x007f | (pc << 8) | (rc << 10);
+            for (op, first, second) in [
+                (0xfe, sin, None),
+                (0xff, cos, None),
+                (0xfb, cos, Some(sin)),
+                (0xf2, F80::ONE, Some(tan)),
+            ] {
+                let top = e.cpu.fpu.top;
+                e.cpu.fpu.push(x);
+                e.cpu.fpu.status_word |= FPU_SW_C2;
+                run(&mut e, &[0xd9, op], 1);
+                assert_eq!(
+                    e.cpu.fpu.read_st(0),
+                    first,
+                    "op={op:x} {x:?} rc={rc} pc={pc}"
+                );
+                assert_eq!(e.cpu.fpu.status_word & FPU_SW_C2, 0);
+                e.cpu.fpu.pop();
+                if let Some(y) = second {
+                    assert_eq!(e.cpu.fpu.read_st(0), y);
+                    e.cpu.fpu.pop();
+                }
+                assert_eq!(e.cpu.fpu.top, top);
+            }
+        }
+    }
+}
+
 // ----------------------------------------------------------------------- fsin
 
 #[test]

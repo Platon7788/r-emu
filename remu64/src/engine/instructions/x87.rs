@@ -182,7 +182,7 @@ enum FpuOp {
 /// `ExecutionContext::trig_operand`, which argues the three cases out from the
 /// hardware rather than from the SDM's pseudocode, because the two disagree.
 enum TrigOperand {
-    /// A finite magnitude below 2^63, retaining tiny extended operands.
+    /// A finite magnitude below 2^63, retaining extended operands through one radian.
     InRange(f80::TrigArgument),
     /// A NaN, or an infinity — which is an invalid operand and becomes the
     /// QNaN indefinite. The instruction still writes, and where it pushes it
@@ -1890,8 +1890,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// FSIN: ST(0) := sin(ST(0)) when the operand is in range, clearing C2;
     /// otherwise the argument reduction cannot run, so ST(0) is left unchanged
-    /// and C2 is set. See [`Self::trig_operand`] for what "in range" means and
-    /// `execute_f2xm1` for the precision note.
+    /// and C2 is set. See [`Self::trig_operand`] for what "in range" means;
+    /// only magnitudes greater than one radian use the host binary64 approximation.
     pub(crate) fn execute_fsin(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         match self.trig_operand(st0) {
@@ -1930,8 +1930,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let st0 = self.engine.cpu.fpu.read_st(0);
         match self.trig_operand(st0) {
             TrigOperand::InRange(value) => {
-                self.engine.cpu.fpu.write_st(0, value.sin());
-                self.engine.cpu.fpu.push(value.cos());
+                let (sin, cos) = value.sin_cos();
+                self.engine.cpu.fpu.write_st(0, sin);
+                self.engine.cpu.fpu.push(cos);
             }
             TrigOperand::Special(value) => {
                 self.engine.cpu.fpu.write_st(0, value);

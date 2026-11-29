@@ -1025,6 +1025,7 @@ fn product_q96(a: u128, b: u128) -> u128 {
 #[derive(Clone, Copy)]
 pub(crate) enum TrigArgument {
     Tiny(F80, RoundingMode),
+    Primary(F80, RoundingMode),
     Ordinary(f64),
 }
 
@@ -1036,6 +1037,8 @@ impl TrigArgument {
         let exp = x.biased_exponent();
         if exp < (BIAS - 32) as u16 || (exp == (BIAS - 32) as u16 && x.significand == 1 << 63) {
             Self::Tiny(x, mode)
+        } else if exp < BIAS as u16 || (exp == BIAS as u16 && x.significand == 1 << 63) {
+            Self::Primary(x, mode)
         } else {
             Self::Ordinary(x.to_f64())
         }
@@ -1044,6 +1047,7 @@ impl TrigArgument {
     pub(crate) fn sin(self) -> F80 {
         match self {
             Self::Tiny(x, mode) => just_beside(x, false, mode),
+            Self::Primary(x, mode) => primary_trig::single(x, mode, true),
             Self::Ordinary(x) => F80::from_f64(x.sin()),
         }
     }
@@ -1052,13 +1056,22 @@ impl TrigArgument {
         match self {
             Self::Tiny(x, _) if x.is_zero() => F80::ONE,
             Self::Tiny(_, mode) => just_beside(F80::ONE, false, mode),
+            Self::Primary(x, mode) => primary_trig::single(x, mode, false),
             Self::Ordinary(x) => F80::from_f64(x.cos()),
+        }
+    }
+
+    pub(crate) fn sin_cos(self) -> (F80, F80) {
+        match self {
+            Self::Primary(x, mode) => primary_trig::pair(x, mode),
+            _ => (self.sin(), self.cos()),
         }
     }
 
     pub(crate) fn tan(self) -> F80 {
         match self {
             Self::Tiny(x, mode) => just_beside(x, true, mode),
+            Self::Primary(x, mode) => primary_trig::tangent(x, mode),
             Self::Ordinary(x) => F80::from_f64(x.tan()),
         }
     }
@@ -1082,6 +1095,174 @@ fn just_beside(x: F80, greater: bool, mode: RoundingMode) -> F80 {
         (exp, wide - 1)
     };
     round_pack(sign, exp, wide, true, 64, mode)
+}
+
+/// Fixed-point arithmetic local to the primary trigonometric series. Three
+/// fraction limbs give at least 96 extra bits below the last binary80 bit
+/// anywhere in (2^-32, 1]. The head limb is used for carries and division.
+/// No host floating-point environment or heap allocation is involved.
+mod primary_trig {
+    use super::{F80, RoundingMode, round_pack};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Fixed([u64; 4]);
+
+    impl Fixed {
+        const ZERO: Self = Self([0; 4]);
+        const ONE: Self = Self([0, 0, 0, 1]);
+
+        fn argument(x: F80) -> Self {
+            let (_, e, m) = x.decompose();
+            debug_assert!((-32..=0).contains(&e));
+            let shift = (192 + e - 63) as usize;
+            let mut words = [0; 4];
+            let i = shift / 64;
+            words[i] = m << (shift % 64);
+            if !shift.is_multiple_of(64) {
+                words[i + 1] = m >> (64 - shift % 64);
+            }
+            Self(words)
+        }
+
+        fn add(self, other: Self) -> Self {
+            let mut a = self.0;
+            let mut carry = false;
+            for (x, y) in a.iter_mut().zip(other.0) {
+                (*x, carry) = x.carrying_add(y, carry);
+            }
+            debug_assert!(!carry);
+            Self(a)
+        }
+
+        fn sub(self, other: Self) -> Self {
+            let mut a = self.0;
+            let mut borrow = false;
+            for (x, y) in a.iter_mut().zip(other.0) {
+                (*x, borrow) = x.borrowing_sub(y, borrow);
+            }
+            debug_assert!(!borrow);
+            Self(a)
+        }
+
+        fn at_least(self, other: Self) -> bool {
+            self.0.iter().rev().cmp(other.0.iter().rev()).is_ge()
+        }
+
+        fn mul(self, other: Self) -> Self {
+            let mut w = [0u64; 8];
+            for (i, a) in self.0.into_iter().enumerate() {
+                let mut carry = 0;
+                for (j, b) in other.0.into_iter().enumerate() {
+                    let v = u128::from(a) * u128::from(b) + u128::from(w[i + j]) + carry;
+                    w[i + j] = v as u64;
+                    carry = v >> 64;
+                }
+                w[i + 4] = carry as u64;
+            }
+            debug_assert_eq!(w[7], 0);
+            Self([w[3], w[4], w[5], w[6]])
+        }
+
+        fn div_small(self, d: u32) -> Self {
+            let mut w = self.0;
+            let mut rem = 0;
+            for a in w.iter_mut().rev() {
+                let v = rem << 64 | u128::from(*a);
+                *a = (v / u128::from(d)) as u64;
+                rem = v % u128::from(d);
+            }
+            Self(w)
+        }
+
+        fn pack(self, sign: bool, mode: RoundingMode) -> F80 {
+            let i = self
+                .0
+                .iter()
+                .rposition(|&a| a != 0)
+                .expect("nonzero primary angle");
+            let word = self.0[i];
+            let shift = word.leading_zeros();
+            let next = if i > 0 { self.0[i - 1] } else { 0 };
+            let window = (u128::from(word) << 64) | u128::from(next);
+            // The window always includes the guard bit. Anything beneath it
+            // can affect rounding only through sticky.
+            let sticky = self.0[..i.saturating_sub(1)].iter().any(|&a| a != 0);
+            round_pack(
+                sign,
+                i as i32 * 64 - 192 + 63 - shift as i32,
+                window << shift,
+                sticky,
+                64,
+                mode,
+            )
+        }
+
+        fn ratio(mut self, d: Self, sign: bool, mode: RoundingMode) -> F80 {
+            // sin/cos is positive and below 2 for |x| <= 1. Extract 64
+            // significant bits and a guard directly, not from rounded F80s.
+            let mut e = 0;
+            while !self.at_least(d) {
+                self = self.add(self);
+                e -= 1;
+            }
+            self = self.sub(d);
+            let mut m = 1u128;
+            for _ in 0..64 {
+                self = self.add(self);
+                let bit = self.at_least(d);
+                if bit {
+                    self = self.sub(d);
+                }
+                m = (m << 1) | u128::from(bit);
+            }
+            round_pack(sign, e, m << 63, self != Self::ZERO, 64, mode)
+        }
+    }
+
+    fn series(x: Fixed, square: Fixed, sine: bool) -> Fixed {
+        // Successive terms decrease by at least the factorial denominator;
+        // consecutive partial sums enclose the mathematical result. Truncating
+        // each multiply/divide costs <2 fixed-point units per recurrence
+        // (plus propagated error). Stop when the stored term vanishes.
+        let mut term = if sine { x } else { Fixed::ONE };
+        let mut sum = term;
+        let mut n = u32::from(sine) + 1;
+        let mut subtract = true;
+        loop {
+            term = term.mul(square).div_small(n * (n + 1));
+            if term == Fixed::ZERO {
+                return sum;
+            }
+            sum = if subtract {
+                sum.sub(term)
+            } else {
+                sum.add(term)
+            };
+            subtract = !subtract;
+            n += 2;
+        }
+    }
+
+    pub(super) fn single(x: F80, mode: RoundingMode, sine: bool) -> F80 {
+        let a = Fixed::argument(x);
+        series(a, a.mul(a), sine).pack(sine && x.is_sign_negative(), mode)
+    }
+
+    fn both(x: F80) -> (Fixed, Fixed) {
+        let a = Fixed::argument(x);
+        let square = a.mul(a);
+        (series(a, square, true), series(a, square, false))
+    }
+
+    pub(super) fn pair(x: F80, mode: RoundingMode) -> (F80, F80) {
+        let (s, c) = both(x);
+        (s.pack(x.is_sign_negative(), mode), c.pack(false, mode))
+    }
+
+    pub(super) fn tangent(x: F80, mode: RoundingMode) -> F80 {
+        let (s, c) = both(x);
+        s.ratio(c, x.is_sign_negative(), mode)
+    }
 }
 
 /// Alternating Taylor factor atan(z)/z, 0 <= z <= 1/2, in Q96. Each
