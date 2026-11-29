@@ -770,7 +770,8 @@ pub struct Mode32Oracle {
     data: *mut u8,
     code: *mut u8,
     control_stack: CompatStack,
-    compiled: bool,
+    /// Absolute first guest byte, from the final assembler layout.
+    guest_start: Option<u64>,
     /// What the host did instead of finishing the last [`Self::run`].
     /// Same contract as [`NativeOracle::last_fault`].
     fault: Option<HostFault>,
@@ -799,7 +800,7 @@ impl Mode32Oracle {
             data,
             code,
             control_stack: CompatStack::new(),
-            compiled: false,
+            guest_start: None,
             fault: None,
         }
     }
@@ -833,6 +834,8 @@ impl Mode32Oracle {
     /// faults inside the stub. The net is armed around [`Self::run`], so that
     /// fault is a [`super::veh::HostFault`] rather than a process death.
     pub fn compile(&mut self, insn: &[u8]) -> Result<(), IcedError> {
+        self.guest_start = None;
+        self.fault = None;
         let code = self.code as u64;
         let body32 = code + OFF_BODY32 as u64;
         let trampoline = code + OFF_TRAMPOLINE as u64;
@@ -842,7 +845,7 @@ impl Mode32Oracle {
         far_ptr.extend_from_slice(&COMPAT32_CS.to_le_bytes());
 
         let entry = self.entry_stub(code + OFF_ENTRY as u64, code + OFF_FAR_PTR as u64)?;
-        let body = self.body32_stub(insn, body32, trampoline)?;
+        let (body, guest_start) = self.body32_stub(insn, body32, trampoline)?;
         let back = self.trampoline_stub(trampoline)?;
 
         for (off, end, bytes, what) in [
@@ -868,7 +871,7 @@ impl Mode32Oracle {
                 MODE32_CODE_SIZE,
             );
         }
-        self.compiled = true;
+        self.guest_start = Some(guest_start);
         Ok(())
     }
 
@@ -932,7 +935,12 @@ impl Mode32Oracle {
     /// The instruction-bearing body, assembled at bitness 32 and executed in
     /// compatibility mode. Step for step the middle of `NativeOracle::compile`,
     /// over eight registers instead of sixteen.
-    fn body32_stub(&self, insn: &[u8], at: u64, trampoline: u64) -> Result<Vec<u8>, IcedError> {
+    fn body32_stub(
+        &self,
+        insn: &[u8],
+        at: u64,
+        trampoline: u64,
+    ) -> Result<(Vec<u8>, u64), IcedError> {
         // Every address the body names has to fit in 32 bits; `alloc_low`
         // asserted that for the whole data page.
         let base = self.data as usize as u32;
@@ -966,6 +974,8 @@ impl Mode32Oracle {
         a.mov(eax, dword_ptr(eax))?;
 
         // --- the instruction under test, exactly as remu64 will see it
+        let mut guest = a.create_label();
+        a.set_label(&mut guest)?;
         a.db(insn)?;
 
         // --- capture. `mov moffs32, eax` is the 32-bit form of the same trick,
@@ -1012,7 +1022,12 @@ impl Mode32Oracle {
         tail.push(0xCB);
         a.db(&tail)?;
 
-        a.assemble(at)
+        let encoded = a.assemble_options(
+            at,
+            iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+        )?;
+        let guest_start = encoded.label_ip(&guest)?;
+        Ok((encoded.inner.code_buffer, guest_start))
     }
 
     /// Where the `retf` lands. Its whole job is to undo the prologue.
@@ -1055,6 +1070,29 @@ impl Mode32Oracle {
         a.assemble(at)
     }
 
+    fn publish_guest_fault(
+        &mut self,
+        record: Option<HostFault>,
+        guest_start: u64,
+        draw: Option<(&str, usize)>,
+    ) {
+        self.fault = None;
+        // offset alone is ambiguous: for an out-of-window event the VEH
+        // puts the absolute address there. Use ExceptionAddress instead.
+        // A failure in setup is never evidence that a guest encoding
+        // faults, even when Remu also refused it.
+        if let Some(f) = record
+            && (self.code as u64..guest_start).contains(&f.address)
+        {
+            let (case, iter) = draw.unzip();
+            panic!(
+                "Mode32 oracle setup fault, not a guest result: case={case:?} draw={iter:?} code={:#010x} address={:#x} rip={:#x} stub_offset={:#x} first_guest={guest_start:#x}",
+                f.code, f.address, f.rip, f.offset
+            );
+        }
+        self.fault = record;
+    }
+
     /// Run the compiled excursion against `state` over `stack` and report what
     /// the hardware produced.
     pub fn run(&mut self, state: &X86State, stack: &[u8]) -> (X86State, Vec<u8>) {
@@ -1069,7 +1107,7 @@ impl Mode32Oracle {
         stack: &[u8],
         draw: Option<(&str, usize)>,
     ) -> (X86State, Vec<u8>) {
-        assert!(self.compiled, "run() before compile()");
+        let guest_start = self.guest_start.expect("run() before successful compile()");
         assert_eq!(stack.len(), STACK_HI - STACK_LO);
         assert_mode32_expressible(state, draw);
 
@@ -1117,7 +1155,7 @@ impl Mode32Oracle {
             );
             let stub: extern "C" fn() = std::mem::transmute(self.code.add(OFF_ENTRY));
             stub();
-            self.fault = super::veh::disarm();
+            self.publish_guest_fault(super::veh::disarm(), guest_start, draw);
 
             let out_base = self.data.offset(OFF_OUT as isize);
             let mut out = X86State::zeroed();
@@ -1548,6 +1586,73 @@ mod admission_context {
         assert_eq!(top % 16, 0);
         assert!(private.contains(&(top - 8 - DISPATCH_HEADROOM)));
         assert!(private.end <= shared.start || shared.end <= private.start);
+    }
+
+    #[test]
+    fn setup_ends_at_the_first_guest_byte_in_the_final_encoding() {
+        use super::{Mode32Oracle, OFF_BODY32, OFF_TRAMPOLINE};
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+
+        let oracle = Mode32Oracle::new();
+        for at in [0x3010_0000u64, 0x7100_0000] {
+            // One ordinary MOV with a distinct immediate, also as the first
+            // of a multi-instruction body that spans two assembler data rows.
+            let mut guest = vec![0xb8, 0x78, 0x56, 0x34, 0x12];
+            for pad in [0, 20] {
+                guest.extend(std::iter::repeat_n(0x90, pad));
+                let body = at + OFF_BODY32 as u64;
+                let (bytes, first) = oracle
+                    .body32_stub(&guest, body, at + OFF_TRAMPOLINE as u64)
+                    .unwrap();
+                let mut matches = Decoder::with_ip(32, &bytes, body, DecoderOptions::NONE)
+                    .into_iter()
+                    .filter(|i| i.mnemonic() == Mnemonic::Mov && i.immediate32() == 0x12345678);
+                assert_eq!(matches.next().expect("fixture guest MOV").ip(), first);
+                assert!(matches.next().is_none());
+                let begin = (first - body) as usize;
+                assert_eq!(&bytes[begin..begin + guest.len()], guest);
+            }
+        }
+    }
+
+    #[test]
+    fn setup_refusal_clears_the_last_guest_fault_without_hiding_external_events() {
+        use super::{HostFault, Mode32Oracle, OFF_BODY32};
+        let mut o = Mode32Oracle::new();
+        let base = o.code as u64;
+        let first = base + OFF_BODY32 as u64 + 128;
+        let offset = 17;
+        let external = HostFault {
+            address: offset,
+            offset,
+            rip: offset,
+            code: 0,
+            rcx: 0,
+            rsi: 0,
+            rdi: 0,
+            rax: 0,
+            eflags: 0,
+            access: None,
+            cs: 0,
+            ss: 0,
+        };
+        o.publish_guest_fault(Some(external), first, None);
+        assert_eq!(o.last_fault(), Some(external));
+        let setup = HostFault {
+            address: base + offset,
+            ..external
+        };
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            o.publish_guest_fault(Some(setup), first, Some(("fixture", 1)))
+        }));
+        assert!(refused.is_err());
+        assert_eq!(o.last_fault(), None);
+        let guest = HostFault {
+            address: first,
+            ..external
+        };
+        o.publish_guest_fault(Some(guest), first, None);
+        assert_eq!(o.last_fault(), Some(guest));
     }
 
     #[test]
