@@ -312,3 +312,242 @@ fn mode64_a_67_prefixed_gather_wraps_at_four_gibibytes() {
         u128::from(WANTED)
     );
 }
+
+/// In long mode the decoder resolves both RIP-relative and addr32 EIP-relative
+/// displacements against the end of *this* instruction. Exercise relocation,
+/// signed displacements and wraparound, with no host memory at the guest PC.
+#[test]
+fn ip_relative_lea_uses_next_ip_once_at_both_address_widths() {
+    for pc in [0x1_0000_0020u64, 0x1_ffff_ffd0] {
+        for disp in [-128i32, 0, 128] {
+            for addr32 in [false, true] {
+                let mut e = Engine::new(EngineMode::Mode64);
+                e.memory.map(pc & !0xfff, 4096, Permission::ALL).unwrap();
+                let mut code = Vec::new();
+                if addr32 {
+                    code.push(0x67);
+                }
+                code.extend([0x48, 0x8d, 0x05]); // lea rax,[eip/rip + disp32]
+                code.extend(disp.to_le_bytes());
+                e.memory.write(pc, &code).unwrap();
+                let end = pc + code.len() as u64;
+                let target = end.wrapping_add_signed(i64::from(disp));
+                let expected = if addr32 {
+                    u64::from(target as u32)
+                } else {
+                    target
+                };
+                for _ in 0..2 {
+                    // the same guest PC cold, then cached
+                    e.reg_write(Register::RAX, u64::MAX);
+                    e.emu_start(pc, end, 0, 1).unwrap();
+                    assert_eq!(
+                        e.reg_read(Register::RAX),
+                        expected,
+                        "{pc:#x}/{disp}/{addr32}"
+                    );
+                    assert_eq!(e.reg_read(Register::RIP), end);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ip_relative_data_adds_fs_after_wrapping_but_lea_does_not() {
+    const PC: u64 = 0x1_ffff_fff0;
+    const FS: u64 = 0x3_0000_0000;
+    const OFFSET: u64 = 0x18;
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(PC & !0xfff, 4096, Permission::ALL).unwrap();
+    for page in [0, FS] {
+        e.memory
+            .map(page, 4096, Permission::READ | Permission::WRITE)
+            .unwrap();
+    }
+    e.memory.write_u32(OFFSET, DECOY).unwrap();
+    e.memory.write_u32(FS + OFFSET, WANTED).unwrap();
+    e.set_fs_base(FS);
+    // All three instructions end at PC+8. +0x20 therefore wraps to 0x18.
+    for (opcode, expect_ax, expect_mem) in [
+        (0x8d, OFFSET as u32, WANTED),
+        (0x8b, WANTED, WANTED),
+        (0x89, 0xcafe_1234, 0xcafe_1234),
+    ] {
+        e.memory
+            .write(PC, &[0x64, 0x67, opcode, 0x05, 0x20, 0, 0, 0])
+            .unwrap();
+        e.reg_write(Register::EAX, 0xcafe_1234);
+        e.emu_start(PC, PC + 8, 0, 1).unwrap();
+        assert_eq!(e.reg_read(Register::EAX), u64::from(expect_ax));
+        assert_eq!(e.memory.read_u32(FS + OFFSET).unwrap(), expect_mem);
+        assert_eq!(e.memory.read_u32(OFFSET).unwrap(), DECOY);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn ip_relative_native_lea_matches_guest_at_the_same_pc() {
+    let next: u64;
+    let value: u64;
+    // SAFETY: two fixed LEAs, no memory operands are dereferenced. The label
+    // gives the actual end address independently of the instruction tested.
+    unsafe {
+        std::arch::asm!("lea {next}, [rip + 2f]", ".byte 0x67,0x48,0x8d,0x05,0xf0,0xff,0xff,0xff", "2:",
+            next=out(reg) next,out("rax") value,options(nostack,nomem,preserves_flags));
+    }
+    let pc = next - 8;
+    assert_eq!(value, u64::from((next as u32).wrapping_sub(16)));
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(pc & !0xfff, 8192, Permission::ALL).unwrap();
+    e.memory
+        .write(pc, &[0x67, 0x48, 0x8d, 0x05, 0xf0, 0xff, 0xff, 0xff])
+        .unwrap();
+    e.emu_start(pc, next, 0, 1).unwrap();
+    assert_eq!(e.reg_read(Register::RAX), value);
+}
+
+#[cfg(target_arch = "x86")]
+#[test]
+fn ip_relative_encoding_in_mode32_is_di_not_a_program_counter() {
+    for edi in [0u32, 0xfffe, 0x1357_0001, u32::MAX] {
+        let eax: u32;
+        // SAFETY: a fixed 32-bit-process LEA. Address size 16 selects DI;
+        // there is no displacement and no memory is touched.
+        unsafe {
+            std::arch::asm!(".byte 0x67,0x8d,0x05",in("edi") edi,out("eax") eax,options(nostack,nomem,preserves_flags));
+        }
+        let mut e = engine_for(EngineMode::Mode32);
+        e.reg_write(Register::EDI, u64::from(edi));
+        run(&mut e, &[0x67, 0x8d, 0x05], 1);
+        assert_eq!(eax, edi & 0xffff);
+        assert_eq!(e.reg_read(Register::EAX), u64::from(eax));
+        assert_eq!(e.reg_read(Register::RIP), CODE + 3);
+    }
+}
+
+#[test]
+fn ip_relative_readonly_store_reports_the_translated_address_and_writes_nothing() {
+    use remu64::{AccessKind, EmulatorError};
+    let mut e = Engine::new(EngineMode::Mode64);
+    let pc = 0x1_0000_1000;
+    e.memory.map(pc, 4096, Permission::ALL).unwrap();
+    e.memory.map(0x2000, 4096, Permission::READ).unwrap();
+    // Next EIP 0x1007 + 0x0ff9 = 0x2000, a mapped but read-only page.
+    e.memory
+        .write(pc, &[0x67, 0x89, 0x05, 0xf9, 0x0f, 0, 0])
+        .unwrap();
+    e.reg_write(Register::RAX, 0x1234_5678_89ab_cdef);
+    let err = e.emu_start(pc, pc + 7, 0, 1).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EmulatorError::PermissionDenied {
+                address: 0x2000,
+                kind: AccessKind::Write,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    // Unlike REP, scalar execute-time faults keep the pre-advanced RIP (handoff H2-R).
+    assert_eq!(e.reg_read(Register::RIP), pc + 7);
+    assert_eq!(e.reg_read(Register::RAX), 0x1234_5678_89ab_cdef);
+    assert_eq!(e.memory.read_u32(0x2000).unwrap(), 0);
+}
+
+/// Independent check of the twelve addr16 LEA forms in the Mode32 differential
+/// roster. This is a normal Win32 process running fixed, compiled instructions;
+/// register values are inputs, never executable bytes supplied at run time.
+#[cfg(all(windows, target_arch = "x86"))]
+#[test]
+fn i686_native_lea_matches_all_twelve_addr16_roster_forms() {
+    let mut e = engine_for(EngineMode::Mode32);
+    let mut rows = 0;
+    // Both sides get the same EAX upper half, which an AX result must retain.
+    let mut regs = [0u32; 5]; // EBX, EBP, ESI, EDI, EAX
+    fn verify(
+        e: &mut Engine<remu64::OwnedMemory>,
+        regs: [u32; 5],
+        code: &[u8],
+        native: u32,
+        low: u32,
+        word: bool,
+    ) {
+        let high = if word { regs[4] & 0xffff_0000 } else { 0 };
+        assert_eq!(native, high | (low & 0xffff), "native {code:x?} {regs:x?}");
+        let inputs = [
+            Register::EBX,
+            Register::EBP,
+            Register::ESI,
+            Register::EDI,
+            Register::EAX,
+        ];
+        for (reg, val) in inputs.into_iter().zip(regs) {
+            e.reg_write(reg, u64::from(val));
+        }
+        // Vary live flags and require LEA to preserve them.
+        e.reg_write(Register::RFLAGS, u64::from(2 | (regs[4] & 0x8d5)));
+        let flags = e.flags_read().bits();
+        run(e, code, 1);
+        assert_eq!(
+            e.reg_read(Register::EAX),
+            u64::from(native),
+            "{code:x?} {regs:x?}"
+        );
+        assert_eq!(e.reg_read(Register::RIP), CODE + code.len() as u64);
+        assert_eq!(e.flags_read().bits(), flags);
+        for (&reg, val) in inputs[..4].iter().zip(regs) {
+            assert_eq!(e.reg_read(reg), u64::from(val));
+        }
+    }
+    macro_rules! row {
+        ($offset:expr, $word:expr; $($byte:literal),+) => {{
+            let result: u32;
+            // SAFETY: ECX points to five initialized u32s. Save/restore the
+            // nonvolatile registers we borrow. Only the listed literal LEA
+            // executes between setup and restore; it does not read memory.
+            unsafe {
+                std::arch::asm!(
+                    "push ebx", "push ebp", "push esi", "push edi",
+                    "mov ebx,[ecx]", "mov ebp,[ecx+4]", "mov esi,[ecx+8]",
+                    "mov edi,[ecx+12]", "mov eax,[ecx+16]",
+                    concat!(".byte ", stringify!($($byte),+)),
+                    "pop edi", "pop esi", "pop ebp", "pop ebx",
+                    in("ecx") regs.as_ptr(), out("eax") result, options(preserves_flags)
+                );
+            }
+            verify(&mut e, regs, &[$($byte),+], result, $offset, $word);
+            rows += 1;
+        }};
+    }
+    let mut rng = 0xe84d_9153u32;
+    for i in 0..256 {
+        for (j, r) in regs.iter_mut().enumerate() {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            *r = match i {
+                0 => 0,
+                1 => u32::MAX,
+                2 => 0x8000,
+                3 => 0xfffe + (j as u32),
+                _ => rng,
+            };
+        }
+        let [bx, bp, si, di, _] = regs;
+        row!(bx.wrapping_add(si), false; 0x67, 0x8d, 0x00);
+        row!(bx.wrapping_add(di), false; 0x67, 0x8d, 0x01);
+        row!(bp.wrapping_add(si), false; 0x67, 0x8d, 0x02);
+        row!(bp.wrapping_add(di), false; 0x67, 0x8d, 0x03);
+        row!(si.wrapping_add(0x8000), false; 0x67, 0x8d, 0x84, 0x00, 0x80);
+        row!(di.wrapping_add(0x8000), false; 0x67, 0x8d, 0x85, 0x00, 0x80);
+        row!(bp.wrapping_add(0x8000), false; 0x67, 0x8d, 0x86, 0x00, 0x80);
+        row!(bx.wrapping_add(0x8000), false; 0x67, 0x8d, 0x87, 0x00, 0x80);
+        row!(bx.wrapping_add(si).wrapping_sub(1), false; 0x67, 0x8d, 0x40, 0xff);
+        row!(bx.wrapping_add(si), true; 0x66, 0x67, 0x8d, 0x00);
+        row!(di.wrapping_add(0x8000), true; 0x66, 0x67, 0x8d, 0x85, 0x00, 0x80);
+        row!(0xf234u32, false; 0x67, 0x8d, 0x06, 0x34, 0xf2);
+    }
+    assert_eq!(rows, 12 * 256);
+}

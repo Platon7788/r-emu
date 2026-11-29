@@ -1311,11 +1311,8 @@ fn unsupported_register(iced_reg: IcedRegister) -> EmulatorError {
 /// an IP-relative operand to an absolute address at decode time and, for the
 /// `67`-prefixed `EIP` form, has already truncated it to 32 bits — so both arms
 /// are the identity here and exist to say which width applies rather than to
-/// change an address. (`EIP` as a base is refused upstream today:
-/// `map_iced_register` has no `EIP`, so `convert_register` returns
-/// `UnsupportedInstruction` before this function's answer is used. A refusal is
-/// honest, and turning it into an execution is its own item — see this
-/// function's callers and the task 108 report.)
+/// change an address. The common operand path consumes iced's resolved IP
+/// address directly, without converting RIP or EIP to a general register.
 ///
 /// `mode` serves only the `CodeSize::Unknown` arm, which no decoded instruction
 /// reaches — iced stamps the field from the decoder's bitness — and which is
@@ -3809,9 +3806,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn effective_offset(&self, inst: &Instruction) -> Result<u64> {
         let mut addr;
 
-        if inst.memory_base() == IcedRegister::RIP {
-            // iced-x86 has already added RIP to the displacement.
-            addr = inst.memory_displacement64();
+        if inst.is_ip_rel_memory_operand() {
+            // iced has already added the next IP and applied the address size.
+            addr = inst.ip_rel_memory_address();
         } else {
             addr = inst.memory_displacement64();
 
