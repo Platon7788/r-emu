@@ -260,57 +260,6 @@ fn x87_binary(first: F80, second: F80, op: impl FnOnce(F80, F80) -> F80) -> F80 
     }
 }
 
-/// The IEEE-754 remainder of `a` by `b`: `a - b * n`, where `n` is `a / b`
-/// rounded to the *nearest* integer with ties to even. This is what `FPREM1`
-/// computes, and it is what `FPREM` does not — `FPREM`'s `n` truncates toward
-/// zero, which is plain `fmod`.
-///
-/// Built on `fmod` rather than on `a - b * (a / b).round_ties_even()` for the
-/// reasons `execute_fprem` sets out: `fmod` is exact, and the subtraction form
-/// is not. `fmod` already discards every multiple of `b` but the last, so all
-/// that remains is to decide whether that last one should have been taken too,
-/// and both engines agree on the answer only if the tie is decided the way the
-/// standard says: toward the even quotient.
-///
-/// # The two comparisons, and why they are exact
-///
-/// "Is `|r|` more than half of `|b|`" is asked as `|r| > |b| - |r|` rather than
-/// as `2|r| > |b|`, because doubling can overflow for a divisor near
-/// `f64::MAX` while the subtraction cannot. It is exact where it has to be: by
-/// Sterbenz's lemma `|b| - |r|` is exact whenever `|r| >= |b| / 2`, which is
-/// precisely the region the comparison decides. Below that region the true
-/// difference exceeds `|r|` by more than any rounding could close, so the
-/// answer is right there too.
-///
-/// The tie needs the quotient's parity, and gets it from `|a| / |b|`, which in
-/// a tie is an exact half-integer: a tie means `a = (n ± ½)·|b|`, and for that
-/// to be representable at all `|n|` must stay under 2^52, so the quotient is
-/// small enough to be exact and `- 0.5` lands on the integer `n` with no
-/// rounding.
-fn ieee_remainder(a: f64, b: f64) -> f64 {
-    let magnitude = b.abs();
-    let remainder = a % magnitude;
-    let size = remainder.abs();
-    let complement = magnitude - size;
-
-    let take_one_more = match size.partial_cmp(&complement) {
-        Some(std::cmp::Ordering::Greater) => true,
-        Some(std::cmp::Ordering::Equal) => {
-            let half_integer = (a / magnitude).abs();
-            ((half_integer - 0.5) as u64) & 1 != 0
-        }
-        // Less, or an unordered comparison against a NaN or an infinity, both
-        // of which `%` has already answered for.
-        _ => false,
-    };
-
-    if take_one_more {
-        remainder - magnitude.copysign(remainder)
-    } else {
-        remainder
-    }
-}
-
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     /// `FLD m80fp`: the register format, verbatim.
     ///
@@ -1647,97 +1596,37 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// FPREM / FPREM1: the remainder of ST(0) divided by ST(1), replacing
-    /// ST(0). FPREM's quotient truncates toward zero (the legacy, non-IEEE
-    /// form); FPREM1's rounds to nearest with ties to even, which makes it the
-    /// IEEE-754 remainder operation.
-    ///
-    /// # The value
-    ///
-    /// Both are computed from `fmod` — Rust's `%` on `f64` — rather than from
-    /// `a - b * (a / b).trunc()`, and the difference is not stylistic. The
-    /// subtraction form is wrong in two ways the hardware is not: `a / b`
-    /// rounds, so a quotient just under an integer can round *up* across it and
-    /// produce a remainder of the wrong sign; and a remainder of zero comes out
-    /// of the cancellation as `+0.0` whatever the dividend's sign was, where
-    /// the architecture (and IEEE-754) require the sign of the dividend. The
-    /// oracle found the second one on the eleventh draw of `FPREM(-x, -x)`,
-    /// where the hardware answers `-0.0` and the subtraction answered `+0.0`.
-    ///
-    /// `fmod` has neither problem: it is exact, its result carries the sign of
-    /// the dividend including for zero, and `|r| < |b|` holds by construction.
-    /// `FPREM1` is then the IEEE remainder, which is `fmod` with one further
-    /// reduction when the discarded fraction is more than half — see
-    /// [`ieee_remainder`].
-    ///
-    /// # C2, and why it is always 0 here
-    ///
-    /// The architectural instruction reduces at most 63 binary exponents of
-    /// difference per execution. When more remains it leaves a **partial**
-    /// remainder in ST(0) and sets C2 to say so, and the caller loops —
-    /// `fprem; fnstsw ax; sahf; jp` — until C2 is clear. This engine's stack is
-    /// an `f64` and its reduction is a single exact `fmod`, so it always
-    /// completes, and C2 = 0 is the *correct* report for that rather than an
-    /// approximation of the hardware's. What it does not reproduce is the
-    /// hardware's intermediate value on a draw that needed several passes; a
-    /// program that reads ST(0) without testing C2 would see the difference,
-    /// and such a program is wrong by the SDM's own description. The
-    /// differential suite compares the two engines at the end of that loop,
-    /// where they answer the same question — see `partial_remainders` in
-    /// `tests/differential/x87.rs`.
-    ///
-    /// # C0, C1, C3
-    ///
-    /// The three low-order quotient bits (Intel SDM Vol. 1, 8.3.4) are still
-    /// tracked, out of the quotient the reduction implies. They are meaningful
-    /// while `|ST(0) / ST(1)|` stays under 2^53, which is where an `f64`
-    /// quotient is an exact integer — and, not by coincidence, comfortably
-    /// inside the range where the hardware also finishes in one pass. Past
-    /// that the quotient is not exactly representable here and these three bits
-    /// are not claimed to match; they are excluded from the oracle for the same
-    /// reason the unmodelled precision and underflow flags are.
+    /// Reduce ST(0) modulo ST(1) once. Exact final steps publish Q2/Q1/Q0
+    /// in C0/C3/C1; partial steps set C2 and retain the divisor for resume.
     pub(crate) fn execute_fprem(&mut self, inst: &Instruction) -> Result<()> {
-        let ieee = matches!(inst.code(), Code::Fprem1);
-        let st0 = self.engine.cpu.fpu.read_st(0);
-        let st1 = self.engine.cpu.fpu.read_st(1);
-
-        // **The one arithmetic handler still computing in `f64`, and it is
-        // deliberate.** The reduction is exact for any operand pair an `f64`
-        // holds, which is every pair reachable from a memory load; what it
-        // cannot see is the low eleven bits of an operand built at 64-bit
-        // precision in a register. Moving it onto the 80-bit path means an exact
-        // long-division remainder, which is a separate piece of work with its
-        // own oracle rows rather than a line of this one. Recorded on
-        // `FpuState::st_regs` with the transcendentals, which are in the same
-        // position for the same reason.
-        let result = x87_binary(st0, st1, |a, b| {
-            let (a, b) = (a.to_f64(), b.to_f64());
-            F80::from_f64(if ieee { ieee_remainder(a, b) } else { a % b })
-        });
-        let invalid = st0.is_signalling() || st1.is_signalling();
-
+        let nearest = matches!(inst.code(), Code::Fprem1);
         let fpu = &mut self.engine.cpu.fpu;
+        let a = fpu.read_st(0);
+        let b = fpu.read_st(1);
+        let mut quotient = Some(0);
+        let result = x87_binary(a, b, |a, b| {
+            if a.is_infinite() || b.is_zero() {
+                return F80::INDEFINITE;
+            }
+            let (r, q) = f80::remainder_step(a, b, nearest);
+            quotient = q;
+            r
+        });
         fpu.status_word &= !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3);
-        if invalid {
+        if a.is_signalling() || b.is_signalling() {
             fpu.status_word |= FPU_SW_INVALID;
         }
-        if !st0.is_nan() && !st1.is_nan() {
-            let ratio = st0.to_f64() / st1.to_f64();
-            let quotient = if ieee {
-                ratio.round_ties_even()
-            } else {
-                ratio.trunc()
-            };
-            if quotient.is_finite() {
-                let bits = quotient.abs() as u64;
-                if bits & 1 != 0 {
-                    fpu.status_word |= FPU_SW_C1; // Q0
+        match quotient {
+            None => fpu.status_word |= FPU_SW_C2,
+            Some(q) => {
+                if q & 1 != 0 {
+                    fpu.status_word |= FPU_SW_C1;
                 }
-                if bits & 2 != 0 {
-                    fpu.status_word |= FPU_SW_C3; // Q1
+                if q & 2 != 0 {
+                    fpu.status_word |= FPU_SW_C3;
                 }
-                if bits & 4 != 0 {
-                    fpu.status_word |= FPU_SW_C0; // Q2
+                if q & 4 != 0 {
+                    fpu.status_word |= FPU_SW_C0;
                 }
             }
         }

@@ -518,7 +518,7 @@ impl F80 {
     }
 
     /// Narrow to `f64` under round-to-nearest — the conversion the handlers that
-    /// still compute in `f64` (the transcendentals, `FPREM`) use on their way in
+    /// still compute in `f64` (some transcendentals) use on their way in
     /// and out, and what `Debug` prints.
     ///
     /// For a store, use `to_ieee_bits`, which honors the
@@ -1200,6 +1200,65 @@ pub(crate) fn mul_log2p1(x: F80, y: F80, mode: RoundingMode) -> F80 {
         mag,
         -96 - shift as i32,
         mode,
+    )
+}
+
+/// One FPREM/FPREM1 step for a finite dividend and a nonzero modulus. None means the
+/// guest must reduce again; otherwise return the three low quotient bits.
+pub(crate) fn remainder_step(a: F80, b: F80, nearest: bool) -> (F80, Option<u8>) {
+    if a.is_zero() {
+        return (a, Some(0));
+    }
+    if b.is_infinite() {
+        // An unchanged arithmetic value still has a canonical encoding:
+        // a pseudo-denormal uses exponent one on output.
+        return (a.round_to_precision(64, RoundingMode::Nearest), Some(0));
+    }
+    let (negative, ea, ma) = a.decompose();
+    let (_, eb, mb) = b.decompose();
+    let d = ea - eb;
+    // A remainder magnitude in units of 2^(e-63). It is an exact multiple
+    // of the format's smallest subnormal, so neither guest RC nor PC applies.
+    let pack = |m: u64, e: i32, sign: bool| {
+        if m == 0 {
+            return F80::zero_with_sign(sign);
+        }
+        let shift = m.leading_zeros();
+        round_pack(
+            sign,
+            e - shift as i32,
+            u128::from(m << shift) << 64,
+            false,
+            64,
+            RoundingMode::Nearest,
+        )
+    };
+    if d < 0 {
+        // |a| < |b|. For the nearest quotient, the only alternatives are
+        // zero and one; a half tie chooses the even quotient zero.
+        if nearest && d == -1 && ma > mb {
+            let difference = 2 * u128::from(mb) - u128::from(ma);
+            return (pack(difference as u64, ea, !negative), Some(1));
+        }
+        return (pack(ma, ea, negative), Some(0));
+    }
+    let partial = d >= 64;
+    // The SDM allows implementation-dependent N in [32,63]. Choose it so
+    // the contribution removed from a partial dividend has 32 low zero
+    // quotient bits. Each call consumes only one bounded integer division.
+    let n = if partial { 32 + d % 32 } else { d };
+    let num = u128::from(ma) << n;
+    let den = u128::from(mb);
+    let rem = num % den;
+    if partial {
+        return (pack(rem as u64, ea - n, negative), None);
+    }
+    let q = num / den;
+    let up = nearest && (2 * rem > den || (2 * rem == den && q & 1 != 0));
+    let mag = if up { den - rem } else { rem };
+    (
+        pack(mag as u64, eb, negative ^ up),
+        Some(((q + u128::from(up)) & 7) as u8),
     )
 }
 

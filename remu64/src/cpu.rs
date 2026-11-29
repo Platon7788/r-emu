@@ -660,14 +660,11 @@ pub struct FpuState {
     /// those two forms used to hold, and `FILD m64int` no longer rounds integers
     /// past `2^53`.
     ///
-    /// What is **not** computed at 80 bits, and is documented rather than
-    /// claimed: the transcendentals (`F2XM1`, `FYL2X`, `FYL2XP1`, `FPATAN`,
-    /// `FSIN`, `FCOS`, `FSINCOS`, `FPTAN`) and `FPREM`/`FPREM1` convert to `f64`,
-    /// compute, and convert back. The transcendentals were never bit-exact
-    /// against the hardware and are compared under a tolerance by the oracle;
-    /// `FPREM`'s reduction is exact for any operand pair an `f64` holds, which is
-    /// every pair reachable from a memory load, and loses the low bits of an
-    /// operand built at 64-bit precision in a register.
+    /// FPREM and FPREM1 reduce the binary80 operands in bounded steps.
+    /// F2XM1, FYL2X and FYL2XP1 retain extended inputs in their defined
+    /// numerical domains. FPATAN and the trigonometric kernels still narrow
+    /// finite operands to binary64; do not assume hardware-bit-exact
+    /// transcendental results.
     ///
     /// Two tests in `tests/differential/x87.rs` —
     /// `subnormal_quotient_agrees_with_the_hardware` and

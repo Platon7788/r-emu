@@ -1404,12 +1404,9 @@ fn conditional_moves() {
 // ---------------------------------------------------------------------------
 // FPREM / FPREM1, driven to completion, and the transcendentals.
 //
-// Both arguments are `x87.rs`'s and both are about the *instruction* rather
-// than about the harness, so they carry into this mode unchanged. A single
-// `FPREM` is not comparable — the architectural instruction reduces at most 63
-// bits of exponent per execution and reports "not finished" in C2, and remu64
-// reduces fully in one step — so the SDM's own `fprem; fnstsw ax; sahf; jp`
-// loop is what asks the same question of both engines. And the transcendentals'
+// As in the 64-bit suite, loop on C2 until both engines finish: a valid
+// partial remainder need not be bit-identical across implementations.
+// The FNSTSW / SAHF / JP loop compares the final state. The transcendentals'
 // finite results are not compared bit for bit, because x87's 66-bit argument
 // reduction makes this host no reference for them; what is compared is what the
 // architecture pins, under [`Case::approximate_slot`] and

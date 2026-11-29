@@ -86,3 +86,7 @@ path = "../../remu64/tests/compiled_mix_slices_test.rs"
 [[test]]
 name = "x87_f2xm1"
 path = "../../remu64/tests/x87_f2xm1_test.rs"
+
+[[test]]
+name = "x87_remainder"
+path = "../../remu64/tests/x87_remainder_test.rs"

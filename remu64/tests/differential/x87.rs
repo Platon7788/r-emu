@@ -1923,36 +1923,11 @@ fn transcendentals() {
 // ---------------------------------------------------------------------------
 // FPREM / FPREM1 — the partial remainder, driven to completion.
 //
-// # Why a loop, and what that settles about C2
-//
-// A single `FPREM` is *not* comparable against hardware, and the reason is the
-// instruction's defining feature rather than any limitation of this harness.
-// The architectural `FPREM` reduces at most 63 bits of exponent difference per
-// execution; when more remains it leaves a **partial** remainder in ST(0) and
-// reports "not finished" in C2, and the caller is required to loop until C2 is
-// clear. remu64 reduces fully in one step — its stack is an `f64` and its
-// remainder is a single `fmod`, so there is no wider exponent range for the
-// gap to hide in — and therefore always reports C2 = 0.
-//
-// So on a draw whose operands differ by 64 or more binary exponents, one
-// `FPREM` leaves two different values in ST(0): the hardware's intermediate and
-// remu64's final answer. Both are correct; they are answers to different
-// questions.
-//
-// The loop below asks the *same* question of both. It is the idiom the SDM
-// itself prescribes — `fprem; fnstsw ax; sahf; jp` — because `SAHF` lands C2 on
-// PF, and it terminates at the fully-reduced remainder on either engine: after
-// however many iterations the hardware needs, and after exactly one on remu64.
-// Comparing there compares the thing both engines agree is the answer.
-//
-// That is also the whole of what remu64's C2 = 0 is claimed to be. It is not an
-// approximation of the hardware's C2 — it is the correct report for a reduction
-// that genuinely did complete, and it is correct precisely *because* the
-// reduction completed. What it does not reproduce is the hardware's
-// intermediate state, and a program that reads ST(0) without testing C2 would
-// see the difference. Such a program is wrong by the SDM's own instruction
-// description, so nothing here pretends to match it; `x87_state_test.rs` pins
-// C2 = 0 directly, and this says what that buys.
+// The exponent reduction per partial step is implementation-dependent. Both
+// engines expose their intermediate remainder and set C2 while there is more
+// work to do. Compare after the guest's FNSTSW / SAHF / JP loop finishes,
+// not after an assumed number of steps. The public remainder test separately
+// pauses at the first partial result and resumes from the saved guest IP.
 //
 // The second `FSTP` is not decoration: `FPREM` must leave ST(1) alone, and a
 // handler that wrote the divisor instead of the dividend produces a plausible
