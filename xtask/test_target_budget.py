@@ -46,6 +46,19 @@ class Budget(unittest.TestCase):
             b.maintenance()
         sweep.assert_not_called()
 
+    def test_bench_cache_is_managed_but_nested_proofs_are_not(self):
+        x = self.cache()
+        cache = self.t / "bench-cache"
+        cache.mkdir()
+        self.prof.rename(cache / "release")
+        (self.t / "CACHEDIR.TAG").rename(cache / "CACHEDIR.TAG")
+        kept = self.put(self.t / "verification" / "bench-cache" / x.relative_to(self.t))
+        final = self.put(cache / "release" / "ratios.exe")
+        self.sweep()
+        self.assertFalse((cache / "release" / x.relative_to(self.prof)).exists())
+        self.assertTrue(kept.exists())
+        self.assertTrue(final.exists())
+
     def test_shared_qa_cache_and_evidence_separate(self):
         x = self.cache()
         qa = self.t / "qa-cache"

@@ -667,6 +667,21 @@ fn assess_run(record: &PerfRecord, measured: &[Measured]) -> Result<Vec<RatioObs
     }).collect()
 }
 
+/// A shared Cargo cache can report a fresh ratios target built by a different
+/// checkout, even when locate-project and the controller agree on this one.
+/// Scope both halves of Cargo's split cache to this checkout on every launch.
+/// One persistent location per checkout, not a new cache per measurement.
+fn bench_cargo(cargo: &str, workspace: &Path) -> Command {
+    let cache = workspace.join("target").join("bench-cache");
+    let mut command = Command::new(cargo);
+    command
+        .current_dir(workspace)
+        .env("CARGO_TARGET_DIR", &cache)
+        .env("CARGO_BUILD_TARGET_DIR", &cache)
+        .env("CARGO_BUILD_BUILD_DIR", &cache);
+    command
+}
+
 /// Run the harness once and decide whether what came back is a measurement.
 ///
 /// stdout is captured because it *is* the measurement; stderr is printed
@@ -677,7 +692,7 @@ fn take_one_measurement(
     cargo_args: &[String],
     host: &crate::host_lock::HostLock,
 ) -> BenchRun {
-    let mut command = Command::new(cargo);
+    let mut command = bench_cargo(cargo, &workspace_root());
     command.args(cargo_args);
     // Marked like every child of a holder (fix round 1, M10).
     host.mark(&mut command);
@@ -779,7 +794,10 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
     let cargo = cargo_bin();
 
     eprintln!("$ cargo {}", BENCH_BUILD.join(" "));
-    match Command::new(&cargo).args(BENCH_BUILD).status() {
+    match bench_cargo(&cargo, &workspace_root())
+        .args(BENCH_BUILD)
+        .status()
+    {
         Ok(status) if status.success() => {}
         Ok(status) => {
             let code = status.code().unwrap_or(-1);
@@ -809,7 +827,7 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
         "$ cargo {} (again, under the host lock)",
         BENCH_BUILD.join(" ")
     );
-    let mut rebuild = Command::new(&cargo);
+    let mut rebuild = bench_cargo(&cargo, &workspace_root());
     rebuild.args(BENCH_BUILD);
     host.mark(&mut rebuild);
     match rebuild.status() {
@@ -1578,6 +1596,32 @@ mod tests {
                     .lines()
                     .any(|line| line.starts_with(y.name) && line.ends_with("(same direction)"))
             );
+        }
+    }
+
+    #[test]
+    fn bench_build_and_artifact_directories_are_private_to_each_checkout() {
+        use std::ffi::OsStr;
+        let parent = std::env::temp_dir();
+        for name in ["bench tree A", "bench tree B"] {
+            let root = parent.join(name);
+            let cache = root.join("target").join("bench-cache");
+            let command = bench_cargo("cargo", &root);
+            assert_eq!(command.get_current_dir(), Some(root.as_path()));
+            for key in [
+                "CARGO_TARGET_DIR",
+                "CARGO_BUILD_TARGET_DIR",
+                "CARGO_BUILD_BUILD_DIR",
+            ] {
+                assert_eq!(
+                    command
+                        .get_envs()
+                        .find(|(k, _)| *k == OsStr::new(key))
+                        .and_then(|(_, v)| v),
+                    Some(cache.as_os_str()),
+                    "{key}"
+                );
+            }
         }
     }
 

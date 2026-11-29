@@ -76,7 +76,7 @@ def profile_lock(profile):
 def profiles(target):
     # Never discover cleanup roots by recursively looking for a folder named
     # "build" or "incremental": target/verification may contain unique proofs.
-    for root in (target, target / "qa-cache"):
+    for root in (target, target / "qa-cache", target / "bench-cache"):
         marker = root / "CACHEDIR.TAG"
         if not regular(root, True):
             continue

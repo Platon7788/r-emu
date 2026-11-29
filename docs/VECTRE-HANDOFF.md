@@ -4042,3 +4042,9 @@ each pair. It describes the specified public calls, not process startup, other
 workloads, VectRE, or the overall speed of either emulator. Offline replay
 checks the observations and recomputes the summaries; it cannot authenticate
 who produced a receipt and never runs commands from it.
+
+The Remu64-only benchmark (`cargo xtask bench`) is separate from those paired
+measurements. Its Cargo children use the checkout's `target/bench-cache` for
+both build and final artifacts, even when Cargo built xtask in a shared cache.
+The same cache is reused across runs and included in post-build retention.
+This keeps an old worktree's benchmark from supplying a result for this one.
