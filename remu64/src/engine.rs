@@ -146,6 +146,19 @@ pub enum ShaMemoryAlignment {
     AllowUnaligned,
 }
 
+/// Replay policy for the upper halves of address-size-32 REP string
+/// registers in long mode, before an element has completed. Select this
+/// from the source machine's observed behavior, not the replay host's vendor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepEntryWriteback {
+    /// Historical guest: clear the high half of the count, and, for MOVS
+    /// and STOS, of their updated pointers, on entry to the instruction.
+    #[default]
+    Eager,
+    /// Keep upper halves until an element commits a write to that register.
+    AfterFirstElement,
+}
+
 /// Which code segment `selector` names in `mode`: without its RPL bits in the
 /// protected modes, exactly itself in the flat `Mode16`. See
 /// [`Engine::set_code_segment_width`].
@@ -251,6 +264,7 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     host_worker: Worker,
     simd_profile: mxcsr_profile::Admission,
     sha_memory_alignment: ShaMemoryAlignment,
+    rep_entry_writeback: RepEntryWriteback,
     work: InstructionBudget,
     calls: call_budget::CallBudget,
     wall: wall_time_budget::WallTimeBudget,
@@ -301,6 +315,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             host_worker: Worker::Ready,
             simd_profile: Default::default(),
             sha_memory_alignment: ShaMemoryAlignment::default(),
+            rep_entry_writeback: RepEntryWriteback::default(),
             work: InstructionBudget::default(),
             calls: Default::default(),
             wall: Default::default(),
@@ -350,6 +365,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             host_worker: Worker::Ready,
             simd_profile: Default::default(),
             sha_memory_alignment: ShaMemoryAlignment::default(),
+            rep_entry_writeback: RepEntryWriteback::default(),
             work: InstructionBudget::default(),
             calls: Default::default(),
             wall: Default::default(),
@@ -712,6 +728,18 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             EngineMode::Mode32 => 4,
             EngineMode::Mode16 => 2,
         }
+    }
+
+    /// Select the long-mode addr32 REP entry policy. Engine clones preserve
+    /// it; restoring CPU registers does not select a policy for a new engine.
+    pub fn with_rep_entry_writeback(mut self, policy: RepEntryWriteback) -> Self {
+        self.rep_entry_writeback = policy;
+        self
+    }
+
+    /// The REP replay policy selected for this guest.
+    pub fn rep_entry_writeback(&self) -> RepEntryWriteback {
+        self.rep_entry_writeback
     }
 
     /// Choose how this guest handles legacy SHA memory operands. Cloning the

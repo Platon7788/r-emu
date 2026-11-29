@@ -844,3 +844,117 @@ fn a_first_iteration_fault_at_16_bit_address_size_changes_no_register_at_all() {
         assert_eq!(engine.reg_read(Register::RDI), di, "{what}: and DI");
     }
 }
+
+/// A selected replay policy belongs to the engine, not to the build host.
+/// A refusal before the first byte and one after a committed byte have
+/// different restart states. Resuming must consume only the remaining bytes.
+#[test]
+fn deferred_rep_addr32_writeback_tracks_actual_progress() {
+    use remu64::RepEntryWriteback::{AfterFirstElement, Eager};
+    let h = 0xdead_beef_0000_0000;
+    for first in [true, false] {
+        let e = engine(EngineMode::Mode64);
+        assert_eq!(e.rep_entry_writeback(), Eager);
+        let mut e = e.with_rep_entry_writeback(AfterFirstElement);
+        assert_eq!(e.rep_entry_writeback(), AfterFirstElement);
+        e.memory.write(CODE, &[0x67, 0xf3, 0xa4]).unwrap();
+        e.memory.write(SRC, &[0x41, 0x42]).unwrap();
+        let edge = DST + 4096;
+        let start = if first { edge } else { edge - 1 };
+        e.reg_write(Register::RSI, h | SRC);
+        e.reg_write(Register::RDI, h | start);
+        e.reg_write(Register::RCX, h | 2);
+        let err = e.emu_start(CODE, CODE + 3, 0, 1).unwrap_err();
+        assert!(matches!(err, EmulatorError::UnmappedMemory { address, .. } if address == edge));
+        assert_eq!(e.reg_read(Register::RIP), CODE);
+        assert_eq!(e.reg_read(Register::RCX), if first { h | 2 } else { 1 });
+        assert_eq!(
+            e.reg_read(Register::RSI),
+            if first { h | SRC } else { SRC + 1 }
+        );
+        assert_eq!(
+            e.reg_read(Register::RDI),
+            if first { h | edge } else { edge }
+        );
+        if !first {
+            assert_eq!(e.memory.read_u8(start).unwrap(), 0x41);
+            e.memory.write(start, &[0xc3]).unwrap(); // mark the committed byte
+        }
+        e.memory
+            .map(edge, 4096, Permission::READ | Permission::WRITE)
+            .unwrap();
+        e.emu_start(e.reg_read(Register::RIP), CODE + 3, 0, 1)
+            .unwrap();
+        assert_eq!(e.reg_read(Register::RCX), 0);
+        assert_eq!(e.reg_read(Register::RSI), SRC + 2);
+        assert_eq!(e.reg_read(Register::RDI), start + 2);
+        assert_eq!(
+            e.memory.read_u8(start).unwrap(),
+            if first { 0x41 } else { 0xc3 }
+        );
+        assert_eq!(e.memory.read_u8(start + 1).unwrap(), 0x42);
+    }
+}
+
+#[test]
+fn deferred_rep_entry_only_changes_long_mode_addr32() {
+    use remu64::RepEntryWriteback::{AfterFirstElement, Eager};
+    let h = 0xdead_beef_0000_0000;
+    for policy in [AfterFirstElement, Eager] {
+        for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+            for (opcode, prefix) in [
+                (0xa4, 0xf3),
+                (0xaa, 0xf3),
+                (0xac, 0xf3),
+                (0xa6, 0xf2),
+                (0xae, 0xf3),
+            ] {
+                let mut e = engine(mode).with_rep_entry_writeback(policy);
+                let bytes: &[u8] = if mode == EngineMode::Mode64 {
+                    &[0x67, prefix, opcode]
+                } else {
+                    &[prefix, opcode]
+                };
+                e.memory.write(CODE, bytes).unwrap();
+                e.reg_write(Register::RCX, h);
+                e.reg_write(Register::RSI, h | SRC);
+                e.reg_write(Register::RDI, h | DST);
+                e.emu_start(CODE, CODE + bytes.len() as u64, 0, 1).unwrap();
+                let defer = mode == EngineMode::Mode64 && policy == AfterFirstElement;
+                assert_eq!(e.reg_read(Register::RCX), if defer { h } else { 0 });
+                assert_eq!(
+                    e.reg_read(Register::RSI),
+                    if !defer && opcode == 0xa4 {
+                        SRC
+                    } else {
+                        h | SRC
+                    }
+                );
+                assert_eq!(
+                    e.reg_read(Register::RDI),
+                    if !defer && matches!(opcode, 0xa4 | 0xaa) {
+                        DST
+                    } else {
+                        h | DST
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cloned_cow_engine_keeps_rep_policy_independently() {
+    use remu64::{
+        CowMemory,
+        RepEntryWriteback::{AfterFirstElement, Eager},
+    };
+    let base = std::sync::Arc::new(OwnedMemory::<4096>::new());
+    let source = Engine::new_memory(EngineMode::Mode64, CowMemory::new(base))
+        .with_rep_entry_writeback(AfterFirstElement);
+    let branch = source.clone();
+    assert_eq!(branch.rep_entry_writeback(), AfterFirstElement);
+    let branch = branch.with_rep_entry_writeback(Eager);
+    assert_eq!(branch.rep_entry_writeback(), Eager);
+    assert_eq!(source.rep_entry_writeback(), AfterFirstElement);
+}

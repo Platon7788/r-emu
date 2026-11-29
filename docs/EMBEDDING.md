@@ -459,3 +459,13 @@ $dll = '28fa7f8cd5fcd05a0942073351cdb72cb750046d630423a6f13dc900869329f7'
 $core = '010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1'
 python -B remu64/tests/peer_receipt/compiled_mix.py "$e/mix-reference.json" --reference-sha256 $ref --fixture-sha256 $dll --core-sha256 $core --peer "$e/mix-peer.json"
 ```
+
+### Replaying long-mode REP with 32-bit addresses
+
+Use `engine.with_rep_entry_writeback(RepEntryWriteback::AfterFirstElement)`
+when the source machine preserves the upper register halves before the first
+completed element. The default (`Eager`) retains the historical Remu64
+behavior. This is an explicit engine configuration: choose it from the source
+machine, not the replay host. Clones retain it; when restoring registers into
+a new engine, supply the same policy separately. Neither choice changes which
+bytes a completed iteration addresses, or the address width in other modes.

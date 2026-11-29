@@ -1,5 +1,5 @@
 use super::mask_to_width;
-use crate::engine::{EngineMode, ExecutionContext, Phase};
+use crate::engine::{EngineMode, ExecutionContext, Phase, RepEntryWriteback};
 use crate::error::{EmulatorError, Result};
 use crate::hooks::HookAction;
 use crate::memory::MemoryTrait;
@@ -220,11 +220,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// count was already zero, left whatever bits 63:32 held on entry. That is
     /// re-review finding I-1.
     ///
-    /// # The answer, measured
+    /// # The default (eager) profile, measured
     ///
-    /// The SDM says nothing about the halves above a 32-bit string register at
+    /// For the default guest, the SDM says nothing about the halves above a 32-bit string register at
     /// an interruption, so the host arbitrates (the repository's rule). Asked
-    /// on this host through the differential fault net — `veh.rs`'s
+    /// on the original measurement host through the differential fault net — `veh.rs`'s
     /// `rep_state_at_a_fault`, both the first-iteration rows and the
     /// zero-count case, with `0xDEAD_BEEF` seeded above every 32-bit register:
     ///
@@ -254,7 +254,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         self.engine.work.phase = Phase::Repeat;
         let width = self.string_addr_width(inst);
-        if width != 4 {
+        if width != 4
+            || (self.engine.mode == EngineMode::Mode64
+                && self.engine.rep_entry_writeback == RepEntryWriteback::AfterFirstElement)
+        {
             return;
         }
         let count = self.engine.cpu.read_reg(Register::RCX);
