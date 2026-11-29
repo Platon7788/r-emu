@@ -1651,6 +1651,9 @@ pub struct Case {
     /// compared under [`TRANSCENDENTAL_BOUND`] rather than byte for byte.
     /// Every other byte of the page stays exact. See [`Case::approximate_slot`].
     pub approx_slots: Vec<ApproxSlot>,
+    /// Offsets into the compared window where a save must report MXCSR_MASK.
+    /// Both full u32s are checked against their respective CPU profiles.
+    saved_mask_slots: Vec<usize>,
     /// The `CMP*` predicate this case selects, if it is one of that family.
     /// `finish` requires every family that appears in a run to have appeared
     /// with all eight. See [`predicate_cases`].
@@ -1724,6 +1727,7 @@ impl Case {
             reach: None,
             approx: None,
             approx_slots: Vec::new(),
+            saved_mask_slots: Vec::new(),
             predicate: None,
             mxcsr: MXCSR_DEFAULT,
             fma: None,
@@ -1747,6 +1751,14 @@ impl Case {
     /// project's founding bug rather than a cosmetic gap.
     pub fn integer(mut self, reach: IntReach) -> Self {
         self.integer = Some(reach);
+        self
+    }
+
+    /// Declare a written MXCSR_MASK at byte 28 of this RSP-relative save area.
+    fn with_saved_mask(mut self, area: i32) -> Self {
+        let at = (STACK_OFF - STACK_LO) as i64 + i64::from(area) + 28;
+        assert!((0..=(STACK_HI - STACK_LO - 4) as i64).contains(&at));
+        self.saved_mask_slots.push(at as usize);
         self
     }
 
@@ -5371,7 +5383,7 @@ fn compare(
 
     // A transcendental's slot is compared as a number under the bound, and its
     // bytes are then held out of the exact comparison below — only its bytes.
-    let mut approximated = vec![false; native_stack.len()];
+    let mut field_checked = vec![false; native_stack.len()];
     for slot in &case.approx_slots {
         let at = (STACK_OFF as i32 + slot.offset) as usize - STACK_LO;
         let read = |bytes: &[u8]| {
@@ -5384,7 +5396,25 @@ fn compare(
         {
             lines.push(format!("  st  : [{:#x}] {complaint}", STACK_LO + at));
         }
-        approximated[at..at + 8].fill(true);
+        field_checked[at..at + 8].fill(true);
+    }
+
+    // This is not a masked byte comparison: a missing write or two equally
+    // wrong words must both fail. The standalone mask test also checks the
+    // processor's measured word against CPUID and the guest's declared ISA.
+    for &at in &case.saved_mask_slots {
+        static HOST_MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let host = *HOST_MASK.get_or_init(mxcsr_mask::host_mxcsr_mask);
+        const GUEST: u32 = 0x0000_ffff;
+        let word = |stack: &[u8]| u32::from_le_bytes(stack[at..at + 4].try_into().unwrap());
+        let (actual_host, actual_guest) = (word(native_stack), word(emulated_stack));
+        if actual_host != host || actual_guest != GUEST {
+            lines.push(format!(
+                "  MXCSR_MASK [{:#x}]: hardware={actual_host:#010x} expected={host:#010x}; remu64={actual_guest:#010x} expected={GUEST:#010x}",
+                STACK_LO + at
+            ));
+        }
+        field_checked[at..at + 4].fill(true);
     }
 
     // Whatever the instruction wrote to the scratch page must match byte for
@@ -5392,7 +5422,7 @@ fn compare(
     // where it should not; for a string case it is the check that actually
     // catches a miscounted copy, whose registers can look entirely plausible.
     let bad: Vec<usize> = (0..native_stack.len())
-        .filter(|&i| !approximated[i] && native_stack[i] != emulated_stack[i])
+        .filter(|&i| !field_checked[i] && native_stack[i] != emulated_stack[i])
         .collect();
     if let (Some(first), Some(last)) = (bad.first(), bad.last()) {
         lines.push(format!(
@@ -5656,3 +5686,41 @@ fn mode32_stub_runs_an_instruction_that_only_exists_in_32bit_mode() {
 }
 
 mod segment_override_regression;
+
+#[cfg(test)]
+mod profile_mask_controls {
+    use super::*;
+
+    #[test]
+    fn exact_profile_words_do_not_exempt_neighbors_or_unwritten_slots() {
+        let state = X86State::zeroed();
+        let ordinary = Case::new("control", vec![0x90]);
+        let save = Case::new("control", vec![0x90]).with_saved_mask(-0x500);
+        let at = save.saved_mask_slots[0];
+        let host = mxcsr_mask::host_mxcsr_mask();
+        let mut hw = vec![0xa5; STACK_HI - STACK_LO];
+        let mut guest = hw.clone();
+        let check = |case: &Case, hw: &[u8], guest: &[u8]| {
+            compare(case, &state, &state, &state, hw, guest, remu::CODE_BASE + 1)
+        };
+        assert!(check(&save, &hw, &guest).unwrap().contains("MXCSR_MASK"));
+        hw[at..at + 4].copy_from_slice(&host.to_le_bytes());
+        guest[at..at + 4].copy_from_slice(&0xffffu32.to_le_bytes());
+        assert!(check(&save, &hw, &guest).is_none());
+        for byte in 0..4 {
+            guest[at + byte] ^= 1;
+            assert!(check(&save, &hw, &guest).unwrap().contains("MXCSR_MASK"));
+            guest[at + byte] ^= 1;
+            hw[at + byte] ^= 1;
+            assert!(check(&save, &hw, &guest).unwrap().contains("MXCSR_MASK"));
+            hw[at + byte] ^= 1;
+        }
+        for neighbor in [at - 1, at + 4] {
+            guest[neighbor] ^= 1;
+            assert!(check(&save, &hw, &guest).unwrap().contains("mem :"));
+            guest[neighbor] ^= 1;
+        }
+        guest[at..at + 4].copy_from_slice(&(host ^ (1 << 17)).to_le_bytes());
+        assert!(check(&ordinary, &hw, &guest).unwrap().contains("mem :"));
+    }
+}

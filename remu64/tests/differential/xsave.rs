@@ -425,7 +425,20 @@ impl Trip {
 }
 
 fn trip(name: &str, t: Trip) -> Case {
-    Case::x87(name.to_string(), 64, t.blob()).wide()
+    let mut case = Case::x87(name.to_string(), 64, t.blob()).wide();
+    // The standard form transfers MXCSR for SSE or YMM; the compacted
+    // form only for requested in-use SSE (non-initial in these sequences).
+    let components = if t.save.compacted() {
+        C_SSE
+    } else {
+        C_SSE | C_YMM
+    };
+    for (area, request) in [(XS_AREA1, t.save_rfbm), (XS_AREA2, t.save2_rfbm)] {
+        if request & components != 0 {
+            case = case.with_saved_mask(area);
+        }
+    }
+    case
 }
 
 /// The round trip at full request, for each of the four save encodings and
@@ -782,4 +795,46 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[crate::censu
 /// mechanism takes: there is one encoding of `XGETBV` and this names it.
 fn is_xgetbv(code: Code) -> bool {
     matches!(code, Code::Xgetbv)
+}
+
+#[cfg(test)]
+mod profile_mask_controls {
+    use super::*;
+
+    #[test]
+    fn each_save_declares_only_the_mask_words_its_format_and_request_write() {
+        // Explicit expectation for requests 0..7, not the bit test used by trip().
+        let standard = [false, false, true, true, true, true, true, true];
+        let compacted = [false, false, true, true, false, false, true, true];
+        for (save, writes) in [
+            (Save::Xsave, standard),
+            (Save::Xsave64, standard),
+            (Save::Xsavec, compacted),
+            (Save::Xsavec64, compacted),
+        ] {
+            for first in 0..=7 {
+                let second = 7 - first;
+                let case = trip(
+                    "layout control",
+                    Trip {
+                        save,
+                        restore: Restore::Xrstor64,
+                        planted_bv: 0,
+                        save_rfbm: first,
+                        restore_rfbm: 0,
+                        save2_rfbm: second,
+                    },
+                );
+                let mut slots = Vec::new();
+                for (pos, request) in [(XS_AREA1, first), (XS_AREA2, second)] {
+                    if writes[request as usize] {
+                        slots.push(
+                            ((crate::STACK_OFF as i32 + pos + 28) as usize) - crate::STACK_LO,
+                        );
+                    }
+                }
+                assert_eq!(case.saved_mask_slots, slots);
+            }
+        }
+    }
 }

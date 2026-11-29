@@ -4144,8 +4144,8 @@ fn the_stack_and_status_control_instructions() {
 /// MXCSR, MXCSR_MASK, all eight 80-bit register slots and all sixteen XMM
 /// registers. **MXCSR_MASK is at +28 and is compared**, which is what makes
 /// this case agree with `tests/mxcsr_mask_test.rs` rather than restate it: that
-/// test executes a real `FXSAVE64` on the host to establish the `0xFFFF` remu64
-/// reports, and this one puts remu64's answer beside the host's on every draw.
+/// test establishes each CPU's exact mask, including a host-only MisAlignSse
+/// bit when present. Each saved word is checked against its own CPU here.
 #[test]
 fn the_legacy_save_area() {
     let cases = vec![
@@ -4161,7 +4161,9 @@ fn the_legacy_save_area() {
                 a.fxsave(ptr(rsp + X87_FX2))?;
                 erase_incomparable_fxsave_fields(a, X87_FX2)
             }),
-        ),
+        )
+        .with_saved_mask(X87_FX)
+        .with_saved_mask(X87_FX2),
         Case::x87(
             "fxsave64; fninit; fxrstor64; fxsave64",
             64,
@@ -4174,7 +4176,9 @@ fn the_legacy_save_area() {
                 a.fxsave64(ptr(rsp + X87_FX2))?;
                 erase_incomparable_fxsave_fields(a, X87_FX2)
             }),
-        ),
+        )
+        .with_saved_mask(X87_FX)
+        .with_saved_mask(X87_FX2),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
