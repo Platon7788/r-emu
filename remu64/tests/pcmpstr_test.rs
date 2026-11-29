@@ -522,3 +522,119 @@ fn warmed_packed_comparisons_do_not_allocate_temporary_lanes() {
         }
     }
 }
+
+// Mode32 uses [ESI] for the memory form. Poison XMM2 in that case so that
+// taking the register path cannot accidentally pass with the same operand.
+fn run_guest32(
+    mut instr: [u8; 6],
+    a: [u8; 16],
+    b: [u8; 16],
+    eax: u32,
+    edx: u32,
+    memory: bool,
+) -> (u64, u128, Flags) {
+    let mut e = Engine::new(EngineMode::Mode32);
+    const IP: u64 = 0x1000;
+    const DATA: u64 = 0x3040;
+    e.memory.map(IP, 0x1000, Permission::ALL).unwrap();
+    e.memory
+        .map(0x3000, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    if memory {
+        instr[4] = 0x0e;
+    }
+    e.memory.write(IP, &instr).unwrap();
+    e.memory.write(DATA, &b).unwrap();
+    e.reg_write(Register::ESI, DATA);
+    e.reg_write(Register::EAX, u64::from(eax));
+    e.reg_write(Register::EDX, u64::from(edx));
+    e.reg_write(Register::ECX, 0xaffa_beef);
+    e.xmm_write(Register::XMM0, u128::MAX - 5);
+    e.xmm_write(Register::XMM1, u128::from_le_bytes(a));
+    e.xmm_write(
+        Register::XMM2,
+        if memory {
+            !u128::from_le_bytes(b)
+        } else {
+            u128::from_le_bytes(b)
+        },
+    );
+    e.cpu.rflags |= Flags::DF | Flags::AF | Flags::PF;
+    e.emu_start(IP, IP + 6, 0, 0).unwrap();
+    assert_eq!(e.reg_read(Register::RIP), IP + 6);
+    assert!(e.cpu.rflags.contains(Flags::DF));
+    let ecx = e.reg_read(Register::ECX);
+    let xmm = e.xmm_read(Register::XMM0);
+    if instr[3] & 1 == 1 {
+        assert_eq!(xmm, u128::MAX - 5)
+    } else {
+        assert_eq!(ecx, 0xaffa_beef)
+    }
+    (ecx, xmm, e.cpu.rflags)
+}
+
+fn check_guest32_inputs<const I: i32>() {
+    let a0 = *b"ababa01234567890";
+    let b0 = *b"xyz000ababa1111x";
+    let a1 = [
+        0x80, 0x7f, 0xff, 1, 0, 9, 0, 0x80, 0xfe, 3, 1, 2, 4, 0xf0, 0xc0, 7,
+    ];
+    let b1 = [
+        0, 1, 0xff, 2, 0x80, 0x7f, 3, 0, 0, 8, 9, 10, 0x81, 0x82, 0xfe, 0xb0,
+    ];
+    let mut edge = [b'x'; 16];
+    edge[15] = b'a';
+    for (a, b, la, lb) in [
+        (a0, b0, 16, 16),
+        (a1, b1, 4, 9),
+        (b1, a1, -6, -3),
+        (a0, edge, i32::MIN, 16),
+        ([0; 16], b0, 0, 7),
+        (a0, [0; 16], 7, 0),
+    ] {
+        let (va, vb) = unsafe { (load(&a), load(&b)) };
+        for memory in [false, true] {
+            for op in [0x60, 0x61, 0x62, 0x63] {
+                let (ecx, xmm, flags) = run_guest32(
+                    [0x66, 0x0f, 0x3a, op, 0xca, I as u8],
+                    a,
+                    b,
+                    la as u32,
+                    lb as u32,
+                    memory,
+                );
+                let (expected, cf, zf, sf, of) = unsafe {
+                    match op {
+                        0x60 => host_estrm::<I>(va, la, vb, lb),
+                        0x62 => host_istrm::<I>(va, vb),
+                        _ => {
+                            let (idx, c, z, s, o) = if op == 0x61 {
+                                host_estri::<I>(va, la, vb, lb)
+                            } else {
+                                host_istri::<I>(va, vb)
+                            };
+                            (idx as u128, c, z, s, o)
+                        }
+                    }
+                };
+                let observed = if op & 1 == 1 { ecx as u128 } else { xmm };
+                assert_eq!(
+                    observed, expected,
+                    "control={I:#x} opcode={op:#x} memory={memory} lengths={la}/{lb}"
+                );
+                assert_flags(flags, cf, zf, sf, of, I);
+            }
+        }
+    }
+}
+
+#[test]
+fn guest32_register_and_memory_text_comparisons_match_the_host() {
+    if !host_has_sse42() {
+        return;
+    }
+    check_guest32_inputs::<0x04>();
+    check_guest32_inputs::<0x47>();
+    check_guest32_inputs::<0x1a>();
+    check_guest32_inputs::<0x7c>();
+}
