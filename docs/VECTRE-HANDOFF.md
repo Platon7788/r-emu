@@ -544,6 +544,13 @@ not select that configuration:
 cargo +stable test --locked --offline --test x87_context
 ```
 
+**CRC-32C checksum (offline kit).** From `host/`, run
+`cargo +stable test --locked --offline --test crc32c`. Set
+`REMU64_REQUIRE_SSE42=1` to require hardware agreement rather than allowing
+the portable reference alone. A native Win32 process checks an eight-byte
+operand with two SSE4.2 dword updates, low-address dword first. Win64 uses a
+single qword update. The two modes do not claim the same host encoding.
+
 **Compiler-generated C ABI calls (offline kit).** From `host/`, run
 `cargo +stable test --locked --offline --test compiled_mix_slices`.
 The Rust array fixture calls separate Win32 cdecl and Win64 code bodies. One

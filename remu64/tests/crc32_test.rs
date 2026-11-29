@@ -1,7 +1,8 @@
 //! CRC-32C operand semantics and sliced execution, via the public engine API.
-//! A bitwise Castagnoli reference needs no host SIMD. On x86-64 with SSE4.2,
-//! also check each single-instruction result against the matching native
-//! intrinsic. REMU64_REQUIRE_SSE42=1 requires that independent hardware check.
+//! A bitwise Castagnoli reference needs no host SIMD. On x86 and x86-64,
+//! SSE4.2 provides a second, hardware result. For an eight-byte operand,
+//! x86 uses two ordered dword updates; x86-64 uses one qword update.
+//! REMU64_REQUIRE_SSE42=1 makes the hardware comparison mandatory.
 
 use remu64::{
     Budget, Engine, EngineMode, Permission, Register, RunStop, hooks::NoHooks,
@@ -19,28 +20,41 @@ fn fold(mut crc: u32, bytes: &[u8]) -> u32 {
     crc
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn native_crc(crc: u32, bytes: &[u8]) -> Option<u32> {
-    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u16, _mm_crc32_u32, _mm_crc32_u64};
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86 as arch;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64 as arch;
+
     if !std::is_x86_feature_detected!("sse4.2") {
         return None;
     }
-    // SAFETY: all four intrinsics require SSE4.2, checked above.
+    // SAFETY: each intrinsic below requires SSE4.2, checked above.
     Some(unsafe {
         match bytes.len() {
-            1 => _mm_crc32_u8(crc, bytes[0]),
-            2 => _mm_crc32_u16(crc, u16::from_le_bytes(bytes.try_into().unwrap())),
-            4 => _mm_crc32_u32(crc, u32::from_le_bytes(bytes.try_into().unwrap())),
-            8 => _mm_crc32_u64(
+            1 => arch::_mm_crc32_u8(crc, bytes[0]),
+            2 => arch::_mm_crc32_u16(crc, u16::from_le_bytes(bytes.try_into().unwrap())),
+            4 => arch::_mm_crc32_u32(crc, u32::from_le_bytes(bytes.try_into().unwrap())),
+            #[cfg(target_arch = "x86_64")]
+            8 => arch::_mm_crc32_u64(
                 u64::from(crc),
                 u64::from_le_bytes(bytes.try_into().unwrap()),
             ) as u32,
+            #[cfg(target_arch = "x86")]
+            8 => {
+                // A 32-bit host has no qword intrinsic. CRC32C carries the
+                // accumulator from the low-address dword into the next one.
+                let lo = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let hi = u32::from_le_bytes(bytes[4..].try_into().unwrap());
+                arch::_mm_crc32_u32(arch::_mm_crc32_u32(crc, lo), hi)
+            }
             _ => unreachable!("CRC32 source widths are 1, 2, 4 or 8 bytes"),
         }
     })
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 fn native_crc(_: u32, _: &[u8]) -> Option<u32> {
     None
 }
@@ -51,7 +65,10 @@ fn check_oracle(reference: u32, hardware: Option<u32>, required: bool) -> u32 {
             reference, observed,
             "CRC32C reference disagrees with hardware"
         ),
-        None => assert!(!required, "REMU64_REQUIRE_SSE42=1: no x86-64 SSE4.2 oracle"),
+        None => assert!(
+            !required,
+            "REMU64_REQUIRE_SSE42=1: no native SSE4.2 CRC32C oracle"
+        ),
     }
     reference
 }
@@ -388,4 +405,16 @@ fn crc32c_sliced_public_client_matches_every_prefix() -> remu64::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn sse42_host_checks_the_standard_crc32c_vector_in_two_updates() {
+    if std::is_x86_feature_detected!("sse4.2") {
+        // The ninth byte makes the second update depend on the first. Unlike a
+        // portable fallback, this must exercise hardware when the host has it.
+        let prefix = native_crc(u32::MAX, b"12345678").expect("SSE4.2 qword update");
+        let crc = native_crc(prefix, b"9").expect("SSE4.2 byte update");
+        assert_eq!(!crc, 0xe306_9283);
+    }
 }
