@@ -241,6 +241,76 @@ fn fpatan_preserves_extended_ratios_and_directed_tiny_angles() {
     assert_eq!(angle(F80::INFINITY, -t, 0), -F80::ZERO);
 }
 
+#[test]
+fn tiny_trig_rounds_on_the_correct_side_of_the_extended_operand() {
+    use remu64::f80::F80;
+    const J: u64 = 1 << 63;
+    let below_one = F80::new(false, 0x3ffe, u64::MAX);
+    // Each row gives x, the next smaller magnitude and the next larger.
+    // Include gradual underflow, a renormalization, a low bit lost to f64,
+    // and the exact upper endpoint where cos(x) is still above the midpoint.
+    let cases = [
+        (F80::new(false, 0, 1), F80::ZERO, F80::new(false, 0, 2)),
+        (
+            F80::new(false, 1, J),
+            F80::new(false, 0, J - 1),
+            F80::new(false, 1, J + 1),
+        ),
+        (
+            F80::new(false, 0x3000, J + 1),
+            F80::new(false, 0x3000, J),
+            F80::new(false, 0x3000, J + 2),
+        ),
+        (
+            F80::new(false, 0x3fdf, J),
+            F80::new(false, 0x3fde, u64::MAX),
+            F80::new(false, 0x3fdf, J + 1),
+        ),
+    ];
+    let mut e = engine();
+    for (op, pushes) in [(0xfe, false), (0xff, false), (0xfb, true), (0xf2, true)] {
+        for (x, smaller, larger) in cases {
+            for neg in [false, true] {
+                let signed = |z: F80| if neg { -z } else { z };
+                for rc in 0..4u16 {
+                    e.cpu.fpu.control_word = 0x037f | (rc << 10);
+                    e.cpu.fpu.push(signed(x));
+                    e.cpu.fpu.status_word |= FPU_SW_C2;
+                    run(&mut e, &[0xd9, op], 1);
+                    let toward = rc == 3 || (rc == 1 && !neg) || (rc == 2 && neg);
+                    let sin = signed(if toward { smaller } else { x });
+                    let cos = if rc == 1 || rc == 3 {
+                        below_one
+                    } else {
+                        F80::ONE
+                    };
+                    let tan = signed(if rc != 0 && !toward { larger } else { x });
+                    let first = match op {
+                        0xfe => sin,
+                        0xf2 => F80::ONE,
+                        _ => cos,
+                    };
+                    assert_eq!(
+                        e.cpu.fpu.read_st(0).to_bytes(),
+                        first.to_bytes(),
+                        "op={op:x} rc={rc} x={x:?} neg={neg}"
+                    );
+                    assert_eq!(e.cpu.fpu.top, if pushes { 6 } else { 7 });
+                    assert_eq!(e.cpu.fpu.status_word & FPU_SW_C2, 0);
+                    if pushes {
+                        assert_eq!(
+                            e.cpu.fpu.read_st(1).to_bytes(),
+                            (if op == 0xfb { sin } else { tan }).to_bytes()
+                        );
+                        e.cpu.fpu.pop();
+                    }
+                    e.cpu.fpu.pop();
+                }
+            }
+        }
+    }
+}
+
 // ----------------------------------------------------------------------- fsin
 
 #[test]

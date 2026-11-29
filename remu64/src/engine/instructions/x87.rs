@@ -182,9 +182,8 @@ enum FpuOp {
 /// `ExecutionContext::trig_operand`, which argues the three cases out from the
 /// hardware rather than from the SDM's pseudocode, because the two disagree.
 enum TrigOperand {
-    /// A finite magnitude below 2^63: compute on this value, narrowed to the
-    /// `f64` the `std` math functions take.
-    InRange(f64),
+    /// A finite magnitude below 2^63, retaining tiny extended operands.
+    InRange(f80::TrigArgument),
     /// A NaN, or an infinity — which is an invalid operand and becomes the
     /// QNaN indefinite. The instruction still writes, and where it pushes it
     /// pushes **this value** rather than the sine or the constant 1.0 it would
@@ -1873,7 +1872,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             .partial_cmp_ieee(F80::new(false, 16383 + 63, 1 << 63))
             == Some(std::cmp::Ordering::Less)
         {
-            TrigOperand::InRange(value.to_f64())
+            TrigOperand::InRange(f80::TrigArgument::new(value, self.x87_rounding().1))
         } else {
             TrigOperand::OutOfRange
         }
@@ -1896,9 +1895,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_fsin(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         match self.trig_operand(st0) {
-            TrigOperand::InRange(value) => {
-                self.engine.cpu.fpu.write_st(0, F80::from_f64(value.sin()))
-            }
+            TrigOperand::InRange(value) => self.engine.cpu.fpu.write_st(0, value.sin()),
             TrigOperand::Special(value) => self.engine.cpu.fpu.write_st(0, value),
             TrigOperand::OutOfRange => {
                 self.set_trig_c2(true);
@@ -1914,9 +1911,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_fcos(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         match self.trig_operand(st0) {
-            TrigOperand::InRange(value) => {
-                self.engine.cpu.fpu.write_st(0, F80::from_f64(value.cos()))
-            }
+            TrigOperand::InRange(value) => self.engine.cpu.fpu.write_st(0, value.cos()),
             TrigOperand::Special(value) => self.engine.cpu.fpu.write_st(0, value),
             TrigOperand::OutOfRange => {
                 self.set_trig_c2(true);
@@ -1935,8 +1930,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let st0 = self.engine.cpu.fpu.read_st(0);
         match self.trig_operand(st0) {
             TrigOperand::InRange(value) => {
-                self.engine.cpu.fpu.write_st(0, F80::from_f64(value.sin()));
-                self.engine.cpu.fpu.push(F80::from_f64(value.cos()));
+                self.engine.cpu.fpu.write_st(0, value.sin());
+                self.engine.cpu.fpu.push(value.cos());
             }
             TrigOperand::Special(value) => {
                 self.engine.cpu.fpu.write_st(0, value);
@@ -1962,7 +1957,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let st0 = self.engine.cpu.fpu.read_st(0);
         match self.trig_operand(st0) {
             TrigOperand::InRange(value) => {
-                self.engine.cpu.fpu.write_st(0, F80::from_f64(value.tan()));
+                self.engine.cpu.fpu.write_st(0, value.tan());
                 self.engine.cpu.fpu.push(F80::ONE);
             }
             TrigOperand::Special(value) => {

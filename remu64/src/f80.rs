@@ -1021,6 +1021,69 @@ fn product_q96(a: u128, b: u128) -> u128 {
     ah * bh + ((ah * bl + al * bh + ((al * bl) >> 48)) >> 48)
 }
 
+/// Finite in-range argument for FSIN, FCOS, FSINCOS and FPTAN.
+#[derive(Clone, Copy)]
+pub(crate) enum TrigArgument {
+    Tiny(F80, RoundingMode),
+    Ordinary(f64),
+}
+
+impl TrigArgument {
+    pub(crate) fn new(x: F80, mode: RoundingMode) -> Self {
+        // |x| <= 2^-32. At the endpoint 1-cos(x) < 2^-65, half the
+        // spacing below one. The cubic corrections to sin and tan are
+        // also smaller than half a binary80 ulp of x throughout this region.
+        let exp = x.biased_exponent();
+        if exp < (BIAS - 32) as u16 || (exp == (BIAS - 32) as u16 && x.significand == 1 << 63) {
+            Self::Tiny(x, mode)
+        } else {
+            Self::Ordinary(x.to_f64())
+        }
+    }
+
+    pub(crate) fn sin(self) -> F80 {
+        match self {
+            Self::Tiny(x, mode) => just_beside(x, false, mode),
+            Self::Ordinary(x) => F80::from_f64(x.sin()),
+        }
+    }
+
+    pub(crate) fn cos(self) -> F80 {
+        match self {
+            Self::Tiny(x, _) if x.is_zero() => F80::ONE,
+            Self::Tiny(_, mode) => just_beside(F80::ONE, false, mode),
+            Self::Ordinary(x) => F80::from_f64(x.cos()),
+        }
+    }
+
+    pub(crate) fn tan(self) -> F80 {
+        match self {
+            Self::Tiny(x, mode) => just_beside(x, true, mode),
+            Self::Ordinary(x) => F80::from_f64(x.tan()),
+        }
+    }
+}
+
+/// Round a real value strictly between x and the midpoint to its neighbour
+/// of greater (or lesser) magnitude. Zero itself is exact for sin and tan.
+/// For the tiny trig functions only the side of the midpoint matters: never
+/// form x^3 or narrow the significand. round_pack handles gradual underflow.
+fn just_beside(x: F80, greater: bool, mode: RoundingMode) -> F80 {
+    if x.is_zero() {
+        return x;
+    }
+    let (sign, exp, sig) = x.decompose();
+    let wide = u128::from(sig) << 64;
+    let (exp, wide) = if greater {
+        (exp, wide)
+    } else if wide == (1 << 127) {
+        (exp - 1, u128::MAX)
+    } else {
+        (exp, wide - 1)
+    };
+    round_pack(sign, exp, wide, true, 64, mode)
+}
+
 /// Alternating Taylor factor atan(z)/z, 0 <= z <= 1/2, in Q96. Each
 /// successive power is at most a quarter of its predecessor.
 fn atan_factor_q96(z: u128) -> u128 {
