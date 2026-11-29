@@ -1696,26 +1696,34 @@ fn pcmpstr_core(xmm1: u128, xmm2: u128, len1: usize, len2: usize, imm8: u8) -> (
     let agg = (imm8 >> 2) & 0x03;
     let polarity = (imm8 >> 4) & 0x03;
 
-    let extract = |data: u128, i: usize| -> i64 {
+    let extract = |data: u128, i: usize| -> i32 {
         if elt_size == 1 {
             let byte = ((data >> (i * 8)) & 0xFF) as u8;
             if signed {
-                byte as i8 as i64
+                byte as i8 as i32
             } else {
-                byte as i64
+                byte as i32
             }
         } else {
             let word = ((data >> (i * 16)) & 0xFFFF) as u16;
             if signed {
-                word as i16 as i64
+                word as i16 as i32
             } else {
-                word as i64
+                word as i32
             }
         }
     };
 
-    let a: Vec<i64> = (0..n).map(|i| extract(xmm1, i)).collect();
-    let b: Vec<i64> = (0..n).map(|i| extract(xmm2, i)).collect();
+    // An XMM operand holds at most 16 lanes. i32 represents both signed and
+    // unsigned byte/word values without changing range comparisons.
+    let mut left = [0_i32; 16];
+    let mut right = [0_i32; 16];
+    let a = &mut left[..n];
+    let b = &mut right[..n];
+    for i in 0..n {
+        a[i] = extract(xmm1, i);
+        b[i] = extract(xmm2, i);
+    }
 
     // Valid lengths are supplied explicitly by the caller (implicit forms
     // pass the null-scan result; explicit forms pass the saturated EAX/EDX).

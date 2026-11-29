@@ -14,6 +14,9 @@
 
 #![cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 
+#[path = "common/allocation_count.rs"]
+mod allocation_count;
+
 use remu64::{Engine, EngineMode, Flags, Permission, Register, memory::MemoryTrait as _};
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
@@ -486,4 +489,36 @@ fn ranges_across_zero_distinguish_signed_and_unsigned_elements() {
     check_estri!(limits, 2, input, 5, 0x07);
     check_estrm!(limits, 2, input, 5, 0x35);
     check_estrm!(limits, 2, input, 5, 0x37);
+}
+
+/// Each XMM input contains at most sixteen elements. Once the code and decoder
+/// are warm, repeating the register operation must not allocate lane storage.
+#[test]
+fn warmed_packed_comparisons_do_not_allocate_temporary_lanes() {
+    const START: u64 = 0x1000;
+    const N: usize = 64;
+    for opcode in [0x60, 0x61, 0x62, 0x63] {
+        for control in [0x00, 0x07, 0x38, 0x4d] {
+            let code = [0x66, 0x0f, 0x3a, opcode, 0xca, control].repeat(N);
+            let end = START + code.len() as u64;
+            let mut e = Engine::new(EngineMode::Mode64);
+            e.memory
+                .map(START, 4096, Permission::READ | Permission::EXEC)
+                .unwrap();
+            e.memory.write_code(START, &code).unwrap();
+            e.xmm_write(Register::XMM1, u128::from_le_bytes(*b"abcxyz01234hello"));
+            e.xmm_write(Register::XMM2, u128::from_le_bytes(*b"12hello34abcxyz5"));
+            e.reg_write(Register::EAX, 11);
+            e.reg_write(Register::EDX, 15);
+            e.emu_start(START, end, 0, N + 1).unwrap();
+            let (result, cost) = allocation_count::spent(|| e.emu_start(START, end, 0, N + 1));
+            result.unwrap();
+            assert_eq!(e.reg_read(Register::RIP), end);
+            assert_eq!(
+                (cost.allocations, cost.bytes, cost.page_sized),
+                (0, 0, 0),
+                "temporary allocation: opcode={opcode:#x}, control={control:#x}"
+            );
+        }
+    }
 }
