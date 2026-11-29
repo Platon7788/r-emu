@@ -2582,9 +2582,48 @@ struct FaultTally {
     draws: usize,
     host_faulted: usize,
     remu_refused: usize,
-    /// The distinct `(exception code, offset into the stub)` pairs the host
-    /// produced. One is the only healthy answer.
-    host_faults: std::collections::BTreeSet<(u32, u64)>,
+    /// Keep one actual capture for each distinct code and site. Absolute PCs
+    /// are witnesses, not equality keys for a relative in-stub site.
+    host_faults: std::collections::BTreeMap<(u32, FaultSite), veh::HostFault>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum FaultSite {
+    StubOffset(u64),
+    Outside(u64),
+}
+
+impl FaultSite {
+    fn from_capture(f: &veh::HostFault) -> Self {
+        if f.in_stub {
+            Self::StubOffset(f.offset)
+        } else {
+            Self::Outside(f.address)
+        }
+    }
+}
+
+fn fault_evidence(f: &veh::HostFault) -> String {
+    let site = match FaultSite::from_capture(f) {
+        FaultSite::StubOffset(n) => format!("stub_offset={n:#x}"),
+        FaultSite::Outside(_) => "outside_stub".to_string(),
+    };
+    format!(
+        "code={:#010x} ExceptionAddress={:#x} RIP={:#x} {site}",
+        f.code, f.address, f.rip
+    )
+}
+
+// Called after the native observer is disarmed, never from exception dispatch.
+// Write straight to the runner's stderr so an unfinished libtest suite need
+// not reach Harness::finish for the first captured event to be visible.
+fn write_native_witness(
+    out: &mut impl std::io::Write,
+    context: std::fmt::Arguments<'_>,
+    f: &veh::HostFault,
+) -> std::io::Result<()> {
+    writeln!(out, "differential-native: {context} {}", fault_evidence(f))?;
+    out.flush()
 }
 
 /// The verdict for a draw the fault net had something to say about — the
@@ -2615,12 +2654,8 @@ fn fault_divergence(
         // failure either way, and the only thing that changed is that it is
         // now a legible one.
         (false, Some(f), _) => Some(format!(
-            "  the hardware faulted at +{:#x} of the stub with {:#010x} — {} — \
-             which this case did not declare. If that is what the encoding \
-             does, say so with `Case::faulting`; if it is not, the input that \
-             produced it is the finding.\n  remu64 {}",
-            f.offset,
-            f.code,
+            "  undeclared native fault: {} ({})\n  remu64 {}",
+            fault_evidence(&f),
             f.name(),
             match remu {
                 Some(e) => format!("refused it too: {e:?}"),
@@ -2631,9 +2666,8 @@ fn fault_divergence(
         // The declared case: both refused, which is the comparison.
         (true, Some(_), Some(_)) => None,
         (true, Some(f), None) => Some(format!(
-            "  the hardware refused this encoding — {:#010x}, {} — and remu64 \
-             executed it and returned a state",
-            f.code,
+            "  the hardware refused this encoding: {} ({}) but remu64 returned a state",
+            fault_evidence(&f),
             f.name()
         )),
         (true, None, Some(e)) => Some(format!(
@@ -2646,6 +2680,52 @@ fn fault_divergence(
                 .to_string(),
         ),
     }
+}
+
+#[test]
+fn native_fault_report_preserves_two_address_spaces_and_independent_rip() {
+    let external = veh::HostFault {
+        code: 0xc0000005,
+        in_stub: false,
+        offset: 0x431,
+        address: 0x431,
+        rip: 0x432,
+        rcx: 0,
+        rsi: 0,
+        rdi: 0,
+        rax: 0,
+        eflags: 0,
+        access: None,
+        cs: 0,
+        ss: 0,
+    };
+    let inside = veh::HostFault {
+        in_stub: true,
+        address: 0x40100431,
+        ..external
+    };
+    let mut tally = std::collections::BTreeMap::new();
+    for f in [external, inside, external] {
+        tally
+            .entry((f.code, FaultSite::from_capture(&f)))
+            .or_insert(f);
+        let mut emitted = Vec::new();
+        write_native_witness(&mut emitted, format_args!("fixture"), &f).unwrap();
+        let text = std::str::from_utf8(&emitted).unwrap();
+        let mut case = Case::new("fixture", vec![0x90]);
+        for declared in [false, true] {
+            case.faults = declared;
+            let report = fault_divergence(&case, Some(f), None)
+                .expect("native refusal, emulation succeeded");
+            for output in [text, &report] {
+                assert!(output.contains(&format!("ExceptionAddress={:#x}", f.address)));
+                assert!(output.contains("RIP=0x432"));
+                assert_eq!(output.contains("stub_offset=0x431"), f.in_stub);
+                assert_eq!(output.contains("outside_stub"), !f.in_stub);
+            }
+        }
+    }
+    assert_eq!(tally.len(), 2);
 }
 
 struct PackedTally {
@@ -3786,6 +3866,7 @@ impl Harness {
 
         let mut rng = Rng::new(seed_for(self.seed, &case.name));
         let mut reported = false;
+        let mut first_native_fault = true;
         let mut bcd = case.bcd.map(|reach| BcdTally {
             name: case.name.clone(),
             reach,
@@ -3865,7 +3946,7 @@ impl Harness {
             draws: 0,
             host_faulted: 0,
             remu_refused: 0,
-            host_faults: std::collections::BTreeSet::new(),
+            host_faults: std::collections::BTreeMap::new(),
         });
 
         // Allocated once and refilled per iteration rather than allocated per
@@ -3978,6 +4059,19 @@ impl Harness {
                 .as_ref()
                 .expect("the Mode32 oracle was built above")
                 .last_fault();
+            if let Some(f) = host_fault
+                && first_native_fault
+            {
+                first_native_fault = false;
+                let _ = write_native_witness(
+                    &mut std::io::stderr().lock(),
+                    format_args!(
+                        "mode=32 case={:?} draw={iter} seed={:#x} declared={}",
+                        case.name, self.seed, case.faults
+                    ),
+                    &f,
+                );
+            }
             if case.faults || host_fault.is_some() {
                 let refusal = remu::run_mode32(&case.insn, &input, data_base, &stack).err();
                 if let Some(t) = &mut faulting {
@@ -3985,7 +4079,9 @@ impl Harness {
                     t.remu_refused += usize::from(refusal.is_some());
                     if let Some(f) = host_fault {
                         t.host_faulted += 1;
-                        t.host_faults.insert((f.code, f.offset));
+                        t.host_faults
+                            .entry((f.code, FaultSite::from_capture(&f)))
+                            .or_insert(f);
                     }
                 }
                 match fault_divergence(case, host_fault, refusal.as_ref()) {
@@ -4104,6 +4200,7 @@ impl Harness {
         let rsp = self.oracle.stack_pointer();
         let mut rng = Rng::new(seed_for(self.seed, &case.name));
         let mut reported = false;
+        let mut first_native_fault = true;
         let (mut went_taken, mut went_not_taken) = (0usize, 0usize);
         let mut packed = PackedTally {
             name: case.name.clone(),
@@ -4156,7 +4253,7 @@ impl Harness {
             draws: 0,
             host_faulted: 0,
             remu_refused: 0,
-            host_faults: std::collections::BTreeSet::new(),
+            host_faults: std::collections::BTreeMap::new(),
         });
         let mut integers = case.integer.map(|reach| IntTally {
             name: case.name.clone(),
@@ -4269,6 +4366,19 @@ impl Harness {
             // holds the previous draw's answers and every tally and comparison
             // below it would be reading a ghost. See `veh.rs`.
             let host_fault = self.oracle.last_fault();
+            if let Some(f) = host_fault
+                && first_native_fault
+            {
+                first_native_fault = false;
+                let _ = write_native_witness(
+                    &mut std::io::stderr().lock(),
+                    format_args!(
+                        "mode=64 case={:?} draw={iter} seed={:#x} declared={}",
+                        case.name, self.seed, case.faults
+                    ),
+                    &f,
+                );
+            }
             if case.faults || host_fault.is_some() {
                 let refusal = remu::run(&case.insn, &input, data_base, &stack, case.wide).err();
                 if let Some(t) = &mut faulting {
@@ -4276,7 +4386,9 @@ impl Harness {
                     t.remu_refused += usize::from(refusal.is_some());
                     if let Some(f) = host_fault {
                         t.host_faulted += 1;
-                        t.host_faults.insert((f.code, f.offset));
+                        t.host_faults
+                            .entry((f.code, FaultSite::from_capture(&f)))
+                            .or_insert(f);
                     }
                 }
                 match fault_divergence(case, host_fault, refusal.as_ref()) {
@@ -4485,8 +4597,8 @@ impl Harness {
                     t.name,
                     t.host_faults.len(),
                     t.host_faults
-                        .iter()
-                        .map(|(code, off)| format!("{code:#010x} at +{off:#x}"))
+                        .values()
+                        .map(fault_evidence)
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));

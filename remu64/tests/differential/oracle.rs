@@ -1085,6 +1085,11 @@ impl Mode32Oracle {
             && (self.code as u64..guest_start).contains(&f.address)
         {
             let (case, iter) = draw.unzip();
+            let _ = crate::write_native_witness(
+                &mut std::io::stderr().lock(),
+                format_args!("mode=32 phase=setup case={case:?} draw={iter:?}"),
+                &f,
+            );
             panic!(
                 "Mode32 oracle setup fault, not a guest result: case={case:?} draw={iter:?} code={:#010x} address={:#x} rip={:#x} stub_offset={:#x} first_guest={guest_start:#x}",
                 f.code, f.address, f.rip, f.offset
@@ -1631,6 +1636,7 @@ mod admission_context {
         let first = base + OFF_BODY32 as u64 + 128;
         let offset = 17;
         let external = HostFault {
+            in_stub: false,
             address: offset,
             offset,
             rip: offset,
@@ -1647,6 +1653,7 @@ mod admission_context {
         o.publish_guest_fault(Some(external), first, None);
         assert_eq!(o.last_fault(), Some(external));
         let setup = HostFault {
+            in_stub: true,
             address: base + offset,
             ..external
         };
@@ -1656,6 +1663,7 @@ mod admission_context {
         assert!(refused.is_err());
         assert_eq!(o.last_fault(), None);
         let guest = HostFault {
+            in_stub: true,
             address: first,
             ..external
         };

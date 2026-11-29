@@ -187,6 +187,8 @@ impl HostAccess {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostFault {
     pub code: u32,
+    /// Whether offset is relative to the armed window rather than an external address.
+    pub in_stub: bool,
     pub offset: u64,
     /// `EXCEPTION_RECORD.ExceptionAddress`: the same byte [`Self::offset`]
     /// names, unrelocated. Kept beside the offset because the claim "the
@@ -320,6 +322,7 @@ unsafe extern "system" fn handler(info: *mut ExceptionPointers) -> i32 {
         CAUGHT.with(|c| {
             c.set(Some(HostFault {
                 code: record.code,
+                in_stub: in_window,
                 offset,
                 address,
                 rip: reg(CONTEXT_RIP),
