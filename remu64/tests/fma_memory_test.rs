@@ -209,12 +209,18 @@ fn finite_matrix(halfway: bool) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[path = "common/host_status.rs"]
 mod host_status;
 
 /// Guest FMA changes guest status, not the caller's sticky exception flags.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[test]
 pub(crate) fn fused_memory_results_preserve_caller_status() {
     for sticky in [0, 1, 4, 0x10, 0x20, 0x3f] {

@@ -142,7 +142,10 @@ fn verify_rows(guest_csr: bool) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[test]
 fn native_sse2_checks_the_same_xmm_and_mxcsr_fields() {
     // Each block is one fixed instruction, never input-supplied code. The
@@ -151,22 +154,23 @@ fn native_sse2_checks_the_same_xmm_and_mxcsr_fields() {
         let lhs = pair(row.lhs, HIGH);
         let rhs = pair(row.rhs, !HIGH);
         let mut out = [0u128; 2];
-        let mut csr = 0u32;
-        let mut saved = 0u32;
+        let inputs = [lhs, rhs];
+        // Three pointers also fit the i686 register file: saved, input and output
+        // MXCSR are consecutive u32s, and each XMM image is 16 bytes.
+        let mut status = [0, row.csr, 0];
         macro_rules! measure {
             ($op:literal) => {{
-                // SAFETY: x86-64 guarantees SSE2; all memory operands below
+                // SAFETY: this target has SSE2; all memory operands below
                 // refer to live, suitably sized objects (unaligned vector moves).
                 // Only supported RC/FTZ and status bits, exceptions masked.
                 unsafe { core::arch::asm!(
-                    "stmxcsr [{saved}]", "ldmxcsr [{input}]",
-                    "movdqu xmm0,[{lhs}]", "movdqu xmm1,[{rhs}]",
+                    "stmxcsr [{status}]", "ldmxcsr [{status}+4]",
+                    "movdqu xmm0,[{inputs}]", "movdqu xmm1,[{inputs}+16]",
                     $op,
                     "movdqu [{out}],xmm0", "movdqu [{out}+16],xmm1",
-                    "stmxcsr [{csr}]", "ldmxcsr [{saved}]",
-                    saved=in(reg) &mut saved, input=in(reg) &row.csr,
-                    lhs=in(reg) &lhs, rhs=in(reg) &rhs,
-                    out=in(reg) out.as_mut_ptr(), csr=in(reg) &mut csr,
+                    "stmxcsr [{status}+8]", "ldmxcsr [{status}]",
+                    status=in(reg) status.as_mut_ptr(), inputs=in(reg) inputs.as_ptr(),
+                    out=in(reg) out.as_mut_ptr(),
                     out("xmm0") _, out("xmm1") _, options(nostack)
                 ) };
             }};
@@ -177,7 +181,7 @@ fn native_sse2_checks_the_same_xmm_and_mxcsr_fields() {
             _ => unreachable!(),
         }
         assert_eq!(
-            (out, csr),
+            (out, status[2]),
             ([pair(row.want, HIGH), rhs], row.csr | row.raised),
             "{}",
             row.id
