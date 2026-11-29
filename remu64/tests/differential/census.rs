@@ -867,79 +867,98 @@ struct CensusRun {
 /// to explain when the two disagree, and there is no question either census
 /// asks that the other's run could not answer.
 fn census_run() -> &'static CensusRun {
-    static RUN: OnceLock<CensusRun> = OnceLock::new();
-    RUN.get_or_init(|| {
-        let exe = std::env::current_exe().expect("the test binary's own path");
+    static RUN: OnceLock<Result<CensusRun, String>> = OnceLock::new();
+    shared_census(&RUN, collect_census)
+}
 
-        // A fresh path per run, and removed afterwards, so a count can never be
-        // inflated by a previous run's names — a census file left behind would
-        // describe a tree that no longer exists, which is the failure this whole
-        // file is an argument against.
-        let path = std::env::temp_dir().join(format!("remu64-census-{}.txt", process::id()));
-        let _ = std::fs::remove_file(&path);
+fn shared_census(
+    cache: &OnceLock<Result<CensusRun, String>>,
+    collect: impl FnOnce() -> Result<CensusRun, String>,
+) -> &CensusRun {
+    // Panic at the reader, not inside the initializer: OnceLock retries a
+    // panicking initializer. A refused population is a result all readers share.
+    cache.get_or_init(collect).as_ref().unwrap_or_else(|error| {
+        panic!("cannot use the differential census: {error}");
+    })
+}
 
-        let mut command = Command::new(&exe);
-        command
-            .env(CENSUS_ENV, &path)
-            .env(CENSUS_CHILD_ENV, "1")
-            // One draw per case. A census asks which cases reach which
-            // instruction, not how well they cover it, and 256 draws would cost
-            // a hundred times as long to answer the same question.
-            .env("REMU64_DIFF_ITERS", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for key in STRICT_ENV {
-            command.env(key, "1");
-        }
-        let run = command
-            .output()
-            .expect("re-running this test binary for the census");
-        let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
-        let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
-        let census = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_file(&path);
-        let lost = census_lost_lines(&stderr);
-        assert!(
-            lost.is_empty(),
-            "the census child could not write {} census line(s) to its file, so the cases behind them would be counted as never run:\n  {}",
+fn collect_census() -> Result<CensusRun, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("locating the test binary: {e}"))?;
+    let path = std::env::temp_dir().join(format!("remu64-census-{}.txt", process::id()));
+    match std::fs::remove_file(&path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(format!("removing stale census {}: {e}", path.display())),
+    }
+
+    let mut command = Command::new(&exe);
+    command
+        .env(CENSUS_ENV, &path)
+        .env(CENSUS_CHILD_ENV, "1")
+        // Coverage of the roster needs one draw per case, not a timing run.
+        .env("REMU64_DIFF_ITERS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for key in STRICT_ENV {
+        command.env(key, "1");
+    }
+    let run = command
+        .output()
+        .map_err(|e| format!("starting the census: {e}"))?;
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let census = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    // A one-draw run can fail reach tallies (libtest 101), but must finish.
+    if !run.status.success() && run.status.code() != Some(101) {
+        return Err(format!(
+            "the census child exited {} instead of completing a test run",
+            run.status
+        ));
+    }
+    let lost = census_lost_lines(&stderr);
+    if !lost.is_empty() {
+        return Err(format!(
+            "the census child could not write {} census line(s):\n  {}",
             lost.len(),
             lost.join("\n  ")
-        );
-        assert!(
-            ran_a_suite(&stdout) || ran_a_suite(&stderr),
-            "the census run reported no completed libtest tests, so it did not run \
-             the suite and its count of {} names means nothing.\nstdout:\n\
-             {stdout}\nstderr:\n{stderr}",
-            census_names(&census).len()
-        );
-        // Its exit status, too (task GATEFLAKE-A fix round 1, M4): a census
-        // child fails by design, and libtest says so with 101; anything else
-        // is the process ending some other way.
-        assert!(
-            run.status.success() || run.status.code() == Some(101),
-            "the census child exited {}, which is neither a pass nor libtest's failure code, so it did not end as a test run ends and its count means nothing",
+        ));
+    }
+    if !(ran_a_suite(&stdout) || ran_a_suite(&stderr)) {
+        return Err(format!(
+            "the census child exited {} but reported no completed libtest tests.\nstdout:\n{stdout}\nstderr:\n{stderr}",
             run.status
-        );
-        let unfinished = failed_before_finishing(&format!("{stdout}\n{stderr}"), &census);
-        assert!(
-            unfinished.is_empty(),
-            "these tests of the census child failed before their harness finished its roster, so the cases after the failure never ran and their rows are missing from the census; one iteration per case fails only the reach tallies, which come after. Run each on its own to see why:\n  {}",
+        ));
+    }
+    let census = census.map_err(|e| format!("reading census {}: {e}", path.display()))?;
+    let unfinished = failed_before_finishing(&format!("{stdout}\n{stderr}"), &census);
+    if !unfinished.is_empty() {
+        return Err(format!(
+            "these tests of the census child failed before their harness finished its roster, so their remaining cases were never counted:\n  {}",
             unfinished.join("\n  ")
-        );
+        ));
+    }
 
-        let listing = Command::new(&exe)
-            .arg("--list")
-            .env(CENSUS_ENV, &path)
-            .env(CENSUS_CHILD_ENV, "1")
-            .output()
-            .expect("listing this test binary's tests");
-        let _ = std::fs::remove_file(&path);
-
-        CensusRun {
-            census,
-            listing: String::from_utf8_lossy(&listing.stdout).into_owned(),
-        }
-    })
+    let listing = Command::new(&exe)
+        .arg("--list")
+        .env(CENSUS_ENV, &path)
+        .env(CENSUS_CHILD_ENV, "1")
+        .output()
+        .map_err(|e| format!("starting the census test listing: {e}"))?;
+    let _ = std::fs::remove_file(&path);
+    if !listing.status.success() {
+        return Err(format!(
+            "census --list exited {}: {}",
+            listing.status,
+            String::from_utf8_lossy(&listing.stderr)
+        ));
+    }
+    let listing = String::from_utf8(listing.stdout)
+        .map_err(|e| format!("invalid census --list output: {e}"))?;
+    if listed_tests(&listing).unwrap_or(0) == 0 {
+        return Err("census --list reported no non-census test rows".into());
+    }
+    Ok(CensusRun { census, listing })
 }
 
 /// The census, and the ratchet under it.
@@ -4319,6 +4338,34 @@ fn the_population_nothing_checks() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_population_is_collected_only_once() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let cache = OnceLock::new();
+        let starts = AtomicUsize::new(0);
+        let barrier = Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let refused = std::panic::catch_unwind(|| {
+                        shared_census(&cache, || {
+                            starts.fetch_add(1, Ordering::Relaxed);
+                            Err("refused fixture".to_string())
+                        });
+                    });
+                    assert!(refused.is_err());
+                });
+            }
+        });
+        assert_eq!(starts.into_inner(), 1);
+        assert!(matches!(cache.get(), Some(Err(e)) if e == "refused fixture"));
+    }
 
     /// The two properties that make this a count of *tests* rather than of
     /// anything else: one test that reached the path twice is one, and two
