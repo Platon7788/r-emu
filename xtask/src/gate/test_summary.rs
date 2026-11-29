@@ -14,6 +14,7 @@ pub(crate) struct CargoTestSummary {
     failed: usize,
     ignored: usize,
     failed_targets: usize,
+    individual_failures: usize,
 }
 
 impl CargoTestSummary {
@@ -23,10 +24,18 @@ impl CargoTestSummary {
         } else {
             "binaries"
         };
-        let totals = format!(
+        let mut totals = format!(
             "test-summary: {} {unit}, {} passed, {} failed, {} ignored",
             self.binaries, self.passed, self.failed, self.ignored
         );
+        // An interrupted binary has no final result line. Do not add the two
+        // overlapping counts or present a count of lines as unique tests.
+        if self.individual_failures > self.failed {
+            totals.push_str(&format!(
+                " (completed-binary totals; {} individual FAILED lines observed)",
+                self.individual_failures
+            ));
+        }
         match self.failed_targets {
             0 => totals,
             1 => format!("{totals}; 1 failed target reported by Cargo"),
@@ -56,6 +65,14 @@ pub(crate) fn parse_cargo_test_summary(text: &str) -> CargoTestSummary {
     // counts overlap: do not add them, or infer unreported test cases.
     let mut failed_targets = std::collections::BTreeSet::new();
     for line in text.lines() {
+        if let Some(name) = line
+            .strip_prefix("test ")
+            .and_then(|s| s.strip_suffix(" ... FAILED"))
+            && !name.is_empty()
+            && !name.chars().any(char::is_whitespace)
+        {
+            summary.individual_failures += 1;
+        }
         if let Some(selector) = line
             .strip_prefix("error: test failed, to rerun pass `")
             .or_else(|| line.strip_prefix("error: doctest failed, to rerun pass `"))
@@ -115,6 +132,27 @@ mod tests {
             GATE.iter().filter(|step| step.name == "test").count(),
             1,
             "exactly one test step, or the summary would double-count"
+        );
+    }
+
+    #[test]
+    fn individual_failure_lines_survive_a_missing_binary_summary_without_double_counting() {
+        let finished =
+            "test suite::first ... FAILED\ntest result: FAILED. 3 passed; 1 failed; 0 ignored\n";
+        assert_eq!(
+            parse_cargo_test_summary(finished).render(),
+            "test-summary: 1 binary, 3 passed, 1 failed, 0 ignored"
+        );
+        let interrupted = concat!(
+            "test suite::second ... FAILED\r\n",
+            "    test quoted ... FAILED\n",
+            "test  ... FAILED\n",
+            "test more words ... FAILED\n",
+            "error: test failed, to rerun pass `--test second`\n"
+        );
+        assert_eq!(
+            parse_cargo_test_summary(&format!("{finished}{interrupted}")).render(),
+            "test-summary: 1 binary, 3 passed, 1 failed, 0 ignored (completed-binary totals; 2 individual FAILED lines observed); 1 failed target reported by Cargo"
         );
     }
 

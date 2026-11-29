@@ -1043,7 +1043,12 @@ fn mode32_movbe_loads_and_stores() {
         return;
     }
     let mut h = Harness::new();
-    h.run_all(vec![
+    h.run_all(mode32_movbe_cases());
+    h.finish();
+}
+
+fn mode32_movbe_cases() -> Vec<Case> {
+    vec![
         Case::mode32(
             "mode32 movbe ax,m16",
             crate::asm32(|a| a.movbe(ax, word_ptr(esp + X87_SRC_B + 1))),
@@ -1060,6 +1065,79 @@ fn mode32_movbe_loads_and_stores() {
             "mode32 movbe m32,eax",
             crate::asm32(|a| a.movbe(dword_ptr(esp + X87_SRC_B + 1), eax)),
         ),
-    ]);
-    h.finish();
+    ]
+}
+
+/// Check the inputs and the emulator separately from the native comparator.
+/// The stack base is fixed for this test; the case name still selects the
+/// same random stream as the hardware-backed run. MOVBE leaves flags alone.
+#[test]
+fn mode32_movbe_draws_match_a_byte_model() {
+    use crate::{
+        DEFAULT_SEED, Rng, STACK_HI, STACK_LO, STACK_OFF, apply_pins, gen_state, narrow_to_mode32,
+        remu, seed_for,
+    };
+    const DATA: u64 = 0x40_0000;
+    let stack_pointer = DATA + STACK_OFF as u64;
+    let at = (STACK_OFF as i32 + X87_SRC_B + 1) as usize - STACK_LO;
+    for (case, (width, store)) in
+        mode32_movbe_cases()
+            .into_iter()
+            .zip([(2, false), (2, true), (4, false), (4, true)])
+    {
+        let mut rng = Rng::new(seed_for(DEFAULT_SEED, &case.name));
+        let mut stack = vec![0u8; STACK_HI - STACK_LO];
+        for draw in 0..256 {
+            let mut input = narrow_to_mode32(&gen_state(
+                &mut rng,
+                stack_pointer,
+                case.lanes,
+                case.kind,
+                false,
+            ));
+            apply_pins(&case, &mut input);
+            for chunk in stack.chunks_mut(8) {
+                chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
+            }
+            assert!(
+                input.gpr[..8].iter().all(|r| *r <= u64::from(u32::MAX)),
+                "{} draw {draw}: non-32-bit input",
+                case.name
+            );
+            assert_eq!(input.gpr[8..], [0; 8], "{} draw {draw}", case.name);
+            assert_eq!(input.xmm[8..], [0; 8], "{} draw {draw}", case.name);
+            assert_eq!(input.ymm_hi, [0; 16], "{} draw {draw}", case.name);
+
+            let mut wanted = input;
+            let mut memory = stack.clone();
+            let mut reg = input.gpr[0].to_le_bytes();
+            if store {
+                for (dst, &src) in memory[at..at + width]
+                    .iter_mut()
+                    .zip(reg[..width].iter().rev())
+                {
+                    *dst = src;
+                }
+            } else {
+                for (dst, &src) in reg[..width]
+                    .iter_mut()
+                    .zip(memory[at..at + width].iter().rev())
+                {
+                    *dst = src;
+                }
+                wanted.gpr[0] = u64::from_le_bytes(reg);
+            }
+            let (got, bytes, ip) = remu::run_mode32(&case.insn, &input, DATA, &stack).unwrap();
+            assert_eq!(got.gpr, wanted.gpr, "{} draw {draw}", case.name);
+            assert_eq!(got.rflags, wanted.rflags, "{} draw {draw}", case.name);
+            assert_eq!(got.xmm, wanted.xmm, "{} draw {draw}", case.name);
+            assert_eq!(got.mxcsr, wanted.mxcsr, "{} draw {draw}", case.name);
+            assert_eq!(ip, remu::CODE_BASE + case.insn.len() as u64);
+            assert!(
+                bytes == memory,
+                "{} draw {draw}: memory mismatch",
+                case.name
+            );
+        }
+    }
 }
