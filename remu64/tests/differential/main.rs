@@ -131,7 +131,7 @@
 //! stub it gates, and `bcd.rs` the first roster to run through it: the six BCD
 //! adjusts, register-only and thus the thinnest thing that could go first. Two
 //! comparison rules are particular to this mode and set out where they are
-//! implemented — everything is compared 32 bits wide (`Case::gpr_mask_for`),
+//! implemented — everything is compared 32 bits wide (`Case::gpr_mask`),
 //! and R8-R15 and XMM8-XMM15 are not compared against hardware at all, because
 //! they do not exist in it (`compare`, which says plainly how much weaker the
 //! check that replaces them is).
@@ -2331,56 +2331,15 @@ impl Case {
         self
     }
 
-    /// Which bits of each GPR are worth comparing for one particular input.
-    ///
-    /// Everything, with one exception: an address-size-32 string operation whose
-    /// count is zero. The SDM's REP pseudocode is `WHILE CountReg ≠ 0 DO ... OD`,
-    /// so an empty repeat writes nothing at all — but the hardware writes some
-    /// of the string registers anyway, and *which* ones depends on the
-    /// instruction in a way no architectural rule explains. Measured, with
-    /// ECX = 0 and noise in the upper halves:
-    ///
-    /// ```text
-    ///   rep movsb    ESI, EDI and ECX all zero-extended
-    ///   rep stosb    EDI and ECX; RSI untouched
-    ///   rep lodsb    ECX only; RSI untouched, though LODS is the one
-    ///                instruction there whose pointer is RSI
-    ///   repe scasb   ECX only
-    ///   repne cmpsb  ECX only, though CMPS reads through both pointers
-    /// ```
-    ///
-    /// That split is not architecture, it is fast-string operation: MOVS and
-    /// STOS are exactly the two with an ERMSB implementation, whose setup writes
-    /// the pointers back before testing the count, and the other three run the
-    /// microcoded loop that does nothing when the count is zero. Holding remu64
-    /// to it would bake this CPU's fast-string design into the emulator and make
-    /// it wrong on a part that implements REP differently — the same reason
-    /// RDTSC is kept out of this oracle entirely. So for a zero count the upper
-    /// halves of RCX, RSI and RDI drop out of the comparison, and only for it:
-    /// once the count is nonzero the registers really are written and the
-    /// zero-extension really is required, which is where the check has teeth.
-    ///
-    /// And the other exception, which applies to a whole mode rather than to
-    /// one input: a Mode32 case is compared 32 bits wide, because nothing above
-    /// bit 31 is architecturally defined in 32-bit mode. The hardware side
-    /// cannot even report those bits — the excursion captures `mov moffs32,
-    /// eax` and its seven siblings — so a wider comparison would be checking
-    /// remu64 against a zero the oracle never measured.
-    fn gpr_mask_for(&self, input: &X86State) -> [u64; 16] {
-        let mut mask = if self.mode32 {
-            [u32::MAX as u64; 16]
+    /// Mode32 hardware can report only 32 bits. In long mode compare all
+    /// 64 bits, including RCX, RSI and RDI after an empty addr32 REP: the
+    /// independently selected replay profile now gives those halves meaning.
+    fn gpr_mask(&self) -> u64 {
+        if self.mode32 {
+            u64::from(u32::MAX)
         } else {
-            [u64::MAX; 16]
-        };
-        if let Some(plan) = &self.string
-            && plan.addr_bits < 64
-            && plan.count_of(input) == 0
-        {
-            for i in [state::RCX_INDEX, state::RSI_INDEX, state::RDI_INDEX] {
-                mask[i] = plan.addr_mask();
-            }
+            u64::MAX
         }
-        mask
     }
 
     /// Flags worth comparing for one particular input.
@@ -4233,6 +4192,16 @@ impl Harness {
             denormal: false,
             all_finite: false,
         });
+        // Only long-mode addr32 repeated strings use the calibrated guest;
+        // unknown host behavior cannot disable unrelated instruction tests.
+        let rep_policy = if case
+            .string
+            .is_some_and(|p| p.addr_bits == 32 && p.repeat != Repeat::Once)
+        {
+            remu::rep_profile::measured()
+        } else {
+            Default::default()
+        };
         let mut strings = case.string.map(|plan| StringTally {
             name: case.name.clone(),
             plan,
@@ -4392,7 +4361,10 @@ impl Harness {
                 );
             }
             if case.faults || host_fault.is_some() {
-                let refusal = remu::run(&case.insn, &input, data_base, &stack, case.wide).err();
+                let refusal = remu::run_with_rep_profile(
+                    &case.insn, &input, data_base, &stack, case.wide, rep_policy,
+                )
+                .err();
                 if let Some(t) = &mut faulting {
                     t.draws += 1;
                     t.remu_refused += usize::from(refusal.is_some());
@@ -4479,22 +4451,23 @@ impl Harness {
                         .iter()
                         .all(|&v| lanes_all_distinct(v, lanes));
             }
-            let (emulated, emulated_stack, end_rip) =
-                match remu::run(&case.insn, &input, data_base, &stack, case.wide) {
-                    Ok(result) => result,
-                    Err(e) => {
-                        if !reported {
-                            reported = true;
-                            self.failures.push(format!(
-                                "{} ({}): remu64 refused to execute at iter {iter}: {e:?}\n{}",
-                                case.name,
-                                disasm(case),
-                                describe_input(case, &input)
-                            ));
-                        }
-                        continue;
+            let (emulated, emulated_stack, end_rip) = match remu::run_with_rep_profile(
+                &case.insn, &input, data_base, &stack, case.wide, rep_policy,
+            ) {
+                Ok(result) => result,
+                Err(e) => {
+                    if !reported {
+                        reported = true;
+                        self.failures.push(format!(
+                            "{} ({}): remu64 refused to execute at iter {iter}: {e:?}\n{}",
+                            case.name,
+                            disasm(case),
+                            describe_input(case, &input)
+                        ));
                     }
-                };
+                    continue;
+                }
+            };
             self.comparisons += 1;
 
             let diff = compare(
@@ -5179,10 +5152,9 @@ fn compare(
     end_rip: u64,
 ) -> Option<String> {
     // What is worth comparing depends on the input as well as the case: a shift
-    // count past the operand width leaves CF undefined, and an empty repeat
-    // leaves part of the string registers unpinned. Both are decided here.
+    // count past the operand width, for example, leaves CF undefined.
     let defined = case.flags_for(input);
-    let gpr_mask = case.gpr_mask_for(input);
+    let gpr_mask = case.gpr_mask();
     let mut lines = Vec::new();
 
     // The sequence's two paths converge on the byte after the blob. Stopping
@@ -5203,7 +5175,7 @@ fn compare(
     let files = if case.mode32 { 8 } else { 16 };
 
     for i in 0..files {
-        if native.gpr[i] & gpr_mask[i] != emulated.gpr[i] & gpr_mask[i] {
+        if native.gpr[i] & gpr_mask != emulated.gpr[i] & gpr_mask {
             if case.branch && i == WITNESS_REG {
                 lines.push(format!(
                     "  branch: hardware={}  remu64={}",
@@ -5722,5 +5694,31 @@ mod profile_mask_controls {
         }
         guest[at..at + 4].copy_from_slice(&(host ^ (1 << 17)).to_le_bytes());
         assert!(check(&ordinary, &hw, &guest).unwrap().contains("mem :"));
+    }
+}
+
+#[test]
+fn a_zero_count_cannot_hide_a_wrong_upper_half_in_the_comparator() {
+    let plan = StringPlan {
+        elem: 1,
+        ports: strings::Ports::Copy,
+        repeat: Repeat::Always,
+        addr_bits: 32,
+        mode32: false,
+    };
+    let case = Case::string("addr32 rep movsb", vec![0x67, 0xf3, 0xa4], plan);
+    let end = remu::CODE_BASE + 3;
+    let mut state = X86State::zeroed();
+    state.gpr[state::RCX_INDEX] = 0x1234_5678_0000_0000;
+    assert!(compare(&case, &state, &state, &state, &[], &[], end).is_none());
+    for reg in [state::RCX_INDEX, state::RSI_INDEX, state::RDI_INDEX] {
+        for bit in 32..64 {
+            let mut corrupted = state;
+            corrupted.gpr[reg] ^= 1u64 << bit;
+            assert!(
+                compare(&case, &state, &state, &corrupted, &[], &[], end).is_some(),
+                "unchecked GPR {reg} bit {bit}"
+            );
+        }
     }
 }

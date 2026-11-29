@@ -1147,6 +1147,7 @@ mod rep_state_at_a_fault {
     }
 
     struct Plan {
+        addr32: bool,
         name: String,
         bytes: Vec<u8>,
         rax: u64,
@@ -1263,6 +1264,7 @@ mod rep_state_at_a_fault {
         let dirt = if addr32 { DIRT } else { 0 };
 
         Plan {
+            addr32,
             name: format!(
                 "{} elem={elem} addr={} df={} {} done={good}{}",
                 form.label(),
@@ -1402,6 +1404,15 @@ mod rep_state_at_a_fault {
         (fault, region.snapshot())
     }
 
+    fn rep_engine(mode: EngineMode, addr32: bool) -> Engine<OwnedMemory> {
+        let engine = Engine::new(mode);
+        if mode == EngineMode::Mode64 && addr32 {
+            engine.with_rep_entry_writeback(crate::remu::rep_profile::measured())
+        } else {
+            engine
+        }
+    }
+
     struct EngineOut {
         rax: u64,
         rcx: u64,
@@ -1436,7 +1447,7 @@ mod rep_state_at_a_fault {
         region: &Guarded,
         upper_guard: Option<Permission>,
     ) -> EngineOut {
-        let mut engine: Engine<OwnedMemory> = Engine::new(mode);
+        let mut engine = rep_engine(mode, plan.addr32);
         engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
         engine
             .memory
@@ -1821,7 +1832,7 @@ mod rep_state_at_a_fault {
                             plan.name
                         );
 
-                        let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode64);
+                        let mut engine = rep_engine(EngineMode::Mode64, addr32);
                         engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
                         engine
                             .memory

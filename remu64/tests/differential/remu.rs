@@ -32,12 +32,24 @@ pub fn run(
     stack: &[u8],
     wide: bool,
 ) -> remu64::Result<(X86State, Vec<u8>, u64)> {
+    run_with_rep_profile(insn, state, data_base, stack, wide, Default::default())
+}
+
+pub(super) fn run_with_rep_profile(
+    insn: &[u8],
+    state: &X86State,
+    data_base: u64,
+    stack: &[u8],
+    wide: bool,
+    policy: remu64::RepEntryWriteback,
+) -> remu64::Result<(X86State, Vec<u8>, u64)> {
     assert!(
         !(CODE_BASE..CODE_BASE + 0x1000).contains(&data_base),
         "oracle data page collided with the emulated code page"
     );
 
-    let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode64);
+    let mut engine: Engine<OwnedMemory> =
+        Engine::new(EngineMode::Mode64).with_rep_entry_writeback(policy);
     engine.memory.map(CODE_BASE, 0x1000, Permission::ALL)?;
     engine
         .memory
@@ -208,4 +220,113 @@ pub fn run_mode32(
         .read(data_base + STACK_LO as u64, &mut stack_out)?;
 
     Ok((out, stack_out, engine.reg_read(Register::RIP)))
+}
+
+/// Test-stand calibration, never a production CPU default. Pick one whole
+/// predeclared signature, independently of the instruction/input under test.
+/// A mixed or unknown result is not permission to mask a register or skip.
+pub(super) mod rep_profile {
+    use remu64::RepEntryWriteback::{self, AfterFirstElement, Eager};
+    use std::sync::OnceLock;
+
+    const C: u64 = 0x1357_2468_0000_0000;
+    const S: u64 = 0x1357_2468_0102_0304;
+    const D: u64 = 0x1357_2468_0506_0708;
+    type Signature = [[u64; 3]; 7];
+    const KEEP: Signature = [[C, S, D]; 7];
+    const EARLY: Signature = [
+        [0, S as u32 as u64, D as u32 as u64], // movs
+        [0, S, D as u32 as u64],               // stos
+        [0, S, D],                             // lods
+        [0, S, D],
+        [0, S, D], // cmps, both conditions
+        [0, S, D],
+        [0, S, D], // scas, both conditions
+    ];
+
+    fn classify(observed: Signature) -> Option<RepEntryWriteback> {
+        match observed {
+            EARLY => Some(Eager),
+            KEEP => Some(AfterFirstElement),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn measured() -> RepEntryWriteback {
+        static POLICY: OnceLock<RepEntryWriteback> = OnceLock::new();
+        *POLICY.get_or_init(|| {
+            macro_rules! row {
+                ($op:literal) => {{
+                    let (mut c, mut s, mut d) = (C, S, D);
+                    // SAFETY: fixed long-mode addr32 byte instructions and
+                    // ECX=0: no memory operand is accessed. No guest bytes,
+                    // stack manipulation, exception handler or mode switch.
+                    unsafe {
+                        std::arch::asm!(concat!("addr32 ", $op),
+                            inout("rcx") c, inout("rsi") s, inout("rdi") d,
+                            inout("rax") 0u64 => _, options(nostack));
+                    }
+                    [c,s,d]
+                }};
+            }
+            let rows = [
+                row!("rep movsb"),
+                row!("rep stosb"),
+                row!("rep lodsb"),
+                row!("repe cmpsb"),
+                row!("repne cmpsb"),
+                row!("repe scasb"),
+                row!("repne scasb"),
+            ];
+            classify(rows)
+                .unwrap_or_else(|| panic!("unsupported host addr32 REP entry signature: {rows:x?}"))
+        })
+    }
+
+    #[test]
+    fn classification_requires_an_exact_whole_signature() {
+        for (rows, policy) in [(EARLY, Eager), (KEEP, AfterFirstElement)] {
+            assert_eq!(classify(rows), Some(policy));
+            for i in 0..rows.len() {
+                for j in 0..3 {
+                    for bit in [0, 32, 63] {
+                        let mut changed = rows;
+                        changed[i][j] ^= 1 << bit;
+                        assert_eq!(classify(changed), None);
+                    }
+                }
+            }
+            let mut mixed = rows;
+            mixed[0] = if policy == Eager { KEEP[0] } else { EARLY[0] };
+            assert_eq!(classify(mixed), None);
+        }
+    }
+
+    #[test]
+    fn calibration_and_comparison_are_separate() {
+        use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
+        let policy = measured();
+        // Different element width and different sentinels from calibration.
+        let input = [
+            0x7654_3210_0000_0000u64,
+            0xaaaa_aaaa_1234_5678,
+            0xbbbb_bbbb_8765_4321,
+        ];
+        let [mut c, mut s, mut d] = input;
+        // SAFETY: the fixed instruction has zero effective count (ECX).
+        unsafe {
+            std::arch::asm!("addr32 rep movsd",inout("rcx") c, inout("rsi") s,
+                           inout("rdi") d, options(nostack));
+        }
+        let mut e = Engine::new(EngineMode::Mode64).with_rep_entry_writeback(policy);
+        e.memory.map(0x1000, 4096, Permission::ALL).unwrap();
+        e.memory.write(0x1000, &[0x67, 0xf3, 0xa5]).unwrap();
+        let regs = [Register::RCX, Register::RSI, Register::RDI];
+        for (r, v) in regs.into_iter().zip(input) {
+            e.reg_write(r, v);
+        }
+        e.emu_start(0x1000, 0x1003, 0, 1).unwrap();
+        assert_eq!(regs.map(|r| e.reg_read(r)), [c, s, d]);
+        assert_eq!(e.reg_read(Register::RIP), 0x1003);
+    }
 }
