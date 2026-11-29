@@ -284,6 +284,89 @@ fn the_string_operations_under_67_address_sixteen_bits() {
 // The other implicit and explicit 16-bit addresses
 // ---------------------------------------------------------------------------
 
+/// These three scalar rows each have a single known low data address. A
+/// failure fetching code, using the stack instead of the source, or refusing
+/// an unsupported instruction cannot establish the address calculation.
+fn pinned_addr16_accesses(inside: u64) -> Vec<Case> {
+    use remu64::AccessKind::{Read, Write};
+    let mut cases = Vec::new();
+    for (name, bytes, code, pins, kind, disp) in [
+        (
+            "mode32 a16 mov eax,[bx]",
+            vec![0x67, 0x8B, 0x07],
+            Code::Mov_r32_rm32,
+            vec![(RBX_INDEX, inside)],
+            Read,
+            0,
+        ),
+        (
+            "mode32 a16 mov [bp+10h],eax",
+            vec![0x67, 0x89, 0x46, 0x10],
+            Code::Mov_rm32_r32,
+            vec![(RBP_INDEX, inside)],
+            Write,
+            0x10,
+        ),
+        (
+            "mode32 a16 push dword [bx+si]",
+            vec![0x67, 0xFF, 0x30],
+            Code::Push_rm32,
+            vec![(RBX_INDEX, inside), (RSI_INDEX, 0)],
+            Read,
+            0,
+        ),
+    ] {
+        subject32(&bytes, name, &[code]);
+        assert_addr16_modrm(&bytes, name);
+        let mut case = Case::mode32(name, bytes);
+        for (reg, value) in pins {
+            case = case.pin_gpr(reg, value);
+        }
+        cases.push(case.faulting_at(kind, (inside + disp) & 0xffff));
+    }
+
+    cases
+}
+
+#[test]
+fn pinned_addr16_fault_rows_check_the_guest_without_a_native_excursion() {
+    use crate::{
+        apply_pins, fault_divergence,
+        oracle::{STACK_HI, STACK_LO, STACK_OFF},
+        state::X86State,
+    };
+    let page = vec![0u8; STACK_HI - STACK_LO];
+    let mut comparisons = 0;
+    for base in [0x2010_0000, 0x7fff_0000] {
+        let cases = pinned_addr16_accesses(base + INSIDE);
+        assert_eq!(cases.len(), 3);
+        for (case, (kind, byte)) in cases.iter().zip([(0, 0x800), (1, 0x810), (0, 0x800)]) {
+            // A declared access-to-byte contract, not a captured native result.
+            let host = crate::fault_access_controls::event(Some((kind, byte)));
+            for draw in 0..32 {
+                let mut input = X86State::zeroed();
+                for (i, reg) in input.gpr[..8].iter_mut().enumerate() {
+                    *reg = u64::from(
+                        (draw as u32)
+                            .wrapping_mul(0xd9ac_10bf)
+                            .rotate_left(i as u32),
+                    );
+                }
+                input.gpr[4] = base + STACK_OFF as u64;
+                apply_pins(case, &mut input);
+                let err = crate::remu::run_mode32(&case.insn, &input, base, &page)
+                    .err()
+                    .expect("data byte is not mapped");
+                assert_eq!(fault_divergence(case, Some(host), Some(&err)), None);
+                let wrong = crate::fault_access_controls::event(Some((kind, byte + 1)));
+                assert!(fault_divergence(case, Some(wrong), Some(&err)).is_some());
+                comparisons += 1;
+            }
+        }
+    }
+    assert_eq!(comparisons, 192);
+}
+
 /// `XLATB`, three ModRM forms and `MASKMOVDQU`, each under `67` at bitness
 /// 32, each with its base pointer pinned inside the data page, each faulting
 /// on both engines.
@@ -312,34 +395,7 @@ fn the_implicit_and_explicit_addresses_under_67_fault_below_64k() {
             .faulting(),
     );
 
-    for (name, bytes, code, pins) in [
-        (
-            "mode32 a16 mov eax,[bx]",
-            vec![0x67, 0x8B, 0x07],
-            Code::Mov_r32_rm32,
-            vec![(RBX_INDEX, inside)],
-        ),
-        (
-            "mode32 a16 mov [bp+10h],eax",
-            vec![0x67, 0x89, 0x46, 0x10],
-            Code::Mov_rm32_r32,
-            vec![(RBP_INDEX, inside)],
-        ),
-        (
-            "mode32 a16 push dword [bx+si]",
-            vec![0x67, 0xFF, 0x30],
-            Code::Push_rm32,
-            vec![(RBX_INDEX, inside), (RSI_INDEX, 0)],
-        ),
-    ] {
-        subject32(&bytes, name, &[code]);
-        assert_addr16_modrm(&bytes, name);
-        let mut case = Case::mode32(name, bytes);
-        for (reg, value) in pins {
-            case = case.pin_gpr(reg, value);
-        }
-        cases.push(case.faulting());
-    }
+    cases.extend(pinned_addr16_accesses(inside));
 
     let maskmov = asm32(|a| {
         a.pcmpeqb(xmm1, xmm1)?;

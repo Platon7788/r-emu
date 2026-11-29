@@ -1678,6 +1678,9 @@ pub struct Case {
     /// is the pair of refusals rather than a pair of states. See
     /// [`Case::faulting`] and `faults.rs`.
     pub faults: bool,
+    /// A data-fault row with a single independently known failing byte may
+    /// require more than "both refused". Never inferred from either answer.
+    fault_byte: Option<(remu64::AccessKind, u64)>,
     /// Windows of the drawn scratch stack this case **zeroes** after the draw
     /// and before either engine sees them, as `(offset from the entry RSP,
     /// width in bytes)`. See [`Case::zeroing`].
@@ -1735,6 +1738,7 @@ impl Case {
             bounded_lanes: false,
             divide: None,
             faults: false,
+            fault_byte: None,
             zeroed: Vec::new(),
             integer: None,
             selector: None,
@@ -1867,6 +1871,13 @@ impl Case {
         // on every draw.
         self.faults = true;
         self
+    }
+
+    fn faulting_at(self, kind: remu64::AccessKind, address: u64) -> Self {
+        Self {
+            fault_byte: Some((kind, address)),
+            ..self.faulting()
+        }
     }
 
     /// A case that runs in 32-bit mode on both engines: `EngineMode::Mode32` on
@@ -2579,10 +2590,31 @@ fn fault_evidence(f: &veh::HostFault) -> String {
         FaultSite::StubOffset(n) => format!("stub_offset={n:#x}"),
         FaultSite::Outside(_) => "outside_stub".to_string(),
     };
-    format!(
+    let mut text = format!(
         "code={:#010x} ExceptionAddress={:#x} RIP={:#x} {site}",
         f.code, f.address, f.rip
-    )
+    );
+    // Only AV parameters have this interpretation here. Do not substitute
+    // the instruction PC for a missing data address. Address zero is valid
+    // evidence, not the sentinel for missing parameters.
+    if f.code == 0xc000_0005 {
+        use std::fmt::Write as _;
+        if let Some(a) = f.access {
+            let name = match a.kind {
+                0 | 1 | 8 => a.name(),
+                _ => "unknown",
+            };
+            write!(
+                text,
+                " access={name}({}) data_address={:#x}",
+                a.kind, a.address
+            )
+            .unwrap();
+        } else {
+            text.push_str(" access=unreported");
+        }
+    }
+    text
 }
 
 // Called after the native observer is disarmed, never from exception dispatch.
@@ -2634,8 +2666,30 @@ fn fault_divergence(
             }
         )),
         (false, None, _) => None,
-        // The declared case: both refused, which is the comparison.
-        (true, Some(_), Some(_)) => None,
+        (true, Some(f), Some(e)) => {
+            use remu64::{AccessKind, EmulatorError};
+            // An unpinned row (e.g. privilege or alignment) promises only
+            // two refusals. Its exception is not necessarily a page fault.
+            let (kind, address) = case.fault_byte?;
+            let raw = match kind {
+                AccessKind::Read => 0,
+                AccessKind::Write => 1,
+                AccessKind::Fetch => 8,
+            };
+            let expected = veh::HostAccess { kind: raw, address };
+            let native_ok = f.code == 0xc000_0005 && f.access == Some(expected);
+            let guest_ok = matches!(e,
+                EmulatorError::UnmappedMemory { address: a, kind: k, .. }
+                | EmulatorError::PermissionDenied { address: a, kind: k, .. }
+                if (*k, *a) == (kind, address));
+            (!(native_ok && guest_ok)).then(|| {
+                format!(
+                    "  expected {kind} at {address:#x}; native {}; remu64 {e:?}",
+                    fault_evidence(&f)
+                )
+            })
+        }
+
         (true, Some(f), None) => Some(format!(
             "  the hardware refused this encoding: {} ({}) but remu64 returned a state",
             fault_evidence(&f),
@@ -5718,6 +5772,166 @@ fn a_zero_count_cannot_hide_a_wrong_upper_half_in_the_comparator() {
             assert!(
                 compare(&case, &state, &state, &corrupted, &[], &[], end).is_some(),
                 "unchecked GPR {reg} bit {bit}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod fault_access_controls {
+    use super::*;
+    use remu64::{
+        AccessKind, EmulatorError, Engine, EngineMode, Permission, Register,
+        memory::MemoryTrait as _,
+    };
+    pub(super) fn event(access: Option<(u64, u64)>) -> veh::HostFault {
+        veh::HostFault {
+            code: 0xc000_0005,
+            in_stub: true,
+            offset: 0x431,
+            address: 0x4000_0431,
+            rip: 0x4000_0432,
+            rcx: 0,
+            rsi: 0,
+            rdi: 0,
+            rax: 0,
+            eflags: 0,
+            cs: 0,
+            ss: 0,
+            access: access.map(|(kind, address)| veh::HostAccess { kind, address }),
+        }
+    }
+
+    #[test]
+    fn streamed_witness_and_verdict_keep_the_operation_and_data_byte() {
+        for (raw, want) in [
+            (Some((0, 0)), "access=read(0) data_address=0x0"),
+            (Some((1, 0x800)), "access=write(1) data_address=0x800"),
+            (
+                Some((8, 0x4000_0431)),
+                "access=execute(8) data_address=0x40000431",
+            ),
+            (
+                Some((17, u64::MAX)),
+                "access=unknown(17) data_address=0xffffffffffffffff",
+            ),
+            (None, "access=unreported"),
+        ] {
+            let f = event(raw);
+            let mut stderr = Vec::new();
+            write_native_witness(&mut stderr, format_args!("phase=setup"), &f).unwrap();
+            let msg = fault_divergence(&Case::new("fixture", vec![0x90]), Some(f), None).unwrap();
+            for text in [std::str::from_utf8(&stderr).unwrap(), &msg] {
+                for field in [
+                    want,
+                    "ExceptionAddress=0x40000431",
+                    "RIP=0x40000432",
+                    "stub_offset=0x431",
+                ] {
+                    assert!(text.contains(field), "{field} missing from {text}");
+                }
+                assert_eq!(text.contains("data_address="), raw.is_some());
+            }
+        }
+        let non_av = veh::HostFault {
+            code: 0xc000_001d,
+            ..event(Some((1, 42)))
+        };
+        assert!(!fault_evidence(&non_av).contains("data_address="));
+    }
+
+    #[test]
+    fn a_pinned_data_fault_cannot_pass_on_an_unrelated_refusal() {
+        let pc = 0x10000;
+        for (bytes, reg, expected, raw, kind) in [
+            (
+                &[0x67, 0x8b, 0x07][..],
+                Register::EBX,
+                0x800,
+                0,
+                AccessKind::Read,
+            ),
+            (
+                &[0x67, 0x89, 0x46, 0x10][..],
+                Register::EBP,
+                0x810,
+                1,
+                AccessKind::Write,
+            ),
+            (
+                &[0x67, 0xff, 0x30][..],
+                Register::EBX,
+                0x800,
+                0,
+                AccessKind::Read,
+            ),
+        ] {
+            let case = Case::mode32("fixture", bytes.to_vec()).faulting_at(kind, expected);
+            // Ordinary emulated memory only; no native exception is induced.
+            let mut e = Engine::new(EngineMode::Mode32);
+            e.memory.map(pc, 4096, Permission::ALL).unwrap();
+            e.memory.write(pc, bytes).unwrap();
+            e.reg_write(reg, 0x1234_0800);
+            e.reg_write(Register::ESP, pc + 2048);
+            let actual = e.emu_start(pc, pc + bytes.len() as u64, 0, 1).unwrap_err();
+            assert!(
+                matches!(actual,EmulatorError::UnmappedMemory{address,kind:k,..} if address==expected && k==kind)
+            );
+            let f = event(Some((raw, expected)));
+            assert!(fault_divergence(&case, Some(f), Some(&actual)).is_none());
+            let denied = EmulatorError::PermissionDenied {
+                address: expected,
+                size: 4,
+                kind,
+            };
+            assert!(fault_divergence(&case, Some(f), Some(&denied)).is_none());
+            for bad in [
+                event(None),
+                event(Some((8, expected))),
+                event(Some((99, expected))),
+                event(Some((raw, expected + 1))),
+                veh::HostFault {
+                    code: 0xc000_001d,
+                    ..f
+                },
+            ] {
+                assert!(
+                    fault_divergence(&case, Some(bad), Some(&actual)).is_some(),
+                    "wrong native capture accepted"
+                );
+            }
+            for bad in [
+                EmulatorError::UnsupportedInstruction("unimplemented".into()),
+                EmulatorError::InvalidOpcode,
+                EmulatorError::UnmappedMemory {
+                    address: expected + 1,
+                    size: 4,
+                    kind,
+                },
+                EmulatorError::UnmappedMemory {
+                    address: expected,
+                    size: 4,
+                    kind: AccessKind::Fetch,
+                },
+            ] {
+                assert!(
+                    fault_divergence(&case, Some(f), Some(&bad)).is_some(),
+                    "wrong guest error accepted"
+                );
+            }
+            let neighbor = EmulatorError::UnmappedMemory {
+                address: expected + 1,
+                size: 4,
+                kind,
+            };
+            assert!(
+                fault_divergence(
+                    &case,
+                    Some(event(Some((raw, expected + 1)))),
+                    Some(&neighbor)
+                )
+                .is_some(),
+                "matching the same wrong byte must not pass"
             );
         }
     }
