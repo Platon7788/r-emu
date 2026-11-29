@@ -212,8 +212,56 @@ fn usage() {
     );
 }
 
+/// The recorded digest is read relative to this binary's compiled workspace,
+/// whereas Cargo resolves build inputs from the invocation directory. With a
+/// shared target cache those can be different worktrees, even one below the
+/// other. Refuse before preflight, building, timing, or publishing a marker.
+fn check_workspace_binding(from: &std::path::Path) -> Result<(), String> {
+    let output = std::process::Command::new(crate::util::cargo_bin())
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .current_dir(from)
+        .output()
+        .map_err(|e| format!("cannot locate Cargo workspace from {}: {e}", from.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cannot locate Cargo workspace from {}: {}",
+            from.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let manifest = std::str::from_utf8(&output.stdout)
+        .map_err(|e| format!("Cargo workspace manifest path is not UTF-8: {e}"))?
+        .trim_end_matches(['\r', '\n']);
+    if !std::path::Path::new(manifest).is_absolute() {
+        return Err("Cargo did not return an absolute workspace manifest".to_owned());
+    }
+    let resolve = |p: &std::path::Path| {
+        p.canonicalize()
+            .map_err(|e| format!("cannot resolve workspace manifest {}: {e}", p.display()))
+    };
+    let compiled = resolve(&crate::util::workspace_root().join("Cargo.toml"))?;
+    let selected = resolve(std::path::Path::new(manifest))?;
+    if compiled != selected {
+        return Err(format!(
+            "workspace mismatch: xtask was built for {}, but Cargo selected {}. Use a separate Cargo target/build directory for each checkout and rebuild xtask.",
+            compiled.display(),
+            selected.display()
+        ));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("gate" | "bench")) {
+        let check = std::env::current_dir()
+            .map_err(|e| format!("cannot determine invocation directory: {e}"))
+            .and_then(|cwd| check_workspace_binding(&cwd));
+        if let Err(why) = check {
+            eprintln!("xtask: {why}");
+            return ExitCode::FAILURE;
+        }
+    }
     match args.first().map(String::as_str) {
         // `--no-host-lock` is for task GATELOCK's own tests only: the pass
         // line says so, and such a gate never moves the facts marker.
@@ -280,5 +328,19 @@ fn main() -> ExitCode {
             usage();
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod workspace_binding_tests {
+    use super::check_workspace_binding;
+
+    #[test]
+    fn member_and_nested_independent_workspace_are_not_confused() {
+        let root = crate::util::workspace_root();
+        check_workspace_binding(&root).unwrap();
+        check_workspace_binding(&root.join("remu64")).unwrap();
+        let error = check_workspace_binding(&root.join("examples/remu64-downstream")).unwrap_err();
+        assert!(error.contains("workspace mismatch:"), "{error}");
     }
 }
