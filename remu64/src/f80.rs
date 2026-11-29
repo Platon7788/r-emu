@@ -1021,6 +1021,114 @@ fn product_q96(a: u128, b: u128) -> u128 {
     ah * bh + ((ah * bl + al * bh + ((al * bl) >> 48)) >> 48)
 }
 
+/// Alternating Taylor factor atan(z)/z, 0 <= z <= 1/2, in Q96. Each
+/// successive power is at most a quarter of its predecessor.
+fn atan_factor_q96(z: u128) -> u128 {
+    let square = product_q96(z, z);
+    let mut sum = 1 << 96;
+    let mut power = square;
+    let mut odd = 3;
+    while power >= odd {
+        let term = power / odd;
+        if odd & 2 != 0 {
+            sum -= term;
+        } else {
+            sum += term;
+        }
+        power = product_q96(power, square);
+        odd += 2;
+    }
+    sum
+}
+
+/// atan2(y, x) with no narrowing of either operand. The caller handles NaNs
+/// and unsupported encodings. PC does not shorten a transcendental result.
+pub(crate) fn atan2(y: F80, x: F80, mode: RoundingMode) -> F80 {
+    // floor(pi * 2^96). Carry 32 guard bits past the register precision.
+    const PI: u128 = 0x3_243f_6a88_85a3_08d3_1319_8a2e;
+    let neg = y.is_sign_negative();
+    let left = x.is_sign_negative();
+    let pack = |m: u128, scale: i32, sticky: bool| {
+        if m == 0 {
+            F80::zero_with_sign(neg)
+        } else {
+            let shift = m.leading_zeros();
+            round_pack(
+                neg,
+                127 - shift as i32 + scale,
+                m << shift,
+                sticky,
+                64,
+                mode,
+            )
+        }
+    };
+    let constant = |m| pack(m, -96, false);
+    if y.is_zero() || (x.is_infinite() && !y.is_infinite()) {
+        return constant(if left { PI } else { 0 });
+    }
+    if x.is_zero() || (y.is_infinite() && !x.is_infinite()) {
+        return constant(PI / 2);
+    }
+    if x.is_infinite() {
+        return constant(if left { 3 * PI / 4 } else { PI / 4 });
+    }
+
+    // Reduce to an acute angle with ratio in (0, 1]. decompose also
+    // normalizes both true and pseudo-denormals before comparing magnitudes.
+    let (_, xe, xm) = x.decompose();
+    let (_, ye, ym) = y.decompose();
+    let swap = (ye, ym) > (xe, xm);
+    let ((se, sm), (le, lm)) = if swap {
+        ((xe, xm), (ye, ym))
+    } else {
+        ((ye, ym), (xe, xm))
+    };
+    let (e, sig, residue) = finite_quotient(se, sm, le, lm);
+    let (m, scale, sticky) = if e >= -1 && (e == 0 || sig > 1 << 127) {
+        // r > 1/2: atan(r) = pi/4 - atan((1-r)/(1+r)). Form both
+        // sums in integers before dividing so neighbours of one stay distinct.
+        let hi = u128::from(lm) << (le - se);
+        let lo = u128::from(sm);
+        let den = hi + lo;
+        let mut rem = hi - lo;
+        let mut z = 0;
+        for _ in 0..3 {
+            rem <<= 32;
+            z = (z << 32) | (rem / den);
+            rem %= den;
+        }
+        (PI / 4 - product_q96(z, atan_factor_q96(z)), -96, false)
+    } else if e <= -34 {
+        // atan(r) = r - r^3/3 + O(r^5). At this exponent the omitted
+        // tail is below one bit of the 128-bit normalized significand.
+        // Keep the exponent outside the fraction even for binary80 subnormals.
+        let f = sig >> 31;
+        let cube = product_q96(product_q96(f, f), f);
+        let corr = (cube / 3).checked_shr((-31 - 2 * e) as u32).unwrap_or(0);
+        // Even when r is an exact power of two and its correction is too
+        // small to store, atan(r) is strictly below it (directed rounding).
+        (
+            sig - corr - u128::from(corr == 0 && !residue),
+            e - 127,
+            true,
+        )
+    } else {
+        let f = sig >> 31;
+        (product_q96(f, atan_factor_q96(f >> -e)), e - 96, false)
+    };
+    if !swap && !left {
+        return pack(m, scale, sticky);
+    }
+    let a = m.checked_shr((-96 - scale) as u32).unwrap_or(0);
+    let rad = match (swap, left) {
+        (true, true) => PI / 2 + a,
+        (true, false) => PI / 2 - a,
+        _ => PI - a,
+    };
+    constant(rad)
+}
+
 /// Given z = (zn / 2^96) / 2^shift, return 2*atanh(z)/ln(2)
 /// in units of 2^(-96-shift). Retain relative precision even for tiny z.
 fn atanh_log2(zn: u128, shift: u32) -> u128 {
@@ -1290,6 +1398,13 @@ pub(crate) fn div(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
 
     let (_, ea, ma) = a.decompose();
     let (_, eb, mb) = b.decompose();
+    let (exponent, sig, sticky) = finite_quotient(ea, ma, eb, mb);
+    round_pack(sign, exponent, sig, sticky, precision, mode)
+}
+
+/// Divide two normalized finite significands, preserving 128 result bits
+/// and the nonzero remainder for a single final rounding.
+fn finite_quotient(ea: i32, ma: u64, eb: i32, mb: u64) -> (i32, u128, bool) {
     // Scale the numerator so the 128-bit quotient lands with its leading one at
     // bit 127 exactly, which is what removes the post-division normalizing shift
     // — and with it the only place a sticky tail could have been scaled up past
@@ -1304,14 +1419,7 @@ pub(crate) fn div(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
     let remainder = numerator % divisor;
     let low = (remainder << 64) / divisor;
     let residue = (remainder << 64) % divisor;
-    round_pack(
-        sign,
-        exponent,
-        (high << 64) | low,
-        residue != 0,
-        precision,
-        mode,
-    )
+    (exponent, (high << 64) | low, residue != 0)
 }
 
 /// `sqrt(a)`. A negative operand — other than `-0`, which is its own square root

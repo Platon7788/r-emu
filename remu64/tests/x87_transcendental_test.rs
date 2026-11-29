@@ -196,6 +196,51 @@ fn fpatan_computes_atan2_and_pops() {
     }
 }
 
+#[test]
+fn fpatan_preserves_extended_ratios_and_directed_tiny_angles() {
+    use remu64::f80::F80;
+    const J: u64 = 1 << 63;
+    let mut e = engine();
+    let code = assemble(|a| a.fpatan());
+    let mut angle = |x, y, rc: u16| {
+        e.cpu.fpu.control_word = 0x037f | (rc << 10);
+        e.cpu.fpu.push(y);
+        e.cpu.fpu.push(x);
+        run(&mut e, &code, 1);
+        assert_eq!(e.cpu.fpu.top, 7);
+        let result = e.cpu.fpu.read_st(0);
+        e.cpu.fpu.pop();
+        result
+    };
+    // atan(1/2), atan(2) rounded to 64 significand bits, not to double.
+    for exponent in [1, 0x3fff, 0x7ffd] {
+        let x = F80::new(false, exponent, J);
+        let two_x = F80::new(false, exponent + 1, J);
+        assert_eq!(
+            angle(two_x, x, 0),
+            F80::new(false, 0x3ffd, 0xed63_382b_0dda_7b45)
+        );
+        assert_eq!(
+            angle(x, -two_x, 0),
+            F80::new(true, 0x3fff, 0x8db7_0c97_5df2_2363)
+        );
+    }
+    // atan(t) is just below t: with the least positive subnormal, nearest
+    // and upward give t while downward and toward zero give positive zero.
+    let t = F80::new(false, 0, 1);
+    for (rc, positive, negative) in [
+        (0, t, -t),
+        (1, F80::ZERO, -t),
+        (2, t, -F80::ZERO),
+        (3, F80::ZERO, -F80::ZERO),
+    ] {
+        assert_eq!(angle(F80::ONE, t, rc), positive);
+        assert_eq!(angle(F80::ONE, -t, rc), negative);
+    }
+    assert_eq!(angle(-F80::ZERO, -F80::ZERO, 0), -F80::PI);
+    assert_eq!(angle(F80::INFINITY, -t, 0), -F80::ZERO);
+}
+
 // ----------------------------------------------------------------------- fsin
 
 #[test]
