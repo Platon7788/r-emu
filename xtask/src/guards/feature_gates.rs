@@ -312,10 +312,25 @@ fn parse_at(tokens: &[Token], at: &mut usize, text: &str) -> Result<Pred, String
     }
 }
 
-/// A host atom's value on the gate host: an x86-64 Windows machine, a debug
-/// build (CLAUDE.md: the oracle needs an x86-64 host with AVX). `test` is
-/// the one atom that differs between the builds of one configuration.
+/// Compilation target of one gate command; not the architecture of the machine running Cargo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum GateTarget {
+    #[default]
+    Win64,
+    Win32,
+}
+
+/// The rdex feature audit models the default Win64 build only.
 fn host_atom(key: &str, value: Option<&str>, test: bool) -> Result<bool, String> {
+    host_atom_for(key, value, test, GateTarget::Win64)
+}
+
+fn host_atom_for(
+    key: &str,
+    value: Option<&str>,
+    test: bool,
+    target: GateTarget,
+) -> Result<bool, String> {
     Ok(match (key, value) {
         ("test", None) => test,
         ("windows", None) | ("debug_assertions", None) => true,
@@ -335,13 +350,25 @@ fn host_atom(key: &str, value: Option<&str>, test: bool) -> Result<bool, String>
             .join("rdex/examples/funcpeval/x86_recall.rs")
             .is_file(),
         ("target_os", Some(v)) => v == "windows",
-        ("target_arch", Some(v)) => v == "x86_64",
+        ("target_arch", Some(v)) => {
+            v == if target == GateTarget::Win32 {
+                "x86"
+            } else {
+                "x86_64"
+            }
+        }
         // The gate host builds with the MSVC toolchain (review D LOW-1: an
         // example gates a link-time test on it).
         ("target_env", Some(v)) => v == "msvc",
-        // SSE2 is part of the gate's x86-64 compilation target, not a runtime CPU probe.
+        // Both pinned MSVC compilation targets report SSE2; this is not a runtime CPU probe.
         ("target_feature", Some("sse2")) => true,
-        ("target_pointer_width", Some(v)) => v == "64",
+        ("target_pointer_width", Some(v)) => {
+            v == if target == GateTarget::Win32 {
+                "32"
+            } else {
+                "64"
+            }
+        }
         _ => {
             let atom = match value {
                 Some(v) => format!("{key} = \"{v}\""),
@@ -366,12 +393,23 @@ fn check_atoms(pred: &Pred) -> Result<(), String> {
 /// Whether `pred` holds with `features` on and `test` as given. The atoms
 /// were checked when the predicate was parsed.
 pub(super) fn eval(pred: &Pred, features: &BTreeSet<String>, test: bool) -> bool {
+    eval_for(pred, features, test, GateTarget::Win64)
+}
+
+pub(super) fn eval_for(
+    pred: &Pred,
+    features: &BTreeSet<String>,
+    test: bool,
+    target: GateTarget,
+) -> bool {
     match pred {
         Pred::Feature(f) => features.contains(f),
-        Pred::Host(key, value) => host_atom(key, value.as_deref(), test).unwrap_or(false),
-        Pred::All(list) => list.iter().all(|p| eval(p, features, test)),
-        Pred::Any(list) => list.iter().any(|p| eval(p, features, test)),
-        Pred::Not(inner) => !eval(inner, features, test),
+        Pred::Host(key, value) => {
+            host_atom_for(key, value.as_deref(), test, target).unwrap_or(false)
+        }
+        Pred::All(list) => list.iter().all(|p| eval_for(p, features, test, target)),
+        Pred::Any(list) => list.iter().any(|p| eval_for(p, features, test, target)),
+        Pred::Not(inner) => !eval_for(inner, features, test, target),
     }
 }
 
@@ -389,6 +427,10 @@ fn feature_atoms(pred: &Pred, into: &mut BTreeSet<String>) {
 /// Whether some assignment of `pred`'s feature atoms, with `test` taking
 /// one of `tests`, makes it true.
 pub(super) fn satisfiable(pred: &Pred, tests: &[bool]) -> bool {
+    satisfiable_for(pred, tests, GateTarget::Win64)
+}
+
+pub(super) fn satisfiable_for(pred: &Pred, tests: &[bool], target: GateTarget) -> bool {
     let mut atoms = BTreeSet::new();
     feature_atoms(pred, &mut atoms);
     let atoms: Vec<String> = atoms.into_iter().collect();
@@ -400,7 +442,7 @@ pub(super) fn satisfiable(pred: &Pred, tests: &[bool]) -> bool {
             .filter(|bit| mask & (1 << bit) != 0)
             .map(|bit| atoms[bit].clone())
             .collect();
-        tests.iter().any(|&test| eval(pred, &on, test))
+        tests.iter().any(|&test| eval_for(pred, &on, test, target))
     })
 }
 
@@ -694,6 +736,7 @@ fn configs_of(
         // the command name its targets (its own sites are outside this guard).
         let mut example = false;
         let mut client = false;
+        let mut cross = false;
         let mut i = 0;
         while i < cargo.len() {
             let arg = cargo[i].as_str();
@@ -705,6 +748,12 @@ fn configs_of(
                     .ok_or_else(|| format!("`{label}`: `{arg}` has no value"))
             };
             match arg {
+                "--target" => {
+                    if cross || value()? != "i686-pc-windows-msvc" {
+                        return Err(format!("`{label}`: unsupported or repeated `--target`"));
+                    }
+                    cross = true;
+                }
                 "--manifest-path" => {
                     client_dir(&value()?)?;
                     client = true;
@@ -732,6 +781,13 @@ fn configs_of(
                 }
             }
             i += 1;
+        }
+        // This guard models rdex on Win64 only. The separate Win32
+        // core-only invocation cannot credit any rdex site.
+        if cross && (!runs || client || workspace || packages.as_slice() != ["remu64"]) {
+            return Err(format!(
+                "`{label}`: `--target` is modelled only for the separate remu64 test invocation"
+            ));
         }
         let builds_rdex = workspace || packages.is_empty() || packages.iter().any(|p| p == "rdex");
         if client || !builds_rdex {

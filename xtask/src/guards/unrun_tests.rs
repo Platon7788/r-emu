@@ -66,8 +66,8 @@
 #![cfg(test)]
 
 use super::feature_gates::{
-    Pred, Scan, UNRUN_CFG_ALLOWED, cfg_gates_at, eval, normalise, parent, satisfiable, scan,
-    strings_in, toml_entries,
+    GateTarget, Pred, Scan, UNRUN_CFG_ALLOWED, cfg_gates_at, eval_for, normalise, parent,
+    satisfiable_for, scan, strings_in, toml_entries,
 };
 use crate::gate::steps::{CLIENT_MANIFESTS, GATE, Step, client_dir};
 use crate::test_support::masked;
@@ -312,6 +312,7 @@ impl Package {
 /// What one `cargo test` command of the gate selects.
 #[derive(Debug, Clone, Default)]
 struct Command {
+    target: GateTarget,
     client: Option<&'static str>,
     label: String,
     workspace: bool,
@@ -385,6 +386,13 @@ fn test_commands(gate: &[Step]) -> Result<Vec<Command>, String> {
                     }
                     "--example" => {
                         command.examples.insert(value()?);
+                    }
+                    "--target" => {
+                        if command.target != GateTarget::Win64 || value()? != "i686-pc-windows-msvc"
+                        {
+                            return Err(format!("`{label}`: unsupported or repeated `--target`"));
+                        }
+                        command.target = GateTarget::Win32;
                     }
                     "--no-fail-fast" | "--locked" | "--offline" | "--frozen" => {}
                     other => {
@@ -470,6 +478,7 @@ impl Command {
                 (
                     t.root.clone(),
                     Way {
+                        target: self.target,
                         features: on.clone(),
                         chain: Vec::new(),
                         filters: self.filters.clone(),
@@ -488,6 +497,7 @@ impl Command {
 /// (review D LOW-1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Way {
+    target: GateTarget,
     features: BTreeSet<String>,
     chain: Vec<Pred>,
     filters: Vec<String>,
@@ -779,7 +789,7 @@ fn judge(
                         .chain
                         .iter()
                         .chain(&gates)
-                        .all(|gate| eval(gate, &way.features, true))
+                        .all(|gate| eval_for(gate, &way.features, true, way.target))
             });
             // A portability arm (false under every feature assignment, so
             // false on the gate host through host atoms alone) never runs
@@ -790,7 +800,7 @@ fn judge(
             // (`rdex_x86_validation`, `miri`) is compiled out, not portable.
             let portability = ways.iter().all(|way| {
                 let all = Pred::All(way.chain.iter().chain(&gates).cloned().collect());
-                !satisfiable(&all, &[true]) && only_target_atoms(&all)
+                !satisfiable_for(&all, &[true], way.target) && only_target_atoms(&all)
             });
             let argued = cfg_allowed
                 .iter()
@@ -1258,4 +1268,42 @@ fn only_target_atoms_make_a_portability_arm() {
         judgement.compiled_out,
         vec!["p/src/lib.rs:5: fn private_switch"]
     );
+}
+
+#[test]
+fn cross_target_only_credits_the_named_win32_harness() {
+    let files = tree(&[
+        (
+            "p/tests/named.rs",
+            "#[cfg(all(target_arch = \"x86\", target_pointer_width = \"32\"))]\n#[test]\nfn native() {}\n",
+        ),
+        (
+            "p/tests/other.rs",
+            "#[cfg(target_arch = \"x86\")]\n#[test]\nfn other() {}\n",
+        ),
+    ]);
+    let cross = Step {
+        name: "cross",
+        proves: "",
+        args: &[
+            "test",
+            "-p",
+            "p",
+            "--target",
+            "i686-pc-windows-msvc",
+            "--test",
+            "named",
+        ],
+        env: &[],
+        then: &[],
+    };
+    let members = vec![("p".to_owned(), "[package]\nname = \"p\"\n".to_owned())];
+    let gates = [TEST_STEP, cross];
+    let check = |steps: &[Step]| {
+        judge(&files, &members, steps, &[], &[])
+            .unwrap()
+            .portability
+    };
+    assert_eq!(check(&gates[..1]).len(), 2);
+    assert_eq!(check(&gates), ["p/tests/other.rs:2: fn other"]);
 }
