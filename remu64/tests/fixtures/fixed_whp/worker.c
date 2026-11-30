@@ -102,7 +102,8 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_X87_CLASS (FIRST_X87_CMP + 17)
 #define FIRST_CMP_STATE (FIRST_X87_CLASS + 7)
 #define FIRST_CMP_EMPTY (FIRST_CMP_STATE + 4)
-#define FORM_COUNT (FIRST_CMP_EMPTY + 8)
+#define FIRST_FCMOV (FIRST_CMP_EMPTY + 8)
+#define FORM_COUNT (FIRST_FCMOV + 8)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -339,9 +340,25 @@ static void build_images(void) {
             n = double_shift[k].len;
             require(n > 0 && n <= sizeof(double_shift[k].bytes), "invalid double shift fixture length");
             memcpy(image, double_shift[k].bytes, n);
-        } else {
+        } else if (i < FIRST_FCMOV) {
             n = x87_numeric_image(image, i);
             require(n > 0 && n <= 48, "x87 fixture too long");
+        } else {
+            // Fixed FCMOVcc followed by the same condition's Jcc marker.
+            static const uint8_t cc[] = {2,3,4,5,6,7,10,11};
+            unsigned k = i - (unsigned)FIRST_FCMOV;
+            n = 0;
+            image[n++] = 0x39; image[n++] = 0xd8; // CMP EAX, EBX
+            n += x87_slot(image+n, 0xdd, 0, 0x20); // FLD B, FLD A
+            n += x87_slot(image+n, 0xdd, 0, 0x00);
+            image[n++] = (uint8_t)(0xda + k % 2);
+            image[n++] = (uint8_t)(0xc1 + 8 * (k / 2)); // ST(0), ST(1)
+            n += x87_slot(image+n, 0xdd, 3, 0x40); // FSTP A', FSTP B'
+            n += x87_slot(image+n, 0xdd, 3, 0x50);
+            image[n++] = (uint8_t)(0x70 + cc[k]); image[n++] = 7;
+            memcpy(image+n, arms, sizeof(arms));
+            n += sizeof(arms);
+            require(n <= 48, "FCMOV fixture too long");
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;

@@ -2341,6 +2341,14 @@ remain supported. Ordinary C1 behavior in the
 was measured on AMD, not on Intel. The
 [qualification record](../openspec/changes/harden-emulator-for-vectre/checkpoints/aaac7e84-x87-compare-state.md) does not extend to other x87 instructions.
 
+**x87 conditional moves (`FCMOVcc`).** A false predicate does not suppress
+an empty-operand stack fault. With invalid-operation masked, an empty
+ST(0) or ST(i) writes the x87 indefinite value to ST(0), sets IE/SF and
+clears C1; TOP and integer flags do not change. With invalid-operation
+unmasked the engine reports `UnsupportedInstruction` instead of simulating
+pending #MF delivery. When both operands are occupied the predicate selects
+the full 80-bit value. See the [native observation and reproduction](../openspec/changes/harden-emulator-for-vectre/checkpoints/2f423dc6-fcmov-tags.md).
+
 The historical ISA coverage census records CODE64
 2283 encodings covered / 0 uncovered / 135 argued exemptions; CODE32 584
 covered / 1551 twin-covered / 132 exempt / **0 residue**. AVX/AVX2/FMA/BMI/

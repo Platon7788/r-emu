@@ -1056,3 +1056,125 @@ fn unmasked_fcomi_refuses_only_native_pending_invalid() {
         );
     }
 }
+
+/// FCMOV checks *both* logical tags even when its predicate is false.
+/// Compare completed states to a native PE32 receipt. When IM=0 and the
+/// hardware reports ES, the supported client behavior is an explicit refusal.
+#[test]
+fn fcmov_both_predicate_paths_match_native_or_refuse_pending_underflow() {
+    const ROWS: &str = include_str!("fixtures/x87_fcmov32/amd-pe32.txt");
+    let ops = [
+        [0xda, 0xc3],
+        [0xdb, 0xc3],
+        [0xda, 0xcb],
+        [0xdb, 0xcb],
+        [0xda, 0xd3],
+        [0xdb, 0xd3],
+        [0xda, 0xdb],
+        [0xdb, 0xdb],
+    ];
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        let mut e = engine_at(mode);
+        e.reg_write(Register::RSI, DATA);
+        e.memory
+            .write(DATA, &[1, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f])
+            .unwrap(); // 1 + 2^-63
+        e.memory
+            .write(DATA + 32, &[2, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f])
+            .unwrap(); // 1 + 2^-62
+        let mut rows = ROWS.lines();
+        let mut counts = [0usize; 3];
+        let mut wrong = [0usize; 3];
+        let mut first = None;
+        for (form, op) in ops.iter().enumerate() {
+            e.memory.write(CODE + 128, op).unwrap();
+            for bits in 0..8 {
+                let flags = (bits & 1) | ((bits & 2) << 1) | ((bits & 4) << 4);
+                for top in 0..8 {
+                    for mask in 0..4 {
+                        let mut setup = vec![0xdb, 0xe3]; // FNINIT
+                        for _ in 0..8 {
+                            setup.extend([0xdb, 0x2e]);
+                        } // FLD m80
+                        for _ in 0..top {
+                            setup.extend([0xd9, 0xf7]);
+                        } // FINCSTP
+                        setup.extend([0xdd, 0xd8, 0xdb, 0x6e, 32]); // FSTP ST(0); FLD distinct m80
+                        setup.extend([0xd9, 0xe0]); // FCHS
+                        if mask & 1 != 0 {
+                            setup.extend([0xdd, 0xc0]);
+                        }
+                        if mask & 2 != 0 {
+                            setup.extend([0xdd, 0xc3]);
+                        }
+                        setup.extend([0xd9, 0xe5, 0xd9, 0x6e, 16]); // FXAM; FLDCW
+                        e.memory.write(CODE, &setup).unwrap();
+                        for im in 0..2 {
+                            let row = rows.next().expect("missing native FCMOV row");
+                            let fields: Vec<_> = row.split_ascii_whitespace().collect();
+                            assert_eq!(fields.len(), 10);
+                            assert_eq!(
+                                [0, 1, 2, 3, 4].map(|i: usize| fields[i].parse::<usize>().unwrap()),
+                                [form, bits, top, mask, im]
+                            );
+                            let hex = |i: usize| u16::from_str_radix(fields[i], 16).unwrap();
+                            let cw = 0x037eu16 | im as u16;
+                            e.memory.write(DATA + 16, &cw.to_le_bytes()).unwrap();
+                            e.emu_start(CODE, CODE + setup.len() as u64, 0, 0).unwrap();
+                            let incoming = 0x202 | flags as u64;
+                            e.reg_write(Register::RFLAGS, incoming);
+                            let state = |e: &Engine<remu64::OwnedMemory>| {
+                                let f = &e.cpu.fpu;
+                                (
+                                    f.control_word,
+                                    f.status_word_with_top(),
+                                    f.tag_word,
+                                    f.read_st(0).to_bytes(),
+                                    f.read_st(3).to_bytes(),
+                                )
+                            };
+                            let before = state(&e);
+                            assert_eq!((before.0, before.1), (cw, hex(5)), "setup: {row}");
+                            let r = e.emu_start(CODE + 128, CODE + 130, 0, 1);
+                            let after = state(&e);
+                            let pending = hex(6) & 0x80 != 0;
+                            let bucket = if pending {
+                                2
+                            } else if hex(6) & 0x40 != 0 {
+                                1
+                            } else {
+                                0
+                            };
+                            counts[bucket] += 1;
+                            let correct = if pending {
+                                matches!(r,Err(remu64::EmulatorError::UnsupportedInstruction(ref why)) if why.contains("unmasked x87 stack underflow"))
+                                    && after == before
+                            } else {
+                                let raw = fields[9];
+                                assert_eq!(raw.len(), 20);
+                                let dest = std::array::from_fn(|i| {
+                                    u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).unwrap()
+                                });
+                                r.is_ok() && after == (cw, hex(6), hex(8), dest, before.4)
+                            };
+                            if !correct
+                                || e.reg_read(Register::RFLAGS) != incoming
+                                || u64::from(hex(7)) != incoming & 0x8d5
+                            {
+                                first.get_or_insert(row);
+                                wrong[bucket] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(rows.next().is_none());
+        assert_eq!(counts, [1024, 1536, 1536]);
+        assert_eq!(
+            wrong,
+            [0, 0, 0],
+            "{mode:?}: mismatches [valid, masked underflow, unmasked refusal]; first {first:?}"
+        );
+    }
+}

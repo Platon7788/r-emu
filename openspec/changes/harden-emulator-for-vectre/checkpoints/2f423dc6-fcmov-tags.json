@@ -1,0 +1,853 @@
+{
+  "parent": "2f423dc64ef6e23059d578149e240d3b57b110eb",
+  "suite": {
+    "BASELINE": {
+      "passed": 0,
+      "setup_faults": 1,
+      "outcomes": {
+        "x87_mode32::conditional_moves": "FAILED"
+      }
+    },
+    "ROLLBACK": {
+      "passed": 0,
+      "setup_faults": 1,
+      "outcomes": {
+        "x87_mode32::conditional_moves": "FAILED"
+      }
+    },
+    "SHIP62": {
+      "passed": 30,
+      "setup_faults": 32,
+      "outcomes": {
+        "bcd::bcd_adjusts": "ok",
+        "bmi_forms::bmi_at_bitness_32": "FAILED",
+        "cases::mode32_movbe_loads_and_stores": "ok",
+        "counters32::the_jcxz_family_tests_ecx": "ok",
+        "counters32::the_loop_family_counts_in_ecx": "ok",
+        "decode::absolute_disp32_is_not_rip_relative": "FAILED",
+        "decode::arpl_is_not_movsxd": "ok",
+        "decode::inc_and_dec_are_not_rex_prefixes": "ok",
+        "decode::salc_exists_only_outside_long_mode": "ok",
+        "final_forms::the_final_forms_at_bitness_32": "FAILED",
+        "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode": "ok",
+        "mode32_blind::lea_under_67_computes_a_sixteen_bit_address": "FAILED",
+        "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "FAILED",
+        "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "FAILED",
+        "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "FAILED",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "FAILED",
+        "mode32_blind::vzeroupper_and_vzeroall_in_the_mode": "ok",
+        "mode32_forms::the_absolute_accumulator_moves": "FAILED",
+        "mode32_forms::the_conditional_branches": "ok",
+        "mode32_forms::the_group1_imm8_aliases": "ok",
+        "mode32_forms::the_near_transfers": "ok",
+        "mode32_forms::the_prefixed_arpl": "ok",
+        "mode32_forms::the_segment_pushes": "FAILED",
+        "mode32_forms::the_sixteen_bit_inc_and_dec": "ok",
+        "mode32_forms::the_stack_memory_forms": "FAILED",
+        "mode32_residue::ldmxcsr_loads_in_the_mode": "FAILED",
+        "mode32_residue::the_extended_save_area_in_the_mode": "FAILED",
+        "mode32_residue::the_faulting_rows_fault_in_the_mode": "FAILED",
+        "mode32_residue::the_legacy_save_area_in_the_mode": "ok",
+        "mode32_residue::the_mask_destination_compares_in_the_mode": "FAILED",
+        "mode32_trunc::into_with_overflow_flag_set_faults": "FAILED",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "FAILED",
+        "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes": "ok",
+        "shift_cond32::cmovcc_at_bitness_32": "ok",
+        "shift_cond32::double_shifts_at_bitness_32": "ok",
+        "shift_cond32::rotates_at_bitness_32": "ok",
+        "shift_cond32::setcc_at_bitness_32": "ok",
+        "shift_cond32::shifts_at_bitness_32": "ok",
+        "stack32::frame_setup_and_teardown_move_esp_by_four": "ok",
+        "stack32::pusha_and_popa": "FAILED",
+        "stack32::the_stack_slot_is_four_bytes": "FAILED",
+        "strings::string_rep_mode32": "FAILED",
+        "strings::string_repe_mode32": "FAILED",
+        "strings::string_repne_mode32": "FAILED",
+        "strings::string_single_mode32": "FAILED",
+        "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves": "ok",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "FAILED",
+        "x87_mode32::arithmetic_against_a_register": "ok",
+        "x87_mode32::arithmetic_against_memory": "ok",
+        "x87_mode32::compares": "ok",
+        "x87_mode32::conditional_moves": "ok",
+        "x87_mode32::constants_and_unary_operations": "FAILED",
+        "x87_mode32::integer_arithmetic": "ok",
+        "x87_mode32::integer_compares_and_classification": "ok",
+        "x87_mode32::integer_conversions": "FAILED",
+        "x87_mode32::load_the_environment_back": "ok",
+        "x87_mode32::loads_and_stores": "FAILED",
+        "x87_mode32::packed_decimal_round_trip": "FAILED",
+        "x87_mode32::partial_remainders_and_transcendentals": "FAILED",
+        "x87_mode32::save_and_restore_the_whole_state": "FAILED",
+        "x87_mode32::stack_control_and_the_obsolete_forms": "FAILED",
+        "x87_mode32::the_control_and_status_words": "FAILED"
+      }
+    },
+    "SHIP62B": {
+      "passed": 35,
+      "setup_faults": 27,
+      "outcomes": {
+        "bcd::bcd_adjusts": "ok",
+        "bmi_forms::bmi_at_bitness_32": "FAILED",
+        "cases::mode32_movbe_loads_and_stores": "ok",
+        "counters32::the_jcxz_family_tests_ecx": "ok",
+        "counters32::the_loop_family_counts_in_ecx": "ok",
+        "decode::absolute_disp32_is_not_rip_relative": "FAILED",
+        "decode::arpl_is_not_movsxd": "FAILED",
+        "decode::inc_and_dec_are_not_rex_prefixes": "ok",
+        "decode::salc_exists_only_outside_long_mode": "ok",
+        "final_forms::the_final_forms_at_bitness_32": "FAILED",
+        "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode": "ok",
+        "mode32_blind::lea_under_67_computes_a_sixteen_bit_address": "FAILED",
+        "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "FAILED",
+        "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "ok",
+        "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "ok",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "FAILED",
+        "mode32_blind::vzeroupper_and_vzeroall_in_the_mode": "ok",
+        "mode32_forms::the_absolute_accumulator_moves": "FAILED",
+        "mode32_forms::the_conditional_branches": "ok",
+        "mode32_forms::the_group1_imm8_aliases": "ok",
+        "mode32_forms::the_near_transfers": "FAILED",
+        "mode32_forms::the_prefixed_arpl": "ok",
+        "mode32_forms::the_segment_pushes": "FAILED",
+        "mode32_forms::the_sixteen_bit_inc_and_dec": "ok",
+        "mode32_forms::the_stack_memory_forms": "FAILED",
+        "mode32_residue::ldmxcsr_loads_in_the_mode": "FAILED",
+        "mode32_residue::the_extended_save_area_in_the_mode": "ok",
+        "mode32_residue::the_faulting_rows_fault_in_the_mode": "FAILED",
+        "mode32_residue::the_legacy_save_area_in_the_mode": "ok",
+        "mode32_residue::the_mask_destination_compares_in_the_mode": "ok",
+        "mode32_trunc::into_with_overflow_flag_set_faults": "ok",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "FAILED",
+        "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes": "ok",
+        "shift_cond32::cmovcc_at_bitness_32": "ok",
+        "shift_cond32::double_shifts_at_bitness_32": "ok",
+        "shift_cond32::rotates_at_bitness_32": "ok",
+        "shift_cond32::setcc_at_bitness_32": "ok",
+        "shift_cond32::shifts_at_bitness_32": "ok",
+        "stack32::frame_setup_and_teardown_move_esp_by_four": "ok",
+        "stack32::pusha_and_popa": "FAILED",
+        "stack32::the_stack_slot_is_four_bytes": "FAILED",
+        "strings::string_rep_mode32": "FAILED",
+        "strings::string_repe_mode32": "FAILED",
+        "strings::string_repne_mode32": "ok",
+        "strings::string_single_mode32": "FAILED",
+        "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves": "ok",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "FAILED",
+        "x87_mode32::arithmetic_against_a_register": "ok",
+        "x87_mode32::arithmetic_against_memory": "ok",
+        "x87_mode32::compares": "ok",
+        "x87_mode32::conditional_moves": "ok",
+        "x87_mode32::constants_and_unary_operations": "FAILED",
+        "x87_mode32::integer_arithmetic": "ok",
+        "x87_mode32::integer_compares_and_classification": "ok",
+        "x87_mode32::integer_conversions": "FAILED",
+        "x87_mode32::load_the_environment_back": "FAILED",
+        "x87_mode32::loads_and_stores": "FAILED",
+        "x87_mode32::packed_decimal_round_trip": "FAILED",
+        "x87_mode32::partial_remainders_and_transcendentals": "FAILED",
+        "x87_mode32::save_and_restore_the_whole_state": "ok",
+        "x87_mode32::stack_control_and_the_obsolete_forms": "FAILED",
+        "x87_mode32::the_control_and_status_words": "ok"
+      }
+    },
+    "QUAL62": {
+      "passed": 31,
+      "setup_faults": 31,
+      "outcomes": {
+        "bcd::bcd_adjusts": "ok",
+        "bmi_forms::bmi_at_bitness_32": "FAILED",
+        "cases::mode32_movbe_loads_and_stores": "ok",
+        "counters32::the_jcxz_family_tests_ecx": "ok",
+        "counters32::the_loop_family_counts_in_ecx": "ok",
+        "decode::absolute_disp32_is_not_rip_relative": "FAILED",
+        "decode::arpl_is_not_movsxd": "FAILED",
+        "decode::inc_and_dec_are_not_rex_prefixes": "ok",
+        "decode::salc_exists_only_outside_long_mode": "ok",
+        "final_forms::the_final_forms_at_bitness_32": "FAILED",
+        "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode": "ok",
+        "mode32_blind::lea_under_67_computes_a_sixteen_bit_address": "FAILED",
+        "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "FAILED",
+        "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "ok",
+        "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "FAILED",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "FAILED",
+        "mode32_blind::vzeroupper_and_vzeroall_in_the_mode": "FAILED",
+        "mode32_forms::the_absolute_accumulator_moves": "ok",
+        "mode32_forms::the_conditional_branches": "ok",
+        "mode32_forms::the_group1_imm8_aliases": "ok",
+        "mode32_forms::the_near_transfers": "FAILED",
+        "mode32_forms::the_prefixed_arpl": "FAILED",
+        "mode32_forms::the_segment_pushes": "FAILED",
+        "mode32_forms::the_sixteen_bit_inc_and_dec": "ok",
+        "mode32_forms::the_stack_memory_forms": "FAILED",
+        "mode32_residue::ldmxcsr_loads_in_the_mode": "ok",
+        "mode32_residue::the_extended_save_area_in_the_mode": "FAILED",
+        "mode32_residue::the_faulting_rows_fault_in_the_mode": "ok",
+        "mode32_residue::the_legacy_save_area_in_the_mode": "ok",
+        "mode32_residue::the_mask_destination_compares_in_the_mode": "FAILED",
+        "mode32_trunc::into_with_overflow_flag_set_faults": "ok",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "FAILED",
+        "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes": "ok",
+        "shift_cond32::cmovcc_at_bitness_32": "ok",
+        "shift_cond32::double_shifts_at_bitness_32": "ok",
+        "shift_cond32::rotates_at_bitness_32": "ok",
+        "shift_cond32::setcc_at_bitness_32": "ok",
+        "shift_cond32::shifts_at_bitness_32": "ok",
+        "stack32::frame_setup_and_teardown_move_esp_by_four": "FAILED",
+        "stack32::pusha_and_popa": "FAILED",
+        "stack32::the_stack_slot_is_four_bytes": "FAILED",
+        "strings::string_rep_mode32": "FAILED",
+        "strings::string_repe_mode32": "FAILED",
+        "strings::string_repne_mode32": "FAILED",
+        "strings::string_single_mode32": "FAILED",
+        "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves": "ok",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "FAILED",
+        "x87_mode32::arithmetic_against_a_register": "ok",
+        "x87_mode32::arithmetic_against_memory": "ok",
+        "x87_mode32::compares": "ok",
+        "x87_mode32::conditional_moves": "ok",
+        "x87_mode32::constants_and_unary_operations": "FAILED",
+        "x87_mode32::integer_arithmetic": "ok",
+        "x87_mode32::integer_compares_and_classification": "ok",
+        "x87_mode32::integer_conversions": "FAILED",
+        "x87_mode32::load_the_environment_back": "FAILED",
+        "x87_mode32::loads_and_stores": "FAILED",
+        "x87_mode32::packed_decimal_round_trip": "ok",
+        "x87_mode32::partial_remainders_and_transcendentals": "FAILED",
+        "x87_mode32::save_and_restore_the_whole_state": "ok",
+        "x87_mode32::stack_control_and_the_obsolete_forms": "FAILED",
+        "x87_mode32::the_control_and_status_words": "FAILED"
+      }
+    },
+    "QUAL62B": {
+      "passed": 40,
+      "setup_faults": 22,
+      "outcomes": {
+        "bcd::bcd_adjusts": "ok",
+        "bmi_forms::bmi_at_bitness_32": "FAILED",
+        "cases::mode32_movbe_loads_and_stores": "ok",
+        "counters32::the_jcxz_family_tests_ecx": "ok",
+        "counters32::the_loop_family_counts_in_ecx": "ok",
+        "decode::absolute_disp32_is_not_rip_relative": "FAILED",
+        "decode::arpl_is_not_movsxd": "FAILED",
+        "decode::inc_and_dec_are_not_rex_prefixes": "ok",
+        "decode::salc_exists_only_outside_long_mode": "ok",
+        "final_forms::the_final_forms_at_bitness_32": "FAILED",
+        "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode": "ok",
+        "mode32_blind::lea_under_67_computes_a_sixteen_bit_address": "ok",
+        "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "ok",
+        "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "ok",
+        "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "ok",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "FAILED",
+        "mode32_blind::vzeroupper_and_vzeroall_in_the_mode": "ok",
+        "mode32_forms::the_absolute_accumulator_moves": "ok",
+        "mode32_forms::the_conditional_branches": "ok",
+        "mode32_forms::the_group1_imm8_aliases": "ok",
+        "mode32_forms::the_near_transfers": "FAILED",
+        "mode32_forms::the_prefixed_arpl": "FAILED",
+        "mode32_forms::the_segment_pushes": "FAILED",
+        "mode32_forms::the_sixteen_bit_inc_and_dec": "ok",
+        "mode32_forms::the_stack_memory_forms": "ok",
+        "mode32_residue::ldmxcsr_loads_in_the_mode": "ok",
+        "mode32_residue::the_extended_save_area_in_the_mode": "FAILED",
+        "mode32_residue::the_faulting_rows_fault_in_the_mode": "FAILED",
+        "mode32_residue::the_legacy_save_area_in_the_mode": "ok",
+        "mode32_residue::the_mask_destination_compares_in_the_mode": "ok",
+        "mode32_trunc::into_with_overflow_flag_set_faults": "ok",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "FAILED",
+        "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes": "ok",
+        "shift_cond32::cmovcc_at_bitness_32": "ok",
+        "shift_cond32::double_shifts_at_bitness_32": "ok",
+        "shift_cond32::rotates_at_bitness_32": "ok",
+        "shift_cond32::setcc_at_bitness_32": "ok",
+        "shift_cond32::shifts_at_bitness_32": "ok",
+        "stack32::frame_setup_and_teardown_move_esp_by_four": "ok",
+        "stack32::pusha_and_popa": "FAILED",
+        "stack32::the_stack_slot_is_four_bytes": "FAILED",
+        "strings::string_rep_mode32": "ok",
+        "strings::string_repe_mode32": "FAILED",
+        "strings::string_repne_mode32": "ok",
+        "strings::string_single_mode32": "FAILED",
+        "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves": "ok",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "FAILED",
+        "x87_mode32::arithmetic_against_a_register": "ok",
+        "x87_mode32::arithmetic_against_memory": "ok",
+        "x87_mode32::compares": "ok",
+        "x87_mode32::conditional_moves": "ok",
+        "x87_mode32::constants_and_unary_operations": "FAILED",
+        "x87_mode32::integer_arithmetic": "ok",
+        "x87_mode32::integer_compares_and_classification": "ok",
+        "x87_mode32::integer_conversions": "FAILED",
+        "x87_mode32::load_the_environment_back": "FAILED",
+        "x87_mode32::loads_and_stores": "FAILED",
+        "x87_mode32::packed_decimal_round_trip": "ok",
+        "x87_mode32::partial_remainders_and_transcendentals": "FAILED",
+        "x87_mode32::save_and_restore_the_whole_state": "ok",
+        "x87_mode32::stack_control_and_the_obsolete_forms": "FAILED",
+        "x87_mode32::the_control_and_status_words": "ok"
+      }
+    }
+  },
+  "fixed_backend_inventory": {
+    "fixed": {
+      "bcd::bcd_adjusts": {
+        "group": "Bcd",
+        "forms": 8,
+        "completed_comparisons": 2560
+      },
+      "cases::mode32_movbe_loads_and_stores": {
+        "group": "Movbe",
+        "forms": 4,
+        "completed_comparisons": 1280
+      },
+      "counters32::the_jcxz_family_tests_ecx": {
+        "group": "Jcxz",
+        "forms": 2,
+        "completed_comparisons": 640
+      },
+      "counters32::the_loop_family_counts_in_ecx": {
+        "group": "Loop",
+        "forms": 6,
+        "completed_comparisons": 1920
+      },
+      "decode::inc_and_dec_are_not_rex_prefixes": {
+        "group": "IncDec32",
+        "forms": 16,
+        "completed_comparisons": 5120
+      },
+      "decode::salc_exists_only_outside_long_mode": {
+        "group": "Salc",
+        "forms": 1,
+        "completed_comparisons": 320
+      },
+      "mode32_forms::the_conditional_branches": {
+        "group": "Jcc",
+        "forms": 32,
+        "completed_comparisons": 10240
+      },
+      "mode32_forms::the_group1_imm8_aliases": {
+        "group": "Group1",
+        "forms": 8,
+        "completed_comparisons": 2568
+      },
+      "mode32_forms::the_sixteen_bit_inc_and_dec": {
+        "group": "IncDec16",
+        "forms": 16,
+        "completed_comparisons": 5120
+      },
+      "shift_cond32::cmovcc_at_bitness_32": {
+        "group": "Cmovcc",
+        "forms": 32,
+        "completed_comparisons": 10240
+      },
+      "shift_cond32::double_shifts_at_bitness_32": {
+        "group": "DoubleShifts",
+        "forms": 10,
+        "completed_comparisons": 5248
+      },
+      "shift_cond32::rotates_at_bitness_32": {
+        "group": "Rotates",
+        "forms": 36,
+        "completed_comparisons": 17664
+      },
+      "shift_cond32::setcc_at_bitness_32": {
+        "group": "Setcc",
+        "forms": 16,
+        "completed_comparisons": 5120
+      },
+      "shift_cond32::shifts_at_bitness_32": {
+        "group": "Shifts",
+        "forms": 36,
+        "completed_comparisons": 17664
+      },
+      "x87_mode32::arithmetic_against_a_register": {
+        "group": "X87",
+        "forms": 19,
+        "completed_comparisons": 6080
+      },
+      "x87_mode32::arithmetic_against_memory": {
+        "group": "X87Memory",
+        "forms": 12,
+        "completed_comparisons": 3840
+      },
+      "x87_mode32::compares": {
+        "group": "X87Compare",
+        "forms": 17,
+        "completed_comparisons": 5440
+      },
+      "x87_mode32::conditional_moves": {
+        "group": "X87ConditionalMove",
+        "forms": 8,
+        "completed_comparisons": 2560
+      },
+      "x87_mode32::integer_arithmetic": {
+        "group": "X87Integer",
+        "forms": 12,
+        "completed_comparisons": 3840
+      },
+      "x87_mode32::integer_compares_and_classification": {
+        "group": "X87Classify",
+        "forms": 7,
+        "completed_comparisons": 2240
+      }
+    },
+    "outside_fixed": [
+      "bmi_forms::bmi_at_bitness_32",
+      "decode::absolute_disp32_is_not_rip_relative",
+      "decode::arpl_is_not_movsxd",
+      "final_forms::the_final_forms_at_bitness_32",
+      "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode",
+      "mode32_blind::lea_under_67_computes_a_sixteen_bit_address",
+      "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone",
+      "mode32_blind::the_high_register_bits_are_masked_at_bitness_32",
+      "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k",
+      "mode32_blind::the_string_operations_under_67_address_sixteen_bits",
+      "mode32_blind::vzeroupper_and_vzeroall_in_the_mode",
+      "mode32_forms::the_absolute_accumulator_moves",
+      "mode32_forms::the_near_transfers",
+      "mode32_forms::the_prefixed_arpl",
+      "mode32_forms::the_segment_pushes",
+      "mode32_forms::the_stack_memory_forms",
+      "mode32_residue::ldmxcsr_loads_in_the_mode",
+      "mode32_residue::the_extended_save_area_in_the_mode",
+      "mode32_residue::the_faulting_rows_fault_in_the_mode",
+      "mode32_residue::the_legacy_save_area_in_the_mode",
+      "mode32_residue::the_mask_destination_compares_in_the_mode",
+      "mode32_trunc::into_with_overflow_flag_set_faults",
+      "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path",
+      "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes",
+      "stack32::frame_setup_and_teardown_move_esp_by_four",
+      "stack32::pusha_and_popa",
+      "stack32::the_stack_slot_is_four_bytes",
+      "strings::string_rep_mode32",
+      "strings::string_repe_mode32",
+      "strings::string_repne_mode32",
+      "strings::string_single_mode32",
+      "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves",
+      "vex_vector_forms::the_vector_vex_forms_at_bitness_32",
+      "x87_mode32::constants_and_unary_operations",
+      "x87_mode32::integer_conversions",
+      "x87_mode32::load_the_environment_back",
+      "x87_mode32::loads_and_stores",
+      "x87_mode32::packed_decimal_round_trip",
+      "x87_mode32::partial_remainders_and_transcendentals",
+      "x87_mode32::save_and_restore_the_whole_state",
+      "x87_mode32::stack_control_and_the_obsolete_forms",
+      "x87_mode32::the_control_and_status_words"
+    ]
+  },
+  "seeds": [
+    "default",
+    "12345"
+  ],
+  "forms": 8,
+  "hardware_comparisons_per_seed": 2560,
+  "host": "AMD Ryzen 9 9950X3D, x86 PE on Windows",
+  "native_rows": 4096,
+  "fixture_sha256_lf": "650c195f72920ef62d79a61aa797e86a8935bc7727923e01e2472c99b9a46b67",
+  "valid": 1024,
+  "masked_underflows": 1536,
+  "pending_invalid": 1536,
+  "strict_environment": {
+    "REMU64_REQUIRE_AVX": "1",
+    "REMU64_REQUIRE_AVX2": "1",
+    "REMU64_REQUIRE_FMA": "1",
+    "RDEX_REQUIRE_WIN64_ORACLE": "1",
+    "RDEX_REQUIRE_WINAPI_ORACLE": "1",
+    "RDEX_REQUIRE_PE_SYMBOLIZER_ORACLE": "1",
+    "RDEX_REQUIRE_PE_LOAD_ORACLE": "1",
+    "RDEX_REQUIRE_MINIDUMP_ORACLE": "1",
+    "RDEX_REQUIRE_PE_PROCESS_ORACLE": "1",
+    "RDEX_REQUIRE_WOW64_ORACLE": "1",
+    "RDEX_REQUIRE_WIN32_ABI_ORACLE": "1",
+    "RDEX_REQUIRE_WIN32_JOIN_ORACLE": "1",
+    "RDEX_REQUIRE_API_CENSUS": "1",
+    "RDEX_REQUIRE_STRUCTURE_CENSUS": "1",
+    "RDEX_REQUIRE_PE_EXCEPTION_ORACLE": "1",
+    "RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE": "1",
+    "RDEX_REQUIRE_MINIDUMP_EXCEPTION_ORACLE": "1",
+    "RDEX_REQUIRE_PE_CERTIFICATES_ORACLE": "1",
+    "RDEX_REQUIRE_UNWIND_ORACLE": "1",
+    "RDEX_REQUIRE_PE_RESOURCES_ORACLE": "1",
+    "RDEX_REQUIRE_VIRTUAL_UNWIND_ORACLE": "1",
+    "RDEX_REQUIRE_SEH_ORACLE": "1",
+    "RDEX_REQUIRE_SEH32_ORACLE": "1",
+    "RDEX_REQUIRE_LOADER_PARITY_ORACLE": "1",
+    "RDEX_REQUIRE_CXX_FIXTURES": "1",
+    "RDEX_REQUIRE_DEMANGLE_ORACLE": "1",
+    "RDEX_REQUIRE_PE_SEEDS_ORACLE": "1",
+    "RDEX_REQUIRE_PE_PROVENANCE_ORACLE": "1",
+    "RDEX_REQUIRE_CXX_EH_ORACLE": "1",
+    "RDEX_REQUIRE_APISET_ORACLE": "1",
+    "RDEX_REQUIRE_RTTI_ORACLE": "1",
+    "RDEX_REQUIRE_CALL_STACK_ORACLE": "1",
+    "RDEX_REQUIRE_MODULE_SET_ORACLE": "1",
+    "RDEX_REQUIRE_MODULE_SOURCE_PARITY_ORACLE": "1",
+    "RDEX_REQUIRE_LOADED_IMAGE_ORACLE": "1",
+    "RDEX_REQUIRE_OLD_DISK_VIEW_PIN": "1",
+    "RDEX_REQUIRE_SNAPSHOT_PARITY_ORACLE": "1",
+    "RDEX_REQUIRE_CROSS_CAPTURE_ORACLE": "1",
+    "RDEX_REQUIRE_ADMIN_SHARE": "1",
+    "RDEX_REQUIRE_DUMP_FOLDER_CORPUS": "1",
+    "RDEX_REQUIRE_POINTER_TABLES_ORACLE": "1",
+    "RDEX_REQUIRE_PARSED_IMAGE_ORACLE": "1",
+    "RDEX_REQUIRE_FUNCTION_MAP_ORACLE": "1",
+    "RDEX_REQUIRE_CANCEL_ORACLE": "1",
+    "RDEX_REQUIRE_CLR_ORACLE": "1",
+    "RDEX_REQUIRE_PE_IMPORTS_MEMORY_ORACLE": "1",
+    "RDEX_REQUIRE_IMPORT_TERMINATOR_ORACLE": "1",
+    "RDEX_REQUIRE_GUEST_LIMITS_ORACLE": "1",
+    "RDEX_REQUIRE_HEAP_ORACLE": "1",
+    "RDEX_REQUIRE_RESOURCE_FACTS_ORACLE": "1",
+    "RDEX_REQUIRE_FRAME_FACTS_ORACLE": "1",
+    "RDEX_REQUIRE_MAPPED_SECTIONS_ORACLE": "1",
+    "RDEX_REQUIRE_CRT_HELPERS_ORACLE": "1",
+    "RDEX_REQUIRE_X86_OPTOUT_HOST": "1",
+    "RDEX_REQUIRE_X86_COUNTED_BYTES_HOST": "1",
+    "RDEX_REQUIRE_PROBE_ORACLE": "1",
+    "RDEX_REQUIRE_PROBE_REACH": "1",
+    "RDEX_REQUIRE_WIN32_METADATA_ORACLE": "1",
+    "REMU64_REQUIRE_MODE32": "1",
+    "REMU64_REQUIRE_SSE3": "1",
+    "REMU64_REQUIRE_SSE41": "1",
+    "REMU64_REQUIRE_SSE42": "1",
+    "REMU64_REQUIRE_AVX512F": "1",
+    "REMU64_REQUIRE_AVX512VL": "1",
+    "REMU64_REQUIRE_AVX512BW": "1",
+    "REMU64_REQUIRE_AVX512DQ": "1",
+    "REMU64_REQUIRE_PCLMULQDQ": "1",
+    "REMU64_REQUIRE_VPCLMULQDQ": "1",
+    "REMU64_REQUIRE_ADX": "1",
+    "REMU64_REQUIRE_MOVBE": "1",
+    "REMU64_REQUIRE_F16C": "1",
+    "REMU64_REQUIRE_BMI1": "1",
+    "REMU64_REQUIRE_BMI2": "1",
+    "REMU64_REQUIRE_SHA": "1",
+    "REMU64_REQUIRE_AES": "1",
+    "REMU64_REQUIRE_VAES": "1",
+    "REMU64_REQUIRE_CMPXCHG16B": "1",
+    "REMU64_REQUIRE_HANDWRITTEN_CENSUS": "1"
+  },
+  "execution": {
+    "BASELINE-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "f9aaf9de05af9d2799d2d18798649e36cb653b5f962bf7232585302f9545084e",
+      "stderr_sha256": "0fcd42cf8462f3633bf18750878f5834503d55f8eb276dcff891703e0aec1180"
+    },
+    "BASELINE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::conditional_moves --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "8d2eddd8c078d51ab1ad050b98f625712fba81f5c3ccc709cda4abd909b2e071",
+      "stderr_sha256": "9c4c2a86b1df138d9c8379babcc19c59043f7e41827c1e0c8041ffde09c588a4"
+    },
+    "NATIVE-BUILD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\NATIVE.cmd",
+      "exit": 0,
+      "stdout_sha256": "8a1be68fd6e7a351d89873b45cdbbf0e6bf1953c4a28033b004a5b8cc1a6d407",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "NATIVE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\NATIVE.exe",
+      "exit": 0,
+      "stdout_sha256": "50db3ae387755c0125216be85ab5599accca523be5bc78338c997b069155d1ec",
+      "stderr_sha256": "5c612d2de3c57beb1adfd19202d763e722319408194e5564be4c190273c23d5c"
+    },
+    "OPT-BUILD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\OPT.cmd",
+      "exit": 0,
+      "stdout_sha256": "8a1be68fd6e7a351d89873b45cdbbf0e6bf1953c4a28033b004a5b8cc1a6d407",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "OPT": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\OPT.exe",
+      "exit": 0,
+      "stdout_sha256": "50db3ae387755c0125216be85ab5599accca523be5bc78338c997b069155d1ec",
+      "stderr_sha256": "fb6b32031959ff5e367cd35acdf9568e2b1c2b368c6cc2f88a1eefa05640a616"
+    },
+    "PRECISE-BUILD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\PRECISE.cmd",
+      "exit": 0,
+      "stdout_sha256": "8a1be68fd6e7a351d89873b45cdbbf0e6bf1953c4a28033b004a5b8cc1a6d407",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "PRECISE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\PRECISE.exe",
+      "exit": 0,
+      "stdout_sha256": "6ed29c288459956adc10f699533bbd5e2b05d73a0694b93883008bdc1f7bc74e",
+      "stderr_sha256": "59ef07920adffd94ec0c8ea479b7d62e29edc25fd12ccb5e4ed92caf05008cbf"
+    },
+    "PRECISE-O2-BUILD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\PRECISE-O2.cmd",
+      "exit": 0,
+      "stdout_sha256": "8a1be68fd6e7a351d89873b45cdbbf0e6bf1953c4a28033b004a5b8cc1a6d407",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "PRECISE-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\PRECISE-O2.exe",
+      "exit": 0,
+      "stdout_sha256": "6ed29c288459956adc10f699533bbd5e2b05d73a0694b93883008bdc1f7bc74e",
+      "stderr_sha256": "ea8b4316b3305524c30e67102547bb432d7d1da3ff4617882e8723682d3dcd33"
+    },
+    "FMT-TEST": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustfmt +stable --edition 2024 remu64/tests/x87_test.rs",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "PUBLIC-RED": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test fcmov_both_predicate_paths -- --test-threads=1",
+      "exit": 101,
+      "stdout_sha256": "e9abdaf82b9cb66b614ef4d840bcba4a46bceed7d5e63f82442df705ecd507d2",
+      "stderr_sha256": "992ce421961fcc95beeb9591df7dc7bc30cd9d8a3a46ecaf0b6db1eab5f03950"
+    },
+    "FMT-CORE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustfmt +stable --edition 2024 remu64/src/engine/instructions/x87.rs",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "PUBLIC-GREEN": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test fcmov_both_predicate_paths -- --test-threads=1",
+      "exit": 0,
+      "stdout_sha256": "f02e41785ff3f6f45f1e7549213ba2bcd83d31da484214237dc128aae75c5a4a",
+      "stderr_sha256": "9083e8a952deea3e7177ca9c69af92db34ec7574f483c62fb7eb6a12dafe33ae"
+    },
+    "PRECISE-MODEL": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB remu64/tests/fixtures/x87_fcmov32/check_rows.py D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\PRECISE.out",
+      "exit": 0,
+      "stdout_sha256": "ee5d3ea1e032a5d120aca061128eb92aad5e64387953c89f5b436f1c1d8e2f3f",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "PRECISE-O2-MODEL": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB remu64/tests/fixtures/x87_fcmov32/check_rows.py D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\PRECISE-O2.out",
+      "exit": 0,
+      "stdout_sha256": "ee5d3ea1e032a5d120aca061128eb92aad5e64387953c89f5b436f1c1d8e2f3f",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "MODEL-NEGATIVE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB remu64/tests/fixtures/x87_fcmov32/check_rows.py D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\corrupt.txt",
+      "exit": 1,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "c7785294476587e0fe4d03efc2cc660c2b53526356d539f436c424f278359591"
+    },
+    "CANDIDATE-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "3b7011c2f3302e6795b7c61c7735100da537cfb414f94b58917ff4b0b680327f",
+      "stderr_sha256": "294abf1e9cd373339b6f0607a9e58b2d3e9904cde1e168acafaa361c2d23e6e5"
+    },
+    "CANDIDATE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::conditional_moves --test-threads=1 --nocapture",
+      "exit": 0,
+      "stdout_sha256": "a6fda040c5160d39f3efecb095f4fa4032bb735634aa7457218ce94679612757",
+      "stderr_sha256": "c1e75d90c906baa87a497e48ba9d402d08afa255a6fe18a79343870d1cf1d2e2"
+    },
+    "RESTORE-CLIENT": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test fcmov_both_predicate_paths -- --test-threads=1",
+      "exit": 101,
+      "stdout_sha256": "398374f5043e0a83bd748fea495956e7bc785544fa4919a25de9ca8be1efe42a",
+      "stderr_sha256": "48e1b898c70246de1efb82ca7ff7607058c24e85879d5b2544ae7d8ffc1f290f"
+    },
+    "MUTANT-CLIENT": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test fcmov_both_predicate_paths -- --test-threads=1",
+      "exit": 101,
+      "stdout_sha256": "2ae5e0575fdea88971dd57029e55de9d510b86c3d8f1c3bd2e4cce00d3700094",
+      "stderr_sha256": "823bd80fe5b71e1f2aced43d772bbcbeedc8aae15721dac32323fa593c08d8b7"
+    },
+    "MUTANT-DIFF-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "d4b3dff99cbc315e5dd976b1411ebe293b53047212bbb419a4e81b7267b8627d",
+      "stderr_sha256": "962fb279dd6ef06e7e8b2b27dca76522845325c5203ab1048ebced87a0141418"
+    },
+    "MUTANT-DIFF": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::conditional_moves --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "81f09b56659781542ea4695071c96e7961e9f1da17eec77cecf2dcbe7d10561c",
+      "stderr_sha256": "3cad9089cdd1c0b07b9820415674d3a8104336ea768568443822fdceb163c0ad"
+    },
+    "ROLLBACK-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "f66590f14edfcf1e3ac156412181f91367024394445fe3460550fcb1c408212d",
+      "stderr_sha256": "e8117a19f4068a6487367bbc9322b4f17426bc6bf437da9d73710907f59d5205"
+    },
+    "ROLLBACK": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::conditional_moves --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "15ff38892dde1adcb15134ec36f6115d8bb026ec34d28e4d69982ab9e774816e",
+      "stderr_sha256": "3d8c6492594d35d13cab53bf53853b2f23e4b1959dfb89dbe59a789c31249a92"
+    },
+    "SHIP-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "0c8042e9b51b78ffa1ec5c7844d2ef92d8cfd446ffef671ac2836b55a6de6b94",
+      "stderr_sha256": "05f08f97d96adf1c6c9c87285831d9a165475b210b7b51a61ab562383c847b32"
+    },
+    "SHIP": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::conditional_moves x87::conditional_moves x87_mode32::masked_stack_underflow_in_flag_compares x87_mode32::compare_to_flags_also_reports_status_and_stack --test-threads=1 --nocapture",
+      "exit": 0,
+      "stdout_sha256": "3e37a6c00354177b9222c261df10fd60cbb564a3d7b359a3a0fd932be2b5f066",
+      "stderr_sha256": "10216a10030dbc252abc28d26e54035c5f7028156090d489fd747558a04636f7"
+    },
+    "SHIP62": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact bcd::bcd_adjusts bmi_forms::bmi_at_bitness_32 cases::mode32_movbe_loads_and_stores counters32::the_jcxz_family_tests_ecx counters32::the_loop_family_counts_in_ecx decode::absolute_disp32_is_not_rip_relative decode::arpl_is_not_movsxd decode::inc_and_dec_are_not_rex_prefixes decode::salc_exists_only_outside_long_mode final_forms::the_final_forms_at_bitness_32 mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode mode32_blind::lea_under_67_computes_a_sixteen_bit_address mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone mode32_blind::the_high_register_bits_are_masked_at_bitness_32 mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k mode32_blind::the_string_operations_under_67_address_sixteen_bits mode32_blind::vzeroupper_and_vzeroall_in_the_mode mode32_forms::the_absolute_accumulator_moves mode32_forms::the_conditional_branches mode32_forms::the_group1_imm8_aliases mode32_forms::the_near_transfers mode32_forms::the_prefixed_arpl mode32_forms::the_segment_pushes mode32_forms::the_sixteen_bit_inc_and_dec mode32_forms::the_stack_memory_forms mode32_residue::ldmxcsr_loads_in_the_mode mode32_residue::the_extended_save_area_in_the_mode mode32_residue::the_faulting_rows_fault_in_the_mode mode32_residue::the_legacy_save_area_in_the_mode mode32_residue::the_mask_destination_compares_in_the_mode mode32_trunc::into_with_overflow_flag_set_faults mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes shift_cond32::cmovcc_at_bitness_32 shift_cond32::double_shifts_at_bitness_32 shift_cond32::rotates_at_bitness_32 shift_cond32::setcc_at_bitness_32 shift_cond32::shifts_at_bitness_32 stack32::frame_setup_and_teardown_move_esp_by_four stack32::pusha_and_popa stack32::the_stack_slot_is_four_bytes strings::string_rep_mode32 strings::string_repe_mode32 strings::string_repne_mode32 strings::string_single_mode32 veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves vex_vector_forms::the_vector_vex_forms_at_bitness_32 x87_mode32::arithmetic_against_a_register x87_mode32::arithmetic_against_memory x87_mode32::compares x87_mode32::conditional_moves x87_mode32::constants_and_unary_operations x87_mode32::integer_arithmetic x87_mode32::integer_compares_and_classification x87_mode32::integer_conversions x87_mode32::load_the_environment_back x87_mode32::loads_and_stores x87_mode32::packed_decimal_round_trip x87_mode32::partial_remainders_and_transcendentals x87_mode32::save_and_restore_the_whole_state x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::the_control_and_status_words --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "3b9d9e19bb0db3b4705c2996a09bf6f40ea2c84066746bb74bcc2cb6a84c6fcb",
+      "stderr_sha256": "6fb69451a4593c8b606849b51b196df36036c97de81d61d9f942c951d29671e7"
+    },
+    "STRONG-BUILD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\STRONG.cmd",
+      "exit": 0,
+      "stdout_sha256": "8c609ea973948e2f5d65132a3cce1c3e6058a6ea0bd16b689800302b42f6ac37",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "SHIP62B": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact bcd::bcd_adjusts bmi_forms::bmi_at_bitness_32 cases::mode32_movbe_loads_and_stores counters32::the_jcxz_family_tests_ecx counters32::the_loop_family_counts_in_ecx decode::absolute_disp32_is_not_rip_relative decode::arpl_is_not_movsxd decode::inc_and_dec_are_not_rex_prefixes decode::salc_exists_only_outside_long_mode final_forms::the_final_forms_at_bitness_32 mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode mode32_blind::lea_under_67_computes_a_sixteen_bit_address mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone mode32_blind::the_high_register_bits_are_masked_at_bitness_32 mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k mode32_blind::the_string_operations_under_67_address_sixteen_bits mode32_blind::vzeroupper_and_vzeroall_in_the_mode mode32_forms::the_absolute_accumulator_moves mode32_forms::the_conditional_branches mode32_forms::the_group1_imm8_aliases mode32_forms::the_near_transfers mode32_forms::the_prefixed_arpl mode32_forms::the_segment_pushes mode32_forms::the_sixteen_bit_inc_and_dec mode32_forms::the_stack_memory_forms mode32_residue::ldmxcsr_loads_in_the_mode mode32_residue::the_extended_save_area_in_the_mode mode32_residue::the_faulting_rows_fault_in_the_mode mode32_residue::the_legacy_save_area_in_the_mode mode32_residue::the_mask_destination_compares_in_the_mode mode32_trunc::into_with_overflow_flag_set_faults mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes shift_cond32::cmovcc_at_bitness_32 shift_cond32::double_shifts_at_bitness_32 shift_cond32::rotates_at_bitness_32 shift_cond32::setcc_at_bitness_32 shift_cond32::shifts_at_bitness_32 stack32::frame_setup_and_teardown_move_esp_by_four stack32::pusha_and_popa stack32::the_stack_slot_is_four_bytes strings::string_rep_mode32 strings::string_repe_mode32 strings::string_repne_mode32 strings::string_single_mode32 veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves vex_vector_forms::the_vector_vex_forms_at_bitness_32 x87_mode32::arithmetic_against_a_register x87_mode32::arithmetic_against_memory x87_mode32::compares x87_mode32::conditional_moves x87_mode32::constants_and_unary_operations x87_mode32::integer_arithmetic x87_mode32::integer_compares_and_classification x87_mode32::integer_conversions x87_mode32::load_the_environment_back x87_mode32::loads_and_stores x87_mode32::packed_decimal_round_trip x87_mode32::partial_remainders_and_transcendentals x87_mode32::save_and_restore_the_whole_state x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::the_control_and_status_words --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "7b039587567df0752788964be438fc5b388f0cbeaca1ca77488a98501b7a9a3d",
+      "stderr_sha256": "87f69bf27925e3861986646abf95d58d0496d8bf401c7408d3a3b071240daabf"
+    },
+    "STRONG": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\STRONG.exe",
+      "exit": 0,
+      "stdout_sha256": "42540682c7fa719109f8565177cce9ab86f14b21ed652d372aefd5d980b7cbc3",
+      "stderr_sha256": "42bb37444b29fb190b6950484b88b15b945cb848e236bc6ef95cba3d14706748"
+    },
+    "STRONG-O2-BUILD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\STRONG-O2.cmd",
+      "exit": 0,
+      "stdout_sha256": "8c609ea973948e2f5d65132a3cce1c3e6058a6ea0bd16b689800302b42f6ac37",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "STRONG-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\STRONG-O2.exe",
+      "exit": 0,
+      "stdout_sha256": "42540682c7fa719109f8565177cce9ab86f14b21ed652d372aefd5d980b7cbc3",
+      "stderr_sha256": "096c4dc9da7dee007775e3774ba3c442fba78c12c802e1fed1f362873dd835ea"
+    },
+    "INVENTORY": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact bcd::bcd_adjusts bmi_forms::bmi_at_bitness_32 cases::mode32_movbe_loads_and_stores counters32::the_jcxz_family_tests_ecx counters32::the_loop_family_counts_in_ecx decode::absolute_disp32_is_not_rip_relative decode::arpl_is_not_movsxd decode::inc_and_dec_are_not_rex_prefixes decode::salc_exists_only_outside_long_mode final_forms::the_final_forms_at_bitness_32 mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode mode32_blind::lea_under_67_computes_a_sixteen_bit_address mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone mode32_blind::the_high_register_bits_are_masked_at_bitness_32 mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k mode32_blind::the_string_operations_under_67_address_sixteen_bits mode32_blind::vzeroupper_and_vzeroall_in_the_mode mode32_forms::the_absolute_accumulator_moves mode32_forms::the_conditional_branches mode32_forms::the_group1_imm8_aliases mode32_forms::the_near_transfers mode32_forms::the_prefixed_arpl mode32_forms::the_segment_pushes mode32_forms::the_sixteen_bit_inc_and_dec mode32_forms::the_stack_memory_forms mode32_residue::ldmxcsr_loads_in_the_mode mode32_residue::the_extended_save_area_in_the_mode mode32_residue::the_faulting_rows_fault_in_the_mode mode32_residue::the_legacy_save_area_in_the_mode mode32_residue::the_mask_destination_compares_in_the_mode mode32_trunc::into_with_overflow_flag_set_faults mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes shift_cond32::cmovcc_at_bitness_32 shift_cond32::double_shifts_at_bitness_32 shift_cond32::rotates_at_bitness_32 shift_cond32::setcc_at_bitness_32 shift_cond32::shifts_at_bitness_32 stack32::frame_setup_and_teardown_move_esp_by_four stack32::pusha_and_popa stack32::the_stack_slot_is_four_bytes strings::string_rep_mode32 strings::string_repe_mode32 strings::string_repne_mode32 strings::string_single_mode32 veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves vex_vector_forms::the_vector_vex_forms_at_bitness_32 x87_mode32::arithmetic_against_a_register x87_mode32::arithmetic_against_memory x87_mode32::compares x87_mode32::conditional_moves x87_mode32::constants_and_unary_operations x87_mode32::integer_arithmetic x87_mode32::integer_compares_and_classification x87_mode32::integer_conversions x87_mode32::load_the_environment_back x87_mode32::loads_and_stores x87_mode32::packed_decimal_round_trip x87_mode32::partial_remainders_and_transcendentals x87_mode32::save_and_restore_the_whole_state x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::the_control_and_status_words --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "29efb106d153e47b5bab09cac09eed1bb8bef9a6b437048097486b806fd567cc",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "API-X64": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test --test x87_state_test --test x87_context_test -- --test-threads=1",
+      "exit": 0,
+      "stdout_sha256": "1b0a9187c1b9a6dcc8a70b93d5f4fd8e03f167e721992f1eda84eb474f7b207f",
+      "stderr_sha256": "b1eebb9e3fd79a9063d008e096ba7d8010d52d68fcbfae3540faf0c81602d7fc"
+    },
+    "API-I686": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked --target i686-pc-windows-msvc -p remu64 --test x87_test --test x87_state_test --test x87_context_test -- --test-threads=1",
+      "exit": 0,
+      "stdout_sha256": "4861ce33d012dd5aa9bbcab8390451ba16d849b398f24f026f4c3abac3954bdc",
+      "stderr_sha256": "3fda48831a191a4929945423558b196f7558ed4236844203cfd68e33842e6d6b"
+    },
+    "CLIPPY": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable clippy --offline --locked -p remu64 --test differential --test x87_test -- -D warnings",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "bc7a35a8cdbfbf7b4f123dff842e06a7095ec8ec7026debb401df6d0595a45b0"
+    },
+    "PACKAGE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable package --locked --offline --allow-dirty --list -p remu64",
+      "exit": 0,
+      "stdout_sha256": "a862d19e517bfbeb6e417ea933b8214e2e82aae4c33879c4b70a60f24192ecf2",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "PARTIAL-COPY-OLD-TEST": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test fcmov_both_predicate_paths -- --test-threads=1",
+      "exit": 0,
+      "stdout_sha256": "f02e41785ff3f6f45f1e7549213ba2bcd83d31da484214237dc128aae75c5a4a",
+      "stderr_sha256": "c336fd8ee1405da54809fed554a3ba9243768b57e1464e7a0f8f7a75a31e9680"
+    },
+    "FMT-STRONG": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustfmt +stable --edition 2024 remu64/tests/x87_test.rs",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "STRONG-MODEL": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\fm32\\remu64\\tests\\fixtures\\x87_fcmov32\\check_rows.py D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\STRONG.out",
+      "exit": 0,
+      "stdout_sha256": "fb3e4ffd473592b4f8b3f63d6f771a8a3bcd9607baf68b784eaa16a9001dc3ea",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "STRONG-O2-MODEL": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\fm32\\remu64\\tests\\fixtures\\x87_fcmov32\\check_rows.py D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\STRONG-O2.out",
+      "exit": 0,
+      "stdout_sha256": "fb3e4ffd473592b4f8b3f63d6f771a8a3bcd9607baf68b784eaa16a9001dc3ea",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "PARTIAL-COPY-NEW-TEST": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test fcmov_both_predicate_paths -- --test-threads=1",
+      "exit": 101,
+      "stdout_sha256": "fe67a90786c6c65fd696ee48085b2fd46ec2841a8bc6074cf19aa2a7e6d429c4",
+      "stderr_sha256": "a0a9cdfee6e54906bb6875e5ce0147b754b769959f6cc6ce52a971df4f1e75c9"
+    },
+    "STRONG-BASELINE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test fcmov_both_predicate_paths -- --test-threads=1",
+      "exit": 101,
+      "stdout_sha256": "b3e10a61da69f15f4f702e0889feaf81fec76d65fb80487330b472ca7ba26135",
+      "stderr_sha256": "da5f6683d80466f307d0703236d4e1a0f11835006f93c640ba1c452d9b634973"
+    },
+    "HOST-CPU": {
+      "command": "LC_ALL=C LANG=C.UTF-8 powershell.exe -NoProfile -NonInteractive -Command \"(Get-CimInstance Win32_Processor).Name\"",
+      "exit": 0,
+      "stdout_sha256": "1c4f2fbb38159c989e51deb60a840af899879253302aeb7ac569300dc7684c90",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "STRONG-X64": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test --test x87_state_test --test x87_context_test -- --test-threads=1",
+      "exit": 0,
+      "stdout_sha256": "e27fa292e8efa9eacb7cf9d3b0530aa4e2f5c38427f56d52c6ba412541b7f547",
+      "stderr_sha256": "d7a39c779fe8e8e951fa39c6054a93c7368bcb0e8253f004fb564513cad2deb9"
+    },
+    "STRONG-I686": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked --target i686-pc-windows-msvc -p remu64 --test x87_test --test x87_state_test --test x87_context_test -- --test-threads=1",
+      "exit": 0,
+      "stdout_sha256": "4861ce33d012dd5aa9bbcab8390451ba16d849b398f24f026f4c3abac3954bdc",
+      "stderr_sha256": "9b905472993710a04bd156f170f9f1798eb3cc2c47b2a6d4e6ca1fc7d06d153c"
+    },
+    "QUALIFIED-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "05884c2274a8c6f55535b4657eb2735426a0c798e426977461fbc07f3591f3ac",
+      "stderr_sha256": "50a644c83fd727ce4baa0613de0f1fa157244b69af77df5f51609809aa8db195"
+    },
+    "QUALIFIED": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::conditional_moves x87_mode32::masked_stack_underflow_in_flag_compares --test-threads=1 --nocapture",
+      "exit": 0,
+      "stdout_sha256": "d9d10d8e6ec876872ef06c98a4cd7df7a0e04bc609ecd3365ea072435da6d014",
+      "stderr_sha256": "8393d940892a55559828068686bc165f8433567343f8e5273619cb2766bce497"
+    },
+    "STRONG-LINT": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable clippy --offline --locked -p remu64 --test differential --test x87_test -- -D warnings",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "9359e5285f94cbdf5975cb214dabc176985ac665a66eab4756e70b5c3f5ce860"
+    },
+    "QUAL62": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact bcd::bcd_adjusts bmi_forms::bmi_at_bitness_32 cases::mode32_movbe_loads_and_stores counters32::the_jcxz_family_tests_ecx counters32::the_loop_family_counts_in_ecx decode::absolute_disp32_is_not_rip_relative decode::arpl_is_not_movsxd decode::inc_and_dec_are_not_rex_prefixes decode::salc_exists_only_outside_long_mode final_forms::the_final_forms_at_bitness_32 mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode mode32_blind::lea_under_67_computes_a_sixteen_bit_address mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone mode32_blind::the_high_register_bits_are_masked_at_bitness_32 mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k mode32_blind::the_string_operations_under_67_address_sixteen_bits mode32_blind::vzeroupper_and_vzeroall_in_the_mode mode32_forms::the_absolute_accumulator_moves mode32_forms::the_conditional_branches mode32_forms::the_group1_imm8_aliases mode32_forms::the_near_transfers mode32_forms::the_prefixed_arpl mode32_forms::the_segment_pushes mode32_forms::the_sixteen_bit_inc_and_dec mode32_forms::the_stack_memory_forms mode32_residue::ldmxcsr_loads_in_the_mode mode32_residue::the_extended_save_area_in_the_mode mode32_residue::the_faulting_rows_fault_in_the_mode mode32_residue::the_legacy_save_area_in_the_mode mode32_residue::the_mask_destination_compares_in_the_mode mode32_trunc::into_with_overflow_flag_set_faults mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes shift_cond32::cmovcc_at_bitness_32 shift_cond32::double_shifts_at_bitness_32 shift_cond32::rotates_at_bitness_32 shift_cond32::setcc_at_bitness_32 shift_cond32::shifts_at_bitness_32 stack32::frame_setup_and_teardown_move_esp_by_four stack32::pusha_and_popa stack32::the_stack_slot_is_four_bytes strings::string_rep_mode32 strings::string_repe_mode32 strings::string_repne_mode32 strings::string_single_mode32 veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves vex_vector_forms::the_vector_vex_forms_at_bitness_32 x87_mode32::arithmetic_against_a_register x87_mode32::arithmetic_against_memory x87_mode32::compares x87_mode32::conditional_moves x87_mode32::constants_and_unary_operations x87_mode32::integer_arithmetic x87_mode32::integer_compares_and_classification x87_mode32::integer_conversions x87_mode32::load_the_environment_back x87_mode32::loads_and_stores x87_mode32::packed_decimal_round_trip x87_mode32::partial_remainders_and_transcendentals x87_mode32::save_and_restore_the_whole_state x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::the_control_and_status_words --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "353e11625535ed19777136ad232c6d8e5cf0c6a0fc8cd500f8034c68a9faacad",
+      "stderr_sha256": "ba5a18f2ce25d30de85fca2d694800b0b34869b86063c81d9f622c45151be109"
+    },
+    "QUAL62B": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\fcmov-2f423dc6\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact bcd::bcd_adjusts bmi_forms::bmi_at_bitness_32 cases::mode32_movbe_loads_and_stores counters32::the_jcxz_family_tests_ecx counters32::the_loop_family_counts_in_ecx decode::absolute_disp32_is_not_rip_relative decode::arpl_is_not_movsxd decode::inc_and_dec_are_not_rex_prefixes decode::salc_exists_only_outside_long_mode final_forms::the_final_forms_at_bitness_32 mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode mode32_blind::lea_under_67_computes_a_sixteen_bit_address mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone mode32_blind::the_high_register_bits_are_masked_at_bitness_32 mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k mode32_blind::the_string_operations_under_67_address_sixteen_bits mode32_blind::vzeroupper_and_vzeroall_in_the_mode mode32_forms::the_absolute_accumulator_moves mode32_forms::the_conditional_branches mode32_forms::the_group1_imm8_aliases mode32_forms::the_near_transfers mode32_forms::the_prefixed_arpl mode32_forms::the_segment_pushes mode32_forms::the_sixteen_bit_inc_and_dec mode32_forms::the_stack_memory_forms mode32_residue::ldmxcsr_loads_in_the_mode mode32_residue::the_extended_save_area_in_the_mode mode32_residue::the_faulting_rows_fault_in_the_mode mode32_residue::the_legacy_save_area_in_the_mode mode32_residue::the_mask_destination_compares_in_the_mode mode32_trunc::into_with_overflow_flag_set_faults mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes shift_cond32::cmovcc_at_bitness_32 shift_cond32::double_shifts_at_bitness_32 shift_cond32::rotates_at_bitness_32 shift_cond32::setcc_at_bitness_32 shift_cond32::shifts_at_bitness_32 stack32::frame_setup_and_teardown_move_esp_by_four stack32::pusha_and_popa stack32::the_stack_slot_is_four_bytes strings::string_rep_mode32 strings::string_repe_mode32 strings::string_repne_mode32 strings::string_single_mode32 veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves vex_vector_forms::the_vector_vex_forms_at_bitness_32 x87_mode32::arithmetic_against_a_register x87_mode32::arithmetic_against_memory x87_mode32::compares x87_mode32::conditional_moves x87_mode32::constants_and_unary_operations x87_mode32::integer_arithmetic x87_mode32::integer_compares_and_classification x87_mode32::integer_conversions x87_mode32::load_the_environment_back x87_mode32::loads_and_stores x87_mode32::packed_decimal_round_trip x87_mode32::partial_remainders_and_transcendentals x87_mode32::save_and_restore_the_whole_state x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::the_control_and_status_words --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "18cf9f97ec956ebd6ceac9fc27da65ca5ba9aef08a62da311f4094d9910bb076",
+      "stderr_sha256": "e8fd421d09a55ad3ca807b5d57019049859992ee075ebf93a0b1a90fb70242d2"
+    },
+    "QUAL-PACKAGE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable package --locked --offline --allow-dirty --list -p remu64",
+      "exit": 0,
+      "stdout_sha256": "a862d19e517bfbeb6e417ea933b8214e2e82aae4c33879c4b70a60f24192ecf2",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "full_strict_gate": false,
+  "push": false
+}

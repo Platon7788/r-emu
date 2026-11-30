@@ -1370,10 +1370,6 @@ fn fcmov_case(name: &str, cc: u8, subject: Code, mov: Fcmov, jcc: Jcc) -> Case {
 
 #[test]
 fn conditional_moves() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     // The `tttn` encoding of each condition, which is what
     // `Mode32Reach::Condition` evaluates: B = 2, AE/NB = 3, E = 4, NE = 5,
     // BE = 6, A/NBE = 7, P/U = 10, NP/NU = 11.
@@ -1436,9 +1432,7 @@ fn conditional_moves() {
         ),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87ConditionalMove, cases);
 }
 
 // ---------------------------------------------------------------------------

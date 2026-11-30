@@ -24,6 +24,19 @@ const FPU_SW_STACK_FAULT: u16 = 1 << 6;
 const FPU_SW_C2: u16 = 1 << 10;
 const FPU_SW_C3: u16 = 1 << 14;
 
+/// Record the masked stack-underflow status shared by compare/move forms.
+/// The caller supplies its instruction-specific default result only on success.
+fn record_stack_underflow(fpu: &mut crate::cpu::FpuState, family: &str) -> Result<()> {
+    if fpu.control_word & 1 == 0 {
+        // Pending unmasked x87 exception delivery is not implemented.
+        return Err(EmulatorError::UnsupportedInstruction(format!(
+            "unmasked x87 stack underflow in {family} family"
+        )));
+    }
+    fpu.status_word = (fpu.status_word & !FPU_SW_C1) | FPU_SW_INVALID | FPU_SW_STACK_FAULT;
+    Ok(())
+}
+
 /// The bytes of the 512-byte legacy save image that hold the **x87 state
 /// component** — component 0 of an XSAVE area: FCW, FSW, the abridged tag
 /// byte, the reserved byte and FOP/FIP/FDP at 0-23, then the eight ST slots at
@@ -1052,15 +1065,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let fpu = &self.engine.cpu.fpu;
         let rhs = inst.op_register(1).number() as u8;
         let relation = if fpu.tag_of(0) == FPU_TAG_EMPTY || fpu.tag_of(rhs) == FPU_TAG_EMPTY {
-            if fpu.control_word & 1 == 0 {
-                // Pending/delivered unmasked x87 exceptions are not modeled.
-                // Do not publish a completed comparison or pop the operand.
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "unmasked x87 stack underflow in FCOMI family".into(),
-                ));
-            }
-            let fpu = &mut self.engine.cpu.fpu;
-            fpu.status_word = (fpu.status_word & !FPU_SW_C1) | FPU_SW_INVALID | FPU_SW_STACK_FAULT;
+            record_stack_underflow(&mut self.engine.cpu.fpu, "FCOMI")?;
             None
         } else {
             // Both operands are x87 registers, not memory conversions.
@@ -1982,8 +1987,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// FCMOVcc: move `ST(i)` into `ST(0)` when the *integer* condition holds,
-    /// and do nothing at all when it does not (Intel SDM Vol. 2, FCMOVcc).
+    /// With both operands occupied, FCMOVcc moves `ST(i)` into `ST(0)`
+    /// when the integer condition holds, otherwise preserving the destination.
     ///
     /// The conditions are read out of EFLAGS, not out of the FPU status word,
     /// which is the whole point of the family: `FCOMI` leaves its answer in
@@ -1993,12 +1998,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// were compared as floats and `FCOMI`'s three-bit answer has no SF or OF
     /// in it.
     ///
-    /// The SDM leaves C0, C2 and C3 **undefined** after an `FCMOVcc` and
-    /// defines C1 only for the stack-underflow case this engine does not
-    /// model, so the status word is left exactly as it was. That is also why
-    /// the differential cases for this family read the moved value back and
-    /// never read `FNSTSW`: an undefined bit compared against hardware is
-    /// noise, not a finding.
+    /// Test both logical tags regardless of the predicate. Masked stack
+    /// underflow writes the indefinite to ST(0) and clears C1. On ordinary
+    /// moves leave the x87 condition codes alone; C0/C2/C3 are undefined.
     pub(crate) fn execute_fcmovcc(&mut self, inst: &Instruction) -> Result<()> {
         use crate::cpu::Flags;
         let flags = self.engine.cpu.rflags;
@@ -2024,15 +2026,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        if condition {
-            // Operand 0 is the fixed ST(0) destination; operand 1 names the
-            // source, the same way FXCH's does.
-            let value = self
-                .engine
-                .cpu
-                .fpu
-                .read_st(inst.op_register(1).number() as u8);
-            self.engine.cpu.fpu.write_st(0, value);
+        let source = inst.op_register(1).number() as u8;
+        let fpu = &mut self.engine.cpu.fpu;
+        if fpu.tag_of(0) == crate::cpu::FPU_TAG_EMPTY
+            || fpu.tag_of(source) == crate::cpu::FPU_TAG_EMPTY
+        {
+            record_stack_underflow(fpu, "FCMOV")?;
+            fpu.write_st(0, F80::INDEFINITE);
+        } else if condition {
+            fpu.write_st(0, fpu.read_st(source));
         }
         Ok(())
     }
