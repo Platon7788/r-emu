@@ -2508,6 +2508,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         evex::guard(inst)?;
 
         if updates_fpu_instruction_pointer(inst.mnemonic()) {
+            // Waiting x87 data instructions check before touching FIP or their
+            // operands. Keep the pending-state read off the integer hot path.
+            self.check_x87_wait(inst.ip())?;
             self.engine.cpu.fpu.last_instruction_pointer = inst.ip();
         }
 
@@ -3471,9 +3474,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fld => self.execute_fld(inst),
             Mnemonic::Fld1 => self.execute_fld_const(crate::f80::F80::ONE),
             Mnemonic::Fldz => self.execute_fld_const(crate::f80::F80::ZERO),
-            // FSTPNCE is the undocumented `DD D8+i` alias of FSTP ST(i); see
-            // `execute_fst` for what "no check for exceptions" costs in an
-            // engine that masks all six of them.
+            // The D9 D8+i alias also goes through the x87 wait check above.
             Mnemonic::Fst | Mnemonic::Fstp | Mnemonic::Fstpnce => self.execute_fst(inst),
             Mnemonic::Fbld => self.execute_fbld(inst),
             Mnemonic::Fbstp => self.execute_fbstp(inst),
@@ -3507,13 +3508,30 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Ftst => self.execute_ftst(),
             Mnemonic::Fxam => self.execute_fxam(),
             Mnemonic::Fxtract => self.execute_fxtract(),
-            Mnemonic::Fldcw => self.execute_fldcw(inst),
-            Mnemonic::Fnstsw | Mnemonic::Fstsw => self.execute_fnstsw(inst),
+            Mnemonic::Fldcw => {
+                self.check_x87_wait(inst.ip())?;
+                self.execute_fldcw(inst)
+            }
+            Mnemonic::Fnstsw => self.execute_fnstsw(inst),
+            Mnemonic::Fstsw => {
+                self.check_x87_wait(inst.ip())?;
+                self.execute_fnstsw(inst)
+            }
             Mnemonic::Fnstenv => self.execute_fnstenv(inst),
-            Mnemonic::Fldenv => self.execute_fldenv(inst),
+            Mnemonic::Fldenv => {
+                self.check_x87_wait(inst.ip())?;
+                self.execute_fldenv(inst)
+            }
             Mnemonic::Fnsave => self.execute_fnsave(inst),
-            Mnemonic::Frstor => self.execute_frstor(inst),
-            Mnemonic::Fnstcw | Mnemonic::Fstcw => self.execute_fnstcw(inst),
+            Mnemonic::Frstor => {
+                self.check_x87_wait(inst.ip())?;
+                self.execute_frstor(inst)
+            }
+            Mnemonic::Fnstcw => self.execute_fnstcw(inst),
+            Mnemonic::Fstcw => {
+                self.check_x87_wait(inst.ip())?;
+                self.execute_fnstcw(inst)
+            }
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr => self.execute_ldmxcsr(inst),
             Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr => self.execute_stmxcsr(inst),
             Mnemonic::Fxrstor | Mnemonic::Fxrstor64 => self.execute_fxrstor(inst),
@@ -3549,8 +3567,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fnop => self.execute_fnop(),
             // WAIT/FWAIT is not an x87 instruction the assembler shows you:
             // it is the `9B` byte in front of every waiting FN-form, and the
-            // decoder hands it over separately. See `execute_fwait`.
-            Mnemonic::Wait => self.execute_fwait(),
+            // decoder hands it over separately. See `check_x87_wait`.
+            Mnemonic::Wait => self.check_x87_wait(inst.ip()),
             Mnemonic::Fninit => self.execute_fninit(),
             Mnemonic::Fnclex => self.execute_fnclex(),
             Mnemonic::Fdecstp => self.execute_fdecstp(),

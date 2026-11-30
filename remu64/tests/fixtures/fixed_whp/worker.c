@@ -104,7 +104,8 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_CMP_EMPTY (FIRST_CMP_STATE + 4)
 #define FIRST_FCMOV (FIRST_CMP_EMPTY + 8)
 #define FIRST_X87_IO (FIRST_FCMOV + 8)
-#define FORM_COUNT (FIRST_X87_IO + 32)
+#define FIRST_X87_ENV (FIRST_X87_IO + 32)
+#define FORM_COUNT (FIRST_X87_ENV + 8)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -123,10 +124,10 @@ typedef struct {
     uint32_t magic, id, form, rip, gpr[8], flags, mxcsr;
     uint8_t xmm[8][16], window[WINDOW];
     uint32_t length;
-    uint8_t bytes[48];
+    uint8_t bytes[256];
 } Reply;
 C_ASSERT(sizeof(Request) == 3252);
-C_ASSERT(sizeof(Reply) == 3308);
+C_ASSERT(sizeof(Reply) == 3516);
 C_ASSERT(sizeof(precision53) + sizeof(load_ba) + 2 + 2 + sizeof(suffix) <= 48);
 C_ASSERT(sizeof(shape) + 2 + 1 + 2 + sizeof(arms) <= 48);
 
@@ -301,6 +302,51 @@ static size_t x87_io_image(uint8_t *dst, unsigned id) {
 #undef MEM
 }
 
+// Fixed protected-mode legacy state operations, independently encoded against
+// the Rust assembler. Every address below is a constant in the scratch page.
+static size_t x87_env_image(uint8_t *dst, unsigned id) {
+#define DISP(n) ((0xf900u+(n)) & 255u), ((0xf900u+(n)) >> 8), 0xff, 0xff
+#define MEM(op,ext,n) op,(0x84u | ((ext)<<3)),0x24,DISP(n)
+#define LOAD_A MEM(0xdd,0,0x00)
+#define LOAD_B MEM(0xdd,0,0x20)
+#define WIMM(n,lo,hi) 0x66,MEM(0xc7,0,n),lo,hi
+#define ZERODW(n) MEM(0xc7,0,n),0,0,0,0
+#define ERASE28(n) WIMM(n+2,0,0),WIMM(n+6,0,0),WIMM(n+10,0,0), \
+    ZERODW(n+12),ZERODW(n+16),ZERODW(n+20),ZERODW(n+24)
+#define ERASE14(n) WIMM(n+6,0,0),ZERODW(n+8),WIMM(n+12,0,0)
+#define FULL LOAD_A,LOAD_B,LOAD_A,LOAD_B,LOAD_A,LOAD_B,LOAD_A,LOAD_B
+#define UP WIMM(0x70,0x7f,0x0b),MEM(0xd9,5,0x70)
+#define FIX(...) { static const uint8_t bytes[] = {__VA_ARGS__}; \
+    C_ASSERT(sizeof(bytes) <= sizeof(((Reply *)0)->bytes)); \
+    memcpy(dst, bytes, sizeof(bytes)); return sizeof(bytes); }
+    switch (id - (unsigned)FIRST_X87_ENV) {
+    case 0: FIX(WIMM(0x40,0xff,0xff),MEM(0xd9,5,0x40),MEM(0xd9,7,0x50))
+    case 1: FIX(LOAD_A,LOAD_A,LOAD_A,MEM(0xdd,7,0x40))
+    case 2: FIX(LOAD_A,LOAD_A,LOAD_A,MEM(0xd9,6,0x80),ERASE28(0x80))
+    case 3: FIX(LOAD_A,LOAD_A,LOAD_A,0x66,MEM(0xd9,6,0x80),ERASE14(0x80))
+    case 4: FIX(LOAD_A,LOAD_B,MEM(0xd9,6,0x80),UP,MEM(0xd9,4,0x80),
+                MEM(0xd9,6,0x180),ERASE28(0x80),ERASE28(0x180))
+    case 5: FIX(LOAD_A,LOAD_B,0x66,MEM(0xd9,6,0x80),UP,0x66,MEM(0xd9,4,0x80),
+                0x66,MEM(0xd9,6,0x180),ERASE14(0x80),ERASE14(0x180))
+    case 6: FIX(FULL,MEM(0xdd,6,0xa0),MEM(0xdd,4,0xa0),MEM(0xdd,6,0x110),
+                ERASE28(0xa0),ERASE28(0x110))
+    case 7: FIX(FULL,0x66,MEM(0xdd,6,0xa0),0x66,MEM(0xdd,4,0xa0),
+                0x66,MEM(0xdd,6,0x110),ERASE14(0xa0),ERASE14(0x110))
+    default: require(0, "unknown x87 environment fixture"); return 0;
+    }
+#undef FIX
+#undef UP
+#undef FULL
+#undef ERASE14
+#undef ERASE28
+#undef ZERODW
+#undef WIMM
+#undef LOAD_B
+#undef LOAD_A
+#undef MEM
+#undef DISP
+}
+
 // Build the complete fixed catalogue before accepting any input. The host
 // mappings have no execute permission; the mapped guest code is never writable.
 static void build_images(void) {
@@ -422,8 +468,10 @@ static void build_images(void) {
             memcpy(image+n, arms, sizeof(arms));
             n += sizeof(arms);
             require(n <= 48, "FCMOV fixture too long");
-        } else {
+        } else if (i < FIRST_X87_ENV) {
             n = x87_io_image(image, i);
+        } else {
+            n = x87_env_image(image, i);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -589,7 +637,7 @@ int main(void) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 4, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 5, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;

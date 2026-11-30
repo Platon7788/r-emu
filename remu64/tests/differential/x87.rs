@@ -135,22 +135,9 @@
 //!   masked result — the QNaN indefinite, with C1 clear and the stack fault flag
 //!   set — remu64 does not model. It is a real gap, but one that needs the
 //!   emulator changed before a case for it could pass.
-//! - **The reserved and derived bits of the control and status words, on the
-//!   way *in*.** Measured on this host: `FLDCW` of `0xFFFF` reports `0x1F7F`
-//!   back and `FLDCW` of `0x0000` reports `0x0040` — control-word bit 6 reads as
-//!   one, bit 7 (the 287's interrupt-enable mask) reads as zero, and bits 13-15
-//!   read as zero. `FLDENV` of an all-ones status word reports `0x7F7F`: bit 7
-//!   (ES) and bit 15 (B) are *derived* from the exception flags and masks rather
-//!   than loaded. remu64 stores both words as given, in `FLDCW`, `FLDENV`,
-//!   `FRSTOR` and `FXRSTOR` alike, and models neither ES nor B anywhere. The two
-//!   engines therefore agree on every word either of them ever *writes*, and
-//!   disagree only on an image a guest hand-built with reserved bits set. Fixing
-//!   it means one masking rule applied at all four entry points at once —
-//!   `xsave_state_test.rs` currently pins the unmasked answer for `FXRSTOR`
-//!   (`control_word == 0x0000` after an image carrying zero), so it is a change
-//!   to four handlers and a test, not a line. Left as measured and recorded; the
-//!   cases above stay on control words the host round-trips unchanged
-//!   (`CW_LOADABLE`) and status words with ES and B clear (`planted_status`).
+//! - Control/environment loads canonicalize the guest control word and derive
+//!   ES/B from unmasked exception flags. See `x87_control_word_test`. This is
+//!   state-image fidelity, not delivery of deferred guest x87 exceptions.
 //! - **`FBLD` above 2^53, through anything but an `m64fp` store.** Eighteen
 //!   digits reach 1.67e18 and the hardware's 64-bit significand holds every one
 //!   of those exactly; this engine's `f64` does not. Where the value leaves
@@ -2979,20 +2966,13 @@ pub(crate) fn erase_env_and_fip(
 /// compare the one it loaded. It is not the default, so a handler that ignored
 /// the field would be caught.
 ///
-/// Not every 16-bit value would do. Measured: `FLDCW` of `0xFFFF` reports
-/// `0x1F7F` back and `FLDCW` of `0x0000` reports `0x0040` — bit 6 reads as one,
-/// bit 7 (the 287's interrupt-enable mask) reads as zero, and bits 13-15 read as
-/// zero. remu64 stores the word as given, in `FLDCW`, `FLDENV`, `FRSTOR` and
-/// `FXRSTOR` alike; the gap list in this file's preamble records that, and these
-/// cases stay on the values where the two agree.
+/// Deliberately canonical: these cases isolate the environment layout.
 pub(crate) const CW_LOADABLE: i32 = 0x0F7F;
 
 /// A status word a case may plant: TOP in bits 11-13 and C3/C1 set, with the
 /// exception-summary bit 7 and the busy bit 15 clear.
 ///
-/// Those two are the ones the hardware *derives* rather than loads — `FLDENV`
-/// of `0xFFFF` reports `0x7F7F` back — and remu64 models neither, so an image
-/// that leaves them clear is one the two engines agree about.
+/// ES and B are derived on load rather than copied from the supplied image.
 const fn planted_status(top: i32) -> i32 {
     0x4200 | (top << 11)
 }
@@ -3487,9 +3467,8 @@ fn packed_decimal_loads() {
 // `ST(i)` and *then* pops — measured, a three-deep stack at TOP 5 comes out at
 // TOP 6 with both physical 5 and physical 6 tagged empty and their values
 // untouched — and `FSTPNCE` stores `ST(0)` into `ST(i)` and pops, which is
-// `FSTP ST(i)`. The "no check for exceptions" its name expands to is invisible
-// here for the reason `execute_fwait` gives: this engine masks all six and the
-// oracle may never unmask one.
+// `FSTP ST(i)`. Despite its historical name, FSTPNCE on our AMD PE32 host checks for
+// pending invalid before storing (see the fixed numeric SEH witness).
 // ---------------------------------------------------------------------------
 
 /// `fld A; fld B; fldcw <not the default>; <op>; fnstenv; fstp; fstp` — the

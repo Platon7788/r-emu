@@ -16,12 +16,12 @@ use std::{
 const MAGIC: u32 = 0x3757_4858;
 const UNAVAILABLE: i32 = 77;
 const WINDOW: usize = 3072;
-const MAX_FIXTURE: usize = 48;
+const MAX_FIXTURE: usize = 256;
 const REQUEST_BYTES: usize = (3 + 8 + 2) * 4 + 8 * 16 + WINDOW;
 const REPLY_BYTES: usize = (4 + 8 + 2) * 4 + 8 * 16 + WINDOW + 4 + MAX_FIXTURE;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-const FORM_COUNT: u32 = 346;
+const FORM_COUNT: u32 = 354;
 
 struct Directory(PathBuf);
 impl Directory {
@@ -167,7 +167,7 @@ impl WhpWorker {
         let mut h = hello.as_slice();
         assert_eq!(
             [word(&mut h), word(&mut h), word(&mut h)],
-            [MAGIC, 4, FORM_COUNT],
+            [MAGIC, 5, FORM_COUNT],
             "WHP protocol/version/catalogue length"
         );
         Some(worker)

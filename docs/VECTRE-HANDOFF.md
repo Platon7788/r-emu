@@ -2364,6 +2364,14 @@ defer their IE update until the write succeeds. See the [native PE32
 matrix and guest retry tests](../openspec/changes/harden-emulator-for-vectre/checkpoints/0515541e-x87-integer-stores.md). These guarantees concern the
 listed stores, not all x87 exceptions or arbitrary memory backends.
 
+**x87 restored state and retry.** Guest control-word and state-image loads
+canonicalize FCW; raw CPU-context interchange does not. After a restore,
+FNSTSW reflects unmasked pending exceptions in ES/B. FNSTENV saves that
+status before masking. Waiting x87 operations report a guest `#MF` as
+`FaultsInUserMode` at the waiting instruction; FNSTCW, FNSTSW and FNCLEX
+remain usable without waiting. There is no guest exception dispatcher.
+See [hardware observations, scope and regression tests](../openspec/changes/harden-emulator-for-vectre/checkpoints/2d940da5-x87-control-environment.md).
+
 The historical ISA coverage census records CODE64
 2283 encodings covered / 0 uncovered / 135 argued exemptions; CODE32 584
 covered / 1551 twin-covered / 132 exempt / **0 residue**. AVX/AVX2/FMA/BMI/

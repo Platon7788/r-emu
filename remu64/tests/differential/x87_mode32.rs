@@ -1026,31 +1026,17 @@ fn constants_and_unary_operations() {
 // instructions move.
 // ---------------------------------------------------------------------------
 
-/// A control word that survives this host's `FLDCW` unchanged, so a case may
-/// compare the one it loaded. `x87.rs::CW_LOADABLE`, and the measurement behind
-/// it is there: `FLDCW` of `0xFFFF` reports `0x1F7F` back, so not every value
-/// would do.
-const CW_LOADABLE: i32 = 0x0F7F;
-
 #[test]
 fn the_control_and_status_words() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
-        // FLDCW must install a word and FNSTCW must report the live one rather
-        // than the reset value. The value keeps all six exception masks set —
-        // an unmasked exception inside the excursion would raise #MF and take
-        // the process down — and moves the infinity-control bit, which is inert
-        // on anything since the 387 and therefore exactly the bit that shows
-        // the word was *stored* rather than reconstructed.
+        // All exceptions masked; reserved bits distinguish a real load from
+        // copying two bytes. FNSTCW must return 0x1f7f, not the input 0xffff.
         seq(
             "mode32 fldcw m2byte; fnstcw m2byte",
             64,
             &[Code::Fldcw_m2byte],
             |a| {
-                a.mov(word_ptr(esp + X87_DST), CW_LOADABLE)?;
+                a.mov(word_ptr(esp + X87_DST), 0xffff)?;
                 a.fldcw(word_ptr(esp + X87_DST))?;
                 a.fnstcw(word_ptr(esp + X87_DST2))
             },
@@ -1101,9 +1087,7 @@ fn the_control_and_status_words() {
         ),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Control, cases);
 }
 
 /// Fill all eight stack registers, alternating the two drawn operands, so no
@@ -1242,10 +1226,6 @@ fn stack_control_and_the_obsolete_forms() {
 /// the same reason.
 #[test]
 fn save_and_restore_the_whole_state() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let mut cases = Vec::new();
     for (what, wide, save, restore) in [
         (
@@ -1274,9 +1254,7 @@ fn save_and_restore_the_whole_state() {
         ));
     }
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Save, cases);
 }
 
 // ---------------------------------------------------------------------------
@@ -1568,10 +1546,6 @@ fn partial_remainders_and_transcendentals() {
 /// comparison says so on every draw.
 #[test]
 fn load_the_environment_back() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let mut cases = Vec::new();
     for (what, wide, store, load) in [
         ("m28byte", true, Code::Fnstenv_m28byte, Code::Fldenv_m28byte),
@@ -1601,9 +1575,7 @@ fn load_the_environment_back() {
         ));
     }
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Env, cases);
 }
 
 /// `FBSTP` and `FBLD`: the packed-decimal round trip, over a drawn integer.

@@ -38,6 +38,20 @@ fn record_stack_underflow(fpu: &mut crate::cpu::FpuState, family: &str) -> Resul
     Ok(())
 }
 
+/// Canonical FCW installed by guest control/environment loads. The legacy
+/// infinity-control bit (12) is retained even though it has no arithmetic
+/// effect. This is not a filter on direct client CPU-context interchange.
+fn loaded_x87_control_word(raw: u16) -> u16 {
+    (raw & 0x1f3f) | 0x0040
+}
+
+/// ES and B summarize pending *unmasked* exceptions, not the incoming
+/// image's summary bits. SF is not a seventh independent exception flag.
+fn refresh_x87_summary(fpu: &mut crate::cpu::FpuState) {
+    let pending = fpu.status_word & !fpu.control_word & 0x3f != 0;
+    fpu.status_word = (fpu.status_word & !0x8080) | if pending { 0x8080 } else { 0 };
+}
+
 /// The bytes of the 512-byte legacy save image that hold the **x87 state
 /// component** — component 0 of an XSAVE area: FCW, FSW, the abridged tag
 /// byte, the reserved byte and FOP/FIP/FDP at 0-23, then the eight ST slots at
@@ -446,15 +460,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// FST / FSTP: store ST(0), popping afterwards for the P forms.
     ///
-    /// `FSTPNCE` (`DD D8+i`, undocumented) is `FSTP ST(i)` with the "no check
-    /// for exceptions" the name expands to, and it shares this handler. That
-    /// sharing is a claim about the check rather than about the store: this
-    /// engine masks all six exceptions at `FNINIT` and models no mechanism for
-    /// delivering an unmasked one — the same exclusion `execute_fwait`
-    /// documents — so there is no check here for `FSTPNCE` to be skipping, and
-    /// the two are the same instruction under that assumption. Measured on the
-    /// host, `fstpnce st(1)` moves ST(0)'s value into ST(1) and pops, leaving
-    /// exactly the TOP and tag word `fstp st(1)` leaves.
+    /// On the tested AMD host the undocumented FSTPNCE (D9 D8+i) both
+    /// checks for an already pending exception and, when allowed to execute,
+    /// stores and pops like FSTP ST(i). Dispatch performs the wait check.
     pub(crate) fn execute_fst(&mut self, inst: &Instruction) -> Result<()> {
         let value = self.engine.cpu.fpu.read_st(0);
 
@@ -1204,7 +1212,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     pub(crate) fn execute_fldcw(&mut self, inst: &Instruction) -> Result<()> {
         let addr = self.calculate_memory_address(inst, 0)?;
-        self.engine.cpu.fpu.control_word = self.read_memory_sized(addr, 2)? as u16;
+        self.engine.cpu.fpu.control_word =
+            loaded_x87_control_word(self.read_memory_sized(addr, 2)? as u16);
+        refresh_x87_summary(&mut self.engine.cpu.fpu);
         Ok(())
     }
 
@@ -1279,9 +1289,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         pointer[..layout.pointer_width].copy_from_slice(&image[at..at + layout.pointer_width]);
 
         let fpu = &mut self.engine.cpu.fpu;
-        fpu.control_word = u16::from_le_bytes([image[0], image[1]]);
+        fpu.control_word = loaded_x87_control_word(u16::from_le_bytes([image[0], image[1]]));
         fpu.top = ((status_word >> 11) & 7) as u8;
         fpu.status_word = status_word & !0x3800;
+        refresh_x87_summary(fpu);
         fpu.last_instruction_pointer = u64::from_le_bytes(pointer);
         fpu.load_tag_word(tag_word);
         tag_word
@@ -1311,6 +1322,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.mem_write_with_hooks(addr, &image[..layout.len])?;
 
         self.engine.cpu.fpu.control_word |= 0x3F;
+        refresh_x87_summary(&mut self.engine.cpu.fpu);
         Ok(())
     }
 
@@ -2068,11 +2080,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// WAIT / FWAIT: check for pending *unmasked* floating-point exceptions and
     /// take them here rather than at the next x87 instruction.
     ///
-    /// This engine masks all six exceptions at `FNINIT` and models no mechanism
-    /// for delivering an unmasked one — `tests/differential/x87.rs` records
-    /// that as a deliberate exclusion, since an unmasked invalid operation
-    /// inside the oracle's stub would take the test process down. With nothing
-    /// to deliver, the architectural behaviour here *is* to do nothing.
+    /// Deliver no guest handler: like other architectural user-mode faults,
+    /// report #MF to the caller. Non-waiting FN operations may still inspect,
+    /// mask or clear the pending state and a client can then retry.
     ///
     /// It is not a decorative arm. `9B` is a prefix-shaped byte that the
     /// assembler emits ahead of the FN-forms to make `FSTENV`, `FSTCW`,
@@ -2084,7 +2094,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// FIP is deliberately *not* updated: WAIT is one of the control
     /// instructions the SDM excludes from that (Vol. 1, 8.1.8).
-    pub(crate) fn execute_fwait(&mut self) -> Result<()> {
+    pub(crate) fn check_x87_wait(&mut self, ip: u64) -> Result<()> {
+        let fpu = &self.engine.cpu.fpu;
+        if fpu.status_word & !fpu.control_word & 0x3f != 0 {
+            // Execution pre-advances RIP. Unlike a trap, #MF is restartable
+            // at the waiting instruction, not the instruction following it.
+            self.engine.cpu.rip = ip;
+            return Err(EmulatorError::FaultsInUserMode(
+                "pending unmasked x87 floating-point exception (#MF)".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -2143,16 +2162,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// `0xFF00`, where the architecture answers `0x7F00`, and this comment said
     /// "bits 0-7" so all three agreed with each other and with nothing else.
     ///
-    /// It is reachable rather than theoretical: `FXRSTOR` and `FRSTOR` load bit
-    /// 15 straight out of the image (both mask only `0x3800`), and `FNSTSW` and
-    /// `FXSAVE` hand it back, so a guest that restores a busy state and clears
-    /// it reads the bit back set.
-    ///
-    /// The differential oracle cannot catch this — `differential/x87.rs`
-    /// excludes FNCLEX deliberately — which is exactly why it survived. Found
-    /// by the review of the BMI batch, which went looking for the same shape of
-    /// defect after three of four hand-written BMI flag tests turned out to
-    /// assert the bug rather than the architecture.
+    /// A guest restore with sticky unmasked flags sets ES/B. FNCLEX clears
+    /// both, permitting a faulted waiting instruction to be retried.
     pub(crate) fn execute_fnclex(&mut self) -> Result<()> {
         self.engine.cpu.fpu.status_word &= !0x80FF;
         Ok(())
@@ -2249,9 +2260,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let abridged_tag = image[4];
 
         let fpu = &mut self.engine.cpu.fpu;
-        fpu.control_word = u16::from_le_bytes([image[0], image[1]]);
+        fpu.control_word = loaded_x87_control_word(u16::from_le_bytes([image[0], image[1]]));
         fpu.top = ((status_word >> 11) & 7) as u8;
         fpu.status_word = status_word & !0x3800;
+        refresh_x87_summary(fpu);
         for i in 0..8u8 {
             let off = 32 + i as usize * 16;
             let bytes: [u8; 10] = image[off..off + 10].try_into().expect("ten bytes");
