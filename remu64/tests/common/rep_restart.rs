@@ -385,10 +385,10 @@ fn rep_read_fault_flags_select_only_the_error_state_not_the_resumed_result() {
                 e.reg_read(Register::RFLAGS),
             )
         };
-        let si = |n| if op == 0xa6 { advance(SRC, n) } else { SRC };
+        let expected_source_index = |n| if op == 0xa6 { advance(SRC, n) } else { SRC };
         assert_eq!(
             state(&e),
-            (IP, 2, edge, si(good), control | expected),
+            (IP, 2, edge, expected_source_index(good), control | expected),
             "{form:?} {policy:?} good={good} denied={denied}"
         );
         if denied {
@@ -410,7 +410,7 @@ fn rep_read_fault_flags_select_only_the_error_state_not_the_resumed_result() {
                 end,
                 1,
                 advance(edge, 1),
-                si(good + 1),
+                expected_source_index(good + 1),
                 control | terminating
             ),
             "{form:?} after repair"
