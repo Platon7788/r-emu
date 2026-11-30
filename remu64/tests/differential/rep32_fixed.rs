@@ -110,7 +110,7 @@ impl Drop for Session {
     }
 }
 
-pub(super) struct Worker {
+pub(crate) struct Worker {
     dir: PathBuf,
     rows: usize,
     base: u32,
@@ -118,14 +118,14 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn base(&self) -> u64 {
+    pub(crate) fn base(&self) -> u64 {
         u64::from(self.base)
     }
-    pub(super) fn finish(&mut self, expected: usize) {
+    pub(crate) fn finish(&mut self, expected: usize) {
         assert_eq!(self.rows, expected);
         self.session.as_mut().unwrap().finish(expected);
     }
-    pub(super) fn build() -> Self {
+    pub(crate) fn build() -> Self {
         let root = std::env::temp_dir();
         let pid = std::process::id();
         let dir = (0u32..128)
@@ -199,7 +199,6 @@ impl Worker {
         worker
     }
     pub(super) fn observe(&mut self, plan: &Plan) -> (HostFault, Vec<u8>) {
-        let id = u32::try_from(self.rows).expect("PE32 row identifier");
         let b = &plan.bytes;
         let (word, prefix, opcode) = match b.as_slice() {
             [prefix, op] => (false, *prefix, *op),
@@ -227,24 +226,79 @@ impl Worker {
                 0xf2 => 1,
                 _ => panic!("bad repeat prefix"),
             };
-        let checked = |n: u64| u32::try_from(n).unwrap();
+        self.exchange(
+            op,
+            b,
+            [plan.rax, plan.rcx, plan.rsi, plan.rdi],
+            plan.rflags(),
+            &plan.page,
+        )
+    }
+    // CLI/STI have no data operands. Preserve the original drawn registers
+    // the fixture can observe, flags and the entire scratch window independently
+    // of the instruction's refusal; never accept a different exception as parity.
+    pub(crate) fn privilege(
+        &mut self,
+        opcode: u8,
+        state: &crate::X86State,
+        stack: &[u8],
+    ) -> HostFault {
+        let op = match opcode {
+            0xfa => 30,
+            0xfb => 31,
+            _ => panic!("not CLI/STI"),
+        };
+        let regs = [0, 1, 6, 7].map(|i| state.gpr[i]);
+        let mut page = [0; PAGE as usize];
+        page[crate::STACK_LO..crate::STACK_HI].copy_from_slice(stack);
+        let (f, after) = self.exchange(op, &[opcode], regs, state.rflags, &page);
+        assert_eq!(after, page, "CLI/STI changed native data");
+        assert_eq!(f.code, 0xc0000096, "not a privileged-instruction exception");
+        assert!(
+            f.address != 0 && f.address == f.rip,
+            "not the native subject EIP"
+        );
+        assert_eq!(f.cs & 3, 3, "not CPL 3");
+        let mask = crate::state::STATE_FLAGS | 0x3202; // IF, IOPL and bit 1
+        assert_eq!(
+            u64::from(f.eflags) & mask,
+            state.rflags & mask,
+            "CLI/STI changed native flags"
+        );
+        assert_eq!(
+            [f.rax, f.rcx, f.rsi, f.rdi],
+            regs,
+            "CLI/STI changed native registers"
+        );
+        f
+    }
+    fn exchange(
+        &mut self,
+        op: u32,
+        b: &[u8],
+        regs: [u64; 4],
+        flags: u64,
+        page: &[u8],
+    ) -> (HostFault, Vec<u8>) {
+        let id = u32::try_from(self.rows).expect("PE32 row identifier");
+        let [ax, cx, si, di] = regs.map(|n| u32::try_from(n).unwrap());
         let header = [
-            0x32504552,
+            MAGIC,
             id,
             self.base,
             op,
-            checked(plan.rax),
-            checked(plan.rcx),
-            checked(plan.rsi),
-            checked(plan.rdi),
-            checked(plan.rflags()),
+            ax,
+            cx,
+            si,
+            di,
+            u32::try_from(flags).unwrap(),
         ];
-        assert_eq!(plan.page.len(), PAGE as usize);
-        let mut input = Vec::with_capacity(36 + PAGE as usize);
+        assert_eq!(page.len(), PAGE as usize);
+        let mut input = Vec::with_capacity(36 + page.len());
         for x in header {
             input.extend(x.to_le_bytes());
         }
-        input.extend(&plan.page);
+        input.extend(page);
         // No executable path or instruction bytes are accepted over the pipe.
         let session = self.session.as_ref().unwrap();
         session
@@ -257,8 +311,7 @@ impl Worker {
         assert_eq!(
             raw.len(),
             16 * 4 + PAGE as usize,
-            "{}: incomplete/extra observation",
-            plan.name
+            "incomplete/extra PE32 observation"
         );
         let mut words = [0u32; 16];
         for (x, chunk) in words.iter_mut().zip(raw[..64].as_chunks::<4>().0) {
@@ -286,7 +339,7 @@ impl Worker {
             eflags: words[12],
             cs: words[13] as u16,
             ss: words[14] as u16,
-            access: Some(HostAccess {
+            access: (op < 30).then_some(HostAccess {
                 kind: v(6),
                 address: v(7),
             }),

@@ -708,6 +708,7 @@ fn popfd_at_cpl3_leaves_if_and_iopl_alone() {
 /// each blob is the instruction and nothing else.
 #[test]
 fn cli_and_sti_fault_at_cpl3_in_the_mode() {
+    #[cfg(not(target_env = "msvc"))]
     if !host_supports_mode32() {
         return;
     }

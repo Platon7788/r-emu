@@ -23,8 +23,10 @@ DECL(scas);
 DECL(cmps);
 #define SIX(n)                                                                 \
   op##n##bf3, op##n##bf2, op##n##wf3, op##n##wf2, op##n##df3, op##n##df2
+void op_cli(void), op_sti(void);
+enum { CLI_ID = 30, STI_ID };
 static void (*const operations[])(void) = {SIX(movs), SIX(stos), SIX(lods),
-                                           SIX(scas), SIX(cmps)};
+                                           SIX(scas), SIX(cmps), op_cli, op_sti};
 enum { TAG, ID, BASE, OP, AX, CX, SI, DI, FL, IN_WORDS };
 enum {
   OUT_TAG,
@@ -50,17 +52,23 @@ static unsigned op;
 static int at_subject(EXCEPTION_POINTERS *e) {
   const EXCEPTION_RECORD *rec = e->ExceptionRecord;
   const CONTEXT *c = e->ContextRecord;
-  const unsigned len = (op % 6) / 2 == 1 ? 3 : 2;
+  const int privilege = op == CLI_ID || op == STI_ID;
+  const unsigned len = privilege ? 1 : (op % 6) / 2 == 1 ? 3 : 2;
   __asm { cld }
-  if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
-                rec->NumberParameters != 2 || !site ||
-                rec->ExceptionAddress != site ||
-                c->Eip != (uintptr_t)site) return EXCEPTION_CONTINUE_SEARCH;
+  if (!site || rec->ExceptionAddress != site || c->Eip != (uintptr_t)site)
+    return EXCEPTION_CONTINUE_SEARCH;
+  if (privilege) {
+    if (rec->ExceptionCode != EXCEPTION_PRIV_INSTRUCTION || rec->NumberParameters != 0)
+      return EXCEPTION_CONTINUE_SEARCH;
+  } else {
+    if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters != 2)
+      return EXCEPTION_CONTINUE_SEARCH;
+    reply[KIND] = rec->ExceptionInformation[0];
+    reply[BAD_ADDRESS] = rec->ExceptionInformation[1];
+  }
   reply[IP] = c->Eip;
   reply[AT] = (uintptr_t)rec->ExceptionAddress;
   reply[ERR] = rec->ExceptionCode;
-  reply[KIND] = rec->ExceptionInformation[0];
-  reply[BAD_ADDRESS] = rec->ExceptionInformation[1];
   reply[EAX_] = c->Eax;
   reply[ECX_] = c->Ecx;
   reply[ESI_] = c->Esi;
@@ -104,17 +112,21 @@ int main(void) {
       break;
     if (got != sizeof in || fread(bytes, PAGE, 1, stdin) != 1)
       return 2;
-    if (in[BASE] != base || in[ID] != processed || processed >= 4096)
+    if (in[BASE] != base || in[ID] != processed || processed == UINT32_MAX)
       return 3;
-    if (in[TAG] != MAGIC || in[OP] >= 30 || in[CX] != N ||
+    if (in[TAG] != MAGIC || in[OP] >= ARRAYSIZE(operations) ||
         (in[FL] & ~(FLAGS | 0x202u)) || (in[FL] & 0x202u) != 0x202u ||
         base < 0x10000000u || base >= 0x20000000u || (base & 65535u))
       return 3;
     // Even a nonfaulting count-six dword operation must stay in our three
     // reserved data pages, in either direction. No external pointer is used.
-    for (unsigned k = SI; k <= DI; k++)
-      if (in[k] < base + 24 || in[k] > base + 3 * PAGE - 25)
-        return 4;
+    if (in[OP] < CLI_ID) {
+      if (processed >= 4096 || in[CX] != N)
+        return 3;
+      for (unsigned k = SI; k <= DI; k++)
+        if (in[k] < base + 24 || in[k] > base + 3 * PAGE - 25)
+          return 4;
+    }
     memset(reply, 0, sizeof reply);
     memcpy(area + PAGE, bytes, PAGE);
     op = in[OP];
@@ -129,7 +141,7 @@ int main(void) {
     __try {
       operations[op]();
       return 6;
-    } // an unexpectedly completed REP is not an observation
+    } // an unexpectedly completed subject is not an observation
     __except (at_subject(GetExceptionInformation())) {
     }
     if (fwrite(reply, sizeof reply, 1, stdout) != 1 ||

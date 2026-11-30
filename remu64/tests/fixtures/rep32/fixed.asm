@@ -17,7 +17,10 @@ fixed macro procname, first, second, third
         push init_flags
         popfd
     subject:
-        db first, second
+        db first
+        ifnb <second>
+            db second
+        endif
         ifnb <third>
             db third
         endif
@@ -33,6 +36,9 @@ family macro id, byteop, wideop
     fixed op&id&df3, 0f3h, wideop
     fixed op&id&df2, 0f2h, wideop
 endm
+; No operands, memory accesses or recovery path: user-mode CLI/STI must fault.
+fixed op_cli, 0fah
+fixed op_sti, 0fbh
 family movs, 0a4h, 0a5h
 family stos, 0aah, 0abh
 family lods, 0ach, 0adh

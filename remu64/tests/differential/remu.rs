@@ -151,6 +151,82 @@ pub fn run_mode32(
     data_base: u64,
     stack: &[u8],
 ) -> remu64::Result<(X86State, Vec<u8>, u64)> {
+    let mut engine = prepare_mode32(insn, state, data_base, stack)?;
+    let end = CODE_BASE + insn.len() as u64;
+    engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)?;
+
+    let mut out = X86State::zeroed();
+    for (i, reg) in GPR_REGS.iter().enumerate() {
+        out.gpr[i] = engine.reg_read(*reg);
+    }
+    for (i, reg) in XMM_REGS.iter().enumerate() {
+        out.xmm[i] = engine.xmm_read(*reg);
+    }
+    out.rflags = engine.flags_read().bits();
+    out.mxcsr = engine.cpu.mxcsr;
+
+    let mut stack_out = vec![0u8; STACK_HI - STACK_LO];
+    engine
+        .memory
+        .read(data_base + STACK_LO as u64, &mut stack_out)?;
+
+    Ok((out, stack_out, engine.reg_read(Register::RIP)))
+}
+
+/// Use the same engine setup as the normal differential, but keep the engine
+/// after a refusal: accepting an error after changing IF is still wrong.
+pub(super) fn privilege_refusal(
+    insn: &[u8],
+    state: &X86State,
+    data_base: u64,
+    stack: &[u8],
+    native: &super::veh::HostFault,
+) -> remu64::EmulatorError {
+    let name = match insn {
+        [0xfa] => "Cli",
+        [0xfb] => "Sti",
+        _ => panic!("not a fixed privilege instruction"),
+    };
+    let mut engine = prepare_mode32(insn, state, data_base, stack).expect("privilege guest setup");
+    let error = engine
+        .emu_start(CODE_BASE, CODE_BASE + 1, 0, MAX_STEPS)
+        .expect_err("guest completed a user-mode CLI/STI");
+    assert!(
+        matches!(&error,remu64::EmulatorError::FaultsInUserMode(why) if why.split_whitespace().next()==Some(name)),
+        "expected {name} privilege refusal, got {error:?}"
+    );
+    // RF is applied by native exception dispatch; it isn't a result of CLI/STI.
+    let mask = super::state::STATE_FLAGS | super::state::RFLAGS_BASE | (3 << 12);
+    assert_eq!(
+        engine.flags_read().bits() & mask,
+        u64::from(native.eflags) & mask,
+        "{name}: guest flags at refusal"
+    );
+    let guest = [0, 1, 6, 7].map(|i| engine.reg_read(GPR_REGS[i]));
+    assert_eq!(
+        guest,
+        [native.rax, native.rcx, native.rsi, native.rdi],
+        "{name}: guest registers at refusal"
+    );
+    let mut page = [0u8; STACK_HI];
+    engine
+        .memory
+        .read(data_base, &mut page)
+        .expect("guest page after privilege fault");
+    // The PE32 witness already proved its whole data page still equals this input.
+    assert!(
+        page[..STACK_LO].iter().all(|b| *b == 0) && &page[STACK_LO..] == stack,
+        "{name}: guest data at refusal"
+    );
+    error
+}
+
+fn prepare_mode32(
+    insn: &[u8],
+    state: &X86State,
+    data_base: u64,
+    stack: &[u8],
+) -> remu64::Result<Engine<OwnedMemory>> {
     assert!(
         !(CODE_BASE..CODE_BASE + 0x1000).contains(&data_base),
         "oracle data page collided with the emulated code page"
@@ -201,25 +277,7 @@ pub fn run_mode32(
         engine.reg_write(reg, value as u64);
     }
 
-    let end = CODE_BASE + insn.len() as u64;
-    engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)?;
-
-    let mut out = X86State::zeroed();
-    for (i, reg) in GPR_REGS.iter().enumerate() {
-        out.gpr[i] = engine.reg_read(*reg);
-    }
-    for (i, reg) in XMM_REGS.iter().enumerate() {
-        out.xmm[i] = engine.xmm_read(*reg);
-    }
-    out.rflags = engine.flags_read().bits();
-    out.mxcsr = engine.cpu.mxcsr;
-
-    let mut stack_out = vec![0u8; STACK_HI - STACK_LO];
-    engine
-        .memory
-        .read(data_base + STACK_LO as u64, &mut stack_out)?;
-
-    Ok((out, stack_out, engine.reg_read(Register::RIP)))
+    Ok(engine)
 }
 
 /// Test-stand calibration, never a production CPU default. Pick one whole

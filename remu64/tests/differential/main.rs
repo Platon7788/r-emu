@@ -3849,7 +3849,7 @@ impl Harness {
     /// derivation, the same `strings::prepare`, the same `compare`, the same
     /// failure list.
     ///
-    /// **The caller must have established `mode32::host_supports_mode32`
+    /// **Except for the fixed PE32 privilege rows, the caller must have established `mode32::host_supports_mode32`
     /// first** — the excursion's far jump faults on a host that offers no
     /// 32-bit code segment, and a fault inside the stub takes the process down
     /// rather than failing a test.
@@ -3859,11 +3859,27 @@ impl Harness {
         // what runs rather than of what a grep finds. Off unless the census
         // run set its variable; it changes nothing else.
         census::record(&case.name);
-        let oracle = self.mode32.get_or_insert_with(Mode32Oracle::new);
-        oracle
-            .compile(&case.insn)
-            .unwrap_or_else(|e| panic!("failed to JIT 32-bit stub for {}: {e}", case.name));
-        let (data_base, rsp) = (oracle.data_base(), oracle.stack_pointer());
+        // Use a fixed ordinary PE32 subject only for the two operand-free
+        // privilege rows. All data generation, guest execution and accounting
+        // below remain shared with the rest of the original Mode32 suite.
+        #[cfg(target_env = "msvc")]
+        let mut fixed = (case.faults
+            && case.fault_byte.is_none()
+            && matches!(case.insn.as_slice(), [0xfa | 0xfb]))
+        .then(veh::FixedWorker::build);
+        #[cfg(target_env = "msvc")]
+        let fixed_page = fixed.as_ref().map(|w| w.base() + STACK_HI as u64);
+        #[cfg(not(target_env = "msvc"))]
+        let fixed_page: Option<u64> = None;
+        let (data_base, rsp) = if let Some(page) = fixed_page {
+            (page, page + STACK_OFF as u64)
+        } else {
+            let oracle = self.mode32.get_or_insert_with(Mode32Oracle::new);
+            oracle
+                .compile(&case.insn)
+                .unwrap_or_else(|e| panic!("failed to JIT 32-bit stub for {}: {e}", case.name));
+            (oracle.data_base(), oracle.stack_pointer())
+        };
 
         let mut rng = Rng::new(seed_for(self.seed, &case.name));
         let mut reported = false;
@@ -4050,16 +4066,19 @@ impl Harness {
                 t.observe(&input, &stack);
             }
 
-            let (native, native_stack) = self
-                .mode32
+            #[cfg(target_env = "msvc")]
+            let privilege_fault = fixed
                 .as_mut()
-                .expect("the Mode32 oracle was built above")
-                .run_with_draw(&input, &stack, Some((&case.name, iter)));
-            let host_fault = self
-                .mode32
-                .as_ref()
-                .expect("the Mode32 oracle was built above")
-                .last_fault();
+                .map(|w| w.privilege(case.insn[0], &input, &stack));
+            #[cfg(not(target_env = "msvc"))]
+            let privilege_fault: Option<veh::HostFault> = None;
+            let (native_result, host_fault) = if let Some(f) = privilege_fault {
+                (None, Some(f))
+            } else {
+                let oracle = self.mode32.as_mut().expect("Mode32 native oracle");
+                let result = oracle.run_with_draw(&input, &stack, Some((&case.name, iter)));
+                (Some(result), oracle.last_fault())
+            };
             if let Some(f) = host_fault
                 && first_native_fault
             {
@@ -4074,7 +4093,12 @@ impl Harness {
                 );
             }
             if case.faults || host_fault.is_some() {
-                let refusal = remu::run_mode32(&case.insn, &input, data_base, &stack).err();
+                let refusal = match privilege_fault {
+                    Some(f) => Some(remu::privilege_refusal(
+                        &case.insn, &input, data_base, &stack, &f,
+                    )),
+                    None => remu::run_mode32(&case.insn, &input, data_base, &stack).err(),
+                };
                 if let Some(t) = &mut faulting {
                     t.draws += 1;
                     t.remu_refused += usize::from(refusal.is_some());
@@ -4102,6 +4126,7 @@ impl Harness {
                 }
                 continue;
             }
+            let (native, native_stack) = native_result.expect("nonfaulting draw must return state");
             if let Some(t) = &mut strings {
                 let count = t.plan.count_of(&input);
                 let walked = count > 0;
@@ -4166,6 +4191,11 @@ impl Harness {
             }
         }
 
+        #[cfg(target_env = "msvc")]
+        if let Some(mut worker) = fixed {
+            worker.finish(self.iters);
+            eprintln!("PE32 {}: {} subject faults compared", case.name, self.iters);
+        }
         if let Some(t) = bcd {
             self.bcd_reach.push(t);
         }

@@ -1399,7 +1399,7 @@ mod rep_state_at_a_fault {
     }
 
     #[cfg(target_env = "msvc")]
-    mod fixed_worker {
+    pub(super) mod fixed_worker {
         use super::{HostAccess, HostFault, PAGE, Plan};
         include!("rep32_fixed.rs");
     }
@@ -2006,3 +2006,6 @@ mod rep_state_at_a_fault {
         }
     }
 }
+
+#[cfg(target_env = "msvc")]
+pub(crate) use rep_state_at_a_fault::fixed_worker::Worker as FixedWorker;
