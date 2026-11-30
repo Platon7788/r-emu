@@ -705,12 +705,6 @@ struct Called {
     tests_run: BTreeMap<String, usize>,
     /// How many binaries were run.
     binaries: usize,
-    /// Test targets with no built binary. Must be empty: a missing binary is
-    /// an un-measured population, not an empty one.
-    missing: Vec<String>,
-    /// Test targets whose built binary is older than its own source, or older
-    /// than the library it links. Must be empty for the same reason.
-    stale: Vec<String>,
     /// Binaries that produced no libtest result line, so they did not run.
     silent: Vec<String>,
     /// Binaries that ran but did not pass, each with why ([`census_sibling::child_failed`]).
@@ -737,18 +731,34 @@ struct Called {
     slowest: Vec<(std::time::Duration, String)>,
 }
 
+/// A missing or stale sibling makes the whole measurement inadmissible.
+#[derive(Debug)]
+struct IncompleteRoster {
+    missing: Vec<String>,
+    stale: Vec<String>,
+}
+
+fn measure_if_current<T>(
+    found: &BTreeMap<String, PathBuf>,
+    missing: Vec<String>,
+    stale: Vec<String>,
+    measure: impl FnOnce(&BTreeMap<String, PathBuf>) -> T,
+) -> Result<T, IncompleteRoster> {
+    if missing.is_empty() && stale.is_empty() {
+        Ok(measure(found))
+    } else {
+        Err(IncompleteRoster { missing, stale })
+    }
+}
+
 /// Re-run every counted test binary with the API census switched on, and read
 /// back which emulated APIs each one called.
 ///
 /// Cached, because more than one test below reads it and spawning the suite
 /// twice would be minutes of nothing.
-fn api_census() -> &'static Called {
+fn api_census(found: &BTreeMap<String, PathBuf>) -> &'static Called {
     static RUN: OnceLock<Called> = OnceLock::new();
     RUN.get_or_init(|| {
-        let stems = census_targets();
-        let (found, missing) = newest_sibling_binaries(&stems);
-        let stale = stale_sibling_binaries(&found);
-
         let mut silent = Vec::new();
         let mut failed = Vec::new();
         let mut unwritten = Vec::new();
@@ -759,7 +769,7 @@ fn api_census() -> &'static Called {
         let mut by_test: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut unattributed: Vec<String> = Vec::new();
         let mut tests_run: BTreeMap<String, usize> = BTreeMap::new();
-        for (stem, exe) in &found {
+        for (stem, exe) in found {
             // One file per binary rather than one shared file appended to by
             // twenty processes. The per-binary attribution is the whole of
             // `PER_BINARY_UNNAMED_CEILING`, and a shared file cannot say who
@@ -852,8 +862,6 @@ fn api_census() -> &'static Called {
             unattributed,
             tests_run,
             binaries: found.len(),
-            missing,
-            stale,
             silent,
             failed,
             unwritten,
@@ -1649,34 +1657,36 @@ fn the_population_nothing_calls() {
         population.len()
     );
 
-    let called = api_census();
-    let unmeasured = called.missing.len() + called.stale.len();
-    if unmeasured > 0 && !strict {
-        report(&format!(
-            "\nthe population nothing calls: NOT MEASURED — {} of this crate's \
+    let stems = census_targets();
+    let (found, missing) = newest_sibling_binaries(&stems);
+    let stale = stale_sibling_binaries(&found);
+    let called = match measure_if_current(&found, missing, stale, api_census) {
+        Ok(called) => called,
+        Err(incomplete) if !strict => {
+            report(&format!(
+                "\nthe population nothing calls: NOT MEASURED — {} of this crate's \
              test binaries are not built and {} are older than the source they \
              were built from, so no number is reported. Run `cargo test -p rdex` \
              (or the whole workspace) rather than `--test api_census` alone; \
              {REQUIRE_API_CENSUS}=1 makes this a failure, and `cargo xtask gate` \
              sets it.\n",
-            called.missing.len(),
-            called.stale.len()
-        ));
-        return;
-    }
-    assert!(
-        called.missing.is_empty(),
-        "{REQUIRE_API_CENSUS} is set, so a test target with no built binary is a \
+                incomplete.missing.len(),
+                incomplete.stale.len()
+            ));
+            return;
+        }
+        Err(incomplete) if !incomplete.missing.is_empty() => panic!(
+            "{REQUIRE_API_CENSUS} is set, so a test target with no built binary is a \
          failure rather than a smaller population: {:?}",
-        called.missing
-    );
-    assert!(
-        called.stale.is_empty(),
-        "{REQUIRE_API_CENSUS} is set, and these test binaries are older than the \
+            incomplete.missing
+        ),
+        Err(incomplete) => panic!(
+            "{REQUIRE_API_CENSUS} is set, and these test binaries are older than the \
          source they were built from, so the number below would be taken over a \
          tree that no longer exists: {:?}",
-        called.stale
-    );
+            incomplete.stale
+        ),
+    };
     report(&format!(
         "\napi_census: the slowest re-run children (each killed only after {} s without progress, or at a {} s backstop): {}\n",
         CHILD_STALL.as_secs(),
@@ -2507,6 +2517,39 @@ fn only_the_dump_fixture_and_the_i686_children_reach_minidumpwritedump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_roster_stops_before_dispatch_unless_complete() {
+        let found = BTreeMap::from([("ready".into(), PathBuf::from("ready.exe"))]);
+        for (missing, stale) in [(false, false), (false, true), (true, false), (true, true)] {
+            let names = |present: bool, name: &str| {
+                present
+                    .then(|| name.to_owned())
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            };
+            let mut calls = 0;
+            let result = measure_if_current(
+                &found,
+                names(missing, "absent"),
+                names(stale, "old"),
+                |map| {
+                    calls += 1;
+                    assert_eq!(map, &found);
+                    17
+                },
+            );
+            assert_eq!(calls, usize::from(!missing && !stale));
+            match result {
+                Ok(value) => assert_eq!(value, 17),
+                Err(e) => {
+                    assert!(missing || stale);
+                    assert_eq!(e.missing, names(missing, "absent"));
+                    assert_eq!(e.stale, names(stale, "old"));
+                }
+            }
+        }
+    }
 
     /// A row the child reported it could not write is read back with its
     /// reason, keyed as `census_rows` keys a written one.
