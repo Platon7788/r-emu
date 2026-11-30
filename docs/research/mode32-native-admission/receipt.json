@@ -1,0 +1,203 @@
+{
+  "engine_base": "ccfa560f",
+  "frozen_reproducer_base": "64427fe9",
+  "control": {
+    "events": 28,
+    "arg0": 1,
+    "log_sha256": "6ac94336b95285bc30aad29d1936e96fa91aa1873c6025c66c3b48c4b0cedb82"
+  },
+  "paired": [
+    {
+      "run": 1,
+      "kind": "plain",
+      "test": "FAILED",
+      "setup": [
+        [
+          "1481",
+          "0x431",
+          "unknown(3)"
+        ]
+      ],
+      "raw": [],
+      "exit": 101,
+      "log_sha256": "0c201758297d1f043c7d6caf7b49f76c23a36ac9873d580311aad6dfb38f0bf4"
+    },
+    {
+      "run": 2,
+      "kind": "debug",
+      "test": "ok",
+      "setup": [],
+      "raw": [],
+      "exit": 0,
+      "log_sha256": "4316ea0009efdd962e670ec92703fd26461efc862d3e1f79835e20e7e8b86ccd"
+    },
+    {
+      "run": 3,
+      "kind": "debug",
+      "test": "ok",
+      "setup": [],
+      "raw": [],
+      "exit": 0,
+      "log_sha256": "d98269ddfb2e941466780a951445049f997bac2efa4c19bdc3fc3288ad47878e"
+    },
+    {
+      "run": 4,
+      "kind": "plain",
+      "test": "FAILED",
+      "setup": [
+        [
+          "980",
+          "0x431",
+          "unknown(3)"
+        ]
+      ],
+      "raw": [],
+      "exit": 101,
+      "log_sha256": "b88d4b33389abd2d39f4a1fdd2f1af2ee6290c75cc61d1f355b37a1d169dc4a3"
+    },
+    {
+      "run": 5,
+      "kind": "plain",
+      "test": "FAILED",
+      "setup": [
+        [
+          "3441",
+          "0x431",
+          "unknown(3)"
+        ]
+      ],
+      "raw": [],
+      "exit": 101,
+      "log_sha256": "7c0d716b3d535e4a86899e4fb1c997076a72e442ad7449f6e1dce99ecda3994a"
+    },
+    {
+      "run": 6,
+      "kind": "debug",
+      "test": "ok",
+      "setup": [],
+      "raw": [],
+      "exit": 0,
+      "log_sha256": "d2bde4a5cd240c4d175bc2a8ff775b163da9a2e7ba006cd61b61524593dc3c51"
+    },
+    {
+      "run": 7,
+      "kind": "debug",
+      "test": "ok",
+      "setup": [],
+      "raw": [],
+      "exit": 0,
+      "log_sha256": "64d51a5a57608b27980204727745ae3a06063a2966f0928812f23b7ec90ae50d"
+    },
+    {
+      "run": 8,
+      "kind": "plain",
+      "test": "FAILED",
+      "setup": [
+        [
+          "807",
+          "0x431",
+          "unknown(3)"
+        ]
+      ],
+      "raw": [],
+      "exit": 101,
+      "log_sha256": "88ed7d5f9af44e85400b4c3f9cc2a9620bc9535c2d0535f017aa8b412f30b94b"
+    }
+  ],
+  "sdk_without_debugger": [
+    {
+      "exit": 101,
+      "sdk": [
+        "c0000005",
+        "2",
+        "20050431",
+        "3",
+        "0"
+      ],
+      "harness": [
+        [
+          "438",
+          "20050431",
+          "0x431",
+          "3",
+          "0x0"
+        ]
+      ],
+      "sha256": "7fe7c6838dfc188b86b2ff0a23e9e4b691ba3f0f8c4e5b9b84b33b2eb6f2d01f"
+    },
+    {
+      "exit": 101,
+      "sdk": [
+        "c0000005",
+        "2",
+        "20050431",
+        "3",
+        "0"
+      ],
+      "harness": [
+        [
+          "403",
+          "20050431",
+          "0x431",
+          "3",
+          "0x0"
+        ]
+      ],
+      "sha256": "36b4a2dd1ee37136d07804f26620e7a45976cc3437dc67d328a82b135c5819b1"
+    },
+    {
+      "exit": 101,
+      "sdk": [
+        "c0000005",
+        "2",
+        "20050431",
+        "3",
+        "0"
+      ],
+      "harness": [
+        [
+          "739",
+          "20050431",
+          "0x431",
+          "3",
+          "0x0"
+        ]
+      ],
+      "sha256": "0ee2744fecd182c4b4cf032cb5fba8cd03bc4f13f4ddcff2a8d45081a076c849"
+    },
+    {
+      "exit": 101,
+      "sdk": [
+        "c0000005",
+        "2",
+        "20050431",
+        "3",
+        "0"
+      ],
+      "harness": [
+        [
+          "692",
+          "20050431",
+          "0x431",
+          "3",
+          "0x0"
+        ]
+      ],
+      "sha256": "b7c45db78d0983571f2fdc7cc69963a80c33aca458f46169f7bbc3b969c5edae"
+    }
+  ],
+  "live": {
+    "rows": 320,
+    "fields": [
+      "EAX",
+      "flags & 0xcd5"
+    ],
+    "rejected": {
+      "short_exit_zero": "expected 320 rows, got 319",
+      "duplicate": "mismatch at row 17",
+      "wrong_bit": "mismatch at row 17"
+    },
+    "pe32_sha256": "d31b6cc44b15612a7c9818334d4673490938a8fbf6c193fb8eef972a622280d8",
+    "remu_sha256": "f9cf0e8d07e9d92fca33395d1ec4f18f714e8ca81bc0d142e93892b5992a0d4a"
+  }
+}
