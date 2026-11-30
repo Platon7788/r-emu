@@ -14,6 +14,7 @@ mod symbol_store;
 pub(crate) mod test_run;
 mod test_summary;
 pub(crate) mod tree;
+mod witness;
 pub(crate) mod x86_optout_host;
 
 use crate::facts::{FACTS_MARKER_REF, MarkerOutcome, advance_facts_marker, run_api_step};
@@ -204,7 +205,14 @@ fn check_gate_host() -> Result<records::Records, String> {
     let room_line = room_pass_line(&facts);
     let optout_line = x86_optout_host_pass_line(&facts);
     preflight(facts)?;
-    let records = records::qualified_records(&workspace_root())?;
+    let workspace = workspace_root();
+    let records = records::qualified_records(&workspace)?;
+    if let Some(path) = witness::qualify(
+        &workspace.join(witness::PIN),
+        &symbol_store::symbol_store_roots(),
+    )? {
+        eprintln!("qualified exact-key store witness: {}", path.display());
+    }
     eprintln!(
         "dump-folder records: {} ({} files)",
         records.digest(),

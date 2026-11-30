@@ -27,3 +27,4 @@ StringEncryptionFun_x64.dmp
 
 # Optional checkout-local identity of the qualified dump records
 /local-records/gate-records.sha256
+/local-records/gate-store-witness.tsv

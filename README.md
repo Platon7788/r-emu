@@ -374,6 +374,18 @@ not update the pin just to silence a refusal. The pin verifies records, not
 the symbol store or test results. Without a pin, the normal corpus checks and
 the end-of-run check for changed records still apply.
 
+If that corpus also needs a particular CRT image in the symbol store, put one
+UTF-8 tab-separated row in `local-records/gate-store-witness.tsv`:
+`DLL-basename<TAB>PE-store-key<TAB>full-SHA-256`. Take the key and hash from
+the independently qualified image, not from the candidate being checked. The
+key is the eight hex timestamp digits plus the unpadded nonzero hex image
+size. Use a simple DLL stem (ASCII letters/digits, hyphens, underscores).
+Both gate commands check the first occupied exact key in the consumer's store
+order. A missing, unreadable or different image fails before the build steps.
+This optional check reads at most 64 MiB of image data plus a one-byte size
+probe. It neither downloads nor loads the DLL and does not replace the corpus
+tests' PE identity, signature or restoration checks.
+
 
 **Enable the pre-push hook once per clone:**
 

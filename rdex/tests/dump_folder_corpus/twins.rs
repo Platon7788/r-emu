@@ -750,6 +750,47 @@ mod tests {
     }
 
     #[test]
+    fn first_exact_key_with_wrong_bytes_does_not_fall_through() {
+        let id = Identity {
+            name: "fixture.dll".into(),
+            bitness: 32,
+            timestamp: 0x1234abcd,
+            size: 0x5a00,
+        };
+        let dir = std::env::temp_dir().join(format!("rdex-first-key-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let roots = [dir.join("first"), dir.join("second")];
+        let relative = Path::new(&id.name).join(id.store_key()).join(&id.name);
+        let first = roots[0].join(&relative);
+        let second = roots[1].join(&relative);
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+        let good = fixture_bytes(&id);
+        let mut other = good.clone();
+        other[0x180] ^= 1; // Identical PE identity, different bytes.
+        std::fs::write(&second, &good).unwrap();
+        let check = || {
+            Lookup::with_locations(roots.to_vec(), Vec::new()).resolve_with(
+                &id,
+                &mut host_files::HostFiles::new(),
+                |_, _, bytes| {
+                    if bytes == good {
+                        Ok(Tier::EmbeddedValid)
+                    } else {
+                        Err("wrong fixture bytes".into())
+                    }
+                },
+            )
+        };
+        assert!(matches!(check(), Ok(Outcome::Available(_))));
+        std::fs::write(&first, other).unwrap();
+        assert_eq!(check().unwrap_err(), "wrong fixture bytes");
+        std::fs::write(&first, b"not an image").unwrap();
+        assert!(check().unwrap_err().contains("wrong PE identity"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_unlisted_missing_identity_is_red_not_an_unavailable_pass() {
         if !records_available() {
             return;
