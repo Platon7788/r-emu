@@ -1,0 +1,906 @@
+{
+  "host": "AMD Ryzen 9 9950X3D, Windows x64, default scheduling",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "command": [
+    "cargo",
+    "+stable",
+    "xtask",
+    "bench"
+  ],
+  "scope": "Separate stock runs, not contemporaneous ABBA or Unicorn. Medians in ns/guest instruction; stock decisions use workload minima.",
+  "profile_inputs": {
+    "Cargo.toml": "85b655b1370d9dbc158b3d708ad7123998f772e5bd47a54f0ae6744122c2fea2",
+    "Cargo.lock": "ef929ead5474f070f5d88a0dfab1db8005004863b67ed3cba3964fe5cb318f87",
+    "rust-toolchain.toml": "d09b36e7116fc634a1248822e83c973190bfc22a2f44a99961b814cf6ca131ea",
+    ".cargo/config.toml": "564778707bc73ef074105f474c919f815ddd7f6de2cef73835ff31df51676130",
+    "remu64/benches/ratios.rs": "41fe09977d6010964cf9fb4000809444f730cfa6a8f5d9a1c30314bf77e9d4f3",
+    "remu64/benches/common/mod.rs": "1d04b7070d842c17458b80f957279e504a848024f079617f165ee28be7ac7f4d",
+    "remu64/benches/perf.recorded": "2c2522565e559d66a714b4777ee66e481caee391c7984fc4995d5a03609abcee"
+  },
+  "runs": [
+    {
+      "revision": "4657ff17f115ba68b90dc27e17e29022b14543a2",
+      "source_digest": "6abafaa2e4f7fd00",
+      "rust_files": 40,
+      "exe_sha256": "d6bf79e50f3317f41f7f53b1d54c875a3d7b95bfb77a7b4626f3002ca3489d4c",
+      "stderr_sha256": "0e56638bf509201903a93d1f8065bb70cf5358d4847425a966562f7567377f3a",
+      "stock_exit": 1,
+      "median_ns_and_spread_percent": {
+        "hot_loop": [
+          [
+            23.91,
+            3.0
+          ],
+          [
+            24.14,
+            1.7
+          ]
+        ],
+        "straight_line": [
+          [
+            25.44,
+            2.7
+          ],
+          [
+            25.51,
+            1.9
+          ]
+        ],
+        "cold_line": [
+          [
+            42.02,
+            5.1
+          ],
+          [
+            41.08,
+            1.1
+          ]
+        ],
+        "decode": [
+          [
+            16.52,
+            2.8
+          ],
+          [
+            16.45,
+            1.0
+          ]
+        ],
+        "fetch": [
+          [
+            8.99,
+            7.6
+          ],
+          [
+            8.93,
+            2.0
+          ]
+        ],
+        "inst_bytes_buf": [
+          [
+            3.16,
+            3.1
+          ],
+          [
+            3.14,
+            1.7
+          ]
+        ],
+        "exec_check": [
+          [
+            2.48,
+            8.3
+          ],
+          [
+            2.15,
+            3.0
+          ]
+        ]
+      },
+      "ratios": {
+        "decode_share": [
+          [
+            0.7012,
+            "MOVED"
+          ],
+          [
+            0.6809,
+            "MOVED"
+          ]
+        ],
+        "straight_vs_hot": [
+          [
+            1.0654,
+            "MOVED"
+          ],
+          [
+            1.0549,
+            "MOVED"
+          ]
+        ],
+        "cold_vs_hot": [
+          [
+            1.7713,
+            "MOVED"
+          ],
+          [
+            1.6984,
+            "MOVED"
+          ]
+        ],
+        "modelled_share": [
+          [
+            1.424,
+            "MOVED"
+          ],
+          [
+            1.3599,
+            "MOVED"
+          ]
+        ]
+      }
+    },
+    {
+      "revision": "1ee81ee5b9f7722ef7ffa0c3dbbdfcbe97924db7",
+      "source_digest": "7d262bdeaa65177e",
+      "rust_files": 41,
+      "exe_sha256": "e07dcd3dd6fddeba4a7d6d465119a5438991462b894d446c98eff9df63dcc7ca",
+      "stderr_sha256": "8050f488f5e0abeaf22f7b92cdb8363ac529e0a8025712547b5df9e3d4471959",
+      "stock_exit": 1,
+      "median_ns_and_spread_percent": {
+        "hot_loop": [
+          [
+            24.66,
+            1.8
+          ],
+          [
+            24.25,
+            2.0
+          ]
+        ],
+        "straight_line": [
+          [
+            26.12,
+            2.0
+          ],
+          [
+            27.14,
+            1.3
+          ]
+        ],
+        "cold_line": [
+          [
+            44.84,
+            1.6
+          ],
+          [
+            43.65,
+            1.4
+          ]
+        ],
+        "decode": [
+          [
+            16.55,
+            1.9
+          ],
+          [
+            16.52,
+            1.3
+          ]
+        ],
+        "fetch": [
+          [
+            8.97,
+            1.5
+          ],
+          [
+            8.97,
+            1.1
+          ]
+        ],
+        "inst_bytes_buf": [
+          [
+            3.32,
+            1.2
+          ],
+          [
+            3.15,
+            0.4
+          ]
+        ],
+        "exec_check": [
+          [
+            2.16,
+            3.3
+          ],
+          [
+            2.16,
+            1.6
+          ]
+        ]
+      },
+      "ratios": {
+        "decode_share": [
+          [
+            0.672,
+            "MOVED"
+          ],
+          [
+            0.6812,
+            "MOVED"
+          ]
+        ],
+        "straight_vs_hot": [
+          [
+            1.0574,
+            "MOVED"
+          ],
+          [
+            1.1156,
+            "MOVED"
+          ]
+        ],
+        "cold_vs_hot": [
+          [
+            1.8147,
+            "MOVED"
+          ],
+          [
+            1.8001,
+            "MOVED"
+          ]
+        ],
+        "modelled_share": [
+          [
+            1.3473,
+            "MOVED"
+          ],
+          [
+            1.3595,
+            "MOVED"
+          ]
+        ]
+      }
+    },
+    {
+      "revision": "5497eba70b275d903484bede128822e3635fc265",
+      "source_digest": "e32bd58d9d034c8a",
+      "rust_files": 42,
+      "exe_sha256": "41b1ce96b7bbd7786e4ac80f574bbc44288811f5d65261a9ef81d71190ac1e7c",
+      "stderr_sha256": "60936e45bcaeec8b9530f1f75e6302813c33a5b4c567962f2a4c5ed80d866341",
+      "stock_exit": 1,
+      "median_ns_and_spread_percent": {
+        "hot_loop": [
+          [
+            25.58,
+            1.7
+          ],
+          [
+            25.6,
+            2.4
+          ]
+        ],
+        "straight_line": [
+          [
+            27.32,
+            2.7
+          ],
+          [
+            27.19,
+            2.4
+          ]
+        ],
+        "cold_line": [
+          [
+            48.44,
+            2.4
+          ],
+          [
+            47.2,
+            0.7
+          ]
+        ],
+        "decode": [
+          [
+            16.38,
+            2.7
+          ],
+          [
+            16.58,
+            1.4
+          ]
+        ],
+        "fetch": [
+          [
+            9.01,
+            2.9
+          ],
+          [
+            8.98,
+            1.0
+          ]
+        ],
+        "inst_bytes_buf": [
+          [
+            3.15,
+            0.9
+          ],
+          [
+            3.32,
+            1.2
+          ]
+        ],
+        "exec_check": [
+          [
+            2.18,
+            5.9
+          ],
+          [
+            2.16,
+            1.6
+          ]
+        ]
+      },
+      "ratios": {
+        "decode_share": [
+          [
+            0.6444,
+            "MOVED"
+          ],
+          [
+            0.6482,
+            "MOVED"
+          ]
+        ],
+        "straight_vs_hot": [
+          [
+            1.0703,
+            "MOVED"
+          ],
+          [
+            1.0596,
+            "MOVED"
+          ]
+        ],
+        "cold_vs_hot": [
+          [
+            1.8912,
+            "MOVED"
+          ],
+          [
+            1.8464,
+            "MOVED"
+          ]
+        ],
+        "modelled_share": [
+          [
+            1.2916,
+            "MOVED"
+          ],
+          [
+            1.2989,
+            "MOVED"
+          ]
+        ]
+      }
+    },
+    {
+      "revision": "b6506392511fa1218365e325ebc223b83efac324",
+      "source_digest": "d4df7a1f6886d6e3",
+      "rust_files": 46,
+      "exe_sha256": "218d320f3a48ec33853255bfb70a8f45031befaf3618bd42b8685cfab34a2f62",
+      "stderr_sha256": "08d181b5eef85b2f1dd60ab53097aaf7b051f7004b1d733a34646648c38d38be",
+      "stock_exit": 1,
+      "median_ns_and_spread_percent": {
+        "hot_loop": [
+          [
+            26.81,
+            5.0
+          ],
+          [
+            26.94,
+            1.9
+          ]
+        ],
+        "straight_line": [
+          [
+            28.24,
+            1.7
+          ],
+          [
+            28.54,
+            10.0
+          ]
+        ],
+        "cold_line": [
+          [
+            46.85,
+            1.1
+          ],
+          [
+            46.86,
+            2.5
+          ]
+        ],
+        "decode": [
+          [
+            16.57,
+            10.9
+          ],
+          [
+            16.53,
+            2.7
+          ]
+        ],
+        "fetch": [
+          [
+            8.99,
+            1.6
+          ],
+          [
+            9.01,
+            2.3
+          ]
+        ],
+        "inst_bytes_buf": [
+          [
+            3.33,
+            1.6
+          ],
+          [
+            3.16,
+            2.1
+          ]
+        ],
+        "exec_check": [
+          [
+            2.19,
+            1.5
+          ],
+          [
+            2.23,
+            1.6
+          ]
+        ]
+      },
+      "ratios": {
+        "decode_share": [
+          [
+            0.6185,
+            "MOVED"
+          ],
+          [
+            0.614,
+            "MOVED"
+          ]
+        ],
+        "straight_vs_hot": [
+          [
+            1.0569,
+            "MOVED"
+          ],
+          [
+            1.057,
+            "MOVED"
+          ]
+        ],
+        "cold_vs_hot": [
+          [
+            1.7496,
+            "MOVED"
+          ],
+          [
+            1.7376,
+            "MOVED"
+          ]
+        ],
+        "modelled_share": [
+          [
+            1.2427,
+            "MOVED"
+          ],
+          [
+            1.2307,
+            "MOVED"
+          ]
+        ]
+      }
+    },
+    {
+      "revision": "7f5117e1b1e99aad4d8aa4dc781f06ac1bc0b281",
+      "source_digest": "0fd313162c27cd7f",
+      "rust_files": 48,
+      "exe_sha256": "5510da50942afb7c81b1314d55bd66750e5e626f654e3685a5245cebe9806bf0",
+      "stderr_sha256": "019704827e6ac71785390a5cc76101f2e20609890114b5e6b8dff857a5452e00",
+      "stock_exit": 1,
+      "median_ns_and_spread_percent": {
+        "hot_loop": [
+          [
+            30.33,
+            1.6
+          ],
+          [
+            30.34,
+            3.1
+          ]
+        ],
+        "straight_line": [
+          [
+            31.93,
+            2.6
+          ],
+          [
+            31.99,
+            2.4
+          ]
+        ],
+        "cold_line": [
+          [
+            49.26,
+            2.0
+          ],
+          [
+            50.12,
+            12.3
+          ]
+        ],
+        "decode": [
+          [
+            16.61,
+            0.7
+          ],
+          [
+            16.61,
+            3.0
+          ]
+        ],
+        "fetch": [
+          [
+            8.97,
+            1.4
+          ],
+          [
+            8.95,
+            1.0
+          ]
+        ],
+        "inst_bytes_buf": [
+          [
+            3.15,
+            1.2
+          ],
+          [
+            3.15,
+            0.7
+          ]
+        ],
+        "exec_check": [
+          [
+            2.18,
+            2.0
+          ],
+          [
+            2.18,
+            2.5
+          ]
+        ]
+      },
+      "ratios": {
+        "decode_share": [
+          [
+            0.5492,
+            "ok"
+          ],
+          [
+            0.5478,
+            "ok"
+          ]
+        ],
+        "straight_vs_hot": [
+          [
+            1.0506,
+            "MOVED"
+          ],
+          [
+            1.058,
+            "MOVED"
+          ]
+        ],
+        "cold_vs_hot": [
+          [
+            1.6281,
+            "ok"
+          ],
+          [
+            1.654,
+            "ok"
+          ]
+        ],
+        "modelled_share": [
+          [
+            1.0945,
+            "MOVED"
+          ],
+          [
+            1.0928,
+            "MOVED"
+          ]
+        ]
+      }
+    },
+    {
+      "revision": "02bb0fe95a82e4e5d806fc22fb732f6250204cc9",
+      "source_digest": "e2a94aa2322ed567",
+      "rust_files": 49,
+      "exe_sha256": "0a60724e31546c0d45ace214d223e8d6f2f89047f3abf21b08fb39a868eb6b76",
+      "stderr_sha256": "9aa36ddac6efa3cca588a18c385b0ca439e49674bfa2ef0e9f3ef37519e00fb8",
+      "stock_exit": 1,
+      "median_ns_and_spread_percent": {
+        "hot_loop": [
+          [
+            35.45,
+            1.8
+          ],
+          [
+            35.41,
+            0.5
+          ]
+        ],
+        "straight_line": [
+          [
+            35.63,
+            1.6
+          ],
+          [
+            35.32,
+            0.5
+          ]
+        ],
+        "cold_line": [
+          [
+            55.99,
+            1.7
+          ],
+          [
+            57.03,
+            4.7
+          ]
+        ],
+        "decode": [
+          [
+            16.68,
+            2.0
+          ],
+          [
+            16.52,
+            12.1
+          ]
+        ],
+        "fetch": [
+          [
+            9.04,
+            1.9
+          ],
+          [
+            8.99,
+            0.7
+          ]
+        ],
+        "inst_bytes_buf": [
+          [
+            3.16,
+            1.1
+          ],
+          [
+            3.15,
+            0.4
+          ]
+        ],
+        "exec_check": [
+          [
+            2.2,
+            18.9
+          ],
+          [
+            2.19,
+            1.1
+          ]
+        ]
+      },
+      "ratios": {
+        "decode_share": [
+          [
+            0.4666,
+            "MOVED"
+          ],
+          [
+            0.4671,
+            "MOVED"
+          ]
+        ],
+        "straight_vs_hot": [
+          [
+            1.0022,
+            "MOVED"
+          ],
+          [
+            0.9988,
+            "MOVED"
+          ]
+        ],
+        "cold_vs_hot": [
+          [
+            1.5794,
+            "ok"
+          ],
+          [
+            1.6103,
+            "ok"
+          ]
+        ],
+        "modelled_share": [
+          [
+            0.9332,
+            "MOVED"
+          ],
+          [
+            0.9341,
+            "MOVED"
+          ]
+        ]
+      }
+    },
+    {
+      "revision": "ca1a2c35d7b31d4083f6f10de19f256925e7fca3",
+      "source_digest": "898c9542df46a5f3",
+      "rust_files": 52,
+      "exe_sha256": "ff5a12cafb67514d6760bc1dce8d35cb8cb672a2de2ce4ace6c50315e4fb6f90",
+      "stderr_sha256": "e27a0778c9b56fb7522812109a80ddc3a6c9f32d78392c75068154732dd8f2f0",
+      "stock_exit": 1,
+      "median_ns_and_spread_percent": {
+        "hot_loop": [
+          [
+            30.61,
+            1.2
+          ],
+          [
+            30.82,
+            1.8
+          ]
+        ],
+        "straight_line": [
+          [
+            32.72,
+            4.7
+          ],
+          [
+            32.7,
+            1.9
+          ]
+        ],
+        "cold_line": [
+          [
+            51.09,
+            1.6
+          ],
+          [
+            50.96,
+            1.5
+          ]
+        ],
+        "decode": [
+          [
+            16.35,
+            1.2
+          ],
+          [
+            16.4,
+            1.7
+          ]
+        ],
+        "fetch": [
+          [
+            8.98,
+            2.9
+          ],
+          [
+            8.98,
+            0.6
+          ]
+        ],
+        "inst_bytes_buf": [
+          [
+            3.32,
+            7.5
+          ],
+          [
+            3.18,
+            1.5
+          ]
+        ],
+        "exec_check": [
+          [
+            2.15,
+            1.7
+          ],
+          [
+            2.16,
+            2.0
+          ]
+        ]
+      },
+      "ratios": {
+        "decode_share": [
+          [
+            0.5348,
+            "ok"
+          ],
+          [
+            0.5337,
+            "ok"
+          ]
+        ],
+        "straight_vs_hot": [
+          [
+            1.0675,
+            "MOVED"
+          ],
+          [
+            1.0601,
+            "MOVED"
+          ]
+        ],
+        "cold_vs_hot": [
+          [
+            1.6683,
+            "ok"
+          ],
+          [
+            1.6534,
+            "ok"
+          ]
+        ],
+        "modelled_share": [
+          [
+            1.0778,
+            "MOVED"
+          ],
+          [
+            1.0699,
+            "ok"
+          ]
+        ]
+      }
+    }
+  ],
+  "excluded": {
+    "intended": "7f5117e1",
+    "reason": "7f5117e1: expected ('0fd313162c27cd7f', 48), observed ('d4df7a1f6886d6e3', 46)",
+    "stale_exe_sha256": "218d320f3a48ec33853255bfb70a8f45031befaf3618bd42b8685cfab34a2f62",
+    "stale_log_sha256": "19642718a394ff6bb81a8658e5507b0b8fd533aea8a8bf1cfd292503e66be4ab"
+  },
+  "qualified_abba": {
+    "parent": "7f5117e1",
+    "child": "02bb0fe9",
+    "accepted_arms": 0,
+    "exit": 75,
+    "external_load_percent": 2.1083,
+    "limit_percent": 2,
+    "observations": [
+      {
+        "ns": 203492104807300,
+        "total": 65117296562500,
+        "idle": 54029986718750,
+        "own": 468750,
+        "builders": []
+      },
+      {
+        "ns": 203497113338200,
+        "total": 65118897343750,
+        "idle": 54031553750000,
+        "own": 625000,
+        "builders": []
+      }
+    ]
+  }
+}
