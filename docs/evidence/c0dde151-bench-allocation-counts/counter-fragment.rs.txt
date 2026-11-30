@@ -1,0 +1,19 @@
+use std::alloc::{GlobalAlloc,Layout,System};
+use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
+struct Counter;
+static A:AtomicU64=AtomicU64::new(0);static R:AtomicU64=AtomicU64::new(0);static B:AtomicU64=AtomicU64::new(0);static D:AtomicU64=AtomicU64::new(0);
+#[global_allocator] static GLOBAL: Counter=Counter;
+unsafe impl GlobalAlloc for Counter {
+ unsafe fn alloc(&self,l:Layout)->*mut u8{A.fetch_add(1,Relaxed);B.fetch_add(l.size() as u64,Relaxed);unsafe{System.alloc(l)}}
+ unsafe fn alloc_zeroed(&self,l:Layout)->*mut u8{A.fetch_add(1,Relaxed);B.fetch_add(l.size() as u64,Relaxed);unsafe{System.alloc_zeroed(l)}}
+ unsafe fn realloc(&self,p:*mut u8,l:Layout,n:usize)->*mut u8{R.fetch_add(1,Relaxed);B.fetch_add(n as u64,Relaxed);unsafe{System.realloc(p,l,n)}}
+ unsafe fn dealloc(&self,p:*mut u8,l:Layout){D.fetch_add(1,Relaxed);unsafe{System.dealloc(p,l)}}
+}
+fn snap()->[u64;4]{[A.load(Relaxed),R.load(Relaxed),B.load(Relaxed),D.load(Relaxed)]}
+fn main(){
+ let mut ws=workloads();
+ for pass in 0..3 {for w in &mut ws{
+ let a=snap();let sink=(w.run)(w.insns);let b=snap();
+ println!("{} {} {} {} {} {} {} {}",pass,w.name,w.insns,sink,b[0]-a[0],b[1]-a[1],b[2]-a[2],b[3]-a[3]);
+ }}
+}
