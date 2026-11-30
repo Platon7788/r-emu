@@ -10,6 +10,8 @@ import gzip
 import json
 from pathlib import Path
 import sys
+import struct
+from collections import Counter
 
 PIN = "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1"
 FORMS = [
@@ -33,9 +35,52 @@ def input_lines(path):
     return data.decode("utf-8-sig").splitlines()
 
 
-def capture(path):
+# Independently generated from the differential state generator and original
+# per-form names. Hash input *only*: a wrong output must reach the comparator.
+DEFAULT_SEED = 0x5eed0000c0ffee01
+INPUTS = {
+    DEFAULT_SEED: "a879067cead6769bad06fcb10e7c8a5b0b57b38a10346a9f42ded6b774950009",
+    12345: "b70d332e90f168767c6ca4df6215faf54f8766067307dfb587556663c2cfb078",
+}
+FROZEN_V0 = "da961b1b1358faa7fdddaffd10c6a6285a32ce8c100ce0fe4134de63e23fe680"
+
+
+def selector_coverage(rows):
+    # These are input obligations of the five selecting Mode32 BMI rows.
+    observed = {}
+    for i in (1,5,10,11,12):
+        counts = Counter()
+        for draw in range(N):
+            c = rows[i,draw][1]
+            if i == 1:
+                start, length = c & 255, (c >> 8) & 255
+                bucket = ("length_zero" if length == 0 else "start_past" if start >= 32
+                          else "clamped" if start + length > 32 else "unclamped")
+                counts[bucket] += 1
+                counts["upper_bits"] += int(c >> 16 != 0)
+            elif i == 5:
+                counts["inside" if (c & 255) < 32 else "past"] += 1
+                counts["upper_bits"] += int(c >> 8 != 0)
+            else:
+                counts["masked"] += int(c != (c & 31))
+        required = (("length_zero","start_past","clamped","unclamped","upper_bits") if i == 1
+                    else ("inside","past","upper_bits") if i == 5 else ("masked",))
+        missing = [key for key in required if counts[key] == 0]
+        if missing:
+            raise ValueError(f"{FORMS[i][0]} missing selector classes: {missing}")
+        observed[FORMS[i][0]] = dict(counts)
+    return observed
+
+
+def qualify(path, expected_seed=DEFAULT_SEED, required_native=()):
+    if expected_seed not in INPUTS:
+        raise ValueError("no independent input witness for this seed")
+    lines = input_lines(path)
+    metadata = [line.split() for line in lines if line.startswith("BMI32META")]
+    if metadata and metadata != [["BMI32META","1",f"{expected_seed:016x}",str(N)]]:
+        raise ValueError("wrong seed, count or version in capture metadata")
     headers, rows = {}, {}
-    for line in input_lines(path):
+    for line in lines:
         if not line.startswith(("BMI32 ", "BMI32FORM ")):
             continue
         kind, key, *rest = line.split()
@@ -53,11 +98,41 @@ def capture(path):
             rows[i, draw] = nums
     if headers != dict(enumerate(FORMS)) or rows.keys() != {(i,j) for i in headers for j in range(N)}:
         raise ValueError("incomplete or different BMI corpus")
-    return rows
+    coverage = selector_coverage(rows)
+    stream = hashlib.sha256()
+    for (i, draw), values in sorted(rows.items()):
+        stream.update(struct.pack("<11I",i,draw,*values[:9]))
+        incoming, _, other, status, end = values[8:]
+        mask = FORMS[i][1] | 0x400
+        if (incoming & ~0xed7 or incoming & 0x202 != 0x202 or status & ~mask
+                or end != 0x1000 + len(bytes.fromhex(FORMS[i][2]))
+                or (i != 6 and other != values[1])):
+            raise ValueError(f"invalid observation at {i}:{draw}")
+    digest = stream.hexdigest()
+    if digest != INPUTS[expected_seed]:
+        raise ValueError("operand stream does not match the independently scheduled seed")
+    canonical = ("\n".join(s for s in lines if s.startswith(("BMI32 ", "BMI32FORM ")))+"\n").encode()
+    row_hash = hashlib.sha256(canonical).hexdigest()
+    if not metadata and (expected_seed != DEFAULT_SEED or row_hash != FROZEN_V0):
+        raise ValueError("only the exact historical archive may omit capture metadata")
+    fields = ["arithmetic destinations","defined arithmetic flags"]
+    if metadata:
+        fields.append("DF")
+    missing = set(required_native).difference(fields)
+    if missing:
+        raise ValueError(f"no native observation of {sorted(missing)}")
+    return rows, dict(seed=f"{expected_seed:016x}",draws_per_form=N,input_sha256=digest,
+                      rows_sha256=row_hash,selector_counts=coverage,native_fields=fields,
+                      guest_contract_fields=["other GPRs","8 XMMs","MXCSR","scratch","EIP"],
+                      full_strict_evidence=False)
 
 
-def compare(path):
-    rows = capture(path)
+def capture(path, expected_seed=DEFAULT_SEED):
+    return qualify(path, expected_seed)[0]
+
+
+def compare(path, expected_seed=DEFAULT_SEED, required_native=()):
+    rows, contract = qualify(path, expected_seed, required_native)
     sys.path.insert(0, str(Path("remu64/tests/peer_receipt").resolve(strict=True)))
     from collect_unicorn_shapes import approved_backend
     approved_backend(PIN)
@@ -66,7 +141,7 @@ def compare(path):
     regs = [x.UC_X86_REG_EAX,x.UC_X86_REG_ECX,x.UC_X86_REG_EDX,x.UC_X86_REG_EBX,
             x.UC_X86_REG_ESP,x.UC_X86_REG_EBP,x.UC_X86_REG_ESI,x.UC_X86_REG_EDI]
     result = dict(core_sha256=PIN,version=uc.__version__,mode="x86-32",cpu="Haswell",
-                  rows_sha256=hashlib.sha256(("\n".join(s for s in input_lines(path) if s.startswith(("BMI32 ", "BMI32FORM ")))+"\n").encode()).hexdigest(),
+                  rows_sha256=contract["rows_sha256"], contract=contract,
                   compared="8 GPRs, EIP, defined arithmetic flags and DF", forms={})
     for i, (name, mask, hexcode) in enumerate(FORMS):
         code = bytes.fromhex(hexcode)
@@ -107,8 +182,24 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("capture",type=Path)
     ap.add_argument("result",type=Path)
+    ap.add_argument("--seed",type=lambda s:int(s,0),default=DEFAULT_SEED)
+    ap.add_argument("--contract-only",action="store_true",help="check evidence without loading Unicorn")
+    ap.add_argument("--require-native",action="append",default=[],metavar="FIELD",
+                    help="refuse unless this field was directly measured by the native reference")
     args = ap.parse_args()
-    obs = compare(args.capture)
+    if args.capture.resolve() == args.result.resolve():
+        ap.error("capture and result must be distinct")
+    try:
+        if args.contract_only:
+            _, obs = qualify(args.capture,args.seed,args.require_native)
+            rc = 0
+        else:
+            obs = compare(args.capture,args.seed,args.require_native)
+            print(f"matched {obs['matched']}/{len(FORMS)*N}, no timing")
+            rc = 0 if obs["matched"] == len(FORMS)*N else 1
+    except (ValueError, OSError, EOFError, ImportError) as err:
+        # Do not leave an old successful report at this path on a bad rerun.
+        obs, rc = {"status":"unqualified","reason":str(err)}, 2
+        print(f"unqualified: {err}",file=sys.stderr)
     args.result.write_text(json.dumps(obs,indent=2)+"\n",encoding="utf-8")
-    print(f"matched {obs['matched']}/{len(FORMS)*N}, no timing")
-    sys.exit(0 if obs["matched"] == len(FORMS)*N else 1)
+    sys.exit(rc)

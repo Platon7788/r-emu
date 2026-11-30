@@ -5,6 +5,9 @@
 //! arithmetic destinations and status flags; the other guest fields are checked
 //! against their input, not presented as native snapshots.
 use super::engine;
+#[path = "draw_config.rs"]
+mod draw_config;
+use draw_config::{env_num, seed_for};
 use iced_x86::code_asm::*;
 use remu64::{EngineMode, Register, memory::MemoryTrait as _};
 
@@ -27,16 +30,18 @@ struct Form {
     name: &'static str,
     flags: u64,
     encode: Encode,
-    hw: fn(u32, u32, u32, u32) -> (u32, u32, u32),
+    op: Op,
 }
 
 // EAX/ECX carry two inputs; EDX is MULX's implicit multiplicand.
-// Never load guest ESP, user control flags or addresses on the host.
+// Only the arithmetic flags and DF are inputs. Restore host flags inside the
+// same assembly block (no Rust or memory-string operation sees guest DF).
+// Never install guest addresses, ESP, or privileged flag bits.
 // EDI starts as a bounded flag word; restore the actual host flags afterwards.
 macro_rules! fixed {
     ($op:literal) => {
         |mut a, mut c, d, seed| {
-            let mut f = 0x202 | (seed & ARITH_FLAGS as u32);
+            let mut f = 0x202 | (seed & (ARITH_FLAGS | DF) as u32);
             // SAFETY: the test checked BMI1/2; each literal is nonfaulting
             // register arithmetic. Stack traffic is balanced within this block.
             unsafe {
@@ -50,124 +55,196 @@ macro_rules! fixed {
     };
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Andn,
+    Bextr,
+    Blsi,
+    Blsmsk,
+    Blsr,
+    Bzhi,
+    Mulx,
+    Pdep,
+    Pext,
+    Rorx,
+    Sarx,
+    Shlx,
+    Shrx,
+}
+struct Arithmetic {
+    ebx: u32,
+    ecx: Option<u32>,
+    flags: u32,
+}
+impl Op {
+    // The only native interface: an enumerated register operation and data.
+    // Other GPRs and memory are not advertised as hardware observations.
+    fn observe(self, gpr: &[u32; 8], flags: u32) -> Arithmetic {
+        type Fixed = fn(u32, u32, u32, u32) -> (u32, u32, u32);
+        let run: Fixed = match self {
+            Self::Andn => fixed!("andn eax, eax, ecx"),
+            Self::Bextr => fixed!("bextr eax, eax, ecx"),
+            Self::Blsi => fixed!("blsi eax, eax"),
+            Self::Blsmsk => fixed!("blsmsk eax, eax"),
+            Self::Blsr => fixed!("blsr eax, eax"),
+            Self::Bzhi => fixed!("bzhi eax, eax, ecx"),
+            Self::Mulx => fixed!("mulx eax, ecx, ecx"),
+            Self::Pdep => fixed!("pdep eax, eax, ecx"),
+            Self::Pext => fixed!("pext eax, eax, ecx"),
+            Self::Rorx => fixed!("rorx eax, eax, 37"),
+            Self::Sarx => fixed!("sarx eax, eax, ecx"),
+            Self::Shlx => fixed!("shlx eax, eax, ecx"),
+            Self::Shrx => fixed!("shrx eax, eax, ecx"),
+        };
+        let dual = self == Self::Mulx;
+        let (result, other, flags) = run(gpr[0], gpr[if dual { 6 } else { 1 }], gpr[2], flags);
+        Arithmetic {
+            ebx: result,
+            ecx: dual.then_some(other),
+            flags,
+        }
+    }
+}
+
 fn forms() -> [Form; 13] {
     [
         Form {
             name: "andn ebx,eax,ecx",
             flags: RESULT_FLAGS,
             encode: |a| a.andn(ebx, eax, ecx),
-            hw: fixed!("andn eax, eax, ecx"),
+            op: Op::Andn,
         },
         Form {
             name: "bextr ebx,eax,ecx",
             flags: BEXTR_FLAGS,
             encode: |a| a.bextr(ebx, eax, ecx),
-            hw: fixed!("bextr eax, eax, ecx"),
+            op: Op::Bextr,
         },
         Form {
             name: "blsi ebx,eax",
             flags: RESULT_FLAGS,
             encode: |a| a.blsi(ebx, eax),
-            hw: fixed!("blsi eax, eax"),
+            op: Op::Blsi,
         },
         Form {
             name: "blsmsk ebx,eax",
             flags: RESULT_FLAGS,
             encode: |a| a.blsmsk(ebx, eax),
-            hw: fixed!("blsmsk eax, eax"),
+            op: Op::Blsmsk,
         },
         Form {
             name: "blsr ebx,eax",
             flags: RESULT_FLAGS,
             encode: |a| a.blsr(ebx, eax),
-            hw: fixed!("blsr eax, eax"),
+            op: Op::Blsr,
         },
         Form {
             name: "bzhi ebx,eax,ecx",
             flags: RESULT_FLAGS,
             encode: |a| a.bzhi(ebx, eax, ecx),
-            hw: fixed!("bzhi eax, eax, ecx"),
+            op: Op::Bzhi,
         },
         Form {
             name: "mulx ebx,ecx,esi",
             flags: ALL,
             encode: |a| a.mulx(ebx, ecx, esi),
-            hw: fixed!("mulx eax, ecx, ecx"),
+            op: Op::Mulx,
         },
         Form {
             name: "pdep ebx,eax,ecx",
             flags: ALL,
             encode: |a| a.pdep(ebx, eax, ecx),
-            hw: fixed!("pdep eax, eax, ecx"),
+            op: Op::Pdep,
         },
         Form {
             name: "pext ebx,eax,ecx",
             flags: ALL,
             encode: |a| a.pext(ebx, eax, ecx),
-            hw: fixed!("pext eax, eax, ecx"),
+            op: Op::Pext,
         },
         Form {
             name: "rorx ebx,eax,37",
             flags: ALL,
             encode: |a| a.rorx(ebx, eax, 37i32),
-            hw: fixed!("rorx eax, eax, 37"),
+            op: Op::Rorx,
         },
         Form {
             name: "sarx ebx,eax,ecx",
             flags: ALL,
             encode: |a| a.sarx(ebx, eax, ecx),
-            hw: fixed!("sarx eax, eax, ecx"),
+            op: Op::Sarx,
         },
         Form {
             name: "shlx ebx,eax,ecx",
             flags: ALL,
             encode: |a| a.shlx(ebx, eax, ecx),
-            hw: fixed!("shlx eax, eax, ecx"),
+            op: Op::Shlx,
         },
         Form {
             name: "shrx ebx,eax,ecx",
             flags: ALL,
             encode: |a| a.shrx(ebx, eax, ecx),
-            hw: fixed!("shrx eax, eax, ecx"),
+            op: Op::Shrx,
         },
     ]
 }
 
-fn case_seed(name: &str) -> u64 {
-    DEFAULT_SEED
-        ^ name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-        })
+fn capability(
+    present: [bool; 2],
+    required: [bool; 2],
+    capture: bool,
+) -> Result<bool, &'static str> {
+    for (i, name) in ["BMI1", "BMI2"].iter().enumerate() {
+        if !present[i] && (required[i] || capture) {
+            return Err(name);
+        }
+    }
+    Ok(present == [true, true])
+}
+
+#[test]
+fn missing_feature_is_not_comparison_evidence() {
+    assert_eq!(capability([false, false], [false, false], false), Ok(false));
+    assert_eq!(capability([false, true], [false, false], true), Err("BMI1"));
+    assert_eq!(capability([true, false], [false, false], true), Err("BMI2"));
+    assert_eq!(
+        capability([false, false], [false, true], false),
+        Err("BMI2")
+    );
+    assert_eq!(capability([true, true], [false, false], true), Ok(true));
 }
 
 #[test]
 fn register_forms_match_win32_silicon() {
-    let features = [
-        (
-            "BMI1",
-            std::is_x86_feature_detected!("bmi1"),
-            "REMU64_REQUIRE_BMI1",
-        ),
-        (
-            "BMI2",
-            std::is_x86_feature_detected!("bmi2"),
-            "REMU64_REQUIRE_BMI2",
-        ),
+    let emit_rows = std::env::var_os("REMU64_PRINT_BMI32_ROWS").is_some();
+    let present = [
+        std::is_x86_feature_detected!("bmi1"),
+        std::is_x86_feature_detected!("bmi2"),
     ];
-    for (name, present, strict) in &features {
-        assert!(
-            *present || std::env::var(strict).as_deref() != Ok("1"),
-            "required {name} is absent"
-        );
-    }
-    if features.iter().any(|(_, present, _)| !present) {
-        eprintln!("Win32 BMI reference needs BMI1 and BMI2");
-        return;
+    let required = ["REMU64_REQUIRE_BMI1", "REMU64_REQUIRE_BMI2"]
+        .map(|k| std::env::var(k).as_deref() == Ok("1"));
+    match capability(present, required, emit_rows) {
+        Err(name) => panic!("required fixed hardware comparison cannot run without {name}"),
+        Ok(false) => {
+            eprintln!("Win32 BMI reference needs BMI1 and BMI2");
+            return;
+        }
+        Ok(true) => {}
     }
     let mut e = engine(EngineMode::Mode32);
     let mut scratch = [0u8; SCRATCH];
     let mut after = [0u8; SCRATCH];
-    let emit_rows = std::env::var_os("REMU64_PRINT_BMI32_ROWS").is_some();
+    let seed = env_num("REMU64_DIFF_SEED", DEFAULT_SEED);
+    let draws = usize::try_from(env_num("REMU64_DIFF_ITERS", DRAWS as u64))
+        .expect("draw count must fit usize");
+    assert!(draws > 0, "a zero-draw run provides no BMI evidence");
+    if emit_rows {
+        assert_eq!(
+            draws, DRAWS,
+            "capture schema 1 requires the full 320-draw roster"
+        );
+        println!("BMI32META 1 {seed:016x} {draws}");
+    }
     let mut checked = 0;
     for (id, form) in forms().into_iter().enumerate() {
         let mut asm = CodeAssembler::new(32).unwrap();
@@ -182,8 +259,8 @@ fn register_forms_match_win32_silicon() {
                 code.iter().map(|v| format!("{v:02x}")).collect::<String>()
             );
         }
-        let mut rng = Rng::new(case_seed(form.name));
-        for draw in 0..DRAWS {
+        let mut rng = Rng::new(seed_for(seed, form.name));
+        for draw in 0..draws {
             let st = gen_state(&mut rng, SP, DEFAULT_LANES, LaneKind::Int, false);
             let mut expected = [0u32; 8];
             for (i, slot) in expected.iter_mut().enumerate() {
@@ -197,16 +274,10 @@ fn register_forms_match_win32_silicon() {
             e.memory.write(PAGE + 0x400, &scratch).unwrap();
             e.reg_write(Register::RFLAGS, st.rflags);
             e.cpu.mxcsr = st.mxcsr;
-            let mulx = form.name == "mulx ebx,ecx,esi";
-            let (high, low, f) = (form.hw)(
-                expected[0],
-                expected[if mulx { 6 } else { 1 }],
-                expected[2],
-                st.rflags as u32,
-            );
-            expected[3] = high;
-            if mulx {
-                expected[1] = low;
+            let native = form.op.observe(&expected, st.rflags as u32);
+            expected[3] = native.ebx;
+            if let Some(other) = native.ecx {
+                expected[1] = other;
             }
             let end = CODE + code.len() as u64;
             e.emu_start(CODE, end, 0, 1).unwrap();
@@ -231,14 +302,33 @@ fn register_forms_match_win32_silicon() {
                     form.name
                 );
             }
+            for i in 8..16 {
+                assert_eq!(
+                    e.reg_read(GPR_REGS[i]),
+                    0,
+                    "{} draw {draw}: absent GPR{i}",
+                    form.name
+                );
+                assert_eq!(
+                    e.xmm_read(XMM_REGS[i]),
+                    0,
+                    "{} draw {draw}: absent XMM{i}",
+                    form.name
+                );
+            }
             let flags = e.reg_read(Register::RFLAGS);
             assert_eq!(
                 flags & form.flags,
-                u64::from(f) & form.flags,
+                u64::from(native.flags) & form.flags,
                 "{} draw {draw}: defined flags",
                 form.name
             );
-            assert_eq!(flags & DF, st.rflags & DF, "{} draw {draw}: DF", form.name);
+            assert_eq!(
+                flags & DF,
+                u64::from(native.flags) & DF,
+                "{} draw {draw}: DF",
+                form.name
+            );
             assert_eq!(e.cpu.mxcsr, st.mxcsr, "{} draw {draw}: MXCSR", form.name);
             e.memory.read(PAGE + 0x400, &mut after).unwrap();
             assert!(
@@ -263,6 +353,6 @@ fn register_forms_match_win32_silicon() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 13 * DRAWS);
-    eprintln!("Win32 BMI: 13 forms x {DRAWS} draws = {checked} hardware comparisons");
+    assert_eq!(checked, 13 * draws);
+    eprintln!("Win32 BMI: 13 forms x {draws} draws = {checked} hardware comparisons");
 }

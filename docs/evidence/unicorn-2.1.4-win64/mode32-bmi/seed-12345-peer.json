@@ -1,0 +1,199 @@
+{
+  "core_sha256": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1",
+  "version": "2.1.4",
+  "mode": "x86-32",
+  "cpu": "Haswell",
+  "rows_sha256": "1d95dd11078b019add73160484ed95b1315a81e31fe59dac073a17ee9ab67df8",
+  "contract": {
+    "seed": "0000000000003039",
+    "draws_per_form": 320,
+    "input_sha256": "b70d332e90f168767c6ca4df6215faf54f8766067307dfb587556663c2cfb078",
+    "rows_sha256": "1d95dd11078b019add73160484ed95b1315a81e31fe59dac073a17ee9ab67df8",
+    "selector_counts": {
+      "bextr": {
+        "length_zero": 141,
+        "upper_bits": 168,
+        "start_past": 156,
+        "clamped": 16,
+        "unclamped": 7
+      },
+      "bzhi": {
+        "past": 204,
+        "upper_bits": 196,
+        "inside": 116
+      },
+      "sarx": {
+        "masked": 247
+      },
+      "shlx": {
+        "masked": 244
+      },
+      "shrx": {
+        "masked": 253
+      }
+    },
+    "native_fields": [
+      "arithmetic destinations",
+      "defined arithmetic flags",
+      "DF"
+    ],
+    "guest_contract_fields": [
+      "other GPRs",
+      "8 XMMs",
+      "MXCSR",
+      "scratch",
+      "EIP"
+    ],
+    "full_strict_evidence": false
+  },
+  "compared": "8 GPRs, EIP, defined arithmetic flags and DF",
+  "forms": {
+    "andn": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "bextr": {
+      "matched": 317,
+      "mismatches": 3,
+      "errors": 0,
+      "first_difference": {
+        "draw": 23,
+        "expected": [
+          3162419349,
+          32768,
+          1,
+          3162419349,
+          31744,
+          1,
+          2147483647,
+          4294967295,
+          4101,
+          0
+        ],
+        "actual": [
+          3162419349,
+          32768,
+          1,
+          1014935701,
+          31744,
+          1,
+          2147483647,
+          4294967295,
+          4101,
+          0
+        ]
+      }
+    },
+    "blsi": {
+      "matched": 0,
+      "mismatches": 320,
+      "errors": 0,
+      "first_difference": {
+        "draw": 0,
+        "expected": [
+          14,
+          32767,
+          1,
+          2,
+          31744,
+          2863311530,
+          3,
+          33583896,
+          4101,
+          1025
+        ],
+        "actual": [
+          14,
+          32767,
+          1,
+          2,
+          31744,
+          2863311530,
+          3,
+          33583896,
+          4101,
+          1024
+        ]
+      }
+    },
+    "blsmsk": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "blsr": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "bzhi": {
+      "matched": 251,
+      "mismatches": 69,
+      "errors": 0,
+      "first_difference": {
+        "draw": 0,
+        "expected": [
+          4294967293,
+          818440416,
+          36544524,
+          4294967293,
+          31744,
+          1549128833,
+          2147483647,
+          4294967295,
+          4101,
+          129
+        ],
+        "actual": [
+          4294967293,
+          818440416,
+          36544524,
+          2147483645,
+          31744,
+          1549128833,
+          2147483647,
+          4294967295,
+          4101,
+          1
+        ]
+      }
+    },
+    "mulx": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "pdep": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "pext": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "rorx": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "sarx": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "shlx": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "shrx": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    }
+  },
+  "matched": 3768
+}

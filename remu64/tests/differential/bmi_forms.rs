@@ -1618,3 +1618,60 @@ fn every_form() -> Vec<Form> {
     all.extend(memory_source_forms());
     all
 }
+
+/// Data-only bridge: the actual roster and selector tally must generate the
+/// inputs pinned by the fixed Win32 client. No native stub or engine is created.
+/// This checks the draw schedule, not the result of executing an instruction.
+#[test]
+fn fixed_win32_capture_inputs_match_the_original_bmi_roster() {
+    use crate::state::{Rng, gen_state};
+    use crate::{
+        DEFAULT_ITERS, DEFAULT_SEED, STACK_HI, STACK_LO, SelectorTally, apply_pins,
+        narrow_to_mode32, seed_for,
+    };
+    for (seed, expected) in [
+        (DEFAULT_SEED, 0xc92c1a97808fedb0u64),
+        (12345, 0x79b41c869a2149bbu64),
+    ] {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let forms = mode32_roster();
+        assert_eq!(forms.cases.len(), 13);
+        let mut selecting = 0;
+        for (id, case) in forms.cases.into_iter().enumerate() {
+            let mut rng = Rng::new(seed_for(seed, &case.name));
+            let mut tally = case.selector.map(|reach| SelectorTally {
+                name: case.name.clone(),
+                reach,
+                draws: 0,
+                seen: 0,
+            });
+            for draw in 0..DEFAULT_ITERS {
+                // No form uses a pointer; the client relocates the stack.
+                let mut state =
+                    narrow_to_mode32(&gen_state(&mut rng, 0x7c00, case.lanes, case.kind, false));
+                apply_pins(&case, &mut state);
+                if let Some(t) = &mut tally {
+                    t.observe(&state);
+                }
+                let words = [id as u32, draw as u32]
+                    .into_iter()
+                    .chain(state.gpr[..8].iter().map(|&v| v as u32))
+                    .chain([state.rflags as u32]);
+                for byte in words.flat_map(u32::to_le_bytes) {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                for _ in 0..(STACK_HI - STACK_LO).div_ceil(8) {
+                    rng.next_u64();
+                }
+            }
+            if let Some(t) = tally {
+                selecting += 1;
+                assert!(t.unmet().is_empty(), "{}: {:?}", case.name, t.unmet());
+            }
+        }
+        assert_eq!(selecting, 5);
+        // Non-cryptographic drift check, not authentication. Both constants
+        // come from reading the independent client input tuples in LE order.
+        assert_eq!(hash, expected, "BMI32 input drift at seed {seed:#x}");
+    }
+}

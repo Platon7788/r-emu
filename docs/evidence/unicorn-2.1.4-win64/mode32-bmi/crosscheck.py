@@ -3,7 +3,7 @@ from collections import Counter
 import json
 from pathlib import Path
 import sys
-from compare import capture, FORMS, N, PIN
+from compare import capture, DEFAULT_SEED, FORMS, N, PIN
 
 
 def reference(i, a, c, incoming):
@@ -22,8 +22,8 @@ def reference(i, a, c, incoming):
     return value, flags | (incoming & 0x400)
 
 
-def audit(source):
-    rows = capture(source)
+def audit(source, seed=DEFAULT_SEED):
+    rows = capture(source,seed)
     sys.path.insert(0,str(Path("remu64/tests/peer_receipt").resolve(strict=True)))
     from collect_unicorn_shapes import approved_backend
     approved_backend(PIN)
@@ -70,6 +70,12 @@ def audit(source):
 
 
 if __name__=="__main__":
-    obs=audit(Path(sys.argv[1]))
-    Path(sys.argv[2]).write_text(json.dumps(obs,indent=2)+"\n",encoding="utf-8")
+    import argparse
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("source",type=Path)
+    ap.add_argument("report",type=Path)
+    ap.add_argument("--seed",type=lambda s:int(s,0),default=DEFAULT_SEED)
+    args=ap.parse_args()
+    obs=audit(args.source,args.seed)
+    args.report.write_text(json.dumps(obs,indent=2)+"\n",encoding="utf-8")
     print(json.dumps(obs))
