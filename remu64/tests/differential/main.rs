@@ -3765,6 +3765,7 @@ enum FixedGroup {
     X87,
     Loop,
     Jcxz,
+    Movbe,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3781,6 +3782,7 @@ fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
         FixedGroup::X87 => 0..19u32,
         FixedGroup::Loop => 19..25,
         FixedGroup::Jcxz => 25..27,
+        FixedGroup::Movbe => 27..31,
     };
     let count = forms.len();
     assert_eq!(cases.len(), count, "{group:?} roster");

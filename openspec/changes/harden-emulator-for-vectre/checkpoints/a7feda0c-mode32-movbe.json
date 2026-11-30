@@ -1,0 +1,140 @@
+{
+  "base": "a7feda0c",
+  "group": "cases::mode32_movbe_loads_and_stores",
+  "per_seed": 1280,
+  "seeds": [
+    "0x5eed0000c0ffee01",
+    12345
+  ],
+  "movbe_forms": 4,
+  "public_cases_per_host": 60,
+  "roster": {
+    "bcd::bcd_adjusts": "FAILED",
+    "bmi_forms::bmi_at_bitness_32": "FAILED",
+    "cases::mode32_movbe_loads_and_stores": "ok",
+    "counters32::the_jcxz_family_tests_ecx": "ok",
+    "counters32::the_loop_family_counts_in_ecx": "ok",
+    "decode::absolute_disp32_is_not_rip_relative": "FAILED",
+    "decode::arpl_is_not_movsxd": "FAILED",
+    "decode::inc_and_dec_are_not_rex_prefixes": "FAILED",
+    "decode::salc_exists_only_outside_long_mode": "ok",
+    "final_forms::the_final_forms_at_bitness_32": "FAILED",
+    "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode": "ok",
+    "mode32_blind::lea_under_67_computes_a_sixteen_bit_address": "FAILED",
+    "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "FAILED",
+    "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "FAILED",
+    "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "FAILED",
+    "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "FAILED",
+    "mode32_blind::vzeroupper_and_vzeroall_in_the_mode": "ok",
+    "mode32_forms::the_absolute_accumulator_moves": "FAILED",
+    "mode32_forms::the_conditional_branches": "FAILED",
+    "mode32_forms::the_group1_imm8_aliases": "FAILED",
+    "mode32_forms::the_near_transfers": "FAILED",
+    "mode32_forms::the_prefixed_arpl": "ok",
+    "mode32_forms::the_segment_pushes": "FAILED",
+    "mode32_forms::the_sixteen_bit_inc_and_dec": "FAILED",
+    "mode32_forms::the_stack_memory_forms": "ok",
+    "mode32_residue::ldmxcsr_loads_in_the_mode": "ok",
+    "mode32_residue::the_extended_save_area_in_the_mode": "ok",
+    "mode32_residue::the_faulting_rows_fault_in_the_mode": "FAILED",
+    "mode32_residue::the_legacy_save_area_in_the_mode": "FAILED",
+    "mode32_residue::the_mask_destination_compares_in_the_mode": "FAILED",
+    "mode32_trunc::into_with_overflow_flag_set_faults": "FAILED",
+    "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "FAILED",
+    "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes": "ok",
+    "shift_cond32::cmovcc_at_bitness_32": "FAILED",
+    "shift_cond32::double_shifts_at_bitness_32": "FAILED",
+    "shift_cond32::rotates_at_bitness_32": "FAILED",
+    "shift_cond32::setcc_at_bitness_32": "FAILED",
+    "shift_cond32::shifts_at_bitness_32": "FAILED",
+    "stack32::frame_setup_and_teardown_move_esp_by_four": "ok",
+    "stack32::pusha_and_popa": "FAILED",
+    "stack32::the_stack_slot_is_four_bytes": "FAILED",
+    "strings::string_rep_mode32": "ok",
+    "strings::string_repe_mode32": "FAILED",
+    "strings::string_repne_mode32": "FAILED",
+    "strings::string_single_mode32": "FAILED",
+    "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves": "ok",
+    "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "FAILED",
+    "x87_mode32::arithmetic_against_a_register": "ok",
+    "x87_mode32::arithmetic_against_memory": "FAILED",
+    "x87_mode32::compares": "FAILED",
+    "x87_mode32::conditional_moves": "FAILED",
+    "x87_mode32::constants_and_unary_operations": "FAILED",
+    "x87_mode32::integer_arithmetic": "FAILED",
+    "x87_mode32::integer_compares_and_classification": "FAILED",
+    "x87_mode32::integer_conversions": "FAILED",
+    "x87_mode32::load_the_environment_back": "ok",
+    "x87_mode32::loads_and_stores": "FAILED",
+    "x87_mode32::packed_decimal_round_trip": "ok",
+    "x87_mode32::partial_remainders_and_transcendentals": "FAILED",
+    "x87_mode32::save_and_restore_the_whole_state": "ok",
+    "x87_mode32::stack_control_and_the_obsolete_forms": "FAILED",
+    "x87_mode32::the_control_and_status_words": "FAILED"
+  },
+  "legacy_setup_failures": 44,
+  "execution": {
+    "BASELINE": {
+      "exit": 101,
+      "stdout_sha256": "f5e7761f3b2edf6a86d208187a7dadad2a7d5148ddf26153061c9d7d34c33cf3",
+      "stderr_sha256": "342d1ae2395ad2a67d8df245c3dd8a0ecb29576db195c4e2ffe2c095e82c664c"
+    },
+    "WRONG-ENDIAN": {
+      "exit": 101,
+      "stdout_sha256": "6c556d7f1a905744477d1f07a3f878fa0bdf41bed3035121ed4f6eddc7912687",
+      "stderr_sha256": "d226d290f39e7ae4148d7eb1ab196c4aa36efae0aa7ed241f878f8c21903a492"
+    },
+    "PUBLIC-WRONG-ENDIAN": {
+      "exit": 101,
+      "stdout_sha256": "687087203a3f1e650d49f4c6133b273c860d18a1599abdb89586b46086dc8c5a",
+      "stderr_sha256": "91587936f68c1933b2fc67767d4d23b370f467bce80682d8f6470b8e27819fbd"
+    },
+    "ROLLBACK": {
+      "exit": 101,
+      "stdout_sha256": "2d4c98d3bb7d7e139d501864e24b5b282b4305eed663f1222a5de4ac6da02d29",
+      "stderr_sha256": "29c74ba6d807c1e2b20c1f42308e3e1d3f449c7585c8d0a796c3d7c5cd2c4752"
+    },
+    "FINAL": {
+      "exit": 0,
+      "stdout_sha256": "52c3ff49422708d9d3824719672fd9b430b29bcc25d02b77bbd264bf101c9507",
+      "stderr_sha256": "38f3bdaaadc2a834e145006c07315b593813ebcf621ae00d003f803b7861ab40"
+    },
+    "SECOND": {
+      "exit": 0,
+      "stdout_sha256": "78a2ee598d69d28bc843310e2af20d93d6b94391b4388aac39018c280324081f",
+      "stderr_sha256": "a153711bb94a92bbd7f2f453daf04a3ded775f723e899780393cb7d923697492"
+    },
+    "ROSTER": {
+      "exit": 101,
+      "stdout_sha256": "158d4255640449a7327f73c23ae519dfd82980c57dab3c999daa11e44b0b96e3",
+      "stderr_sha256": "1c3af5583d061f84d9a4991199c8c5ed24d754126b0e614215f5815622eb0689"
+    },
+    "REAPPLIED-PUBLIC": {
+      "exit": 0,
+      "stdout_sha256": "13620db583eb1a2aa842f599c39166b66af1a2a90edcc0024b4064a84698fad4",
+      "stderr_sha256": "c1d54cbabe4dad207ae0c851bf51dbbb98d60f48b07123a8ebf1477cbedbbbd6"
+    },
+    "WRONG-RESUME": {
+      "exit": 101,
+      "stdout_sha256": "72758fb1159c1427689458f620eb8007d2786ccc1c98aeaa9266afe4edf8754b",
+      "stderr_sha256": "bb3f3bc49c4a4b7ebd1625ff94055f7ae9fefe4b571af724adc067ce562c2e5f"
+    },
+    "I686": {
+      "exit": 0,
+      "stdout_sha256": "afacf2a3d2909fab95fee71e8ba7d0daff59b8a2b97071105d51d088b8e550d0",
+      "stderr_sha256": "9ed1dccbb88c7901e8137d2e276f34ea169f4047efeea3fee1c7ab82f7c611b7"
+    },
+    "CLIPPY": {
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "6161662ef421ab7fef78a02e69bdafd60f793960a3638c29d3e4d70e60abfe77"
+    },
+    "CLIPPY32": {
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "c31d5ce601279213b733b3f1e4c1412cb58467d7275e2856665767b2db1f67c9"
+    }
+  },
+  "full_gate_ran": false,
+  "benchmark_ran": false
+}

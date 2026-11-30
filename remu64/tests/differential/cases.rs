@@ -1039,12 +1039,9 @@ fn movbe_loads_and_stores() {
 
 #[test]
 fn mode32_movbe_loads_and_stores() {
-    if !host_supports_movbe() || !crate::mode32::host_supports_mode32() {
-        return;
+    if host_supports_movbe() {
+        crate::run_fixed_group(crate::FixedGroup::Movbe, mode32_movbe_cases());
     }
-    let mut h = Harness::new();
-    h.run_all(mode32_movbe_cases());
-    h.finish();
 }
 
 fn mode32_movbe_cases() -> Vec<Case> {

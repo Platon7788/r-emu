@@ -1,5 +1,5 @@
 // A private x86 partition, not a general-purpose guest runner. Its only
-// executable memory consists of one of the immutable numeric or counter fixtures.
+// executable memory consists of one of the immutable numeric, counter or byte-order fixtures.
 // The wire carries an enum and numerical data, never code or addresses.
 #include <windows.h>
 #pragma warning(push)
@@ -37,7 +37,12 @@ static const uint8_t suffix[] = {0xdd, 0x9c, 0x24, 0x40, 0xf9, 0xff, 0xff};
 static const uint8_t counter_ops[] = {0xe2, 0xe2, 0xe1, 0xe1, 0xe0, 0xe0, 0xe3, 0xe3};
 static const uint8_t shape[] = {0x81, 0xe1, 1, 0, 1, 0}; // and ecx, 0x10001
 static const uint8_t arms[] = {0xbf, 0x4e, 0, 0, 0, 0xeb, 5, 0xbf, 0x7a, 0, 0, 0};
-#define FORM_COUNT (ARRAYSIZE(ops) + ARRAYSIZE(counter_ops))
+// These four original MOVBE cases use the same unaligned [esp-0x6df]
+// address. Only the operand-size prefix and transfer direction differ.
+static const uint8_t movbe_opcode[] = {0xf0, 0xf1, 0xf0, 0xf1};
+static const uint8_t movbe_address[] = {0x84, 0x24, 0x21, 0xf9, 0xff, 0xff};
+#define FIRST_MOVBE (ARRAYSIZE(ops) + ARRAYSIZE(counter_ops))
+#define FORM_COUNT (FIRST_MOVBE + ARRAYSIZE(movbe_opcode))
 static const uint8_t zero_prefix[PAGE - WINDOW] = {0};
 typedef struct {
     uint32_t magic, id, form, gpr[8], flags, mxcsr;
@@ -98,7 +103,7 @@ static void build_images(void) {
             }
             memcpy(image + n, suffix, sizeof(suffix));
             n += sizeof(suffix);
-        } else {
+        } else if (i < FIRST_MOVBE) {
             unsigned k = i - (unsigned)ARRAYSIZE(ops);
             memcpy(image, shape, sizeof(shape));
             n = sizeof(shape);
@@ -112,6 +117,16 @@ static void build_images(void) {
             image[n++] = 7; // taken skips fall-through marker plus jump
             memcpy(image + n, arms, sizeof(arms));
             n += sizeof(arms);
+        } else {
+            unsigned k = i - (unsigned)FIRST_MOVBE;
+            n = 0;
+            if (k < 2)
+                image[n++] = 0x66;
+            image[n++] = 0x0f;
+            image[n++] = 0x38;
+            image[n++] = movbe_opcode[k];
+            memcpy(image + n, movbe_address, sizeof(movbe_address));
+            n += sizeof(movbe_address);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -277,7 +292,7 @@ int main(void) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 2};
+    const uint32_t hello[] = {MAGIC, 3};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;

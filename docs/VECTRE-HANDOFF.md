@@ -2358,6 +2358,17 @@ records the attempted instruction address before fetch: a fetch error may
 have no corresponding trace record, and a data fault can leave RIP advanced.
 The error address reported by the memory backend is a separate value.
 
+For a direct `Engine` client retrying a scalar `MOVBE` across a page boundary:
+save the instruction address in `on_code`; on a data error, map the missing
+page or correct the existing page's permission according to the error kind.
+Use the saved instruction address as the next run's `begin`, not the block's
+entry, the inaccessible byte, or the post-error RIP. Check the new run's
+`RunStop`. The external-crate test
+`movbe_test::split_movbe_faults_and_resumes_at_the_original_instruction`
+checks both sides of the transfer and that an earlier instruction is not
+replayed. This retry guarantee is not a blanket rule for arbitrary instructions
+or hooks with external side effects.
+
 **Exporting a stopped run.** Use `recorder.finish_for_engine(&engine)`
 before editing or restoring CPU state. A stop at the entry address or a
 fetch error before decode has no instruction records, but still has a real

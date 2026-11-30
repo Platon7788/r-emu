@@ -80,6 +80,173 @@ fn big_endian_loads_and_stores_include_the_base_register_as_operand() {
     }
 }
 
+/// Model a caller repairing only the page named by the error. A failed
+/// transfer must not retire, change the destination, or commit a store prefix.
+#[test]
+fn split_movbe_faults_and_resumes_at_the_original_instruction() {
+    let mut cases = 0;
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        for width in [2usize, 4, 8] {
+            if width == 8 && mode != EngineMode::Mode64 {
+                continue;
+            }
+            for left in 1..width {
+                for store in [false, true] {
+                    for protected in [false, true] {
+                        split_transfer(mode, width, left, store, protected);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 60);
+}
+
+fn split_transfer(mode: EngineMode, width: usize, left: usize, store: bool, protected: bool) {
+    use remu64::{AccessKind, EmulatorError, HookAction, HookManager, OwnedMemory, RunStop};
+
+    #[derive(Default)]
+    struct Attempt(Vec<u64>);
+    impl HookManager<OwnedMemory> for Attempt {
+        fn on_code(
+            &mut self,
+            _: &mut Engine<OwnedMemory>,
+            ip: u64,
+            _: usize,
+        ) -> remu64::Result<HookAction> {
+            self.0.push(ip);
+            Ok(HookAction::Continue)
+        }
+    }
+    const IP: u64 = 0x1000;
+    const BOUNDARY: u64 = 0x4000;
+    const SEED: u64 = 0xfedc_ba98_7654_3210;
+    const RW: Permission = Permission::READ.union(Permission::WRITE);
+    let label = (mode, width, left, store, protected);
+    let mut e = Engine::new(mode);
+    // LEA increments EDX without touching flags. Replaying from the
+    // block start would execute it twice, an observable client error.
+    let mut code = vec![0x8d, 0x52, 1];
+    let movbe_ip = IP + code.len() as u64;
+    match width {
+        2 => code.push(0x66),
+        8 => code.push(0x48),
+        _ => {}
+    }
+    code.extend([0x0f, 0x38, if store { 0xf1 } else { 0xf0 }, 3]);
+    let end = IP + code.len() as u64;
+    let addr = BOUNDARY - left as u64;
+    let right = width - left;
+    let mut want = [0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf1, 0x12, 0x23, 0x34];
+    let before = want;
+    e.memory
+        .map(IP, 4096, Permission::READ | Permission::EXEC)
+        .unwrap();
+    e.memory.write_code(IP, &code).unwrap();
+    e.memory.map(BOUNDARY - 4096, 4096, RW).unwrap();
+    e.memory.write(addr - 1, &before[..left + 1]).unwrap();
+    if protected {
+        e.memory.map(BOUNDARY, 4096, RW).unwrap();
+        e.memory
+            .write(BOUNDARY, &before[left + 1..width + 2])
+            .unwrap();
+        let denied = if store {
+            Permission::READ
+        } else {
+            Permission::EXEC
+        };
+        e.memory.protect(BOUNDARY, 4096, denied).unwrap();
+    }
+    let seed = if mode == EngineMode::Mode64 {
+        SEED
+    } else {
+        SEED & 0xffff_ffff
+    };
+    e.reg_write(Register::RAX, seed);
+    e.reg_write(Register::RBX, addr);
+    e.cpu.rflags = Flags::CF | Flags::DF | Flags::OF;
+    let flags = e.flags_read().bits();
+    e.reg_write(Register::RDX, 0x10);
+    let mut trace = Attempt::default();
+    let err = e
+        .emu_start_with_reason(IP, end, 0, 2, &mut trace)
+        .unwrap_err();
+    let (fault, size, kind) = match err {
+        EmulatorError::PermissionDenied {
+            address,
+            size,
+            kind,
+        } if protected => (address, size, kind),
+        EmulatorError::UnmappedMemory {
+            address,
+            size,
+            kind,
+        } if !protected => (address, size, kind),
+        other => panic!("{label:?}: {other:?}"),
+    };
+    assert_eq!((fault, size), (BOUNDARY, right), "{label:?}");
+    assert_eq!(
+        kind,
+        if store {
+            AccessKind::Write
+        } else {
+            AccessKind::Read
+        }
+    );
+    assert_eq!(trace.0, [IP, movbe_ip], "{label:?}: faulting instruction");
+    // On scalar data faults the raw RIP can already be at 'end'.
+    // Restart from the decoded instruction, not the block or data address.
+    let restart = *trace.0.last().unwrap();
+    assert_eq!(e.reg_read(Register::RDX), 0x11, "{label:?}");
+    assert_eq!(e.reg_read(Register::RAX), seed, "{label:?}");
+    assert_eq!(e.reg_read(Register::RBX), addr, "{label:?}");
+    assert_eq!(e.flags_read().bits(), flags, "{label:?}");
+    if protected {
+        e.memory.protect(fault, 4096, RW).unwrap();
+    } else {
+        e.memory.map(fault, 4096, RW).unwrap();
+        e.memory.write(fault, &before[left + 1..width + 2]).unwrap();
+    }
+    let mut seen = [0; 10];
+    e.memory.read(addr - 1, &mut seen[..width + 2]).unwrap();
+    assert_eq!(
+        &seen[..width + 2],
+        &before[..width + 2],
+        "{label:?}: failed transfer changed memory"
+    );
+    assert_eq!(
+        e.emu_start_with_reason(restart, end, 0, 1, &mut trace)
+            .unwrap(),
+        RunStop::Until
+    );
+    assert_eq!(trace.0, [IP, movbe_ip, movbe_ip], "{label:?}");
+    assert_eq!(
+        e.reg_read(Register::RDX),
+        0x11,
+        "{label:?}: duplicate prefix"
+    );
+    let expected = if store {
+        want[1..=width].copy_from_slice(&seed.to_be_bytes()[8 - width..]);
+        seed
+    } else {
+        let loaded = before[1..=width]
+            .iter()
+            .fold(0u64, |v, &b| (v << 8) | u64::from(b));
+        if width == 2 {
+            (seed & !0xffff) | loaded
+        } else {
+            loaded
+        }
+    };
+    e.memory.read(addr - 1, &mut seen[..width + 2]).unwrap();
+    assert_eq!(&seen[..width + 2], &want[..width + 2], "{label:?}");
+    assert_eq!(e.reg_read(Register::RAX), expected, "{label:?}");
+    assert_eq!(e.reg_read(Register::RBX), addr, "{label:?}");
+    assert_eq!(e.flags_read().bits(), flags, "{label:?}");
+    assert_eq!(e.reg_read(Register::RIP), end, "{label:?}");
+}
+
 /// A separate hardware witness for MOVBE on Windows. The OS starts a normal
 /// i686 process; only the four literal instructions below run on the host.
 /// The CPU, the byte model, and Remu64 all see the same operand bytes.
