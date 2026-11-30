@@ -1,0 +1,64 @@
+{
+  "source_commit": "691491b1",
+  "baseline": "8ca26a17",
+  "retained_native": {
+    "stock_seed": "0x5eed0000c0ffee01",
+    "per_case": 320,
+    "bytes": {
+      "full": "81e101000100e307bf4e000000eb05bf7a000000",
+      "short": "81e10100010067e307bf4e000000eb05bf7a000000"
+    },
+    "projected_rows": 640,
+    "shape_counts": {
+      "full": {
+        "0x0": 127,
+        "0x1": 107,
+        "0x10000": 24,
+        "0x10001": 62
+      },
+      "short": {
+        "0x0": 139,
+        "0x1": 93,
+        "0x10000": 33,
+        "0x10001": 55
+      }
+    },
+    "jecxz_draw4": [
+      "full",
+      "4",
+      "17466498",
+      "0",
+      "122",
+      "68",
+      "20"
+    ],
+    "compiled_exe_sha256": "3ef49ba8a9c78381a2b1431768010e9f918fc33248afcdaa5d07c41eb0310daa",
+    "pe_machine": "0x14c",
+    "native_sha256": "c50daef30f6b900f4b93c5565c0e7d46274247f5216265b2a44ad78d70eb848f",
+    "input_sha256": "8e60b0729b8fdaa1385f62c2b12ffa9d06e95808127d3f319721fd197efb9a07"
+  },
+  "retained_peer": {
+    "engine": {
+      "name": "Unicorn",
+      "binding": "2.1.4",
+      "native_version": 33621247,
+      "arch": "x86-64",
+      "core_sha256": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1"
+    },
+    "guest_bits": 32,
+    "matched": 640,
+    "receipt_sha256": "fae3be69376bffa1b9989d7b186c9af09fe80e48b659b0ddab4ce7ceb0d5d02e",
+    "timed": false
+  },
+  "remu_sha256": "fae3be69376bffa1b9989d7b186c9af09fe80e48b659b0ddab4ce7ceb0d5d02e",
+  "original_roster_shapes": 8,
+  "total_mutants": 34,
+  "escaped_before_after_restore_reapply": [
+    30,
+    0,
+    30,
+    0
+  ],
+  "full_gate": false,
+  "timed": false
+}

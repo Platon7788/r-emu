@@ -1,0 +1,26 @@
+#[test]
+fn observed_seeded_counter_projection() {
+    use remu64::{Engine,EngineMode,OwnedMemory,Permission,Register,RunStop,hooks::NoHooks,memory::MemoryTrait};
+    use crate::{gen_state,narrow_to_mode32,apply_pins,seed_for,Rng,DEFAULT_SEED,DEFAULT_ITERS,STACK_LO,STACK_HI};
+    for (tag,case) in [
+        ("full", counter("jecxz",Code::Jecxz_rel8_32,false,false,|a,l|a.jecxz(l))),
+        ("short", counter("jcxz (67)",Code::Jcxz_rel8_32,true,false,|a,l|a.jecxz(l))),
+    ] {
+        let hex=case.insn.iter().map(|b|format!("{b:02x}")).collect::<String>(); println!("BYTES {tag} {hex}");
+        let mut rng=Rng::new(seed_for(DEFAULT_SEED,&case.name));
+        let mut engine:Engine<OwnedMemory>=Engine::new(EngineMode::Mode32);
+        let base=0x1000;let end=base+case.insn.len() as u64;
+        engine.memory.map(base,4096,Permission::READ|Permission::EXEC).unwrap(); engine.memory.write_code(base,&case.insn).unwrap();
+        assert!(case.gpr_pins.is_empty() && case.masked.is_none() && !case.bounded_lanes && case.divide.is_none() && case.implicit_pointer.is_none());
+        for draw in 0..DEFAULT_ITERS {
+            let mut s=narrow_to_mode32(&gen_state(&mut rng,0,case.lanes,case.kind,false));
+            apply_pins(&case,&mut s);
+            for _ in (STACK_LO..STACK_HI).step_by(8) {let _=rng.next_u64();}
+            let raw=s.gpr[1] as u32;engine.reg_write(Register::ECX,raw as u64);engine.reg_write(Register::EDI,0xdeadbeef);
+            engine.reg_write(Register::RFLAGS,2);
+            assert_eq!(engine.emu_start_with_reason(base,end,0,8,&mut NoHooks).unwrap(),RunStop::Until);
+            let c=engine.reg_read(Register::ECX);let marker=engine.reg_read(Register::EDI);let flags=engine.reg_read(Register::RFLAGS)&0x8c5;
+            println!("DRAW {tag} {draw} {raw} {c} {marker} {flags} {}",engine.cpu.rip-base);
+        }
+    }
+}

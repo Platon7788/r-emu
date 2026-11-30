@@ -1,0 +1,14 @@
+// PE32 only. Both routines consist of fixed instructions in this image's text.
+// Input selects a known routine and supplies ECX, never code or an address.
+use std::{arch::asm,io::{self,BufRead}};
+#[cfg(not(target_arch="x86"))] compile_error!("requires the native i686 ABI");
+#[inline(never)]
+fn run(raw:u32,short:bool)->(u32,u32,u32) {
+ let(mut c,marker,flags)=(raw,0u32,0u32); let m:u32;let f:u32;
+ macro_rules! one {($branch:literal)=>{{unsafe {asm!(
+  ".byte 0x81,0xe1,1,0,1,0",$branch,".byte 0xbf,0x4e,0,0,0,0xeb,5,0xbf,0x7a,0,0,0",
+  "pushfd","pop eax",inout("ecx") c,out("edi") m,out("eax") f);}}}}
+ if short{one!(".byte 0x67,0xe3,7")}else{one!(".byte 0xe3,7")}
+ (c,m|marker,(f|flags)&0x8c5)
+}
+fn main(){for line in io::stdin().lock().lines(){let line=line.unwrap();let mut s=line.split_whitespace();let tag=s.next().unwrap();assert!(matches!(tag,"full"|"short"));let index:u16=s.next().unwrap().parse().unwrap();let raw:u32=s.next().unwrap().parse().unwrap();assert!(s.next().is_none());let(c,m,f)=run(raw,tag=="short");println!("{tag} {index} {raw} {c} {m} {f}");}}
