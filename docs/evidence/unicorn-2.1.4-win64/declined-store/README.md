@@ -1,0 +1,18 @@
+# A declined four-byte MOV store and an external retry
+
+**Scope.** One fixed two-byte instruction, `89 11` (store EDX through ECX/RCX), two addresses and two guest modes. No timing. The Windows x86 and x64 public clients were built offline from an unpacked source kit for d95dce9a. The loaded x64 Unicorn 2.1.4 core was verified by SHA-256. Do not generalize this to all faults or to a global ranking of engines.
+
+| Observation | Remu64 (metered CoW) | Unicorn 2.1.4 | Native Windows on this Ryzen |
+|---|---|---|---|
+| Store entirely in the absent page | One write fault at 0x3011, length 4. No bytes changed. | Same address, length and memory. | One write AV at the target, no bytes changed. |
+| Store at 0x2ffe across the absent 0x3000 page | One write fault at 0x3000, 2 bytes outstanding. No prefix committed. | Two byte-sized notifications at 0x3000/0x3001. The near page already contains 78 56. | One write AV at the first missing byte. All 4096 near-page bytes unchanged. Windows did not report a width. |
+| Where to retry after the client declines | RIP is past the scalar store. Use the decoded address from `on_code` for this known non-committing operation. | RIP is on the store. | ExceptionAddress is the store itself. |
+| After mapping and executing the store again | 78 56 34 12 at the destination | Same | Same, with both complete data pages checked. |
+
+Before the first attempt and after the correct retry, both emulators agreed on the checked architectural state in all four cases: the 8 or 16 mode-visible GPRs, IP, raw flags, page-start permissions, contents of each mapped test page and absence at the tested guard addresses. The intermediate states deliberately **do not** agree. Remu64 matched native prefix preservation; Unicorn matched native fault IP. The native witness repeated the same compiled store after committing the page; this is not a general Windows thread-context replay.
+
+The baseline client restarted at post-error RIP, already equal to its configured stop address, so it returned success without writing. Restoring that client reproduced the omission on both Windows ABIs. The corrected client uses the address saved by its own code hook. Seven negative controls (register, fault size, near/far page, native witness, missing row and core identity) must be rejected. [Recorded comparison](comparison.json).
+
+**Reproduction.** Put scratch files under a new directory in `target/verification`. Use `xtask/package_core.py` on the desired clean revision to create a ZIP, then unpack it there. Copy [the Rust client](gap_state.rs) to `host/examples/gap_state.rs`. From `host`, run `cargo +stable run --release --locked --offline --target <target> --example gap_state` with the kit's vendored config for both `i686-pc-windows-msvc` and `x86_64-pc-windows-msvc`. Save stdout to `<target>.out` in scratch. Do not time these builds/runs.
+
+Copy [native.py](native.py), [native.c](native.c) and [fixed_store.c](fixed_store.c) to scratch and run the script there with VS Community's x86/x64 toolchains installed. It checks the compiler-emitted store, uses two private data pages (neither executable) and accepts only the expected write fault at its fixed function and data address. Save `peer.json` using [peer.py](peer.py) with arguments `<repo> <scratch>/peer.json` in the qualified Unicorn Python environment. Write the kit's measured identity to `<scratch>/kit.json` (commit, archive SHA-256, release_accepted flag); then `python compare.py <scratch>` checks the modeled final bytes, intermediate differences and controls. The original run and artifact hashes are in its verification ledger; a full gate remains a separate requirement.

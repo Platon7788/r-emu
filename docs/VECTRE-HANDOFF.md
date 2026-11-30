@@ -2456,8 +2456,17 @@ survive a first-iteration fault.
 Two consequences for a **direct** `Engine` consumer, neither of which
 `semver-checks` can see. First, `RIP` after an `Err` is now
 instruction-dependent: on the faulting instruction for a repeated string form,
-past it for everything else (an instruction that commits nothing has nothing
-to restart). Code that wanted "the instruction that faulted" should use the
+past it for an ordinary scalar `MOV` store whose data fault the hook declined.
+This is distinct from host-budget exhaustion. If the client repairs the
+mapping **after the run has returned** and wants the store to happen, it must
+retry this known non-committing instruction at its saved `on_code` address.
+Starting at post-error RIP can return `Ok(())` without writing a byte when
+that RIP already equals the stop address. A hook that repairs the mapping
+and returns `Handled` instead lets the engine retry inside the same call.
+See the standalone SDK's `cow_payload` test
+`an_external_client_can_retry_a_declined_scalar_store`. This is not a rule
+to blindly replay arbitrary instructions or substitute a data fault address
+for a code address. Code that wants "the instruction that faulted" should use the
 last `on_code` address, which is what `rdex` has always done
 (`rdex/src/winapi/exceptions.rs:2424`), and which is why nothing in `rdex`
 changed. Second, a guest store that runs off the end of a mapping now commits

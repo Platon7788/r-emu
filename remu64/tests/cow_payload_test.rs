@@ -313,3 +313,69 @@ fn detaching_one_page_does_not_buy_mutable_access_to_another() {
     assert_eq!(parent.read_u8(far).unwrap(), 22);
     assert_eq!(parent.host_byte_usage(), Some(pages * size));
 }
+
+/// When a scalar write fault was *declined*, retry this known non-committing
+/// store using its decoded address, not the engine's post-decode RIP.
+/// The same public fixture ships in the standalone SDK's cow_payload target.
+#[test]
+fn an_external_client_can_retry_a_declined_scalar_store() {
+    use remu64::{AccessKind, Engine, EngineMode, FaultOutcome, HookAction, HookManager, Register};
+    #[derive(Default)]
+    struct Site(Option<(u64, usize)>);
+    impl HookManager<C, 64> for Site {
+        fn on_code(&mut self, _: &mut Engine<C, 64>, ip: u64, size: usize) -> Result<HookAction> {
+            self.0 = Some((ip, size));
+            Ok(HookAction::Continue)
+        }
+        fn on_mem_fault(
+            &mut self,
+            _: &mut Engine<C, 64>,
+            _: AccessKind,
+            _: u64,
+            _: usize,
+        ) -> Result<FaultOutcome> {
+            Ok(FaultOutcome::Declined)
+        }
+    }
+
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        for (pc, dst, first_missing, left) in
+            [(0x1005, 0x3011, 0x3011, 4), (0x101a, 0x2ffe, 0x3000, 2)]
+        {
+            let mut b = M::new();
+            b.map(0x1000, P, Permission::READ | Permission::EXEC)
+                .unwrap();
+            b.write_code(pc, &[0x89, 0x11]).unwrap(); // mov [ecx/rcx],edx
+            b.map(0x3000 - P as u64, P, Permission::ALL).unwrap();
+            b.write(0x2ffc, &[0xa5; 4]).unwrap();
+            let mut e = Engine::new_memory(mode, CowMemory::new(Arc::new(b)));
+            e.set_host_byte_limit(Some(128)).unwrap();
+            e.reg_write(Register::ECX, dst);
+            e.reg_write(Register::EDX, 0x12345678);
+            let mut site = Site::default();
+            let r = e.emu_start_with_hooks(pc, pc + 2, 0, 1, &mut site);
+            assert!(
+                matches!(r, Err(EmulatorError::UnmappedMemory{address,size,kind:AccessKind::Write}) if address==first_missing && size==left),
+                "{r:?}"
+            );
+            assert_eq!(site.0, Some((pc, 2)));
+            assert_eq!(e.memory.read_u32(0x2ffc).unwrap(), 0xa5a5a5a5);
+            e.memory.map(0x3000, P, Permission::ALL).unwrap();
+            // The stop address was the next instruction. Using the saved RIP
+            // therefore returns success *without* issuing the store.
+            let next = e.reg_read(Register::RIP);
+            assert_eq!(next, pc + 2);
+            e.emu_start(next, pc + 2, 0, 1).unwrap();
+            assert_eq!(
+                e.memory.read_u32(dst).unwrap(),
+                if dst == 0x2ffe { 0xa5a5 } else { 0 }
+            );
+            let (fault_ip, _) = site.0.unwrap();
+            // Allow the two-page transaction to detach any shared page.
+            e.set_host_byte_limit(Some(4 * P as u64)).unwrap();
+            e.emu_start(fault_ip, pc + 2, 0, 1).unwrap();
+            assert_eq!(e.memory.read_u32(dst).unwrap(), 0x12345678);
+            assert_eq!(e.reg_read(Register::RIP), pc + 2);
+        }
+    }
+}

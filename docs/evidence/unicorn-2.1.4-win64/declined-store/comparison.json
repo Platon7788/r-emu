@@ -1,0 +1,168 @@
+{
+  "kit": {
+    "commit": "d95dce9a4cbc06b63fc43ce2a35c540e44cd0936",
+    "sha256": "710ac6181a66d2a9127a09b30a6e12f40673043b183cb04d665caeab06ed8c6c",
+    "size": 3611521,
+    "release_accepted": false,
+    "members": 574,
+    "client": "b86d7d544cb4ef304b21c8b24b6d19397204ef43b01c0668c898bd974b30f3fc",
+    "stdout": "c1b674a0aac496c5626d5c7530d8f315180803b9c9b5be581a6f729417aea875"
+  },
+  "peer": {
+    "name": "Unicorn",
+    "binding": "2.1.4",
+    "native_version": 33621247,
+    "arch": "x86-64",
+    "core_sha256": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1"
+  },
+  "native": {
+    "x64": {
+      "sha256": "a290e1dcd557aba2581d1daf3e11a01c7322f5afbd34a39ca3521b155d247c1a",
+      "stdout": [
+        "REFUSED hole offset=4113 faults=1 changed=0 tail=a5a5a5a5",
+        "RESUMED hole bytes=78563412 all8192=ok",
+        "REFUSED seam offset=4096 faults=1 changed=0 tail=a5a5a5a5",
+        "RESUMED seam bytes=78563412 all8192=ok"
+      ],
+      "instruction": "89 11"
+    },
+    "x86": {
+      "sha256": "16d84ce49e0d90d280233c36caeade0f6cd7320fd56c286e5787eb90841e7e77",
+      "stdout": [
+        "REFUSED hole offset=4113 faults=1 changed=0 tail=a5a5a5a5",
+        "RESUMED hole bytes=78563412 all8192=ok",
+        "REFUSED seam offset=4096 faults=1 changed=0 tail=a5a5a5a5",
+        "RESUMED seam bytes=78563412 all8192=ok"
+      ],
+      "instruction": "89 11"
+    }
+  },
+  "rows": [
+    {
+      "bits": 32,
+      "case": "hole",
+      "exact_state_parity": {
+        "before": true,
+        "refused": false,
+        "mapped": false,
+        "resumed": true
+      },
+      "remu_fault": [
+        12305,
+        4
+      ],
+      "peer_faults": [
+        [
+          12305,
+          4
+        ]
+      ],
+      "native_changed_prefix_bytes": 0,
+      "refused_ip": {
+        "remu": 4098,
+        "unicorn": 4096
+      },
+      "remu_near_tail": "a5a5a5a5",
+      "peer_near_tail": "a5a5a5a5"
+    },
+    {
+      "bits": 32,
+      "case": "seam",
+      "exact_state_parity": {
+        "before": true,
+        "refused": false,
+        "mapped": false,
+        "resumed": true
+      },
+      "remu_fault": [
+        12288,
+        2
+      ],
+      "peer_faults": [
+        [
+          12288,
+          1
+        ],
+        [
+          12289,
+          1
+        ]
+      ],
+      "native_changed_prefix_bytes": 0,
+      "refused_ip": {
+        "remu": 4098,
+        "unicorn": 4096
+      },
+      "remu_near_tail": "a5a5a5a5",
+      "peer_near_tail": "a5a57856"
+    },
+    {
+      "bits": 64,
+      "case": "hole",
+      "exact_state_parity": {
+        "before": true,
+        "refused": false,
+        "mapped": false,
+        "resumed": true
+      },
+      "remu_fault": [
+        12305,
+        4
+      ],
+      "peer_faults": [
+        [
+          12305,
+          4
+        ]
+      ],
+      "native_changed_prefix_bytes": 0,
+      "refused_ip": {
+        "remu": 4098,
+        "unicorn": 4096
+      },
+      "remu_near_tail": "a5a5a5a5",
+      "peer_near_tail": "a5a5a5a5"
+    },
+    {
+      "bits": 64,
+      "case": "seam",
+      "exact_state_parity": {
+        "before": true,
+        "refused": false,
+        "mapped": false,
+        "resumed": true
+      },
+      "remu_fault": [
+        12288,
+        2
+      ],
+      "peer_faults": [
+        [
+          12288,
+          1
+        ],
+        [
+          12289,
+          1
+        ]
+      ],
+      "native_changed_prefix_bytes": 0,
+      "refused_ip": {
+        "remu": 4098,
+        "unicorn": 4096
+      },
+      "remu_near_tail": "a5a5a5a5",
+      "peer_near_tail": "a5a57856"
+    }
+  ],
+  "negative_controls": [
+    "register",
+    "fault",
+    "near",
+    "far",
+    "native",
+    "roster",
+    "identity"
+  ],
+  "timed": false
+}
