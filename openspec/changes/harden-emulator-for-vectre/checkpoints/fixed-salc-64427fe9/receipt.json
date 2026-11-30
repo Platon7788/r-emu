@@ -1,0 +1,57 @@
+{
+  "base": "64427fe9138d1294e99541cd545dadef16ef52c4",
+  "binary": "644efd646c89695a63f69c7b75d0e1fbb89c9bbde432cbaed57c72762e313f85",
+  "pe32": "f5b80b0b7f80a93b60178348a47a4bd974483d239f9f145076d993a6758fced7",
+  "static_source": "bcf3eb1b5b485d3e4a4cf2b95561db6300b5a1b25d291c3dcc16fd0c435545c0",
+  "carry_toggle": 0,
+  "results": [
+    {
+      "run": 1,
+      "eax": "0xffffffff",
+      "flags": "0x296",
+      "scratch_bytes": 3072,
+      "base": "0x20040000",
+      "exit": 101,
+      "completed_before_stop": 1491,
+      "site": "0x431",
+      "static32_exit": 0,
+      "static32_matches": 16384
+    },
+    {
+      "run": 2,
+      "eax": "0xffffffff",
+      "flags": "0x296",
+      "scratch_bytes": 3072,
+      "base": "0x20040000",
+      "exit": 101,
+      "completed_before_stop": 1122,
+      "site": "0x431",
+      "static32_exit": 0,
+      "static32_matches": 16384
+    },
+    {
+      "run": 3,
+      "eax": "0xffffffff",
+      "flags": "0x296",
+      "scratch_bytes": 3072,
+      "base": "0x20040000",
+      "exit": 101,
+      "completed_before_stop": 729,
+      "site": "0x431",
+      "static32_exit": 0,
+      "static32_matches": 16384
+    },
+    {
+      "run": 4,
+      "eax": "0xffffffff",
+      "flags": "0x296",
+      "scratch_bytes": 3072,
+      "base": "0x20040000",
+      "exit": 101,
+      "completed_before_stop": 572,
+      "site": "0x431",
+      "static32_exit": 0,
+      "static32_matches": 16384
+    }
+  ]
+}

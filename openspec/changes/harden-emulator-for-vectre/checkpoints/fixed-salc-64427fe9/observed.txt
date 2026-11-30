@@ -1,0 +1,8 @@
+FIXED eax=0xffffffff flags=0x296 scratch=3072 base=0x20040000
+differential-native: mode=32 phase=setup case=Some("fixed-salc-control") draw=Some(1491) code=0xc0000005 ExceptionAddress=0x20050431 RIP=0x20050431 stub_offset=0x431 access=unknown(3) data_address=0x0
+FIXED eax=0xffffffff flags=0x296 scratch=3072 base=0x20040000
+differential-native: mode=32 phase=setup case=Some("fixed-salc-control") draw=Some(1122) code=0xc0000005 ExceptionAddress=0x20050431 RIP=0x20050431 stub_offset=0x431 access=unknown(3) data_address=0x0
+FIXED eax=0xffffffff flags=0x296 scratch=3072 base=0x20040000
+differential-native: mode=32 phase=setup case=Some("fixed-salc-control") draw=Some(729) code=0xc0000005 ExceptionAddress=0x20050431 RIP=0x20050431 stub_offset=0x431 access=unknown(3) data_address=0x0
+FIXED eax=0xffffffff flags=0x296 scratch=3072 base=0x20040000
+differential-native: mode=32 phase=setup case=Some("fixed-salc-control") draw=Some(572) code=0xc0000005 ExceptionAddress=0x20050431 RIP=0x20050431 stub_offset=0x431 access=unknown(3) data_address=0x0

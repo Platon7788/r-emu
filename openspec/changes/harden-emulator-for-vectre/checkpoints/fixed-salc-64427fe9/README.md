@@ -1,0 +1,15 @@
+# One fixed SALC input separates a Mode32 setup failure from a guest disagreement
+
+Base 64427fe9, Windows x64. This is a diagnostic checkpoint, not a passed release gate. No change to the emulator, the original differential requirement, or the pass threshold.
+
+The one-byte SALC program used one frozen X86State and all 3,072 original scratch bytes. Immediately before each invocation the diagnostic asserted the supplied state matched the frozen copy and that every preceding iteration had completed the normal hardware/Remu comparison without a discrepancy. Four independent invocations under the usual host lock reached 1,491, 1,122, 729 and 572 successful comparisons and then failed with 0xc0000005 in setup at 0x431, before the guest at 0x44f. The same guest instruction, address and input can therefore both succeed and fail in a single process; changing the random input is not necessary. The cause inside the host setup is not identified.
+
+The fixed static i686 control (pe32.rs) ran the same EAX and arithmetic status flags 16,384 times in each of four new processes, and once with carry inverted. It checks the actual EAX and six arithmetic flags against the instruction semantics, not the full CPU state. A NOP substituted for SALC in a separate negative-control binary was rejected on the original input.
+
+A second static PE32 witness (pe_rows.rs) executes only SALC and accepts decimal index/EAX/flags, not machine code. The 320 original SALC seeded draws agreed between Remu64, PE32 and the arithmetic result on EAX and CF/PF/AF/ZF/SF/DF/OF; 158 inputs had carry clear, 162 set. The Remu side also checked GPRs, XMM, unchanged scratch and reaching the next guest instruction. Those additional fields were not captured from PE32. Flipping one bit in native row 17 was detected. This is not a fallback pass for the other 61 tests or for the original host setup.
+
+## Reproduction on Windows
+
+- Offline: run python -IB verify.py from this folder or by its path.
+- For new hardware observations use a clean disposable worktree at 64427fe9. Run python -IB prepare_diagnostic.py PATH_TO_WORKTREE; it only modifies the two tests in that copy. Build the differential integration test there with cargo +stable test --locked --offline -p remu64 --test differential --no-run. Use the ordinary strict environment (REMU64_REQUIRE_MODE32=1), with no seed/iteration overrides. Run its binary under xtask host-lock -- with --exact decode::fixed_salc_control --nocapture --test-threads=1. Repetition indices are observations, not prescribed outcomes.
+- Build each standalone fixture with rustc +stable --edition=2024 --target i686-pc-windows-msvc -C opt-level=2. pe32.exe takes hexadecimal EAX and flags (ffffffff 296 here). For the row comparison run the same differential binary with --exact decode::fixed_pe_salc_projection --nocapture --test-threads=1. Feed the index, input EAX and masked input flags of each ROW to pe_rows.exe via stdin; compare the returned index, EAX and flags to the corresponding Remu observations (not just the row count).
