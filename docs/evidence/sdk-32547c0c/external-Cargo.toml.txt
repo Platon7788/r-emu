@@ -1,0 +1,10 @@
+[package]
+name = "independent-remu-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+remu64 = { path = "../consumer/engine-kit/remu64", default-features = false }

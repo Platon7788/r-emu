@@ -1,0 +1,14 @@
+{
+  "i686-pc-windows-msvc": {
+    "pe_machine": "0x14c",
+    "prefix_rows": 48,
+    "executable_sha256": "43a4c8e03741c05f001dfaf78ddade357cb5f03a0ee84ee65cfaf410959c4b55",
+    "csv_sha256": "85cb5434dfb032dbe1d11d2896c8c4e2656d7fc58c29e70811ad1f5d57ef12e4"
+  },
+  "x86_64-pc-windows-msvc": {
+    "pe_machine": "0x8664",
+    "prefix_rows": 48,
+    "executable_sha256": "dcf10823d94e449b8aa7077413f2577652be9495e92ca932e1823e7f58a5c277",
+    "csv_sha256": "9b161110fdcdfbf453e3c752f815311c42960adae3e22b81417ba53f68e50adf"
+  }
+}

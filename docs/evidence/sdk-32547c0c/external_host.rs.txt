@@ -1,0 +1,17 @@
+use remu64::{Engine,EngineMode,OwnedMemory,Permission,Register,RunStop,hooks::NoHooks,memory::MemoryTrait};
+const BASE:u64=0x1fff;
+const CODE:&[u8]=&[0x83,0xc0,1,0x83,0xd1,0,0x83,0xe8,1,0x83,0xd9,0,0xff,0xc0,0xff,0xc9];
+const SEEDS:[(u32,u32);8]=[(0,0),(0xffff_ffff,0xffff_ffff),(0x7fff_ffff,0x8000_0000),(0x8000_0000,0x7fff_ffff),(0xf,0xff),(0xff,0x10),(0x1234_5678,0xdb97_5310),(0xffff_fffe,1)];
+fn main()->remu64::Result<()>{
+ for bits in [32,64]{for (k,(a,c)) in SEEDS.into_iter().enumerate(){for sliced in [true,false]{
+ let mode=if bits==64{EngineMode::Mode64}else{EngineMode::Mode32}; let mut e:Engine<OwnedMemory>=Engine::new(mode);
+ for addr in [0x1000,0x2000]{e.memory.map(addr,4096,Permission::READ|Permission::EXEC)?;}
+ e.memory.write_code(BASE,CODE)?;
+ let hi=if bits==64{0xd00d_beef_0000_0000}else{0};let (ra,rc,rb)=if bits==64{(Register::RAX,Register::RCX,Register::RBX)}else{(Register::EAX,Register::ECX,Register::EBX)};
+ e.reg_write(ra,hi|a as u64);e.reg_write(rc,hi|c as u64);e.reg_write(rb,hi|0x2468_ace0);e.reg_write(Register::RFLAGS,2|(k%2) as u64);
+ let mut ip=BASE; for ix in 0..if sliced{6}else{1}{
+ let count=if sliced{1}else{6}; assert_eq!(e.emu_start_with_reason(ip,0,0,count,&mut NoHooks)?,RunStop::InstructionLimit);
+ ip=e.cpu.rip;let steps=if sliced{ix+1}else{6};assert_eq!(e.budget_spent()?.instructions,steps as u64);
+ println!("{bits},{k},{},{steps},{ip},{},{},{},{}",if sliced{"step"}else{"all"},e.reg_read(ra),e.reg_read(rc),e.reg_read(rb),e.reg_read(Register::RFLAGS)&0x8d5);
+ }}}} Ok(())
+}

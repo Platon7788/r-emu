@@ -1,0 +1,42 @@
+{
+  "kit_commit": "32547c0c2d494a2b9c5f07e491e2b488703e3329",
+  "sha256": "29bc2170b37f3cdf2e38d67fed48152b2f2a67444d47343b1ad57172c9e8940f",
+  "rebuilt_sha256": "29bc2170b37f3cdf2e38d67fed48152b2f2a67444d47343b1ad57172c9e8940f",
+  "previous": "b9b450ecaf2c88ca3fd92b366759d6a1a7ebe82d",
+  "previous_sha256": "9dffe5cfe1b44134bc9c32670033aca614645cede9b530deb01a103e679cc171",
+  "members": 574,
+  "byte_identical": 571,
+  "changed": [
+    "STATUS.json",
+    "engine-kit/remu64/.cargo_vcs_info.json",
+    "engine-kit/remu64/tests/differential/mode_probe.rs"
+  ],
+  "public_regressions": {
+    "x86_64-pc-windows-msvc": {
+      "declared_targets": 22,
+      "passed": 120,
+      "client": [
+        "completed eax=42",
+        "declined rip=0x1003 mxcsr=0x1f00 prior_eax=41",
+        "unmapped fetch at 0x2000"
+      ]
+    },
+    "i686-pc-windows-msvc": {
+      "declared_targets": 22,
+      "passed": 120,
+      "client": [
+        "completed eax=42",
+        "declined rip=0x1003 mxcsr=0x1f00 prior_eax=41",
+        "unmapped fetch at 0x2000"
+      ]
+    }
+  },
+  "external_dependencies": [
+    "bitflags",
+    "iced-x86",
+    "lazy_static",
+    "remu64"
+  ],
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.0\nLLVM version: 23.1.5",
+  "release_accepted": false
+}

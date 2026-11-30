@@ -1,0 +1,30 @@
+// Fixed instructions in this executable's own text. No generated code, guest input or fault handling.
+use std::arch::asm;
+const SEEDS:[(u32,u32);8]=[(0,0),(u32::MAX,u32::MAX),(0x7fffffff,0x80000000),(0x80000000,0x7fffffff),(15,255),(255,16),(0x12345678,0xdb975310),(0xfffffffe,1)];
+macro_rules! prefix {
+ ($a:ident,$c:ident,$flags:ident,$seed:expr,$($byte:literal),*) => {{
+  #[cfg(target_arch="x86_64")]
+  unsafe {asm!("bt edx, 0",$(concat!(".byte ",$byte),)* "pushfq","pop {f}",
+    f=lateout(reg) $flags,inout("rax") $a,inout("rcx") $c,in("edx") $seed);}
+  #[cfg(target_arch="x86")]
+  unsafe {asm!("bt edx, 0",$(concat!(".byte ",$byte),)* "pushfd","pop {f:e}",
+    f=lateout(reg) $flags,inout("eax") $a,inout("ecx") $c,in("edx") $seed);}
+ }}
+}
+fn main(){
+ for (k,(ax,cx)) in SEEDS.into_iter().enumerate(){for step in 1..=6{
+ #[cfg(target_arch="x86_64")] let (mut a,mut c)=(0xd00dbeef00000000_u64|ax as u64,0xd00dbeef00000000_u64|cx as u64);
+ #[cfg(target_arch="x86")] let (mut a,mut c)=(ax,cx);
+ let flags:usize;let carry=(k%2) as u32;
+ match step{
+ 1=>prefix!(a,c,flags,carry,"0x83,0xc0,1"),
+ 2=>prefix!(a,c,flags,carry,"0x83,0xc0,1,0x83,0xd1,0"),
+ 3=>prefix!(a,c,flags,carry,"0x83,0xc0,1,0x83,0xd1,0,0x83,0xe8,1"),
+ 4=>prefix!(a,c,flags,carry,"0x83,0xc0,1,0x83,0xd1,0,0x83,0xe8,1,0x83,0xd9,0"),
+ 5=>prefix!(a,c,flags,carry,"0x83,0xc0,1,0x83,0xd1,0,0x83,0xe8,1,0x83,0xd9,0,0xff,0xc0"),
+ 6=>prefix!(a,c,flags,carry,"0x83,0xc0,1,0x83,0xd1,0,0x83,0xe8,1,0x83,0xd9,0,0xff,0xc0,0xff,0xc9"),
+ _=>unreachable!(),
+ }
+ println!("{},{k},{step},{a},{c},{}",usize::BITS,flags&0x8d5);
+ }}
+}

@@ -1,0 +1,26 @@
+{
+  "peer": {
+    "name": "Unicorn",
+    "binding": "2.1.4",
+    "native_version": 33621247,
+    "arch": "x86-64",
+    "core_sha256": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1"
+  },
+  "peer_csv_sha256": "243ebd10b5504a97f1dea7c531397f83aa3b096080fc9531d594d0baa8868672",
+  "guest_bytes": "83c00183d10083e80183d900ffc0ffc9",
+  "base": 8191,
+  "status_mask": "0x8d5",
+  "states_per_implementation": 112,
+  "implementations": [
+    "Unicorn Win64",
+    "x86_64-pc-windows-msvc",
+    "i686-pc-windows-msvc"
+  ],
+  "remu_csv_sha256": {
+    "x86_64-pc-windows-msvc": "243ebd10b5504a97f1dea7c531397f83aa3b096080fc9531d594d0baa8868672",
+    "i686-pc-windows-msvc": "243ebd10b5504a97f1dea7c531397f83aa3b096080fc9531d594d0baa8868672"
+  },
+  "negative_control": "row 4 (32, 0, 'step', 5) expected (32, 0, 'step', 5, 8205, 1, 0, 610839776, 0), observed (32, 0, 'step', 5, 8205, 1, 0, 610839776, 1)",
+  "missing_last": "rejected",
+  "timed": false
+}
