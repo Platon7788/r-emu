@@ -42,7 +42,32 @@ static const uint8_t arms[] = {0xbf, 0x4e, 0, 0, 0, 0xeb, 5, 0xbf, 0x7a, 0, 0, 0
 static const uint8_t movbe_opcode[] = {0xf0, 0xf1, 0xf0, 0xf1};
 static const uint8_t movbe_address[] = {0x84, 0x24, 0x21, 0xf9, 0xff, 0xff};
 #define FIRST_MOVBE (ARRAYSIZE(ops) + ARRAYSIZE(counter_ops))
-#define FORM_COUNT (FIRST_MOVBE + ARRAYSIZE(movbe_opcode))
+#define FIRST_ARITH (FIRST_MOVBE + ARRAYSIZE(movbe_opcode))
+
+// Register-only decimal and integer arithmetic. These complete, immutable
+// encodings also provide a witness independent of the Rust assembler.
+#define ONE(op) {1, {op}}
+#define TWO(a, b) {2, {a, b}}
+#define THREE(a, b, c) {3, {a, b, c}}
+static const struct { uint8_t length, bytes[3]; } arith[] = {
+    // All eight registers, first INC then DEC, in opcode order.
+    ONE(0x40), ONE(0x41), ONE(0x42), ONE(0x43), ONE(0x44), ONE(0x45), ONE(0x46), ONE(0x47),
+    ONE(0x48), ONE(0x49), ONE(0x4a), ONE(0x4b), ONE(0x4c), ONE(0x4d), ONE(0x4e), ONE(0x4f),
+    TWO(0x66,0x40), TWO(0x66,0x41), TWO(0x66,0x42), TWO(0x66,0x43),
+    TWO(0x66,0x44), TWO(0x66,0x45), TWO(0x66,0x46), TWO(0x66,0x47),
+    TWO(0x66,0x48), TWO(0x66,0x49), TWO(0x66,0x4a), TWO(0x66,0x4b),
+    TWO(0x66,0x4c), TWO(0x66,0x4d), TWO(0x66,0x4e), TWO(0x66,0x4f),
+    // 82 /0 through /7, CL, imm8.
+    THREE(0x82,0xc1,0x5a), THREE(0x82,0xc9,0x5a), THREE(0x82,0xd1,0x5a), THREE(0x82,0xd9,0x5a),
+    THREE(0x82,0xe1,0x5a), THREE(0x82,0xe9,0x5a), THREE(0x82,0xf1,0x5a), THREE(0x82,0xf9,0x5a),
+    // AAA, AAS, DAA, DAS; AAM and AAD with two different nonzero radices.
+    ONE(0x37), ONE(0x3f), ONE(0x27), ONE(0x2f),
+    TWO(0xd4,10), TWO(0xd4,7), TWO(0xd5,10), TWO(0xd5,7),
+};
+#undef THREE
+#undef TWO
+#undef ONE
+#define FORM_COUNT (FIRST_ARITH + ARRAYSIZE(arith))
 static const uint8_t zero_prefix[PAGE - WINDOW] = {0};
 typedef struct {
     uint32_t magic, id, form, gpr[8], flags, mxcsr;
@@ -117,7 +142,7 @@ static void build_images(void) {
             image[n++] = 7; // taken skips fall-through marker plus jump
             memcpy(image + n, arms, sizeof(arms));
             n += sizeof(arms);
-        } else {
+        } else if (i < FIRST_ARITH) {
             unsigned k = i - (unsigned)FIRST_MOVBE;
             n = 0;
             if (k < 2)
@@ -127,6 +152,11 @@ static void build_images(void) {
             image[n++] = movbe_opcode[k];
             memcpy(image + n, movbe_address, sizeof(movbe_address));
             n += sizeof(movbe_address);
+        } else {
+            unsigned k = i - (unsigned)FIRST_ARITH;
+            n = arith[k].length;
+            require(n > 0 && n <= sizeof(arith[k].bytes), "invalid arithmetic fixture length");
+            memcpy(image, arith[k].bytes, n);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -292,7 +322,7 @@ int main(void) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 3};
+    const uint32_t hello[] = {MAGIC, 4, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;

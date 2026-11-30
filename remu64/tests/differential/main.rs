@@ -1706,6 +1706,9 @@ pub struct Case {
     /// GPR slots forced after the draw, as `(index into X86State::gpr, value)`.
     /// See [`Case::pin_gpr`].
     pub gpr_pins: Vec<(usize, u64)>,
+    /// Additional Mode32 inputs after (never instead of) the ordinary draws.
+    /// Only CL and CF are pinned; other registers and the window stay drawn.
+    cl_cf_tail: &'static [(u8, bool)],
 }
 
 impl Case {
@@ -1750,6 +1753,7 @@ impl Case {
             flags_set: 0,
             flags_clear: 0,
             gpr_pins: Vec::new(),
+            cl_cf_tail: &[],
         }
     }
 
@@ -3766,6 +3770,10 @@ enum FixedGroup {
     Loop,
     Jcxz,
     Movbe,
+    IncDec32,
+    IncDec16,
+    Group1,
+    Bcd,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3783,8 +3791,14 @@ fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
         FixedGroup::Loop => 19..25,
         FixedGroup::Jcxz => 25..27,
         FixedGroup::Movbe => 27..31,
+        FixedGroup::IncDec32 => 31..47,
+        FixedGroup::IncDec16 => 47..63,
+        FixedGroup::Group1 => 63..71,
+        FixedGroup::Bcd => 71..79,
     };
     let count = forms.len();
+    #[cfg(target_env = "msvc")]
+    let extra: usize = cases.iter().map(|case| case.cl_cf_tail.len()).sum();
     assert_eq!(cases.len(), count, "{group:?} roster");
     let mut h = Harness::new();
     #[cfg(target_env = "msvc")]
@@ -3795,7 +3809,12 @@ fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
     #[cfg(target_env = "msvc")]
     if let Some((mut worker, remaining)) = h.fixed_whp.take() {
         assert!(remaining.is_empty(), "unused {group:?} fixture");
-        let rows = h.iters.checked_mul(count).unwrap();
+        let rows = h
+            .iters
+            .checked_mul(count)
+            .unwrap()
+            .checked_add(extra)
+            .unwrap();
         worker.finish(rows);
         assert_eq!(h.comparisons, rows);
         eprintln!("WHP Mode32 {group:?}: {count} original forms; {rows} completed comparisons");
@@ -4035,7 +4054,9 @@ impl Harness {
         // changes.
         let mut stack = vec![0u8; STACK_HI - STACK_LO];
 
-        for iter in 0..self.iters {
+        let inputs =
+            std::iter::repeat_n(None, self.iters).chain(case.cl_cf_tail.iter().copied().map(Some));
+        for (iter, boundary) in inputs.enumerate() {
             // Narrowed once, here, and then handed to both engines — so the
             // thing remu64 is given is byte for byte the thing the hardware was
             // given, which is the property the whole comparison rests on.
@@ -4043,6 +4064,10 @@ impl Harness {
                 &mut rng, rsp, case.lanes, case.kind, /* wide */ false,
             ));
             apply_pins(case, &mut input);
+            if let Some((cl, cf)) = boundary {
+                input.gpr[state::RCX_INDEX] = (input.gpr[state::RCX_INDEX] & !0xff) | u64::from(cl);
+                input.rflags = (input.rflags & !CF) | if cf { CF } else { 0 };
+            }
             // The three post-draw constraints a vector case can ask for, applied
             // *after* the narrowing so that what each one writes is inside the
             // subset a 32-bit excursion can carry — and applied here as well as

@@ -1,4 +1,4 @@
-//! Harness-side transport for a *closed* set of protected-mode x87, counter and MOVBE
+//! Harness-side transport for a *closed* set of protected-mode arithmetic and data-transfer
 //! fixtures. The helper is built from this test binary's embedded C source.
 //! Neither a path to another program nor bytes to execute cross the protocol.
 
@@ -21,7 +21,7 @@ const REQUEST_BYTES: usize = (3 + 8 + 2) * 4 + 8 * 16 + WINDOW;
 const REPLY_BYTES: usize = (4 + 8 + 2) * 4 + 8 * 16 + WINDOW + 4 + MAX_FIXTURE;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-const FORM_COUNT: u32 = 31;
+const FORM_COUNT: u32 = 79;
 
 struct Directory(PathBuf);
 impl Directory {
@@ -68,7 +68,7 @@ fn pump(
     if stdout.read(&mut first)? == 0 {
         return send(Vec::new());
     }
-    let mut hello = vec![first[0]; 8];
+    let mut hello = vec![first[0]; 12];
     stdout.read_exact(&mut hello[1..])?;
     send(hello)?;
     for request in rx {
@@ -166,9 +166,9 @@ impl WhpWorker {
         }
         let mut h = hello.as_slice();
         assert_eq!(
-            [word(&mut h), word(&mut h)],
-            [MAGIC, 3],
-            "WHP protocol/version"
+            [word(&mut h), word(&mut h), word(&mut h)],
+            [MAGIC, 4, FORM_COUNT],
+            "WHP protocol/version/catalogue length"
         );
         Some(worker)
     }

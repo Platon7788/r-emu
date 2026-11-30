@@ -45,8 +45,7 @@
 use iced_x86::code_asm::*;
 use iced_x86::{Decoder, DecoderOptions, Mnemonic};
 
-use crate::mode32::host_supports_mode32;
-use crate::{AF, BcdReach, CF, Case, Harness, PF, SF, ZF, asm32};
+use crate::{AF, BcdReach, CF, Case, PF, SF, ZF, asm32};
 
 /// Check that the bytes a case carries really are the instruction it names,
 /// read as 32-bit code.
@@ -118,15 +117,11 @@ fn bcd(
 /// they are called ASCII adjusts, and once at a base that is not ten, because
 /// the immediate is a real operand and an implementation with `10` written into
 /// it passes every base-ten case there is. Base 0 is deliberately absent and
-/// must stay absent: `aam 0` raises `#DE`, and a fault inside the excursion
-/// ends the test process rather than failing a test. `legacy_bcd_test.rs` is
+/// must stay absent: `aam 0` raises `#DE`, whereas every case in this roster
+/// must retire normally on the hardware. `legacy_bcd_test.rs` is
 /// where that case is checked, and it is one of the reasons that file stays.
 #[test]
 fn bcd_adjusts() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         bcd(
             "aaa",
@@ -194,9 +189,7 @@ fn bcd_adjusts() {
         ),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::Bcd, cases);
 }
 
 /// The encoding guard, pointed at the mistake it exists to catch.

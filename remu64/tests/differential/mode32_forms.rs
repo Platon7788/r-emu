@@ -260,10 +260,6 @@ const GROUP1: [(&str, Code); 8] = [
 /// every case here a duplicate of a covered row.
 #[test]
 fn the_group1_imm8_aliases() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let mut cases = Vec::new();
     for (op, (mnemonic, code)) in GROUP1.into_iter().enumerate() {
         // mod=11, reg=<operation>, rm=001 — the register form over CL.
@@ -271,12 +267,19 @@ fn the_group1_imm8_aliases() {
         let name = format!("mode32 {mnemonic} cl, imm8 (82)");
         let bytes = asm32(|a| a.db(&[0x82, modrm, 0x5a]));
         verify_codes32(&bytes, &name, &[code]);
-        cases.push(Case::mode32(name, bytes));
+        let mut case = Case::mode32(name, bytes);
+        // Keep every random row, then force both sides of the byte's carry
+        // and signed-overflow boundaries. Random draws missed SBB's equal
+        // operands with incoming borrow, even with 320 draws in this case.
+        case.cl_cf_tail = match mnemonic {
+            "adc" => &[(0xa5, false), (0xa5, true), (0x25, false), (0x25, true)],
+            "sbb" => &[(0x5a, false), (0x5a, true), (0xda, false), (0xda, true)],
+            _ => &[],
+        };
+        cases.push(case);
     }
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::Group1, cases);
 }
 
 /// The eight registers the one-byte `INC`/`DEC` forms name, in opcode order.
@@ -305,10 +308,6 @@ const GPR16: [(AsmRegister16, &str); 8] = [
 /// not, and the incoming CF is drawn.
 #[test]
 fn the_sixteen_bit_inc_and_dec() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let mut cases = Vec::new();
     for (reg, label) in GPR16 {
         cases.push(one(&format!("mode32 inc {label}"), Code::Inc_r16, |a| {
@@ -321,9 +320,7 @@ fn the_sixteen_bit_inc_and_dec() {
         }));
     }
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::IncDec16, cases);
 }
 
 /// One single-instruction case: assemble at bitness 32, pin the encoding.

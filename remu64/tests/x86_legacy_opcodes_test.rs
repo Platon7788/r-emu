@@ -869,3 +869,76 @@ mod bmi32;
 #[cfg(all(windows, target_arch = "x86"))]
 #[path = "common/x87_register_witness.rs"]
 mod x87_register_witness;
+
+/// Check CL and the architecturally defined flags independently of another
+/// decoder. Include both carry inputs and immediates that separate signed,
+/// unsigned and nibble overflow. Logical instructions leave AF undefined.
+#[test]
+fn group1_82_byte_results_and_flags_match_widened_math() {
+    fn model(op: u8, x: u8, y: u8, cf: bool) -> (u8, u64, u64) {
+        let logical = matches!(op, 1 | 4 | 6);
+        let subtract = matches!(op, 3 | 5 | 7);
+        let carry = i16::from(cf && matches!(op, 2 | 3));
+        let calculate = |a: i16, b: i16| {
+            if subtract {
+                a - b - carry
+            } else {
+                a + b + carry
+            }
+        };
+        let wide = calculate(i16::from(x), i16::from(y));
+        let signed = calculate(i16::from(x as i8), i16::from(y as i8));
+        let nibble = calculate(i16::from(x & 15), i16::from(y & 15));
+        let result = match op {
+            1 => x | y,
+            4 => x & y,
+            6 => x ^ y,
+            _ => wide as u8,
+        };
+        let mut flags = Flags::empty();
+        flags.set(Flags::SF, result >= 128);
+        flags.set(Flags::ZF, result == 0);
+        flags.set(Flags::PF, result.count_ones().is_multiple_of(2));
+        if !logical {
+            flags.set(Flags::CF, !(0..=255).contains(&wide));
+            flags.set(Flags::OF, !(-128..=127).contains(&signed));
+            flags.set(Flags::AF, !(0..=15).contains(&nibble));
+        }
+        let mut mask = Flags::CF | Flags::OF | Flags::ZF | Flags::SF | Flags::PF;
+        mask.set(Flags::AF, !logical);
+        (if op == 7 { x } else { result }, flags.bits(), mask.bits())
+    }
+
+    let mut e = engine(EngineMode::Mode32);
+    let mut rows = 0;
+    for op in 0..8 {
+        for imm in [0x00, 0x01, 0x0f, 0x5a, 0x7f, 0x80, 0xff] {
+            e.memory
+                .write_code(CODE, &[0x82, 0xc1 | op << 3, imm])
+                .unwrap();
+            for x in 0..=255u8 {
+                for cf in [false, true] {
+                    let mut before =
+                        Flags::DF | Flags::SF | Flags::ZF | Flags::PF | Flags::AF | Flags::OF;
+                    before.set(Flags::CF, cf);
+                    let keep = 0xa5bc_de00;
+                    e.reg_write(Register::ECX, keep | u64::from(x));
+                    e.reg_write(Register::RFLAGS, before.bits());
+                    e.emu_start(CODE, CODE + 3, 0, 1).unwrap();
+                    let (cl, flags, mask) = model(op, x, imm, cf);
+                    assert_eq!(
+                        (
+                            e.reg_read(Register::ECX),
+                            e.flags_read().bits() & (mask | Flags::DF.bits()),
+                            e.reg_read(Register::RIP)
+                        ),
+                        (keep | u64::from(cl), flags | Flags::DF.bits(), CODE + 3),
+                        "82 /{op}, CL={x:#04x} imm={imm:#04x} CF={cf}"
+                    );
+                    rows += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 28_672);
+}

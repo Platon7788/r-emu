@@ -176,10 +176,6 @@ const GPR32: [(AsmRegister32, IcedRegister); 8] = [
 /// one that got both right.
 #[test]
 fn inc_and_dec_are_not_rex_prefixes() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let mut cases = Vec::new();
     for up in [true, false] {
         for index in 0..GPR32.len() {
@@ -187,9 +183,7 @@ fn inc_and_dec_are_not_rex_prefixes() {
         }
     }
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::IncDec32, cases);
 }
 
 /// `ARPL r/m16, r16` — opcode `63`, which is `MOVSXD` in 64-bit mode.
