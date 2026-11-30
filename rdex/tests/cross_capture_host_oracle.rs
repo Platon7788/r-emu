@@ -73,7 +73,6 @@ mod host {
         MINIDUMP_WITH_THREAD_INFO,
     };
     use crate::expected_modified::{EXPECTED_MODIFIED, Within, export_address_table};
-    use crate::shared_tmp;
 
     type Handle = *mut c_void;
 
@@ -1405,7 +1404,7 @@ mod host {
             Target::MSVC_X64
         })?;
         let writer32 = if leg.x86 { Some(writer32()?) } else { None };
-        let dir = shared_tmp::process_directory("cross-capture-").join(leg.label);
+        let dir = crate::dump_fixture::dump_directory("cross-capture-").join(leg.label);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let tag = format!("rdex-cross-capture-{}-{}", leg.label, std::process::id());

@@ -61,7 +61,6 @@ mod pin {
     pub(super) const COMPILED: () = ();
 
     use super::dump_fixture::{self, MINIDUMP_NORMAL, write_dump};
-    use super::shared_tmp;
     use super::synth_dump::{self, Dump, Info, Module, pattern};
     use rdex::minidump_loader::MinidumpLoader;
     use rdex::{
@@ -592,7 +591,7 @@ mod pin {
 
     #[test]
     fn the_old_disk_view_answers_what_it_answered_at_the_pin_and_its_frozen_rule() {
-        let dir = shared_tmp::process_directory("rdex-old-disk-view-pin-");
+        let dir = crate::dump_fixture::dump_directory("rdex-old-disk-view-pin-");
         let mut files = Vec::new();
         let dumps = synthetic_dumps(&mut files);
         let mut failures = Vec::new();

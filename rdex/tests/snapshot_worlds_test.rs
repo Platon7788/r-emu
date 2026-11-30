@@ -18,6 +18,8 @@
 
 #[path = "pe_fixture/mod.rs"]
 mod pe_fixture;
+#[path = "shared_tmp/run_directory.rs"]
+mod run_directory;
 #[path = "shared_tmp/mod.rs"]
 #[allow(dead_code)]
 mod shared_tmp;
@@ -49,7 +51,7 @@ const PEB64: u64 = 0x3d_f000;
 const SIZE: u64 = 0x5000;
 
 fn run_dir(tag: &str) -> PathBuf {
-    let dir = shared_tmp::process_directory("snapshot-worlds-").join(tag);
+    let dir = crate::run_directory::process_directory("snapshot-worlds-").join(tag);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

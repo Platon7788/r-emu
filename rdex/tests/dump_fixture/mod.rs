@@ -58,7 +58,7 @@
 //!   write, for the test that its watchdog ends it by name.
 //! - [`dump_directory`]: where to write them — a per-run directory under
 //!   `CARGO_TARGET_TMPDIR`, named by the caller's prefix, with the directories
-//!   earlier runs of the same caller left behind swept away.
+//!   earlier runs left behind collected only after their owners have exited and they are stale.
 //! - [`system_export`]: an export out of a system DLL, by name, the way a guest
 //!   would resolve it — `dbghelp.lib` is not on every toolchain, so
 //!   `MiniDumpWriteDump` is looked up rather than linked.
@@ -176,6 +176,14 @@ fn a_windows_host_short_circuits_before_the_strict_check() {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use dumps::*;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "../shared_tmp/run_directory.rs"]
+mod run_directory;
+#[cfg(all(windows, target_arch = "x86_64"))]
+// Re-export like the other fixture tools: a writer-only binary does not use this one.
+#[allow(unused_imports)]
+pub use run_directory::process_directory as dump_directory;
 
 /// The machine-wide dump-writer mutex. Its own file because the two i686
 /// child programs, which `rustc` builds alone, include it by `#[path]`.
@@ -484,58 +492,6 @@ mod dumps {
             );
             address
         }
-    }
-
-    /// A directory for this run's dumps, named `<prefix><pid>`, with the
-    /// directories earlier runs left behind under the same prefix swept away.
-    ///
-    /// `prefix` is the caller's own (`rdex-minidump-oracle-`,
-    /// `rdex-structure-census-`, …): each binary sweeps only what *it* left
-    /// behind, so two test binaries running at once cannot delete each other's
-    /// dumps out from under a live mapping.
-    ///
-    /// **`CARGO_TARGET_TMPDIR`, not `std::env::temp_dir()`.** Cargo hands
-    /// integration tests a scratch directory inside the build's `target/`, which
-    /// is where a build's other large intermediates already are and which
-    /// `cargo clean` reclaims. `%TEMP%` on Windows is on the system volume, and
-    /// a minidump is not small; a host whose system volume is nearly full is a
-    /// host where the interesting failure mode is a *short dump the loader
-    /// accepts*, which is precisely what the oracle's damaged-dump section is
-    /// about. Writing where the build already writes keeps the two apart.
-    ///
-    /// The dumps cannot be deleted while a test still has one mapped — on
-    /// Windows a live mapping keeps the file open — and `libtest` offers no
-    /// teardown to do it after the last one drops. So cleanup happens on the way
-    /// *in*, to anything an hour old, which bounds how long a run's dumps
-    /// outlive the run that made them.
-    ///
-    /// Unused in the WOW64 oracle, which keeps a scratch directory of its
-    /// own for the probe executables it builds; the other five use this.
-    #[allow(dead_code)]
-    pub fn dump_directory(prefix: &str) -> PathBuf {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                if !name.starts_with(prefix) {
-                    continue;
-                }
-                let stale = entry
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .is_ok_and(|modified| modified < hour_ago);
-                if stale {
-                    // A directory another run still has mapped simply refuses to
-                    // go; that is fine, and is why the result is discarded.
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
-        let dir = root.join(format!("{prefix}{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a temporary directory for this run's dumps");
-        dir
     }
 
     /// Write a minidump of this process to `path`, offering the writer exactly

@@ -27,6 +27,8 @@
 
 #![cfg(windows)]
 
+#[path = "shared_tmp/run_directory.rs"]
+mod run_directory;
 #[path = "shared_tmp/mod.rs"]
 mod shared_tmp;
 
@@ -67,7 +69,7 @@ unsafe extern "system" {
 
 /// A file of one page under this process's run directory.
 fn page_file(name: &str) -> PathBuf {
-    let dir = shared_tmp::process_directory("piece-share-mode-");
+    let dir = crate::run_directory::process_directory("piece-share-mode-");
     let path = dir.join(name);
     let mut file = File::create(&path).expect("creating the probe file");
     file.write_all(&[0x5a; 0x1000])

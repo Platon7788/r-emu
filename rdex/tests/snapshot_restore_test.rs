@@ -12,6 +12,8 @@
 
 #[path = "pe_fixture/mod.rs"]
 mod pe_fixture;
+#[path = "shared_tmp/run_directory.rs"]
+mod run_directory;
 #[path = "shared_tmp/mod.rs"]
 #[allow(dead_code)]
 mod shared_tmp;
@@ -53,7 +55,7 @@ fn header_page(tag: &str) -> (PathBuf, u32) {
         "the fixture's SizeOfImage"
     );
     page[at..at + 4].copy_from_slice(&RAISED.to_le_bytes());
-    let dir = shared_tmp::process_directory("snapshot-restore-").join(tag);
+    let dir = crate::run_directory::process_directory("snapshot-restore-").join(tag);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("header.bin");
     std::fs::write(&path, &page).unwrap();
@@ -278,7 +280,8 @@ fn restore_containment_matches_a_single_edit_not_the_union() {
 fn sparse_edits_keep_the_origin_and_both_public_span_bounds() {
     use Origin::{Captured, FileNotSearchedYet as Hole, ProducerEdit as Edited, Restored};
     use ProducerEditKind::{Checksum, EntryPoint, ImageBase, SizeOfImage};
-    let path = shared_tmp::process_directory("snapshot-restore-").join("origin-bytes.bin");
+    let path =
+        crate::run_directory::process_directory("snapshot-restore-").join("origin-bytes.bin");
     std::fs::write(&path, (0u8..36).collect::<Vec<_>>()).unwrap();
     let width = AddressWidth::Bits32;
     let memory = PieceMemory::map(

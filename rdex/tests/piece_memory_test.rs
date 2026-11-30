@@ -6,6 +6,8 @@
 //! `PieceMemory`, by `piece_memory_share_mode.rs`; here the same writers are
 //! put in front of `PieceMemory::map`, which must refuse them by code.
 
+#[path = "shared_tmp/run_directory.rs"]
+mod run_directory;
 #[path = "shared_tmp/mod.rs"]
 mod shared_tmp;
 
@@ -19,7 +21,7 @@ use remu64::memory::{MemoryTrait, Stretch};
 /// A file of `len` bytes, byte `i` being `seed ^ i`, under this process's
 /// run directory.
 fn file(name: &str, len: usize, seed: u8) -> PathBuf {
-    let dir = shared_tmp::process_directory("piece-memory-");
+    let dir = crate::run_directory::process_directory("piece-memory-");
     let path = dir.join(name);
     let bytes: Vec<u8> = (0..len).map(|i| seed ^ (i as u8)).collect();
     let mut file = std::fs::File::create(&path).expect("creating a piece file");
@@ -118,7 +120,7 @@ fn an_empty_piece_is_refused() {
 
 #[test]
 fn a_missing_file_is_refused_with_the_os_error() {
-    let dir = shared_tmp::process_directory("piece-memory-");
+    let dir = crate::run_directory::process_directory("piece-memory-");
     let path = dir.join("no-such-piece.bin");
     let refusal =
         PieceMemory::map(vec![piece(0x1000, 0x10, &path, 0)], AddressWidth::Bits64).unwrap_err();
@@ -156,7 +158,7 @@ fn a_piece_past_its_files_end_is_refused() {
 #[test]
 fn more_pieces_than_the_ceiling_are_refused_before_any_is_opened() {
     let limit = rdex::limits::MAX_SNAPSHOT_PIECES;
-    let dir = shared_tmp::process_directory("piece-memory-");
+    let dir = crate::run_directory::process_directory("piece-memory-");
     // No file exists: a refusal that opened one would be `FileMissing`.
     let path = dir.join("never-opened.bin");
     let pieces: Vec<Piece> = (0..=limit as u64)
@@ -400,7 +402,7 @@ mod windows {
 /// the quadratic deduplication took tens of seconds to get there.
 #[test]
 fn twenty_thousand_one_file_pieces_are_deduplicated_in_linear_time() {
-    let dir = shared_tmp::process_directory("piece-memory-");
+    let dir = crate::run_directory::process_directory("piece-memory-");
     let pieces: Vec<Piece> = (0..20_000u64)
         .map(|i| {
             piece(

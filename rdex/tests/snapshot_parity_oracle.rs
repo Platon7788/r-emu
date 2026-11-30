@@ -74,7 +74,6 @@ mod oracle {
         Fixture, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE,
         IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, Library, Section, Wanted, build_import_blob,
     };
-    use super::shared_tmp;
 
     /// Floors, measured at the first green (2026-10-16): modules per leg.
     const MIN_SYSTEM_MODULES: usize = 5;
@@ -240,7 +239,7 @@ mod oracle {
     }
 
     fn run_dir(leg: &str) -> PathBuf {
-        let dir = shared_tmp::process_directory("snapshot-parity-").join(leg);
+        let dir = crate::dump_fixture::dump_directory("snapshot-parity-").join(leg);
         std::fs::create_dir_all(&dir).expect("the leg's directory");
         dir
     }

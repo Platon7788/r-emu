@@ -4,11 +4,9 @@
 //! one exe lives under one cache (task ARCH-AUDIT-2a1 fix round 1, review B
 //! M11).
 //!
-//! The cache root, `peb-teb-witness-staged`, is a name no run directory's
-//! hour-old sweep matches (`shared_tmp::process_directory`,
-//! `dump_fixture::dump_directory`): a cache under a swept prefix is the class
-//! FLAKE-ROOT met twice, and the xtask guard
-//! `no_rdex_build_cache_sits_under_a_swept_prefix` holds it.
+//! This build cache is outside the leased run-directory namespace. Keep its
+//! historical name distinct from scratch prefixes for older binaries as well;
+//! xtask's `no_rdex_build_cache_sits_under_a_swept_prefix` checks this.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -26,6 +26,8 @@
 
 mod host_files;
 
+#[path = "shared_tmp/run_directory.rs"]
+mod run_directory;
 /// Builds two builders can share, and run directories of this process (task
 /// FLAKE-ROOT).
 mod shared_tmp;
@@ -233,7 +235,7 @@ fn build_in(
 fn run(exe: &Path, label: &str, writer: Option<&Path>) -> (Witness, PathBuf) {
     // This process's own directory (task FLAKE-ROOT; see peb_teb_host_oracle's
     // `two_processes_of_this_binary_at_once_each_get_their_own_legs`).
-    let directory = shared_tmp::process_directory("heap-oracle-").join(label);
+    let directory = crate::run_directory::process_directory("heap-oracle-").join(label);
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("creating the run directory");
     let tsv = directory.join("walk.tsv");
@@ -1022,7 +1024,8 @@ fn the_object_witness_builds_parks_and_writes_its_truth() {
                 return;
             }
         };
-        let dir = shared_tmp::process_directory("heap-oracle-").join(format!("{label}-objects"));
+        let dir = crate::run_directory::process_directory("heap-oracle-")
+            .join(format!("{label}-objects"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let truth = dir.join("truth.json");

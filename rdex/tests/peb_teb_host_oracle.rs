@@ -42,6 +42,8 @@
 //! WOW64 oracle's variable: this file's subject is the two worlds of a WOW64
 //! process).
 
+#[path = "shared_tmp/run_directory.rs"]
+mod run_directory;
 /// Builds two builders can share, and run directories of this process (task
 /// FLAKE-ROOT).
 mod shared_tmp;
@@ -98,7 +100,7 @@ fn run(witness: &Path, writer: &Path, query: &Path, label: &str, kind: &str) -> 
     // removed and re-created by every process of this binary, so two at
     // once — two `cargo test` runs in one worktree — removed each other's
     // dumps. `process_directory` sweeps the ones an hour old.
-    let directory = shared_tmp::process_directory("peb-teb-oracle-").join(label);
+    let directory = crate::run_directory::process_directory("peb-teb-oracle-").join(label);
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("creating the run directory");
     let tsv = directory.join("report.tsv");
