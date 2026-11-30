@@ -4,17 +4,14 @@
 //! schedule. Only the unused stack *address* is relocated. The reference measures
 //! arithmetic destinations, flags, all eight XMMs and MXCSR; other guest fields are checked
 //! against their input, not presented as native snapshots.
+use super::draw_config::{env_num, seed_for};
 use super::engine;
-#[path = "draw_config.rs"]
-mod draw_config;
-use draw_config::{env_num, seed_for};
 use iced_x86::code_asm::*;
 use remu64::{EngineMode, Register, memory::MemoryTrait as _};
 
-#[allow(dead_code)]
-#[path = "../differential/state.rs"]
-mod state;
-use state::{ARITH_FLAGS, DEFAULT_LANES, DF, GPR_REGS, LaneKind, Rng, XMM_REGS, gen_state};
+use super::draw_state::{
+    ARITH_FLAGS, DEFAULT_LANES, DF, GPR_REGS, LaneKind, Rng, XMM_REGS, gen_state,
+};
 
 const CODE: u64 = 0x1000;
 const PAGE: u64 = 0x7000;
@@ -119,7 +116,7 @@ impl Op {
     // Other GPRs and memory are not advertised as hardware observations.
     fn observe(self, gpr: &[u32; 8], flags: u32, frame: &mut VectorFrame) -> Arithmetic {
         // Only ordinary rounding and sticky bits may vary; every exception stays masked.
-        assert_eq!(frame.requested & !0x603f, state::MXCSR_DEFAULT);
+        assert_eq!(frame.requested & !0x603f, super::draw_state::MXCSR_DEFAULT);
         type Fixed = fn(u32, u32, u32, u32, &mut VectorFrame) -> (u32, u32, u32);
         let run: Fixed = match self {
             Self::Andn => fixed!("andn eax, eax, ecx"),
@@ -270,7 +267,7 @@ fn fixed_vector_witness_restores_caller_mxcsr() {
     }
     let caller = caller_mxcsr();
     // Different rounding setting and a sticky flag; keep every exception masked.
-    let requested = state::MXCSR_DEFAULT | ((caller ^ 0x6000) & 0x6000) | 0x20;
+    let requested = super::draw_state::MXCSR_DEFAULT | ((caller ^ 0x6000) & 0x6000) | 0x20;
     let mut frame = VectorFrame {
         requested,
         input: std::array::from_fn(|i| 1u128 << (16 * i + 3)),

@@ -8,13 +8,11 @@ use iced_x86::{Code, Instruction};
 /// Invalid-operation and denormal-operand flags in the x87 status word (Intel
 /// SDM Vol. 1, §8.1.3).
 ///
-/// These are the only two this engine sets. The overflow, underflow,
-/// zero-divide and precision flags, and the stack-fault flag with its C1
-/// direction bit, are not modelled: they belong to arithmetic and to store
-/// rounding, neither of which the engine implements — see `x87.rs` in the
-/// differential suite for what that leaves untested and why.
+/// Divide also records ZE. Overflow, underflow, precision and full unmasked
+/// exception delivery are outside this masked arithmetic profile.
 const FPU_SW_INVALID: u16 = 0x0001;
 const FPU_SW_DENORMAL: u16 = 0x0002;
+const FPU_SW_ZERO_DIVIDE: u16 = 0x0004;
 
 /// The condition-code bits a comparison writes. C0/C2/C3 carry the result and
 /// C1 is cleared, since it reports a stack fault's direction rather than
@@ -297,6 +295,37 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             f80::precision_from_control_word(control_word),
             super::RoundingMode::from_x87_control_word(control_word),
         )
+    }
+
+    /// Operands are already in mathematical order, including reverse and
+    /// popping forms. Classify the inputs, not the result: infinity / zero
+    /// also produces infinity but does not signal ZE (Intel SDM Vol. 1 §8.5.3).
+    fn binary_arithmetic(&mut self, op: FpuOp, a: F80, b: F80, denormal_source: bool) -> F80 {
+        let (precision, mode) = self.x87_rounding();
+        let result = x87_binary(a, b, |x, y| match op {
+            FpuOp::Add => f80::add(x, y, precision, mode),
+            FpuOp::Sub => f80::sub(x, y, precision, mode),
+            FpuOp::Mul => f80::mul(x, y, precision, mode),
+            FpuOp::Div => f80::div(x, y, precision, mode),
+        });
+        let invalid = a.is_signalling()
+            || b.is_signalling()
+            || a.is_unsupported()
+            || b.is_unsupported()
+            || (!a.is_nan() && !b.is_nan() && result.is_nan());
+        if invalid {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        } else if matches!(op, FpuOp::Div)
+            && b.is_zero()
+            && matches!(a.class(), Class::Normal | Class::Denormal)
+        {
+            // On FDIVR with a subnormal memory numerator and zero in ST(0),
+            // hardware signals ZE alone, not DE as well. Don't clear old DE.
+            self.engine.cpu.fpu.status_word |= FPU_SW_ZERO_DIVIDE;
+        } else {
+            self.record_denormal(denormal_source);
+        }
+        result
     }
 
     /// Index of the `ST(i)` operand of a register-form x87 instruction.
@@ -665,9 +694,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// as an ordinary normal. That is the same argument `FpuState::tag_for`
     /// makes, and the one `fpu_source` already makes for register operands.
     ///
-    /// The zero-divide exception `FIDIV`/`FIDIVR` raise on a nonzero numerator
-    /// over zero is not modelled, in company with the rest of the status word's
-    /// arithmetic flags — see [`FPU_SW_INVALID`]'s note.
+    /// Like floating-point FDIV, the integer forms report sticky ZE on a
+    /// finite nonzero numerator over either signed zero.
     ///
     /// **What the oracle does and does not hold here.** `FIDIVR` used to have a
     /// handler of its own in `system.rs` that computed `int / ST(0)` with bare
@@ -705,18 +733,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             (dst, source)
         };
-        let (precision, mode) = self.x87_rounding();
-        let result = x87_binary(a, b, |x, y| match op {
-            FpuOp::Add => f80::add(x, y, precision, mode),
-            FpuOp::Sub => f80::sub(x, y, precision, mode),
-            FpuOp::Mul => f80::mul(x, y, precision, mode),
-            FpuOp::Div => f80::div(x, y, precision, mode),
-        });
-
-        if dst.is_signalling() || dst.is_unsupported() || (!dst.is_nan() && result.is_nan()) {
-            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
-        }
-
+        let result = self.binary_arithmetic(op, a, b, false);
         self.engine.cpu.fpu.write_st(0, result);
         Ok(())
     }
@@ -868,12 +885,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// of ordinary values reaches none of them:
     ///
     /// * **±0** — the exponent is `-inf`, the masked result of a zero-divide
-    ///   exception. `ZE` is **not** set here, unlike every neighbouring
-    ///   handler that raises an exception it does not model — see
-    ///   `execute_fpu_int_arith`'s note on `FIDIV`/`FIDIVR`'s zero-divide, in
-    ///   company with the rest of the status word's arithmetic flags this
-    ///   engine does not track. The significand is the zero itself, sign and
-    ///   all.
+    ///   exception. Unlike FDIV/FIDIV, FXTRACT does not yet record ZE.
+    ///   The significand is the zero itself, sign and all.
     /// * **±inf** — the exponent is `+inf` for *either* sign, and the
     ///   significand is the infinity with its own sign. A negative infinity is
     ///   therefore the one input whose two results have different signs.
@@ -1142,29 +1155,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // The hardware computes into a 64-bit significand under a 15-bit
         // exponent and the store rounds again; `f80::add` and friends do the
         // first of those two roundings, `execute_fst` the second.
-        let (precision, mode) = self.x87_rounding();
-        let result = x87_binary(a, b, |x, y| match op {
-            FpuOp::Add => f80::add(x, y, precision, mode),
-            FpuOp::Sub => f80::sub(x, y, precision, mode),
-            FpuOp::Mul => f80::mul(x, y, precision, mode),
-            FpuOp::Div => f80::div(x, y, precision, mode),
-        });
-
-        // A *quiet* NaN operand is not an invalid operation — it propagates
-        // silently, which is the whole point of quieting. What signals is a
-        // signalling operand, or a NaN appearing out of operands that were not
-        // NaNs, which can only be `inf - inf`, `0 * inf`, `0 / 0` or `inf / inf`.
-        let invalid = dst.is_signalling()
-            || source.is_signalling()
-            || dst.is_unsupported()
-            || source.is_unsupported()
-            || (!dst.is_nan() && !source.is_nan() && result.is_nan());
-        if invalid {
-            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
-        } else {
-            self.record_denormal(denormal);
-        }
-
+        let result = self.binary_arithmetic(op, a, b, denormal);
         self.engine.cpu.fpu.write_st(dst_index, result);
         if pops {
             self.engine.cpu.fpu.pop();

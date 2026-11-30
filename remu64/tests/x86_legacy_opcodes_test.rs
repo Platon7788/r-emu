@@ -853,6 +853,19 @@ fn win32_bcd_adjusts_match_silicon() {
     println!("{checked} Win32 BCD comparisons: full EAX, defined flags, guest EIP");
 }
 
+// The fixed hardware suites must replay the same stream as the differential.
+#[cfg(all(windows, target_arch = "x86"))]
+#[path = "common/draw_config.rs"]
+mod draw_config;
+#[cfg(all(windows, target_arch = "x86"))]
+#[allow(dead_code)]
+#[path = "differential/state.rs"]
+mod draw_state;
+
 #[cfg(all(windows, target_arch = "x86"))]
 #[path = "common/bmi32.rs"]
 mod bmi32;
+
+#[cfg(all(windows, target_arch = "x86"))]
+#[path = "common/x87_register_witness.rs"]
+mod x87_register_witness;

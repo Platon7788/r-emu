@@ -1692,8 +1692,7 @@ pub(crate) fn div(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
         return if ca == Class::Zero {
             F80::INDEFINITE
         } else {
-            // The zero-divide exception's masked result. ZE itself is not
-            // modelled — see `FPU_SW_INVALID` in `x87.rs`.
+            // The masked result; the x87 instruction layer records sticky ZE.
             F80::infinity_with_sign(sign)
         };
     }

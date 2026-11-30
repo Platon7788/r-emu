@@ -451,3 +451,39 @@ fn fxrstor_marks_registers_the_abridged_tag_calls_empty() {
         "register 0 tags 01 (zero) from its value; 1-7 must tag 11 (empty)"
     );
 }
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+#[path = "common/x87_div_status.rs"]
+mod div_status;
+
+// Sticky does not mean "last exception". Make DE first by loading a binary32
+// subnormal, then cause ZE on a reverse divide of that subnormal by zero.
+// Neither this division nor a later exact division is allowed to erase DE.
+#[test]
+fn zero_divide_preserves_an_older_denormal_until_fnclex() {
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        let mut e: Engine<remu64::OwnedMemory> = Engine::new(mode);
+        e.memory.map(CODE, 4096, Permission::ALL).unwrap();
+        e.memory
+            .map(DATA, 4096, Permission::READ | Permission::WRITE)
+            .unwrap();
+        e.reg_write(Register::RAX, DATA);
+        e.memory.write(DATA, &1u32.to_le_bytes()).unwrap();
+        let code = [
+            0xdb, 0xe3, 0xd9, 0x00, 0xdd, 0xd8, // FNINIT; FLD m32; FSTP ST(0)
+            0xd9, 0xee, 0xd8, 0x38, // FLDZ; FDIVR m32 (mem / ST0)
+            0xd9, 0xe8, 0xd9, 0xe8, 0xde, 0xf9, // 1 / 1, pop
+            0xdb, 0xe2, // FNCLEX
+        ];
+        e.memory.write_code(CODE, &code).unwrap();
+        let mut start = CODE;
+        for (end, bits) in [(6, 2), (10, 6), (16, 6), (18, 0)] {
+            e.emu_start(start, CODE + end, 0, 8).unwrap();
+            assert_eq!(e.cpu.fpu.status_word & 7, bits, "{mode:?} at byte {end}");
+            start = CODE + end;
+        }
+    }
+}

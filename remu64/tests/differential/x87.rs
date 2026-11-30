@@ -119,12 +119,13 @@
 //!   argument — do not write a case whose only possible verdict is a known
 //!   divergence; fix the engine or count the exemption — is the part worth
 //!   keeping.
-//! - **The status word after arithmetic.** The precision, overflow, underflow
-//!   and zero-divide flags are not modelled — precision alone is set by most
+//! - **The status word after arithmetic.** The precision, overflow and underflow
+//!   flags are not modelled — precision alone is set by most
 //!   inexact results, so a case that read FNSTSW after an arithmetic operation
 //!   would diverge constantly and say nothing. The invalid-operation and
 //!   denormal flags *are* modelled and are compared after the loads, stores and
-//!   compares, which is where they can be read cleanly.
+//!   compares, which is where they can be read cleanly. Dedicated masked-division tests
+//!   also compare ZE directly, independently of the precision bit.
 //! - **C1 after an integer store.** `FIST`/`FISTP` set C1 when the rounding went
 //!   up, and remu64 does not model it — so
 //!   `integer_stores_through_the_status_word` clears C1 and PE inside the
