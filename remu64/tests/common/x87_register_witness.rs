@@ -307,3 +307,6 @@ fn win32_register_arithmetic_replays_original_operands() {
         "Win32 x87 original operands: {count} hardware comparisons; seed={seed:#018x} draws={draws} fnv64={digest:016x}"
     );
 }
+
+#[path = "x87_window.rs"]
+mod window;

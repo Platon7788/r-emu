@@ -635,6 +635,8 @@ mod vex_shift_count;
 mod vex_vector_forms;
 mod x87;
 mod x87_mode32;
+#[cfg(target_env = "msvc")]
+mod x87_whp;
 mod xsave;
 
 use std::collections::{BTreeMap, HashSet};
@@ -2451,6 +2453,8 @@ pub struct Harness {
     /// `mode32::host_supports_mode32` has vouched for, so a harness that runs no
     /// Mode32 case never builds one.
     mode32: Option<Mode32Oracle>,
+    #[cfg(target_env = "msvc")]
+    x87_whp: Option<(x87_whp::WhpWorker, u32)>,
     seed: u64,
     iters: usize,
     failures: Vec<String>,
@@ -3759,6 +3763,8 @@ impl Harness {
         Self {
             oracle: NativeOracle::new(),
             mode32: None,
+            #[cfg(target_env = "msvc")]
+            x87_whp: None,
             seed: env_num("REMU64_DIFF_SEED", DEFAULT_SEED),
             iters: env_num("REMU64_DIFF_ITERS", DEFAULT_ITERS as u64) as usize,
             failures: Vec::new(),
@@ -3868,7 +3874,17 @@ impl Harness {
             && matches!(case.insn.as_slice(), [0xfa | 0xfb]))
         .then(veh::FixedWorker::build);
         #[cfg(target_env = "msvc")]
-        let fixed_page = fixed.as_ref().map(|w| w.base() + STACK_HI as u64);
+        let whp_form = self.x87_whp.as_mut().map(|(_, next)| {
+            let form = *next;
+            assert!(form < 19);
+            *next += 1;
+            form
+        });
+        #[cfg(target_env = "msvc")]
+        let fixed_page = fixed
+            .as_ref()
+            .map(|w| w.base() + STACK_HI as u64)
+            .or(whp_form.map(|_| 0x2000_0000u64));
         #[cfg(not(target_env = "msvc"))]
         let fixed_page: Option<u64> = None;
         let (data_base, rsp) = if let Some(page) = fixed_page {
@@ -4072,8 +4088,20 @@ impl Harness {
                 .map(|w| w.privilege(case.insn[0], &input, &stack));
             #[cfg(not(target_env = "msvc"))]
             let privilege_fault: Option<veh::HostFault> = None;
+            #[cfg(target_env = "msvc")]
+            let whp_result = whp_form.map(|form| {
+                self.x87_whp
+                    .as_mut()
+                    .unwrap()
+                    .0
+                    .observe(form, &case.insn, &input, &stack)
+            });
+            #[cfg(not(target_env = "msvc"))]
+            let whp_result = None;
             let (native_result, host_fault) = if let Some(f) = privilege_fault {
                 (None, Some(f))
+            } else if let Some(result) = whp_result {
+                (Some(result), None)
             } else {
                 let oracle = self.mode32.as_mut().expect("Mode32 native oracle");
                 let result = oracle.run_with_draw(&input, &stack, Some((&case.name, iter)));

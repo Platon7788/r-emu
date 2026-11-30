@@ -1,0 +1,282 @@
+// A private x86 partition, not a general-purpose guest runner. Its only
+// executable memory consists of one of nineteen immutable numeric fixtures.
+// The wire carries an enum and numerical data, never code or addresses.
+#include <windows.h>
+#pragma warning(push)
+#pragma warning(disable : 4324) // SDK: alignment padding in WHV structures.
+#include <WinHvPlatform.h>
+#pragma warning(pop)
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <io.h>
+#if !defined(_M_AMD64)
+#error Build this WHP witness on Windows x64.
+#endif
+
+#define MAGIC 0x37574858u
+#define PAGE 4096u
+#define CODE 0x10000u
+#define DATA 0x20000000u
+#define WINDOW 3072u
+#define MAX_ROWS (16u * 1024u * 1024u)
+static const uint8_t prefix[] = {0x66, 0xc7, 0x84, 0x24, 0x70, 0xf9, 0xff,
+                                 0xff, 0x7f, 0x02, // mov word [esp-690h],027fh
+                                 0xd9, 0xac, 0x24, 0x70, 0xf9, 0xff, 0xff,  // fldcw
+                                 0xdd, 0x84, 0x24, 0x20, 0xf9, 0xff, 0xff,  // fld B
+                                 0xdd, 0x84, 0x24, 0x00, 0xf9, 0xff, 0xff}; // fld A
+static const uint8_t ops[][2] = {{0xd8, 0xc1}, {0xd8, 0xe1}, {0xd8, 0xe9}, {0xd8, 0xc9},
+                                 {0xd8, 0xf1}, {0xd8, 0xf9}, {0xdc, 0xc1}, {0xdc, 0xe9},
+                                 {0xdc, 0xe1}, {0xdc, 0xc9}, {0xdc, 0xf9}, {0xdc, 0xf1},
+                                 {0xde, 0xc1}, {0xde, 0xe9}, {0xde, 0xe1}, {0xde, 0xc9},
+                                 {0xde, 0xf9}, {0xde, 0xf1}, {0xd9, 0xfd}};
+static const uint8_t suffix[] = {0xdd, 0x9c, 0x24, 0x40, 0xf9, 0xff, 0xff};
+static const uint8_t zero_prefix[PAGE - WINDOW] = {0};
+typedef struct {
+    uint32_t magic, id, form, gpr[8], flags, mxcsr;
+    uint8_t xmm[8][16], window[WINDOW];
+} Request;
+typedef struct {
+    uint32_t magic, id, form, rip, gpr[8], flags, mxcsr;
+    uint8_t xmm[8][16], window[WINDOW];
+    uint32_t length;
+    uint8_t bytes[48];
+} Reply;
+C_ASSERT(sizeof(Request) == 3252);
+C_ASSERT(sizeof(Reply) == 3308);
+C_ASSERT(sizeof(prefix) + 2 + 2 + sizeof(suffix) <= 48);
+
+static WHV_PARTITION_HANDLE part;
+static uint8_t *code, *data;
+static uint32_t lengths[ARRAYSIZE(ops)];
+static unsigned mapped = ARRAYSIZE(ops);
+
+static void check(HRESULT hr, const char *op) {
+    if (hr != S_OK) {
+        fprintf(stderr, "%s: HRESULT 0x%08lx\n", op, (unsigned long)hr);
+        exit(3);
+    }
+}
+#define CHECK(x) check((x), #x)
+static void require(int predicate, const char *why) {
+    if (!predicate) {
+        fprintf(stderr, "fixed x87: %s\n", why);
+        exit(4);
+    }
+}
+static void emit(const void *p, size_t n) {
+    require(fwrite(p, n, 1, stdout) == 1 && fflush(stdout) == 0, "incomplete output");
+}
+
+// Build the complete fixed catalogue before accepting any input. The host
+// mappings have no execute permission; the mapped guest code is never writable.
+static void build_images(void) {
+    DWORD old;
+    code = VirtualAlloc(NULL, ARRAYSIZE(ops) * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    data = VirtualAlloc(NULL, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    require(code != NULL && data != NULL, "VirtualAlloc");
+    for (unsigned i = 0; i < ARRAYSIZE(ops); i++) {
+        uint8_t *image = code + i * PAGE;
+        memset(image, 0xcc, PAGE);
+        memcpy(image, prefix, sizeof(prefix));
+        size_t n = sizeof(prefix);
+        memcpy(image + n, ops[i], 2);
+        n += 2;
+        if (ops[i][0] == 0xdc) {
+            image[n++] = 0xdd;
+            image[n++] = 0xd8;
+        }
+        memcpy(image + n, suffix, sizeof(suffix));
+        n += sizeof(suffix);
+        lengths[i] = (uint32_t)n;
+        image[n++] = 0x0f;
+        image[n] = 0xa2; // intercepted CPUID, never retired
+    }
+    require(VirtualProtect(code, ARRAYSIZE(ops) * PAGE, PAGE_READONLY, &old), "code read-only");
+}
+
+static void setup_vp(void) {
+    WHV_REGISTER_NAME names[] = {WHvX64RegisterCr0, WHvX64RegisterCr4, WHvX64RegisterEfer,
+                                 WHvX64RegisterCs,  WHvX64RegisterSs,  WHvX64RegisterDs,
+                                 WHvX64RegisterEs,  WHvX64RegisterFs,  WHvX64RegisterGs};
+    WHV_REGISTER_VALUE values[ARRAYSIZE(names)] = {0};
+    values[0].Reg64 = 0x31;  // PE, ET, NE; no paging, task switch or FPU emulation.
+    values[1].Reg64 = 0x600; // OSFXSR and OSXMMEXCPT, no long mode.
+    for (unsigned i = 3; i < ARRAYSIZE(names); i++) {
+        WHV_X64_SEGMENT_REGISTER *s = &values[i].Segment;
+        s->Selector = i == 3 ? 0x1b : 0x23;
+        s->Attributes = (uint16_t)(i == 3 ? 0xc0fb : 0xc0f3); // present, DPL 3, 32-bit, flat
+        s->Limit = UINT32_MAX;
+    }
+    CHECK(WHvSetVirtualProcessorRegisters(part, 0, names, ARRAYSIZE(names), values));
+}
+
+enum { GPRS = 0, IP = 8, FL, XMMS, XSTATUS = XMMS + 8, FSTATUS, FPS, REG_COUNT = FPS + 8 };
+static const WHV_REGISTER_NAME rn[REG_COUNT] = {WHvX64RegisterRax,
+                                                WHvX64RegisterRcx,
+                                                WHvX64RegisterRdx,
+                                                WHvX64RegisterRbx,
+                                                WHvX64RegisterRsp,
+                                                WHvX64RegisterRbp,
+                                                WHvX64RegisterRsi,
+                                                WHvX64RegisterRdi,
+                                                WHvX64RegisterRip,
+                                                WHvX64RegisterRflags,
+                                                WHvX64RegisterXmm0,
+                                                WHvX64RegisterXmm1,
+                                                WHvX64RegisterXmm2,
+                                                WHvX64RegisterXmm3,
+                                                WHvX64RegisterXmm4,
+                                                WHvX64RegisterXmm5,
+                                                WHvX64RegisterXmm6,
+                                                WHvX64RegisterXmm7,
+                                                WHvX64RegisterXmmControlStatus,
+                                                WHvX64RegisterFpControlStatus,
+                                                WHvX64RegisterFpMmx0,
+                                                WHvX64RegisterFpMmx1,
+                                                WHvX64RegisterFpMmx2,
+                                                WHvX64RegisterFpMmx3,
+                                                WHvX64RegisterFpMmx4,
+                                                WHvX64RegisterFpMmx5,
+                                                WHvX64RegisterFpMmx6,
+                                                WHvX64RegisterFpMmx7};
+
+static void observe(const Request *q, Reply *o) {
+    uint32_t f = q->form;
+    require(f < ARRAYSIZE(ops) && q->gpr[4] == DATA + 0xc00 && (q->flags & ~0xcd5u) == 0x202u &&
+                (q->mxcsr & ~0x603fu) == 0x1f80u,
+            "invalid form or state");
+    if (mapped != f) {
+        if (mapped < ARRAYSIZE(ops))
+            CHECK(WHvUnmapGpaRange(part, CODE, PAGE));
+        CHECK(WHvMapGpaRange(part, code + f * PAGE, CODE, PAGE,
+                             WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagExecute));
+        mapped = f;
+    }
+    memset(data, 0, sizeof(zero_prefix));
+    memcpy(data + sizeof(zero_prefix), q->window, WINDOW);
+    WHV_REGISTER_VALUE v[REG_COUNT] = {0}, seen[REG_COUNT];
+    for (unsigned i = 0; i < 8; i++) {
+        v[GPRS + i].Reg64 = q->gpr[i];
+        memcpy(&v[XMMS + i].Reg128, q->xmm[i], 16);
+    }
+    v[IP].Reg64 = CODE;
+    v[FL].Reg64 = q->flags;
+    v[XSTATUS].XmmControlStatus.XmmStatusControl = q->mxcsr;
+    v[XSTATUS].XmmControlStatus.XmmStatusControlMask = 0xffbf;
+    v[FSTATUS].FpControlStatus.FpControl = 0x37f; // FNINIT: no sticky flags, all tags empty
+    CHECK(WHvSetVirtualProcessorRegisters(part, 0, rn, REG_COUNT, v));
+    CHECK(WHvGetVirtualProcessorRegisters(part, 0, rn, REG_COUNT, seen));
+    for (unsigned i = 0; i < 8; i++)
+        require(seen[i].Reg64 == q->gpr[i] && memcmp(&seen[XMMS + i].Reg128, q->xmm[i], 16) == 0,
+                "input register mismatch");
+    require(seen[IP].Reg64 == CODE && seen[FL].Reg64 == q->flags &&
+                seen[XSTATUS].XmmControlStatus.XmmStatusControl == q->mxcsr &&
+                seen[FSTATUS].FpControlStatus.FpControl == 0x37f &&
+                !seen[FSTATUS].FpControlStatus.FpStatus && !seen[FSTATUS].FpControlStatus.FpTag,
+            "input execution state mismatch");
+    WHV_RUN_VP_EXIT_CONTEXT ex;
+    CHECK(WHvRunVirtualProcessor(part, 0, &ex, sizeof(ex)));
+    if (ex.ExitReason != WHvRunVpExitReasonX64Cpuid || ex.VpContext.Rip != CODE + lengths[f] ||
+        ex.VpContext.ExecutionState.Cpl != 3 || !ex.VpContext.ExecutionState.Cr0Pe ||
+        ex.VpContext.ExecutionState.EferLma || !ex.VpContext.Cs.Default || ex.VpContext.Cs.Long ||
+        ex.VpContext.Cs.Base != 0) {
+        fprintf(stderr, "unexpected exit=0x%x RIP=0x%llx CS=%x state=%x\n", (unsigned)ex.ExitReason,
+                (unsigned long long)ex.VpContext.Rip, ex.VpContext.Cs.Attributes,
+                ex.VpContext.ExecutionState.AsUINT16);
+        exit(5);
+    }
+    CHECK(WHvGetVirtualProcessorRegisters(part, 0, rn, REG_COUNT, seen));
+    require(seen[IP].Reg64 == ex.VpContext.Rip, "register/exit RIP mismatch");
+    require(!memcmp(data, zero_prefix, sizeof(zero_prefix)), "write outside original window");
+    o->magic = MAGIC;
+    o->id = q->id;
+    o->form = f;
+    o->rip = (uint32_t)seen[IP].Reg64;
+    for (unsigned i = 0; i < 8; i++) {
+        require(seen[i].Reg64 <= UINT32_MAX, "unexpected high GPR bits");
+        o->gpr[i] = (uint32_t)seen[i].Reg64;
+        memcpy(o->xmm[i], &seen[XMMS + i].Reg128, 16);
+    }
+    o->flags = (uint32_t)seen[FL].Reg64;
+    o->mxcsr = seen[XSTATUS].XmmControlStatus.XmmStatusControl;
+    memcpy(o->window, data + sizeof(zero_prefix), WINDOW);
+    o->length = lengths[f];
+    memcpy(o->bytes, code + f * PAGE, o->length);
+}
+
+// Delay imports let a Windows installation without WHP start this executable
+// and report unavailability. Never interpret a broken *installed* DLL as absent.
+static HMODULE load_system_whp(void) {
+    static const wchar_t name[] = L"WinHvPlatform.dll";
+    HMODULE module = LoadLibraryExW(name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) {
+        DWORD why = GetLastError();
+        if (why == ERROR_MOD_NOT_FOUND) {
+            wchar_t path[MAX_PATH];
+            UINT n = GetSystemDirectoryW(path, ARRAYSIZE(path));
+            require(n > 0 && n < ARRAYSIZE(path) - ARRAYSIZE(name), "system directory");
+            path[n++] = L'\\';
+            memcpy(path + n, name, sizeof(name));
+            if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES &&
+                GetLastError() == ERROR_FILE_NOT_FOUND)
+                return NULL;
+        }
+        check(HRESULT_FROM_WIN32(why), "LoadLibraryExW(WinHvPlatform)");
+    }
+    return module;
+}
+
+int main(void) {
+    HMODULE module = load_system_whp();
+    if (!module)
+        return 77;
+    BOOL present = FALSE;
+    UINT32 written = 0;
+    CHECK(
+        WHvGetCapability(WHvCapabilityCodeHypervisorPresent, &present, sizeof(present), &written));
+    require(written == sizeof(present), "invalid capability length");
+    if (!present)
+        return 77;
+    require(_setmode(_fileno(stdin), _O_BINARY) >= 0 && _setmode(_fileno(stdout), _O_BINARY) >= 0,
+            "binary streams");
+    CHECK(WHvCreatePartition(&part));
+    UINT32 one = 1;
+    WHV_EXTENDED_VM_EXITS exits = {0};
+    exits.X64CpuidExit = 1;
+    CHECK(WHvSetPartitionProperty(part, WHvPartitionPropertyCodeProcessorCount, &one, sizeof(one)));
+    CHECK(WHvSetPartitionProperty(part, WHvPartitionPropertyCodeExtendedVmExits, &exits,
+                                  sizeof(exits)));
+    CHECK(WHvSetupPartition(part));
+    build_images();
+    CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
+    CHECK(WHvCreateVirtualProcessor(part, 0, 0));
+    setup_vp();
+    const uint32_t hello[] = {MAGIC, 1};
+    emit(hello, sizeof(hello));
+    uint32_t rows = 0;
+    Request q;
+    for (;;) {
+        size_t got = fread(&q, 1, sizeof(q), stdin);
+        if (!got && feof(stdin) && !ferror(stdin))
+            break;
+        require(got == sizeof(q) && rows < MAX_ROWS && q.magic == MAGIC && q.id == rows, "bad row");
+        Reply o = {0};
+        observe(&q, &o);
+        emit(&o, sizeof(o));
+        ++rows;
+    }
+    CHECK(WHvDeleteVirtualProcessor(part, 0));
+    if (mapped < ARRAYSIZE(ops))
+        CHECK(WHvUnmapGpaRange(part, CODE, PAGE));
+    CHECK(WHvUnmapGpaRange(part, DATA, PAGE));
+    CHECK(WHvDeletePartition(part));
+    require(VirtualFree(code, 0, MEM_RELEASE) && VirtualFree(data, 0, MEM_RELEASE),
+            "release pages");
+    require(FreeLibrary(module), "release WHP library");
+    const uint32_t footer[] = {MAGIC, rows};
+    emit(footer, sizeof(footer));
+    return 0;
+}

@@ -1,0 +1,163 @@
+{
+  "base": "f519c289",
+  "group": "x87_mode32::arithmetic_against_a_register",
+  "strict_mode32_required": true,
+  "default_seed": "0x5eed0000c0ffee01",
+  "second_seed": 12345,
+  "draws_per_form": 320,
+  "forms": 19,
+  "per_seed_comparisons": 6080,
+  "full_release_gate_ran": false,
+  "source_sha256": {
+    "remu64/tests/common/x87_register_witness.rs": "be25a39ca5872e16e22a52cbfdaa584492b283a1e7fca5f1d37606d7c1a65f53",
+    "remu64/tests/common/x87_window.rs": "a446c905cee2bd3e13241ae26a6e169d89ee61491670f2fbe3764e98cefe3b57",
+    "remu64/tests/common/x87_window_native.rs": "d438a2eceb18cc79f4e99c88edada6b2639de658cbabd90e5842a3c154e49f68",
+    "remu64/tests/differential/main.rs": "d9855c3288a90f369a3b737158819df6fd2aba7836133028a9e471de270b03cc",
+    "remu64/tests/differential/x87_mode32.rs": "4ada0e6ff9e8077081609a7c28191c66e9ea1493777ee85f6dbdf33ffe4da12a",
+    "remu64/tests/differential/x87_whp.rs": "d5ec048efef12abba833966964be368ff377160c38e5a172d65a2641129dafac",
+    "remu64/tests/fixtures/x87whp/worker.c": "a6d9e3393eb523d99291c56aaa32b6cce71dfef8e3abb424b71c7e6c428f8632",
+    "xtask/src/gate/tree.rs": "fcca28bb5ab33de803d367a8f4246b4203a62bb238c78be6b0693afd5a6551b4"
+  },
+  "original_input_state_fnv1a64": "86e7e416e98f0cde",
+  "original_fixture_fnv1a64": "62cddd1243f9d7fc",
+  "preserved_observation": "Original comparator, 8 expressible GPR + 8 XMM, selected flags/MXCSR, end IP and memory; not all x87 status/80-bit registers.",
+  "roster": {
+    "bcd::bcd_adjusts": "FAILED",
+    "bmi_forms::bmi_at_bitness_32": "FAILED",
+    "cases::mode32_movbe_loads_and_stores": "FAILED",
+    "counters32::the_jcxz_family_tests_ecx": "FAILED",
+    "counters32::the_loop_family_counts_in_ecx": "ok",
+    "decode::absolute_disp32_is_not_rip_relative": "FAILED",
+    "decode::arpl_is_not_movsxd": "ok",
+    "decode::inc_and_dec_are_not_rex_prefixes": "FAILED",
+    "decode::salc_exists_only_outside_long_mode": "ok",
+    "final_forms::the_final_forms_at_bitness_32": "FAILED",
+    "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode": "ok",
+    "mode32_blind::lea_under_67_computes_a_sixteen_bit_address": "FAILED",
+    "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "ok",
+    "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "FAILED",
+    "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "FAILED",
+    "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "FAILED",
+    "mode32_blind::vzeroupper_and_vzeroall_in_the_mode": "ok",
+    "mode32_forms::the_absolute_accumulator_moves": "FAILED",
+    "mode32_forms::the_conditional_branches": "FAILED",
+    "mode32_forms::the_group1_imm8_aliases": "ok",
+    "mode32_forms::the_near_transfers": "FAILED",
+    "mode32_forms::the_prefixed_arpl": "ok",
+    "mode32_forms::the_segment_pushes": "FAILED",
+    "mode32_forms::the_sixteen_bit_inc_and_dec": "FAILED",
+    "mode32_forms::the_stack_memory_forms": "ok",
+    "mode32_residue::ldmxcsr_loads_in_the_mode": "ok",
+    "mode32_residue::the_extended_save_area_in_the_mode": "ok",
+    "mode32_residue::the_faulting_rows_fault_in_the_mode": "ok",
+    "mode32_residue::the_legacy_save_area_in_the_mode": "ok",
+    "mode32_residue::the_mask_destination_compares_in_the_mode": "ok",
+    "mode32_trunc::into_with_overflow_flag_set_faults": "ok",
+    "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "FAILED",
+    "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes": "ok",
+    "shift_cond32::cmovcc_at_bitness_32": "FAILED",
+    "shift_cond32::double_shifts_at_bitness_32": "FAILED",
+    "shift_cond32::rotates_at_bitness_32": "FAILED",
+    "shift_cond32::setcc_at_bitness_32": "FAILED",
+    "shift_cond32::shifts_at_bitness_32": "FAILED",
+    "stack32::frame_setup_and_teardown_move_esp_by_four": "ok",
+    "stack32::pusha_and_popa": "FAILED",
+    "stack32::the_stack_slot_is_four_bytes": "FAILED",
+    "strings::string_rep_mode32": "FAILED",
+    "strings::string_repe_mode32": "FAILED",
+    "strings::string_repne_mode32": "ok",
+    "strings::string_single_mode32": "FAILED",
+    "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves": "ok",
+    "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "FAILED",
+    "x87_mode32::arithmetic_against_a_register": "ok",
+    "x87_mode32::arithmetic_against_memory": "ok",
+    "x87_mode32::compares": "FAILED",
+    "x87_mode32::conditional_moves": "ok",
+    "x87_mode32::constants_and_unary_operations": "FAILED",
+    "x87_mode32::integer_arithmetic": "FAILED",
+    "x87_mode32::integer_compares_and_classification": "FAILED",
+    "x87_mode32::integer_conversions": "FAILED",
+    "x87_mode32::load_the_environment_back": "ok",
+    "x87_mode32::loads_and_stores": "FAILED",
+    "x87_mode32::packed_decimal_round_trip": "ok",
+    "x87_mode32::partial_remainders_and_transcendentals": "FAILED",
+    "x87_mode32::save_and_restore_the_whole_state": "ok",
+    "x87_mode32::stack_control_and_the_obsolete_forms": "FAILED",
+    "x87_mode32::the_control_and_status_words": "FAILED"
+  },
+  "roster_setup_failures": 37,
+  "controls": [
+    {
+      "name": "control",
+      "actual_exit": 0,
+      "diagnostic": "6080 completed comparisons"
+    },
+    {
+      "name": "window",
+      "actual_exit": 101,
+      "diagnostic": "1 byte(s) differ over [0xfff, 0xfff], first at 0xfff"
+    },
+    {
+      "name": "echo",
+      "actual_exit": 101,
+      "diagnostic": "measured fixture differs from original sequence"
+    },
+    {
+      "name": "result",
+      "actual_exit": 101,
+      "diagnostic": "1 byte(s) differ over [0x540, 0x540], first at 0x540"
+    }
+  ],
+  "execution": {
+    "BASELINE": {
+      "exit": 101,
+      "stdout_sha256": "1dfe4bf33ef34ce35acab3f3ebcd5b7dafe5168806f26fd8ec60a9e41f381904",
+      "stderr_sha256": "2ecd300e9a0c937f5ea7a735c5298471a01cdac2bc1dfa767f70e09b8dc039e7"
+    },
+    "CLIPPY64": {
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "698e3f58ad5e3debfc9cd352ea76354625ab433d8d488ac42a7333affbcb9cd8"
+    },
+    "CLIPPY32": {
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "0ef52c346a0b1c510568e4eecb6f49117013b1369787d9edf6459bc4d6074c68"
+    },
+    "GATE-TREE": {
+      "exit": 0,
+      "stdout_sha256": "929a2548d8ac5f375bd6b10299dc6f90c90a138448b9623d00716efad4f9baa6",
+      "stderr_sha256": "c5b5177e0f0c71e0f64a04d438fc0d58784a6fec66a85a7abfa757551d2f5f45"
+    },
+    "ROLLBACK": {
+      "exit": 101,
+      "stdout_sha256": "831adc38343e1a7f3a7ad0b40dcf23267258a196e76997c666d51925af47914c",
+      "stderr_sha256": "ee12c216c290e3e3b3c80683c3c4f09edfc3d8b8a78da5ba0be29f8045a2513a"
+    },
+    "FINAL": {
+      "exit": 0,
+      "stdout_sha256": "41048984486022445b52caf17a4a832fca9d32c46186bbe1f4e57c9e7b65c756",
+      "stderr_sha256": "c27c1f99df726dcd98c7f6045d9d1080f94018a257396c21360bc678ff2e85f2"
+    },
+    "SEED-12345": {
+      "exit": 0,
+      "stdout_sha256": "00a2112d43db0b011fcb9a05e027569b581aa81ae29bfc4f3fa8c3925129d4ac",
+      "stderr_sha256": "537151ac78f31817d8afb398ca89bd633d6b980f4d113012de042846953a1132"
+    },
+    "FINAL-ROSTER": {
+      "exit": 101,
+      "stdout_sha256": "844effb303428122b5cd9192950fb81808331dee24ec1b80fa971979a52c961c",
+      "stderr_sha256": "c125482f6e3231852ca3f2593ee7b2a9f2fe9164a37d1e114aac6b06a214526c"
+    },
+    "FINAL-WIN32": {
+      "exit": 0,
+      "stdout_sha256": "708f89e1f3ddc46c77bf874953024daad6f32b3664bb4b0e9fa6f97a78bd63d3",
+      "stderr_sha256": "834313d8919538ef9ece231baca294387dd38f33dbb5d0585d18a036609d1467"
+    },
+    "RUSTFMT": {
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  }
+}
