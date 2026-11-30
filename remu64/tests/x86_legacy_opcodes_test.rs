@@ -473,3 +473,175 @@ fn win32_inc_dec_ax_matches_silicon_and_word_model() {
         "Windows/i686; INC AX + DEC AX; 65536 words x 2 carry inputs x 2 operations = {checked} comparisons; silicon = independent model = Remu64; flag coverage set/clear={flags_set:#x}/{flags_clear:#x}; full EAX and guest EIP checked"
     );
 }
+
+// The host only executes branches assembled into this Win32 test, never guest bytes.
+// The guest additionally exercises displacements that wrap its 32-bit IP.
+#[cfg(all(windows, target_arch = "x86"))]
+#[test]
+fn win32_jcc_predicates_match_fixed_branches() {
+    const STATUS_BITS: [u32; 6] = [1, 4, 0x10, 0x40, 0x80, 0x800]; // CF, PF, AF, ZF, SF, OF
+    const STATUS_MASK: u32 = 0x8d5;
+
+    fn model(condition: u8, flags: u32) -> bool {
+        let [cf, pf, _, zf, sf, of] = STATUS_BITS.map(|mask| flags & mask != 0);
+        let positive = match condition / 2 {
+            0 => of,
+            1 => cf,
+            2 => zf,
+            3 => cf || zf,
+            4 => sf,
+            5 => pf,
+            6 => sf != of,
+            7 => zf || sf != of,
+            _ => unreachable!(),
+        };
+        positive != (condition & 1 != 0)
+    }
+
+    fn silicon(condition: u8, near: bool, flags: u32) -> bool {
+        // ADD chooses OF; SAHF installs the other five arithmetic flags from AH.
+        // Capture EFLAGS on either side. Neither MOV nor the join changes flags.
+        let seed = ((flags & 0xff) << 8) | if flags & 0x800 != 0 { 0x7f } else { 0 };
+        let (arm, before, after): (u32, u32, u32);
+        macro_rules! branch {
+            ($cc:literal, $opcode:literal, $displacement:literal, $pad:literal) => {{
+                // SAFETY: all branch labels are local, displacements are resolved
+                // by the assembler, and stack pushes/pops are balanced. No
+                // pointer input, calls, or writes to privileged flag bits.
+                unsafe {
+                    core::arch::asm!(
+                        "add al, 1", "sahf", "pushfd", "pop ecx",
+                        $opcode, $displacement,
+                        "mov eax, 0", "jmp 3f", $pad,
+                        "2:", "mov eax, 1",
+                        "3:", "pushfd", "pop edx",
+                        cc = const $cc,
+                        inout("eax") seed => arm,
+                        out("ecx") before, out("edx") after,
+                    );
+                }
+            }};
+        }
+        macro_rules! fixed {
+            ($cc:literal) => {{
+                if near {
+                    branch!(
+                        $cc,
+                        ".byte 0x0f, 0x80 + {cc}",
+                        ".long 2f - . - 4",
+                        ".fill 128, 1, 0x90"
+                    );
+                } else {
+                    branch!($cc, ".byte 0x70 + {cc}", ".byte 2f - . - 1", "");
+                }
+            }};
+        }
+        match condition {
+            0 => fixed!(0),
+            1 => fixed!(1),
+            2 => fixed!(2),
+            3 => fixed!(3),
+            4 => fixed!(4),
+            5 => fixed!(5),
+            6 => fixed!(6),
+            7 => fixed!(7),
+            8 => fixed!(8),
+            9 => fixed!(9),
+            10 => fixed!(10),
+            11 => fixed!(11),
+            12 => fixed!(12),
+            13 => fixed!(13),
+            14 => fixed!(14),
+            15 => fixed!(15),
+            _ => unreachable!(),
+        }
+        assert_eq!(before & STATUS_MASK, flags, "invalid hardware input");
+        assert_eq!(before, after, "Jcc changed host flags");
+        assert!(arm <= 1);
+        arm == 1
+    }
+
+    let mut e = Engine::new(EngineMode::Mode32);
+    let ips = [0x1100_u32, 0xffff_f100];
+    for ip in ips {
+        e.memory
+            .map(
+                u64::from(ip & !0xfff),
+                4096,
+                Permission::READ | Permission::EXEC,
+            )
+            .unwrap();
+    }
+    let regs = std::array::from_fn(|i| 0x1357_0100 + i as u64);
+    e.cpu.regs = regs;
+    let mut guest_rows = 0;
+    let mut hardware_rows = 0;
+    for cc in 0..16 {
+        for near in [false, true] {
+            let mut directions = [false; 2];
+            for seed in 0..64 {
+                let flags = STATUS_BITS
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| seed & (1 << i) != 0)
+                    .fold(0, |word, (_, mask)| word | mask);
+                let taken = silicon(cc, near, flags);
+                assert_eq!(
+                    taken,
+                    model(cc, flags),
+                    "predicate {cc:x}, flags {flags:#x}, near={near}"
+                );
+                directions[usize::from(taken)] = true;
+                hardware_rows += 1;
+                let displacements = if near {
+                    [-0x12345_i32, 0x23456]
+                } else {
+                    [-117, 103]
+                };
+                for delta in displacements {
+                    let mut bytes = [0u8; 6];
+                    let code = if near {
+                        bytes[..2].copy_from_slice(&[0x0f, 0x80 | cc]);
+                        bytes[2..].copy_from_slice(&delta.to_le_bytes());
+                        &bytes[..]
+                    } else {
+                        bytes[..2]
+                            .copy_from_slice(&[0x70 | cc, i8::try_from(delta).unwrap() as u8]);
+                        &bytes[..2]
+                    };
+                    for ip in ips {
+                        let start = u64::from(ip);
+                        e.memory.write_code(start, code).unwrap();
+                        let entry = u64::from(0x202 | flags);
+                        e.reg_write(Register::RFLAGS, entry);
+                        // One retired branch, no fetch at the destination.
+                        e.emu_start(start, 0, 0, 1).unwrap();
+                        let next = ip.wrapping_add(code.len() as u32);
+                        let expect = if taken {
+                            next.wrapping_add_signed(delta)
+                        } else {
+                            next
+                        };
+                        assert_eq!(
+                            e.reg_read(Register::RIP),
+                            u64::from(expect),
+                            "cc={cc:x} flags={flags:#x} near={near} ip={ip:#x} displacement={delta}"
+                        );
+                        assert_eq!(e.reg_read(Register::RFLAGS), entry);
+                        assert_eq!(e.cpu.regs, regs);
+                        guest_rows += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                directions,
+                [true, true],
+                "incomplete directions for cc={cc:x}, near={near}"
+            );
+        }
+    }
+    assert_eq!((hardware_rows, guest_rows), (2048, 8192));
+    println!(
+        "Win32 Jcc: {hardware_rows} native predicate checks, {guest_rows} guest IP/flags/GPR checks"
+    );
+}
