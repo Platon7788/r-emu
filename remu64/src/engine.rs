@@ -2692,7 +2692,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // mask. A masked-off byte must not be written at all, which is
             // observable through the write hooks even where the value would
             // have been the same.
-            Mnemonic::Maskmovdqu => self.execute_maskmovdqu(inst),
+            Mnemonic::Maskmovdqu | Mnemonic::Vmaskmovdqu => self.execute_maskmovdqu(inst),
             Mnemonic::Vzeroupper => self.execute_vzeroupper(inst),
             Mnemonic::Vaddps => self.execute_vaddps(inst),
             Mnemonic::Vsubps => self.execute_vsubps(inst),

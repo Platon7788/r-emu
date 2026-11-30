@@ -1,0 +1,2 @@
+Mode32: 65536/65536 hardware=reference=guest, 18-byte comparison; single-bit control rejected 1/1
+Mode64: 65536/65536 hardware=reference=guest, 18-byte comparison; single-bit control rejected 1/1

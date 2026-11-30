@@ -1190,7 +1190,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    /// `MASKMOVDQU xmm1, xmm2` — store the bytes of `xmm1` to `DS:(E)DI`, one
+    /// `[V]MASKMOVDQU xmm1, xmm2` — store the bytes of `xmm1` to `DS:(E)DI`, one
     /// byte per lane, but **only** where the corresponding byte of the mask
     /// `xmm2` has its most significant bit set.
     ///

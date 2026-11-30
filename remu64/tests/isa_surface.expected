@@ -2292,7 +2292,7 @@ CODE64 EVEX_Vpsadbw_ymm_ymm_ymmm256 Executes
 CODE64 EVEX_Vpsadbw_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
 CODE64 Maskmovq_rDI_mm_mm NoArm
 CODE64 Maskmovdqu_rDI_xmm_xmm Executes
-CODE64 VEX_Vmaskmovdqu_rDI_xmm_xmm NoArm
+CODE64 VEX_Vmaskmovdqu_rDI_xmm_xmm Executes
 CODE64 Psubb_mm_mmm64 Executes
 CODE64 Psubb_xmm_xmmm128 Executes
 CODE64 VEX_Vpsubb_xmm_xmm_xmmm128 Executes
@@ -5927,7 +5927,7 @@ CODE32 EVEX_Vpsadbw_ymm_ymm_ymmm256 Executes
 CODE32 EVEX_Vpsadbw_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
 CODE32 Maskmovq_rDI_mm_mm NoArm
 CODE32 Maskmovdqu_rDI_xmm_xmm Executes
-CODE32 VEX_Vmaskmovdqu_rDI_xmm_xmm NoArm
+CODE32 VEX_Vmaskmovdqu_rDI_xmm_xmm Executes
 CODE32 Psubb_mm_mmm64 Executes
 CODE32 Psubb_xmm_xmmm128 Executes
 CODE32 VEX_Vpsubb_xmm_xmm_xmmm128 Executes

@@ -127,7 +127,8 @@
 //!   distinction is real — and each got it in the same change. The
 //!   remaining 18 at that revision, of which the VTEST, VPERMIL and VPHMINPOSUW forms have since landed:
 //!
-//!   * **AVX, now 1 encoding.** `VMASKMOVDQU`. The insert/extract lanes
+//!   * **AVX.** The last store on this list, `VMASKMOVDQU`, now dispatches;
+//!     its masked writes and fixed native witness live in `tests/vmaskmovdqu_test.rs`. The insert/extract lanes
 //!     `VPEXTRB`/`VPEXTRD`/`VPEXTRQ`/`VPEXTRW` and
 //!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW` were the other 14 of this
 //!     family's 28 and are closed — see `vex_lane_insert_extract` below.
@@ -1842,6 +1843,17 @@ fn vex_lane_movement_float() {
             64,
             asm(|a| a.vperm2i128(ymm0, ymm1, ymm2, 0x83u32)),
         ),
+    ]);
+}
+
+/// Fixed VEX masked store to the harness's mapped scratch page. Compare all
+/// vector registers (including upper halves) as inputs, not destinations.
+#[test]
+fn vex_masked_byte_store_to_scratch() {
+    run(vec![
+        Case::new("vmaskmovdqu", asm(|a| a.vmaskmovdqu(xmm0, xmm1)))
+            .pointing(crate::state::RDI_INDEX, X87_DST)
+            .wide(),
     ]);
 }
 
