@@ -446,10 +446,8 @@ fn stale_sibling_binaries(found: &BTreeMap<String, PathBuf>) -> Vec<String> {
 /// `test result: ok. 110 passed; 0 failed; 0 ignored; ...` — passed plus failed
 /// plus ignored, because all three are tests that exist.
 ///
-/// `None` also answers "did this child run a suite at all": a binary that
-/// produced no summary did not run, and the APIs it would have called are about
-/// to be reported as called by nothing. That is [`Called::silent`], and it is a
-/// zero-cap rather than a count of zero.
+/// Without a summary we cannot count a completed suite. That does not mean
+/// the child never started: it may have printed individual results and exited.
 fn tests_in_summary(text: &str) -> Option<usize> {
     let line = text.lines().find(|line| line.starts_with("test result:"))?;
     let mut total = 0usize;
@@ -705,7 +703,7 @@ struct Called {
     tests_run: BTreeMap<String, usize>,
     /// How many binaries were run.
     binaries: usize,
-    /// Binaries that produced no libtest result line, so they did not run.
+    /// Siblings that never started or never reported a completed suite, with the reason.
     silent: Vec<String>,
     /// Binaries that ran but did not pass, each with why ([`census_sibling::child_failed`]).
     /// Must be empty: a failing test stops at its panic, so the calls after
@@ -800,20 +798,14 @@ fn api_census(found: &BTreeMap<String, PathBuf>) -> &'static Called {
                         report(&format!("\napi_census: {text}\n"));
                         ended_badly.push(text);
                     }
-                    match tests_in_summary(&out.stdout).or_else(|| tests_in_summary(&out.stderr)) {
-                        Some(n) => {
+                    match finished_sibling(stem, out.status, &out.stdout, &out.stderr) {
+                        Ok((n, failure)) => {
                             tests_run.insert(stem.clone(), n);
-                            if let Some(why) = census_sibling::child_failed_saved(
-                                "rdex-api-census",
-                                stem,
-                                out.status.success(),
-                                &out.stdout,
-                                &out.stderr,
-                            ) {
-                                failed.push(format!("{stem}: {why}"));
+                            if let Some(why) = failure {
+                                failed.push(why);
                             }
                         }
-                        None => silent.push(stem.clone()),
+                        Err(why) => silent.push(why),
                     }
                 }
                 child_run::Outcome::TimedOut {
@@ -877,6 +869,28 @@ fn api_census(found: &BTreeMap<String, PathBuf>) -> &'static Called {
 
 fn report(text: &str) {
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
+}
+
+/// Keep the process status and both output streams even when libtest never
+/// reached its summary. Incomplete suites do not acquire a test count.
+fn finished_sibling(
+    stem: &str,
+    status: process::ExitStatus,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(usize, Option<String>), String> {
+    let why = census_sibling::child_failed_saved(
+        "rdex-api-census",
+        stem,
+        status.success(),
+        stdout,
+        stderr,
+    )
+    .map(|why| format!("{stem} ({status}): {why}"));
+    match tests_in_summary(stdout).or_else(|| tests_in_summary(stderr)) {
+        Some(n) => Ok((n, why)),
+        None => Err(why.unwrap_or_else(|| format!("{stem} ({status}): missing libtest summary"))),
+    }
 }
 
 /// The census record's writer — `remu64/tests/census_record/mod.rs`, shared
@@ -1714,10 +1728,9 @@ fn the_population_nothing_calls() {
     );
     assert!(
         called.silent.is_empty(),
-        "these test binaries produced no libtest result line, so they did not run \
-         and the APIs they would have called are being reported as called by \
-         nothing: {:?}",
-        called.silent
+        "these sibling suites did not start or did not report a libtest result, \
+         so their API coverage is unmeasured:\n  {}",
+        called.silent.join("\n  ")
     );
     assert!(
         called.failed.is_empty(),
@@ -2517,6 +2530,36 @@ fn only_the_dump_fixture_and_the_i686_children_reach_minidumpwritedump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_zero_without_a_summary_keeps_evidence_but_does_not_count() {
+        let stem = format!("no_summary_control_{}", process::id());
+        let status = process::ExitStatus::default();
+        let out = "running 2 tests\ntest first ... ok\n";
+        let err = "stopped before second result\n";
+        let refusal = finished_sibling(&stem, status, out, err).unwrap_err();
+        let path = refusal
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("full output: "))
+            .expect("incomplete child's output path");
+        let saved = std::fs::read_to_string(path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            refusal.starts_with(&format!("{stem} ({status})")),
+            "{refusal}"
+        );
+        assert!(saved.contains(out) && saved.contains(err), "{saved}");
+        assert_eq!(
+            finished_sibling(
+                &stem,
+                status,
+                "test result: ok. 2 passed; 0 failed; 0 ignored",
+                ""
+            )
+            .unwrap(),
+            (2, None)
+        );
+    }
 
     #[test]
     fn sibling_roster_stops_before_dispatch_unless_complete() {
