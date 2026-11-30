@@ -102,3 +102,7 @@ path = "../../remu64/tests/crc32_test.rs"
 [[test]]
 name = "packed_text"
 path = "../../remu64/tests/pcmpstr_test.rs"
+
+[[test]]
+name = "vmaskmovdqu"
+path = "../../remu64/tests/vmaskmovdqu_test.rs"
