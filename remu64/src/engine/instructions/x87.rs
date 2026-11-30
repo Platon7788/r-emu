@@ -2174,12 +2174,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_fdecstp(&mut self) -> Result<()> {
         let fpu = &mut self.engine.cpu.fpu;
         fpu.top = fpu.top.wrapping_sub(1) & 7;
+        fpu.status_word &= !FPU_SW_C1;
         Ok(())
     }
 
     pub(crate) fn execute_fincstp(&mut self) -> Result<()> {
         let fpu = &mut self.engine.cpu.fpu;
         fpu.top = (fpu.top + 1) & 7;
+        fpu.status_word &= !FPU_SW_C1;
         Ok(())
     }
 

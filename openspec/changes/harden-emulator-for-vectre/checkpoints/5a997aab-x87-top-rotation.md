@@ -1,0 +1,8 @@
+# Clear C1 on FDECSTP and FINCSTP (parent 5a997aab)
+
+- [x] [Independent PE32 status sweep and reachable FIST witness](2d940da5-x87-control-environment.md): AMD hardware cleared C1 on either rotation, preserving sticky PE and rotating TOP modulo eight. FNOP did not clear C1. Two native compiler settings agreed; other architecturally undefined condition codes are not part of this comparison.
+- [x] All 8 TOPs × 16 condition-code configurations × 64 masked sticky states, for each of three operations. A freshly linked public Rust client in **both** guest modes differed on 4096 of 8192 inputs for each rotation on the parent. Final client: 0 mismatches per operation, including the FNOP negative control, across 49,152 observations of TOP/C1.
+- [x] Reachable pathway: FLD + FIST of ±1.75 (C1 set) or ±1.25 (C1 clear), then the rotation or FNOP. Tests check the integer, sticky PE, C1 and TOP. The parent fails, the candidate passes, and reverting only the production file in a disposable copy makes the same test fail again. Four public suites: 54 passed on Windows x64, 54 on i686. x64 differential x87: 49 passed; targeted Clippy with warnings denied passed.
+- [ ] Original Mode32 stack-control group still blocked intermittently during legacy setup (0x431); the fix above does not change the harness. Next: qualify its 14 original forms with a fixed hardware backend. No full strict gate, push, benchmark, or VectRE change.
+
+Reproduce the reachable regression: `cargo test --locked -p remu64 --test x87_rotation_test`. CPU microprobe inputs and MSVC reproduction instructions are in the linked parent record.

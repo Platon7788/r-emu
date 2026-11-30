@@ -2372,6 +2372,11 @@ status before masking. Waiting x87 operations report a guest `#MF` as
 remain usable without waiting. There is no guest exception dispatcher.
 See [hardware observations, scope and regression tests](../openspec/changes/harden-emulator-for-vectre/checkpoints/2d940da5-x87-control-environment.md).
 
+**x87 stack rotations.** FDECSTP and FINCSTP clear C1 and rotate TOP modulo
+eight; they do not erase the sticky precision flag. FNOP leaves C1 alone.
+The [ordinary PE32 hardware witness](../openspec/changes/harden-emulator-for-vectre/checkpoints/2d940da5-x87-rotate-reachable.c)
+reaches C1 through FIST without importing a synthetic CPU state.
+
 The historical ISA coverage census records CODE64
 2283 encodings covered / 0 uncovered / 135 argued exemptions; CODE32 584
 covered / 1551 twin-covered / 132 exempt / **0 residue**. AVX/AVX2/FMA/BMI/
