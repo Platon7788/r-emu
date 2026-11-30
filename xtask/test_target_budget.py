@@ -161,6 +161,77 @@ class Budget(unittest.TestCase):
         self.assertFalse(x.exists() or old.exists())
         self.assertTrue(exe.exists())
 
+    def graph(self, *, mode="ok"):
+        import time
+        recent = int(time.time()) - 500  # isolate this rule from day-old duplicate retention
+        import json
+        self.cache()
+        name, ph, ch = "demo", "0000000000000011", "0000000000000022"
+        last = 100
+        profile = self.prof
+        if mode == "release":
+            profile = self.t / "release"
+            for lock in (".cargo-build-lock", ".cargo-artifact-lock", ".cargo-lock"):
+                self.put(profile / lock)
+        self.put(self.root / "rdex/tests/demo.rs")
+        libfp = "1234567890abcdef"
+        def stamp(p, raw, when):
+            self.put(p, raw)
+            os.utime(p, (recent + when, recent + when))
+            return p
+        def lib(unit):
+            q = profile / "build/remu64" / unit
+            f = q / "fingerprint/lib-remu64"
+            stamp(f, libfp.encode(), 200 if mode != "old-marker" else last)
+            stamp(f.with_suffix(".json"),json.dumps({"rustc":1234}).encode(),200)
+            stamp(q / "out" / ("remu64-"+unit+".d"), b"dep", 200)
+            return stamp(q / "out" / ("libremu64-"+unit+".rlib"), b"!<arch>\n...", 200)
+        provider = lib(ph)
+        if mode in ("ambiguous", "incomplete"):
+            other = lib("0000000000000033")
+            if mode == "incomplete":
+                other.unlink()
+                (other.parent.parent / "fingerprint/lib-remu64.json").unlink()
+        u = profile / "build/rdex" / ch
+        fp = u / "fingerprint" / ("test-integration-test-"+name)
+        val = int.from_bytes(bytes.fromhex(libfp),"little")
+        deps = [[1,"remu64",False,val+(mode == "other-graph")]]
+        stamp(fp, b"0011223344556677", last)
+        stamp(fp.with_name("dep-"+fp.name), b"dep", last)
+        stamp(fp.with_suffix(".json"),json.dumps({"rustc":1234+(mode == "other-rustc"),"deps":deps}).encode(),last)
+        out = u / "out" / (name+"-"+ch)
+        dep = stamp(out.with_suffix(".d"), b"demo: src\nrdex/tests/"+(b"demo" if mode != "wrong-source" else b"demo_copy")+b".rs:\n",last)
+        exe=stamp(out.with_suffix(".exe"), b"MZ"+b"x"*32, last if mode!="fresh" else 202)
+        pdb=stamp(out.with_suffix(".pdb"),b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00"+b"x"*80,last)
+        if mode == "hardlink":
+            os.link(pdb, self.root/"retained.pdb")
+        if mode == "foreign":
+            pdb.write_bytes(b"not a debug symbol")
+        return exe,pdb,provider,dep
+
+    def test_superseded_linked_test_pair_not_new_library_or_evidence(self):
+        exe,pdb,lib,dep = self.graph()
+        self.sweep()
+        self.assertFalse(exe.exists() or pdb.exists())
+        self.assertTrue(lib.exists() and dep.exists())
+
+    def test_profile_lock_and_size_threshold_preserve_stale_link(self):
+        exe,pdb,_,_ = self.graph()
+        self.sweep(high=10**8)
+        self.assertTrue(exe.exists() and pdb.exists())
+        with b.profile_lock(self.prof):
+            self.assertGreater(self.sweep()["busy"], 0)
+        self.assertTrue(exe.exists() and pdb.exists())
+
+    def test_uncertain_or_current_link_graph_is_preserved(self):
+        for mode in ("old-marker","release","ambiguous","incomplete","other-graph","other-rustc","wrong-source","fresh","hardlink","foreign"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as sub:
+                self.root=Path(sub); self.t=self.root/"target"; self.prof=self.t/"debug"
+                exe,pdb,_,_=self.graph(mode=mode)
+                self.sweep()
+                self.assertTrue(exe.exists() and pdb.exists())
+
+
     def test_link_preserved(self):
         self.cache()
         dst = self.root / "outside"

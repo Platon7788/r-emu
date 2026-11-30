@@ -174,6 +174,109 @@ def obsolete(groups):
                 yield stamp, [path], None
 
 
+def _small(path, limit):
+    if not regular(path) or path.stat().st_size > limit:
+        return b""
+    with path.open("rb") as f:
+        data = f.read(limit + 1)
+    return data if len(data) <= limit else b""
+
+
+def _header(path, magic):
+    if not regular(path):
+        return False
+    with path.open("rb") as f:
+        return f.read(len(magic)) == magic
+
+
+def _meta(path):
+    try:
+        obj = json.loads(_small(path, 65536))
+    except (ValueError, UnicodeError, RecursionError):
+        return {}
+    return obj if isinstance(obj, dict) and type(obj.get("rustc")) is int else {}
+
+
+def superseded_test_pairs(profile, root):
+    """Native split-layout integration test intermediates, after a genuine relink is due.
+
+    A Cargo fingerprint is a graph identity, not a source-content hash. Match a
+    direct dependency to exactly one library unit, *then* require the library
+    and its build marker to postdate the finished test. Mere age, the name of
+    a crate or a change in the source tree is not evidence of a stale link.
+    """
+    target = root / "target"
+    if profile not in (target / "debug", target / "qa-cache/debug"):
+        return
+    build = profile / "build"
+    if not regular(build, True):
+        return
+    units = []
+    for pkg in ("rdex", "remu64"):
+        folder = build / pkg
+        if not regular(folder, True):
+            continue
+        units.extend((pkg, u, u / "out", u / "fingerprint") for u in folder.iterdir()
+                     if re.fullmatch(r"[a-f0-9]{16}", u.name) and regular(u, True)
+                     and regular(u / "fingerprint", True))
+    libs = defaultdict(list)
+    for pkg, u, out, fp in units:
+        marker = fp / ("lib-" + pkg)
+        graph = _small(marker, 16)
+        if not re.fullmatch(b"[0-9a-f]{16}", graph):
+            continue
+        meta = _meta(marker.with_suffix(".json"))
+        key = pkg, int.from_bytes(bytes.fromhex(graph.decode("ascii")), "little")
+        archive = out / f"lib{pkg}-{u.name}.rlib"
+        # Even an incomplete second unit makes the lookup ambiguous.
+        witness = None
+        if (meta and regular(out, True) and regular(out / f"{pkg}-{u.name}.d")
+                and _header(archive, b"!<arch>\n")):
+            witness = meta["rustc"], min(archive.stat().st_mtime_ns, marker.stat().st_mtime_ns)
+        libs[key].append(witness)
+    for pkg, u, out, fp in units:
+        if not regular(out, True):
+            continue
+        for j in fp.glob("test-integration-test-*.json"):
+            name = j.stem.removeprefix("test-integration-test-")
+            if not re.fullmatch(r"[a-zA-Z0-9_]+", name):
+                continue
+            marker = j.with_suffix("")
+            if not re.fullmatch(b"[0-9a-f]{16}", _small(marker, 16)) or not regular(fp / ("dep-" + j.stem)):
+                continue
+            meta = _meta(j)
+            deps = meta.get("deps")
+            if not isinstance(deps, list) or len(deps) > 512:
+                continue
+            stem = out / f"{name}-{u.name}"
+            exe, pdb = stem.with_suffix(".exe"), stem.with_suffix(".pdb")
+            if not (regular(exe) and regular(pdb)) or (exe.stat().st_nlink, pdb.stat().st_nlink) != (1, 1):
+                continue
+            done = max(f.stat().st_mtime_ns for f in (exe, pdb, marker, j))
+            stale = False
+            for dep in deps:
+                if (not isinstance(dep, list) or len(dep) != 4 or not isinstance(dep[1], str)
+                        or dep[2] is not False or type(dep[3]) is not int):
+                    continue
+                matches = libs.get((dep[1], dep[3]), ())
+                if (len(matches) == 1 and matches[0] is not None
+                        and matches[0][0] == meta["rustc"]
+                        and done + 2_000_000_000 < matches[0][1] <= time.time_ns()):
+                    stale = True
+                    break
+            if not stale:
+                continue
+            src = root / pkg / "tests" / (name + ".rs")
+            line = f"{pkg}/tests/{name}.rs:".encode()
+            if (not regular(root / pkg, True) or not regular(src.parent, True) or not regular(src)
+                    or line not in _small(stem.with_suffix(".d"), 262144).replace(b"\\", b"/").splitlines()
+                    or not _header(exe, b"MZ") or not _header(pdb, b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0")):
+                continue
+            # Remove the executable first: an in-use Windows image refuses
+            # unlink. Leave Cargo's graph/dep-info and the replacement library.
+            yield done / 1e9, [exe, pdb], None
+
+
 def sweep(root, high=HIGH, low=LOW):
     target = root.resolve() / "target"
     if target.is_symlink() or (target.exists() and not regular(target, True)):
@@ -188,7 +291,10 @@ def sweep(root, high=HIGH, low=LOW):
             break
         try:
             with profile_lock(profile):
-                for _, group, session in sorted(candidates(profile), key=lambda g: g[0]):
+                stale = list(superseded_test_pairs(profile, target.parent))
+                claimed = {f for _, group, _ in stale for f in group}
+                groups = stale + [g for g in candidates(profile) if not claimed.intersection(g[1])]
+                for _, group, session in sorted(groups, key=lambda g: g[0]):
                     if estimated <= low:
                         break
                     for f in group:
