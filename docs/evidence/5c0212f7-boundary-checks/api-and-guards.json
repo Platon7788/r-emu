@@ -1,0 +1,23 @@
+{
+  "head": "5c0212f7a161416e5eb1ca9984080830e22ed7a3",
+  "baseline": "7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2",
+  "public_api": "running 1 test\nrdex's public API is compatible with 1502a869b83e, the last declared baseline move\nremu64's public API is compatible with 1502a869b83e, the last declared baseline move\nrdex/facts.recorded: origin/main: extended (merge base 361562caff40), refs/facts/published: extended (merge base 4657ff17f115)\ntest facts::inspect_real_api_step_without_release_marker ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 439 filtered out; finished in 21.13s",
+  "tool_summaries": [
+    "Checking rdex v0.1.0 -> v0.1.0 (no change; assume minor)",
+    "Checked [   0.265s] 202 checks: 202 pass, 58 skip",
+    "Checking remu64 v0.1.0 -> v0.1.0 (no change; assume minor)",
+    "Checked [   0.022s] 202 checks: 202 pass, 58 skip"
+  ],
+  "fmt_exit": 0,
+  "clippy_exit": 0,
+  "clippy_command": "cargo +stable clippy --workspace --all-targets --features rdex/oracle -- -D warnings",
+  "candidate_regressions": {
+    "aggregate_budget_test": 10,
+    "cpu_refusal_test": 11,
+    "fetch_hook_test": 12,
+    "instruction_budget_test": 14,
+    "mem_fault_test": 58,
+    "wall_time_budget_test": 3
+  },
+  "release_marker_advanced": false
+}

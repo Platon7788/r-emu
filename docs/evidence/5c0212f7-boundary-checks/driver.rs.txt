@@ -1,0 +1,10 @@
+#[path="../benches/common/mod.rs"] mod common;
+fn main() {
+ for (name, code) in [("hot",common::hot_loop_code()),("straight",common::straight_line_code(common::STRAIGHT_LINE_BODY))] {
+ let mut e=common::engine_with(&code);
+ for pass in 0..2 {
+ remu64::op_obs_reset();let sink=common::run_engine(&mut e,3_000_000);let row=remu64::op_obs_row();
+ println!("{} {} {} {} {} {:?}",name,pass,sink,e.reg_read(remu64::Register::RAX),e.reg_read(remu64::Register::RBX),row);
+ }
+ }
+}

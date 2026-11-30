@@ -1,0 +1,13 @@
+use remu64::{CowMemory, Engine, EngineMode, OwnedMemory, Permission, Register, memory::MemoryTrait};
+use std::{sync::Arc,time::Duration};
+fn main(){
+ let mut base=OwnedMemory::<64>::new();
+ base.map(0x1000,64,Permission::ALL).unwrap();base.write(0x1000,&[0x48,0xff,0xc0]).unwrap();
+ let m=CowMemory::new(Arc::new(base));let mut e=Engine::new_memory(EngineMode::Mode64,m);
+ e.memory.set_host_byte_limit(Some(4096)).unwrap();
+ e.set_instruction_budget(Some(1)).unwrap();e.set_wall_time_budget(Some(Duration::from_secs(60))).unwrap();
+ remu64::op_obs_reset();e.emu_start(0x1000,0,0,1).unwrap();let row=remu64::op_obs_row();
+ assert_eq!(e.reg_read(Register::RAX),1);assert_eq!(e.cpu.rip,0x1003);
+ assert_eq!(row[5],1);assert_eq!(row[11],1);assert_eq!(row[13],1);assert!(row[10]>0);
+ println!("RIP={} RAX=1 active_wall={} snapshots={} retired={}",e.cpu.rip,row[10],row[13],row[11]);
+}

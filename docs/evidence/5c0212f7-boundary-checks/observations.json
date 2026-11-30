@@ -1,0 +1,287 @@
+{
+  "manifest": {
+    "record": {
+      "rev": "4657ff17",
+      "exe_sha256": "0848366b0e9d10e8fbe327387d0f95121158fa2595bd6fea4e2d20f318d96345",
+      "common_sha256": "1d04b7070d842c17458b80f957279e504a848024f079617f165ee28be7ac7f4d",
+      "driver_sha256": "0a18084594732954e1663518b3f78cb08f8cb597ba60d159673b55433d182e1b",
+      "patch_sha256": "4dae08937e28ec94d4818bfbf95ffa56ad38726fa37dc67aee9d4aa8e9661204"
+    },
+    "current": {
+      "rev": "5c0212f7",
+      "exe_sha256": "c6322609bb756853da7c55a4a2d795525141e9fc7db5abc00f72a580b1d1d90f",
+      "common_sha256": "1d04b7070d842c17458b80f957279e504a848024f079617f165ee28be7ac7f4d",
+      "driver_sha256": "0a18084594732954e1663518b3f78cb08f8cb597ba60d159673b55433d182e1b",
+      "patch_sha256": "e5924cb135a9ae9fdf4c8f05ea23db4d4a039f3ed42c85c7316c286fb2b1f74e"
+    }
+  },
+  "rows": {
+    "record": {
+      "hot0": {
+        "state": [
+          4096,
+          1000000,
+          1000000
+        ],
+        "counts": {
+          "step": 3000001,
+          "exec_check": 6000002,
+          "fetch": 3000001,
+          "cache_lookup": 3000001,
+          "decode_miss": 3,
+          "execute": 3000000,
+          "owned_find": 9000003,
+          "boundary": 0,
+          "work_check": 0,
+          "wall_check": 0,
+          "active_wall": 0,
+          "retire": 0,
+          "recovery_entry": 0,
+          "snapshot_taken": 0
+        }
+      },
+      "hot1": {
+        "state": [
+          4096,
+          2000000,
+          2000000
+        ],
+        "counts": {
+          "step": 3000001,
+          "exec_check": 6000002,
+          "fetch": 3000001,
+          "cache_lookup": 3000001,
+          "decode_miss": 0,
+          "execute": 3000000,
+          "owned_find": 9000003,
+          "boundary": 0,
+          "work_check": 0,
+          "wall_check": 0,
+          "active_wall": 0,
+          "retire": 0,
+          "recovery_entry": 0,
+          "snapshot_taken": 0
+        }
+      },
+      "straight0": {
+        "state": [
+          6646,
+          2997074,
+          0
+        ],
+        "counts": {
+          "step": 3000001,
+          "exec_check": 6000002,
+          "fetch": 3000001,
+          "cache_lookup": 3000001,
+          "decode_miss": 1025,
+          "execute": 3000000,
+          "owned_find": 9000003,
+          "boundary": 0,
+          "work_check": 0,
+          "wall_check": 0,
+          "active_wall": 0,
+          "retire": 0,
+          "recovery_entry": 0,
+          "snapshot_taken": 0
+        }
+      },
+      "straight1": {
+        "state": [
+          6646,
+          5994148,
+          0
+        ],
+        "counts": {
+          "step": 3000001,
+          "exec_check": 6000002,
+          "fetch": 3000001,
+          "cache_lookup": 3000001,
+          "decode_miss": 0,
+          "execute": 3000000,
+          "owned_find": 9000003,
+          "boundary": 0,
+          "work_check": 0,
+          "wall_check": 0,
+          "active_wall": 0,
+          "retire": 0,
+          "recovery_entry": 0,
+          "snapshot_taken": 0
+        }
+      }
+    },
+    "current": {
+      "hot0": {
+        "state": [
+          4096,
+          1000000,
+          1000000
+        ],
+        "counts": {
+          "step": 3000001,
+          "exec_check": 6000000,
+          "fetch": 3000000,
+          "cache_lookup": 3000000,
+          "decode_miss": 3,
+          "execute": 3000000,
+          "owned_find": 9000000,
+          "boundary": 12000000,
+          "work_check": 12000000,
+          "wall_check": 12000001,
+          "active_wall": 0,
+          "retire": 3000000,
+          "recovery_entry": 3000000,
+          "snapshot_taken": 0
+        }
+      },
+      "hot1": {
+        "state": [
+          4096,
+          2000000,
+          2000000
+        ],
+        "counts": {
+          "step": 3000001,
+          "exec_check": 6000000,
+          "fetch": 3000000,
+          "cache_lookup": 3000000,
+          "decode_miss": 0,
+          "execute": 3000000,
+          "owned_find": 9000000,
+          "boundary": 12000000,
+          "work_check": 12000000,
+          "wall_check": 12000001,
+          "active_wall": 0,
+          "retire": 3000000,
+          "recovery_entry": 3000000,
+          "snapshot_taken": 0
+        }
+      },
+      "straight0": {
+        "state": [
+          6646,
+          2997074,
+          0
+        ],
+        "counts": {
+          "step": 3000001,
+          "exec_check": 6000000,
+          "fetch": 3000000,
+          "cache_lookup": 3000000,
+          "decode_miss": 1025,
+          "execute": 3000000,
+          "owned_find": 9000000,
+          "boundary": 12000000,
+          "work_check": 12000000,
+          "wall_check": 12000001,
+          "active_wall": 0,
+          "retire": 3000000,
+          "recovery_entry": 3000000,
+          "snapshot_taken": 0
+        }
+      },
+      "straight1": {
+        "state": [
+          6646,
+          5994148,
+          0
+        ],
+        "counts": {
+          "step": 3000001,
+          "exec_check": 6000000,
+          "fetch": 3000000,
+          "cache_lookup": 3000000,
+          "decode_miss": 0,
+          "execute": 3000000,
+          "owned_find": 9000000,
+          "boundary": 12000000,
+          "work_check": 12000000,
+          "wall_check": 12000001,
+          "active_wall": 0,
+          "retire": 3000000,
+          "recovery_entry": 3000000,
+          "snapshot_taken": 0
+        }
+      }
+    }
+  },
+  "absent_on_reference": [
+    "boundary",
+    "work_check",
+    "wall_check",
+    "active_wall",
+    "retire",
+    "recovery_entry",
+    "snapshot_taken"
+  ],
+  "positive_control": "RIP=4099 RAX=1 active_wall=5 snapshots=1 retired=1",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.0\nLLVM version: 23.1.5\n",
+  "unmodified_helper_sha256": "1d04b7070d842c17458b80f957279e504a848024f079617f165ee28be7ac7f4d",
+  "native": {
+    "BASELINE": {
+      "symbol": "ratios::common::run_engine",
+      "site_count": 7,
+      "calls": [
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios"
+      ],
+      "source_sha256": "9bf2b4875ca854a0a96dc2887602b5bc92f72674b4bea9bc3852442233873079",
+      "asm_sha256": "00f637a9b88a0b69709bcfb94bd3622c307d3a7c25481323de2c847e45b3988c",
+      "ir_sha256": "79c1dace1e0a5ed35d930c02e02c3b714664b128d4285e99478cb8f4e4b2f113",
+      "native_text_rows": 1579
+    },
+    "MODIFIED": {
+      "symbol": "ratios::common::run_engine",
+      "site_count": 2,
+      "calls": [
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios"
+      ],
+      "source_sha256": "e32d192c47502e2eb48a96497148ff080ede18e781246855b8e25958ccd3b75b",
+      "asm_sha256": "07898835cc6d165f42fa8aa613c10ae4db8d69b19ee98b0c2abd8953f129997f",
+      "ir_sha256": "1883f0e3deee0cf35a1579aee46643cef94317b0206985ae2da6f940f5ec9bba",
+      "native_text_rows": 1295
+    },
+    "ROLLBACK": {
+      "symbol": "ratios::common::run_engine",
+      "site_count": 7,
+      "calls": [
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios"
+      ],
+      "source_sha256": "9bf2b4875ca854a0a96dc2887602b5bc92f72674b4bea9bc3852442233873079",
+      "asm_sha256": "83a062c8d3d717615315ffab7cd68d20c00a3740486c75d7855e1a74369a494b",
+      "ir_sha256": "79c1dace1e0a5ed35d930c02e02c3b714664b128d4285e99478cb8f4e4b2f113",
+      "native_text_rows": 1579
+    },
+    "REAPPLIED": {
+      "symbol": "ratios::common::run_engine",
+      "site_count": 2,
+      "calls": [
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios",
+        "callq\t_RNvMs0_NtNtCshyE6knaWh80_6remu646engine18instruction_budgetINtB7_6EngineINtNtB9_6memory11OwnedMemoryKy1000_EKB1B_E19check_work_boundaryCslPajStEpbZt_6ratios"
+      ],
+      "source_sha256": "e32d192c47502e2eb48a96497148ff080ede18e781246855b8e25958ccd3b75b",
+      "asm_sha256": "07898835cc6d165f42fa8aa613c10ae4db8d69b19ee98b0c2abd8953f129997f",
+      "ir_sha256": "1883f0e3deee0cf35a1579aee46643cef94317b0206985ae2da6f940f5ec9bba",
+      "native_text_rows": 1295
+    }
+  },
+  "state_evidence": [
+    "engine_bytes=1792",
+    "hot pass=1 rip=4096 rax=1000000 rbx=1000000 retired=3000000",
+    "hot pass=2 rip=4096 rax=2000000 rbx=2000000 retired=6000000",
+    "straight pass=1 rip=6646 rax=2997074 rbx=0 retired=3000000",
+    "straight pass=2 rip=6646 rax=5994148 rbx=0 retired=6000000"
+  ]
+}

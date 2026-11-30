@@ -1,0 +1,29 @@
+{
+  "identity": {
+    "A": "f0522fec2a1ded15db8df61eccb3d8673f7fc44bc4426f1a533deecb304a772b",
+    "A_source": "9bf2b4875ca854a0a96dc2887602b5bc92f72674b4bea9bc3852442233873079",
+    "B": "c9d1f23fe5db9797790c7dd81087fd74e0d8e5c3ee535a056fc85e96e3f52187",
+    "B_source": "e32d192c47502e2eb48a96497148ff080ede18e781246855b8e25958ccd3b75b"
+  },
+  "rows": [],
+  "kind": "stock ratios ABBA, default Windows scheduling, not Unicorn or a release gate",
+  "accepted": false,
+  "step": "admission",
+  "reason": "CPU load above the 2% ceiling",
+  "observations": [
+    {
+      "ns": 222380471801900,
+      "total": 71161572031250,
+      "idle": 59551785781250,
+      "own": 468750,
+      "builders": []
+    },
+    {
+      "ns": 222385480601300,
+      "total": 71163176562500,
+      "idle": 59553345000000,
+      "own": 468750,
+      "builders": []
+    }
+  ]
+}
