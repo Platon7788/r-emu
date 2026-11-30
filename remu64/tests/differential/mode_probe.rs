@@ -355,9 +355,12 @@ fn implicit_pointers(inst: &Instruction) -> Vec<Register> {
             OpKind::MemorySegSI | OpKind::MemorySegESI | OpKind::MemorySegRSI => {
                 out.push(Register::RSI)
             }
-            OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI => {
-                out.push(Register::RDI)
-            }
+            OpKind::MemorySegDI
+            | OpKind::MemorySegEDI
+            | OpKind::MemorySegRDI
+            | OpKind::MemoryESDI
+            | OpKind::MemoryESEDI
+            | OpKind::MemoryESRDI => out.push(Register::RDI),
             _ => {}
         }
     }
@@ -867,6 +870,38 @@ mod tests {
         let mut a = CodeAssembler::new(64).unwrap();
         build(&mut a).unwrap();
         a.assemble(CODE_BASE).unwrap()
+    }
+
+    // Both MASKMOVDQU encodings use DS:(E)DI, not the fixed ES destination
+    // of STOS. An incidental legal value in seed() is not an operand plan.
+    #[test]
+    fn masked_store_routes_its_implicit_pointer_without_claiming_a_boundary() {
+        for bytes in [&[0x66, 0x0f, 0xf7, 0xc1][..], &[0xc5, 0xf9, 0xf7, 0xc1]] {
+            let verdict = probe(bytes);
+            let boundary = reaches_the_boundary(bytes);
+            assert_eq!(verdict, Verdict::Equivalent);
+            assert!(!boundary);
+            for (bits, prefixed, kind) in [
+                (64, false, OpKind::MemorySegRDI),
+                (32, false, OpKind::MemorySegEDI),
+                (64, true, OpKind::MemorySegEDI),
+                (32, true, OpKind::MemorySegDI),
+            ] {
+                let mut encoded = Vec::new();
+                if prefixed {
+                    encoded.push(0x67);
+                }
+                encoded.extend_from_slice(bytes);
+                let inst = decode_one(&encoded, bits).unwrap();
+                assert_eq!(inst.op_kind(0), kind);
+                let plan = pointers_for(&inst, Regime::InRange).unwrap();
+                assert_eq!(
+                    plan.implicit,
+                    [(Register::RDI, MISC_BASE + CENTRE)],
+                    "{bits}: {kind:?}, {verdict:?}, boundary={boundary}"
+                );
+            }
+        }
     }
 
     /// The ordinary case, and the one the rule rests on: an ALU encoding whose
