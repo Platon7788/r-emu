@@ -768,3 +768,87 @@ fn win32_conditional_writes_preserve_unselected_bits() {
     assert_eq!(n, 8192);
     println!("Win32 SETcc and CMOVcc: {n} full destination and defined-flags comparisons");
 }
+
+/// The eight nonfaulting forms in differential/bcd.rs, run by a normal Win32
+/// executable. No generated code is executed by the host. Check every AX and
+/// both values of each input flag, including states no valid BCD digit has.
+#[cfg(all(windows, target_arch = "x86"))]
+#[test]
+fn win32_bcd_adjusts_match_silicon() {
+    fn native(form: usize, initial: u32, af_cf: u32) -> (u32, u32) {
+        let result: u32;
+        let flags: u32;
+        macro_rules! observe {
+            ($op:literal) => {
+                // SAFETY: only constant, nonfaulting register arithmetic. SAHF
+                // sets AF and CF from AH; MOV restores EAX without touching
+                // them. PUSHFD/POP is balanced. No host addresses are inputs.
+                unsafe {
+                    core::arch::asm!(
+                        "sahf", "mov eax, ecx", $op, "pushfd", "pop edx",
+                        inout("eax") (af_cf << 8) => result,
+                        in("ecx") initial, lateout("edx") flags,
+                    );
+                }
+            };
+        }
+        match form {
+            0 => observe!("aaa"),
+            1 => observe!("aas"),
+            2 => observe!("daa"),
+            3 => observe!("das"),
+            4 => observe!("aam 10"),
+            5 => observe!("aam 7"),
+            6 => observe!("aad 10"),
+            7 => observe!("aad 7"),
+            _ => unreachable!(),
+        }
+        (result, flags)
+    }
+    // Per-instruction defined status bits, not all the bits one CPU returns.
+    let forms: [(&str, &[u8], u32); 8] = [
+        ("aaa", &[0x37], 0x11),
+        ("aas", &[0x3f], 0x11),
+        ("daa", &[0x27], 0xd5),
+        ("das", &[0x2f], 0xd5),
+        ("aam 10", &[0xd4, 10], 0xc4),
+        ("aam 7", &[0xd4, 7], 0xc4),
+        ("aad 10", &[0xd5, 10], 0xc4),
+        ("aad 7", &[0xd5, 7], 0xc4),
+    ];
+    let mut e = engine(EngineMode::Mode32);
+    let print_rows = std::env::var_os("REMU64_PRINT_BCD32_ROWS").is_some();
+    let mut checked = 0;
+    for (form, (name, code, mask)) in forms.into_iter().enumerate() {
+        e.memory.write_code(CODE, code).unwrap();
+        for incoming in [0, 1, 0x10, 0x11] {
+            for ax in 0..=u16::MAX {
+                let initial = (u32::from(ax.rotate_left(7) ^ 0xa55a) << 16) | u32::from(ax);
+                let (result, flags) = native(form, initial, incoming);
+                e.reg_write(Register::EAX, u64::from(initial));
+                e.reg_write(Register::RFLAGS, u64::from(0x202 | incoming));
+                e.emu_start(CODE, CODE + code.len() as u64, 0, 1).unwrap();
+                assert_eq!(
+                    (
+                        e.reg_read(Register::EAX) as u32,
+                        e.reg_read(Register::RFLAGS) as u32 & mask,
+                        e.cpu.rip
+                    ),
+                    (result, flags & mask, CODE + code.len() as u64),
+                    "{name}: eax={initial:08x} input CF/AF={incoming:02x}"
+                );
+                // A reproducible peer subset: each AL, AH and input flag value occurs.
+                if print_rows && (ax >> 8) as u8 == (ax as u8).wrapping_mul(37).wrapping_add(11) {
+                    println!(
+                        "BCD32 {form} {incoming} {initial} {result} {} {}",
+                        flags & mask,
+                        e.cpu.rip
+                    );
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 2_097_152);
+    println!("{checked} Win32 BCD comparisons: full EAX, defined flags, guest EIP");
+}
