@@ -2,7 +2,7 @@
 //! Each CPU instruction is compiled into this test, not read from guest memory.
 //! The data generator and the full-size scratch draw come from the differential
 //! schedule. Only the unused stack *address* is relocated. The reference measures
-//! arithmetic destinations and status flags; the other guest fields are checked
+//! arithmetic destinations, flags, all eight XMMs and MXCSR; other guest fields are checked
 //! against their input, not presented as native snapshots.
 use super::engine;
 #[path = "draw_config.rs"]
@@ -33,6 +33,19 @@ struct Form {
     op: Op,
 }
 
+// Fixed-size private frame: assembly offsets are derived from this type.
+// Unlike the arithmetic inputs, none of these addresses come from the guest.
+#[repr(C)]
+#[derive(Default)]
+struct VectorFrame {
+    input: [u128; 8],
+    before: [u128; 8],
+    after: [u128; 8],
+    requested: u32,
+    caller: u32,
+    pre_mxcsr: u32,
+    post_mxcsr: u32,
+}
 // EAX/ECX carry two inputs; EDX is MULX's implicit multiplicand.
 // Only the arithmetic flags and DF are inputs. Restore host flags inside the
 // same assembly block (no Rust or memory-string operation sees guest DF).
@@ -40,14 +53,39 @@ struct Form {
 // EDI starts as a bounded flag word; restore the actual host flags afterwards.
 macro_rules! fixed {
     ($op:literal) => {
-        |mut a, mut c, d, seed| {
+        |mut a, mut c, d, seed, frame| {
             let mut f = 0x202 | (seed & (ARITH_FLAGS | DF) as u32);
             // SAFETY: the test checked BMI1/2; each literal is nonfaulting
             // register arithmetic. Stack traffic is balanced within this block.
             unsafe {
-                core::arch::asm!("pushfd", "push edi", "popfd", $op,
-                    "pushfd", "pop edi", "popfd",
+                core::arch::asm!(
+                    "stmxcsr [{p}+{caller}]", "ldmxcsr [{p}+{req}]",
+                    "movdqu xmm0, [{p}+{input}+0]", "movdqu xmm1, [{p}+{input}+16]",
+                    "movdqu xmm2, [{p}+{input}+32]", "movdqu xmm3, [{p}+{input}+48]",
+                    "movdqu xmm4, [{p}+{input}+64]", "movdqu xmm5, [{p}+{input}+80]",
+                    "movdqu xmm6, [{p}+{input}+96]", "movdqu xmm7, [{p}+{input}+112]",
+                    "movdqu [{p}+{before}+0], xmm0", "movdqu [{p}+{before}+16], xmm1",
+                    "movdqu [{p}+{before}+32], xmm2", "movdqu [{p}+{before}+48], xmm3",
+                    "movdqu [{p}+{before}+64], xmm4", "movdqu [{p}+{before}+80], xmm5",
+                    "movdqu [{p}+{before}+96], xmm6", "movdqu [{p}+{before}+112], xmm7",
+                    "stmxcsr [{p}+{pre}]", "pushfd", "push edi", "popfd", $op,
+                    "pushfd", "pop edi", "popfd", "stmxcsr [{p}+{post}]",
+                    "movdqu [{p}+{after}+0], xmm0", "movdqu [{p}+{after}+16], xmm1",
+                    "movdqu [{p}+{after}+32], xmm2", "movdqu [{p}+{after}+48], xmm3",
+                    "movdqu [{p}+{after}+64], xmm4", "movdqu [{p}+{after}+80], xmm5",
+                    "movdqu [{p}+{after}+96], xmm6", "movdqu [{p}+{after}+112], xmm7",
+                    "ldmxcsr [{p}+{caller}]",
+                    p=in(reg) frame as *mut VectorFrame,
+                    input=const std::mem::offset_of!(VectorFrame,input),
+                    before=const std::mem::offset_of!(VectorFrame,before),
+                    after=const std::mem::offset_of!(VectorFrame,after),
+                    req=const std::mem::offset_of!(VectorFrame,requested),
+                    pre=const std::mem::offset_of!(VectorFrame,pre_mxcsr),
+                    post=const std::mem::offset_of!(VectorFrame,post_mxcsr),
+                    caller=const std::mem::offset_of!(VectorFrame,caller),
                     inout("eax") a, inout("ecx") c, in("edx") d, inout("edi") f,
+                    out("xmm0") _,out("xmm1") _,out("xmm2") _,out("xmm3") _,
+                    out("xmm4") _,out("xmm5") _,out("xmm6") _,out("xmm7") _,
                     options(preserves_flags));
             }
             (a,c,f)
@@ -79,8 +117,10 @@ struct Arithmetic {
 impl Op {
     // The only native interface: an enumerated register operation and data.
     // Other GPRs and memory are not advertised as hardware observations.
-    fn observe(self, gpr: &[u32; 8], flags: u32) -> Arithmetic {
-        type Fixed = fn(u32, u32, u32, u32) -> (u32, u32, u32);
+    fn observe(self, gpr: &[u32; 8], flags: u32, frame: &mut VectorFrame) -> Arithmetic {
+        // Only ordinary rounding and sticky bits may vary; every exception stays masked.
+        assert_eq!(frame.requested & !0x603f, state::MXCSR_DEFAULT);
+        type Fixed = fn(u32, u32, u32, u32, &mut VectorFrame) -> (u32, u32, u32);
         let run: Fixed = match self {
             Self::Andn => fixed!("andn eax, eax, ecx"),
             Self::Bextr => fixed!("bextr eax, eax, ecx"),
@@ -97,7 +137,8 @@ impl Op {
             Self::Shrx => fixed!("shrx eax, eax, ecx"),
         };
         let dual = self == Self::Mulx;
-        let (result, other, flags) = run(gpr[0], gpr[if dual { 6 } else { 1 }], gpr[2], flags);
+        let (result, other, flags) =
+            run(gpr[0], gpr[if dual { 6 } else { 1 }], gpr[2], flags, frame);
         Arithmetic {
             ebx: result,
             ecx: dual.then_some(other),
@@ -215,6 +256,35 @@ fn missing_feature_is_not_comparison_evidence() {
 }
 
 #[test]
+fn fixed_vector_witness_restores_caller_mxcsr() {
+    if !(std::is_x86_feature_detected!("sse2") && std::is_x86_feature_detected!("bmi1")) {
+        return;
+    }
+    fn caller_mxcsr() -> u32 {
+        let mut mx = 0u32;
+        // SAFETY: SSE2 was checked. This instruction only writes a local word.
+        unsafe {
+            core::arch::asm!("stmxcsr [{}]",in(reg) &mut mx,options(nostack,preserves_flags));
+        }
+        mx
+    }
+    let caller = caller_mxcsr();
+    // Different rounding setting and a sticky flag; keep every exception masked.
+    let requested = state::MXCSR_DEFAULT | ((caller ^ 0x6000) & 0x6000) | 0x20;
+    let mut frame = VectorFrame {
+        requested,
+        input: std::array::from_fn(|i| 1u128 << (16 * i + 3)),
+        ..Default::default()
+    };
+    Op::Blsi.observe(&[0x41; 8], 0x202, &mut frame);
+    let restored = caller_mxcsr();
+    assert_eq!((frame.pre_mxcsr, frame.post_mxcsr), (requested, requested));
+    assert_eq!((frame.caller, restored), (caller, caller));
+    assert_eq!(frame.before, frame.input);
+    assert_eq!(frame.after, frame.input);
+}
+
+#[test]
 fn register_forms_match_win32_silicon() {
     let emit_rows = std::env::var_os("REMU64_PRINT_BMI32_ROWS").is_some();
     let present = [
@@ -223,6 +293,13 @@ fn register_forms_match_win32_silicon() {
     ];
     let required = ["REMU64_REQUIRE_BMI1", "REMU64_REQUIRE_BMI2"]
         .map(|k| std::env::var(k).as_deref() == Ok("1"));
+    if !std::is_x86_feature_detected!("sse2") {
+        assert!(
+            !emit_rows && !required.contains(&true),
+            "native XMM witness requires SSE2"
+        );
+        return;
+    }
     match capability(present, required, emit_rows) {
         Err(name) => panic!("required fixed hardware comparison cannot run without {name}"),
         Ok(false) => {
@@ -243,7 +320,7 @@ fn register_forms_match_win32_silicon() {
             draws, DRAWS,
             "capture schema 1 requires the full 320-draw roster"
         );
-        println!("BMI32META 1 {seed:016x} {draws}");
+        println!("BMI32META 2 {seed:016x} {draws}");
     }
     let mut checked = 0;
     for (id, form) in forms().into_iter().enumerate() {
@@ -274,7 +351,23 @@ fn register_forms_match_win32_silicon() {
             e.memory.write(PAGE + 0x400, &scratch).unwrap();
             e.reg_write(Register::RFLAGS, st.rflags);
             e.cpu.mxcsr = st.mxcsr;
-            let native = form.op.observe(&expected, st.rflags as u32);
+            let mut vectors = VectorFrame {
+                input: st.xmm[..8].try_into().unwrap(),
+                requested: st.mxcsr,
+                ..Default::default()
+            };
+            let native = form.op.observe(&expected, st.rflags as u32, &mut vectors);
+            assert_eq!(
+                vectors.before, vectors.input,
+                "{} draw {draw}: native XMM setup",
+                form.name
+            );
+            assert_eq!(
+                vectors.pre_mxcsr, st.mxcsr,
+                "{} draw {draw}: native MXCSR setup",
+                form.name
+            );
+            let mut guest_xmm = [0u128; 8];
             expected[3] = native.ebx;
             if let Some(other) = native.ecx {
                 expected[1] = other;
@@ -295,9 +388,14 @@ fn register_forms_match_win32_silicon() {
                     form.name,
                     GPR_REGS[i]
                 );
+                guest_xmm[i] = e.xmm_read(XMM_REGS[i]);
                 assert_eq!(
-                    e.xmm_read(XMM_REGS[i]),
-                    st.xmm[i],
+                    vectors.before[i], vectors.after[i],
+                    "{} draw {draw}: native XMM{i}",
+                    form.name
+                );
+                assert_eq!(
+                    guest_xmm[i], vectors.after[i],
                     "{} draw {draw}: XMM{i}",
                     form.name
                 );
@@ -329,7 +427,16 @@ fn register_forms_match_win32_silicon() {
                 "{} draw {draw}: DF",
                 form.name
             );
-            assert_eq!(e.cpu.mxcsr, st.mxcsr, "{} draw {draw}: MXCSR", form.name);
+            assert_eq!(
+                vectors.post_mxcsr, vectors.pre_mxcsr,
+                "{} draw {draw}: native MXCSR",
+                form.name
+            );
+            assert_eq!(
+                e.cpu.mxcsr, vectors.post_mxcsr,
+                "{} draw {draw}: MXCSR",
+                form.name
+            );
             e.memory.read(PAGE + 0x400, &mut after).unwrap();
             assert!(
                 scratch == after,
@@ -337,6 +444,21 @@ fn register_forms_match_win32_silicon() {
                 form.name
             );
             if emit_rows {
+                // Encode both XMM comparisons losslessly as XOR deltas.
+                print!(
+                    "BMI32V {id} {draw} {:x} {:x} {:x}",
+                    vectors.pre_mxcsr, vectors.post_mxcsr, e.cpu.mxcsr
+                );
+                for v in vectors.before {
+                    print!(" {v:032x}");
+                }
+                for (a, b) in vectors.before.iter().zip(vectors.after) {
+                    print!(" {:x}", a ^ b);
+                }
+                for (a, b) in vectors.after.iter().zip(guest_xmm) {
+                    print!(" {:x}", a ^ b);
+                }
+                println!();
                 print!("BMI32 {id} {draw}");
                 for &v in &st.gpr[..8] {
                     print!(" {:08x}", v as u32);

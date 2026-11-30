@@ -1634,10 +1634,17 @@ fn fixed_win32_capture_inputs_match_the_original_bmi_roster() {
         (12345, 0x79b41c869a2149bbu64),
     ] {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut vector_hash = 0xcbf2_9ce4_8422_2325u64;
         let forms = mode32_roster();
         assert_eq!(forms.cases.len(), 13);
         let mut selecting = 0;
         for (id, case) in forms.cases.into_iter().enumerate() {
+            assert_eq!(case.mxcsr, crate::state::MXCSR_DEFAULT);
+            assert!(
+                crate::mxcsr_sticky::compares(&case),
+                "{} must compare MXCSR sticky bits",
+                case.name
+            );
             let mut rng = Rng::new(seed_for(seed, &case.name));
             let mut tally = case.selector.map(|reach| SelectorTally {
                 name: case.name.clone(),
@@ -1652,6 +1659,16 @@ fn fixed_win32_capture_inputs_match_the_original_bmi_roster() {
                 apply_pins(&case, &mut state);
                 if let Some(t) = &mut tally {
                     t.observe(&state);
+                }
+                for byte in (id as u32)
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain((draw as u32).to_le_bytes())
+                    .chain(state.xmm[..8].iter().flat_map(|v| v.to_le_bytes()))
+                    .chain(state.mxcsr.to_le_bytes())
+                {
+                    vector_hash =
+                        (vector_hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
                 }
                 let words = [id as u32, draw as u32]
                     .into_iter()
@@ -1669,6 +1686,15 @@ fn fixed_win32_capture_inputs_match_the_original_bmi_roster() {
                 assert!(t.unmet().is_empty(), "{}: {:?}", case.name, t.unmet());
             }
         }
+        assert_eq!(
+            vector_hash,
+            if seed == DEFAULT_SEED {
+                0x73e0d76566071abb
+            } else {
+                0x5133cb5d64a0d6cf
+            },
+            "XMM/MXCSR input drift"
+        );
         assert_eq!(selecting, 5);
         // Non-cryptographic drift check, not authentication. Both constants
         // come from reading the independent client input tuples in LE order.

@@ -102,3 +102,38 @@ python -B "$e/compare.py" "$e/seed-12345.rows.gz" contract.json --seed 12345 --c
 python -B "$e/test_contract.py" -v
 cargo +stable test --frozen -p remu64 --test differential -- --exact bmi_forms::fixed_win32_capture_inputs_match_the_original_bmi_roster
 ```
+
+## Native XMM and MXCSR observations (schema 2)
+
+The fixed PE32 instruction now runs between two physical snapshots of XMM0–7
+and MXCSR. The frame belongs to the test; guest addresses are not installed in
+the hardware process. The test reads back its actual XMM inputs, compares the
+CPU result to Remu, and restores the caller's flags and MXCSR within the same
+assembly block. A separate non-default rounding/sticky case checks restoration.
+All 13 original BMI roster entries require the mode check (mask `0xe040`) and
+sticky check (`0x3f`); the data-only roster test calls the original sticky
+predicate. This hardware fixture checks the full seeded word (`0x1f80` for
+the differential draws), not just those masks.
+
+Both original workloads passed: **8,320/8,320** native/Remu vector and MXCSR
+comparisons. Under the pinned Unicorn Haswell profile there were **no vector
+or MXCSR differences** on either seed. That is a tie on these fields, not
+a speed result. Integer/flag totals remain 3,777/4,160 and 3,768/4,160 matches.
+[Default-seed results](vectors-default-peer.json) · [Seed 12345 results](vectors-second-peer.json).
+
+In each `BMI32V` record the first three words after form/draw are pre-native,
+post-native and guest MXCSR. The next eight values are native pre-XMMs, then
+eight pre/post XOR deltas and eight post/guest XOR deltas. All 16 deltas must
+be zero; dropping a lane or substituting the wrong seeded vectors is rejected.
+Schema 0/1 captures retain their old scope. The comparator still refuses any
+claim that it physically observed all guest GPRs or scratch, and no archive is
+a full strict-gate verdict.
+
+```powershell
+$e = 'docs/evidence/unicorn-2.1.4-win64/mode32-bmi'
+python -B "$e/compare.py" "$e/vectors-12345.rows.gz" vectors.json --seed 12345 --require-native "8 XMMs" --require-native MXCSR
+```
+
+Expected exit: **1**, for the separately reported scalar differences. Comparing
+vectors alone would miss those. To validate only the capture contract without
+starting Unicorn, add `--contract-only` (expected exit **0**).

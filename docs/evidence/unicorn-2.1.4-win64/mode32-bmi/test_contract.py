@@ -70,6 +70,31 @@ class Contract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 qualify(self.put(bad),12345)
 
+    def test_vector_capture_is_seeded_and_complete(self):
+        source=HERE/"vectors-12345.rows.gz"
+        _,contract=qualify(source,12345,["8 XMMs","MXCSR","DF"])
+        self.assertFalse(contract["full_strict_evidence"])
+        with self.assertRaisesRegex(ValueError,"scratch"):
+            qualify(source,12345,["scratch"])
+        for old,seed in [(OLD,DEFAULT_SEED),(NEW,12345)]:
+            with self.assertRaisesRegex(ValueError,"no native observation"):
+                qualify(old,seed,["8 XMMs","MXCSR"])
+        lines=input_lines(source)
+        idx=next(i for i,l in enumerate(lines) if l.startswith("BMI32V 0 0 "))
+        with self.assertRaisesRegex(ValueError,"missing vector draw"):
+            qualify(self.put(lines[:idx]+lines[idx+1:]),12345)
+        with self.assertRaisesRegex(ValueError,"duplicate"):
+            qualify(self.put(lines+[lines[idx]]),12345)
+        for field,reason in [(4,"MXCSR mismatch"),(6,"independent draw schedule"),
+                             (14,"native XMM0"),(29,"guest XMM7")]:
+            with self.subTest(field=field):
+                bad=lines.copy()
+                words=bad[idx].split()
+                words[field]=f"{int(words[field],16)^1:x}"
+                bad[idx]=" ".join(words)
+                with self.assertRaisesRegex(ValueError,reason):
+                    qualify(self.put(bad),12345)
+
     def test_output_mutation_is_not_hidden_by_an_input_hash(self):
         lines=input_lines(NEW)
         i=next(i for i,s in enumerate(lines) if s.startswith("BMI32 0 0 "))

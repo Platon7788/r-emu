@@ -29,8 +29,8 @@ N = 320
 def input_lines(path):
     # Both the opt-in Cargo log and the committed compressed rows fit comfortably.
     with (gzip.open if path.suffix == ".gz" else open)(path, "rb") as stream:
-        data = stream.read(1024*1024 + 1)
-    if len(data) > 1024*1024:
+        data = stream.read(3*1024*1024 + 1)
+    if len(data) > 3*1024*1024:
         raise ValueError("capture exceeds the fixed corpus limit")
     return data.decode("utf-8-sig").splitlines()
 
@@ -43,6 +43,56 @@ INPUTS = {
     12345: "b70d332e90f168767c6ca4df6215faf54f8766067307dfb587556663c2cfb078",
 }
 FROZEN_V0 = "da961b1b1358faa7fdddaffd10c6a6285a32ce8c100ce0fe4134de63e23fe680"
+
+
+VECTOR_INPUTS = {
+    DEFAULT_SEED: "054abd4cdfcaea5a22c84217008ad1c2f85954608b3d2d7b21b38a0b4e50d56e",
+    12345: "28cc5aa2d9e2604c64c187b8d76fcebcd3b28aed76495437d8ce17baab9fca1f",
+}
+
+
+def vector_receipt(lines, keys, seed, schema):
+    # A zero XOR delta per lane is a lossless before/after equality, unlike a
+    # checksum of the register bank where two changed lanes could cancel out.
+    vectors = {}
+    measured = {}
+    for line in lines:
+        if not line.startswith("BMI32V "):
+            continue
+        parts = line.split()
+        if schema != 2 or len(parts) != 30:
+            raise ValueError("unexpected or incomplete native vector record")
+        key = int(parts[1]), int(parts[2])
+        if key in vectors or key not in keys:
+            raise ValueError(f"duplicate or out-of-range vector draw {key}")
+        before, after, guest = [int(x,16) for x in parts[3:6]]
+        if before != 0x1f80 or after != before or guest != after:
+            raise ValueError(f"native/guest MXCSR mismatch at {key}")
+        xmm = tuple(int(x,16) for x in parts[6:14])
+        if any(not 0 <= n < 1 << 128 for n in xmm):
+            raise ValueError("invalid XMM input")
+        for stage, values in (("native",parts[14:22]),("guest",parts[22:30])):
+            for lane,v in enumerate(values):
+                if int(v,16):
+                    raise ValueError(f"{stage} XMM{lane} mismatch at {key}")
+        vectors[key] = xmm, before
+        measured[key] = line
+    if schema != 2:
+        return {}, {}
+    if vectors.keys() != keys:
+        raise ValueError("missing vector draw")
+    witness = hashlib.sha256()
+    record = hashlib.sha256()
+    for key in sorted(vectors):
+        xmm, mxcsr = vectors[key]
+        witness.update(struct.pack("<II",*key))
+        for lane in xmm:
+            witness.update(lane.to_bytes(16,"little"))
+        witness.update(struct.pack("<I",mxcsr))
+        record.update((measured[key]+"\n").encode("ascii"))
+    if witness.hexdigest() != VECTOR_INPUTS[seed]:
+        raise ValueError("XMM/MXCSR inputs disagree with independent draw schedule")
+    return vectors, dict(vector_inputs_sha256=witness.hexdigest(),vector_rows_sha256=record.hexdigest())
 
 
 def selector_coverage(rows):
@@ -72,13 +122,18 @@ def selector_coverage(rows):
     return observed
 
 
-def qualify(path, expected_seed=DEFAULT_SEED, required_native=()):
+def _validated(path, expected_seed, required_native):
     if expected_seed not in INPUTS:
         raise ValueError("no independent input witness for this seed")
     lines = input_lines(path)
     metadata = [line.split() for line in lines if line.startswith("BMI32META")]
-    if metadata and metadata != [["BMI32META","1",f"{expected_seed:016x}",str(N)]]:
-        raise ValueError("wrong seed, count or version in capture metadata")
+    schema = 0
+    if metadata:
+        if len(metadata) != 1 or len(metadata[0]) != 4 or metadata[0][1] not in ("1","2"):
+            raise ValueError("wrong capture schema or duplicate metadata")
+        schema = int(metadata[0][1])
+        if metadata[0] != ["BMI32META",str(schema),f"{expected_seed:016x}",str(N)]:
+            raise ValueError("wrong seed, count or version in capture metadata")
     headers, rows = {}, {}
     for line in lines:
         if not line.startswith(("BMI32 ", "BMI32FORM ")):
@@ -118,13 +173,22 @@ def qualify(path, expected_seed=DEFAULT_SEED, required_native=()):
     fields = ["arithmetic destinations","defined arithmetic flags"]
     if metadata:
         fields.append("DF")
+    vectors, extra = vector_receipt(lines,rows.keys(),expected_seed,schema)
+    guest_only = ["other GPRs","8 XMMs","MXCSR","scratch","EIP"]
+    if schema == 2:
+        fields.extend(["8 XMMs","MXCSR"])
+        guest_only = ["other GPRs","scratch","EIP"]
     missing = set(required_native).difference(fields)
     if missing:
         raise ValueError(f"no native observation of {sorted(missing)}")
     return rows, dict(seed=f"{expected_seed:016x}",draws_per_form=N,input_sha256=digest,
                       rows_sha256=row_hash,selector_counts=coverage,native_fields=fields,
-                      guest_contract_fields=["other GPRs","8 XMMs","MXCSR","scratch","EIP"],
-                      full_strict_evidence=False)
+                      guest_contract_fields=guest_only, full_strict_evidence=False, **extra), vectors
+
+
+def qualify(path, expected_seed=DEFAULT_SEED, required_native=()):
+    rows, contract, _ = _validated(path,expected_seed,required_native)
+    return rows, contract
 
 
 def capture(path, expected_seed=DEFAULT_SEED):
@@ -132,7 +196,7 @@ def capture(path, expected_seed=DEFAULT_SEED):
 
 
 def compare(path, expected_seed=DEFAULT_SEED, required_native=()):
-    rows, contract = qualify(path, expected_seed, required_native)
+    rows, contract, vectors = _validated(path,expected_seed,required_native)
     sys.path.insert(0, str(Path("remu64/tests/peer_receipt").resolve(strict=True)))
     from collect_unicorn_shapes import approved_backend
     approved_backend(PIN)
@@ -143,6 +207,10 @@ def compare(path, expected_seed=DEFAULT_SEED, required_native=()):
     result = dict(core_sha256=PIN,version=uc.__version__,mode="x86-32",cpu="Haswell",
                   rows_sha256=contract["rows_sha256"], contract=contract,
                   compared="8 GPRs, EIP, defined arithmetic flags and DF", forms={})
+    if vectors:
+        result["compared"] += ", 8 XMMs and MXCSR"
+        result["vector_mismatches"] = 0
+        xmm_regs = [getattr(x,f"UC_X86_REG_XMM{i}") for i in range(8)]
     for i, (name, mask, hexcode) in enumerate(FORMS):
         code = bytes.fromhex(hexcode)
         engine = uc.Uc(uc.UC_ARCH_X86, uc.UC_MODE_32)
@@ -161,6 +229,11 @@ def compare(path, expected_seed=DEFAULT_SEED, required_native=()):
             for reg, v in zip(regs, initial):
                 engine.reg_write(reg, v)
             engine.reg_write(x.UC_X86_REG_EFLAGS, flags)
+            if vectors:
+                xmm, mxcsr = vectors[i,draw]
+                for reg,v in zip(xmm_regs,xmm):
+                    engine.reg_write(reg,v)
+                engine.reg_write(x.UC_X86_REG_MXCSR,mxcsr)
             try:
                 engine.emu_start(0x1000,end,count=1)
             except uc.UcError as err:
@@ -169,6 +242,11 @@ def compare(path, expected_seed=DEFAULT_SEED, required_native=()):
                 continue
             actual = [engine.reg_read(reg) for reg in regs] + [
                 engine.reg_read(x.UC_X86_REG_EIP), engine.reg_read(x.UC_X86_REG_EFLAGS) & (mask|0x400)]
+            if vectors:
+                expected.extend([*xmm,mxcsr])
+                observed = [engine.reg_read(reg) for reg in xmm_regs]+[engine.reg_read(x.UC_X86_REG_MXCSR)]
+                result["vector_mismatches"] += int(observed != [*xmm,mxcsr])
+                actual.extend(observed)
             if actual == expected:
                 report["matched"] += 1
             else:
