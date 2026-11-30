@@ -155,30 +155,28 @@ struct Ratio {
 const BENCH_RATIOS: &[Ratio] = &[
     Ratio {
         name: "decode_share",
-        means: "the fraction of an instruction that is decode — the ceiling on \
-                what a decode cache can return from the decoder itself",
+        means: "standalone decode cost divided by hot-loop cost, not the \
+                fraction of hot-loop time spent decoding",
         terms: &[("decode", 1.0)],
         over: "hot_loop",
     },
     Ratio {
         name: "straight_vs_hot",
-        means: "a 1025-address loop against a 3-address loop. At 0.99 the cost \
-                of an instruction does not depend on whether its address \
-                repeats, which is the fact a decode cache exists to change",
+        means: "1024 INCs and one jump versus two INCs and one jump. This compares \
+                loop costs; address footprint and instruction mix both differ",
         terms: &[("straight_line", 1.0)],
         over: "hot_loop",
     },
     Ratio {
         name: "cold_vs_hot",
-        means: "the same claim against a workload with no address reuse at all",
+        means: "a non-repeating line of INCs versus the three-instruction hot loop",
         terms: &[("cold_line", 1.0)],
         over: "hot_loop",
     },
     Ratio {
         name: "modelled_share",
         means: "decode + fetch + the instruction-byte buffer + two permission \
-                checks, over the whole instruction: how much of an interpreted \
-                instruction the decode path accounts for",
+                checks, divided by hot-loop cost: a component model, not a time profile",
         terms: &[
             ("decode", 1.0),
             ("fetch", 1.0),
@@ -547,8 +545,9 @@ fn confirmation_report(
             "opposite directions"
         };
         details.push(format!(
-            "{}: first {:.4} ({:+.1}%), confirmation {:.4} ({:+.1}%); recorded {:.4} +/- {:.0}% ({direction})",
-            a.ratio.name, a.value, a.drift(), b.value, b.drift(), a.was, a.tolerance
+            "{}: first {:.4} ({:+.1}%), confirmation {:.4} ({:+.1}%); recorded {:.4} +/- {:.0}%; costs in ns/insn: first {:.2}/{:.2}, confirmation {:.2}/{:.2} ({direction})",
+            a.ratio.name, a.costs.quotient(), a.drift(), b.costs.quotient(), b.drift(), a.was, a.tolerance,
+            a.costs.numerator, a.costs.denominator, b.costs.numerator, b.costs.denominator
         ));
     }
     if details.is_empty() {
@@ -589,7 +588,7 @@ fn runs_taken_on_a_busy_machine(measured: &[Measured]) -> Vec<(String, usize, us
 
 /// Compute one ratio from a run, or say which workload it needed and did not
 /// get.
-fn compute_ratio(ratio: &Ratio, measured: &[Measured]) -> Result<f64, String> {
+fn ratio_costs(ratio: &Ratio, measured: &[Measured]) -> Result<RatioCosts, String> {
     let best = |name: &str| {
         measured
             .iter()
@@ -606,19 +605,34 @@ fn compute_ratio(ratio: &Ratio, measured: &[Measured]) -> Result<f64, String> {
     for (name, weight) in ratio.terms {
         numerator += weight * best(name)?;
     }
-    Ok(numerator / best(ratio.over)?)
+    Ok(RatioCosts {
+        numerator,
+        denominator: best(ratio.over)?,
+    })
+}
+
+#[derive(Debug)]
+struct RatioCosts {
+    numerator: f64,
+    denominator: f64,
+}
+
+impl RatioCosts {
+    fn quotient(&self) -> f64 {
+        self.numerator / self.denominator
+    }
 }
 
 struct RatioObservation {
     ratio: &'static Ratio,
-    value: f64,
+    costs: RatioCosts,
     was: f64,
     tolerance: f64,
 }
 
 impl RatioObservation {
     fn drift(&self) -> f64 {
-        (self.value - self.was) / self.was * 100.0
+        (self.costs.quotient() - self.was) / self.was * 100.0
     }
 
     fn moved(&self) -> bool {
@@ -629,7 +643,7 @@ impl RatioObservation {
         eprintln!(
             "  {:<17} {:>9.4} {:>9.4} {:>8.0}% {:>7}",
             self.ratio.name,
-            self.value,
+            self.costs.quotient(),
             self.was,
             self.tolerance,
             if self.moved() { "MOVED" } else { "ok" }
@@ -658,12 +672,13 @@ fn assess_run(record: &PerfRecord, measured: &[Measured]) -> Result<Vec<RatioObs
     BENCH_RATIOS.iter().map(|ratio| {
         let (was, tolerance) = record.ratio(ratio.name)
             .ok_or_else(|| format!("no recorded expectation for ratio `{}`", ratio.name))?;
-        let value = compute_ratio(ratio, measured)?;
+        let costs = ratio_costs(ratio, measured)?;
+        let value = costs.quotient();
         if !value.is_finite() || value <= 0.0 || !was.is_finite() || was <= 0.0
             || !tolerance.is_finite() || tolerance < 0.0 {
             return Err(format!("invalid comparison for ratio `{}`: measured {value}, recorded {was}, tolerance {tolerance}%", ratio.name));
         }
-        Ok(RatioObservation { ratio, value, was, tolerance })
+        Ok(RatioObservation { ratio, costs, was, tolerance })
     }).collect()
 }
 
@@ -932,7 +947,7 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
                  with the run that made it — nine runs, idle machine — rather than widening \
                  the band.",
                 row.ratio.name,
-                row.value,
+                row.costs.quotient(),
                 row.was,
                 row.tolerance,
                 row.drift(),
@@ -1534,7 +1549,14 @@ mod tests {
             .find(|r| r.name == "modelled_share")
             .expect("modelled_share is in the list");
         // 20 + 10 + 30 + 2*5 = 70, over 100.
-        assert!((compute_ratio(modelled, &measured).expect("computes") - 0.70).abs() < 1e-12);
+        assert!(
+            (ratio_costs(modelled, &measured)
+                .expect("computes")
+                .quotient()
+                - 0.70)
+                .abs()
+                < 1e-12
+        );
     }
 
     /// A ratio that silently evaluated to nothing because its workload
@@ -1546,14 +1568,51 @@ mod tests {
             .iter()
             .find(|r| r.name == "decode_share")
             .expect("decode_share is in the list");
-        let err = compute_ratio(decode, &measured).expect_err("must fail");
+        let err = ratio_costs(decode, &measured).expect_err("must fail");
         assert!(err.contains("decode"), "{err}");
+    }
+
+    #[test]
+    fn confirmation_shows_the_actual_costs_behind_a_repeated_ratio() {
+        let record = perf();
+        let sample = |straight, hot| {
+            let mut measurements: Vec<_> = record
+                .absolutes
+                .iter()
+                .map(|(name, v)| one(name, *v))
+                .collect();
+            for m in &mut measurements {
+                let fastest = match m.name.as_str() {
+                    "straight_line" => straight,
+                    "hot_loop" => hot,
+                    _ => continue,
+                };
+                // The displayed costs must be the minima used by the gate, not the medians.
+                m.samples = vec![fastest * 2.0, fastest, fastest * 3.0];
+            }
+            assess_run(&record, &measurements).unwrap()
+        };
+        let (headline, text) =
+            confirmation_report(&sample(36.0, 30.0), &sample(48.0, 40.0)).unwrap();
+        let line = text
+            .lines()
+            .find(|s| s.starts_with("straight_vs_hot:"))
+            .unwrap();
+        println!("{line}");
+        assert!(headline.starts_with("BENCH FAILED"));
+        assert!(
+            line.contains("costs in ns/insn: first 36.00/30.00, confirmation 48.00/40.00"),
+            "{line}"
+        );
     }
 
     fn obs(ratio: &'static Ratio, value: f64) -> RatioObservation {
         RatioObservation {
             ratio,
-            value,
+            costs: RatioCosts {
+                numerator: value,
+                denominator: 1.0,
+            },
             was: 1.0,
             tolerance: 10.0,
         }
