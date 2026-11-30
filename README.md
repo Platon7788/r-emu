@@ -363,6 +363,18 @@ cargo xtask gate-host            # host prerequisites only; no tests, timing or 
 cargo xtask gate                 # preflight, fmt --check, clippy -D warnings, clippy-no-pdb, the suite, api
 ```
 
+A checkout with more than one private dump-record set can pin the qualified
+set for both `gate-host` and the normal pre-push gate. Put its **independently
+verified** 64-digit SHA-256 in `local-records/gate-records.sha256` (untracked).
+Hash the concatenated UTF-8 rows `relative/path<TAB>lowercase-file-sha256<LF>`,
+sorted by relative path with slash separators; the 16-digit display digest is
+not a pin. Set `RDEX_DUMP_FOLDER_RECORDS` and the matching `RDEX_SYMBOL_STORE`
+in the shell that will run Git. A mismatch fails before the gate steps; do
+not update the pin just to silence a refusal. The pin verifies records, not
+the symbol store or test results. Without a pin, the normal corpus checks and
+the end-of-run check for changed records still apply.
+
+
 **Enable the pre-push hook once per clone:**
 
 ```bash

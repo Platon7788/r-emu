@@ -28,6 +28,10 @@ impl Records {
     /// The digest of the whole directory: the SHA-256 of one line per file,
     /// `<path>\t<sha256>\n`, in path order; the first 16 hex digits.
     pub(crate) fn digest(&self) -> String {
+        self.full_digest()[..16].to_owned()
+    }
+
+    fn full_digest(&self) -> String {
         let mut text = String::new();
         for (path, sha) in &self.files {
             text.push_str(path);
@@ -35,7 +39,7 @@ impl Records {
             text.push_str(sha);
             text.push('\n');
         }
-        sha256_hex(text.as_bytes())[..16].to_string()
+        sha256_hex(text.as_bytes())
     }
 
     /// The pass line's part: `records <digest> (<n> files under <dir>,
@@ -117,29 +121,54 @@ pub(crate) fn records_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The pass line's records part, comparing the digest taken before the
-/// first step with one taken now; `Err` names what moved, or why the
-/// directory could not be digested.
-pub(crate) fn records_after_the_run(
-    before: Option<&Result<Records, String>>,
-) -> Result<String, String> {
-    match before {
-        None => Ok(format!("records not digested ({RECORDS_ENV} is not set)")),
-        Some(Err(why)) => Err(format!(
-            "the records under {RECORDS_ENV} could not be digested before the first step: {why}"
-        )),
-        Some(Ok(was)) => match records_digest(&was.dir) {
-            Err(why) => Err(format!(
-                "the records under {RECORDS_ENV} could not be digested after the last step: {why}"
-            )),
-            Ok(now) if now == *was => Ok(was.brief()),
-            Ok(now) => Err(format!(
-                "the records under {RECORDS_ENV} changed while the gate ran: {} before the first step, {} after the last. What moved: {}. The parity and corpus tests were held to records that moved under them, so this result is about no records in particular; re-run the gate.",
-                was.digest(),
-                now.digest(),
-                was.what_moved(&now)
-            )),
-        },
+/// Optional per-checkout pin. Do not use the short display digest as a pin,
+/// discover the expected value from the current inputs, or execute local config.
+fn check_pin(pin: &Path, records: &Records) -> Result<(), String> {
+    match std::fs::symlink_metadata(pin) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(format!("{} must be a regular file", pin.display())),
+        Err(e) => return Err(format!("{}: {e}", pin.display())),
+    }
+    let text = std::fs::read_to_string(pin).map_err(|e| format!("{}: {e}", pin.display()))?;
+    let expected = text.trim_end_matches(['\r', '\n']);
+    if expected.len() != 64 || !expected.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{}: expected a 64-digit SHA-256", pin.display()));
+    }
+    let actual = records.full_digest();
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "{RECORDS_ENV} content mismatch: expected {expected}, got {actual}. Select the qualified records before running the gate; do not regenerate the pin from these files."
+        ));
+    }
+    Ok(())
+}
+
+/// Return the exact preflight snapshot that the end-of-run check must reuse.
+pub(crate) fn qualified_records(workspace: &Path) -> Result<Records, String> {
+    let dir = records_dir().ok_or_else(|| format!("{RECORDS_ENV} is not set"))?;
+    let records = records_digest(&dir)?;
+    check_pin(
+        &workspace.join("local-records/gate-records.sha256"),
+        &records,
+    )?;
+    Ok(records)
+}
+
+/// Verify the same records still exist after the last step.
+pub(crate) fn records_after_the_run(was: &Records) -> Result<String, String> {
+    let now = records_digest(&was.dir).map_err(|why| {
+        format!("the records under {RECORDS_ENV} could not be digested after the last step: {why}")
+    })?;
+    if now == *was {
+        Ok(was.brief())
+    } else {
+        Err(format!(
+            "the records under {RECORDS_ENV} changed while the gate ran: {} before the first step, {} after the last. What moved: {}. The parity and corpus tests were held to records that moved under them, so this result is about no records in particular; re-run the gate.",
+            was.digest(),
+            now.digest(),
+            was.what_moved(&now)
+        ))
     }
 }
 
@@ -154,6 +183,38 @@ mod tests {
         std::fs::write(dir.join("taxonomy.tsv"), b"opens\ta\n").unwrap();
         std::fs::write(dir.join("sub").join("x.recorded"), b"one").unwrap();
         dir
+    }
+
+    #[test]
+    fn checkout_pin_checks_contents_not_just_file_names() {
+        let dir = scratch("pin");
+        let pin = dir.with_extension("sha256");
+        let _ = std::fs::remove_file(&pin);
+        let good = records_digest(&dir).unwrap();
+        check_pin(&pin, &good).unwrap();
+        std::fs::write(
+            &pin,
+            "85431007d24d83e7640637570fc03d93e83b47a53ce47f2abe9d8ceead5c1ea1\r\n",
+        )
+        .unwrap();
+        check_pin(&pin, &good).unwrap();
+        std::fs::write(dir.join("sub/x.recorded"), b"two").unwrap();
+        let stale = records_digest(&dir).unwrap();
+        assert_eq!(good.files.len(), stale.files.len());
+        assert!(check_pin(&pin, &stale).unwrap_err().contains("mismatch"));
+        for malformed in [
+            "",
+            "85431007d24d83e7",
+            "85431007d24d83e7640637570fc03d93e83b47a53ce47f2abe9d8ceead5c1ea1 junk",
+        ] {
+            std::fs::write(&pin, malformed).unwrap();
+            assert!(check_pin(&pin, &good).unwrap_err().contains("64"));
+        }
+        std::fs::remove_file(&pin).unwrap();
+        std::fs::create_dir(&pin).unwrap();
+        assert!(check_pin(&pin, &good).is_err());
+        std::fs::remove_dir(&pin).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Review N5: one byte of one record, a record added and a record
@@ -171,7 +232,7 @@ mod tests {
             ["sub/x.recorded", "taxonomy.tsv"]
         );
         assert_eq!(records_digest(&dir).unwrap().digest(), was.digest());
-        let passed = records_after_the_run(Some(&Ok(was.clone()))).unwrap();
+        let passed = records_after_the_run(&was).unwrap();
         assert!(
             passed.starts_with(&format!(
                 "records {} (2 files under {RECORDS_ENV} ",
@@ -184,7 +245,7 @@ mod tests {
         std::fs::write(dir.join("sub").join("x.recorded"), b"onf").unwrap();
         let changed = records_digest(&dir).unwrap();
         assert_ne!(changed.digest(), was.digest());
-        let refused = records_after_the_run(Some(&Ok(was.clone()))).unwrap_err();
+        let refused = records_after_the_run(&was).unwrap_err();
         assert!(refused.contains("sub/x.recorded (changed)"), "{refused}");
 
         std::fs::write(dir.join("new.tsv"), b"").unwrap();
@@ -193,12 +254,7 @@ mod tests {
         assert!(moved.contains("taxonomy.tsv (removed)"), "{moved}");
         assert!(moved.contains("new.tsv (added)"), "{moved}");
 
-        assert!(
-            records_after_the_run(None)
-                .unwrap()
-                .contains("not digested")
-        );
-        assert!(records_after_the_run(Some(&Err("no".into()))).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(records_after_the_run(&was).is_err());
     }
 }

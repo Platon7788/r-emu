@@ -24,3 +24,6 @@ StringEncryptionFun_x64.dmp
 
 # SDD workspace for in-repo plan execution (scratch, not part of the project)
 /.superpowers/
+
+# Optional checkout-local identity of the qualified dump records
+/local-records/gate-records.sha256

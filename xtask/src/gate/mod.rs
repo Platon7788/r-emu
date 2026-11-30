@@ -197,13 +197,19 @@ fn fail(step: &str, detail: &str, code: u8) -> ExitCode {
 }
 
 /// Check the same host prerequisites used by the gate, without running its steps.
-fn check_gate_host() -> Result<(), String> {
+fn check_gate_host() -> Result<records::Records, String> {
     let facts = HostFacts::detect();
     let store_line = symbol_store_pass_line(&facts);
     let metadata_line = metadata_store_pass_line(&facts);
     let room_line = room_pass_line(&facts);
     let optout_line = x86_optout_host_pass_line(&facts);
     preflight(facts)?;
+    let records = records::qualified_records(&workspace_root())?;
+    eprintln!(
+        "dump-folder records: {} ({} files)",
+        records.digest(),
+        records.files.len()
+    );
     eprintln!("{store_line}");
     eprintln!("{metadata_line}");
     eprintln!("{room_line}");
@@ -213,12 +219,12 @@ fn check_gate_host() -> Result<(), String> {
         semver_checks_version().unwrap_or_else(|| "cargo-semver-checks (version unknown)".into()),
         pefile_version().unwrap_or_else(|| "(version unknown)".into())
     );
-    Ok(())
+    Ok(records)
 }
 
 pub(crate) fn run_gate_host() -> ExitCode {
     match check_gate_host() {
-        Ok(()) => {
+        Ok(_) => {
             eprintln!("Host preflight passed; gate and benchmarks were not run.");
             ExitCode::SUCCESS
         }
@@ -236,9 +242,10 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     let total = GATE.len() + 1;
 
     eprintln!("== [1/{total}] preflight ==");
-    if let Err(why) = check_gate_host() {
-        return fail("preflight", &why, 1);
-    }
+    let before_records = match check_gate_host() {
+        Ok(snapshot) => snapshot,
+        Err(why) => return fail("preflight", &why, 1),
+    };
 
     // Which tree was this result about? Measured before the first step and again
     // after the last, because a gate is routinely run beside worktrees that
@@ -265,10 +272,6 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     // is spelled identically — `every_step_failure_names_the_tree_it_was_about`
     // counts those call sites in the source.
     let before = before_tree.as_ref();
-    // The local records the dump-folder tests are held to, outside git, so
-    // outside the tree digest (task ARCH-AUDIT-2a2 fix round 2, review N5):
-    // digested now and after the last step, and named in the pass line.
-    let before_records = records::records_dir().map(|dir| records::records_digest(&dir));
     // The commit a green run on main publishes (`advance_facts_marker`),
     // read before the first step so a HEAD that moved mid-run is not it.
     let head_at_start = crate::util::git_in(&workspace)
@@ -461,7 +464,7 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     let elapsed = started.elapsed().as_secs_f64();
     // Records that moved under the tests are a red gate, before any marker
     // moves (review N5).
-    let records = match records::records_after_the_run(before_records.as_ref()) {
+    let records = match records::records_after_the_run(&before_records) {
         Ok(records) => records,
         Err(why) => return fail("records", &why, 1),
     };
