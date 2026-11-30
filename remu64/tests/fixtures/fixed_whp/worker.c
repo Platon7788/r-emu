@@ -103,7 +103,8 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_CMP_STATE (FIRST_X87_CLASS + 7)
 #define FIRST_CMP_EMPTY (FIRST_CMP_STATE + 4)
 #define FIRST_FCMOV (FIRST_CMP_EMPTY + 8)
-#define FORM_COUNT (FIRST_FCMOV + 8)
+#define FIRST_X87_IO (FIRST_FCMOV + 8)
+#define FORM_COUNT (FIRST_X87_IO + 32)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -238,6 +239,68 @@ static size_t x87_numeric_image(uint8_t *dst, unsigned id) {
     return n;
 }
 
+// A closed catalogue of the original Mode32 x87 value-transfer sequences.
+// All displacements and opcodes are compile-time constants. The byte limit
+// is checked for each complete image, including the 48-byte FILD sequence.
+static size_t x87_io_image(uint8_t *dst, unsigned id) {
+#define MEM(op,modrm,slot) op,modrm,0x24,slot,0xf9,0xff,0xff
+#define LOAD_A MEM(0xdd,0x84,0x00)
+#define LOAD_BA MEM(0xdd,0x84,0x20),LOAD_A
+#define SAVE_FP(slot) MEM(0xdd,0x9c,slot)
+#define SET_CW(hi) 0x66,MEM(0xc7,0x84,0x70),0x7f,hi,MEM(0xd9,0xac,0x70)
+#define STATUS 0xdf,0xe0 /* FNSTSW AX, full word */
+#define FIX(...) { static const uint8_t bytes[] = {__VA_ARGS__}; \
+    C_ASSERT(sizeof(bytes) <= sizeof(((Reply *)0)->bytes)); \
+    memcpy(dst, bytes, sizeof(bytes)); return sizeof(bytes); }
+    switch (id - (unsigned)FIRST_X87_IO) {
+    // Constants, unary operations, split exponent.
+    case 0: FIX(0xd9,0xee,0xd9,0xe8,SAVE_FP(0x40),SAVE_FP(0x50))
+    case 1: FIX(0xd9,0xeb,SAVE_FP(0x40))
+    case 2: FIX(0xd9,0xea,SAVE_FP(0x40))
+    case 3: FIX(0xd9,0xe9,SAVE_FP(0x40))
+    case 4: FIX(0xd9,0xec,SAVE_FP(0x40))
+    case 5: FIX(0xd9,0xed,SAVE_FP(0x40))
+    case 6: FIX(SET_CW(2),LOAD_A,0xd9,0xe1,SAVE_FP(0x40))
+    case 7: FIX(SET_CW(2),LOAD_A,0xd9,0xe0,SAVE_FP(0x40))
+    case 8: FIX(SET_CW(2),LOAD_A,0xd9,0xfa,SAVE_FP(0x40))
+    case 9: FIX(SET_CW(2),LOAD_A,0xd9,0xfc,SAVE_FP(0x40))
+    case 10: FIX(LOAD_A,0xd9,0xf4,SAVE_FP(0x40),SAVE_FP(0x50))
+    // FILD, FIST, FISTP and truncating stores under RC=up.
+    case 11: FIX(MEM(0xdf,0x84,0x00),MEM(0xdb,0x9c,0x40))
+    case 12: FIX(MEM(0xdb,0x84,0x00),SAVE_FP(0x40))
+    case 13: FIX(MEM(0x8b,0x84,0x00),MEM(0x8b,0x94,0x04),
+                 0xc1,0xe2,12,0xc1,0xfa,12,MEM(0x89,0x84,0x50),MEM(0x89,0x94,0x54),
+                 MEM(0xdf,0xac,0x50),MEM(0xdf,0xbc,0x40))
+    case 14: FIX(LOAD_A,MEM(0xdf,0x94,0x40),STATUS)
+    case 15: FIX(LOAD_A,MEM(0xdb,0x94,0x40),STATUS)
+    case 16: FIX(LOAD_A,MEM(0xdf,0x9c,0x40),STATUS)
+    case 17: FIX(LOAD_BA,MEM(0xdb,0x9c,0x40),MEM(0xdb,0x9c,0x50))
+    case 18: FIX(SET_CW(0x0b),LOAD_A,MEM(0xdf,0x8c,0x40))
+    case 19: FIX(SET_CW(0x0b),LOAD_A,MEM(0xdb,0x8c,0x40))
+    case 20: FIX(SET_CW(0x0b),LOAD_A,MEM(0xdd,0x8c,0x40),STATUS)
+    // Memory widths, logical ST registers and the extended-format round trip.
+    case 21: FIX(LOAD_A,SAVE_FP(0x40))
+    case 22: FIX(MEM(0xd9,0x84,0x00),MEM(0xd9,0x9c,0x40))
+    case 23: FIX(MEM(0xd9,0x84,0x00),SAVE_FP(0x40))
+    case 24: FIX(LOAD_A,MEM(0xd9,0x9c,0x40))
+    case 25: FIX(LOAD_A,MEM(0xdd,0x94,0x40),SAVE_FP(0x50))
+    case 26: FIX(MEM(0xd9,0x84,0x00),MEM(0xd9,0x94,0x40),MEM(0xd9,0x9c,0x50))
+    case 27: FIX(LOAD_BA,0xd9,0xc1,SAVE_FP(0x40),SAVE_FP(0x50),SAVE_FP(0x60))
+    case 28: FIX(LOAD_BA,0xdd,0xd2,SAVE_FP(0x40),SAVE_FP(0x50))
+    case 29: FIX(LOAD_BA,0xdd,0xda,0xdf,0xe0,SAVE_FP(0x40))
+    case 30: FIX(LOAD_A,MEM(0xdb,0xbc,0x40),MEM(0xdb,0xac,0x40),SAVE_FP(0x50))
+    case 31: FIX(LOAD_BA,0xd9,0xc9,SAVE_FP(0x40))
+    default: require(0, "unknown x87 I/O fixture"); return 0;
+    }
+#undef FIX
+#undef STATUS
+#undef SET_CW
+#undef SAVE_FP
+#undef LOAD_BA
+#undef LOAD_A
+#undef MEM
+}
+
 // Build the complete fixed catalogue before accepting any input. The host
 // mappings have no execute permission; the mapped guest code is never writable.
 static void build_images(void) {
@@ -343,7 +406,7 @@ static void build_images(void) {
         } else if (i < FIRST_FCMOV) {
             n = x87_numeric_image(image, i);
             require(n > 0 && n <= 48, "x87 fixture too long");
-        } else {
+        } else if (i < FIRST_X87_IO) {
             // Fixed FCMOVcc followed by the same condition's Jcc marker.
             static const uint8_t cc[] = {2,3,4,5,6,7,10,11};
             unsigned k = i - (unsigned)FIRST_FCMOV;
@@ -359,6 +422,8 @@ static void build_images(void) {
             memcpy(image+n, arms, sizeof(arms));
             n += sizeof(arms);
             require(n <= 48, "FCMOV fixture too long");
+        } else {
+            n = x87_io_image(image, i);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;

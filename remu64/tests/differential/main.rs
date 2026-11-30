@@ -3801,6 +3801,9 @@ enum FixedGroup {
     X87CompareState,
     X87CompareEmpty,
     X87ConditionalMove,
+    X87Unary,
+    X87Convert,
+    X87Transfer,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3837,6 +3840,9 @@ fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
         FixedGroup::X87CompareState => 294..298,
         FixedGroup::X87CompareEmpty => 298..306,
         FixedGroup::X87ConditionalMove => 306..314,
+        FixedGroup::X87Unary => 314..325,
+        FixedGroup::X87Convert => 325..335,
+        FixedGroup::X87Transfer => 335..346,
     };
     let count = forms.len();
     #[cfg(target_env = "msvc")]

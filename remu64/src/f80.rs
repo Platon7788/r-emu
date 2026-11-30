@@ -135,6 +135,14 @@ pub enum Class {
     Unsupported,
 }
 
+/// Result of rounding an extended value into the destination integer width.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntegerRounding {
+    Exact,
+    Inexact { increased_magnitude: bool },
+    Invalid,
+}
+
 impl F80 {
     /// `+0.0`. The x87 zeroes are the one class with no integer bit set, which
     /// is why every other constant here has bit 63 of the significand on.
@@ -656,6 +664,20 @@ impl F80 {
             // units place.
             return self;
         }
+        let (magnitude, _) = Self::round_integer_magnitude(sign, exponent, significand, mode);
+        F80::from_u64_with_sign(magnitude, sign)
+    }
+
+    /// The finite nonzero input has exponent < 63, so even rounding away at
+    /// the upper edge fits u64. Use the same discarded bits for PE/C1 and
+    /// the integer itself; do not convert the rounded value back through f64.
+    fn round_integer_magnitude(
+        sign: bool,
+        exponent: i32,
+        significand: u64,
+        mode: RoundingMode,
+    ) -> (u64, IntegerRounding) {
+        debug_assert!(exponent < 63);
         // The value is `significand · 2^(exponent - 63)`, so the fractional part
         // is the low `63 - exponent` bits. Widening to u128 is what keeps the
         // shift in range for the whole denormal span.
@@ -668,9 +690,15 @@ impl F80 {
             let half = 1u128 << (shift - 1);
             (wide >> shift, low & half != 0, low & (half - 1) != 0)
         };
-        let magnitude =
-            integral + round_up(sign, round_bit, sticky, integral & 1 != 0, mode) as u128;
-        F80::from_u64_with_sign(magnitude as u64, sign)
+        let increased_magnitude = round_up(sign, round_bit, sticky, integral & 1 != 0, mode);
+        let status = if round_bit || sticky {
+            IntegerRounding::Inexact {
+                increased_magnitude,
+            }
+        } else {
+            IntegerRounding::Exact
+        };
+        (integral as u64 + u64::from(increased_magnitude), status)
     }
 
     /// Convert to a `bits`-wide signed integer under `mode`, reporting whether
@@ -681,34 +709,41 @@ impl F80 {
     /// `m16int` is both — so no inspection of the stored bits can tell them
     /// apart. Same rule, and the same reason, as `float_to_int_checked`.
     pub(crate) fn to_int_checked(self, bits: u32, mode: RoundingMode) -> (i64, bool) {
-        let indefinite = -1i64 << (bits - 1);
+        let (value, status) = self.to_int_with_status(bits, mode);
+        (value, status == IntegerRounding::Invalid)
+    }
+
+    pub(crate) fn to_int_with_status(
+        self,
+        bits: u32,
+        mode: RoundingMode,
+    ) -> (i64, IntegerRounding) {
+        let invalid = (-1i64 << (bits - 1), IntegerRounding::Invalid);
         match self.class() {
-            Class::Nan | Class::Infinity | Class::Unsupported => return (indefinite, true),
-            Class::Zero => return (0, false),
+            Class::Nan | Class::Infinity | Class::Unsupported => return invalid,
+            Class::Zero => return (0, IntegerRounding::Exact),
             Class::Normal | Class::Denormal => {}
         }
-        let rounded = self.round_to_integral(mode);
-        if rounded.is_zero() {
-            return (0, false);
-        }
-        let (sign, exponent, significand) = rounded.decompose();
-        if exponent > 63 {
-            return (indefinite, true);
-        }
-        // `significand · 2^(exponent - 63)` with `exponent <= 63` and no
-        // fraction left, so the magnitude is an exact u64.
-        let magnitude = significand >> (63 - exponent) as u32;
+        let (sign, exponent, significand) = self.decompose();
+        let (magnitude, status) = match exponent.cmp(&63) {
+            std::cmp::Ordering::Greater => return invalid,
+            std::cmp::Ordering::Equal => (significand, IntegerRounding::Exact),
+            std::cmp::Ordering::Less => {
+                Self::round_integer_magnitude(sign, exponent, significand, mode)
+            }
+        };
         let limit = 1u64 << (bits - 1);
-        if sign {
-            if magnitude > limit {
-                return (indefinite, true);
-            }
-            (magnitude.wrapping_neg() as i64, false)
+        if magnitude > limit || (!sign && magnitude == limit) {
+            invalid
         } else {
-            if magnitude >= limit {
-                return (indefinite, true);
-            }
-            (magnitude as i64, false)
+            (
+                if sign {
+                    magnitude.wrapping_neg() as i64
+                } else {
+                    magnitude as i64
+                },
+                status,
+            )
         }
     }
 

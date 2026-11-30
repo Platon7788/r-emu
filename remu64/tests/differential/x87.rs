@@ -126,15 +126,8 @@
 //!   denormal flags *are* modelled and are compared after the loads, stores and
 //!   compares, which is where they can be read cleanly. Dedicated masked-division tests
 //!   also compare ZE directly, independently of the precision bit.
-//! - **C1 after an integer store.** `FIST`/`FISTP` set C1 when the rounding went
-//!   up, and remu64 does not model it — so
-//!   `integer_stores_through_the_status_word` clears C1 and PE inside the
-//!   sequence before the comparison, and cannot catch a bug in either. Which two
-//!   bits diverge is measured rather than assumed; the section note above that
-//!   case carries the numbers. Everything else in the word is held, IE above
-//!   all — which is what that case exists for, because until it was written
-//!   nothing here read `FNSTSW` after an integer store and the invalid-operation
-//!   flag all three instructions raise was simply wrong.
+//! - Integer stores are tested separately from arithmetic: both PE and C1
+//!   are observed in [`integer_stores_through_the_status_word`].
 //! - **Unmasked FPU exceptions.** `FNINIT` masks all six, and the sequences
 //!   never unmask them: an unmasked invalid operation would raise #MF inside the
 //!   stub and take the test process down, the same reason DIV is excluded.
@@ -435,45 +428,9 @@ fn integer_stores() {
 }
 
 // ---------------------------------------------------------------------------
-// The integer stores' *status word*. What the roster above compares is the
-// value that reached memory; nothing in this file read `FNSTSW` after an
-// integer store, so the invalid-operation flag those three instructions raise
-// went unmeasured — and it was wrong. `execute_fist` decided a conversion had
-// overflowed by asking whether the stored integer differed from the source
-// value, which at every width mistakes "the source had a fraction" for "the
-// result did not fit": at `m16int` the indefinite value `0x8000` *is* the
-// legitimate minimum, so `-32768.5` rounds in range to `-32768` and the check
-// fired anyway — measured, the host stores `0x8000` there and raises nothing but
-// the precision flag. `FISTTP` inherited the same check verbatim.
-//
-// Two bits of the word genuinely are unmodelled, and are cleared inside the
-// sequence rather than by widening the comparison — the way `erase_env_and_fip`
-// blanks the fields of the environment image this engine does not keep:
-//
-// * **PE** (bit 5), the precision flag, which the host sets on every inexact
-//   store and which no path in this engine models.
-// * **C1** (bit 9), which `FIST`/`FISTP` set when the rounding went up.
-//   `FISTTP` never sets it — truncation cannot round up.
-//
-// Those two are exactly what a measurement found diverging. Over 514 draws per
-// sequence, the OR of every differing bit was 0x0221 for `FISTP m16int` and
-// `FIST m16int` — PE, C1 and the IE this fixed — 0x0220 for the wider rounding
-// forms, and 0x0021 then 0x0020 for `FISTTP`. Once IE is right, PE and C1 are
-// what is left. Everything else in the word is compared — IE, the other
-// exception flags, the stack-fault and summary bits, C0/C2/C3 and TOP. So this
-// case cannot catch a PE or C1 bug, and is recorded as not catching one; the IE
-// column is what it exists to hold.
+// Integer stores report sticky IE/PE and the direction of the last rounding
+// through C1. Observe FNSTSW directly: no status bits are masked here.
 // ---------------------------------------------------------------------------
-
-/// Every status-word bit except PE and C1 — see the section note above.
-const STATUS_WORD_WITHOUT_PE_AND_C1: i32 = (!(0x0020u16 | 0x0200u16)) as i16 as i32;
-
-/// `FNSTSW AX`, with the two unmodelled bits cleared, so what the harness
-/// compares is what remu64 claims to model.
-fn masked_status_word_to_ax(a: &mut CodeAssembler) -> Result<(), IcedError> {
-    a.fnstsw(ax)?;
-    a.and(ax, STATUS_WORD_WITHOUT_PE_AND_C1)
-}
 
 #[test]
 fn integer_stores_through_the_status_word() {
@@ -484,7 +441,7 @@ fn integer_stores_through_the_status_word() {
             seq(|a| {
                 a.fld(qword_ptr(rsp + X87_SRC_A))?;
                 a.fist(word_ptr(rsp + X87_DST))?;
-                masked_status_word_to_ax(a)
+                a.fnstsw(ax)
             }),
         ),
         Case::x87(
@@ -493,7 +450,7 @@ fn integer_stores_through_the_status_word() {
             seq(|a| {
                 a.fld(qword_ptr(rsp + X87_SRC_A))?;
                 a.fistp(word_ptr(rsp + X87_DST))?;
-                masked_status_word_to_ax(a)
+                a.fnstsw(ax)
             }),
         ),
         Case::x87(
@@ -502,7 +459,7 @@ fn integer_stores_through_the_status_word() {
             seq(|a| {
                 a.fld(qword_ptr(rsp + X87_SRC_A))?;
                 a.fistp(dword_ptr(rsp + X87_DST))?;
-                masked_status_word_to_ax(a)
+                a.fnstsw(ax)
             }),
         ),
         Case::x87(
@@ -511,7 +468,7 @@ fn integer_stores_through_the_status_word() {
             seq(|a| {
                 a.fld(qword_ptr(rsp + X87_SRC_A))?;
                 a.fistp(qword_ptr(rsp + X87_DST))?;
-                masked_status_word_to_ax(a)
+                a.fnstsw(ax)
             }),
         ),
         // FISTTP runs beside them because it carries a copy of the same rule,
@@ -523,7 +480,7 @@ fn integer_stores_through_the_status_word() {
             seq(|a| {
                 a.fld(qword_ptr(rsp + X87_SRC_A))?;
                 a.fisttp(word_ptr(rsp + X87_DST))?;
-                masked_status_word_to_ax(a)
+                a.fnstsw(ax)
             }),
         ),
         Case::x87(
@@ -532,7 +489,7 @@ fn integer_stores_through_the_status_word() {
             seq(|a| {
                 a.fld(qword_ptr(rsp + X87_SRC_A))?;
                 a.fisttp(dword_ptr(rsp + X87_DST))?;
-                masked_status_word_to_ax(a)
+                a.fnstsw(ax)
             }),
         ),
         Case::x87(
@@ -541,7 +498,7 @@ fn integer_stores_through_the_status_word() {
             seq(|a| {
                 a.fld(qword_ptr(rsp + X87_SRC_A))?;
                 a.fisttp(qword_ptr(rsp + X87_DST))?;
-                masked_status_word_to_ax(a)
+                a.fnstsw(ax)
             }),
         ),
     ];

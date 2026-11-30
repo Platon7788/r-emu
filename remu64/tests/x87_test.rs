@@ -1178,3 +1178,261 @@ fn fcmov_both_predicate_paths_match_native_or_refuse_pending_underflow() {
         );
     }
 }
+
+/// Compare FIST/FISTP/FISTTP as public guest instructions against a fixed
+/// no-wait native PE32 capture. Pending exceptions are a refusal boundary:
+/// do not claim that Remu64 implements the native partial-completion state.
+#[test]
+fn integer_store_status_matches_silicon_or_refuses_pending_exception() {
+    const ROWS: &str = include_str!("fixtures/x87_int_store32/amd-pe32.txt");
+    let ops = [
+        [0xdf, 0x16],
+        [0xdb, 0x16],
+        [0xdf, 0x1e],
+        [0xdb, 0x1e],
+        [0xdf, 0x3e],
+        [0xdf, 0x0e],
+        [0xdb, 0x0e],
+        [0xdd, 0x0e],
+    ];
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        let mut e = engine_at(mode);
+        e.reg_write(Register::RSI, DATA + 32); // destination
+        let mut rows = ROWS.lines();
+        let mut wrong = [0usize; 3];
+        let mut first = [None; 3];
+        let mut counts = [0usize; 3];
+        for (form, op) in ops.iter().enumerate() {
+            e.memory.write(CODE, op).unwrap();
+            for rc in 0..4 {
+                for profile in 0..4 {
+                    for index in 0..26 {
+                        let row = rows.next().expect("missing native integer-store row");
+                        let v: Vec<_> = row.split_ascii_whitespace().collect();
+                        assert_eq!(v.len(), 10);
+                        assert_eq!(
+                            [0, 1, 2, 3].map(|i: usize| v[i].parse::<usize>().unwrap()),
+                            [form, rc, profile, index]
+                        );
+                        let h = |i: usize| u16::from_str_radix(v[i], 16).unwrap();
+                        let sig = u64::from_str_radix(v[4], 16).unwrap();
+                        let val = remu64::F80 {
+                            significand: sig,
+                            sign_exponent: h(5),
+                        };
+                        let cw = (0x037f | (rc as u16) << 10)
+                            & match profile {
+                                1 => !1,
+                                2 => !0x20,
+                                _ => 0xffff,
+                            };
+                        // Seed precisely the observed input to the *store*. The
+                        // witness uses FLD/FXAM; neither is the operation being tested.
+                        let f = &mut e.cpu.fpu;
+                        *f = Default::default();
+                        f.push(val);
+                        if index == 25 {
+                            f.tag_word |= 3 << 14;
+                        }
+                        f.control_word = cw;
+                        f.status_word = h(6) & !0x3800;
+                        assert_eq!(f.status_word_with_top(), h(6));
+                        let pre = (f.status_word_with_top(), f.tag_word, f.read_st(0));
+                        e.memory.write(DATA + 32, &[0xa5; 8]).unwrap();
+                        e.reg_write(Register::RFLAGS, 0xad7);
+                        let result = e.emu_start(CODE, CODE + 2, 0, 1);
+                        let f = &e.cpu.fpu;
+                        let mut written = [0; 8];
+                        e.memory.read(DATA + 32, &mut written).unwrap();
+                        let pending = h(7) & 0x80 != 0;
+                        let bucket = if !pending {
+                            0
+                        } else if h(7) & 1 != 0 {
+                            1
+                        } else {
+                            2
+                        };
+                        let ok = if pending {
+                            matches!(result,Err(remu64::EmulatorError::UnsupportedInstruction(ref why)) if why.contains("unmasked x87"))
+                                && pre == (f.status_word_with_top(), f.tag_word, f.read_st(0))
+                                && written == [0xa5; 8]
+                        } else {
+                            let expected = u64::from_str_radix(v[9], 16).unwrap().to_be_bytes();
+                            result.is_ok()
+                                && written == expected
+                                && (f.status_word_with_top(), f.tag_word) == (h(7), h(8))
+                        };
+                        counts[bucket] += 1;
+                        if !ok || f.control_word != cw || e.reg_read(Register::RFLAGS) != 0xad7 {
+                            wrong[bucket] += 1;
+                            first[bucket].get_or_insert(row);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(rows.next().is_none());
+        assert_eq!(counts, [2632, 278, 418]);
+        assert_eq!(
+            wrong,
+            [0, 0, 0],
+            "{mode:?}: completed/IM pending/PM pending; counts={counts:?}; first={first:?}"
+        );
+    }
+}
+
+#[test]
+fn integer_store_commits_status_and_pop_only_after_destination_accepts_write() {
+    // Invalid conversion, inexact tie that rounds away, and an exact negative
+    // integer with incoming C1 set. Retrying after a permission repair must
+    // be equivalent to one successful store, not a second conversion or pop.
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        for (opcode, width, pop, truncate) in [
+            ([0xdf, 0x16], 2, false, false),
+            ([0xdb, 0x16], 4, false, false),
+            ([0xdf, 0x1e], 2, true, false),
+            ([0xdb, 0x1e], 4, true, false),
+            ([0xdf, 0x3e], 8, true, false),
+            ([0xdf, 0x0e], 2, true, true),
+            ([0xdb, 0x0e], 4, true, true),
+            ([0xdd, 0x0e], 8, true, true),
+        ] {
+            for num in [f64::INFINITY, 1.5, -1.0] {
+                let mut e = engine_at(mode);
+                e.cpu.fpu.push(remu64::F80::from_f64(num));
+                e.cpu.fpu.status_word |= 1 << 9;
+                e.memory.write(CODE, &opcode).unwrap();
+                e.memory.write(DATA, &[0x5a; 8]).unwrap();
+                e.memory.protect(DATA, 0x1000, Permission::READ).unwrap();
+                e.reg_write(Register::RSI, DATA);
+                let before = (
+                    e.cpu.fpu.status_word_with_top(),
+                    e.cpu.fpu.tag_word,
+                    e.cpu.fpu.read_st(0),
+                );
+                assert!(
+                    matches!(e.emu_start(CODE,CODE+2,0,1),Err(remu64::EmulatorError::PermissionDenied{address: DATA,size,kind:remu64::AccessKind::Write}) if size==width)
+                );
+                assert_eq!(
+                    (
+                        e.cpu.fpu.status_word_with_top(),
+                        e.cpu.fpu.tag_word,
+                        e.cpu.fpu.read_st(0)
+                    ),
+                    before
+                );
+                let mut out = [0; 8];
+                e.memory.read(DATA, &mut out).unwrap();
+                assert_eq!(out, [0x5a; 8]);
+                e.memory
+                    .protect(DATA, 0x1000, Permission::READ | Permission::WRITE)
+                    .unwrap();
+                e.emu_start(CODE, CODE + 2, 0, 1).unwrap();
+                let (val, sw) = if num.is_infinite() {
+                    (-1i64 << ((width * 8) - 1), 1)
+                } else if num < 0.0 {
+                    (-1, 0)
+                } else if truncate {
+                    (1, 0x20)
+                } else {
+                    (2, 0x220)
+                };
+                let mut expected = [0x5a; 8];
+                expected[..width].copy_from_slice(&val.to_le_bytes()[..width]);
+                e.memory.read(DATA, &mut out).unwrap();
+                assert_eq!(out, expected);
+                assert_eq!(
+                    e.cpu.fpu.status_word_with_top(),
+                    sw | if pop { 0 } else { 7 << 11 }
+                );
+                assert_eq!(
+                    e.cpu.fpu.tag_word,
+                    if pop {
+                        0xffff
+                    } else if num.is_infinite() {
+                        0xbfff
+                    } else {
+                        0x3fff
+                    }
+                );
+            }
+        }
+    }
+}
+
+/// Narrow floating-point and packed-BCD stores may also signal invalid.
+/// A destination fault must not leak IE (nor pop). Compare the repaired
+/// instruction to the same instruction run once with a writable destination.
+#[test]
+fn float_and_bcd_store_do_not_commit_invalid_before_a_failed_write() {
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        let mut wrong = Vec::new();
+        for (opcode, width, pop, converts) in [
+            ([0xd9, 0x16], 4, false, true),
+            ([0xdd, 0x16], 8, false, true),
+            ([0xd9, 0x1e], 4, true, true),
+            ([0xdd, 0x1e], 8, true, true),
+            ([0xdb, 0x3e], 10, true, false),
+            ([0xdf, 0x36], 10, true, true),
+        ] {
+            for value in [
+                remu64::F80::from_f64(2.0),
+                remu64::F80 {
+                    significand: 0x8000000000000031,
+                    sign_exponent: 0x7fff,
+                },
+            ] {
+                let mut reference = None;
+                for protected in [false, true] {
+                    let mut e = engine_at(mode);
+                    e.cpu.fpu.push(value);
+                    e.reg_write(Register::RSI, DATA);
+                    e.memory.write(CODE, &opcode).unwrap();
+                    e.memory.write(DATA, &[0x5a; 16]).unwrap();
+                    let read_state = |e: &Engine<remu64::OwnedMemory>| {
+                        (
+                            e.cpu.fpu.status_word_with_top(),
+                            e.cpu.fpu.tag_word,
+                            e.cpu.fpu.read_st(0),
+                        )
+                    };
+                    if protected {
+                        e.memory.protect(DATA, 0x1000, Permission::READ).unwrap();
+                        let before = read_state(&e);
+                        assert!(
+                            matches!(e.emu_start(CODE,CODE+2,0,1),Err(remu64::EmulatorError::PermissionDenied{address: DATA,size,kind:remu64::AccessKind::Write}) if size==width)
+                        );
+                        if read_state(&e) != before {
+                            wrong.push((opcode, width));
+                        }
+                        let mut buf = [0; 16];
+                        e.memory.read(DATA, &mut buf).unwrap();
+                        assert_eq!(buf, [0x5a; 16]);
+                        e.memory
+                            .protect(DATA, 0x1000, Permission::READ | Permission::WRITE)
+                            .unwrap();
+                    }
+                    e.emu_start(CODE, CODE + 2, 0, 1).unwrap();
+                    let mut buf = [0; 16];
+                    e.memory.read(DATA, &mut buf).unwrap();
+                    assert_eq!(&buf[width..], &[0x5a; 16][width..]);
+                    assert_eq!(
+                        e.cpu.fpu.status_word_with_top() & 0x3801,
+                        (if pop { 0 } else { 7 << 11 })
+                            | u16::from(converts && value.is_signalling())
+                    );
+                    if protected {
+                        assert_eq!(reference, Some((read_state(&e), buf)));
+                    } else {
+                        reference = Some((read_state(&e), buf));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{mode:?}: {} stores leaked invalid on destination fault: {wrong:?}",
+            wrong.len()
+        );
+    }
+}

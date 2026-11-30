@@ -2349,6 +2349,21 @@ unmasked the engine reports `UnsupportedInstruction` instead of simulating
 pending #MF delivery. When both operands are occupied the predicate selects
 the full 80-bit value. See the [native observation and reproduction](../openspec/changes/harden-emulator-for-vectre/checkpoints/2f423dc6-fcmov-tags.md).
 
+**x87 stores to memory.** For `FIST`, `FISTP` and `FISTTP`, masked inexact
+conversion sets sticky PE; C1 is set only when rounding increased the
+magnitude (never for truncation). A masked invalid conversion writes the
+integer indefinite and sets IE; an empty ST(0) also sets SF. If this
+instruction would raise an **unmasked** invalid or precision exception,
+Remu64 reports `UnsupportedInstruction` before storing or popping. In
+particular, native hardware may complete a store with a precision exception
+pending; the refusal is not an implementation of deferred #MF delivery.
+
+A rejected destination write does not commit these integer-store status
+updates or a pop. Narrow floating stores and packed-BCD stores likewise
+defer their IE update until the write succeeds. See the [native PE32
+matrix and guest retry tests](../openspec/changes/harden-emulator-for-vectre/checkpoints/0515541e-x87-integer-stores.md). These guarantees concern the
+listed stores, not all x87 exceptions or arbitrary memory backends.
+
 The historical ISA coverage census records CODE64
 2283 encodings covered / 0 uncovered / 135 argued exemptions; CODE32 584
 covered / 1551 twin-covered / 132 exempt / **0 residue**. AVX/AVX2/FMA/BMI/

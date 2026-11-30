@@ -207,10 +207,6 @@ fn sized(a: &mut CodeAssembler, code: Code, offset: i32) -> Result<(), IcedError
 /// forms of all three.
 #[test]
 fn loads_and_stores() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         seq(
             "mode32 fld m64fp; fstp m64fp",
@@ -344,9 +340,7 @@ fn loads_and_stores() {
         ),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Transfer, cases);
 }
 
 // ---------------------------------------------------------------------------
@@ -357,25 +351,8 @@ fn loads_and_stores() {
 // value, and rounding is to nearest with ties to even.
 // ---------------------------------------------------------------------------
 
-/// Every status-word bit except PE (bit 5) and C1 (bit 9), which remu64 does
-/// not model after an integer store. `x87.rs`'s
-/// `STATUS_WORD_WITHOUT_PE_AND_C1`, and its section note carries the
-/// measurement behind the two.
-const STATUS_WORD_WITHOUT_PE_AND_C1: i32 = (!(0x0020u16 | 0x0200u16)) as i16 as i32;
-
-/// `FNSTSW AX` with the two unmodelled bits cleared, so what the harness
-/// compares is what remu64 claims to model.
-fn masked_status_word_to_ax(a: &mut CodeAssembler) -> Result<(), IcedError> {
-    a.fnstsw(ax)?;
-    a.and(ax, STATUS_WORD_WITHOUT_PE_AND_C1)
-}
-
 #[test]
 fn integer_conversions() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         // FILD, and the round trip back out. Integer sources: there is no NaN
         // to feed an integer load, and the round trip is exact at 16 and 32
@@ -434,7 +411,7 @@ fn integer_conversions() {
             |a| {
                 a.fld(qword_ptr(esp + X87_SRC_A))?;
                 a.fist(word_ptr(esp + X87_DST))?;
-                masked_status_word_to_ax(a)
+                a.fnstsw(ax)
             },
         ),
         seq(
@@ -444,7 +421,7 @@ fn integer_conversions() {
             |a| {
                 a.fld(qword_ptr(esp + X87_SRC_A))?;
                 a.fist(dword_ptr(esp + X87_DST))?;
-                masked_status_word_to_ax(a)
+                a.fnstsw(ax)
             },
         ),
         seq(
@@ -454,7 +431,7 @@ fn integer_conversions() {
             |a| {
                 a.fld(qword_ptr(esp + X87_SRC_A))?;
                 a.fistp(word_ptr(esp + X87_DST))?;
-                masked_status_word_to_ax(a)
+                a.fnstsw(ax)
             },
         ),
         // FISTP pops; running two of them proves the pop happened, because the
@@ -495,14 +472,12 @@ fn integer_conversions() {
                 load_control_word(a, CW_UP)?;
                 a.fld(qword_ptr(esp + X87_SRC_A))?;
                 a.fisttp(qword_ptr(esp + X87_DST))?;
-                masked_status_word_to_ax(a)
+                a.fnstsw(ax)
             },
         ),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Convert, cases);
 }
 
 // ---------------------------------------------------------------------------
@@ -984,10 +959,6 @@ fn masked_stack_underflow_in_flag_compares() {
 
 #[test]
 fn constants_and_unary_operations() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let pushed =
         |name: &str, subject: Code, encode: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
             seq(name, 64, &[subject], move |a| {
@@ -1041,9 +1012,7 @@ fn constants_and_unary_operations() {
         }),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Unary, cases);
 }
 
 // ---------------------------------------------------------------------------

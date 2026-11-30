@@ -8,11 +8,12 @@ use iced_x86::{Code, Instruction};
 /// Invalid-operation and denormal-operand flags in the x87 status word (Intel
 /// SDM Vol. 1, §8.1.3).
 ///
-/// Divide also records ZE. Overflow, underflow, precision and full unmasked
-/// exception delivery are outside this masked arithmetic profile.
+/// Divide also records ZE. Integer stores model PE and rounding direction;
+/// this does not generalize to all arithmetic or to unmasked #MF delivery.
 const FPU_SW_INVALID: u16 = 0x0001;
 const FPU_SW_DENORMAL: u16 = 0x0002;
 const FPU_SW_ZERO_DIVIDE: u16 = 0x0004;
+const FPU_SW_PRECISION: u16 = 0x0020;
 
 /// The condition-code bits a comparison writes. C0/C2/C3 carry the result and
 /// C1 is cleared, since it reports a stack fault's direction rather than
@@ -491,13 +492,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Both operands became reachable when the stack stopped being an `f64`:
         // `FLD m64fp` quiets a signalling NaN on the way in, so before
         // `FLD m80fp` existed there was no way to get one onto the stack.
-        if matches!(
+        let invalid = matches!(
             inst.code(),
             Code::Fst_m32fp | Code::Fstp_m32fp | Code::Fst_m64fp | Code::Fstp_m64fp
-        ) && (value.is_signalling() || value.is_unsupported())
-        {
-            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
-        }
+        ) && (value.is_signalling() || value.is_unsupported());
         match inst.code() {
             Code::Fst_m32fp | Code::Fstp_m32fp => {
                 let addr = self.calculate_memory_address(inst, 0)?;
@@ -515,6 +513,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         }
 
+        if invalid {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        }
         if pops {
             self.engine.cpu.fpu.pop();
         }
@@ -593,33 +594,54 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// and `FISTTP`, which differ only in the rounding mode they pass and in
     /// whether they pop afterwards.
     ///
-    /// **The overflow test belongs to the conversion, not to its result.**
-    /// [`float_to_int_checked`](super::float_to_int_checked) reports whether
-    /// the value was representable, because the integer indefinite this family
-    /// stores on overflow is also a legal in-range answer — `0x8000` at
-    /// `m16int` is both — so no inspection of the stored bits can tell the two
-    /// apart. Asking instead whether truncation changed the value, which is
-    /// what this did until the oracle started reading `FNSTSW` after an integer
-    /// store, mistakes a fractional source for an out-of-range one: `-32768.5`
-    /// rounds in range to `-32768` and the host signals nothing, while this
-    /// engine raised IE. The precision exception the host *does* raise there is
-    /// not modelled — see [`FPU_SW_INVALID`]'s note.
+    /// The integer indefinite is also a legal minimum, so invalid cannot be
+    /// inferred from the stored bits. PE is sticky; C1 describes an increment
+    /// of the rounded magnitude, not an increase of the signed value.
     fn store_st0_as_integer(
         &mut self,
         inst: &Instruction,
         width: usize,
         mode: super::RoundingMode,
     ) -> Result<()> {
-        let value = self.engine.cpu.fpu.read_st(0);
-        let (stored, invalid) = value.to_int_checked((width * 8) as u32, mode);
-        // The indefinite value is the masked response to that invalid
-        // operation — the same pairing FLD makes for a signalling NaN.
-        if invalid {
-            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
-        }
+        use crate::f80::IntegerRounding;
 
+        let fpu = &self.engine.cpu.fpu;
+        let bits = (width * 8) as u32;
+        let empty = fpu.tag_of(0) == crate::cpu::FPU_TAG_EMPTY;
+        let (stored, status) = if empty {
+            (-1i64 << (bits - 1), IntegerRounding::Invalid)
+        } else {
+            fpu.read_st(0).to_int_with_status(bits, mode)
+        };
+        let raised = match status {
+            IntegerRounding::Exact => 0,
+            IntegerRounding::Invalid => {
+                if fpu.control_word & FPU_SW_INVALID == 0 {
+                    return Err(EmulatorError::UnsupportedInstruction(
+                        "unmasked x87 invalid integer store".into(),
+                    ));
+                }
+                FPU_SW_INVALID | if empty { FPU_SW_STACK_FAULT } else { 0 }
+            }
+            IntegerRounding::Inexact {
+                increased_magnitude,
+            } => {
+                if fpu.control_word & FPU_SW_PRECISION == 0 {
+                    // Hardware can store/pop with #P pending. We do not
+                    // model its deferred delivery; do not claim completion.
+                    return Err(EmulatorError::UnsupportedInstruction(
+                        "unmasked x87 inexact integer store".into(),
+                    ));
+                }
+                FPU_SW_PRECISION | if increased_magnitude { FPU_SW_C1 } else { 0 }
+            }
+        };
+        // Do not publish flags or pop if the destination rejected the write.
         let addr = self.calculate_memory_address(inst, 0)?;
-        self.write_memory_sized(addr, stored as u64, width)
+        self.write_memory_sized(addr, stored as u64, width)?;
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.status_word = (fpu.status_word & !FPU_SW_C1) | raised;
+        Ok(())
     }
 
     /// FISTTP: truncate ST(0) toward zero, store the integer, and pop.
@@ -642,12 +664,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// not a saturated value — see [`execute_fist`](Self::execute_fist), whose note
     /// on why the width has to reach the conversion applies here unchanged.
     ///
-    /// The precision exception (PE) an inexact store raises is not modelled,
-    /// and truncation makes it the common case rather than the rare one: every
-    /// source with a fraction sets it on the hardware and nothing here. In
-    /// company with the rest of the status word's arithmetic flags — see
-    /// [`FPU_SW_INVALID`]'s note — and measured, it is one of the two bits
-    /// `integer_stores_through_the_status_word` has to mask out.
+    /// Inexact truncation sets PE; its magnitude never rounds up, so C1 is clear.
     pub(crate) fn execute_fisttp(&mut self, inst: &Instruction) -> Result<()> {
         let width = match inst.code() {
             Code::Fisttp_m16int => 2usize,
@@ -1473,12 +1490,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             bytes
         } else {
-            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
             BCD_INDEFINITE
         };
 
         let addr = self.calculate_memory_address(inst, 0)?;
         self.mem_write_with_hooks(addr, &image)?;
+        if !fits {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        }
         self.engine.cpu.fpu.pop();
         Ok(())
     }
