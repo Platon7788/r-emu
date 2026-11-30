@@ -152,7 +152,7 @@ const MASKS_TO_ZERO_WIDE: i32 = 64;
 /// `SHLD`/`SHRD` inside the range the SDM defines.
 ///
 /// `43 & 0x1F` is 11. The SDM leaves a 16-bit double shift's *result* — not
-/// merely its flags — undefined once the masked count exceeds 15, which is why
+/// merely its flags — undefined once the masked count exceeds 16, which is why
 /// `cases.rs` caps its CL rows at `cl_max(16)`; an immediate is chosen rather
 /// than drawn, so these rows narrow by construction instead of by declaration.
 const COUNT_ABOVE_MASK_16: i32 = 43;
@@ -758,7 +758,7 @@ fn count_one_forms() -> Vec<Form> {
 ///
 /// **The 16-bit rows are narrowed by construction, not by declaration.** The
 /// SDM leaves a 16-bit double shift's *result* undefined once the masked count
-/// exceeds 15 — not just a flag, the result — so `cases.rs` caps its CL rows
+/// exceeds 16 — not just a flag, the result — so `cases.rs` caps its CL rows
 /// with `cl_max(16)`. An immediate is chosen rather than drawn, so these two
 /// rows simply use [`COUNT_ABOVE_MASK_16`] = 43, whose masked value is 11:
 /// above the mask, so the mask is still under test, and inside the range the

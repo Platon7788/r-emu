@@ -2321,6 +2321,14 @@ flags poisoned, recorded as `Modelled`. Treat `may_clobber` as unverified after 
 `on_cpuid`, `on_rdtsc`, `on_xgetbv`, `on_descriptor_table_read`,
 `on_system_register_read`, `on_invalid`.
 
+**Mode32 count boundary for clients inspecting flags.** A direct word
+`SHLD`/`SHRD` uses the low five count bits. At zero its destination and
+status flags are unchanged; at exactly 16 its destination word becomes
+the source word, with CF taken from the old destination. Do not rely on
+the result for counts 17..31, or on AF/OF at count 16. The [public
+single-step tests](../remu64/tests/shift_zero_count_test.rs) run without a
+hypervisor; WHP is only used by the separate [hardware qualification](../openspec/changes/harden-emulator-for-vectre/checkpoints/664e6f07-mode32-shift-counts.md).
+
 The historical ISA coverage census records CODE64
 2283 encodings covered / 0 uncovered / 135 argued exemptions; CODE32 584
 covered / 1551 twin-covered / 132 exempt / **0 residue**. AVX/AVX2/FMA/BMI/

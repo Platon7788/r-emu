@@ -2017,11 +2017,11 @@ const CODE64_SOLO_FLOOR: usize = 2083;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 ///
-/// 165, not 167, and the two are the point of having this floor separate from
-/// the covered one: `Shld_rm16_r16_CL` and `Shrd_rm16_r16_CL` are covered by a
-/// two-instruction blob that masks ECX first, because a 16-bit double shift
-/// whose masked count exceeds 15 has an undefined *result* and `Case::cl_max`
-/// is not applied to a Mode32 case. See `shift_cond32.rs`.
+/// Historically 165, not 167: the word CL double shifts had only a
+/// two-instruction case which bounded the count to 0..=15. Counts above 16
+/// give an undefined result; exactly 16 is defined. The supplemental
+/// `shift_cond32::word_double_shifts_at_defined_counts` now executes each
+/// solo for 0..=16. The whole-suite floor requires a whole-suite measurement.
 ///
 /// 178 after `bmi_forms.rs`, whose thirteen `CODE32` rows are each a case's
 /// whole blob.

@@ -1574,6 +1574,9 @@ pub struct Case {
     /// under-comparison, never a false one, because 0 and 1 are fixed points of
     /// both moduli.
     pub of_by_count: Option<(u64, u64)>,
+    /// Opt-in only for a direct counted subject: at masked zero its input
+    /// AF survives. A preamble such as AND may already have undefined AF.
+    compare_af_at_zero: bool,
     /// Upper bound on the generated CL, for instructions whose *result* — not
     /// just its flags — the SDM leaves undefined past a certain count. Only
     /// SHLD/SHRD on 16-bit operands need this: their count is masked to 5 bits,
@@ -1719,6 +1722,7 @@ impl Case {
             flags: ARITH_FLAGS,
             cf_width: None,
             of_by_count: None,
+            compare_af_at_zero: false,
             cl_limit: None,
             branch: false,
             constant: false,
@@ -2285,6 +2289,12 @@ impl Case {
         self
     }
 
+    fn with_direct_shift_af(mut self) -> Self {
+        assert!(matches!(self.of_by_count, Some((_, 0xff))));
+        self.compare_af_at_zero = true;
+        self
+    }
+
     /// Keep the generated CL at or below `max`.
     pub fn cl_max(mut self, max: u64) -> Self {
         // `run_mode32_case` does not honour `cl_limit` — only `run_case` does —
@@ -2387,6 +2397,7 @@ impl Case {
         if let Some((width, reads)) = self.of_by_count {
             let mask = if width == 64 { 0x3F } else { 0x1F };
             match input.gpr[1] & 0xFF & reads & mask {
+                0 if self.compare_af_at_zero => flags |= OF | AF,
                 0 | 1 => flags |= OF,
                 _ => flags &= !OF,
             }
@@ -3289,7 +3300,7 @@ impl SelectorReach {
     ///   row whose visible bits are all inside the mask can never produce one.
     ///   The two 16-bit double-shift sequences in `shift_cond32.rs` are exactly
     ///   that: they mask ECX to 15 in the blob, because a 16-bit `SHLD` with a
-    ///   masked count above 15 has an **undefined result** and comparing one
+    ///   masked count above 16 has an **undefined result** and comparing one
     ///   would be comparing a value the architecture does not specify.
     /// * **[`SEL_COUNT_PAST_WIDTH`]** and its partner
     ///   **[`SEL_COUNT_BELOW_WIDTH`]** need the mask to be able to reach the
@@ -3779,6 +3790,10 @@ enum FixedGroup {
     Cmovcc,
     Setcc,
     Salc,
+    Shifts,
+    Rotates,
+    DoubleShifts,
+    WordDoubleDefined,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3804,6 +3819,10 @@ fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
         FixedGroup::Cmovcc => 111..143,
         FixedGroup::Setcc => 143..159,
         FixedGroup::Salc => 159..160,
+        FixedGroup::Shifts => 160..196,
+        FixedGroup::Rotates => 196..232,
+        FixedGroup::DoubleShifts => 232..242,
+        FixedGroup::WordDoubleDefined => 242..246,
     };
     let count = forms.len();
     #[cfg(target_env = "msvc")]

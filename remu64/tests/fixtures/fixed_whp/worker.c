@@ -73,7 +73,27 @@ static const uint8_t cc_by_name[] = {7, 3, 2, 6, 4, 15, 13, 12, 14, 5, 1, 11, 9,
 #define FIRST_CMOV (FIRST_JCC + 2 * ARRAYSIZE(cc_by_name))
 #define FIRST_SET (FIRST_CMOV + 2 * ARRAYSIZE(cc_by_name))
 #define FORM_SALC (FIRST_SET + ARRAYSIZE(cc_by_name))
-#define FORM_COUNT (FORM_SALC + 1)
+// Register-only Group 2 roster: SHL, SHR, SAR, SAL (/6 alias), then
+// ROL, ROR, RCL, RCR. Each has three count forms times three widths.
+static const uint8_t group2_ext[] = {4, 5, 7, 6, 0, 1, 2, 3};
+static const uint8_t group2_opcode[] = {0xd0, 0xd2, 0xc0}; // 1, CL, imm8
+#define FIRST_SHIFT (FORM_SALC + 1)
+#define FIRST_DOUBLE (FIRST_SHIFT + 9 * ARRAYSIZE(group2_ext))
+// Complete SHLD/SHRD sequences. Only the two 16-bit CL cases normalize
+// ECX first, exactly as the original independently assembled roster does.
+static const struct { uint8_t len, bytes[7]; } double_shift[] = {
+    {3,{0x0f,0xa5,0xc3}}, {4,{0x0f,0xa4,0xc3,37}},
+    {5,{0x66,0x0f,0xa4,0xc3,43}}, {4,{0x0f,0xa4,0xc3,1}},
+    {7,{0x83,0xe1,15,0x66,0x0f,0xa5,0xc3}},
+    {3,{0x0f,0xad,0xc3}}, {4,{0x0f,0xac,0xc3,37}},
+    {5,{0x66,0x0f,0xac,0xc3,43}}, {4,{0x0f,0xac,0xc3,1}},
+    {7,{0x83,0xe1,15,0x66,0x0f,0xad,0xc3}},
+    // Supplemental direct forms: count data is restricted by the test to
+    // the architecturally defined 0..16 interval (inclusive).
+    {4,{0x66,0x0f,0xa5,0xc3}}, {5,{0x66,0x0f,0xa4,0xc3,16}},
+    {4,{0x66,0x0f,0xad,0xc3}}, {5,{0x66,0x0f,0xac,0xc3,16}},
+};
+#define FORM_COUNT (FIRST_DOUBLE + ARRAYSIZE(double_shift))
 static const uint8_t zero_prefix[PAGE - WINDOW] = {0};
 typedef struct {
     uint32_t magic, id, form, gpr[8], flags, mxcsr;
@@ -194,9 +214,24 @@ static void build_images(void) {
             image[n++] = 0x0f;
             image[n++] = (uint8_t)(0x90 + cc_by_name[k]);
             image[n++] = 0xc3; // bl
-        } else {
+        } else if (i == FORM_SALC) {
             image[0] = 0xd6; // SALC: AL follows incoming CF; no flags written
             n = 1;
+        } else if (i < FIRST_DOUBLE) {
+            unsigned k = i - (unsigned)FIRST_SHIFT;
+            unsigned width = k % 3, count = k / 3 % 3;
+            n = 0;
+            if (width == 1)
+                image[n++] = 0x66;
+            image[n++] = (uint8_t)(group2_opcode[count] + (width != 0));
+            image[n++] = (uint8_t)(0xc3 | (group2_ext[k / 9] << 3)); // BL/BX/EBX
+            if (count == 2)
+                image[n++] = 37;
+        } else {
+            unsigned k = i - (unsigned)FIRST_DOUBLE;
+            n = double_shift[k].len;
+            require(n > 0 && n <= sizeof(double_shift[k].bytes), "invalid double shift fixture length");
+            memcpy(image, double_shift[k].bytes, n);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;

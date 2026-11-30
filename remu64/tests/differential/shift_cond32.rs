@@ -24,8 +24,9 @@
 //!   nothing at 64 bits to disagree with it.
 //!
 //! So the claim here is narrow and it is stated rather than implied: these 128
-//! rows prove **decode and dispatch at bitness 32 against the hardware in
-//! compatibility mode**. They are not a second opinion on the shift semantics.
+//! rows compare decode, dispatch and architectural outputs at bitness 32.
+//! On Windows x64 the fixed WHP catalogue runs them in a protected-mode
+//! guest; the legacy compatibility-mode oracle is the hardware fallback.
 //!
 //! # The two rules that shape the roster
 //!
@@ -35,16 +36,10 @@
 //! There is no 64-bit operand in this mode, so the six-bit half of that
 //! property has nowhere to appear and does not.
 //!
-//! **A 16-bit `SHLD`/`SHRD` count above 15 is undefined**, result included, and
-//! `Case::cl_max` — which is how `cases.rs` narrows the drawn CL for exactly
-//! this at 64 bits — is **not applied to a Mode32 case**: `Harness::run_case`
-//! honours `cl_limit` and `Harness::run_mode32_case` does not. Rather than
-//! compare a value the architecture does not specify, or edit the harness,
-//! those two rows are a two-instruction sequence that masks ECX to 15 first.
-//! The cost is that `Shld_rm16_r16_CL` and `Shrd_rm16_r16_CL` come out
-//! `SEQUENCE-ONLY` in the census rather than solo — real coverage, of
-//! scaffolding rather than of a case's own subject. That is a deliberate
-//! trade and it is the only one in this file.
+//! A word double shift has a specified result up to and **including 16**.
+//! The two original sequences bound the count to 0..=15 with an AND;
+//! retain them as sequence coverage. A separate direct-instruction group
+//! supplies all defined CL values without changing flags in a preamble.
 //!
 //! # Naming
 //!
@@ -71,10 +66,9 @@ use std::collections::BTreeSet;
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Encoder, Instruction, Register};
 
-use crate::mode32::host_supports_mode32;
 use crate::stack32::verify_codes32;
 use crate::state::RCX_INDEX;
-use crate::{AF, CF, Case, Harness, OF, PF, SF, SelectorReach, ZF, asm32};
+use crate::{AF, CF, Case, FixedGroup, OF, PF, SF, SelectorReach, ZF, asm32};
 
 /// SHL/SHR/SAR/SAL with a count other than 1: AF and OF are both undefined.
 const SHIFT: u64 = CF | PF | ZF | SF;
@@ -90,7 +84,7 @@ const ALL: u64 = CF | PF | AF | ZF | SF | OF;
 /// A count above the five-bit mask. `37 & 0x1F` is 5.
 const COUNT_ABOVE_MASK: i32 = 37;
 /// The same for a 16-bit `SHLD`/`SHRD`, where the masked count must also stay
-/// at or below 15 or the SDM stops defining the result. `43 & 0x1F` is 11.
+/// at or below 16 or the SDM stops defining the result. `43 & 0x1F` is 11.
 const COUNT_ABOVE_MASK_16: i32 = 43;
 
 /// A roster under construction: the cases, and the distinct encodings they
@@ -143,6 +137,7 @@ impl Roster {
                 .defined(flags)
                 .cl_shift(width)
                 .of_by_count(width, 0xFF)
+                .with_direct_shift_af()
                 .selector(drawn_cl_count(width)),
         );
     }
@@ -171,6 +166,7 @@ impl Roster {
             Case::mode32(name, bytes)
                 .defined(flags)
                 .of_by_count(width, 0xFF)
+                .with_direct_shift_af()
                 .selector(drawn_cl_count(width)),
         );
     }
@@ -225,6 +221,7 @@ impl Roster {
                 let width = sal_width(code);
                 case.cl_shift(width)
                     .of_by_count(width, 0xFF)
+                    .with_direct_shift_af()
                     .selector(drawn_cl_count(width))
             }
             _ => case,
@@ -272,10 +269,25 @@ fn sal_width(code: Code) -> u64 {
     }
 }
 
-fn run(r: Roster) {
-    let mut h = Harness::new();
-    h.run_all(r.cases);
-    h.finish();
+// Appended *after* every original seeded draw. For the CL forms qualify
+// all 256 input bytes with each incoming CF, not just masked-count classes.
+static RAW_CL_CF: [(u8, bool); 512] = {
+    let mut pairs = [(0, false); 512];
+    let mut i = 0;
+    while i < pairs.len() {
+        pairs[i] = ((i / 2) as u8, i % 2 == 1);
+        i += 1;
+    }
+    pairs
+};
+
+fn counted_cases(mut roster: Roster) -> Vec<Case> {
+    for case in &mut roster.cases {
+        if case.selector.is_some() {
+            case.cl_cf_tail = &RAW_CL_CF;
+        }
+    }
+    roster.cases
 }
 
 // ---------------------------------------------------------------------------
@@ -297,10 +309,7 @@ fn run(r: Roster) {
 /// what came out.
 #[test]
 fn shifts_at_bitness_32() {
-    if !host_supports_mode32() {
-        return;
-    }
-    run(shift_roster());
+    crate::run_fixed_group(FixedGroup::Shifts, counted_cases(shift_roster()));
 }
 
 /// The roster [`shifts_at_bitness_32`] runs. Split out so the two whole-file
@@ -449,10 +458,7 @@ fn shift_roster() -> Roster {
 /// claim — the same asymmetry `shift_cond_forms.rs` documents at 64 bits.
 #[test]
 fn rotates_at_bitness_32() {
-    if !host_supports_mode32() {
-        return;
-    }
-    run(rotate_roster());
+    crate::run_fixed_group(FixedGroup::Rotates, counted_cases(rotate_roster()));
 }
 
 /// The roster [`rotates_at_bitness_32`] runs. Split out so the two whole-file
@@ -563,17 +569,14 @@ fn rotate_roster() -> Roster {
 /// every draw — EBX and EAX are drawn independently in eleven draws out of
 /// sixteen.
 ///
-/// The two 16-bit CL rows are the sequence the module header explains: a 16-bit
-/// double shift whose masked count exceeds 15 has an **undefined result**, not
-/// merely undefined flags, and `Case::cl_max` is not honoured for a Mode32
-/// case, so the count is bounded by an `and ecx, 15` inside the blob instead.
-/// They are `SEQUENCE-ONLY` in the census as a result, and that is the trade.
+/// The two original word CL rows keep their AND preamble. Direct CL rows
+/// that also reach exactly 16 live in `word_double_shifts_at_defined_counts`.
 #[test]
 fn double_shifts_at_bitness_32() {
-    if !host_supports_mode32() {
-        return;
-    }
-    run(double_shift_roster());
+    crate::run_fixed_group(
+        FixedGroup::DoubleShifts,
+        counted_cases(double_shift_roster()),
+    );
 }
 
 /// The roster [`double_shifts_at_bitness_32`] runs. Split out so the two
@@ -628,6 +631,74 @@ fn double_shift_roster() -> Roster {
     );
 
     r
+}
+
+// A distinct case set: no AND, hence no side effect on the incoming AF/CF.
+// Every low-five-bit result in 0..=16 is defined, including exactly 16.
+// All eight aliases in the raw CL byte exercise the same range.
+static WORD_CL_CF: [(u8, bool); 8 * 17 * 2] = {
+    let mut pairs = [(0, false); 8 * 17 * 2];
+    let mut i = 0;
+    while i < pairs.len() {
+        let n = i / 2;
+        pairs[i] = (((n / 17) * 32 + n % 17) as u8, i % 2 == 1);
+        i += 1;
+    }
+    pairs
+};
+
+#[test]
+fn word_double_shifts_at_defined_counts() {
+    // Refuse to run a single undefined count (even if both engines happened
+    // to agree on it), or miss a defined count/carry pair.
+    let mut visits = [[0u8; 2]; 256];
+    for &(raw, carry) in &WORD_CL_CF {
+        visits[usize::from(raw)][usize::from(carry)] += 1;
+    }
+    for (raw, seen) in visits.iter().enumerate() {
+        let expected = u8::from((raw & 31) <= 16);
+        assert_eq!(*seen, [expected; 2], "raw CL {raw:#x}");
+    }
+
+    let mut cases = Vec::new();
+    for (name, code, bytes, reads_cl) in [
+        (
+            "direct shld bx,ax,cl (defined)",
+            Code::Shld_rm16_r16_CL,
+            asm32(|a| a.shld(bx, ax, cl)),
+            true,
+        ),
+        (
+            "direct shld bx,ax,16",
+            Code::Shld_rm16_r16_imm8,
+            asm32(|a| a.shld(bx, ax, 16i32)),
+            false,
+        ),
+        (
+            "direct shrd bx,ax,cl (defined)",
+            Code::Shrd_rm16_r16_CL,
+            asm32(|a| a.shrd(bx, ax, cl)),
+            true,
+        ),
+        (
+            "direct shrd bx,ax,16",
+            Code::Shrd_rm16_r16_imm8,
+            asm32(|a| a.shrd(bx, ax, 16i32)),
+            false,
+        ),
+    ] {
+        verify_codes32(&bytes, name, &[code]);
+        let mut case = Case::mode32(name, bytes).defined(SHIFT);
+        if reads_cl {
+            case = case
+                .pin_gpr(RCX_INDEX, 0x5a5a_0110)
+                .of_by_count(16, 0xff)
+                .with_direct_shift_af();
+            case.cl_cf_tail = &WORD_CL_CF;
+        }
+        cases.push(case);
+    }
+    crate::run_fixed_group(FixedGroup::WordDoubleDefined, cases);
 }
 
 // ---------------------------------------------------------------------------
@@ -810,6 +881,52 @@ fn every_roster() -> Vec<Roster> {
         cmov_roster(),
         setcc_roster(),
     ]
+}
+
+/// Judge the compared AF bits from decoded instructions, not from the
+/// roster metadata used to construct the compare masks.
+#[test]
+fn raw_counts_cover_both_carries_and_compare_af_only_where_defined() {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+    let mut counted = 0;
+    for roster in [shift_roster(), rotate_roster(), double_shift_roster()] {
+        for case in counted_cases(roster) {
+            let insns: Vec<_> = Decoder::new(32, &case.insn, DecoderOptions::NONE)
+                .into_iter()
+                .collect();
+            let subject = insns.last().unwrap();
+            let count_op = subject.op_count() - 1;
+            if subject.op_kind(count_op) != OpKind::Register
+                || subject.op_register(count_op) != Register::CL
+            {
+                assert!(case.cl_cf_tail.is_empty());
+                continue;
+            }
+            counted += 1;
+            let rotates = matches!(
+                subject.mnemonic(),
+                Mnemonic::Rol | Mnemonic::Ror | Mnemonic::Rcl | Mnemonic::Rcr
+            );
+            let mut visits = [[0u8; 2]; 256];
+            for &(raw, carry) in case.cl_cf_tail {
+                visits[usize::from(raw)][usize::from(carry)] += 1;
+            }
+            assert!(visits.iter().all(|pair| *pair == [1, 1]), "{}", case.name);
+            let mut input = crate::X86State::zeroed();
+            for raw in 0..=255 {
+                input.gpr[RCX_INDEX] = 0xa5a5_0000 | raw;
+                // AND before a 16-bit double shift leaves AF undefined
+                // even if the subsequent shift does not change it.
+                assert_eq!(
+                    case.flags_for(&input) & AF != 0,
+                    rotates || (insns.len() == 1 && raw & 31 == 0),
+                    "{}: CL={raw:#x}",
+                    case.name
+                );
+            }
+        }
+    }
+    assert_eq!(counted, 28);
 }
 
 /// The 128 rows this batch is defined by, and no fewer.
