@@ -645,3 +645,126 @@ fn win32_jcc_predicates_match_fixed_branches() {
         "Win32 Jcc: {hardware_rows} native predicate checks, {guest_rows} guest IP/flags/GPR checks"
     );
 }
+
+// Independent Win32 witnesses: the OS loads the test executable; the host only
+// executes the fixed register-only instructions below, never the guest buffer.
+#[cfg(all(windows, target_arch = "x86"))]
+#[test]
+fn win32_conditional_writes_preserve_unselected_bits() {
+    const STATUS: u32 = 0x8d5;
+    // Native instruction and its guest encoding are specified independently.
+    fn native(cc: u8, form: usize, flags: u32, dst: u32, src: u32) -> (u32, u32) {
+        let seed = ((flags & 0xff) << 8) | if flags & 0x800 != 0 { 127 } else { 0 };
+        let (after, out_flags): (u32, u32);
+        macro_rules! fixed {
+            ($op:expr) => {{
+                // SAFETY: no memory operands; the balanced push/pop accesses only our stack.
+                unsafe {
+                    core::arch::asm!("add al, 1", "sahf", $op, "pushfd", "pop eax",
+                        inout("eax") seed => out_flags, inout("edx") dst => after, in("ecx") src);
+                }
+            }};
+        }
+        macro_rules! select {
+            ($($i:literal => $suffix:literal),+) => {
+                match (cc, form) {
+                    $(
+                        ($i, 0) => fixed!(concat!("set", $suffix, " dl")),
+                        ($i, 1) => fixed!(concat!("set", $suffix, " dh")),
+                        ($i, 2) => fixed!(concat!("cmov", $suffix, " dx, cx")),
+                        ($i, 3) => fixed!(concat!("cmov", $suffix, " edx, ecx")),
+                    )+
+                    _ => unreachable!(),
+                }
+            };
+        }
+        select!(0=>"o",1=>"no",2=>"b",3=>"ae",4=>"e",5=>"ne",6=>"be",7=>"a",
+                8=>"s",9=>"ns",10=>"p",11=>"np",12=>"l",13=>"ge",14=>"le",15=>"g");
+        (after, out_flags & STATUS)
+    }
+    let mut e = engine(EngineMode::Mode32);
+    let emit = std::env::var_os("REMU64_PRINT_COND32_ROWS").is_some_and(|s| s == "1");
+    let mut n = 0;
+    for cc in 0..16u8 {
+        for form in 0..4 {
+            let bytes = match form {
+                0 => vec![0x0f, 0x90 + cc, 0xc2],
+                1 => vec![0x0f, 0x90 + cc, 0xc6],
+                2 => vec![0x66, 0x0f, 0x40 + cc, 0xd1],
+                _ => vec![0x0f, 0x40 + cc, 0xd1],
+            };
+            e.memory.write_code(CODE, &bytes).unwrap();
+            let mut outcomes = [false; 2];
+            for bits in 0..64 {
+                let [cf, pf, af, zf, sf, of] = [0, 1, 2, 3, 4, 5].map(|i| bits & (1 << i) != 0);
+                let flags = [(cf, 1), (pf, 4), (af, 16), (zf, 64), (sf, 128), (of, 2048)]
+                    .into_iter()
+                    .filter_map(|(on, mask)| on.then_some(mask))
+                    .sum::<u32>();
+                let take = [
+                    of,
+                    !of,
+                    cf,
+                    !cf,
+                    zf,
+                    !zf,
+                    cf || zf,
+                    !cf && !zf,
+                    sf,
+                    !sf,
+                    pf,
+                    !pf,
+                    sf != of,
+                    sf == of,
+                    zf || sf != of,
+                    !zf && sf == of,
+                ][usize::from(cc)];
+                outcomes[usize::from(take)] = true;
+                for (sample, (dst, src)) in [(0xcafe_abcd, 0x1357_2468), (0x8021_7fa5, 0x72ba_fe39)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let expected = match form {
+                        0 => (dst & !0xff) | u32::from(take),
+                        1 => (dst & !0xff00) | (u32::from(take) << 8),
+                        2 if take => (dst & 0xffff0000) | (src & 0xffff),
+                        3 if take => src,
+                        _ => dst,
+                    };
+                    let (silicon, host_flags) = native(cc, form, flags, dst, src);
+                    assert_eq!(
+                        (silicon, host_flags),
+                        (expected, flags),
+                        "native cc={cc} form={form} flags={flags:#x}"
+                    );
+                    let initial: [u64; 16] = std::array::from_fn(|i| 0xa5b6_c000 + i as u64);
+                    e.cpu.regs = initial;
+                    e.reg_write(Register::ECX, u64::from(src));
+                    e.reg_write(Register::EDX, u64::from(dst));
+                    e.reg_write(Register::RFLAGS, u64::from(0x202 | flags));
+                    let mut want = e.cpu.regs;
+                    want[2] = u64::from(silicon);
+                    e.emu_start(CODE, 0, 0, 1).unwrap();
+                    let ip = e.reg_read(Register::RIP);
+                    let ef = e.reg_read(Register::RFLAGS);
+                    assert_eq!(ip, CODE + bytes.len() as u64);
+                    assert_eq!(ef, u64::from(0x202 | flags));
+                    assert_eq!(
+                        e.cpu.regs, want,
+                        "Remu cc={cc} form={form} flags={flags:#x} sample={sample}"
+                    );
+                    if emit {
+                        println!(
+                            "COND32 {cc} {form} {bits} {sample} {ip} {ef} {:?} {silicon} {host_flags}",
+                            &e.cpu.regs[..8]
+                        );
+                    }
+                    n += 1;
+                }
+            }
+            assert_eq!(outcomes, [true, true]);
+        }
+    }
+    assert_eq!(n, 8192);
+    println!("Win32 SETcc and CMOVcc: {n} full destination and defined-flags comparisons");
+}

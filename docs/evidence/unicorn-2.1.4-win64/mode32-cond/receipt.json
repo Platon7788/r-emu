@@ -1,0 +1,30 @@
+{
+  "checks": 8192,
+  "rows_sha256": "4be08928a4e8c75a129d81822aaf009b86824ba1b24c13f85778736cff7cf110",
+  "binding": "2.1.4",
+  "core_sha256": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1",
+  "guest_mode": 32,
+  "fields": [
+    "EIP",
+    "EFLAGS",
+    "EAX",
+    "ECX",
+    "EDX",
+    "EBX",
+    "ESP",
+    "EBP",
+    "ESI",
+    "EDI"
+  ],
+  "native_fields": [
+    "EDX",
+    "EFLAGS & 0x8d5"
+  ],
+  "controls": {
+    "EFLAGS": "rejected",
+    "EDX": "rejected",
+    "native_EDX": "rejected"
+  },
+  "timed": false,
+  "limits": "Register forms only; fixed operands, not the strict differential seeds or census."
+}
