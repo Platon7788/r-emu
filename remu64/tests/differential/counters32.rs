@@ -5,9 +5,8 @@
 //! A bare `E2` is `Loop_rel8_32_ECX` read as 32-bit code and `Loop_rel8_64_RCX`
 //! read as 64-bit code, and a bare `E3` is `Jecxz_rel8_32` against `Jrcxz_rel8`
 //! — different `Code` variants reaching a different width in remu64's
-//! `loop_counter_width` and a different argument to `execute_jcxz`. All eight
-//! `CODE32` rows execute today and none has ever been compared against silicon
-//! in this mode.
+//! `loop_counter_width` and a different argument to `execute_jcxz`. The eight
+//! `CODE32` rows below are compared against hardware in protected mode.
 //!
 //! But **ECX and RCX cannot be told apart here, and that is architecture rather
 //! than a gap in the roster**. A Mode32 input is narrowed to 32 bits before
@@ -88,9 +87,8 @@
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Decoder, DecoderOptions};
 
-use crate::mode32::host_supports_mode32;
 use crate::stack32::verify_codes32;
-use crate::{BRANCH_NOT_TAKEN, BRANCH_TAKEN, COUNTER_SHAPE, Case, Harness, Mode32Reach, asm32};
+use crate::{BRANCH_NOT_TAKEN, BRANCH_TAKEN, COUNTER_SHAPE, Case, FixedGroup, Mode32Reach, asm32};
 
 /// Index of ECX in a generated state — the register every case here counts in.
 const ECX: usize = 1;
@@ -224,10 +222,6 @@ fn counter(
 /// `LOOP`, `LOOPE`, `LOOPNE` — at both counter widths this mode can select.
 #[test]
 fn the_loop_family_counts_in_ecx() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         counter("loop", Code::Loop_rel8_32_ECX, false, false, |a, l| {
             a.loop_(l)
@@ -261,9 +255,7 @@ fn the_loop_family_counts_in_ecx() {
         ),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(FixedGroup::Loop, cases);
 }
 
 /// `JECXZ` and `JCXZ`: the same register question with no decrement in front of
@@ -274,10 +266,6 @@ fn the_loop_family_counts_in_ecx() {
 /// that stops being read.
 #[test]
 fn the_jcxz_family_tests_ecx() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         counter("jecxz", Code::Jecxz_rel8_32, false, false, |a, l| {
             a.jecxz(l)
@@ -287,9 +275,7 @@ fn the_jcxz_family_tests_ecx() {
         }),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(FixedGroup::Jcxz, cases);
 }
 
 /// An opcode roster by itself does not prove which register supplied the

@@ -1,4 +1,4 @@
-//! Harness-side transport for a *closed* set of protected-mode x87 arithmetic
+//! Harness-side transport for a *closed* set of protected-mode x87 and counter
 //! fixtures. The helper is built from this test binary's embedded C source.
 //! Neither a path to another program nor bytes to execute cross the protocol.
 
@@ -21,14 +21,14 @@ const REQUEST_BYTES: usize = (3 + 8 + 2) * 4 + 8 * 16 + WINDOW;
 const REPLY_BYTES: usize = (4 + 8 + 2) * 4 + 8 * 16 + WINDOW + 4 + MAX_FIXTURE;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-const FORM_COUNT: u32 = 19;
+const FORM_COUNT: u32 = 27;
 
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
         for attempt in 0..128 {
             let path =
-                std::env::temp_dir().join(format!("x87whp-{}-{attempt}", std::process::id()));
+                std::env::temp_dir().join(format!("fixed_whp-{}-{attempt}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Self(path),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -104,11 +104,11 @@ impl WhpWorker {
         let directory = Directory::new();
         fs::write(
             directory.0.join("worker.c"),
-            include_bytes!("../fixtures/x87whp/worker.c"),
+            include_bytes!("../fixtures/fixed_whp/worker.c"),
         )
-        .expect("write embedded x87 WHP fixture");
+        .expect("write embedded fixed WHP fixture");
         let out = cc::windows_registry::find("x86_64-pc-windows-msvc", "cl.exe")
-            .expect("x87 WHP oracle requires the MSVC x64 compiler and Windows SDK")
+            .expect("fixed WHP oracle requires the MSVC x64 compiler and Windows SDK")
             .current_dir(&directory.0)
             .args([
                 "/nologo",
@@ -126,7 +126,7 @@ impl WhpWorker {
             .expect("launch WHP worker compiler");
         assert!(
             out.status.success(),
-            "build x87 WHP worker: {}\n{}{}",
+            "build fixed WHP worker: {}\n{}{}",
             out.status,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
@@ -136,7 +136,7 @@ impl WhpWorker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .expect("start fixed WHP x87 worker");
+            .expect("start fixed WHP worker");
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (requests, rx) = mpsc::channel();
@@ -167,7 +167,7 @@ impl WhpWorker {
         let mut h = hello.as_slice();
         assert_eq!(
             [word(&mut h), word(&mut h)],
-            [MAGIC, 1],
+            [MAGIC, 2],
             "WHP protocol/version"
         );
         Some(worker)
@@ -204,7 +204,10 @@ impl WhpWorker {
             "unmatched WHP fixture size"
         );
         assert_eq!(stack.len(), WINDOW);
-        assert_eq!(input.gpr[4], 0x2000_0c00, "wrong guest ESP for x87 window");
+        assert_eq!(
+            input.gpr[4], 0x2000_0c00,
+            "wrong guest ESP for fixed window"
+        );
         let mut req = Vec::with_capacity(REQUEST_BYTES);
         for x in [MAGIC, self.rows, form] {
             req.extend(x.to_le_bytes());

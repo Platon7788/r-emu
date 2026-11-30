@@ -535,16 +535,6 @@ fn arith_case(
 /// swapping the destination swaps the operand order too.
 #[test]
 fn arithmetic_against_a_register() {
-    #[cfg(target_env = "msvc")]
-    let worker = crate::x87_whp::WhpWorker::try_build();
-    #[cfg(target_env = "msvc")]
-    let legacy = worker.is_none();
-    #[cfg(not(target_env = "msvc"))]
-    let legacy = true;
-    if legacy && !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         arith_case("mode32 fadd st(0), st(1)", Code::Fadd_st0_sti, |a| {
             a.fadd_2(st0, st1)
@@ -613,21 +603,7 @@ fn arithmetic_against_a_register() {
         arith_case("mode32 fscale", Code::Fscale, |a| a.fscale()),
     ];
 
-    let mut h = Harness::new();
-    #[cfg(target_env = "msvc")]
-    {
-        h.x87_whp = worker.map(|worker| (worker, 0));
-    }
-    h.run_all(cases);
-    #[cfg(target_env = "msvc")]
-    if let Some((mut worker, forms)) = h.x87_whp.take() {
-        assert_eq!(forms, 19);
-        let rows = h.iters.checked_mul(forms as usize).unwrap();
-        worker.finish(rows);
-        assert_eq!(h.comparisons, rows);
-        eprintln!("WHP Mode32 x87: {forms} original forms; {rows} completed comparisons");
-    }
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87, cases);
 }
 
 /// `fld A; <op> mem; fstp` at PC = 53, at one memory width throughout.

@@ -1,5 +1,5 @@
 // A private x86 partition, not a general-purpose guest runner. Its only
-// executable memory consists of one of nineteen immutable numeric fixtures.
+// executable memory consists of one of the immutable numeric or counter fixtures.
 // The wire carries an enum and numerical data, never code or addresses.
 #include <windows.h>
 #pragma warning(push)
@@ -33,6 +33,11 @@ static const uint8_t ops[][2] = {{0xd8, 0xc1}, {0xd8, 0xe1}, {0xd8, 0xe9}, {0xd8
                                  {0xde, 0xc1}, {0xde, 0xe9}, {0xde, 0xe1}, {0xde, 0xc9},
                                  {0xde, 0xf9}, {0xde, 0xf1}, {0xd9, 0xfd}};
 static const uint8_t suffix[] = {0xdd, 0x9c, 0x24, 0x40, 0xf9, 0xff, 0xff};
+// Closed, forward-only counter fixtures. ID order matches counters32.rs.
+static const uint8_t counter_ops[] = {0xe2, 0xe2, 0xe1, 0xe1, 0xe0, 0xe0, 0xe3, 0xe3};
+static const uint8_t shape[] = {0x81, 0xe1, 1, 0, 1, 0}; // and ecx, 0x10001
+static const uint8_t arms[] = {0xbf, 0x4e, 0, 0, 0, 0xeb, 5, 0xbf, 0x7a, 0, 0, 0};
+#define FORM_COUNT (ARRAYSIZE(ops) + ARRAYSIZE(counter_ops))
 static const uint8_t zero_prefix[PAGE - WINDOW] = {0};
 typedef struct {
     uint32_t magic, id, form, gpr[8], flags, mxcsr;
@@ -47,11 +52,12 @@ typedef struct {
 C_ASSERT(sizeof(Request) == 3252);
 C_ASSERT(sizeof(Reply) == 3308);
 C_ASSERT(sizeof(prefix) + 2 + 2 + sizeof(suffix) <= 48);
+C_ASSERT(sizeof(shape) + 2 + 1 + 2 + sizeof(arms) <= 48);
 
 static WHV_PARTITION_HANDLE part;
 static uint8_t *code, *data;
-static uint32_t lengths[ARRAYSIZE(ops)];
-static unsigned mapped = ARRAYSIZE(ops);
+static uint32_t lengths[FORM_COUNT];
+static unsigned mapped = FORM_COUNT;
 
 static void check(HRESULT hr, const char *op) {
     if (hr != S_OK) {
@@ -62,7 +68,7 @@ static void check(HRESULT hr, const char *op) {
 #define CHECK(x) check((x), #x)
 static void require(int predicate, const char *why) {
     if (!predicate) {
-        fprintf(stderr, "fixed x87: %s\n", why);
+        fprintf(stderr, "fixed Mode32: %s\n", why);
         exit(4);
     }
 }
@@ -74,27 +80,44 @@ static void emit(const void *p, size_t n) {
 // mappings have no execute permission; the mapped guest code is never writable.
 static void build_images(void) {
     DWORD old;
-    code = VirtualAlloc(NULL, ARRAYSIZE(ops) * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    code = VirtualAlloc(NULL, FORM_COUNT * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     data = VirtualAlloc(NULL, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     require(code != NULL && data != NULL, "VirtualAlloc");
-    for (unsigned i = 0; i < ARRAYSIZE(ops); i++) {
+    for (unsigned i = 0; i < FORM_COUNT; i++) {
         uint8_t *image = code + i * PAGE;
         memset(image, 0xcc, PAGE);
-        memcpy(image, prefix, sizeof(prefix));
-        size_t n = sizeof(prefix);
-        memcpy(image + n, ops[i], 2);
-        n += 2;
-        if (ops[i][0] == 0xdc) {
-            image[n++] = 0xdd;
-            image[n++] = 0xd8;
+        size_t n;
+        if (i < ARRAYSIZE(ops)) {
+            memcpy(image, prefix, sizeof(prefix));
+            n = sizeof(prefix);
+            memcpy(image + n, ops[i], 2);
+            n += 2;
+            if (ops[i][0] == 0xdc) {
+                image[n++] = 0xdd;
+                image[n++] = 0xd8;
+            }
+            memcpy(image + n, suffix, sizeof(suffix));
+            n += sizeof(suffix);
+        } else {
+            unsigned k = i - (unsigned)ARRAYSIZE(ops);
+            memcpy(image, shape, sizeof(shape));
+            n = sizeof(shape);
+            if (counter_ops[k] == 0xe0 || counter_ops[k] == 0xe1) {
+                image[n++] = 0x39; // cmp eax, ebx
+                image[n++] = 0xd8;
+            }
+            if (k % 2)
+                image[n++] = 0x67;
+            image[n++] = counter_ops[k];
+            image[n++] = 7; // taken skips fall-through marker plus jump
+            memcpy(image + n, arms, sizeof(arms));
+            n += sizeof(arms);
         }
-        memcpy(image + n, suffix, sizeof(suffix));
-        n += sizeof(suffix);
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
         image[n] = 0xa2; // intercepted CPUID, never retired
     }
-    require(VirtualProtect(code, ARRAYSIZE(ops) * PAGE, PAGE_READONLY, &old), "code read-only");
+    require(VirtualProtect(code, FORM_COUNT * PAGE, PAGE_READONLY, &old), "code read-only");
 }
 
 static void setup_vp(void) {
@@ -145,11 +168,11 @@ static const WHV_REGISTER_NAME rn[REG_COUNT] = {WHvX64RegisterRax,
 
 static void observe(const Request *q, Reply *o) {
     uint32_t f = q->form;
-    require(f < ARRAYSIZE(ops) && q->gpr[4] == DATA + 0xc00 && (q->flags & ~0xcd5u) == 0x202u &&
+    require(f < FORM_COUNT && q->gpr[4] == DATA + 0xc00 && (q->flags & ~0xcd5u) == 0x202u &&
                 (q->mxcsr & ~0x603fu) == 0x1f80u,
             "invalid form or state");
     if (mapped != f) {
-        if (mapped < ARRAYSIZE(ops))
+        if (mapped < FORM_COUNT)
             CHECK(WHvUnmapGpaRange(part, CODE, PAGE));
         CHECK(WHvMapGpaRange(part, code + f * PAGE, CODE, PAGE,
                              WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagExecute));
@@ -254,7 +277,7 @@ int main(void) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 1};
+    const uint32_t hello[] = {MAGIC, 2};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;
@@ -269,7 +292,7 @@ int main(void) {
         ++rows;
     }
     CHECK(WHvDeleteVirtualProcessor(part, 0));
-    if (mapped < ARRAYSIZE(ops))
+    if (mapped < FORM_COUNT)
         CHECK(WHvUnmapGpaRange(part, CODE, PAGE));
     CHECK(WHvUnmapGpaRange(part, DATA, PAGE));
     CHECK(WHvDeletePartition(part));

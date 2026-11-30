@@ -121,7 +121,7 @@ const DIGESTED_DIRS: &[&str] = &[
     "xtask/src/corpus/fixtures",
     "rdex/tests/probe_fixture",
     "remu64/tests/fixtures/rep32",
-    "remu64/tests/fixtures/x87whp",
+    "remu64/tests/fixtures/fixed_whp",
 ];
 
 /// FNV-1a's offset basis. Not cryptographic and not trying to be — the
@@ -803,7 +803,7 @@ mod tests {
             "rdex/tests/probe_fixture/harness32.s",
             "remu64/tests/fixtures/rep32/worker.c",
             "remu64/tests/fixtures/rep32/fixed.asm",
-            "remu64/tests/fixtures/x87whp/worker.c",
+            "remu64/tests/fixtures/fixed_whp/worker.c",
         ] {
             assert!(
                 tree.files.iter().any(|(rel, _)| rel == want),

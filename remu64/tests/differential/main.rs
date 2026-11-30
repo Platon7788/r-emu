@@ -607,6 +607,8 @@ mod evex_forms;
 mod exclusions;
 mod faults;
 mod final_forms;
+#[cfg(target_env = "msvc")]
+mod fixed_whp;
 mod floats;
 mod fma;
 mod legacy_shift_count;
@@ -635,8 +637,6 @@ mod vex_shift_count;
 mod vex_vector_forms;
 mod x87;
 mod x87_mode32;
-#[cfg(target_env = "msvc")]
-mod x87_whp;
 mod xsave;
 
 use std::collections::{BTreeMap, HashSet};
@@ -2454,7 +2454,7 @@ pub struct Harness {
     /// Mode32 case never builds one.
     mode32: Option<Mode32Oracle>,
     #[cfg(target_env = "msvc")]
-    x87_whp: Option<(x87_whp::WhpWorker, u32)>,
+    fixed_whp: Option<(fixed_whp::WhpWorker, std::ops::Range<u32>)>,
     seed: u64,
     iters: usize,
     failures: Vec<String>,
@@ -3758,13 +3758,56 @@ impl Default for Harness {
     }
 }
 
+/// Each range names only immutable programs built into the hardware worker.
+/// The returned instruction bytes must also match the original case on every draw.
+#[derive(Clone, Copy, Debug)]
+enum FixedGroup {
+    X87,
+    Loop,
+    Jcxz,
+}
+
+fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
+    #[cfg(target_env = "msvc")]
+    let worker = fixed_whp::WhpWorker::try_build();
+    #[cfg(target_env = "msvc")]
+    let legacy = worker.is_none();
+    #[cfg(not(target_env = "msvc"))]
+    let legacy = true;
+    if legacy && !mode32::host_supports_mode32() {
+        return;
+    }
+    let forms = match group {
+        FixedGroup::X87 => 0..19u32,
+        FixedGroup::Loop => 19..25,
+        FixedGroup::Jcxz => 25..27,
+    };
+    let count = forms.len();
+    assert_eq!(cases.len(), count, "{group:?} roster");
+    let mut h = Harness::new();
+    #[cfg(target_env = "msvc")]
+    {
+        h.fixed_whp = worker.map(|worker| (worker, forms));
+    }
+    h.run_all(cases);
+    #[cfg(target_env = "msvc")]
+    if let Some((mut worker, remaining)) = h.fixed_whp.take() {
+        assert!(remaining.is_empty(), "unused {group:?} fixture");
+        let rows = h.iters.checked_mul(count).unwrap();
+        worker.finish(rows);
+        assert_eq!(h.comparisons, rows);
+        eprintln!("WHP Mode32 {group:?}: {count} original forms; {rows} completed comparisons");
+    }
+    h.finish();
+}
+
 impl Harness {
     pub fn new() -> Self {
         Self {
             oracle: NativeOracle::new(),
             mode32: None,
             #[cfg(target_env = "msvc")]
-            x87_whp: None,
+            fixed_whp: None,
             seed: env_num("REMU64_DIFF_SEED", DEFAULT_SEED),
             iters: env_num("REMU64_DIFF_ITERS", DEFAULT_ITERS as u64) as usize,
             failures: Vec::new(),
@@ -3874,12 +3917,10 @@ impl Harness {
             && matches!(case.insn.as_slice(), [0xfa | 0xfb]))
         .then(veh::FixedWorker::build);
         #[cfg(target_env = "msvc")]
-        let whp_form = self.x87_whp.as_mut().map(|(_, next)| {
-            let form = *next;
-            assert!(form < 19);
-            *next += 1;
-            form
-        });
+        let whp_form = self
+            .fixed_whp
+            .as_mut()
+            .map(|(_, forms)| forms.next().expect("more cases than fixed WHP fixtures"));
         #[cfg(target_env = "msvc")]
         let fixed_page = fixed
             .as_ref()
@@ -4090,7 +4131,7 @@ impl Harness {
             let privilege_fault: Option<veh::HostFault> = None;
             #[cfg(target_env = "msvc")]
             let whp_result = whp_form.map(|form| {
-                self.x87_whp
+                self.fixed_whp
                     .as_mut()
                     .unwrap()
                     .0
