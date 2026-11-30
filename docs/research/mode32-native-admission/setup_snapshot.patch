@@ -1,0 +1,19 @@
+--- a/remu64/tests/differential/oracle.rs
++++ b/remu64/tests/differential/oracle.rs
+@@ -1142,2 +1142,16 @@
+                 .map(|saved| saved as u32 == self.compat_stack());
++            #[link(name = "setup_snapshot", kind = "static")]
++            unsafe extern "C" {
++                fn setup_snapshot(flags: *const u8, slot: *const u8, body: *const u8,
++                                  expected: *const u8, n: usize) -> u32;
++            }
++            if flags_push {
++                // All pointers refer to owned allocations; never from the fault record.
++                let bits = unsafe { setup_snapshot(
++                    self.data.add((OFF_IN + OFF_RFLAGS) as usize),
++                    (self.compat_stack() - 4) as usize as *const u8,
++                    self.code.add(OFF_BODY32),
++                    self.setup_image.as_ptr(), self.setup_image.len()) };
++                eprintln!("post-return snapshot: flags_page_rw={} push_page_rw={} setup_bytes_match={}", bits&1!=0, bits&2!=0, bits&4!=0);
++            }
+             let _ = crate::write_native_witness(

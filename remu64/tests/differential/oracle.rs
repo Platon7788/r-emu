@@ -763,6 +763,24 @@ const OFF_ENTRY: usize = 0x0010;
 const OFF_BODY32: usize = 0x0400;
 const OFF_TRAMPOLINE: usize = 0x1000;
 
+/// Decode from the known 32-bit body boundary, never from an exception PC
+/// that could point inside an instruction. Only called for diagnostics.
+fn recorded_setup_instruction(bytes: &[u8], start: u64, pc: u64) -> Option<iced_x86::Instruction> {
+    use iced_x86::{Decoder, DecoderOptions};
+    if pc.checked_sub(start)? >= bytes.len() as u64 {
+        return None;
+    }
+    for insn in Decoder::with_ip(32, bytes, start, DecoderOptions::NONE) {
+        if insn.is_invalid() || insn.ip() > pc {
+            break;
+        }
+        if insn.ip() == pc {
+            return Some(insn);
+        }
+    }
+    None
+}
+
 /// `NativeOracle` one mode down: the same save/load/execute/capture stub, with
 /// a compatibility-mode excursion wrapped around the middle of it. See this
 /// file's header for what differs and why.
@@ -772,6 +790,9 @@ pub struct Mode32Oracle {
     control_stack: CompatStack,
     /// Half-open extent of the guest bytes in the final assembler layout.
     guest_bounds: Option<(u64, u64)>,
+    /// Final assembler output up to (never including) the guest, kept as
+    /// ordinary data. No executable page or fault address is dereferenced.
+    setup_image: Vec<u8>,
     /// What the host did instead of finishing the last [`Self::run`].
     /// Same contract as [`NativeOracle::last_fault`].
     fault: Option<HostFault>,
@@ -801,6 +822,7 @@ impl Mode32Oracle {
             code,
             control_stack: CompatStack::new(),
             guest_bounds: None,
+            setup_image: Vec::new(),
             fault: None,
         }
     }
@@ -835,6 +857,7 @@ impl Mode32Oracle {
     /// fault is a [`super::veh::HostFault`] rather than a process death.
     pub fn compile(&mut self, insn: &[u8]) -> Result<(), IcedError> {
         self.guest_bounds = None;
+        self.setup_image.clear();
         self.fault = None;
         let code = self.code as u64;
         let body32 = code + OFF_BODY32 as u64;
@@ -873,6 +896,8 @@ impl Mode32Oracle {
         }
         // body32_stub emits the input verbatim with db(); the slot check above
         // bounds the entire encoded body, including this range.
+        self.setup_image
+            .extend_from_slice(&body[..(guest_start - body32) as usize]);
         self.guest_bounds = Some((guest_start, guest_start + insn.len() as u64));
         Ok(())
     }
@@ -1096,9 +1121,31 @@ impl Mode32Oracle {
                 "capture_or_return"
             };
             let (case, iter) = draw.unzip();
+            let site =
+                recorded_setup_instruction(&self.setup_image, base + OFF_BODY32 as u64, f.address);
+            let op = site.map(|i| i.code());
+            // Only interpret input registers for the exact staged FLAGS push,
+            // not for other stack operations (or synthetic/unavailable data).
+            let flags_push = site.is_some_and(|i| {
+                i.code() == iced_x86::Code::Push_rm32
+                    && i.op0_kind() == iced_x86::OpKind::Memory
+                    && i.memory_segment() == iced_x86::Register::DS
+                    && i.memory_base() == iced_x86::Register::EAX
+                    && i.memory_index() == iced_x86::Register::None
+                    && i.memory_displacement32() == OFF_RFLAGS as u32
+            });
+            let expected_eax =
+                flags_push.then(|| f.rax as u32 == self.data_base() as u32 + OFF_IN as u32);
+            let expected_esp = f
+                .rsp
+                .filter(|_| flags_push)
+                .map(|saved| saved as u32 == self.compat_stack());
             let _ = crate::write_native_witness(
                 &mut std::io::stderr().lock(),
-                format_args!("mode=32 phase={phase} case={case:?} draw={iter:?}"),
+                format_args!(
+                    "mode=32 phase={phase} case={case:?} draw={iter:?} recorded_setup_op={op:?} context_cs={:#x} context_ss={:#x} flags_source_base_matches={expected_eax:?} control_stack_top_matches={expected_esp:?}",
+                    f.cs, f.ss
+                ),
                 &f,
             );
             panic!(
@@ -1615,6 +1662,22 @@ mod admission_context {
     }
 
     #[test]
+    fn setup_opcode_requires_an_exact_complete_instruction_in_the_retained_prefix() {
+        use iced_x86::Code;
+        let ip = 0x3000;
+        // The middle byte would decode independently as NOP; the final 0F
+        // is incomplete. Neither is evidence for an instruction boundary.
+        let bytes = [0x6a, 0x90, 0x90, 0x0f];
+        let op = |at| super::recorded_setup_instruction(&bytes, ip, at).map(|i| i.code());
+        assert_eq!(op(ip), Some(Code::Pushd_imm8));
+        assert_eq!(op(ip + 2), Some(Code::Nopd));
+        for at in [0, ip - 1, ip + 1, ip + 3, ip + 4, u64::MAX] {
+            assert_eq!(op(at), None);
+        }
+        assert_eq!(super::recorded_setup_instruction(&[], ip, ip), None);
+    }
+
+    #[test]
     fn setup_ends_at_the_first_guest_byte_in_the_final_encoding() {
         use super::{Mode32Oracle, OFF_BODY32, OFF_TRAMPOLINE};
         use iced_x86::{Decoder, DecoderOptions, Mnemonic};
@@ -1662,6 +1725,7 @@ mod admission_context {
             rsi: 0,
             rdi: 0,
             rax: 0,
+            rsp: None,
             eflags: 0,
             access: None,
             cs: 0,

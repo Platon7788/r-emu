@@ -437,22 +437,19 @@ fn absolute_disp32_is_not_rip_relative() {
 /// either way, since `compare` adds it to every case's mask.
 #[test]
 fn salc_exists_only_outside_long_mode() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let name = "salc";
     let bytes = asm32(|a| a.salc());
     assert_eq!(bytes, vec![0xD6], "{name}: SALC is the single byte D6");
     decode32(&bytes, name, Mnemonic::Salc);
 
-    let mut h = Harness::new();
-    h.run_all(vec![
-        Case::mode32(name, bytes)
-            .defined(ALL)
-            .reaching(Mode32Reach::Carry),
-    ]);
-    h.finish();
+    crate::run_fixed_group(
+        crate::FixedGroup::Salc,
+        vec![
+            Case::mode32(name, bytes)
+                .defined(ALL)
+                .reaching(Mode32Reach::Carry),
+        ],
+    );
 }
 
 /// The claim the whole file rests on, stated as an assertion rather than as

@@ -130,6 +130,7 @@ const CONTEXT_RIP: usize = 0xF8;
 /// faults with three known values in those three registers.
 const CONTEXT_RAX: usize = 0x78;
 const CONTEXT_RCX: usize = 0x80;
+const CONTEXT_RSP: usize = 0x98;
 const CONTEXT_RSI: usize = 0xA8;
 const CONTEXT_RDI: usize = 0xB0;
 /// Offset of `EFlags` (DWORD) in the x64 `CONTEXT`, immediately above the six
@@ -210,6 +211,9 @@ pub struct HostFault {
     /// without this a case for it would compare nothing that the iterations
     /// before the fault actually did.
     pub rax: u64,
+    /// Saved stack pointer from the native x64 CONTEXT. The fixed PE32 REP
+    /// witness does not transmit this field, so its value remains unknown.
+    pub rsp: Option<u64>,
     /// `CONTEXT.EFlags` at the fault, including `RF` (`0x10000`), which the
     /// dispatch sets and which no comparison should look at. Compare the
     /// status bits and `DF`, which is what `state::STATE_FLAGS` names.
@@ -327,6 +331,7 @@ unsafe extern "system" fn handler(info: *mut ExceptionPointers) -> i32 {
                 address,
                 rip: reg(CONTEXT_RIP),
                 rax: reg(CONTEXT_RAX),
+                rsp: Some(reg(CONTEXT_RSP)),
                 eflags: ((*info).context.add(CONTEXT_EFLAGS) as *const u32).read(),
                 rcx: reg(CONTEXT_RCX),
                 rsi: reg(CONTEXT_RSI),
@@ -1000,6 +1005,9 @@ mod rep_state_at_a_fault {
                 let fault = oracle
                     .last_fault()
                     .expect("the host skipped the source read");
+                // The fixed CMOV memory read does not adjust the guest stack.
+                // This checks the saved x64 CONTEXT slot with a known input.
+                assert_eq!(fault.rsp, Some(input.gpr[RSP_INDEX]), "{name}: fault RSP");
                 assert_eq!(fault.code, 0xC000_0005);
                 assert_eq!(
                     fault.access,

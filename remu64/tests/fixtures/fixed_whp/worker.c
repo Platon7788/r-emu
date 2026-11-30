@@ -72,7 +72,8 @@ static const uint8_t cc_by_name[] = {7, 3, 2, 6, 4, 15, 13, 12, 14, 5, 1, 11, 9,
 #define FIRST_JCC (FIRST_ARITH + ARRAYSIZE(arith))
 #define FIRST_CMOV (FIRST_JCC + 2 * ARRAYSIZE(cc_by_name))
 #define FIRST_SET (FIRST_CMOV + 2 * ARRAYSIZE(cc_by_name))
-#define FORM_COUNT (FIRST_SET + ARRAYSIZE(cc_by_name))
+#define FORM_SALC (FIRST_SET + ARRAYSIZE(cc_by_name))
+#define FORM_COUNT (FORM_SALC + 1)
 static const uint8_t zero_prefix[PAGE - WINDOW] = {0};
 typedef struct {
     uint32_t magic, id, form, gpr[8], flags, mxcsr;
@@ -187,12 +188,15 @@ static void build_images(void) {
             image[n++] = 0x0f;
             image[n++] = (uint8_t)(0x40 + cc_by_name[k / 2]);
             image[n++] = 0xd8; // (e)bx, (e)ax
-        } else {
+        } else if (i < FORM_SALC) {
             unsigned k = i - (unsigned)FIRST_SET;
             n = 0;
             image[n++] = 0x0f;
             image[n++] = (uint8_t)(0x90 + cc_by_name[k]);
             image[n++] = 0xc3; // bl
+        } else {
+            image[0] = 0xd6; // SALC: AL follows incoming CF; no flags written
+            n = 1;
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;

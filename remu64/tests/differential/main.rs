@@ -2703,6 +2703,7 @@ fn native_fault_report_preserves_two_address_spaces_and_independent_rip() {
         rsi: 0,
         rdi: 0,
         rax: 0,
+        rsp: None,
         eflags: 0,
         access: None,
         cs: 0,
@@ -3777,6 +3778,7 @@ enum FixedGroup {
     Jcc,
     Cmovcc,
     Setcc,
+    Salc,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3801,6 +3803,7 @@ fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
         FixedGroup::Jcc => 79..111,
         FixedGroup::Cmovcc => 111..143,
         FixedGroup::Setcc => 143..159,
+        FixedGroup::Salc => 159..160,
     };
     let count = forms.len();
     #[cfg(target_env = "msvc")]
@@ -5903,6 +5906,7 @@ mod fault_access_controls {
             rsi: 0,
             rdi: 0,
             rax: 0,
+            rsp: None,
             eflags: 0,
             cs: 0,
             ss: 0,

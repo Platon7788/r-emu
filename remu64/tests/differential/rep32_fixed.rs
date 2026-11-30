@@ -336,6 +336,7 @@ impl Worker {
             rsi: v(10),
             rdi: v(11),
             rax: v(8),
+            rsp: None,
             eflags: words[12],
             cs: words[13] as u16,
             ss: words[14] as u16,
