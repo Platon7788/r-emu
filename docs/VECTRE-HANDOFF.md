@@ -4064,3 +4064,18 @@ Haswell profile matched 3,777; three specific forms differed. The independent
 formula and the guest-visible flags check, exact scope, frozen inputs and
 replay commands are in the [BMI32 receipt](evidence/unicorn-2.1.4-win64/mode32-bmi/README.md).
 This is not an all-ISA verdict or a strict-gate waiver.
+
+### Unmasked 256-bit move stores across a page boundary
+
+A full-width YMM move store (for example `VMOVDQU [rdi],ymm0`) now reaches
+`on_mem_write` **once**, with the start address and all 32 little-endian bytes.
+Previously it reported two independent 16-byte attempts; if only the second
+faulted, the low half could already be in guest memory. OwnedMemory and
+CowMemory now check the whole write before committing either half. The fault
+still identifies the first refused byte and the number of bytes outstanding.
+A write-hook event records an **attempt**, not a completed write. Clients
+that formerly paired two 16-byte events should use the supplied slice length.
+
+This is a fault/repair guarantee for this move path, not a concurrency guarantee
+or a change to masked, scattered or repeated stores. Nor does it change the
+post-error scalar RIP contract. See the [hardware witness](evidence/ymm-page-store/README.md).

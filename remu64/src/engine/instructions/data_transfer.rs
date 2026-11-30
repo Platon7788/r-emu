@@ -423,11 +423,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             (OpKind::Memory, OpKind::Register) => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                // The `#GP` an aligned form raises lands before the first of
-                // the two 128-bit halves a 256-bit store writes, because
-                // `write_ymm_memory` computes the address before it writes
-                // anything: a `#GP` means the instruction did not happen, and a
-                // half-written destination is not that.
+                // Both widths check alignment before issuing the store.
                 if is_256 {
                     let value = self.engine.cpu.try_read_ymm(src_reg)?;
                     self.write_ymm_memory(inst, 0, value)

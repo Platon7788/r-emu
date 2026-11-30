@@ -2306,3 +2306,105 @@ fn a_backing_whose_two_lookups_disagree_still_cannot_commit_half_a_store() {
         "the half the commit walk could have written must not have been written: the check has to ask the lookup the commit will use"
     );
 }
+
+/// A VMOVDQU store is one memory operand, not a pair of independent XMM stores.
+#[test]
+fn ymm_store_does_not_commit_a_prefix_on_a_page_fault() {
+    #[derive(Default)]
+    struct Writes(Vec<(u64, Vec<u8>)>);
+    impl<M: MemoryTrait> HookManager<M> for Writes {
+        fn on_mem_write(&mut self, _: &mut Engine<M>, at: u64, data: &[u8]) -> remu64::Result<()> {
+            self.0.push((at, data.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn check<M: MemoryTrait>(mut e: Engine<M>, near: usize, protected: bool) {
+        let bytes: [u8; 32] = std::array::from_fn(|i| (i + 1) as u8);
+        let site = READ_ONLY - near as u64;
+        e.reg_write(Register::EDI, site);
+        e.ymm_write(
+            Register::YMM0,
+            [
+                u128::from_le_bytes(bytes[..16].try_into().unwrap()),
+                u128::from_le_bytes(bytes[16..].try_into().unwrap()),
+            ],
+        );
+        let mut writes = Writes::default();
+        let result = e.emu_start_with_hooks(CODE, CODE + 4, 0, 1, &mut writes);
+        let mut before = [0; 32];
+        e.memory.read(READ_ONLY - 32, &mut before).unwrap();
+        assert_eq!(
+            before, [0xa5; 32],
+            "partial YMM store: {near} writable bytes"
+        );
+        match result.unwrap_err() {
+            EmulatorError::PermissionDenied {
+                address,
+                size,
+                kind,
+            } if protected => {
+                assert_eq!(
+                    (address, size, kind),
+                    (READ_ONLY, 32 - near, AccessKind::Write)
+                );
+            }
+            EmulatorError::UnmappedMemory {
+                address,
+                size,
+                kind,
+            } if !protected => {
+                assert_eq!(
+                    (address, size, kind),
+                    (READ_ONLY, 32 - near, AccessKind::Write)
+                );
+            }
+            other => panic!("wrong YMM store fault: {other:?}"),
+        }
+        assert_eq!(writes.0, [(site, bytes.to_vec())]);
+        if protected {
+            e.memory
+                .protect(READ_ONLY, 0x1000, Permission::ALL)
+                .unwrap();
+        } else {
+            e.memory.map(READ_ONLY, 0x1000, Permission::ALL).unwrap();
+        }
+        // Reissue the known store after repairing the page. Check both outside bytes too.
+        writes.0.clear();
+        e.emu_start_with_hooks(CODE, CODE + 4, 0, 1, &mut writes)
+            .unwrap();
+        let mut after = [0; 34];
+        e.memory.read(site - 1, &mut after).unwrap();
+        assert_eq!(
+            (after[0], &after[1..33], after[33]),
+            (0xa5, bytes.as_slice(), 0)
+        );
+        assert_eq!(writes.0, [(site, bytes.to_vec())]);
+    }
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        for near in [16, 1, 15, 17, 31] {
+            for protected in [false, true] {
+                let base = || {
+                    let mut base = OwnedMemory::new();
+                    base.map(CODE, 0x1000, Permission::ALL).unwrap();
+                    base.write(CODE, &[0xc5, 0xfe, 0x7f, 0x07]).unwrap(); // vmovdqu [edi/rdi],ymm0
+                    base.map(DATA, 0x1000, Permission::ALL).unwrap();
+                    base.write(READ_ONLY - 32, &[0xa5; 32]).unwrap();
+                    if protected {
+                        base.map(READ_ONLY, 0x1000, Permission::READ).unwrap();
+                    }
+                    base
+                };
+                check(Engine::new_memory(mode, base()), near, protected);
+                check(
+                    Engine::new_memory(mode, CowMemory::new(base())),
+                    near,
+                    protected,
+                );
+                let mut metered = Engine::new_memory(mode, CowMemory::new(base()));
+                metered.set_host_byte_limit(Some(4 * 4096)).unwrap();
+                check(metered, near, protected);
+            }
+        }
+    }
+}

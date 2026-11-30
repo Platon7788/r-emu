@@ -3753,11 +3753,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ) -> Result<()> {
         let addr = self.calculate_memory_address(inst, operand_idx)?;
 
-        // Write 256 bits (32 bytes) to memory as two 128-bit values
-        self.write_memory_128(addr, data[0])?;
-        self.write_memory_128(addr + 16, data[1])?;
-
-        Ok(())
+        // One guest store: let the backing validate the entire range before
+        // committing either lane. The hook sees the same operand as memory.
+        let mut bytes = [0; 32];
+        bytes[..16].copy_from_slice(&data[0].to_le_bytes());
+        bytes[16..].copy_from_slice(&data[1].to_le_bytes());
+        self.mem_write_with_hooks(addr, &bytes)
     }
 
     fn read_memory_32(&mut self, addr: u64) -> Result<u32> {
@@ -4114,7 +4115,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// of an instruction somebody fixed.
     ///
     /// It runs **before** the address is handed back, so it runs before any
-    /// read and before the first half of a two-part 256-bit store: a `#GP`
+    /// read and before a 256-bit store reaches its memory hook: a `#GP`
     /// means the instruction did not happen, and a half-written destination is
     /// not that.
     fn calculate_memory_address(&mut self, inst: &Instruction, operand_idx: u32) -> Result<u64> {
