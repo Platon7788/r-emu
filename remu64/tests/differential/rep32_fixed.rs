@@ -1,0 +1,306 @@
+// Test-only x86 worker. Its code is fixed at build time; stdin carries only
+// a bounded selector, registers, and one page of data. Never accept a cached
+// binary: compile from the sources embedded in this exact differential test.
+use std::{
+    fs,
+    io::{self, ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, Sender},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const MAGIC: u32 = 0x32504552;
+const LIMIT: Duration = Duration::from_secs(30);
+const ROW_BYTES: usize = 16 * 4 + PAGE as usize;
+
+// A dedicated thread pumps both pipes. In particular, waiting for a reply
+// can time out even if the child stops reading its input mid-frame.
+struct Session {
+    child: Child,
+    requests: Option<Sender<Vec<u8>>>,
+    responses: Receiver<io::Result<Vec<u8>>>,
+    pump: Option<JoinHandle<()>>,
+}
+impl Session {
+    fn new(path: &Path) -> Self {
+        let mut child = Command::new(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("launch fixed x86 REP witness");
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let (requests, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, responses) = mpsc::channel();
+        let pump = thread::spawn(move || {
+            let exchange = || -> io::Result<()> {
+                let mut read_frame = |n| -> io::Result<Vec<u8>> {
+                    let mut data = vec![0; n];
+                    output.read_exact(&mut data)?;
+                    Ok(data)
+                };
+                let send = |data| {
+                    tx.send(Ok(data))
+                        .map_err(|_| io::Error::from(ErrorKind::BrokenPipe))
+                };
+                send(read_frame(16)?)?;
+                for row in rx {
+                    input.write_all(&row)?;
+                    input.flush()?;
+                    send(read_frame(ROW_BYTES)?)?;
+                }
+                drop(input);
+                let footer = read_frame(8)?;
+                let mut extra = [0u8; 1];
+                if output.read(&mut extra)? != 0 {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "trailing PE32 data"));
+                }
+                send(footer)
+            };
+            if let Err(e) = exchange() {
+                let _ = tx.send(Err(e));
+            }
+        });
+        Self {
+            child,
+            requests: Some(requests),
+            responses,
+            pump: Some(pump),
+        }
+    }
+    fn receive(&self) -> Vec<u8> {
+        self.responses
+            .recv_timeout(LIMIT)
+            .expect("missing or late PE32 response")
+            .expect("incomplete PE32 response")
+    }
+    fn finish(&mut self, n: usize) {
+        drop(self.requests.take());
+        let end = self.receive();
+        let expected = [MAGIC, u32::try_from(n).unwrap()];
+        assert_eq!(
+            end,
+            expected
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+            "PE32 completion count"
+        );
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll PE32") {
+                assert!(status.success(), "PE32 final status {status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "PE32 did not exit");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        drop(self.requests.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(p) = self.pump.take() {
+            let _ = p.join();
+        }
+    }
+}
+
+pub(super) struct Worker {
+    dir: PathBuf,
+    rows: usize,
+    base: u32,
+    session: Option<Session>,
+}
+
+impl Worker {
+    pub(super) fn base(&self) -> u64 {
+        u64::from(self.base)
+    }
+    pub(super) fn finish(&mut self, expected: usize) {
+        assert_eq!(self.rows, expected);
+        self.session.as_mut().unwrap().finish(expected);
+    }
+    pub(super) fn build() -> Self {
+        let root = std::env::temp_dir();
+        let pid = std::process::id();
+        let dir = (0u32..128)
+            .find_map(|n| {
+                let p = root.join(format!("rep32-{pid}-{n}"));
+                match fs::create_dir(&p) {
+                    Ok(()) => Some(p),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("creating PE32 fixture directory: {e}"),
+                }
+            })
+            .expect("no fresh directory for PE32 witness");
+        let mut worker = Self {
+            dir,
+            rows: 0,
+            session: None,
+            base: 0,
+        };
+        fs::write(
+            worker.dir.join("fixed.asm"),
+            include_bytes!("../fixtures/rep32/fixed.asm"),
+        )
+        .unwrap();
+        fs::write(
+            worker.dir.join("worker.c"),
+            include_bytes!("../fixtures/rep32/worker.c"),
+        )
+        .unwrap();
+        for (tool, args) in [
+            (
+                "ml.exe",
+                &["/nologo", "/c", "/Fofixed.obj", "fixed.asm"][..],
+            ),
+            (
+                "cl.exe",
+                &[
+                    "/nologo",
+                    "/O2",
+                    "/W4",
+                    "/WX",
+                    "worker.c",
+                    "fixed.obj",
+                    "/Ferep32.exe",
+                ][..],
+            ),
+        ] {
+            let out = cc::windows_registry::find("i686-pc-windows-msvc", tool)
+                .unwrap_or_else(|| panic!("PE32 REP oracle requires the MSVC x86 tool {tool}"))
+                .current_dir(&worker.dir)
+                .args(args)
+                .output()
+                .expect("launch PE32 build tool");
+            assert!(
+                out.status.success(),
+                "{tool}: {}\n{}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let session = Session::new(&worker.dir.join("rep32.exe"));
+        let hello = session.receive();
+        let (words, tail) = hello.as_chunks::<4>();
+        assert!(tail.is_empty() && words.len() == 4);
+        let vals: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
+        assert_eq!(vals[0], MAGIC);
+        assert_eq!(vals[2..], [0x14c, 0x8664], "worker/native architecture");
+        worker.base = vals[1];
+        assert!((0x10000000..0x20000000).contains(&worker.base) && worker.base & 65535 == 0);
+        worker.session = Some(session);
+        worker
+    }
+    pub(super) fn observe(&mut self, plan: &Plan) -> (HostFault, Vec<u8>) {
+        let id = u32::try_from(self.rows).expect("PE32 row identifier");
+        let b = &plan.bytes;
+        let (word, prefix, opcode) = match b.as_slice() {
+            [prefix, op] => (false, *prefix, *op),
+            [0x66, prefix, op] => (true, *prefix, *op),
+            _ => panic!("not a fixed REP fixture: {b:x?}"),
+        };
+        let family = match opcode & !1 {
+            0xa4 => 0,
+            0xaa => 1,
+            0xac => 2,
+            0xae => 3,
+            0xa6 => 4,
+            _ => panic!("unsupported fixed REP form {opcode:x}"),
+        };
+        let width = match (word, opcode & 1) {
+            (false, 0) => 0,
+            (true, 1) => 1,
+            (false, 1) => 2,
+            _ => panic!("bad word prefix"),
+        };
+        let op = family * 6
+            + width * 2
+            + match prefix {
+                0xf3 => 0,
+                0xf2 => 1,
+                _ => panic!("bad repeat prefix"),
+            };
+        let checked = |n: u64| u32::try_from(n).unwrap();
+        let header = [
+            0x32504552,
+            id,
+            self.base,
+            op,
+            checked(plan.rax),
+            checked(plan.rcx),
+            checked(plan.rsi),
+            checked(plan.rdi),
+            checked(plan.rflags()),
+        ];
+        assert_eq!(plan.page.len(), PAGE as usize);
+        let mut input = Vec::with_capacity(36 + PAGE as usize);
+        for x in header {
+            input.extend(x.to_le_bytes());
+        }
+        input.extend(&plan.page);
+        // No executable path or instruction bytes are accepted over the pipe.
+        let session = self.session.as_ref().unwrap();
+        session
+            .requests
+            .as_ref()
+            .unwrap()
+            .send(input)
+            .expect("send PE32 observation");
+        let raw = session.receive();
+        assert_eq!(
+            raw.len(),
+            16 * 4 + PAGE as usize,
+            "{}: incomplete/extra observation",
+            plan.name
+        );
+        let mut words = [0u32; 16];
+        for (x, chunk) in words.iter_mut().zip(raw[..64].as_chunks::<4>().0) {
+            *x = u32::from_le_bytes(*chunk);
+        }
+        assert_eq!(&words[..3], &[header[0], id, op], "row identity");
+        let mut packed = [0u8; 4];
+        packed[..b.len()].copy_from_slice(b);
+        assert_eq!(
+            words[15],
+            u32::from_le_bytes(packed),
+            "measured instruction bytes"
+        );
+        let v = |i: usize| u64::from(words[i]);
+        let host = HostFault {
+            in_stub: true,
+            offset: 0,
+            code: words[5],
+            address: v(4),
+            rip: v(3),
+            rcx: v(9),
+            rsi: v(10),
+            rdi: v(11),
+            rax: v(8),
+            eflags: words[12],
+            cs: words[13] as u16,
+            ss: words[14] as u16,
+            access: Some(HostAccess {
+                kind: v(6),
+                address: v(7),
+            }),
+        };
+        self.rows += 1;
+        (host, raw[64..].to_vec())
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        drop(self.session.take());
+        if let Err(e) = fs::remove_dir_all(&self.dir) {
+            eprintln!("PE32 fixture cleanup {}: {e}", self.dir.display());
+        }
+    }
+}

@@ -60,6 +60,10 @@ criterion = { version = "0.8", default-features = false, features = [
     "cargo_bench_support",
 ] }
 
+[target.'cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))'.dev-dependencies]
+# Locate the same MSVC tools used by rdex's C++ test fixtures; never linked into the engine.
+cc = "1.11.2"
+
 # The two bench targets, and the reason there are two rather than one.
 #
 # `engine` is criterion: sampling, outlier detection, and a comparison against

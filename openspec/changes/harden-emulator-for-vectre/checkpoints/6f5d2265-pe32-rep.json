@@ -1,0 +1,123 @@
+{
+  "base": "6f5d2265",
+  "scored": 392,
+  "calibration": 2,
+  "group_pass": 6,
+  "roster": {
+    "passed": 18,
+    "setup431": 44
+  },
+  "negative": {
+    "calibration": {
+      "exit": 101,
+      "expected": "unsupported REP read-flags signature",
+      "err": "e45d939a4e8dab29ba6142287e4aaa89b57e04ec1bb63cc342e6c76cb6f77143"
+    },
+    "id": {
+      "exit": 101,
+      "expected": "row identity",
+      "err": "d896d6d51432ae65add717160ffeb19a5748202122cd6cec15e4d2c794f2465c"
+    },
+    "opcode": {
+      "exit": 101,
+      "expected": "measured instruction bytes",
+      "err": "c91e9e6cdcb81d338408ce5a8457436212c10b4fcf3622d0a77cdc6c60a24eda"
+    },
+    "acc": {
+      "exit": 101,
+      "expected": "accumulator at the fault",
+      "err": "36380940372148339f8de3a635a863a26d035892f65fa114f17f9e5c38127ec8"
+    },
+    "count": {
+      "exit": 101,
+      "expected": "iterations still to do",
+      "err": "f7f137608f0d033a05b6c189b34c088023b299aff2c8656263cce27f5c450465"
+    },
+    "si": {
+      "exit": 101,
+      "expected": "RSI at the fault",
+      "err": "c9f8a515baa8ba00ec3d491355b2894d497a88bdc1b971a3f17c83e753b71454"
+    },
+    "di": {
+      "exit": 101,
+      "expected": "RDI at the fault",
+      "err": "3c07e2acd34f101c968f24d3627f6ea9e3382059c7dbf574850660548f02c09c"
+    },
+    "flags": {
+      "exit": 101,
+      "expected": "flags at the fault",
+      "err": "41522c2603539ae55ac211aaf065b329935100ec9eb11e8818eba2ce4bdfe5c7"
+    },
+    "ip": {
+      "exit": 101,
+      "expected": "context resumes on the instruction",
+      "err": "6ed7f27be0bfd557371360945ac0ff47e9bedbc47eaacb1a12d8ca79209d7fc1"
+    },
+    "code": {
+      "exit": 101,
+      "expected": "expected an access violation",
+      "err": "1ebe5ac0a851017f8cee59f7e73b4022bd8c4d0bd3b751e5e746c14c6726db4f"
+    },
+    "kind": {
+      "exit": 101,
+      "expected": "somewhere other than the element",
+      "err": "d2da79935370bb96ae827c915bf7c3227e90f7071d694bfaa6db8bbb86edd5b1"
+    },
+    "address": {
+      "exit": 101,
+      "expected": "somewhere other than the element",
+      "err": "388d33133645657196f608e88b12a0d140996fad7779552088fcc202e81b23d0"
+    },
+    "page": {
+      "exit": 101,
+      "expected": "buffer the iterations before the fault",
+      "err": "a30d89d353a2758ee0818ea858da6126897292cad4efa04ce10fcd4778830397"
+    },
+    "short": {
+      "exit": 101,
+      "expected": "incomplete PE32 response",
+      "err": "f297e8e851ef856428e78b904ecd6a8d8ee4180d752e600153dab4232b68815d"
+    },
+    "empty": {
+      "exit": 101,
+      "expected": "incomplete PE32 response",
+      "err": "e5e1ea4ad3d8be1c4d971b849ea2c90c160e35630b682f550065bcda9f0be581"
+    },
+    "footer": {
+      "exit": 101,
+      "expected": "completion count",
+      "err": "6fe892c1b4288a2a9b93d8734dd9648f355dc925e57bd11b740272b5f7bd1efd"
+    },
+    "trail": {
+      "exit": 101,
+      "expected": "trailing PE32 data",
+      "err": "258796deee57b18cb355895dac8d1289c020593716f1a210d4a097e77969ec27"
+    },
+    "hang": {
+      "exit": 101,
+      "expected": "late PE32 response",
+      "err": "499d501195822da31b70f275d718e7fe44e24de826616a7ed1a9546a26be405a"
+    },
+    "late-exit": {
+      "exit": 101,
+      "expected": "final status",
+      "err": "5e11783a9adecb3b1ca45f0bc8aefbe6527f65bbc8895c7b56ee7504f2297018"
+    }
+  },
+  "digest_tests": [
+    "9",
+    "0",
+    "0",
+    "0"
+  ],
+  "hashes": {
+    "integrated.err": "1bd7be117fc8a3faf610903b8c74a6cd23574f24656931daa1f48024ed9e1e96",
+    "integrated.out": "0841aab86a70c20440e3e448c3b948190fccb0b8c72054fe3290d8e8fab79c17",
+    "full62.out": "bcb8f4ae5080f1e904fb83d95bc4226312bde53684c4e2158a8197efc1bcbd64",
+    "full62.err": "99f561c36c25d2014f9f9036967d6b2cd020a0f2383ba7a62dbbf876f8efc53a",
+    "collision.err": "8de5ab9687e7aa82c0033d90c017b31c836bb057cac8697286ab7d631ede1173",
+    "group.out": "6e66d0d55ba2268dbc86ce0e775db17575fb5a89ab3380bdd8207867e61a0827",
+    "digest-red.log": "44f648df92fe24663227448b6fcad756869133974f9dbd5b804ee8301c67c670",
+    "digest-green.log": "9db76f042281655e75ca4ea23154a7368c257ca8f893082d07ba342e35c7eac1"
+  }
+}

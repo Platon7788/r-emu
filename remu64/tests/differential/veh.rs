@@ -701,8 +701,11 @@ mod tests {
 #[cfg(test)]
 mod rep_state_at_a_fault {
     use super::{HostAccess, HostFault};
+    #[cfg(not(target_env = "msvc"))]
     use crate::mode32::host_supports_mode32;
-    use crate::oracle::{Mode32Oracle, NativeOracle, STACK_HI, STACK_LO};
+    #[cfg(not(target_env = "msvc"))]
+    use crate::oracle::Mode32Oracle;
+    use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
     use crate::state::{DF, RFLAGS_BASE, STATE_FLAGS, X86State};
     use remu64::memory::MemoryTrait as _;
     use remu64::{
@@ -822,6 +825,26 @@ mod rep_state_at_a_fault {
         base: *mut u8,
     }
 
+    trait PageLayout {
+        fn mid(&self) -> u64;
+        fn end(&self) -> u64 {
+            self.mid() + PAGE
+        }
+    }
+    impl PageLayout for Guarded {
+        fn mid(&self) -> u64 {
+            self.base as u64 + PAGE
+        }
+    }
+    #[cfg(target_env = "msvc")]
+    struct WorkerPage(u64);
+    #[cfg(target_env = "msvc")]
+    impl PageLayout for WorkerPage {
+        fn mid(&self) -> u64 {
+            self.0 + PAGE
+        }
+    }
+
     impl Guarded {
         fn new() -> Self {
             const SEARCH_START: usize = 0x1000_0000;
@@ -877,14 +900,6 @@ mod rep_state_at_a_fault {
             };
             assert!(ok != 0, "the upper guard would not become read-only");
             region
-        }
-
-        fn mid(&self) -> u64 {
-            self.base as u64 + PAGE
-        }
-
-        fn end(&self) -> u64 {
-            self.base as u64 + 2 * PAGE
         }
 
         fn install(&self, page: &[u8]) {
@@ -1185,7 +1200,7 @@ mod rep_state_at_a_fault {
     /// than assembled, because the prefix a case carries *is* the case: a
     /// `CodeAssembler` asked for `rep movsd` would pick its own address size
     /// and the `0x67` rows would silently become the `0x48` ones.
-    fn build(shape: Shape, region: &Guarded) -> Plan {
+    fn build(shape: Shape, region: &dyn PageLayout) -> Plan {
         let Shape {
             form,
             elem,
@@ -1338,7 +1353,7 @@ mod rep_state_at_a_fault {
 
     /// Mode32's plans: the same builder, with the address size the mode makes
     /// the default and no REX to widen an element with.
-    fn build32(shape: Shape, region: &Guarded) -> Plan {
+    fn build32(shape: Shape, region: &dyn PageLayout) -> Plan {
         assert!(!shape.addr32, "Mode32's default address size is 32 already");
         let mut plan = build(shape, region);
         plan.name = format!("{} (mode32)", plan.name);
@@ -1383,6 +1398,13 @@ mod rep_state_at_a_fault {
         (fault, region.snapshot())
     }
 
+    #[cfg(target_env = "msvc")]
+    mod fixed_worker {
+        use super::{HostAccess, HostFault, PAGE, Plan};
+        include!("rep32_fixed.rs");
+    }
+
+    #[cfg(not(target_env = "msvc"))]
     fn on_the_host32(
         oracle: &mut Mode32Oracle,
         plan: &Plan,
@@ -1429,8 +1451,8 @@ mod rep_state_at_a_fault {
     }
 
     fn measure_read_flags(
-        region: &Guarded,
-        build: fn(Shape, &Guarded) -> Plan,
+        region: &dyn PageLayout,
+        build: fn(Shape, &dyn PageLayout) -> Plan,
         mut run: impl FnMut(&Plan) -> (HostFault, Vec<u8>),
     ) -> remu64::RepReadFaultFlags {
         let rows = [0, 1].map(|i| {
@@ -1520,7 +1542,7 @@ mod rep_state_at_a_fault {
     fn in_remu64_guarded(
         plan: &Plan,
         mut engine: Engine<OwnedMemory>,
-        region: &Guarded,
+        region: &dyn PageLayout,
         upper_guard: Option<Permission>,
     ) -> EngineOut {
         engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
@@ -1747,16 +1769,26 @@ mod rep_state_at_a_fault {
     /// with.
     #[test]
     fn a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves() {
+        #[cfg(not(target_env = "msvc"))]
         if !host_supports_mode32() {
             eprintln!("skipping: host has no compatibility-mode CS");
             return;
         }
+        #[cfg(not(target_env = "msvc"))]
         let region = Guarded::new();
+        #[cfg(target_env = "msvc")]
+        let mut worker = fixed_worker::Worker::build();
+        #[cfg(target_env = "msvc")]
+        let region = WorkerPage(worker.base());
+        #[cfg(target_env = "msvc")]
+        let mut hardware = |plan: &Plan| worker.observe(plan);
+        #[cfg(not(target_env = "msvc"))]
         let mut oracle = Mode32Oracle::new();
+        #[cfg(not(target_env = "msvc"))]
+        let mut hardware = |plan: &Plan| on_the_host32(&mut oracle, plan, &region);
         // Qualify in this mode before scoring. A profile measured in long mode
         // is not a measurement of a compatibility-mode exception context.
-        let read_flags =
-            measure_read_flags(&region, build32, |p| on_the_host32(&mut oracle, p, &region));
+        let read_flags = measure_read_flags(&region, build32, &mut hardware);
         let mut ran = 0usize;
         for form in ALL_FORMS {
             for elem in [1u64, 2, 4] {
@@ -1774,7 +1806,7 @@ mod rep_state_at_a_fault {
                                     repne,
                                 };
                                 let plan = build32(shape, &region);
-                                let (host, host_page) = on_the_host32(&mut oracle, &plan, &region);
+                                let (host, host_page) = hardware(&plan);
                                 let engine = rep_engine(EngineMode::Mode32, false)
                                     .with_rep_read_fault_flags(read_flags);
                                 let out = in_remu64_guarded(&plan, engine, &region, None);
@@ -1785,6 +1817,11 @@ mod rep_state_at_a_fault {
                     }
                 }
             }
+        }
+        #[cfg(target_env = "msvc")]
+        {
+            worker.finish(ran + 2);
+            eprintln!("PE32 REP: {ran} scored rows, 2 calibration rows, {read_flags:?}");
         }
         assert_eq!(
             ran,

@@ -117,7 +117,11 @@ const DIGESTED_FILES: &[&str] = &[
 /// * `xtask/src/corpus/fixtures` — the cdb text and the witness truth
 ///   excerpt the corpus tests include (task DUMP-CORPUS fix round 1, I7).
 // R21 S6: native C and assembly sources are test inputs as well as Rust.
-const DIGESTED_DIRS: &[&str] = &["xtask/src/corpus/fixtures", "rdex/tests/probe_fixture"];
+const DIGESTED_DIRS: &[&str] = &[
+    "xtask/src/corpus/fixtures",
+    "rdex/tests/probe_fixture",
+    "remu64/tests/fixtures/rep32",
+];
 
 /// FNV-1a's offset basis. Not cryptographic and not trying to be — the
 /// adversary here is a concurrent edit, not a forger, and `xtask` is
@@ -796,6 +800,8 @@ mod tests {
             "rdex/tests/probe_fixture/probe_fns.c",
             "rdex/tests/probe_fixture/harness64.s",
             "rdex/tests/probe_fixture/harness32.s",
+            "remu64/tests/fixtures/rep32/worker.c",
+            "remu64/tests/fixtures/rep32/fixed.asm",
         ] {
             assert!(
                 tree.files.iter().any(|(rel, _)| rel == want),

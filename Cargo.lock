@@ -1471,6 +1471,7 @@ name = "remu64"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "cc",
  "criterion",
  "iced-x86",
  "proptest",
