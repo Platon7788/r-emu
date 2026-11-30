@@ -551,3 +551,219 @@ fn i686_native_lea_matches_all_twelve_addr16_roster_forms() {
     }
     assert_eq!(rows, 12 * 256);
 }
+
+// A backward LOOP in Mode32 revisits its body; the forward-branch differential
+// fixtures instead identify which arm was reached on a single pass.
+#[derive(Clone, Copy, Debug)]
+enum CounterBranch {
+    Always,
+    Equal,
+    NotEqual,
+}
+
+type CounterEffect = (u32, u32, u32); // body visits (EAX), ECX, arithmetic flags
+const CMP_FLAGS: u32 = 0x8d5;
+
+fn backward_cases(mut visit: impl FnMut(CounterBranch, bool, u32, u32)) {
+    let mut rows = 0;
+    for op in [
+        CounterBranch::Always,
+        CounterBranch::Equal,
+        CounterBranch::NotEqual,
+    ] {
+        for short in [false, true] {
+            for (count, stop) in [
+                (1, 1),
+                (2, 1),
+                (3, 3),
+                (3, 0),
+                (0x10001, 1),
+                (0x10002, 3),
+                (0x10000, 0x80000000),
+                (1, 0x80000000),
+                (2, 0x80000000),
+                (0, 1),
+            ] {
+                // LOOP with full ECX initially zero would take 2^32 visits.
+                // The two conditional forms at zero exit on visit 1 or 2.
+                if count == 0 && !short && matches!(op, CounterBranch::Always) {
+                    continue;
+                }
+                visit(op, short, count, stop);
+                rows += 1;
+            }
+        }
+    }
+    assert_eq!(rows, 59);
+}
+
+fn backward_model(op: CounterBranch, short: bool, count: u32, stop: u32) -> CounterEffect {
+    // Closed-form trip count, not a second interpreter of the branch.
+    let mask = if short { u16::MAX as u32 } else { u32::MAX };
+    let initial = count & mask;
+    let period = if initial == 0 {
+        u64::from(mask) + 1
+    } else {
+        u64::from(initial)
+    };
+    let visits = period.min(match op {
+        CounterBranch::Always => period,
+        CounterBranch::Equal => {
+            if stop == 1 {
+                2
+            } else {
+                1
+            }
+        }
+        CounterBranch::NotEqual if stop != 0 => u64::from(stop),
+        CounterBranch::NotEqual => period,
+    });
+    let visits = u32::try_from(visits).unwrap();
+    let remaining = (count & !mask) | (count.wrapping_sub(visits) & mask);
+    let sub = visits.wrapping_sub(stop);
+    let flags = u32::from(visits < stop)
+        | (u32::from((sub as u8).count_ones().is_multiple_of(2)) << 2)
+        | ((visits ^ stop ^ sub) & 0x10)
+        | (u32::from(sub == 0) << 6)
+        | ((sub >> 31) << 7)
+        | ((((visits ^ stop) & (visits ^ sub)) >> 31) << 11);
+    (visits, remaining, flags)
+}
+
+// Optional receipt from the actual observation, never used as the expected value.
+fn check_backward_effect(
+    source: &str,
+    op: CounterBranch,
+    short: bool,
+    count: u32,
+    stop: u32,
+    actual: CounterEffect,
+) {
+    if std::env::var_os("REMU64_PRINT_COUNTER32_ROWS").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        let (visits, remaining, flags) = actual;
+        println!(
+            "COUNTER32 {source} {op:?} {} {count} {stop} {visits} {remaining} {flags}",
+            u8::from(short)
+        );
+    }
+    assert_eq!(
+        actual,
+        backward_model(op, short, count, stop),
+        "{source}: {op:?} short={short} count={count:#x} stop={stop:#x}"
+    );
+}
+
+#[test]
+fn backward_counter_mode32_matches_closed_form() {
+    use remu64::{RunStop, hooks::NoHooks};
+    backward_cases(|op, short, count, stop| {
+        let opcode = match op {
+            CounterBranch::Always => 0xe2,
+            CounterBranch::Equal => 0xe1,
+            CounterBranch::NotEqual => 0xe0,
+        };
+        // LEA EAX,[EAX+1]; CMP EAX,EDX; [67] LOOPcc back to LEA.
+        let mut code = vec![0x8d, 0x40, 0x01, 0x39, 0xd0];
+        if short {
+            code.push(0x67);
+        }
+        code.extend([opcode, if short { 0xf8 } else { 0xf9 }]);
+        let mut engine: Engine<remu64::OwnedMemory> = Engine::new(EngineMode::Mode32);
+        engine
+            .memory
+            .map(CODE, 4096, Permission::READ | Permission::EXEC)
+            .unwrap();
+        engine.memory.write_code(CODE, &code).unwrap();
+        let end = CODE + code.len() as u64;
+        engine.memory.write_code(end, &[0x9c, 0x5a]).unwrap(); // PUSHFD; POP EDX
+        engine
+            .memory
+            .map(CODE + 4096, 4096, Permission::READ | Permission::WRITE)
+            .unwrap();
+        engine.reg_write(Register::EAX, 0);
+        engine.reg_write(Register::ECX, u64::from(count));
+        engine.reg_write(Register::EDX, u64::from(stop));
+        let reason = engine
+            .emu_start_with_reason(CODE, end, 0, 3 * 65_538 + 1, &mut NoHooks)
+            .unwrap();
+        assert_eq!(
+            reason,
+            RunStop::Until,
+            "{op:?} short={short} count={count:#x} stop={stop:#x}"
+        );
+        assert_eq!(engine.reg_read(Register::RIP), end);
+        assert_eq!(engine.reg_read(Register::EDX), u64::from(stop));
+        check_backward_effect(
+            "remu",
+            op,
+            short,
+            count,
+            stop,
+            (
+                engine.reg_read(Register::EAX) as u32,
+                engine.reg_read(Register::ECX) as u32,
+                engine.reg_read(Register::RFLAGS) as u32 & CMP_FLAGS,
+            ),
+        );
+        // Repeat from the same inputs, with no stop before the two instructions
+        // that capture the flags. A host register read is not a guest PUSHFD.
+        engine.reg_write(Register::EAX, 0);
+        engine.reg_write(Register::ECX, u64::from(count));
+        engine.reg_write(Register::EDX, u64::from(stop));
+        engine.reg_write(Register::ESP, CODE + 8192);
+        engine.reg_write(Register::RFLAGS, 2);
+        let reason = engine
+            .emu_start_with_reason(CODE, end + 2, 0, 3 * 65_538 + 3, &mut NoHooks)
+            .unwrap();
+        assert_eq!(reason, RunStop::Until);
+        assert_eq!(engine.reg_read(Register::RIP), end + 2);
+        assert_eq!(engine.reg_read(Register::ESP), CODE + 8192);
+        check_backward_effect(
+            "remu_snapshot",
+            op,
+            short,
+            count,
+            stop,
+            (
+                engine.reg_read(Register::EAX) as u32,
+                engine.reg_read(Register::ECX) as u32,
+                engine.reg_read(Register::EDX) as u32 & CMP_FLAGS,
+            ),
+        );
+    });
+}
+
+#[cfg(all(windows, target_arch = "x86"))]
+#[test]
+fn backward_counter_native_i686_matches_closed_form() {
+    backward_cases(|op, short, count, stop| {
+        let (visits, remaining, flags): (u32, u32, u32);
+        macro_rules! evaluate {
+            ($prefix:literal,$branch:literal) => {
+                // SAFETY: six compile-time register-only loops in the program's
+                // text. Inputs are the finite roster above. PUSHFD/POP restores
+                // ESP, no external address is touched, all outputs are declared.
+                unsafe { core::arch::asm!("2:", "lea eax, [eax+1]", "cmp eax, edx", $prefix,
+                    $branch, "pushfd", "pop edx", inout("eax") 0_u32 => visits,
+                    inout("ecx") count => remaining, inout("edx") stop => flags); }
+            };
+        }
+        match (op, short) {
+            (CounterBranch::Always, false) => evaluate!("", "loop 2b"),
+            (CounterBranch::Always, true) => evaluate!(".byte 0x67", "loop 2b"),
+            (CounterBranch::Equal, false) => evaluate!("", "loope 2b"),
+            (CounterBranch::Equal, true) => evaluate!(".byte 0x67", "loope 2b"),
+            (CounterBranch::NotEqual, false) => evaluate!("", "loopne 2b"),
+            (CounterBranch::NotEqual, true) => evaluate!(".byte 0x67", "loopne 2b"),
+        }
+        check_backward_effect(
+            "native",
+            op,
+            short,
+            count,
+            stop,
+            (visits, remaining, flags & CMP_FLAGS),
+        );
+    });
+}
