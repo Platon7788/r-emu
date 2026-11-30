@@ -112,11 +112,8 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // the Windows SDK's x86 import libraries (the only record of the
     // `_Name@N` decoration the 92 `__stdcall` argument counts are checked
     // against), the `i686-pc-windows-msvc` target (there is otherwise no
-    // compiler-emitted 32-bit code to compare placement with), and a 32-bit
-    // user code segment at selector `0x23` (without it the native half of the
-    // comparison cannot be executed at all). Unset, a host missing any of the
-    // three would leave the 32-bit ABI measured against nothing while the file
-    // reported `ok` — which is the exact claim this stage exists to retire.
+    // compiler-emitted 32-bit code to compare placement with), and the ability
+    // to run the resulting fixed i686 witness under Windows.
     ("RDEX_REQUIRE_WIN32_ABI_ORACLE", "1"),
     // `rdex/tests/win32_join_oracle.rs`'s gate — Task 62, the *join* between
     // the two entries above it: a 32-bit function run out of a PE file and out

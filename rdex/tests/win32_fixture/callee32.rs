@@ -4,7 +4,7 @@
 //! `--target i686-pc-windows-msvc --crate-type cdylib`, no cargo and no
 //! dependency — and then used twice: its **callees** are run under `remu64` in
 //! `Mode32` with arguments marshalled by `rdex`, and its **drivers** are run on
-//! the host CPU through a compatibility-mode excursion, where MSVC's own call
+//! the host CPU in a native i686 process, where MSVC's own call
 //! sequence places the arguments.
 //!
 //! That is the whole method: `rustc` is the reference. Nothing in the oracle
@@ -28,8 +28,8 @@
 //!   to the emulated side, so the two runs cannot drift apart by one side's
 //!   literal being edited.
 //! - **Nothing calls anything.** No allocation, no panic path, no formatting.
-//!   The DLL's `DllMain` never runs — neither side loads it as a library — so
-//!   anything needing initialisation would be reading uninitialised memory.
+//!   The Windows loader starts the native DLL; guest callees do not depend on
+//!   any runtime initialization.
 
 #![allow(non_snake_case)]
 #![allow(clippy::missing_safety_doc)]

@@ -83,11 +83,6 @@ const REVIEWED_ADDRESSES: &[(&str, &str, &str)] = &[
         "a commit inside this process's own reservation, which nothing else can take",
     ),
     (
-        "rdex/tests/win32_abi_oracle.rs",
-        "candidate as *mut c_void",
-        "a list of candidates below 4 GiB, the image's preferred base first; all taken is a skip naming the reason",
-    ),
-    (
         "rdex/tests/win32_fixture/exports32.rs",
         "base as *mut c_void",
         "the fixture's deliberate squatter on its own preferred base, so the loader must move it; a refusal is reported by the fixture",

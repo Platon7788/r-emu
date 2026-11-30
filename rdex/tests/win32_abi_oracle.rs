@@ -59,34 +59,22 @@
 //!
 //! - under `remu64` in `Mode32`, with the arguments marshalled by the real
 //!   [`FunctionExecutor::execute_win32_function`] path, and
-//! - on **this CPU**, through a compatibility-mode excursion — a far jump to a
-//!   `D/B=1, L=0` code segment, which is how `remu64`'s own Mode32 oracle gets
-//!   at 32-bit semantics — where a compiler-emitted *caller* in the same
-//!   fixture places the arguments.
+//! - on **this CPU**, in an ordinary i686 Windows process. Its ten fixed imports
+//!   call the compiler-emitted drivers in that same DLL. The guest uses the
+//!   image base observed by the child under ASLR.
 //!
 //! Nothing here names a slot, an offset or a register. The expectation is
 //! whatever the native run produced; if `setup_win32_call` puts a value
 //! anywhere other than where MSVC's own call sequence puts it, the identical
 //! bytes of callee read a different value and the two runs disagree.
 //!
-//! No child process and no IPC: the excursion is a function call, and the
-//! loader is the one this crate already ships.
+//! The native witness takes no input. An abnormal exit or an incomplete report
+//! is a failed comparison, never permission to substitute an emulated answer.
 //!
 //! # Host requirements
 //!
-//! Windows on x86-64 throughout. Part 1 additionally needs the Windows SDK's
-//! x86 import libraries; part 2 needs the `i686-pc-windows-msvc` target for the
-//! pinned toolchain and a 32-bit user code segment at selector `0x23`.
-//! `RDEX_REQUIRE_WIN32_ABI_ORACLE=1` turns every one of those skips into a
-//! failure, and `cargo xtask gate` sets it.
-//!
-//! # `unsafe`
-//!
-//! `rdex/src` is `#![deny(unsafe_code)]` with exactly one `#[allow]`ed block
-//! and nothing here changes that. `tests/` is a separate crate and deliberately
-//! exempt: leaving long mode to run compiler-emitted 32-bit code on the host
-//! CPU is the point of this file, as JITting an instruction is the point of
-//! `remu64/tests/differential/`.
+//! Windows x64 with WoW64, x86 Windows SDK import libraries and the pinned
+//! toolchain's i686-pc-windows-msvc target. The gate requires the oracle.
 
 mod host_files;
 
@@ -633,133 +621,15 @@ mod placement {
     /// twenty-seven strict-mode variables set.
     pub(super) const COMPILED: () = ();
     use super::{oracle_check, strict};
-    use iced_x86::code_asm::*;
     use rdex::win32_call::{Abi, Win32Argument};
     use rdex::{FunctionExecutor, PeImage, ReturnKind, Win32CallOutcome};
     use std::collections::HashMap;
-    use std::ffi::c_void;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::OnceLock;
 
     // -----------------------------------------------------------------------
-    // The host services this file needs. Declared here rather than pulled in
-    // as a dependency, exactly as `minidump_host_oracle.rs` does.
-    // -----------------------------------------------------------------------
-    mod win32 {
-        use std::ffi::c_void;
-
-        pub const MEM_COMMIT: u32 = 0x1000;
-        pub const MEM_RESERVE: u32 = 0x2000;
-        pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-
-        unsafe extern "system" {
-            pub fn VirtualAlloc(
-                address: *mut c_void,
-                bytes: usize,
-                kind: u32,
-                protect: u32,
-            ) -> *mut c_void;
-            pub fn GetCurrentProcess() -> isize;
-            pub fn FlushInstructionCache(
-                process: isize,
-                address: *const c_void,
-                bytes: usize,
-            ) -> i32;
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Can this host make a compatibility-mode excursion at all?
-    //
-    // Duplicated from `remu64/tests/differential/mode32.rs`, which cannot be
-    // imported: it is a module of another crate's *test* binary, and there is
-    // no way to depend on one. The comments there carry the full argument; the
-    // short version is that a far jump through a selector that is absent, or
-    // that describes a 64-bit or a data segment, faults inside the stub — and a
-    // fault there takes the whole test process down rather than failing a test.
-    // So it is decided from a descriptor read, never discovered by jumping.
-    // -----------------------------------------------------------------------
-
-    /// `KGDT64_R3_CMCODE`, the segment WOW64 runs 32-bit user code in.
-    const COMPAT32_CS: u16 = 0x23;
-
-    /// `LAR selector`: the descriptor's access-rights dword, or `None` when the
-    /// processor will not read it. **`LAR` reports success by setting ZF**,
-    /// which is why this is read with `setz`; `setnz` would make every host
-    /// look incapable and the whole of part 2 would vanish behind a skip that
-    /// looks like a pass.
-    fn lar(selector: u16) -> Option<u32> {
-        let mut rights: u32 = 0;
-        let readable: u8;
-        // SAFETY: LAR reads a descriptor table entry and writes ZF and its
-        // destination register. It touches no memory and no stack, and does not
-        // fault on a bad selector — it clears ZF and leaves the destination
-        // alone, which is why the destination is seeded and passed as `inout`.
-        unsafe {
-            std::arch::asm!(
-                "lar {rights:e}, {selector:e}",
-                "setz {readable}",
-                rights = inout(reg) rights,
-                selector = in(reg) selector as u32,
-                readable = out(reg_byte) readable,
-                options(nomem, nostack),
-            );
-        }
-        (readable != 0).then_some(rights)
-    }
-
-    /// `S=1`, code, `L=0`, `D/B=1` — a 32-bit user code segment. Anything else
-    /// is a `#GP` inside the stub rather than an excursion.
-    fn is_mode32_code_segment(rights: Option<u32>) -> bool {
-        let Some(rights) = rights else {
-            return false;
-        };
-        let bit = |n: u32| rights & (1 << n) != 0;
-        bit(12) && bit(11) && !bit(21) && bit(22)
-    }
-
-    fn host_supports_the_excursion() -> bool {
-        is_mode32_code_segment(lar(COMPAT32_CS))
-    }
-
-    /// The polarity of [`lar`], against hardware rather than a constant: this
-    /// process is executing through its own CS, so that descriptor is readable
-    /// on every host this compiles for, and a selector past any plausible table
-    /// limit is readable on none. Swap the `setz` for `setnz` and this fails —
-    /// which is the point, because that swap otherwise presents as a permanent
-    /// quiet skip.
-    #[test]
-    fn lar_reports_success_by_setting_zf() {
-        // Named `running_cs` rather than `cs`: `iced_x86::code_asm::*` is
-        // glob-imported in this module and brings a `cs` of its own, which a
-        // `let cs` here would be resolved against as a constant pattern.
-        let running_cs: u16;
-        // SAFETY: a register-to-register read of CS.
-        unsafe {
-            std::arch::asm!(
-                "mov {selector:x}, cs",
-                selector = out(reg) running_cs,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-        assert!(
-            lar(running_cs).is_some(),
-            "the code segment this process runs in must be readable"
-        );
-        assert!(
-            lar(0xfff8).is_none(),
-            "selector 0xfff8 is past the descriptor table limit"
-        );
-        assert!(
-            !is_mode32_code_segment(lar(running_cs)),
-            "this process runs in 64-bit mode, so its own CS is an L=1 segment and must be \
-             refused"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // The fixture: one cross-compilation, mapped once at one address.
+    // Native execution is entirely inside an i686 child with typed imports.
     // -----------------------------------------------------------------------
 
     /// Where the fixture is built and mapped. `CARGO_TARGET_TMPDIR`, never
@@ -767,22 +637,15 @@ mod placement {
     fn scratch_directory() -> PathBuf {
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("win32-abi-oracle");
         std::fs::create_dir_all(&root).expect("CARGO_TARGET_TMPDIR must be writable");
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            let hour = std::time::Duration::from_secs(3600);
-            for entry in entries.flatten() {
-                let stale = entry
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .map(|when| when.elapsed().map(|age| age > hour).unwrap_or(false))
-                    .unwrap_or(false);
-                if stale {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
+        for serial in 0u32.. {
+            let mine = root.join(format!("run-{}-{serial}", std::process::id()));
+            match std::fs::create_dir(&mine) {
+                Ok(()) => return mine,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("creating a private ABI fixture directory: {e}"),
             }
         }
-        let mine = root.join(format!("run-{}", std::process::id()));
-        std::fs::create_dir_all(&mine).expect("the per-run directory must be creatable");
-        mine
+        unreachable!("no free run directory")
     }
 
     /// Cross-compile the fixture, or say why not.
@@ -865,16 +728,11 @@ mod placement {
 
     /// The fixture, built and mapped once for the whole test binary.
     struct Fixture {
-        /// The image as [`PeImage`] mapped it: sections at their RVAs, base
-        /// relocations applied for [`base`](Self::base). The **same bytes** go
-        /// into this process and into every guest, which is what makes the two
-        /// runs comparable at all.
+        native: PeerReport,
+        /// The guest-side loader's view of the same file at the DLL base
+        /// observed in the i686 child. No executable mapping in the parent.
         mapped: Vec<u8>,
-        /// The address the image is mapped at, in **both** worlds: this
-        /// process, and every guest below. One address rather than two because
-        /// 32-bit code addresses its own statics absolutely — there is no
-        /// RIP-relative form — so the same bytes at two addresses would be two
-        /// different programs.
+        /// The child's base under ASLR, also used in the guest for absolute statics.
         base: u64,
         exports: HashMap<String, u32>,
         /// The values the drivers pass, read out of the image's own exported
@@ -910,53 +768,11 @@ mod placement {
         let dll = build_fixture(&directory)?;
         let file = std::fs::read(&dll).map_err(|error| format!("reading the fixture: {error}"))?;
 
-        // The preferred base first, so the usual run needs no relocation at
-        // all. If something in this process already owns it, `PeImage::load_at`
-        // moves the image and both worlds get the moved bytes — which is
-        // correct, and is also why the emulated side loads with `open_at` and
-        // the same number.
-        let preferred = PeImage::load(&file)
-            .map_err(|error| format!("the fixture is not a loadable PE: {error}"))?
-            .preferred_base();
-        let size = PeImage::load(&file).unwrap().size_of_image() as usize;
-
-        let mut chosen = None;
-        for candidate in [preferred, 0x2000_0000, 0x3000_0000, 0x4000_0000] {
-            // SAFETY: a plain reservation at a chosen address. Failure is a
-            // null return, not a fault.
-            let got = unsafe {
-                win32::VirtualAlloc(
-                    candidate as *mut c_void,
-                    size,
-                    win32::MEM_COMMIT | win32::MEM_RESERVE,
-                    win32::PAGE_EXECUTE_READWRITE,
-                )
-            };
-            if got as u64 == candidate {
-                chosen = Some(candidate);
-                break;
-            }
-        }
-        let base = chosen.ok_or_else(|| {
-            "no address below 4 GiB could be reserved for the fixture image, so the native run \
-             has nowhere to put 32-bit code it can reach"
-                .to_string()
-        })?;
-
+        let native = collect_peer(&directory)?;
+        let base = u64::from(native.base);
         let image = PeImage::load_at(&file, base)
             .map_err(|error| format!("mapping the fixture at {base:#x}: {error}"))?;
         let mapped = image.image().to_flat();
-        // SAFETY: `mapped` is exactly `size_of_image()` bytes and the
-        // reservation above is that long, committed and writable.
-        unsafe {
-            std::ptr::copy_nonoverlapping(mapped.as_ptr(), base as *mut u8, mapped.len());
-            win32::FlushInstructionCache(
-                win32::GetCurrentProcess(),
-                base as *const c_void,
-                mapped.len(),
-            );
-        }
-
         let exports = exports(&image);
         let read_u32 = |name: &str| -> u32 {
             let rva = exports[name] as usize;
@@ -972,7 +788,20 @@ mod placement {
         let double = f64::from_le_bytes(mapped[double_rva..double_rva + 8].try_into().unwrap());
         let float = f32::from_bits(read_u32("FLOAT_ARGUMENT"));
 
+        // Both consumers are done with the files. Only remove our four known
+        // products; never sweep another live run (or unknown files) by age.
+        for name in [
+            "peer32.exe",
+            "callee32.dll",
+            "callee32.dll.exp",
+            "callee32.dll.lib",
+        ] {
+            let _ = std::fs::remove_file(directory.join(name));
+        }
+        let _ = std::fs::remove_dir(&directory);
+
         Ok(Fixture {
+            native,
             mapped: mapped.to_vec(),
             base,
             exports,
@@ -983,292 +812,138 @@ mod placement {
     }
 
     // -----------------------------------------------------------------------
-    // The native side: a compatibility-mode excursion that calls one
-    // zero-argument `extern "C"` driver and reports what it returned.
+    // Native, compiler-built witness with a closed output format.
     // -----------------------------------------------------------------------
-
-    /// Offsets inside the excursion's own low region.
-    const OFF_FAR_PTR: usize = 0x0000;
-    const OFF_ENTRY: usize = 0x0010;
-    const OFF_BODY32: usize = 0x0400;
-    const OFF_TRAMPOLINE: usize = 0x0800;
-    const OFF_DATA: usize = 0x1000;
-    /// Top of the excursion's private 32-bit stack, 16-byte aligned.
-    const OFF_COMPAT_STACK: usize = 0x8000;
-    const REGION_SIZE: usize = 0x8000;
-
-    /// Data slots, as offsets from `OFF_DATA`.
-    const D_TARGET: i32 = 0x00;
-    const D_EAX: i32 = 0x08;
-    const D_EDX: i32 = 0x0c;
-    const D_ST0: i32 = 0x10;
-    const D_HOST: i32 = 0x20;
-    const D_HOST_XMM: i32 = 0x80;
-    const D_HOST_MXCSR: i32 = 0x180;
-
-    /// The 64-bit registers the excursion has to put back, as `(register,
-    /// slot)`. RSP is first because the trampoline restores it before anything
-    /// else.
-    struct Excursion {
-        region: u64,
+    const DRIVERS: [&str; 10] = [
+        "drive_stdcall_four_integers",
+        "drive_stdcall_integer_double_integer",
+        "drive_cdecl_float_integer",
+        "drive_fastcall_double_then_integers",
+        "drive_fastcall_four_integers",
+        "drive_stdcall_takes_wide",
+        "drive_stdcall_returns_int64",
+        "drive_stdcall_returns_double",
+        "drive_stdcall_returns_wide",
+        "drive_fastcall_returns_wide",
+    ];
+    struct PeerReport {
+        base: u32,
+        answers: HashMap<&'static str, u64>,
     }
-
-    static EXCURSION: OnceLock<Option<Excursion>> = OnceLock::new();
-
-    fn excursion() -> Option<&'static Excursion> {
-        EXCURSION.get_or_init(build_excursion).as_ref()
-    }
-
-    fn build_excursion() -> Option<Excursion> {
-        let mut region = 0u64;
-        for candidate in (0x5000_0000u64..0x7000_0000).step_by(0x10_0000) {
-            // SAFETY: a reservation at a chosen address; failure is null.
-            let got = unsafe {
-                win32::VirtualAlloc(
-                    candidate as *mut c_void,
-                    REGION_SIZE + 0x1000,
-                    win32::MEM_COMMIT | win32::MEM_RESERVE,
-                    win32::PAGE_EXECUTE_READWRITE,
-                )
-            };
-            if got as u64 == candidate {
-                region = candidate;
-                break;
+    fn parse_report(text: &str) -> Result<PeerReport, String> {
+        let mut rows = text.lines();
+        let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let base = rows
+            .next()
+            .and_then(|r| r.strip_prefix("abi32-v1 "))
+            .filter(|v| hex(v, 8))
+            .and_then(|v| u32::from_str_radix(v, 16).ok())
+            .filter(|v| *v != 0 && v % 65536 == 0)
+            .ok_or("invalid native DLL base")?;
+        let mut answers = HashMap::new();
+        for name in DRIVERS {
+            let (id, bits) = rows
+                .next()
+                .and_then(|r| r.split_once(' '))
+                .ok_or("missing native result")?;
+            if id != name || !hex(bits, 16) {
+                return Err(format!("invalid native row for {name}"));
             }
+            let v = u64::from_str_radix(bits, 16).map_err(|e| e.to_string())?;
+            if !matches!(
+                name,
+                "drive_stdcall_returns_int64" | "drive_stdcall_returns_double"
+            ) && v > u64::from(u32::MAX)
+            {
+                return Err(format!("oversized native word for {name}"));
+            }
+            answers.insert(name, v);
         }
-        if region == 0 {
-            return None;
+        if rows.next().is_some() {
+            return Err("trailing native results".into());
         }
+        Ok(PeerReport { base, answers })
+    }
 
-        let data = region + OFF_DATA as u64;
-        let stack_top = (region + OFF_COMPAT_STACK as u64) & !0xf;
+    fn collect_peer(directory: &Path) -> Result<PeerReport, String> {
+        let exe = directory.join("peer32.exe");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/win32_fixture/peer32.rs");
+        let build = Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--target",
+                "i686-pc-windows-msvc",
+                "-O",
+                "-C",
+                "debuginfo=0",
+                "-C",
+                "link-arg=/DEBUG:NONE",
+            ])
+            .arg(source)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .map_err(|e| format!("building i686 ABI peer: {e}"))?;
+        if !build.status.success() {
+            return Err(format!(
+                "i686 witness compilation: {}: {}",
+                build.status,
+                String::from_utf8_lossy(&build.stderr)
+            ));
+        }
+        // After successful compilation this is a measurement, not host detection.
+        // Neither a dead child nor an invalid report is a lenient-mode skip.
+        let run = Command::new(exe)
+            .current_dir(directory)
+            .output()
+            .expect("running the compiled i686 ABI peer");
+        Ok(checked_output(&run).expect("valid complete i686 ABI witness"))
+    }
 
-        let mut far_pointer = Vec::with_capacity(6);
-        far_pointer.extend_from_slice(&((region + OFF_BODY32 as u64) as u32).to_le_bytes());
-        far_pointer.extend_from_slice(&COMPAT32_CS.to_le_bytes());
+    fn checked_output(run: &std::process::Output) -> Result<PeerReport, String> {
+        if !run.status.success() {
+            return Err(format!(
+                "i686 ABI peer failed: {}: {}",
+                run.status,
+                String::from_utf8_lossy(&run.stderr)
+            ));
+        }
+        parse_report(
+            std::str::from_utf8(&run.stdout)
+                .map_err(|e| format!("invalid i686 ABI report: {e}"))?,
+        )
+    }
 
-        let entry = entry_stub(
-            region + OFF_ENTRY as u64,
-            region + OFF_FAR_PTR as u64,
-            data,
-            stack_top,
+    #[test]
+    fn peer_report_requires_every_fixed_driver_exactly_once() {
+        let header = "abi32-v1 00400000";
+        let good = format!(
+            "{header}\n{}",
+            DRIVERS.map(|n| format!("{n} 0000000000000000\n")).concat()
         );
-        let body = body32_stub(
-            region + OFF_BODY32 as u64,
-            data,
-            region + OFF_TRAMPOLINE as u64,
-        );
-        let back = trampoline_stub(region + OFF_TRAMPOLINE as u64, data);
-
-        for (offset, limit, bytes, what) in [
-            (OFF_FAR_PTR, OFF_ENTRY, &far_pointer, "far pointer"),
-            (OFF_ENTRY, OFF_BODY32, &entry, "64-bit prologue"),
-            (OFF_BODY32, OFF_TRAMPOLINE, &body, "32-bit body"),
-            (OFF_TRAMPOLINE, OFF_DATA, &back, "64-bit trampoline"),
-        ] {
-            assert!(
-                bytes.len() <= limit - offset,
-                "the {what} is {} bytes and its slot is {}",
-                bytes.len(),
-                limit - offset
-            );
-            // SAFETY: writing into the region reserved above, inside its own
-            // slot, whose size was just asserted.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    (region + offset as u64) as *mut u8,
-                    bytes.len(),
-                );
-            }
+        assert_eq!(parse_report(&good).unwrap().answers.len(), DRIVERS.len());
+        // A complete-looking stdout cannot turn a crashed witness into evidence.
+        use std::os::windows::process::ExitStatusExt as _;
+        let mut capture = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0xc0000005),
+            stdout: good.as_bytes().to_vec(),
+            stderr: vec![],
+        };
+        assert!(checked_output(&capture).is_err());
+        capture.status = std::process::ExitStatus::from_raw(0);
+        assert!(checked_output(&capture).is_ok());
+        capture.stdout.push(0xff);
+        assert!(checked_output(&capture).is_err());
+        for n in DRIVERS {
+            let row = format!("{n} 0000000000000000\n");
+            assert!(parse_report(&good.replace(&row, "")).is_err());
+            assert!(parse_report(&good.replace(&row, &row.repeat(2))).is_err());
         }
-        // SAFETY: flushing the region just written.
-        unsafe {
-            win32::FlushInstructionCache(
-                win32::GetCurrentProcess(),
-                region as *const c_void,
-                REGION_SIZE,
-            );
-        }
-
-        Some(Excursion { region })
-    }
-
-    /// The 64-bit prologue: put everything the Win64 ABI says this function
-    /// must preserve somewhere no 32-bit write can reach, move to a stack a
-    /// 32-bit ESP can name, and leave long mode.
-    ///
-    /// The stack switch is not optional. In compatibility mode only ESP is
-    /// consulted, so the host's RSP — far above 4 GiB — would become its own
-    /// truncated low half, which is not the stack and is usually not mapped.
-    fn entry_stub(at: u64, far_pointer: u64, data: u64, stack_top: u64) -> Vec<u8> {
-        let mut a = CodeAssembler::new(64).unwrap();
-        a.mov(rax, data).unwrap();
-        for (index, register) in [rbx, rbp, rsi, rdi, rsp, r12, r13, r14, r15]
-            .into_iter()
-            .enumerate()
-        {
-            a.mov(qword_ptr(rax + (D_HOST + 8 * index as i32)), register)
-                .unwrap();
-        }
-        for (index, register) in [
-            xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            a.movups(
-                xmmword_ptr(rax + (D_HOST_XMM + 16 * index as i32)),
-                register,
-            )
-            .unwrap();
-        }
-        a.stmxcsr(dword_ptr(rax + D_HOST_MXCSR)).unwrap();
-        a.mov(rsp, stack_top).unwrap();
-
-        let mut bytes = a.assemble(at).unwrap();
-        // `jmp far ptr [rip+disp32]` — `FF /5` through the `m16:32` pointer.
-        // `code_asm` has no far-jump mnemonic; these are the bytes
-        // `remu64/tests/differential/oracle.rs` measured its excursion with.
-        bytes.extend_from_slice(&[0xFF, 0x2D]);
-        let next = at + bytes.len() as u64 + 4;
-        bytes.extend_from_slice(&((far_pointer as i64 - next as i64) as i32).to_le_bytes());
-        bytes
-    }
-
-    /// The 32-bit body: call the driver whose address is in the target slot,
-    /// record the three registers a 32-bit return can arrive in, and go back.
-    ///
-    /// It places no arguments, and that is the whole point — the driver is a
-    /// zero-argument `extern "C"` function, so every argument in this
-    /// comparison is placed by MSVC's own call sequence inside it.
-    fn body32_stub(at: u64, data: u64, trampoline: u64) -> Vec<u8> {
-        let data = data as u32;
-        let mut a = CodeAssembler::new(32).unwrap();
-        a.call(dword_ptr(data.wrapping_add(D_TARGET as u32)))
-            .unwrap();
-        a.mov(dword_ptr(data.wrapping_add(D_EAX as u32)), eax)
-            .unwrap();
-        a.mov(dword_ptr(data.wrapping_add(D_EDX as u32)), edx)
-            .unwrap();
-        // A `double` return arrives in ST(0). For every other return type the
-        // x87 stack is empty and this stores the indefinite value with the
-        // (masked) invalid-operation flag set, which the `fninit` after it
-        // clears — the driver's return type decides which slot the case reads.
-        a.fstp(qword_ptr(data.wrapping_add(D_ST0 as u32))).unwrap();
-        a.fninit().unwrap();
-
-        let mut bytes = a.assemble(at).unwrap();
-        // `push 0x33; push <trampoline>; retf` — back to long mode through the
-        // 64-bit code selector. Byte for byte the sequence the measured
-        // excursion in `remu64` uses.
-        bytes.extend_from_slice(&[0x6A, 0x33, 0x68]);
-        bytes.extend_from_slice(&(trampoline as u32).to_le_bytes());
-        bytes.push(0xCB);
-        bytes
-    }
-
-    /// Where the `retf` lands: undo the prologue.
-    ///
-    /// RSP arrives as the excursion's ESP zero-extended — a real address, but
-    /// not this process's stack — so nothing here may touch the stack until it
-    /// has been put back, and nothing does.
-    fn trampoline_stub(at: u64, data: u64) -> Vec<u8> {
-        let mut a = CodeAssembler::new(64).unwrap();
-        a.mov(rax, data).unwrap();
-        a.mov(rsp, qword_ptr(rax + (D_HOST + 8 * 4))).unwrap();
-        // The 32-bit code may have left DF set; the Rust ABI assumes it clear,
-        // and DF survives the mode switch.
-        a.cld().unwrap();
-        for (index, register) in [rbx, rbp, rsi, rdi].into_iter().enumerate() {
-            a.mov(register, qword_ptr(rax + (D_HOST + 8 * index as i32)))
-                .unwrap();
-        }
-        for (index, register) in [r12, r13, r14, r15].into_iter().enumerate() {
-            a.mov(register, qword_ptr(rax + (D_HOST + 8 * (5 + index as i32))))
-                .unwrap();
-        }
-        for (index, register) in [
-            xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            a.movups(
-                register,
-                xmmword_ptr(rax + (D_HOST_XMM + 16 * index as i32)),
-            )
-            .unwrap();
-        }
-        a.ldmxcsr(dword_ptr(rax + D_HOST_MXCSR)).unwrap();
-        a.ret().unwrap();
-        a.assemble(at).unwrap()
-    }
-
-    /// What a native run of one driver produced.
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    struct NativeResult {
-        eax: u32,
-        edx: u32,
-        st0: f64,
-    }
-
-    impl NativeResult {
-        fn pair(self) -> u64 {
-            u64::from(self.eax) | u64::from(self.edx) << 32
-        }
-    }
-
-    /// Serialises the excursion. **Not a tidiness measure.**
-    ///
-    /// The stub is compiled once and its data region is shared: one target
-    /// slot, one set of result slots, and — the dangerous one — **one save area
-    /// for the calling thread's RSP and callee-saved registers**. `cargo test`
-    /// runs this binary's tests on several threads, so two of them entering the
-    /// excursion at once would have the second overwrite the first's saved RSP
-    /// and the first would then `ret` onto the second thread's stack. That is
-    /// not a failed assertion, it is an unrecoverable process. Compiling a stub
-    /// per thread would be the alternative; one lock is cheaper and the whole
-    /// excursion is ~53 ns.
-    static IN_EXCURSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Run `driver` — a zero-argument `extern "C"` function in the fixture — on
-    /// this CPU, in compatibility mode.
-    ///
-    /// **The caller must have established [`host_supports_the_excursion`]
-    /// first.** A far jump through a selector that is absent, or that describes
-    /// a 64-bit or a data segment, faults inside the stub, and a fault there
-    /// takes the process down rather than failing a test — the same contract
-    /// `remu64`'s Mode32 oracle has.
-    fn run_natively(excursion: &Excursion, driver: u64) -> NativeResult {
-        // Held for the whole of the call, including the register save and
-        // restore either side of it. `unwrap_or_else` rather than `unwrap`
-        // because a panic in another case must not turn every later case into
-        // a poisoned-mutex failure that hides what actually broke.
-        let _serialised = IN_EXCURSION
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let data = excursion.region + OFF_DATA as u64;
-        // SAFETY: `data` is inside the committed region built above, the
-        // target slot is a `u32` the 32-bit body reads with an indirect call,
-        // and `driver` is the address of a real 32-bit function in the mapped
-        // fixture. The entry stub saves and restores every register the Win64
-        // ABI requires this call to preserve.
-        unsafe {
-            ((data + D_TARGET as u64) as *mut u32).write(driver as u32);
-            ((data + D_EAX as u64) as *mut u32).write(0);
-            ((data + D_EDX as u64) as *mut u32).write(0);
-            ((data + D_ST0 as u64) as *mut u64).write(0);
-
-            let stub: extern "C" fn() = std::mem::transmute(excursion.region + OFF_ENTRY as u64);
-            stub();
-
-            NativeResult {
-                eax: ((data + D_EAX as u64) as *const u32).read(),
-                edx: ((data + D_EDX as u64) as *const u32).read(),
-                st0: f64::from_bits(((data + D_ST0 as u64) as *const u64).read()),
-            }
-        }
+        assert!(parse_report(&good.replace(header, "abi32-v1 00000000")).is_err());
+        assert!(parse_report(&good.replace("0000000000000000", "zz")).is_err());
+        assert!(parse_report(&good.replace("0000000000000000", "ffffffff00000000")).is_err());
+        assert!(parse_report(&(good + "unexpected")).is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -1284,7 +959,7 @@ mod placement {
     /// the narrower footing on purpose: what the ABI comparison needs is **the
     /// bytes**, mapped by `PeImage` — Stage 5's own loader, whose output
     /// matches Windows byte for byte per `pe_image_host_oracle.rs` — placed in
-    /// a `Mode32` guest at the same address this process mapped them at. The
+    /// a `Mode32` guest at the same base as the native child. The
     /// architecture this reports is what makes the engine `Mode32` and the
     /// address-space bands 32-bit.
     struct FixtureProcess;
@@ -1370,34 +1045,14 @@ mod placement {
     }
 
     /// The gate every case below opens with.
-    fn ready() -> Option<(&'static Fixture, &'static Excursion)> {
-        let fixture = match fixture() {
-            Ok(fixture) => fixture,
+    fn ready() -> Option<&'static Fixture> {
+        match fixture() {
+            Ok(fixture) => Some(fixture),
             Err(reason) => {
                 oracle_check(false, strict(), reason);
-                return None;
+                None
             }
-        };
-        if !oracle_check(
-            host_supports_the_excursion(),
-            strict(),
-            "far-jump into a 32-bit user code segment at selector 0x23, so compiler-emitted \
-             32-bit code cannot be run on this CPU as the reference",
-        ) {
-            return None;
         }
-        let excursion = match excursion() {
-            Some(excursion) => excursion,
-            None => {
-                oracle_check(
-                    false,
-                    strict(),
-                    "reserve a region below 4 GiB for the excursion stub",
-                );
-                return None;
-            }
-        };
-        Some((fixture, excursion))
     }
 
     // -----------------------------------------------------------------------
@@ -1425,14 +1080,14 @@ mod placement {
     fn callee_ret_immediate(fixture: &Fixture, callee: &str) -> Option<u32> {
         use iced_x86::{Decoder, DecoderOptions, FlowControl};
         let entry = fixture.address_of(callee);
-        // SAFETY: the fixture image is mapped, committed and readable at
-        // `base`, and this stays inside it.
-        let window = unsafe {
-            std::slice::from_raw_parts(
-                entry as *const u8,
-                256.min((fixture.base + 0x3000 - entry) as usize),
-            )
-        };
+        // The native base belongs to the child, not this process. Inspect the
+        // loader's owned bytes at the export RVA, bounded by the actual image.
+        let tail = fixture
+            .mapped
+            .get(fixture.exports[callee] as usize..)
+            .filter(|tail| !tail.is_empty())
+            .expect("callee RVA inside the mapped fixture");
+        let window = &tail[..tail.len().min(256)];
         let mut decoder = Decoder::with_ip(32, window, entry, DecoderOptions::NONE);
         for instruction in &mut decoder {
             if instruction.flow_control() == FlowControl::Return {
@@ -1450,26 +1105,24 @@ mod placement {
     /// The five cases whose callee returns a `u32` in EAX.
     fn compare_u32(
         fixture: &Fixture,
-        excursion: &Excursion,
         driver: &'static str,
         callee: &'static str,
         abi: Abi,
         args: Vec<Win32Argument>,
     ) -> Comparison {
-        let native = run_natively(excursion, fixture.address_of(driver));
+        let native = fixture.native.answers[driver];
         let (outcome, _) = run_emulated(fixture, callee, abi, args, ReturnKind::InRegister);
         Comparison {
             callee,
-            native: u64::from(native.eax),
+            native,
             emulated: u64::from(outcome.eax),
             expected_pop: outcome.marshalled.expected_callee_pop,
         }
     }
 
-    fn case_stdcall_four_integers(fixture: &Fixture, excursion: &Excursion) -> Comparison {
+    fn case_stdcall_four_integers(fixture: &Fixture) -> Comparison {
         compare_u32(
             fixture,
-            excursion,
             "drive_stdcall_four_integers",
             "stdcall_four_integers",
             Abi::Stdcall32,
@@ -1482,10 +1135,9 @@ mod placement {
 
     /// A `double` in the middle of a `__stdcall` argument list: two slots, on
     /// the stack, with no SSE register anywhere in sight.
-    fn case_stdcall_integer_double_integer(fixture: &Fixture, excursion: &Excursion) -> Comparison {
+    fn case_stdcall_integer_double_integer(fixture: &Fixture) -> Comparison {
         compare_u32(
             fixture,
-            excursion,
             "drive_stdcall_integer_double_integer",
             "stdcall_integer_double_integer",
             Abi::Stdcall32,
@@ -1498,10 +1150,9 @@ mod placement {
     }
 
     /// A `float` is four bytes of its own, not a widened `double`.
-    fn case_cdecl_float_integer(fixture: &Fixture, excursion: &Excursion) -> Comparison {
+    fn case_cdecl_float_integer(fixture: &Fixture) -> Comparison {
         compare_u32(
             fixture,
-            excursion,
             "drive_cdecl_float_integer",
             "cdecl_float_integer",
             Abi::Cdecl32,
@@ -1515,10 +1166,9 @@ mod placement {
     /// The cursor. The `double` is ineligible, so the two integers behind it
     /// take ECX and EDX — a bank indexed by position would put the first
     /// integer in EDX and give ECX to nobody.
-    fn case_fastcall_double_then_integers(fixture: &Fixture, excursion: &Excursion) -> Comparison {
+    fn case_fastcall_double_then_integers(fixture: &Fixture) -> Comparison {
         compare_u32(
             fixture,
-            excursion,
             "drive_fastcall_double_then_integers",
             "fastcall_double_then_integers",
             Abi::Fastcall32,
@@ -1533,10 +1183,9 @@ mod placement {
 
     /// The same convention with nothing ineligible in it, which is what makes
     /// the case above a measurement of the cursor rather than of the bank.
-    fn case_fastcall_four_integers(fixture: &Fixture, excursion: &Excursion) -> Comparison {
+    fn case_fastcall_four_integers(fixture: &Fixture) -> Comparison {
         compare_u32(
             fixture,
-            excursion,
             "drive_fastcall_four_integers",
             "fastcall_four_integers",
             Abi::Fastcall32,
@@ -1554,14 +1203,13 @@ mod placement {
     /// The bytes are assembled here from the same exported values the driver
     /// reads, in declaration order — which is the one thing this case takes on
     /// trust, and it is a `#[repr(C)]` struct of four `u32`s.
-    fn case_stdcall_takes_wide(fixture: &Fixture, excursion: &Excursion) -> Comparison {
+    fn case_stdcall_takes_wide(fixture: &Fixture) -> Comparison {
         let mut bytes = Vec::with_capacity(16);
         for value in &fixture.arguments[0..4] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         compare_u32(
             fixture,
-            excursion,
             "drive_stdcall_takes_wide",
             "stdcall_takes_wide",
             Abi::Stdcall32,
@@ -1574,8 +1222,8 @@ mod placement {
 
     /// An `__int64` return: the EDX:EAX pair, which Win64 has no equivalent of
     /// and `setup_fastcall` refuses.
-    fn case_stdcall_returns_int64(fixture: &Fixture, excursion: &Excursion) -> Comparison {
-        let native = run_natively(excursion, fixture.address_of("drive_stdcall_returns_int64"));
+    fn case_stdcall_returns_int64(fixture: &Fixture) -> Comparison {
+        let native = fixture.native.answers["drive_stdcall_returns_int64"];
         let (outcome, _) = run_emulated(
             fixture,
             "stdcall_returns_int64",
@@ -1588,7 +1236,7 @@ mod placement {
         );
         Comparison {
             callee: "stdcall_returns_int64",
-            native: native.pair(),
+            native,
             emulated: outcome.return_pair(),
             expected_pop: outcome.marshalled.expected_callee_pop,
         }
@@ -1597,11 +1245,8 @@ mod placement {
     /// A `double` return: ST(0), because 32-bit MSVC has no SSE return
     /// register. Compared as bits, so a NaN or a sign difference is a
     /// difference.
-    fn case_stdcall_returns_double(fixture: &Fixture, excursion: &Excursion) -> Comparison {
-        let native = run_natively(
-            excursion,
-            fixture.address_of("drive_stdcall_returns_double"),
-        );
+    fn case_stdcall_returns_double(fixture: &Fixture) -> Comparison {
+        let native = fixture.native.answers["drive_stdcall_returns_double"];
         let (outcome, _) = run_emulated(
             fixture,
             "stdcall_returns_double",
@@ -1614,7 +1259,7 @@ mod placement {
         );
         Comparison {
             callee: "stdcall_returns_double",
-            native: native.st0.to_bits(),
+            native,
             emulated: outcome.st0.to_bits(),
             expected_pop: outcome.marshalled.expected_callee_pop,
         }
@@ -1622,8 +1267,8 @@ mod placement {
 
     /// A 16-byte aggregate return under `__stdcall`: the hidden pointer is the
     /// first stack slot and the callee pops it with everything else.
-    fn case_stdcall_returns_wide(fixture: &Fixture, excursion: &Excursion) -> Comparison {
-        let native = run_natively(excursion, fixture.address_of("drive_stdcall_returns_wide"));
+    fn case_stdcall_returns_wide(fixture: &Fixture) -> Comparison {
+        let native = fixture.native.answers["drive_stdcall_returns_wide"];
         let (outcome, block) = run_emulated(
             fixture,
             "stdcall_returns_wide",
@@ -1636,7 +1281,7 @@ mod placement {
         );
         Comparison {
             callee: "stdcall_returns_wide",
-            native: u64::from(native.eax),
+            native,
             emulated: u64::from(reduce_wide(&block.expect("a hidden-pointer call"))),
             expected_pop: outcome.marshalled.expected_callee_pop,
         }
@@ -1645,8 +1290,8 @@ mod placement {
     /// The same under `__fastcall`, which is where the plan's expectation was
     /// falsified: the pointer is **not** in ECX, both declared arguments keep
     /// their registers, and the callee's `ret 4` pops the pointer's slot alone.
-    fn case_fastcall_returns_wide(fixture: &Fixture, excursion: &Excursion) -> Comparison {
-        let native = run_natively(excursion, fixture.address_of("drive_fastcall_returns_wide"));
+    fn case_fastcall_returns_wide(fixture: &Fixture) -> Comparison {
+        let native = fixture.native.answers["drive_fastcall_returns_wide"];
         let (outcome, block) = run_emulated(
             fixture,
             "fastcall_returns_wide",
@@ -1659,7 +1304,7 @@ mod placement {
         );
         Comparison {
             callee: "fastcall_returns_wide",
-            native: u64::from(native.eax),
+            native,
             emulated: u64::from(reduce_wide(&block.expect("a hidden-pointer call"))),
             expected_pop: outcome.marshalled.expected_callee_pop,
         }
@@ -1667,8 +1312,8 @@ mod placement {
 
     /// Every case, run once, compared twice.
     ///
-    /// One test rather than nine because the fixture, its mapping and the
-    /// excursion are built once and the cases are cheap; the failure message
+    /// One matrix because the fixture, its mapping and the
+    /// native report are built once and the cases are cheap; the failure message
     /// names every disagreement rather than only the first.
     ///
     /// Two ratchets, because a harness whose whole population falls into a skip
@@ -1677,15 +1322,15 @@ mod placement {
     /// - a **floor** on the number of comparisons that actually ran, and
     /// - a **zero cap** on the bucket that means "could not measure" — here,
     ///   any case whose native side did not execute. There is no such bucket
-    ///   inside the loop: the excursion either runs or the process is gone, so
+    ///   inside the loop: every native driver must return a row, so
     ///   the cap is expressed as the floor being the whole table.
     #[test]
     fn the_marshalling_agrees_with_the_compilers_own_placement() {
-        let Some((fixture, excursion)) = ready() else {
+        let Some(fixture) = ready() else {
             return;
         };
 
-        type Case = fn(&Fixture, &Excursion) -> Comparison;
+        type Case = fn(&Fixture) -> Comparison;
         let cases: &[Case] = &[
             case_stdcall_four_integers,
             case_stdcall_integer_double_integer,
@@ -1702,7 +1347,7 @@ mod placement {
         let mut disagreements = Vec::new();
         let mut compared = 0usize;
         for case in cases {
-            let comparison = case(fixture, excursion);
+            let comparison = case(fixture);
             compared += 1;
 
             if comparison.native != comparison.emulated {
@@ -1753,7 +1398,7 @@ mod placement {
 
         eprintln!(
             "win32 placement: {compared} comparisons against compiler-emitted 32-bit code, run \
-             on this CPU through a compatibility-mode excursion"
+             on this CPU in the i686 witness"
         );
     }
 
@@ -1767,14 +1412,11 @@ mod placement {
     /// the same arguments in the order an *indexed* bank would have used.
     #[test]
     fn a_misplaced_argument_disagrees_with_the_native_run() {
-        let Some((fixture, excursion)) = ready() else {
+        let Some(fixture) = ready() else {
             return;
         };
 
-        let native = run_natively(
-            excursion,
-            fixture.address_of("drive_fastcall_double_then_integers"),
-        );
+        let native = fixture.native.answers["drive_fastcall_double_then_integers"];
         let (right, _) = run_emulated(
             fixture,
             "fastcall_double_then_integers",
@@ -1788,7 +1430,8 @@ mod placement {
             ReturnKind::InRegister,
         );
         assert_eq!(
-            right.eax, native.eax,
+            right.eax,
+            u32::try_from(native).unwrap(),
             "the fixture must agree before a mutation of it means anything"
         );
 
@@ -1807,7 +1450,8 @@ mod placement {
             ReturnKind::InRegister,
         );
         assert_ne!(
-            swapped.eax, native.eax,
+            swapped.eax,
+            u32::try_from(native).unwrap(),
             "the callee mixes each argument by a distinct constant, so exchanging two of them \
              must change the answer — if it does not, this comparison could not see a \
              misplacement at all"
