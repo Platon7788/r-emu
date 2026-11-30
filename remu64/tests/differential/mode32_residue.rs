@@ -363,6 +363,12 @@ fn the_extended_save_area_in_the_mode() {
     if !host_supports_mode32() || !crate::avx::host_has_avx() {
         return;
     }
+    let mut h = Harness::new();
+    h.run_all(extended_save_cases());
+    h.finish();
+}
+
+fn extended_save_cases() -> Vec<Case> {
     let plain = trip32(false);
     subject32(
         &plain,
@@ -375,12 +381,14 @@ fn the_extended_save_area_in_the_mode() {
         "mode32 xsavec; xrstor; xsavec",
         &[Code::Xsavec_mem, Code::Xrstor_mem],
     );
-    let mut h = Harness::new();
-    h.run_all(vec![
-        Case::x87_mode32("mode32 xsave; xrstor; xsave, rfbm=7", 64, plain),
-        Case::x87_mode32("mode32 xsavec; xrstor; xsavec, rfbm=7", 64, compacted),
-    ]);
-    h.finish();
+    vec![
+        Case::x87_mode32("mode32 xsave; xrstor; xsave, rfbm=7", 64, plain)
+            .with_saved_mask(XS_AREA1)
+            .with_saved_mask(XS_AREA2),
+        Case::x87_mode32("mode32 xsavec; xrstor; xsavec, rfbm=7", 64, compacted)
+            .with_saved_mask(XS_AREA1)
+            .with_saved_mask(XS_AREA2),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -402,6 +410,12 @@ fn the_legacy_save_area_in_the_mode() {
     if !host_supports_mode32() {
         return;
     }
+    let mut h = Harness::new();
+    h.run_all(vec![legacy_save_case()]);
+    h.finish();
+}
+
+fn legacy_save_case() -> Case {
     const X87_FX: i32 = -0x500;
     const X87_FX2: i32 = X87_FX + 0x200;
     fn erase(a: &mut CodeAssembler, at: i32) -> Result<(), IcedError> {
@@ -428,7 +442,52 @@ fn the_legacy_save_area_in_the_mode() {
         name,
         &[Code::Fxsave_m512byte, Code::Fxrstor_m512byte],
     );
-    let mut h = Harness::new();
-    h.run_all(vec![Case::x87_mode32(name, 64, bytes)]);
-    h.finish();
+    Case::x87_mode32(name, 64, bytes)
+        .with_saved_mask(X87_FX)
+        .with_saved_mask(X87_FX2)
+}
+
+#[test]
+fn both_saved_masks_are_checked_against_their_own_profile() {
+    use crate::{STACK_HI, STACK_LO, X86State, compare, mxcsr_mask, remu};
+    let state = X86State::zeroed();
+    let host = mxcsr_mask::host_mxcsr_mask();
+    for (case, second) in [(legacy_save_case(), 0x91c)]
+        .into_iter()
+        .chain(extended_save_cases().into_iter().map(|c| (c, 0xa5c)))
+    {
+        // Actual +28 fields in the two FXSAVE/XSAVE images, expressed in
+        // scratch-page coordinates independently of the case declaration.
+        let slots = [0x71c - STACK_LO, second - STACK_LO];
+        let mut hw = vec![0xa5; STACK_HI - STACK_LO];
+        let mut guest = hw.clone();
+        for at in slots {
+            hw[at..at + 4].copy_from_slice(&host.to_le_bytes());
+            guest[at..at + 4].copy_from_slice(&0xffff_u32.to_le_bytes());
+        }
+        let check = |hw: &[u8], guest: &[u8]| {
+            compare(
+                &case,
+                &state,
+                &state,
+                &state,
+                hw,
+                guest,
+                remu::CODE_BASE + case.insn.len() as u64,
+            )
+        };
+        assert_eq!(check(&hw, &guest), None, "{}", case.name);
+        for at in slots {
+            let originals = (hw[at], guest[at]);
+            // Equal but wrong on both sides must fail even on hosts whose
+            // real mask equals the guest mask. No range is simply skipped.
+            hw[at] = 0;
+            guest[at] = 0;
+            assert!(check(&hw, &guest).unwrap().contains("MXCSR_MASK"));
+            (hw[at], guest[at]) = originals;
+            guest[at + 4] ^= 1;
+            assert!(check(&hw, &guest).unwrap().contains("mem :"));
+            guest[at + 4] ^= 1;
+        }
+    }
 }

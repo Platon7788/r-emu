@@ -1428,9 +1428,10 @@ mod rep_state_at_a_fault {
         }
     }
 
-    fn measure_read_flags64(
-        oracle: &mut NativeOracle,
+    fn measure_read_flags(
         region: &Guarded,
+        build: fn(Shape, &Guarded) -> Plan,
+        mut run: impl FnMut(&Plan) -> (HostFault, Vec<u8>),
     ) -> remu64::RepReadFaultFlags {
         let rows = [0, 1].map(|i| {
             let good = [1, 3][i];
@@ -1449,7 +1450,7 @@ mod rep_state_at_a_fault {
             );
             p.entry_flags = ENTRY_SIGNATURE[i];
             p.rax = u64::from(UNIFORM) + i as u64;
-            let (host, page) = on_the_host(oracle, &p, region);
+            let (host, page) = run(&p);
             assert_eq!(host.code, 0xc0000005);
             assert_eq!(
                 host.access,
@@ -1467,7 +1468,7 @@ mod rep_state_at_a_fault {
             u64::from(host.eflags) & STATE_FLAGS
         });
         read_flag_profile(rows)
-            .unwrap_or_else(|| panic!("unsupported x64 REP read-flags signature: {rows:x?}"))
+            .unwrap_or_else(|| panic!("unsupported REP read-flags signature: {rows:x?}"))
     }
 
     #[test]
@@ -1510,15 +1511,8 @@ mod rep_state_at_a_fault {
         page: Vec<u8>,
     }
 
-    /// The same plan through remu64, with only the middle page mapped — so
-    /// what the hardware met as `PAGE_NOACCESS` the engine meets as nothing
-    /// mapped, and both name the same byte.
-    fn in_remu64(plan: &Plan, mode: EngineMode, region: &Guarded) -> EngineOut {
-        in_remu64_guarded(plan, rep_engine(mode, plan.addr32), region, None)
-    }
-
-    /// The same, with the upper guard page **mapped read-only** instead of
-    /// left unmapped — the engine's side of
+    /// Run the plan with only the middle page mapped, or with an upper guard
+    /// **mapped read-only** instead of left unmapped — the engine's side of
     /// [`Guarded::with_read_only_upper_guard`]. The stop is then
     /// `PermissionDenied` rather than `UnmappedMemory`, and that is the half
     /// of the all-or-nothing rule re-review finding M-6 says no host row
@@ -1697,7 +1691,8 @@ mod rep_state_at_a_fault {
     fn a_fault_midway_through_a_rep_leaves_the_state_the_host_leaves() {
         let region = Guarded::new();
         let mut oracle = NativeOracle::new();
-        let read_flags = measure_read_flags64(&mut oracle, &region);
+        let read_flags =
+            measure_read_flags(&region, build, |p| on_the_host(&mut oracle, p, &region));
         let mut ran = 0usize;
         for form in ALL_FORMS {
             for elem in [1u64, 2, 4, 8] {
@@ -1758,6 +1753,10 @@ mod rep_state_at_a_fault {
         }
         let region = Guarded::new();
         let mut oracle = Mode32Oracle::new();
+        // Qualify in this mode before scoring. A profile measured in long mode
+        // is not a measurement of a compatibility-mode exception context.
+        let read_flags =
+            measure_read_flags(&region, build32, |p| on_the_host32(&mut oracle, p, &region));
         let mut ran = 0usize;
         for form in ALL_FORMS {
             for elem in [1u64, 2, 4] {
@@ -1776,7 +1775,9 @@ mod rep_state_at_a_fault {
                                 };
                                 let plan = build32(shape, &region);
                                 let (host, host_page) = on_the_host32(&mut oracle, &plan, &region);
-                                let out = in_remu64(&plan, EngineMode::Mode32, &region);
+                                let engine = rep_engine(EngineMode::Mode32, false)
+                                    .with_rep_read_fault_flags(read_flags);
+                                let out = in_remu64_guarded(&plan, engine, &region, None);
                                 compare(&plan, &host, &host_page, &out);
                                 ran += 1;
                             }
