@@ -3778,7 +3778,8 @@ fn hand_written_census() -> &'static HandWritten {
 /// 152 binaries / 1,294 distinct encodings in the complete 2026-11-26 run.
 /// Measured with the packed FMA memory test in the eligible population.
 /// A complete Cargo-selected census measured 161 nonempty binaries after the RORX test fix.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 161;
+/// Measured on f8d6fe21: all 162 binaries ran, including vmaskmovdqu_test.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 162;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
@@ -3838,7 +3839,9 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 161;
 /// pin the observed encodings instead of tolerating eighteen rows of silent loss.
 /// The same 154 binaries executed 1,308 distinct encodings.
 /// The same 161-binary census recorded 1,383 distinct (bitness, encoding) pairs.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1383;
+/// Measured on f8d6fe21: 1,387 rows, adding VMASKMOVDQU in both modes and
+/// 16-bit INC/DEC in long mode; no previously recorded row disappeared.
+const HAND_WRITTEN_ROW_FLOOR: usize = 1387;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.
