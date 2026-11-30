@@ -1,0 +1,57 @@
+{
+  "base": "7f00d520",
+  "native": {
+    "x86": {
+      "rows": 56,
+      "write_faults": 28,
+      "sha256": "3503c4363adb515bfb59514ad61b8fe0797077ed79a6ae3811dbd1a12467bff9",
+      "rows_lf_sha256": "8da31a0b61fdacc92b76d7460ff176f365ec57643ac5f40d19eea3bc4faae9d9"
+    },
+    "x64": {
+      "rows": 56,
+      "write_faults": 28,
+      "sha256": "d48c48e60b0518019adadf62d4563ed285388386e6c79f92d5da86df345ced60",
+      "rows_lf_sha256": "8da31a0b61fdacc92b76d7460ff176f365ec57643ac5f40d19eea3bc4faae9d9"
+    }
+  },
+  "events": [
+    {
+      "tag": "BASELINE",
+      "exit": 101,
+      "suite": "test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "wrong": 16,
+      "stdout": "240c79585a78e951db68930d6e64da8a616cad2bf87e1a4ee0677bc99c64247f",
+      "stderr": "b75c57e54ee8c55019c2b60aa2f66fc0b89396ae14656f8ef02d1505d34fd378"
+    },
+    {
+      "tag": "MODIFIED",
+      "exit": 0,
+      "suite": "test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "wrong": 0,
+      "stdout": "2050e4fafb987c04b867bc107d5881604a1bae0579a24a3e22a22b1a48d55daf",
+      "stderr": "b75c57e54ee8c55019c2b60aa2f66fc0b89396ae14656f8ef02d1505d34fd378"
+    },
+    {
+      "tag": "ROLLBACK",
+      "exit": 101,
+      "suite": "test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "wrong": 16,
+      "stdout": "3012b1ff1feda2d8e9295f00e0d51ad189a3d7def7a0356d37b9824f7b901714",
+      "stderr": "92a59f364d7dfdec70c81b7728932574c8a67c8fa07ee80131ad822121654031"
+    },
+    {
+      "tag": "REAPPLIED",
+      "exit": 0,
+      "suite": "test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "wrong": 0,
+      "stdout": "2050e4fafb987c04b867bc107d5881604a1bae0579a24a3e22a22b1a48d55daf",
+      "stderr": "92a59f364d7dfdec70c81b7728932574c8a67c8fa07ee80131ad822121654031"
+    }
+  ],
+  "other_suites": [
+    73,
+    8
+  ],
+  "source_sha256": "2b1f7f9f01a4663869c0ba1f77c60091fe1dfb381902b71d419f2a7106d3fb54",
+  "i686_suite": "11 passed; 0 failed; 0 ignored"
+}

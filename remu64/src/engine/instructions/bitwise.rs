@@ -382,7 +382,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let mod_count = count % (bit_count as u32 + 1);
 
         if mod_count == 0 {
-            return Ok(());
+            // A full turn preserves the bits, but a memory operand is still written.
+            return self.write_operand(inst, 0, dst_value);
         }
 
         let old_cf = if self.engine.cpu.rflags.contains(Flags::CF) {
@@ -480,7 +481,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let mod_count = count % (bit_count as u32 + 1);
 
         if mod_count == 0 {
-            return Ok(());
+            // A full turn preserves the bits, but a memory operand is still written.
+            return self.write_operand(inst, 0, dst_value);
         }
 
         let old_cf = if self.engine.cpu.rflags.contains(Flags::CF) {

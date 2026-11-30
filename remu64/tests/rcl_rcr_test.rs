@@ -241,3 +241,67 @@ fn test_rcr_with_register_count() {
     // 0x80000000 rotated right by 2 through carry
     assert_eq!(engine.reg_read(Register::EAX), 0x20000000);
 }
+
+/// A full rotation through carry leaves the bits where they started. A memory
+/// destination nevertheless requires write access, including in compatibility
+/// mode. A true Win32 fixed-instruction witness faults on the read-only page.
+#[test]
+fn full_carry_rotations_still_require_writable_memory() {
+    use remu64::{AccessKind, EmulatorError};
+    const CODE: u64 = 0x1000;
+    const DATA: u64 = 0x3000;
+    let mut unexpected = Vec::new();
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        for (width, opcode, counts) in [(1, 0xd2, &[9u8, 18, 27, 32][..]), (2, 0xd3, &[17, 32][..])]
+        {
+            for modrm in [0x10, 0x18] {
+                // RCL/RCR [eax/rax], cl
+                let mut code = Vec::new();
+                if width == 2 {
+                    code.push(0x66);
+                }
+                code.extend([opcode, modrm]);
+                for &count in counts {
+                    for writable in [false, true] {
+                        let mut e = Engine::new(mode);
+                        e.memory.map(CODE, 4096, Permission::ALL).unwrap();
+                        e.memory.write_code(CODE, &code).unwrap();
+                        e.memory
+                            .map(DATA, 4096, Permission::READ | Permission::WRITE)
+                            .unwrap();
+                        let initial = [0x59, 0x87, 0xcd, 0xef];
+                        e.memory.write(DATA, &initial).unwrap();
+                        if !writable {
+                            e.memory.protect(DATA, 4096, Permission::READ).unwrap();
+                        }
+                        e.reg_write(Register::EAX, DATA);
+                        e.reg_write(Register::ECX, count.into());
+                        e.reg_write(Register::RFLAGS, 0xad7);
+                        let flags = e.reg_read(Register::RFLAGS);
+                        let result = e.emu_start(CODE, CODE + code.len() as u64, 0, 1);
+                        let correct = if writable {
+                            result.is_ok() && e.cpu.rip == CODE + code.len() as u64
+                        } else {
+                            matches!(result, Err(EmulatorError::PermissionDenied{address:DATA, size, kind:AccessKind::Write}) if size == width)
+                        };
+                        if !correct {
+                            unexpected.push(format!("{mode:?} width={width} modrm={modrm:x} cl={count} writable={writable}: {result:?}"));
+                        }
+                        let mut bytes = [0; 4];
+                        e.memory.read(DATA, &mut bytes).unwrap();
+                        assert_eq!(bytes, initial);
+                        // OF is unspecified for these nonzero multiple-bit counts.
+                        let mask = if writable && count != 32 { 0xd5 } else { 0x8d5 };
+                        assert_eq!(e.reg_read(Register::RFLAGS) & mask, flags & mask);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "{} wrong outcomes:\n{}",
+        unexpected.len(),
+        unexpected.join("\n")
+    );
+}
