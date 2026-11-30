@@ -482,3 +482,36 @@ fn executability_is_decided_before_the_first_byte_is_fetched() {
         "the instruction did run, so its bytes were fetched -- an ordering assertion whose second event never happens would pass vacuously"
     );
 }
+
+/// Entry preflight succeeded, but this very fetch can still revoke execute.
+#[test]
+fn revoking_execute_in_the_fetch_hook_prevents_retirement() {
+    struct Revoke;
+    impl HookManager<OwnedMemory> for Revoke {
+        fn on_fetch(
+            &mut self,
+            e: &mut Engine<OwnedMemory>,
+            a: u64,
+            _: usize,
+        ) -> remu64::Result<()> {
+            assert_eq!(a, CODE);
+            e.memory.protect(CODE, 4096, Permission::READ)
+        }
+    }
+    let mut e = engine();
+    e.memory.write(CODE, &[0x48, 0xff, 0xc0]).unwrap();
+    e.reg_write(Register::RAX, 41);
+    let err = e
+        .emu_start_with_hooks(CODE, 0, 0, 1, &mut Revoke)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        remu64::EmulatorError::PermissionDenied {
+            address: CODE,
+            size: 1,
+            kind: AccessKind::Fetch
+        }
+    ));
+    assert_eq!(e.reg_read(Register::RAX), 41);
+    assert_eq!(e.reg_read(Register::RIP), CODE);
+}
