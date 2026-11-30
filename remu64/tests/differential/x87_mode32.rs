@@ -637,10 +637,6 @@ fn mem_arith_case(
 /// where it should read eight passes one roster and fails the other.
 #[test]
 fn arithmetic_against_memory() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         mem_arith_case("mode32 fadd m64fp", 64, Code::Fadd_m64fp, |a| {
             a.fadd(qword_ptr(esp + X87_SRC_B))
@@ -680,9 +676,7 @@ fn arithmetic_against_memory() {
         }),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Memory, cases);
 }
 
 // ---------------------------------------------------------------------------
@@ -709,10 +703,6 @@ fn int_arith_case(
 
 #[test]
 fn integer_arithmetic() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         int_arith_case("mode32 fiadd m32int", Code::Fiadd_m32int, |a| {
             a.fiadd(dword_ptr(esp + X87_SRC_B))
@@ -752,9 +742,7 @@ fn integer_arithmetic() {
         }),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Integer, cases);
 }
 
 /// `fld A; <op> B; fnstsw ax` — the integer compares, read through the
@@ -766,10 +754,6 @@ fn integer_arithmetic() {
 /// whose draws never included one, so that is checked rather than hoped for.
 #[test]
 fn integer_compares_and_classification() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let compare =
         |name: &str, subject: Code, encode: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
             seq(name, 64, &[subject, Code::Fnstsw_AX], move |a| {
@@ -810,9 +794,7 @@ fn integer_compares_and_classification() {
         }),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Classify, cases);
 }
 
 // ---------------------------------------------------------------------------
@@ -825,10 +807,6 @@ fn integer_compares_and_classification() {
 
 #[test]
 fn compares() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let via_status =
         |name: &str, subject: Code, encode: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
             seq(name, 64, &[subject, Code::Fnstsw_AX], move |a| {
@@ -925,9 +903,77 @@ fn compares() {
         }));
     }
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Compare, cases);
+}
+
+type FlagCompare = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+
+fn flag_compares() -> [(&'static str, Code, FlagCompare); 4] {
+    [
+        ("mode32 state fcomi", Code::Fcomi_st0_sti, |a| {
+            a.fcomi(st0, st1)
+        }),
+        ("mode32 state fcomip", Code::Fcomip_st0_sti, |a| {
+            a.fcomip(st0, st1)
+        }),
+        ("mode32 state fucomi", Code::Fucomi_st0_sti, |a| {
+            a.fucomi(st0, st1)
+        }),
+        ("mode32 state fucomip", Code::Fucomip_st0_sti, |a| {
+            a.fucomip(st0, st1)
+        }),
+    ]
+}
+
+/// Observe both outputs of F(U)COMI(P), not only the integer flags. Classify
+/// a temporary +0 so C1 starts clear independently of the real operands:
+/// Intel specifies clearing C1, while our AMD witness preserved an incoming
+/// one. DX records the starting status, AX the result; neither is masked.
+/// The separate PE32 receipt covers negative inputs with C1 set.
+/// The final store distinguishes
+/// popping the correct value from merely incrementing a TOP counter.
+#[test]
+fn compare_to_flags_also_reports_status_and_stack() {
+    let cases = flag_compares()
+        .into_iter()
+        .map(|(name, code, op)| {
+            seq(name, 64, &[code, Code::Fnstsw_AX], |a| {
+                load_pair(a)?;
+                a.fldz()?;
+                a.fxam()?;
+                a.fstp(st0)?;
+                a.fnstsw(ax)?;
+                a.mov(edx, eax)?;
+                op(a)?;
+                a.fnstsw(ax)?;
+                a.fstp(tbyte_ptr(esp + X87_DST))
+            })
+        })
+        .collect();
+    crate::run_fixed_group(crate::FixedGroup::X87CompareState, cases);
+}
+
+/// Empty logical operands must not be interpreted using stale data in the
+/// physical register. FXAM seeds C1 from ST(0); the subsequent masked stack
+/// underflow clears it, sets IE/SF and reports unordered in EFLAGS.
+#[test]
+fn masked_stack_underflow_in_flag_compares() {
+    let mut cases = Vec::new();
+    for (name, code, op) in flag_compares() {
+        for (slot, reg) in [(0, st0), (1, st1)] {
+            let name = format!("{name}, freed st({slot})");
+            cases.push(seq(&name, 64, &[code, Code::Fnstsw_AX], |a| {
+                load_pair(a)?;
+                a.ffree(reg)?;
+                a.fxam()?;
+                a.fnstsw(ax)?;
+                a.mov(edx, eax)?;
+                op(a)?;
+                a.fnstsw(ax)
+            }));
+        }
+    }
+    crate::run_fixed_group(crate::FixedGroup::X87CompareEmpty, cases);
 }
 
 // ---------------------------------------------------------------------------

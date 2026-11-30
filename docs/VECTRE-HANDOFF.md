@@ -2329,6 +2329,18 @@ the result for counts 17..31, or on AF/OF at count 16. The [public
 single-step tests](../remu64/tests/shift_zero_count_test.rs) run without a
 hypervisor; WHP is only used by the separate [hardware qualification](../openspec/changes/harden-emulator-for-vectre/checkpoints/664e6f07-mode32-shift-counts.md).
 
+**x87 compares that publish integer flags (both guest modes).** For
+`FCOMI`, `FCOMIP`, `FUCOMI` and `FUCOMIP`, an empty logical operand with
+invalid-operation masked yields unordered (ZF/PF/CF set), sets x87 IE/SF
+and clears C1. Only the pop forms advance TOP. If invalid-operation is
+unmasked and the compare would signal invalid, Remu64 instead returns
+`UnsupportedInstruction`; do not interpret this as a completed comparison
+or as delivery of a guest #MF. Valid comparisons with the mask clear
+remain supported. Ordinary C1 behavior in the
+[PE32 captures](../remu64/tests/fixtures/x87_compare32/README.md)
+was measured on AMD, not on Intel. The
+[qualification record](../openspec/changes/harden-emulator-for-vectre/checkpoints/aaac7e84-x87-compare-state.md) does not extend to other x87 instructions.
+
 The historical ISA coverage census records CODE64
 2283 encodings covered / 0 uncovered / 135 argued exemptions; CODE32 584
 covered / 1551 twin-covered / 132 exempt / **0 residue**. AVX/AVX2/FMA/BMI/

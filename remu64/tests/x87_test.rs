@@ -38,7 +38,11 @@ const DATA: u64 = 0x6000;
 const STACK_TOP: u64 = 0x7800;
 
 fn engine() -> Engine<remu64::OwnedMemory> {
-    let mut engine = Engine::new(EngineMode::Mode32);
+    engine_at(EngineMode::Mode32)
+}
+
+fn engine_at(mode: EngineMode) -> Engine<remu64::OwnedMemory> {
+    let mut engine = Engine::new(mode);
     engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
     engine
         .memory
@@ -796,5 +800,259 @@ fn invalid_operations_produce_the_qnan_indefinite() {
                 "invalid operation on {top} and {source}"
             );
         }
+    }
+}
+
+const COMPARE_INPUTS: [(u64, u16); 10] = [
+    (0, 0),
+    (0, 0x8000),
+    (1 << 63, 0x3fff),
+    (1 << 63, 0xbfff),
+    (1 << 63, 0x7fff),
+    (1 << 63, 0xffff),
+    (0xc000_0000_0000_0031, 0x7fff),
+    (0xa000_0000_0000_0021, 0x7fff),
+    (0xc000_0000_0000_0041, 0xffff),
+    (0xa000_0000_0000_0051, 0xffff),
+];
+fn bytes80((sig, exp): (u64, u16)) -> [u8; 10] {
+    let mut bytes = [0; 10];
+    bytes[..8].copy_from_slice(&sig.to_le_bytes());
+    bytes[8..].copy_from_slice(&exp.to_le_bytes());
+    bytes
+}
+
+/// A measured AMD x86 profile, not a claim about every x87 implementation.
+/// In particular the saved C1 after FCOMI is intentionally not discarded.
+#[test]
+fn mode32_compare_flags_status_and_stack_match_recorded_amd_pe32() {
+    const ROWS: &str = include_str!("fixtures/x87_compare32/amd-pe32.txt");
+    let mut e = engine();
+    let mut rows = ROWS.lines();
+    for (form, opcode) in [[0xdb, 0xf1], [0xdf, 0xf1], [0xdb, 0xe9], [0xdf, 0xe9]]
+        .iter()
+        .enumerate()
+    {
+        let pc = CODE + form as u64 * 64;
+        let mut code = vec![
+            0xdb, 0xe3, // FNINIT
+            0xdb, 0x2d, 0x10, 0x60, 0, 0, // FLD m80 B
+            0xdb, 0x2d, 0, 0x60, 0, 0, // FLD m80 A
+            0xd9, 0xe5, // FXAM (C1 = sign of A)
+            0xdf, 0xe0, 0x89, 0xc2, // FNSTSW AX; MOV EDX,EAX
+        ];
+        code.extend(opcode);
+        code.extend([0xdf, 0xe0, 0xdb, 0x3d, 0x20, 0x60, 0, 0]); // FNSTSW AX; FSTP m80 output
+        e.memory.write(pc, &code).unwrap();
+        for (a, &lhs) in COMPARE_INPUTS.iter().enumerate() {
+            for (b, &rhs) in COMPARE_INPUTS.iter().enumerate() {
+                let row = rows.next().expect("missing native row");
+                let fields: Vec<_> = row.split_ascii_whitespace().collect();
+                assert_eq!(fields.len(), 7);
+                assert_eq!(
+                    [0, 1, 2].map(|i: usize| fields[i].parse::<usize>().unwrap()),
+                    [form, a, b]
+                );
+                let raw = |i: usize| u64::from_str_radix(fields[i], 16).unwrap();
+                e.memory.write(DATA, &bytes80(lhs)).unwrap();
+                e.memory.write(DATA + 16, &bytes80(rhs)).unwrap();
+                e.memory.write(DATA + 32, &[0x5a; 10]).unwrap();
+                e.reg_write(Register::RFLAGS, 0xa93); // ADD 7fh,1; STC in the native witness
+                e.emu_start(pc, pc + code.len() as u64, 0, 0).unwrap();
+                assert_eq!(
+                    [
+                        e.reg_read(Register::RDX) & 0xffff,
+                        e.reg_read(Register::RAX) & 0xffff,
+                        e.reg_read(Register::RFLAGS) & 0x8d5,
+                        e.reg_read(Register::RIP)
+                    ],
+                    [raw(3), raw(4), raw(5), pc + code.len() as u64],
+                    "{row}"
+                );
+                let mut next = [0; 10];
+                e.memory.read(DATA + 32, &mut next).unwrap();
+                assert_eq!(fields[6].len(), 20);
+                let stored: [u8; 10] = std::array::from_fn(|i| {
+                    u8::from_str_radix(&fields[6][2 * i..2 * i + 2], 16).unwrap()
+                });
+                assert_eq!(next, stored, "{row}");
+            }
+        }
+    }
+    assert!(rows.next().is_none(), "unexpected native rows");
+}
+
+/// Freed physical slots still contain valid, unequal numbers. Reading the
+/// bits rather than their logical tags therefore gives a plausible, wrong
+/// ordered answer. Include a freed *unrelated* slot and every TOP rotation.
+#[test]
+fn fcomi_empty_tags_match_masked_hardware_in_both_guest_modes() {
+    const ROWS: &str = include_str!("fixtures/x87_compare32/empty-amd-pe32.txt");
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        let mut rows = ROWS.lines();
+        let mut failures = Vec::new();
+        for (form, op) in [[0xdb, 0xf3], [0xdf, 0xf3], [0xdb, 0xeb], [0xdf, 0xeb]]
+            .iter()
+            .enumerate()
+        {
+            for top in 0..8 {
+                for empty in 0..8 {
+                    let row = rows.next().expect("missing empty-tag row");
+                    let cols: Vec<_> = row.split_ascii_whitespace().collect();
+                    assert_eq!(cols.len(), 7);
+                    assert_eq!(
+                        [0, 1, 2].map(|i: usize| cols[i].parse::<usize>().unwrap()),
+                        [form, top, empty]
+                    );
+                    let raw = |i: usize| u64::from_str_radix(cols[i], 16).unwrap();
+                    let mut e = engine_at(mode);
+                    e.reg_write(Register::RSI, DATA);
+                    let mut code = vec![0xdb, 0xe3]; // FNINIT: all exceptions masked
+                    for _ in 0..8 {
+                        code.extend([0xd9, 0xe8]);
+                    } // all tag slots valid, +1
+                    for _ in 0..top {
+                        code.extend([0xd9, 0xf7]);
+                    }
+                    code.extend([0xd9, 0xe0]); // negate ST(0), keep stale bits if freed
+                    for (bit, slot) in [(1, 0), (2, 3), (4, 1)] {
+                        if empty & bit != 0 {
+                            code.extend([0xdd, 0xc0 + slot]);
+                        }
+                    }
+                    code.extend([0xd9, 0xe5, 0xdf, 0xe0, 0x89, 0xc2]); // FXAM; save before in DX
+                    code.extend(op); // compare with ST(3)
+                    code.extend([0xdf, 0xe0, 0xd9, 0x36]); // status to AX; FNSTENV
+                    e.memory.write(CODE, &code).unwrap();
+                    e.reg_write(Register::RFLAGS, 0xa93);
+                    e.emu_start(CODE, CODE + code.len() as u64, 0, 0).unwrap();
+                    assert_eq!(
+                        e.reg_read(Register::RDX) & 0xffff,
+                        raw(3),
+                        "precondition: {row}"
+                    );
+                    let mut tags = [0; 2];
+                    e.memory.read(DATA + 8, &mut tags).unwrap();
+                    let actual = [
+                        e.reg_read(Register::RAX) & 0xffff,
+                        e.reg_read(Register::RFLAGS) & 0x8d5,
+                        u64::from(u16::from_le_bytes(tags)),
+                    ];
+                    if actual != [raw(4), raw(5), raw(6)] {
+                        failures.push((row, actual));
+                    }
+                }
+            }
+        }
+        assert!(rows.next().is_none());
+        assert!(
+            failures.is_empty(),
+            "{mode:?}: {} mismatches; first: {:?}",
+            failures.len(),
+            failures.first()
+        );
+    }
+}
+
+#[test]
+fn unmasked_fcomi_empty_operand_is_refused_without_popping_or_setting_flags() {
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        for opcode in [[0xdb, 0xf3], [0xdf, 0xf3], [0xdb, 0xeb], [0xdf, 0xeb]] {
+            let mut e = engine_at(mode);
+            e.reg_write(Register::RSI, DATA);
+            e.memory.write(DATA, &0x037eu16.to_le_bytes()).unwrap(); // IM=0
+            run(&mut e, &[0xd9, 0xe8, 0xd9, 0x2e], 2); // FLD1; FLDCW m16
+            e.reg_write(Register::RFLAGS, 0xad7);
+            let fpu = &e.cpu.fpu;
+            let saved = (fpu.control_word, fpu.status_word_with_top(), fpu.tag_word);
+            e.memory.write(CODE + 32, &opcode).unwrap();
+            let err = e.emu_start(CODE + 32, CODE + 34, 0, 1).unwrap_err();
+            assert!(
+                matches!(err,remu64::EmulatorError::UnsupportedInstruction(ref why) if why.contains("unmasked x87 stack underflow")),
+                "{err:?}"
+            );
+            let fpu = &e.cpu.fpu;
+            assert_eq!(
+                (fpu.control_word, fpu.status_word_with_top(), fpu.tag_word),
+                saved
+            );
+            assert_eq!(e.reg_read(Register::RFLAGS), 0xad7);
+        }
+    }
+}
+
+/// IM=0 does not disable *valid* compares. Decline exactly the rows on which
+/// the native witness reported a pending invalid exception, without emulating
+/// its partial architectural state or completing a pop.
+#[test]
+fn unmasked_fcomi_refuses_only_native_pending_invalid() {
+    const ROWS: &str = include_str!("fixtures/x87_compare32/unmasked-amd-pe32.txt");
+    let setup = [
+        0xdb, 0xe3, 0xdb, 0x6e, 16, 0xdb, 0x2e, 0xd9, 0xe5, 0xd9, 0x6e, 48,
+    ];
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        let mut e = engine_at(mode);
+        e.reg_write(Register::RSI, DATA);
+        e.memory.write(CODE, &setup).unwrap();
+        e.memory.write(DATA + 48, &0x037eu16.to_le_bytes()).unwrap();
+        let mut rows = ROWS.lines();
+        let (mut pending, mut completed, mut wrong) = (0, 0, 0);
+        for (form, opcode) in [[0xdb, 0xf1], [0xdf, 0xf1], [0xdb, 0xe9], [0xdf, 0xe9]]
+            .iter()
+            .enumerate()
+        {
+            let pc = CODE + 32 + form as u64 * 8;
+            e.memory.write(pc, opcode).unwrap();
+            for (a, &lhs) in COMPARE_INPUTS.iter().enumerate() {
+                for (b, &rhs) in COMPARE_INPUTS.iter().enumerate() {
+                    let row = rows.next().expect("missing IM=0 row");
+                    let fields: Vec<_> = row.split_ascii_whitespace().collect();
+                    assert_eq!(fields.len(), 7);
+                    assert_eq!(
+                        [0, 1, 2].map(|i: usize| fields[i].parse::<usize>().unwrap()),
+                        [form, a, b]
+                    );
+                    let raw = |i: usize| u16::from_str_radix(fields[i], 16).unwrap();
+                    e.memory.write(DATA, &bytes80(lhs)).unwrap();
+                    e.memory.write(DATA + 16, &bytes80(rhs)).unwrap();
+                    e.emu_start(CODE, CODE + setup.len() as u64, 0, 0).unwrap();
+                    e.reg_write(Register::RFLAGS, 0xa93);
+                    let snapshot = |e: &Engine<remu64::OwnedMemory>| {
+                        (
+                            e.cpu.fpu.control_word,
+                            e.cpu.fpu.status_word_with_top(),
+                            e.cpu.fpu.tag_word,
+                        )
+                    };
+                    let before = snapshot(&e);
+                    assert_eq!((before.0, before.1), (0x037e, raw(3)), "setup: {row}");
+                    let result = e.emu_start(pc, pc + 2, 0, 1);
+                    if raw(4) & 0x80 != 0 {
+                        pending += 1;
+                        if !matches!(result,Err(remu64::EmulatorError::UnsupportedInstruction(ref why)) if why.contains("unmasked x87 invalid operand"))
+                            || snapshot(&e) != before
+                            || e.reg_read(Register::RFLAGS) != 0xa93
+                        {
+                            wrong += 1;
+                        }
+                    } else {
+                        completed += 1;
+                        result.unwrap();
+                        assert_eq!(snapshot(&e), (0x037e, raw(4), raw(6)), "{row}");
+                        assert_eq!(
+                            e.reg_read(Register::RFLAGS) & 0x8d5,
+                            u64::from(raw(5)),
+                            "{row}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(rows.next().is_none());
+        assert_eq!((pending, completed), (200, 200));
+        assert_eq!(
+            wrong, 0,
+            "{mode:?}: {wrong} unmasked invalid rows incorrectly completed or changed state"
+        );
     }
 }

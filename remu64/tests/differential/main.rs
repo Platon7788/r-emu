@@ -3794,6 +3794,12 @@ enum FixedGroup {
     Rotates,
     DoubleShifts,
     WordDoubleDefined,
+    X87Memory,
+    X87Integer,
+    X87Compare,
+    X87Classify,
+    X87CompareState,
+    X87CompareEmpty,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3823,6 +3829,12 @@ fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
         FixedGroup::Rotates => 196..232,
         FixedGroup::DoubleShifts => 232..242,
         FixedGroup::WordDoubleDefined => 242..246,
+        FixedGroup::X87Memory => 246..258,
+        FixedGroup::X87Integer => 258..270,
+        FixedGroup::X87Compare => 270..287,
+        FixedGroup::X87Classify => 287..294,
+        FixedGroup::X87CompareState => 294..298,
+        FixedGroup::X87CompareEmpty => 298..306,
     };
     let count = forms.len();
     #[cfg(target_env = "msvc")]

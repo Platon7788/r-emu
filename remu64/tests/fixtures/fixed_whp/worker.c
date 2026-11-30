@@ -22,11 +22,14 @@
 #define DATA 0x20000000u
 #define WINDOW 3072u
 #define MAX_ROWS (16u * 1024u * 1024u)
-static const uint8_t prefix[] = {0x66, 0xc7, 0x84, 0x24, 0x70, 0xf9, 0xff,
-                                 0xff, 0x7f, 0x02, // mov word [esp-690h],027fh
-                                 0xd9, 0xac, 0x24, 0x70, 0xf9, 0xff, 0xff,  // fldcw
-                                 0xdd, 0x84, 0x24, 0x20, 0xf9, 0xff, 0xff,  // fld B
-                                 0xdd, 0x84, 0x24, 0x00, 0xf9, 0xff, 0xff}; // fld A
+static const uint8_t precision53[] = {
+    0x66, 0xc7, 0x84, 0x24, 0x70, 0xf9, 0xff, 0xff, 0x7f, 0x02, // mov word [esp-690h],027fh
+    0xd9, 0xac, 0x24, 0x70, 0xf9, 0xff, 0xff                    // fldcw
+};
+static const uint8_t load_ba[] = {
+    0xdd, 0x84, 0x24, 0x20, 0xf9, 0xff, 0xff, // fld B
+    0xdd, 0x84, 0x24, 0x00, 0xf9, 0xff, 0xff  // fld A
+};
 static const uint8_t ops[][2] = {{0xd8, 0xc1}, {0xd8, 0xe1}, {0xd8, 0xe9}, {0xd8, 0xc9},
                                  {0xd8, 0xf1}, {0xd8, 0xf9}, {0xdc, 0xc1}, {0xdc, 0xe9},
                                  {0xdc, 0xe1}, {0xdc, 0xc9}, {0xdc, 0xf9}, {0xdc, 0xf1},
@@ -93,7 +96,22 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
     {4,{0x66,0x0f,0xa5,0xc3}}, {5,{0x66,0x0f,0xa4,0xc3,16}},
     {4,{0x66,0x0f,0xad,0xc3}}, {5,{0x66,0x0f,0xac,0xc3,16}},
 };
-#define FORM_COUNT (FIRST_DOUBLE + ARRAYSIZE(double_shift))
+#define FIRST_X87_MEM (FIRST_DOUBLE + ARRAYSIZE(double_shift))
+#define FIRST_X87_INT (FIRST_X87_MEM + 12)
+#define FIRST_X87_CMP (FIRST_X87_INT + 12)
+#define FIRST_X87_CLASS (FIRST_X87_CMP + 17)
+#define FIRST_CMP_STATE (FIRST_X87_CLASS + 7)
+#define FIRST_CMP_EMPTY (FIRST_CMP_STATE + 4)
+#define FORM_COUNT (FIRST_CMP_EMPTY + 8)
+// These offsets always name the worker's fixed scratch window. No fixture
+// accepts a program, base address, or addressing mode in the request.
+static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
+static const uint8_t int_ext[] = {0, 1, 4, 5, 6, 7};
+static const uint8_t cmp_reg[][2] = {
+    {0xd8,0xd1}, {0xd8,0xd9}, {0xde,0xd9}, {0xdd,0xe1}, {0xdd,0xe9}, {0xda,0xe9},
+    {0xdb,0xf1}, {0xdf,0xf1}, {0xdb,0xe9}, {0xdf,0xe9},
+    {0xdc,0xd1}, {0xdc,0xd9}, {0xde,0xd1},
+};
 static const uint8_t zero_prefix[PAGE - WINDOW] = {0};
 typedef struct {
     uint32_t magic, id, form, gpr[8], flags, mxcsr;
@@ -107,7 +125,7 @@ typedef struct {
 } Reply;
 C_ASSERT(sizeof(Request) == 3252);
 C_ASSERT(sizeof(Reply) == 3308);
-C_ASSERT(sizeof(prefix) + 2 + 2 + sizeof(suffix) <= 48);
+C_ASSERT(sizeof(precision53) + sizeof(load_ba) + 2 + 2 + sizeof(suffix) <= 48);
 C_ASSERT(sizeof(shape) + 2 + 1 + 2 + sizeof(arms) <= 48);
 
 static WHV_PARTITION_HANDLE part;
@@ -132,6 +150,93 @@ static void emit(const void *p, size_t n) {
     require(fwrite(p, n, 1, stdout) == 1 && fflush(stdout) == 0, "incomplete output");
 }
 
+// Fixed [esp + disp32] operand in slot A (-700h), B (-6e0h) or output
+// (-6c0h). All callers are catalogue construction, before the first request.
+static size_t x87_slot(uint8_t *dst, uint8_t opcode, unsigned ext, uint8_t slot) {
+    dst[0] = opcode;
+    dst[1] = (uint8_t)(0x84 | (ext << 3));
+    dst[2] = 0x24;
+    dst[3] = slot;
+    dst[4] = 0xf9;
+    dst[5] = dst[6] = 0xff;
+    return 7;
+}
+
+static size_t x87_numeric_image(uint8_t *dst, unsigned id) {
+    size_t n = 0;
+    if (id < FIRST_X87_CMP) {
+        const int integer = id >= FIRST_X87_INT;
+        unsigned k = id - (integer ? (unsigned)FIRST_X87_INT : (unsigned)FIRST_X87_MEM);
+        uint8_t fp = integer || k < 6 ? 0xdd : 0xd9;
+        // Set the same 53-bit precision as the original arithmetic cases.
+        memcpy(dst, precision53, sizeof(precision53));
+        n = sizeof(precision53);
+        n += x87_slot(dst + n, fp, 0, 0x00); // FLD A
+        uint8_t opcode = integer ? (k % 2 ? 0xde : 0xda) : (k < 6 ? 0xdc : 0xd8);
+        n += x87_slot(dst + n, opcode, integer ? int_ext[k / 2] : float_ext[k % 6], 0x20);
+        n += x87_slot(dst + n, fp, 3, 0x40); // FSTP output
+        return n;
+    }
+    if (id < FIRST_X87_CLASS) {
+        unsigned k = id - (unsigned)FIRST_X87_CMP;
+        if (k < ARRAYSIZE(cmp_reg)) {
+            n += x87_slot(dst + n, 0xdd, 0, 0x20); // push B, then A
+            n += x87_slot(dst + n, 0xdd, 0, 0x00);
+            memcpy(dst + n, cmp_reg[k], 2);
+            n += 2;
+            if (k >= 6 && k < 10)
+                return n; // FCOMI family: the original case observes EFLAGS
+        } else {
+            k -= (unsigned)ARRAYSIZE(cmp_reg);
+            n += x87_slot(dst + n, k % 2 ? 0xd9 : 0xdd, 0, 0x00);
+            n += x87_slot(dst + n, k % 2 ? 0xd8 : 0xdc, k < 2 ? 2 : 3, 0x20);
+        }
+    } else if (id < FIRST_CMP_STATE) {
+        unsigned k = id - (unsigned)FIRST_X87_CLASS;
+        n += x87_slot(dst + n, 0xdd, 0, 0x00);
+        if (k < 4) {
+            n += x87_slot(dst + n, k % 2 ? 0xde : 0xda, k < 2 ? 2 : 3, 0x20);
+        } else {
+            if (k == 6) {
+                dst[n++] = 0xdd;
+                dst[n++] = 0xc0; // FFREE ST(0) before FXAM
+            }
+            dst[n++] = 0xd9;
+            dst[n++] = k == 4 ? 0xe4 : 0xe5; // FTST, FXAM
+        }
+    } else if (id < FIRST_CMP_EMPTY) {
+        unsigned k = id - (unsigned)FIRST_CMP_STATE;
+        static const uint8_t before[] = {
+            0xd9,0xee, 0xd9,0xe5, 0xdd,0xd8, // FLDZ; FXAM; FSTP ST(0)
+            0xdf,0xe0, 0x89,0xc2             // FNSTSW AX; MOV EDX,EAX
+        };
+        n += x87_slot(dst + n, 0xdd, 0, 0x20);
+        n += x87_slot(dst + n, 0xdd, 0, 0x00);
+        memcpy(dst + n, before, sizeof(before));
+        n += sizeof(before);
+        memcpy(dst + n, cmp_reg[6 + k], 2);
+        n += 2;
+        dst[n++] = 0xdf;
+        dst[n++] = 0xe0;
+        n += x87_slot(dst + n, 0xdb, 7, 0x40); // FSTP m80
+        return n;
+    } else {
+        unsigned k = id - (unsigned)FIRST_CMP_EMPTY;
+        static const uint8_t before[] = {0xd9,0xe5, 0xdf,0xe0, 0x89,0xc2};
+        n += x87_slot(dst + n, 0xdd, 0, 0x20);
+        n += x87_slot(dst + n, 0xdd, 0, 0x00);
+        dst[n++] = 0xdd; // FFREE ST(0) or ST(1); physical value stays behind
+        dst[n++] = (uint8_t)(0xc0 + k % 2);
+        memcpy(dst + n, before, sizeof(before));
+        n += sizeof(before);
+        memcpy(dst + n, cmp_reg[6 + k / 2], 2);
+        n += 2;
+    }
+    dst[n++] = 0xdf;
+    dst[n++] = 0xe0; // FNSTSW AX
+    return n;
+}
+
 // Build the complete fixed catalogue before accepting any input. The host
 // mappings have no execute permission; the mapped guest code is never writable.
 static void build_images(void) {
@@ -144,8 +249,10 @@ static void build_images(void) {
         memset(image, 0xcc, PAGE);
         size_t n;
         if (i < ARRAYSIZE(ops)) {
-            memcpy(image, prefix, sizeof(prefix));
-            n = sizeof(prefix);
+            memcpy(image, precision53, sizeof(precision53));
+            n = sizeof(precision53);
+            memcpy(image + n, load_ba, sizeof(load_ba));
+            n += sizeof(load_ba);
             memcpy(image + n, ops[i], 2);
             n += 2;
             if (ops[i][0] == 0xdc) {
@@ -227,11 +334,14 @@ static void build_images(void) {
             image[n++] = (uint8_t)(0xc3 | (group2_ext[k / 9] << 3)); // BL/BX/EBX
             if (count == 2)
                 image[n++] = 37;
-        } else {
+        } else if (i < FIRST_X87_MEM) {
             unsigned k = i - (unsigned)FIRST_DOUBLE;
             n = double_shift[k].len;
             require(n > 0 && n <= sizeof(double_shift[k].bytes), "invalid double shift fixture length");
             memcpy(image, double_shift[k].bytes, n);
+        } else {
+            n = x87_numeric_image(image, i);
+            require(n > 0 && n <= 48, "x87 fixture too long");
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;

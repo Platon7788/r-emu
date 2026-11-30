@@ -19,6 +19,8 @@ const FPU_SW_ZERO_DIVIDE: u16 = 0x0004;
 /// anything a compare computed.
 const FPU_SW_C0: u16 = 1 << 8;
 const FPU_SW_C1: u16 = 1 << 9;
+/// Stack fault; paired with IE on masked stack underflow.
+const FPU_SW_STACK_FAULT: u16 = 1 << 6;
 const FPU_SW_C2: u16 = 1 << 10;
 const FPU_SW_C3: u16 = 1 << 14;
 
@@ -755,9 +757,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// the integer comparison has no unordered form.
     ///
     /// Stack underflow — `FICOM` with ST(0) empty, whose answer is C3, C2 and
-    /// C0 all set with the stack-fault flag — is not modelled, in company with
-    /// every other stack fault in this engine, exactly as
-    /// [`execute_ftst`](Self::execute_ftst) records for itself.
+    /// C0 all set with the stack-fault flag — is not modelled for this opcode.
     pub(crate) fn execute_ficom(&mut self, inst: &Instruction) -> Result<()> {
         let pops = match inst.code() {
             Code::Ficom_m16int | Code::Ficom_m32int => false,
@@ -793,8 +793,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// "less" for it.
     ///
     /// Stack underflow — `FTST` with ST(0) empty, whose answer is C3, C2 and C0
-    /// all set with the stack-fault flag — is not modelled, in company with
-    /// every other stack fault in this engine.
+    /// all set with the stack-fault flag — is not modelled for this opcode.
     pub(crate) fn execute_ftst(&mut self) -> Result<()> {
         let top = self.engine.cpu.fpu.read_st(0);
         let codes = compare_condition_codes(top, F80::ZERO);
@@ -1037,10 +1036,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// *cleared* — the same rule, and the same trap, as `set_comparison_flags`.
     pub(crate) fn execute_fcomi(&mut self, inst: &Instruction) -> Result<()> {
         let (pops, quiet_ok) = match inst.code() {
-            Code::Fcomi_st0_sti => (0, false),
-            Code::Fcomip_st0_sti => (1, false),
-            Code::Fucomi_st0_sti => (0, true),
-            Code::Fucomip_st0_sti => (1, true),
+            Code::Fcomi_st0_sti => (false, false),
+            Code::Fcomip_st0_sti => (true, false),
+            Code::Fucomi_st0_sti => (false, true),
+            Code::Fucomip_st0_sti => (true, true),
             code => {
                 return Err(EmulatorError::UnsupportedInstruction(format!(
                     "Unsupported FCOMI encoding: {:?}",
@@ -1049,15 +1048,46 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let (source, denormal) = self.fpu_source(inst, 1)?;
-        let top = self.engine.cpu.fpu.read_st(0);
+        use crate::cpu::{FPU_TAG_EMPTY, Flags};
+        let fpu = &self.engine.cpu.fpu;
+        let rhs = inst.op_register(1).number() as u8;
+        let relation = if fpu.tag_of(0) == FPU_TAG_EMPTY || fpu.tag_of(rhs) == FPU_TAG_EMPTY {
+            if fpu.control_word & 1 == 0 {
+                // Pending/delivered unmasked x87 exceptions are not modeled.
+                // Do not publish a completed comparison or pop the operand.
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "unmasked x87 stack underflow in FCOMI family".into(),
+                ));
+            }
+            let fpu = &mut self.engine.cpu.fpu;
+            fpu.status_word = (fpu.status_word & !FPU_SW_C1) | FPU_SW_INVALID | FPU_SW_STACK_FAULT;
+            None
+        } else {
+            // Both operands are x87 registers, not memory conversions.
+            let (top, source) = (fpu.read_st(0), fpu.read_st(rhs));
+            let invalid = top.is_unsupported()
+                || source.is_unsupported()
+                || if quiet_ok {
+                    top.is_signalling() || source.is_signalling()
+                } else {
+                    top.is_nan() || source.is_nan()
+                };
+            if invalid {
+                if fpu.control_word & 1 == 0 {
+                    return Err(EmulatorError::UnsupportedInstruction(
+                        "unmasked x87 invalid operand in FCOMI family".into(),
+                    ));
+                }
+                self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+            }
+            top.partial_cmp_ieee(source)
+        };
 
-        use crate::cpu::Flags;
         self.engine
             .cpu
             .rflags
             .remove(Flags::ZF | Flags::CF | Flags::PF | Flags::OF | Flags::SF | Flags::AF);
-        match top.partial_cmp_ieee(source) {
+        match relation {
             Some(std::cmp::Ordering::Greater) => {}
             Some(std::cmp::Ordering::Less) => self.engine.cpu.rflags.insert(Flags::CF),
             Some(std::cmp::Ordering::Equal) => self.engine.cpu.rflags.insert(Flags::ZF),
@@ -1068,20 +1098,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 .insert(Flags::ZF | Flags::CF | Flags::PF),
         }
 
-        if if quiet_ok {
-            top.is_signalling()
-                || source.is_signalling()
-                || top.is_unsupported()
-                || source.is_unsupported()
-        } else {
-            top.is_nan() || source.is_nan() || top.is_unsupported() || source.is_unsupported()
-        } {
-            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
-        } else {
-            self.record_denormal(denormal);
-        }
-
-        for _ in 0..pops {
+        if pops {
             self.engine.cpu.fpu.pop();
         }
         Ok(())
