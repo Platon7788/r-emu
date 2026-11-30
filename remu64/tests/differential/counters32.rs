@@ -152,18 +152,51 @@ fn verify_counter32(bytes: &[u8], name: &str, counter: Code, cmp_first: bool) {
     ]);
     verify_codes32(bytes, name, &expected);
 
-    let mut decoder = Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE);
-    let mut starts = Vec::new();
-    let mut insns = Vec::new();
-    while decoder.can_decode() {
-        starts.push(decoder.ip());
-        insns.push(decoder.decode());
-    }
-    let counter_at = if cmp_first { 2 } else { 1 };
+    let insns: Vec<_> = Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE)
+        .into_iter()
+        .collect();
+    // An opcode match alone allows a different count, equal arm markers, or a
+    // fallthrough path that also executes the taken MOV. Two engines could
+    // agree on any such sequence without distinguishing the counter widths.
+    let mask = &insns[0];
     assert_eq!(
-        insns[counter_at].near_branch_target(),
-        starts[insns.len() - 1],
-        "{name}: the counter instruction does not branch to the taken arm"
+        mask.op0_register(),
+        iced_x86::Register::ECX,
+        "{name}: mask register"
+    );
+    assert_eq!(mask.immediate32(), COUNTER_SHAPE, "{name}: mask immediate");
+    if cmp_first {
+        let cmp = &insns[1];
+        assert_eq!(
+            (cmp.op0_register(), cmp.op1_register()),
+            (iced_x86::Register::EAX, iced_x86::Register::EBX),
+            "{name}: comparison operands",
+        );
+    }
+    let at = 1 + usize::from(cmp_first);
+    let (fall, skip, taken) = (&insns[at + 1], &insns[at + 2], &insns[at + 3]);
+    for (marker, value) in [(fall, BRANCH_NOT_TAKEN), (taken, BRANCH_TAKEN)] {
+        assert_eq!(
+            marker.op0_register(),
+            iced_x86::Register::EDI,
+            "{name}: marker register"
+        );
+        assert_eq!(u64::from(marker.immediate32()), value, "{name}: arm marker");
+    }
+    assert_ne!(
+        fall.immediate32(),
+        taken.immediate32(),
+        "{name}: indistinguishable arms"
+    );
+    assert_eq!(
+        insns[at].near_branch_target(),
+        taken.ip(),
+        "{name}: counter target"
+    );
+    assert_eq!(
+        skip.near_branch_target(),
+        taken.next_ip(),
+        "{name}: fallthrough must skip the taken arm"
     );
 }
 
@@ -257,4 +290,67 @@ fn the_jcxz_family_tests_ecx() {
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
+}
+
+/// An opcode roster by itself does not prove which register supplied the
+/// count, or that the two control-flow paths leave distinct markers.
+#[test]
+fn the_counter_fixture_distinguishes_both_paths() {
+    let mut escaped = Vec::new();
+    for prefix in [false, true] {
+        for cmp in [false, true] {
+            // LOOP(E) and JCXZ share the prefix and the marker scaffold.
+            let (code, bytes) = if cmp {
+                (
+                    if prefix {
+                        Code::Loope_rel8_32_CX
+                    } else {
+                        Code::Loope_rel8_32_ECX
+                    },
+                    sequence(prefix, true, |a, l| a.loope(l)),
+                )
+            } else {
+                (
+                    if prefix {
+                        Code::Jcxz_rel8_32
+                    } else {
+                        Code::Jecxz_rel8_32
+                    },
+                    sequence(prefix, false, |a, l| a.jecxz(l)),
+                )
+            };
+            verify_counter32(&bytes, "unchanged fixture", code, cmp);
+            let starts: Vec<_> = Decoder::with_ip(32, &bytes, 0, DecoderOptions::NONE)
+                .into_iter()
+                .map(|ins| ins.ip() as usize)
+                .collect();
+            let at = 1 + usize::from(cmp);
+            let mut changes = vec![
+                ("mask register", starts[0] + 1, 0xe0), // AND EAX instead of ECX
+                ("mask immediate", starts[0] + 2, 0x02),
+                ("counter target", starts[at + 1] - 1, 0),
+                ("fallthrough register", starts[at + 1], 0xbe), // MOV ESI
+                ("fallthrough marker", starts[at + 1] + 1, BRANCH_TAKEN as u8),
+                ("skip target", starts[at + 2] + 1, 0), // runs the taken MOV too
+                ("taken register", starts[at + 3], 0xbe),
+                ("taken marker", starts[at + 3] + 1, BRANCH_NOT_TAKEN as u8),
+            ];
+            if cmp {
+                changes.push(("comparison operands", starts[1] + 1, 0xc0)); // CMP EAX,EAX
+            }
+            for (label, index, replacement) in changes {
+                let mut broken = bytes.clone();
+                assert_ne!(broken[index], replacement, "{label} is not a mutation");
+                broken[index] = replacement;
+                if std::panic::catch_unwind(|| verify_counter32(&broken, label, code, cmp)).is_ok()
+                {
+                    escaped.push((prefix, cmp, label));
+                }
+            }
+        }
+    }
+    assert!(
+        escaped.is_empty(),
+        "accepted invalid counter fixtures: {escaped:?}"
+    );
 }
