@@ -70,6 +70,35 @@ class Budget(unittest.TestCase):
         self.assertFalse((qa / x.relative_to(self.t)).exists())
         self.assertTrue(e.exists())
 
+    def test_only_owned_cross_profiles_are_pruned(self):
+        from shutil import copytree
+        own = self.cache()
+        qa = self.t / "qa-cache"
+        self.put(qa / "CACHEDIR.TAG", b.TAG)
+        targets = {
+            "i686-pc-windows-msvc": (True, True),
+            "x86_64-pc-windows-msvc": (False, False),
+            "isolated-perf-4657ff17-01": (True, False),
+            "identity-workspace-15b44633": (False, False),
+        }
+        for name, (tagged, _) in targets.items():
+            copytree(self.prof, qa / name / "debug")
+            if tagged:
+                self.put(qa / name / "CACHEDIR.TAG", b.TAG)
+        paths = [qa / name / "debug" / own.relative_to(self.prof) for name in targets]
+        self.sweep()
+        self.assertEqual([p.exists() for p in paths], [not remove for _, remove in targets.values()])
+        self.assertFalse(own.exists())
+
+    def test_invalid_marker_object_does_not_enable_fingerprint_fallback(self):
+        own = self.cache()
+        marker = self.t / "CACHEDIR.TAG"
+        marker.unlink()
+        marker.mkdir()
+        self.put(self.t / ".rustc_info.json", b'{"rustc_fingerprint":1}')
+        self.sweep()
+        self.assertTrue(own.exists())
+
     def test_absent_no_creation(self):
         self.assertEqual(self.sweep()["after"], 0)
         self.assertFalse(self.t.exists())

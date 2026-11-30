@@ -19,6 +19,9 @@ LOW = 65_000_000_000
 TAG = b"Signature: 8a477f597d28d172789f06886806bc55"
 HASHED = re.compile(r"(lib)?([\w-]+)-([a-f0-9]{16})\.(exe|pdb|rlib|rmeta)")
 DAY = 24 * 60 * 60
+# Cross-target roots explicitly built by the release gate. A nested cache
+# with a hyphenated name is not a target triple or a cleanup authorization.
+MANAGED_CROSS = ("i686-pc-windows-msvc", "x86_64-pc-windows-msvc")
 
 
 def linked(st):
@@ -73,6 +76,14 @@ def profile_lock(profile):
         yield
 
 
+def tagged(root):
+    marker = root / "CACHEDIR.TAG"
+    if not regular(marker):
+        return False
+    with marker.open("rb") as f:
+        return f.read(len(TAG)) == TAG
+
+
 def profiles(target):
     # Never discover cleanup roots by recursively looking for a folder named
     # "build" or "incremental": target/verification may contain unique proofs.
@@ -80,10 +91,9 @@ def profiles(target):
         marker = root / "CACHEDIR.TAG"
         if not regular(root, True):
             continue
-        if regular(marker):
-            with marker.open("rb") as f:
-                if f.read(len(TAG)) != TAG:
-                    continue
+        if os.path.lexists(marker):
+            if not tagged(root):
+                continue
         else:
             # Cargo does not always tag a target which existed before the build.
             info = root / ".rustc_info.json"
@@ -95,8 +105,8 @@ def profiles(target):
                 continue
             if not isinstance(meta, dict) or not isinstance(meta.get("rustc_fingerprint"), int):
                 continue
-        parents = [root] + [d for d in root.iterdir() if regular(d, True)
-                             and re.fullmatch(r"[a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+){2,}", d.name)]
+        parents = [root] + [root / name for name in MANAGED_CROSS
+                            if regular(root / name, True) and tagged(root / name)]
         for parent in parents:
             for name in ("debug", "release"):
                 profile = parent / name
