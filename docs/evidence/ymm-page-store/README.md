@@ -17,3 +17,22 @@ on an AVX-capable Windows machine:
 A passing run prints ten rows with `unchanged=yes retry=all8192` and exits 0.
 This checks the state at a precise fault, not atomic visibility to another
 thread on a successful store. Masked stores are a separate operation.
+
+## Load fault and repair
+
+`load_witness.c` uses the *first* instruction of the same assembler fixture:
+a full-width load from its source argument. Build in the same x64 developer
+prompt, with a copy of the files in scratch:
+
+    ml64 /nologo /c fixed_store.asm
+    cl /nologo /O2 /W4 /WX load_witness.c fixed_store.obj /Fe:load_witness.exe
+    load_witness.exe
+
+The filter accepts only the first read fault at that exact instruction and
+the expected page. It repairs the test page, changes **all 32 source bytes**
+(including the previously readable prefix), and returns to the original load
+without editing the register context. The following store copies the loaded
+value to an independent destination. For each of the five offsets, test the
+second page both uncommitted and committed without access: ten rows with
+`repair=1 fresh=32`. This witnesses the loaded value on this x64 machine;
+Rust tests separately verify the embedder's hook/trace contract.

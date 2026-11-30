@@ -2408,3 +2408,158 @@ fn ymm_store_does_not_commit_a_prefix_on_a_page_fault() {
         }
     }
 }
+
+/// Repairing a fault retries the complete memory operand. In particular a
+/// refilled low lane must not be combined with a high lane read after repair.
+#[test]
+fn repaired_ymm_read_reloads_the_complete_operand() {
+    const NEW: [u8; 32] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+    const FAR: u64 = DATA + 0x1000;
+    #[derive(Default)]
+    struct ReadLog {
+        start: u64,
+        repair: bool,
+        attempts: Vec<(u64, usize)>,
+        faults: Vec<(bool, AccessKind, u64, usize)>,
+        completed: Vec<(u64, Vec<u8>)>,
+    }
+    impl ReadLog {
+        fn fault<M: MemoryTrait>(
+            &mut self,
+            e: &mut Engine<M>,
+            prot: bool,
+            kind: AccessKind,
+            at: u64,
+            n: usize,
+        ) -> remu64::Result<FaultOutcome> {
+            self.faults.push((prot, kind, at, n));
+            if !self.repair {
+                return Ok(FaultOutcome::Declined);
+            }
+            if prot {
+                e.memory.protect(FAR, 0x1000, Permission::ALL)?;
+            } else {
+                e.memory.map(FAR, 0x1000, Permission::ALL)?;
+            }
+            e.memory.write(self.start, &NEW)?;
+            Ok(FaultOutcome::Handled)
+        }
+    }
+    impl<M: MemoryTrait> HookManager<M> for ReadLog {
+        fn on_mem_read(&mut self, _: &mut Engine<M>, at: u64, n: usize) -> remu64::Result<()> {
+            self.attempts.push((at, n));
+            Ok(())
+        }
+        fn on_mem_post_read(
+            &mut self,
+            _: &mut Engine<M>,
+            at: u64,
+            data: &[u8],
+        ) -> remu64::Result<()> {
+            self.completed.push((at, data.to_vec()));
+            Ok(())
+        }
+        fn on_mem_fault(
+            &mut self,
+            e: &mut Engine<M>,
+            kind: AccessKind,
+            at: u64,
+            n: usize,
+        ) -> remu64::Result<FaultOutcome> {
+            self.fault(e, false, kind, at, n)
+        }
+        fn on_prot_fault(
+            &mut self,
+            e: &mut Engine<M>,
+            kind: AccessKind,
+            at: u64,
+            n: usize,
+        ) -> remu64::Result<FaultOutcome> {
+            self.fault(e, true, kind, at, n)
+        }
+    }
+    fn check<M: MemoryTrait>(mut e: Engine<M>, near: usize, prot: bool, repair: bool, xor: bool) {
+        let start = FAR - near as u64;
+        // Map the protected page on this backing (in the overlay for CoW).
+        // A consumer cannot grant read access to an unreadable base-only page.
+        if prot {
+            e.memory.map(FAR, 0x1000, Permission::WRITE).unwrap();
+        }
+        let seed = [u128::MAX; 2];
+        e.reg_write(Register::EDI, start);
+        e.ymm_write(Register::YMM0, seed);
+        let mut h = ReadLog {
+            start,
+            repair,
+            ..Default::default()
+        };
+        let r = e.emu_start_with_hooks(CODE, CODE + 4, 0, 1, &mut h);
+        if repair {
+            r.unwrap();
+            let mask = if xor { u128::MAX } else { 0 };
+            assert_eq!(
+                e.ymm_read(Register::YMM0),
+                [
+                    u128::from_le_bytes(NEW[..16].try_into().unwrap()) ^ mask,
+                    u128::from_le_bytes(NEW[16..].try_into().unwrap()) ^ mask,
+                ],
+                "mixed pre/post-repair YMM value"
+            );
+            assert_eq!(h.completed, [(start, NEW.to_vec())]);
+        } else {
+            let (protected, at, n, k) = match r.unwrap_err() {
+                EmulatorError::PermissionDenied {
+                    address,
+                    size,
+                    kind,
+                } => (true, address, size, kind),
+                EmulatorError::UnmappedMemory {
+                    address,
+                    size,
+                    kind,
+                } => (false, address, size, kind),
+                other => panic!("unexpected read fault: {other:?}"),
+            };
+            assert_eq!(
+                (protected, at, n, k),
+                (prot, FAR, 32 - near, AccessKind::Read)
+            );
+            assert_eq!(e.ymm_read(Register::YMM0), seed);
+            assert!(h.completed.is_empty(), "declined read published bytes");
+        }
+        assert_eq!(h.faults, [(prot, AccessKind::Read, FAR, 32 - near)]);
+        assert_eq!(h.attempts, [(start, 32)]);
+    }
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        for near in [16, 1, 15, 17, 31] {
+            for prot in [false, true] {
+                for repair in [true, false] {
+                    for xor in [false, true] {
+                        let base = || {
+                            let mut m = OwnedMemory::new();
+                            m.map(CODE, 0x1000, Permission::ALL).unwrap();
+                            // vmovdqu ymm0,[edi/rdi] or vpxor ymm0,ymm0,[edi/rdi]
+                            let op = if xor {
+                                [0xc5, 0xfd, 0xef, 0x07]
+                            } else {
+                                [0xc5, 0xfe, 0x6f, 0x07]
+                            };
+                            m.write(CODE, &op).unwrap();
+                            m.map(DATA, 0x1000, Permission::ALL).unwrap();
+                            m.write(FAR - 32, &[0xa5; 32]).unwrap();
+                            m
+                        };
+                        check(Engine::new_memory(mode, base()), near, prot, repair, xor);
+                        check(
+                            Engine::new_memory(mode, CowMemory::new(base())),
+                            near,
+                            prot,
+                            repair,
+                            xor,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

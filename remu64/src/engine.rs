@@ -3738,11 +3738,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn read_ymm_memory(&mut self, inst: &Instruction, operand_idx: u32) -> Result<[u128; 2]> {
         let addr = self.calculate_memory_address(inst, operand_idx)?;
 
-        // Read 256 bits (32 bytes) from memory as two 128-bit values
-        let low_128 = self.read_memory_128(addr)?;
-        let high_128 = self.read_memory_128(addr + 16)?;
-
-        Ok([low_128, high_128])
+        // Retry the whole operand after a fault: the repair hook can also
+        // change bytes on the page that was readable before the fault.
+        let mut lanes = [[0; 16]; 2];
+        self.mem_read_with_hooks(addr, lanes.as_flattened_mut())?;
+        Ok(lanes.map(u128::from_le_bytes))
     }
 
     fn write_ymm_memory(

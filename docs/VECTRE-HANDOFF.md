@@ -4079,3 +4079,20 @@ that formerly paired two 16-byte events should use the supplied slice length.
 This is a fault/repair guarantee for this move path, not a concurrency guarantee
 or a change to masked, scattered or repeated stores. Nor does it change the
 post-error scalar RIP contract. See the [hardware witness](evidence/ymm-page-store/README.md).
+
+### Reading a full YMM operand after a fault
+
+For an unmasked 32-byte operand handled by the YMM memory helper (for example
+`VMOVDQU ymm0,[rdi]` and `VPXOR ymm0,ymm0,[rdi]`), a mapping or protection
+hook that returns `Handled` retries the **entire operand** once. Before this
+fix, if the low 16 bytes were readable and the high half faulted, changing
+the already-readable page in the hook could leave a stale low lane in the
+destination register.
+
+A pre-read hook now receives the base and length 32 once, even on a fault.
+The fault callback receives the first unreadable address and the remaining
+length, not necessarily 32. A successful post-read hook receives the complete
+32 bytes; a refused read sends no partial post-read event. Do not pair 16-byte
+trace records to reconstruct these reads. This does not change gather, masked
+access semantics, the permissions available to the embedder, or the RIP
+contract. [Hardware and repair witness](evidence/ymm-page-store/README.md).
