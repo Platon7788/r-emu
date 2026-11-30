@@ -379,3 +379,82 @@ fn an_external_client_can_retry_a_declined_scalar_store() {
         }
     }
 }
+
+#[test]
+fn denied_guest_stores_do_not_require_a_host_page() {
+    use remu64::AccessKind;
+    for bits in 0..8 {
+        let rights = Permission::from_bits_retain(bits);
+        for budget in [0, 63, 64] {
+            for code in [false, true] {
+                let mut base = M::new();
+                base.map(128, P, rights).unwrap();
+                let mut cow = CowMemory::new(base);
+                cow.set_host_byte_limit(Some(budget)).unwrap();
+                let result = if code {
+                    cow.write_code(135, &[1, 2, 3])
+                } else {
+                    cow.write(135, &[1, 2, 3])
+                };
+                let denied = (!code && !rights.contains(Permission::WRITE))
+                    || (budget >= 64 && !rights.contains(Permission::READ));
+                if denied {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(EmulatorError::PermissionDenied {
+                                address: 135,
+                                size: 3,
+                                kind: AccessKind::Write
+                            })
+                        ),
+                        "bits={bits} budget={budget} host={code}: {result:?}"
+                    );
+                } else if budget < 64 {
+                    refusal(result, budget);
+                } else {
+                    result.unwrap();
+                    let mut bytes = [0; 3];
+                    cow.read(135, &mut bytes).unwrap();
+                    assert_eq!(bytes, [1, 2, 3]);
+                }
+                let committed = !denied && budget >= 64;
+                assert_eq!(cow.host_byte_usage(), Some(if committed { 64 } else { 0 }));
+                assert_eq!(cow.overlay_regions().count(), usize::from(committed));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_denied_second_page_leaves_the_writable_prefix_and_quota_untouched() {
+    use remu64::AccessKind;
+    let mut base = M::new();
+    base.map(0, P, Permission::ALL).unwrap();
+    base.map(64, P, Permission::READ).unwrap();
+    base.write(62, &[0xaa, 0xbb]).unwrap();
+    let mut cow = CowMemory::new(base);
+    cow.set_host_byte_limit(Some(64)).unwrap();
+    let result = cow.write(62, &[1, 2, 3, 4]);
+    assert!(
+        matches!(
+            result,
+            Err(EmulatorError::PermissionDenied {
+                address: 64,
+                size: 2,
+                kind: AccessKind::Write
+            })
+        ),
+        "{result:?}"
+    );
+    let mut bytes = [0; 4];
+    cow.read(62, &mut bytes).unwrap();
+    assert_eq!(bytes, [0xaa, 0xbb, 0, 0]);
+    assert_eq!(cow.host_byte_usage(), Some(0));
+    assert_eq!(cow.overlay_regions().count(), 0);
+    refusal(cow.write_code(62, &[1, 2, 3, 4]), 64);
+    cow.set_host_byte_limit(Some(128)).unwrap();
+    cow.write_code(62, &[1, 2, 3, 4]).unwrap();
+    cow.read(62, &mut bytes).unwrap();
+    assert_eq!(bytes, [1, 2, 3, 4]);
+}

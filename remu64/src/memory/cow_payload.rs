@@ -263,21 +263,31 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         self.transaction(|cow| {
             let mut pos = at;
             while pos < end {
-                // The overlay wins. On a miss, a proven gap at the *store
-                // address* needs no page copy or host reservation. A short
-                // proof is sufficient for that first failing byte; it says
-                // nothing about the rest of its page. Unknown or stale-end
-                // hints still require normal source-coupled materialization.
+                // Without an overlay, an advancing permission proof can refuse
+                // this byte without allocating a page. Never grant a write from
+                // a hint: the copy must obtain bytes and rights together. Host
+                // code writes intentionally bypass the guest WRITE permission.
                 let key = if let Some(key) = cow.key_at(pos) {
                     Some(key)
-                } else if matches!(cow.base.permission_span(pos),
-                    super::PermissionSpan::Unmapped { end } if end > pos)
-                {
-                    None
                 } else {
-                    cow.copy_page(pos)
-                        .map_err(|e| restate_fault(e, pos, end, AccessKind::Write))?;
-                    cow.key_at(pos)
+                    match cow.base.permission_span(pos) {
+                        super::PermissionSpan::Unmapped { end: stop } if stop > pos => None,
+                        super::PermissionSpan::Mapped {
+                            end: stop,
+                            permissions,
+                        } if stop > pos && !code && !permissions.contains(Permission::WRITE) => {
+                            return Err(EmulatorError::PermissionDenied {
+                                address: pos,
+                                size: (end - pos) as usize,
+                                kind: AccessKind::Write,
+                            });
+                        }
+                        _ => {
+                            cow.copy_page(pos)
+                                .map_err(|e| restate_fault(e, pos, end, AccessKind::Write))?;
+                            cow.key_at(pos)
+                        }
+                    }
                 };
                 let Some(key) = key else {
                     return Err(EmulatorError::UnmappedMemory {
