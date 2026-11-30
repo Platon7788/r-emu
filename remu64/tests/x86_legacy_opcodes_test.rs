@@ -852,3 +852,7 @@ fn win32_bcd_adjusts_match_silicon() {
     assert_eq!(checked, 2_097_152);
     println!("{checked} Win32 BCD comparisons: full EAX, defined flags, guest EIP");
 }
+
+#[cfg(all(windows, target_arch = "x86"))]
+#[path = "common/bmi32.rs"]
+mod bmi32;

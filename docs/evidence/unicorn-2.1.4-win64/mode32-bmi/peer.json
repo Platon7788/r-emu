@@ -1,0 +1,157 @@
+{
+  "core_sha256": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1",
+  "version": "2.1.4",
+  "mode": "x86-32",
+  "cpu": "Haswell",
+  "rows_sha256": "da961b1b1358faa7fdddaffd10c6a6285a32ce8c100ce0fe4134de63e23fe680",
+  "compared": "8 GPRs, EIP, defined arithmetic flags and DF",
+  "forms": {
+    "andn": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "bextr": {
+      "matched": 315,
+      "mismatches": 5,
+      "errors": 0,
+      "first_difference": {
+        "draw": 58,
+        "expected": [
+          4294967295,
+          32768,
+          2863311530,
+          4294967295,
+          31744,
+          0,
+          127,
+          32765,
+          4101,
+          1024
+        ],
+        "actual": [
+          4294967295,
+          32768,
+          2863311530,
+          2147483647,
+          31744,
+          0,
+          127,
+          32765,
+          4101,
+          1024
+        ]
+      }
+    },
+    "blsi": {
+      "matched": 0,
+      "mismatches": 320,
+      "errors": 0,
+      "first_difference": {
+        "draw": 0,
+        "expected": [
+          65,
+          2147689028,
+          3726887632,
+          1,
+          31744,
+          2958033408,
+          65535,
+          16,
+          4101,
+          1
+        ],
+        "actual": [
+          65,
+          2147689028,
+          3726887632,
+          1,
+          31744,
+          2958033408,
+          65535,
+          16,
+          4101,
+          0
+        ]
+      }
+    },
+    "blsmsk": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "blsr": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "bzhi": {
+      "matched": 262,
+      "mismatches": 58,
+      "errors": 0,
+      "first_difference": {
+        "draw": 2,
+        "expected": [
+          4294967295,
+          255,
+          2726445444,
+          4294967295,
+          31744,
+          3993012553,
+          32767,
+          4294967293,
+          4101,
+          129
+        ],
+        "actual": [
+          4294967295,
+          255,
+          2726445444,
+          2147483647,
+          31744,
+          3993012553,
+          32767,
+          4294967293,
+          4101,
+          1
+        ]
+      }
+    },
+    "mulx": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "pdep": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "pext": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "rorx": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "sarx": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "shlx": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    },
+    "shrx": {
+      "matched": 320,
+      "mismatches": 0,
+      "errors": 0
+    }
+  },
+  "matched": 3777
+}

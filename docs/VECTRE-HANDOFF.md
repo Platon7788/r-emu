@@ -4048,3 +4048,10 @@ measurements. Its Cargo children use the checkout's `target/bench-cache` for
 both build and final artifacts, even when Cargo built xtask in a shared cache.
 The same cache is reused across runs and included in post-build retention.
 This keeps an old worktree's benchmark from supplying a result for this one.
+
+**32-bit BMI correctness (untimed).** On 4,160 fixed register-arithmetic
+inputs, Remu64 matched native Win32 arithmetic. The pinned Unicorn 2.1.4
+Haswell profile matched 3,777; three specific forms differed. The independent
+formula and the guest-visible flags check, exact scope, frozen inputs and
+replay commands are in the [BMI32 receipt](evidence/unicorn-2.1.4-win64/mode32-bmi/README.md).
+This is not an all-ISA verdict or a strict-gate waiver.
