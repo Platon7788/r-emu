@@ -1,3 +1,6 @@
+#[path = "cow_payload/gap_client.rs"]
+mod gap_client;
+
 use remu64::{
     BudgetResource, CowMemory, EmulatorError, OwnedMemory, Permission, Result, memory::MemoryTrait,
 };
