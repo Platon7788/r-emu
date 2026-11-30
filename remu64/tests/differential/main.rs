@@ -3774,6 +3774,9 @@ enum FixedGroup {
     IncDec16,
     Group1,
     Bcd,
+    Jcc,
+    Cmovcc,
+    Setcc,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3795,6 +3798,9 @@ fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
         FixedGroup::IncDec16 => 47..63,
         FixedGroup::Group1 => 63..71,
         FixedGroup::Bcd => 71..79,
+        FixedGroup::Jcc => 79..111,
+        FixedGroup::Cmovcc => 111..143,
+        FixedGroup::Setcc => 143..159,
     };
     let count = forms.len();
     #[cfg(target_env = "msvc")]

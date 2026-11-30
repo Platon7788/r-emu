@@ -647,10 +647,7 @@ fn double_shift_roster() -> Roster {
 /// preservation check.
 #[test]
 fn cmovcc_at_bitness_32() {
-    if !host_supports_mode32() {
-        return;
-    }
-    run(cmov_roster());
+    crate::run_fixed_group(crate::FixedGroup::Cmovcc, cmov_roster().cases);
 }
 
 /// The roster [`cmovcc_at_bitness_32`] runs. Split out so the two whole-file
@@ -770,10 +767,7 @@ fn cmov_roster() -> Roster {
 /// every run. `SETcc` writes no flags, so all six stay in the comparison.
 #[test]
 fn setcc_at_bitness_32() {
-    if !host_supports_mode32() {
-        return;
-    }
-    run(setcc_roster());
+    crate::run_fixed_group(crate::FixedGroup::Setcc, setcc_roster().cases);
 }
 
 /// The roster [`setcc_at_bitness_32`] runs. Split out so the two whole-file

@@ -942,3 +942,60 @@ fn group1_82_byte_results_and_flags_match_widened_math() {
     }
     assert_eq!(rows, 28_672);
 }
+
+// Compare the public single-step result with a scalar truth table, including
+// flag combinations no single CMP can produce. Each encoding has its own PC.
+#[test]
+fn mode32_condition_codes_match_every_flag_combination() {
+    const SRC: u64 = 0xa123_b456;
+    const DST: u64 = 0x54cd_897e;
+    let mut e = engine(EngineMode::Mode32);
+    for cc in 0..16u8 {
+        for (form, code) in [
+            vec![0x70 + cc, 7],
+            vec![0x0f, 0x80 + cc, 7, 0, 0, 0],
+            vec![0x66, 0x0f, 0x40 + cc, 0xd8],
+            vec![0x0f, 0x40 + cc, 0xd8],
+            vec![0x0f, 0x90 + cc, 0xc3],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pc = CODE + (u64::from(cc) * 5 + form as u64) * 16;
+            e.memory.write(pc, &code).unwrap();
+            for bits in 0..32u8 {
+                let [cf, pf, zf, sf, of] = [1, 2, 4, 8, 16].map(|mask| bits & mask != 0);
+                let bases = [of, cf, zf, cf || zf, sf, pf, sf != of, zf || sf != of];
+                let take = bases[usize::from(cc / 2)] ^ (cc & 1 != 0);
+                let flags = 0x612 // also preserve AF, DF and IF
+                    | u64::from(cf)
+                    | (u64::from(pf) << 2)
+                    | (u64::from(zf) << 6)
+                    | (u64::from(sf) << 7)
+                    | (u64::from(of) << 11);
+                e.reg_write(Register::RFLAGS, flags);
+                e.reg_write(Register::RAX, SRC);
+                e.reg_write(Register::RBX, DST);
+                e.emu_start(pc, 0, 0, 1).unwrap();
+                let dst = match form {
+                    2 if take => (DST & !0xffff) | (SRC & 0xffff),
+                    3 if take => SRC,
+                    4 => (DST & !0xff) | u64::from(take),
+                    _ => DST,
+                };
+                let next = pc + code.len() as u64 + if form < 2 && take { 7 } else { 0 };
+                assert_eq!(
+                    [
+                        Register::RIP,
+                        Register::RBX,
+                        Register::RAX,
+                        Register::RFLAGS
+                    ]
+                    .map(|r| e.reg_read(r)),
+                    [next, dst, SRC, flags],
+                    "condition {cc:#x}, form {form}, flags {flags:#x}"
+                );
+            }
+        }
+    }
+}

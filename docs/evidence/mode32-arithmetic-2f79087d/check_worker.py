@@ -105,7 +105,9 @@ def verify(exe):
         raise RuntimeError(f"worker exit {child.returncode}: {child.stderr!r}")
     output = child.stdout
     assert len(output) == 12 + ROW_SIZE * len(expected) + 8
-    assert struct.unpack_from("<III", output) == (MAGIC, 4, 79)
+    # v4 permits appending immutable forms after this arithmetic catalogue.
+    magic, version, count = struct.unpack_from("<III", output)
+    assert (magic, version) == (MAGIC, 4) and count >= 79
     assert struct.unpack_from("<II", output, len(output) - 8) == (MAGIC, len(expected))
     counts = [0, 0]
     for index, (form, regs, flags, mask, mxcsr, xmm, window, code) in enumerate(expected):

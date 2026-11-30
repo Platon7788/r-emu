@@ -1,0 +1,10 @@
+# Mode32 conditional instructions: hardware checkpoint
+
+The original Jcc, CMOVcc and SETcc groups completed 10,240, 10,240 and 5,120 hardware comparisons respectively at both the default seed and seed 12345. All 80 original forms and their per-draw comparisons remain in use. Short and near jumps still have their targets decoded and both outcomes required. The closed WHP v4 catalogue appends IDs 79–158; older IDs and wire frames are unchanged. Only the advertised catalogue length (and thus the digest including that header) changes for earlier requests. The preceding arithmetic replay still validates all 4,720 rows.
+
+- [x] On the parent, three of three groups failed at the legacy setup offset 0x431; restoring the baseline in an isolated copy produced two setup failures and one success. It is an intermittent infrastructure fault, not a deterministic emulator mismatch.
+- [x] A disposable engine with inverted JO, CMOVO and SETO dispatch failed all three comparisons. No engine mutation is part of the change.
+- [x] Public single-step test: 16 conditions × 32 combinations of CF/PF/ZF/SF/OF × five encodings on each of x86 and x64 Windows clients. Checks exact IP, destination, source, full flags, and preservation of upper destination bits. No WHP needed for this scalar reference test.
+- [ ] Original 62-test roster: 26 passed and 36 stopped at legacy setup 0x431. All three groups above passed in the roster. No full gate, push, VectRE change or speed claim.
+
+Reproduce the original cases with the strict local differential configuration, one test thread, and the three exact libtest names in the [machine record](d7385a39-mode32-conditions.json); require the WHP per-family completion counts above. Repeat with REMU64_DIFF_SEED=12345. For the API matrix use 'cargo test -p remu64 --test x86_legacy_opcodes_test mode32_condition_codes_match_every_flag_combination -- --exact' and repeat with '--target i686-pc-windows-msvc' before '--'. Local verification: target/verification/cc-d7385a39.

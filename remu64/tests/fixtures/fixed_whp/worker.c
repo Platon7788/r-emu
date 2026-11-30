@@ -67,7 +67,12 @@ static const struct { uint8_t length, bytes[3]; } arith[] = {
 #undef THREE
 #undef TWO
 #undef ONE
-#define FORM_COUNT (FIRST_ARITH + ARRAYSIZE(arith))
+// Original CMOVcc and SETcc rosters use mnemonic order, not opcode order.
+static const uint8_t cc_by_name[] = {7, 3, 2, 6, 4, 15, 13, 12, 14, 5, 1, 11, 9, 0, 10, 8};
+#define FIRST_JCC (FIRST_ARITH + ARRAYSIZE(arith))
+#define FIRST_CMOV (FIRST_JCC + 2 * ARRAYSIZE(cc_by_name))
+#define FIRST_SET (FIRST_CMOV + 2 * ARRAYSIZE(cc_by_name))
+#define FORM_COUNT (FIRST_SET + ARRAYSIZE(cc_by_name))
 static const uint8_t zero_prefix[PAGE - WINDOW] = {0};
 typedef struct {
     uint32_t magic, id, form, gpr[8], flags, mxcsr;
@@ -152,11 +157,42 @@ static void build_images(void) {
             image[n++] = movbe_opcode[k];
             memcpy(image + n, movbe_address, sizeof(movbe_address));
             n += sizeof(movbe_address);
-        } else {
+        } else if (i < FIRST_JCC) {
             unsigned k = i - (unsigned)FIRST_ARITH;
             n = arith[k].length;
             require(n > 0 && n <= sizeof(arith[k].bytes), "invalid arithmetic fixture length");
             memcpy(image, arith[k].bytes, n);
+        } else if (i < FIRST_CMOV) {
+            unsigned k = i - (unsigned)FIRST_JCC;
+            n = 0;
+            image[n++] = 0x39; // cmp eax, ebx
+            image[n++] = 0xd8;
+            if (k % 2) {
+                image[n++] = 0x0f;
+                image[n++] = (uint8_t)(0x80 + k / 2);
+                image[n++] = 7; // rel32 to taken marker
+                memset(image + n, 0, 3);
+                n += 3;
+            } else {
+                image[n++] = (uint8_t)(0x70 + k / 2);
+                image[n++] = 7;
+            }
+            memcpy(image + n, arms, sizeof(arms));
+            n += sizeof(arms);
+        } else if (i < FIRST_SET) {
+            unsigned k = i - (unsigned)FIRST_CMOV;
+            n = 0;
+            if (!(k % 2))
+                image[n++] = 0x66;
+            image[n++] = 0x0f;
+            image[n++] = (uint8_t)(0x40 + cc_by_name[k / 2]);
+            image[n++] = 0xd8; // (e)bx, (e)ax
+        } else {
+            unsigned k = i - (unsigned)FIRST_SET;
+            n = 0;
+            image[n++] = 0x0f;
+            image[n++] = (uint8_t)(0x90 + cc_by_name[k]);
+            image[n++] = 0xc3; // bl
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;

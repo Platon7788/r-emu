@@ -210,10 +210,6 @@ fn verify_branch32(bytes: &[u8], name: &str, branch: Code) {
 /// measuring the requirement and arguing it.
 #[test]
 fn the_conditional_branches() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let mut cases = Vec::new();
     for (cc, (mnemonic, short, near)) in CONDITIONS.into_iter().enumerate() {
         for (width, code) in [("rel8", short), ("rel32", near)] {
@@ -228,9 +224,7 @@ fn the_conditional_branches() {
         }
     }
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::Jcc, cases);
 }
 
 /// The eight group-1 operations, in ModRM `reg`-field order — which is the
