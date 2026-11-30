@@ -1,0 +1,150 @@
+{
+  "baseline_commit": "a7386b60bbac4c5b784b7aafb015e68457afa9b8",
+  "historical_control": "7f5117e1b1e99aad4d8aa4dc781f06ac1bc0b281",
+  "candidate_runtime_patch_sha256": "f8b641120e724ef738174ec942b68a770a0075456d9130600061fdacda997720",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.0\nLLVM version: 23.1.5",
+  "commands": [
+    "cargo +stable rustc --locked --profile bench -p remu64 --bench ratios -- --emit=llvm-ir,asm",
+    "cargo +stable run --locked --release -p remu64 --example phase_probe"
+  ],
+  "guest_count_per_run": 3000000,
+  "scope": "Fixed stock arithmetic and program layout on Win64. No timed verdict. Masked/default are two compiled branches, not two stores executed for one retirement.",
+  "codegen": {
+    "parent": {
+      "engine_bytes": 1728,
+      "phase_bytes": 16,
+      "budget_bytes": 40,
+      "ir_sha256": "fb28a11a2367e7a4a76774d7e420e9ebde609263424961b0728e7650e63c9033",
+      "saturating_add_sites": 0,
+      "boundary_ip_stores": {
+        "default": 1
+      }
+    },
+    "current": {
+      "engine_bytes": 1792,
+      "phase_bytes": 16,
+      "budget_bytes": 40,
+      "ir_sha256": "edd7e8a0bfbce9abc9c31d471efd242f70f11dae5ed9df1e0b726a9e0eeaef84",
+      "saturating_add_sites": 2,
+      "boundary_ip_stores": {
+        "default": 1,
+        "masked": 1
+      },
+      "asm_sha256": "3fc5064390ebee7c24d0398774cb5ae0a56e67219b553375cffd9bd3099a7720",
+      "native_store_sites": [
+        {
+          "tag": "movq\t$2, 1728(%r15)",
+          "following": [
+            "movq\t%r12, 1736(%r15)",
+            "movq\t1040(%rbp), %r13",
+            "movq\t40(%r13), %rax",
+            "testq\t%rax, %rax",
+            "je\t.LBB767_7"
+          ]
+        },
+        {
+          "tag": "movq\t$2, 1728(%r14)",
+          "following": [
+            "movq\t%r15, 1736(%r14)",
+            "movq\t1240(%rbp), %rsi",
+            "movq\t40(%rsi), %rax",
+            "testq\t%rax, %rax",
+            "je\t.LBB767_74"
+          ]
+        }
+      ]
+    },
+    "candidate": {
+      "engine_bytes": 1776,
+      "phase_bytes": 1,
+      "budget_bytes": 32,
+      "ir_sha256": "92535f680fd6f880ca32f4cc2339f0dee72a9f1b7ce8f49777d8e55a94dce3ce",
+      "saturating_add_sites": 2,
+      "boundary_ip_stores": {
+        "default": 0,
+        "masked": 0
+      },
+      "asm_sha256": "ba7a0d9453a55a328ae6da4d3b1d8c31ee37a385a16e5babbfca46d58c25c31d",
+      "native_store_sites": [
+        {
+          "tag": "movb\t$2, 24(%r15)",
+          "following": [
+            "movq\t1040(%rbp), %r13",
+            "movq\t40(%r13), %rax",
+            "testq\t%rax, %rax",
+            "je\t.LBB767_7",
+            "cmpq\t%rax, %r12"
+          ]
+        },
+        {
+          "tag": "movb\t$2, 24(%r14)",
+          "following": [
+            "movq\t1224(%rbp), %r15",
+            "movq\t40(%r15), %rax",
+            "testq\t%rax, %rax",
+            "je\t.LBB767_74",
+            "cmpq\t%rax, %r13"
+          ]
+        }
+      ]
+    }
+  },
+  "runs": {
+    "BASELINE": [
+      "engine_bytes=1792",
+      "hot pass=1 rip=4096 rax=1000000 rbx=1000000 retired=3000000",
+      "hot pass=2 rip=4096 rax=2000000 rbx=2000000 retired=6000000",
+      "straight pass=1 rip=6646 rax=2997074 rbx=0 retired=3000000",
+      "straight pass=2 rip=6646 rax=5994148 rbx=0 retired=6000000"
+    ],
+    "MODIFIED": [
+      "engine_bytes=1776",
+      "hot pass=1 rip=4096 rax=1000000 rbx=1000000 retired=3000000",
+      "hot pass=2 rip=4096 rax=2000000 rbx=2000000 retired=6000000",
+      "straight pass=1 rip=6646 rax=2997074 rbx=0 retired=3000000",
+      "straight pass=2 rip=6646 rax=5994148 rbx=0 retired=6000000"
+    ],
+    "ROLLBACK": [
+      "engine_bytes=1792",
+      "hot pass=1 rip=4096 rax=1000000 rbx=1000000 retired=3000000",
+      "hot pass=2 rip=4096 rax=2000000 rbx=2000000 retired=6000000",
+      "straight pass=1 rip=6646 rax=2997074 rbx=0 retired=3000000",
+      "straight pass=2 rip=6646 rax=5994148 rbx=0 retired=6000000"
+    ],
+    "REAPPLIED": [
+      "engine_bytes=1776",
+      "hot pass=1 rip=4096 rax=1000000 rbx=1000000 retired=3000000",
+      "hot pass=2 rip=4096 rax=2000000 rbx=2000000 retired=6000000",
+      "straight pass=1 rip=6646 rax=2997074 rbx=0 retired=3000000",
+      "straight pass=2 rip=6646 rax=5994148 rbx=0 retired=6000000"
+    ]
+  },
+  "sweep": {
+    "aggregate_budget_test": 10,
+    "call_budget_test": 4,
+    "fetch_hook_test": 12,
+    "hook_control_test": 34,
+    "instruction_budget_test": 14,
+    "trace_delta_test": 23,
+    "wall_time_budget_test": 3
+  },
+  "negative_control": {
+    "observed_rip": 8192,
+    "required_rip": 8191,
+    "exit": 101,
+    "independent_wrong_address_sites": [
+      "continuation fetch",
+      "continuation permission repair"
+    ]
+  },
+  "regular_stock_arms": {
+    "A": {
+      "sha256": "1625bd4251ac62b025e931e769b7c2e391078e4624398cdd8f820427f6802db1",
+      "bytes": 1560576
+    },
+    "B": {
+      "sha256": "f9e5eab2d4d2865de2fefcd931e8397c472bd22dd68bb3fb5b31237d84ab064f",
+      "bytes": 1566720
+    }
+  }
+}

@@ -388,3 +388,80 @@ fn a_repaired_fetch_rechecks_the_outer_allowance_before_retrying() {
         (0x3000, 0)
     );
 }
+
+#[test]
+fn exhausted_child_on_the_continuation_page_restores_the_instruction_start() {
+    use remu64::FaultOutcome;
+    const NEXT: u64 = IP + 4096;
+    const START: u64 = NEXT - 1;
+    struct Child {
+        at_protection: bool,
+        calls: usize,
+    }
+    impl Child {
+        fn retire_child(&mut self, e: &mut Engine<OwnedMemory>) -> Result<()> {
+            self.calls += 1;
+            e.emu_start(CHILD, CHILD + 1, 0, 1)?;
+            assert_eq!(e.reg_read(Register::RIP), CHILD + 1);
+            Ok(())
+        }
+    }
+    impl HookManager<OwnedMemory> for Child {
+        fn on_fetch(&mut self, e: &mut Engine<OwnedMemory>, address: u64, _: usize) -> Result<()> {
+            if address == NEXT && !self.at_protection {
+                self.retire_child(e)?;
+            }
+            Ok(())
+        }
+        fn on_prot_fault(
+            &mut self,
+            e: &mut Engine<OwnedMemory>,
+            kind: AccessKind,
+            address: u64,
+            _: usize,
+        ) -> Result<FaultOutcome> {
+            assert!(self.at_protection && kind == AccessKind::Fetch && address == NEXT);
+            e.memory.protect(NEXT, 4096, Permission::ALL)?;
+            self.retire_child(e)?;
+            Ok(FaultOutcome::Handled)
+        }
+    }
+    for at_protection in [false, true] {
+        let mut e = guest(&[0x90]);
+        e.memory.map(NEXT, 4096, Permission::ALL).unwrap();
+        e.memory.write_code(CHILD, &[0x90]).unwrap();
+        // The ADD crosses the page. Only the child's NOP may retire before exhaustion.
+        e.memory.write_code(START, &[0x83]).unwrap();
+        e.memory.write_code(NEXT, &[0xc0, 1]).unwrap();
+        if at_protection {
+            e.memory
+                .protect(NEXT, 4096, Permission::READ | Permission::WRITE)
+                .unwrap();
+        }
+        e.set_instruction_budget(Some(1)).unwrap();
+        let mut hooks = Child {
+            at_protection,
+            calls: 0,
+        };
+        exhausted(
+            e.emu_start_with_hooks(START, START + 3, 0, 1, &mut hooks),
+            1,
+        );
+        assert_eq!(
+            (
+                hooks.calls,
+                e.reg_read(Register::RIP),
+                e.reg_read(Register::RAX)
+            ),
+            (1, START, 0)
+        );
+        assert_eq!(e.budget_spent().unwrap().instructions, 1);
+        e.set_instruction_budget(Some(1)).unwrap();
+        e.emu_start(e.reg_read(Register::RIP), START + 3, 0, 1)
+            .unwrap();
+        assert_eq!(
+            (e.reg_read(Register::RIP), e.reg_read(Register::RAX)),
+            (START + 3, 1)
+        );
+    }
+}
