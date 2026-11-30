@@ -159,6 +159,18 @@ pub enum RepEntryWriteback {
     AfterFirstElement,
 }
 
+/// Status flags reported after an unresolved operand read in REPE/REPNE CMPS or SCAS.
+/// This setting belongs to the captured guest, not the machine running the replay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepReadFaultFlags {
+    /// Restore the flags at instruction entry (Intel SDM, Vol. 2, REP prefixes).
+    #[default]
+    InstructionEntry,
+    /// Preserve the latest completed comparison. Before the first comparison
+    /// this is still the entry state. Select only when the source warrants it.
+    LastComparison,
+}
+
 /// Which code segment `selector` names in `mode`: without its RPL bits in the
 /// protected modes, exactly itself in the flat `Mode16`. See
 /// [`Engine::set_code_segment_width`].
@@ -265,6 +277,7 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     simd_profile: mxcsr_profile::Admission,
     sha_memory_alignment: ShaMemoryAlignment,
     rep_entry_writeback: RepEntryWriteback,
+    rep_read_fault_flags: RepReadFaultFlags,
     work: InstructionBudget,
     calls: call_budget::CallBudget,
     wall: wall_time_budget::WallTimeBudget,
@@ -316,6 +329,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             simd_profile: Default::default(),
             sha_memory_alignment: ShaMemoryAlignment::default(),
             rep_entry_writeback: RepEntryWriteback::default(),
+            rep_read_fault_flags: RepReadFaultFlags::default(),
             work: InstructionBudget::default(),
             calls: Default::default(),
             wall: Default::default(),
@@ -366,6 +380,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             simd_profile: Default::default(),
             sha_memory_alignment: ShaMemoryAlignment::default(),
             rep_entry_writeback: RepEntryWriteback::default(),
+            rep_read_fault_flags: RepReadFaultFlags::default(),
             work: InstructionBudget::default(),
             calls: Default::default(),
             wall: Default::default(),
@@ -740,6 +755,19 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// The REP replay policy selected for this guest.
     pub fn rep_entry_writeback(&self) -> RepEntryWriteback {
         self.rep_entry_writeback
+    }
+
+    /// Select flags for a repeated comparison returning a typed unmapped or
+    /// permission-denied operand read. Does not change quotas, cooperative
+    /// stops, successful comparisons or which accesses are allowed.
+    pub fn with_rep_read_fault_flags(mut self, policy: RepReadFaultFlags) -> Self {
+        self.rep_read_fault_flags = policy;
+        self
+    }
+
+    /// The guest replay policy for repeated comparison read errors.
+    pub fn rep_read_fault_flags(&self) -> RepReadFaultFlags {
+        self.rep_read_fault_flags
     }
 
     /// Choose how this guest handles legacy SHA memory operands. Cloning the

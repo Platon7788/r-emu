@@ -1,6 +1,6 @@
 use super::mask_to_width;
-use crate::engine::{EngineMode, ExecutionContext, Phase, RepEntryWriteback};
-use crate::error::{EmulatorError, Result};
+use crate::engine::{EngineMode, ExecutionContext, Phase, RepEntryWriteback, RepReadFaultFlags};
+use crate::error::{AccessKind, EmulatorError, Result};
 use crate::hooks::HookAction;
 use crate::memory::MemoryTrait;
 use crate::{Flags, HookManager, Register};
@@ -427,20 +427,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// `SCAS`/`CMPS` write the flags on *every* iteration, and a fault leaves
     /// the question of which iteration's flags the guest sees.
     ///
-    /// **The SDM does not answer it.** It promises that an interrupted REP is
-    /// restartable through (E)CX, (E)SI and (E)DI and says nothing about the
-    /// status flags, which makes sense: re-executing the instruction re-does
-    /// every remaining comparison, so no flag value is needed to resume. The
-    /// repository's rule for a question the manual leaves open is that the
-    /// host answers it, and this host is unambiguous — measured through the
-    /// differential fault net (wave 6 task H2-R, review finding F2), a
-    /// `REPE`/`REPNE` `SCAS`/`CMPS` that faults mid-way carries the flags the
-    /// instruction **started** with (`0x202` here, plus the dispatch's RF),
-    /// while `RCX` in the same context proves four iterations completed and
-    /// committed their pointers. So the completed comparisons' flag writes are
-    /// not architecturally visible; only their pointer and count writes are.
-    /// remu64 left the last completed comparison's flags, and now restores the
-    /// entry value instead.
+    /// Intel SDM Vol. 2, REP/REPE/REPNE: on a comparison fault, restore
+    /// instruction-entry EFLAGS; count and pointers keep completed progress.
+    /// This remains the default. A saved trace can instead expose the last
+    /// completed comparison (observed on a Ryzen 9 9950X3D for REPE SCASB).
+    /// An embedder must explicitly select that replay behavior.
     ///
     /// Unrepeated forms are left alone: a single `SCASB` that faults committed
     /// nothing — its flag update comes after the load it faulted on — and RIP
@@ -459,7 +450,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.engine.cpu.rip = inst.ip();
             // A quota refusal between elements is not an architectural fault:
             // expose the last committed comparison, just like its count and pointers.
-            if self.engine.work.phase != Phase::RepeatRefused {
+            let keep_comparison = self.engine.rep_read_fault_flags
+                == RepReadFaultFlags::LastComparison
+                && matches!(
+                    &outcome,
+                    Err(EmulatorError::UnmappedMemory {
+                        kind: AccessKind::Read,
+                        ..
+                    } | EmulatorError::PermissionDenied {
+                        kind: AccessKind::Read,
+                        ..
+                    })
+                );
+            if self.engine.work.phase != Phase::RepeatRefused && !keep_comparison {
                 self.engine.cpu.rflags = entry_flags;
             }
         }

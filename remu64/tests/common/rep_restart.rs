@@ -278,3 +278,228 @@ fn paused_mode32_rep_memory_matches_each_i686_prefix() {
         }
     }
 }
+
+/// Public replay contract. The Intel rule is the default. An observed last
+/// comparison is an explicit source-snapshot choice, not a host-vendor test.
+#[test]
+fn rep_read_fault_flags_select_only_the_error_state_not_the_resumed_result() {
+    use remu64::{
+        AccessKind, EmulatorError, Engine, EngineMode, OwnedMemory, Permission, Register,
+        RepReadFaultFlags, memory::MemoryTrait as _,
+    };
+    const IP: u64 = 0x1000;
+    const SRC: u64 = 0x1800;
+    const PAGE: u64 = 4096;
+    const DATA: u64 = 0x4000;
+    const ENTRY_STATUS: u64 = 0x891;
+    #[derive(Clone, Copy, Debug)]
+    struct Form {
+        mode: EngineMode,
+        op: u8,
+        prefix: u8,
+        width: u64,
+        back: bool,
+    }
+
+    fn check(form: Form, policy: RepReadFaultFlags, good: u64, denied: bool) {
+        let Form {
+            mode,
+            op,
+            prefix,
+            width,
+            back,
+        } = form;
+        let mut code = vec![prefix];
+        match width {
+            2 => code.push(0x66),
+            8 => code.push(0x48),
+            _ => (),
+        }
+        code.push(if width == 1 { op } else { op + 1 });
+        let end = IP + code.len() as u64;
+        let mut e: Engine<OwnedMemory> = Engine::new_memory(mode, OwnedMemory::new());
+        assert_eq!(
+            e.rep_read_fault_flags(),
+            RepReadFaultFlags::InstructionEntry
+        );
+        e = e.with_rep_read_fault_flags(policy);
+        assert_eq!(e.rep_read_fault_flags(), policy);
+        e.memory.map(IP, PAGE as usize, Permission::ALL).unwrap();
+        e.memory.write_code(IP, &code).unwrap();
+        e.memory.map(DATA, PAGE as usize, Permission::ALL).unwrap();
+        let next_page = if back { DATA - PAGE } else { DATA + PAGE };
+        let edge = if back { DATA - width } else { next_page };
+        let start = if back {
+            edge + good * width
+        } else {
+            edge - good * width
+        };
+        let advance = |addr: u64, n: u64| {
+            if back {
+                addr - n * width
+            } else {
+                addr + n * width
+            }
+        };
+        // For F3 use 0-0 (ZF|PF); for F2 use 0-1 (CF|PF|AF|SF).
+        let different = u8::from(prefix == 0xf2);
+        for i in 0..good {
+            e.memory.write(advance(start, i), &[different]).unwrap();
+        }
+        if denied {
+            e.memory
+                .map(next_page, PAGE as usize, Permission::WRITE)
+                .unwrap();
+        }
+        let control = 0x202 | if back { 0x400 } else { 0 };
+        e.reg_write(Register::RFLAGS, control | ENTRY_STATUS);
+        e.reg_write(Register::RCX, good + 2);
+        e.reg_write(Register::RSI, SRC);
+        e.reg_write(Register::RDI, start);
+        let err = e.emu_start(IP, end, 0, 1).unwrap_err();
+        match err {
+            EmulatorError::PermissionDenied {
+                address,
+                kind: AccessKind::Read,
+                ..
+            } if denied && address == edge => (),
+            EmulatorError::UnmappedMemory {
+                address,
+                kind: AccessKind::Read,
+                ..
+            } if !denied && address == edge => (),
+            err => panic!("{form:?} at {edge:#x}: {err:?}"),
+        }
+        let last = if different == 0 { 0x44 } else { 0x95 };
+        let expected = if good != 0 && policy == RepReadFaultFlags::LastComparison {
+            last
+        } else {
+            ENTRY_STATUS
+        };
+        let state = |e: &Engine<OwnedMemory>| {
+            (
+                e.reg_read(Register::RIP),
+                e.reg_read(Register::RCX),
+                e.reg_read(Register::RDI),
+                e.reg_read(Register::RSI),
+                e.reg_read(Register::RFLAGS),
+            )
+        };
+        let si = |n| if op == 0xa6 { advance(SRC, n) } else { SRC };
+        assert_eq!(
+            state(&e),
+            (IP, 2, edge, si(good), control | expected),
+            "{form:?} {policy:?} good={good} denied={denied}"
+        );
+        if denied {
+            e.memory
+                .protect(next_page, PAGE as usize, Permission::ALL)
+                .unwrap();
+        } else {
+            e.memory
+                .map(next_page, PAGE as usize, Permission::ALL)
+                .unwrap();
+        }
+        // Reverse equality at the first repaired operand. Exactly one element retires.
+        e.memory.write(edge, &[1 - different]).unwrap();
+        e.emu_start(e.reg_read(Register::RIP), end, 0, 1).unwrap();
+        let terminating = if different == 0 { 0x95 } else { 0x44 };
+        assert_eq!(
+            state(&e),
+            (
+                end,
+                1,
+                advance(edge, 1),
+                si(good + 1),
+                control | terminating
+            ),
+            "{form:?} after repair"
+        );
+    }
+    for (mode, widths) in [
+        (EngineMode::Mode32, &[1, 2, 4][..]),
+        (EngineMode::Mode64, &[1, 2, 4, 8][..]),
+    ] {
+        for &width in widths {
+            for (op, prefix) in [(0xae, 0xf3), (0xae, 0xf2), (0xa6, 0xf3), (0xa6, 0xf2)] {
+                for back in [false, true] {
+                    let form = Form {
+                        mode,
+                        op,
+                        prefix,
+                        width,
+                        back,
+                    };
+                    for policy in [
+                        RepReadFaultFlags::InstructionEntry,
+                        RepReadFaultFlags::LastComparison,
+                    ] {
+                        for (good, denied) in [(0, false), (0, true), (4, false), (4, true)] {
+                            check(form, policy, good, denied);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rep_read_fault_profile_does_not_change_cooperative_stop_or_quota() {
+    use remu64::{
+        BudgetResource, EmulatorError, Engine, HookAction, HookManager, OwnedMemory, Register,
+        RepReadFaultFlags,
+    };
+    use rep_trace_support::{CODE, DATA, engine_with};
+    struct StopAfterOne;
+    impl HookManager<OwnedMemory> for StopAfterOne {
+        fn on_rep_iteration(
+            &mut self,
+            e: &Engine<OwnedMemory>,
+            _: u64,
+        ) -> remu64::Result<HookAction> {
+            Ok(if e.reg_read(Register::RCX) == 2 {
+                HookAction::Stop
+            } else {
+                HookAction::Continue
+            })
+        }
+    }
+    for policy in [
+        RepReadFaultFlags::InstructionEntry,
+        RepReadFaultFlags::LastComparison,
+    ] {
+        for quota in [true, false] {
+            let mut e = engine_with(&[0xf3, 0xae]).with_rep_read_fault_flags(policy);
+            e.reg_write(Register::RCX, 3);
+            e.reg_write(Register::RFLAGS, 0xa93);
+            if quota {
+                e.set_instruction_budget(Some(1)).unwrap();
+                assert!(matches!(
+                    e.emu_start(CODE, CODE + 2, 0, 1),
+                    Err(EmulatorError::BudgetExhausted {
+                        resource: BudgetResource::Instructions,
+                        limit: 1,
+                        spent: 1
+                    })
+                ));
+            } else {
+                e.emu_start_with_hooks(CODE, CODE + 2, 0, 1, &mut StopAfterOne)
+                    .unwrap();
+                assert!(e.stop_requested());
+            }
+            assert_eq!(
+                e.reg_read(Register::RFLAGS) & 0x8d5,
+                if quota { 0x44 } else { 0x891 }
+            );
+            assert_eq!(
+                (
+                    e.reg_read(Register::RIP),
+                    e.reg_read(Register::RCX),
+                    e.reg_read(Register::RDI)
+                ),
+                (CODE, 2, DATA + 1)
+            );
+        }
+    }
+}

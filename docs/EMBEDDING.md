@@ -486,3 +486,21 @@ behavior. This is an explicit engine configuration: choose it from the source
 machine, not the replay host. Clones retain it; when restoring registers into
 a new engine, supply the same policy separately. Neither choice changes which
 bytes a completed iteration addresses, or the address width in other modes.
+
+### Flags on a repeated comparison read error
+
+For REPE/REPNE CMPS and SCAS, the default restores instruction-entry flags
+when a guest operand read returns `UnmappedMemory` or `PermissionDenied`.
+This follows the [Intel SDM, Vol. 2, REP prefixes](https://cdrdv2-public.intel.com/835757/325383-sdm-vol-2abcd.pdf).
+A Windows x64 capture on a Ryzen 9 9950X3D instead showed arithmetic flags
+`0x44` after four equal byte comparisons in REPE SCASB; the incoming bits
+were `0x891`. That observation is not a rule for every AMD processor or form.
+
+To replay a source known to keep the completed comparison, configure the
+engine with `engine.with_rep_read_fault_flags(RepReadFaultFlags::LastComparison)`.
+Record this choice with the source snapshot; CPU registers alone do not
+encode it. Both policies keep the same count, next operand addresses, fault
+and restart IP. Before the first completed comparison both leave entry
+flags. A successful comparison, a cooperative stop and a work quota retain
+their existing, distinct semantics. This setting does not select the addr32
+register policy above.
