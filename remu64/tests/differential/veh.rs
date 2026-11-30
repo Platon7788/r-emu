@@ -1413,6 +1413,88 @@ mod rep_state_at_a_fault {
         }
     }
 
+    // Two host-only, unscored SCASB inputs. Neither completion count occurs
+    // in the scored matrix. The guest engine never supplies a calibration value.
+    const ENTRY_SIGNATURE: [u64; 2] = [CF | AF | SF | OF, CF | ZF];
+    // 0x3c - 0x3c = 0 (ZF, even parity); 0x3d - 0x3c = 1 (no status bits).
+    const LAST_SIGNATURE: [u64; 2] = [ZF | PF, 0];
+
+    fn read_flag_profile(rows: [u64; 2]) -> Option<remu64::RepReadFaultFlags> {
+        use remu64::RepReadFaultFlags::{InstructionEntry, LastComparison};
+        match rows {
+            ENTRY_SIGNATURE => Some(InstructionEntry),
+            LAST_SIGNATURE => Some(LastComparison),
+            _ => None,
+        }
+    }
+
+    fn measure_read_flags64(
+        oracle: &mut NativeOracle,
+        region: &Guarded,
+    ) -> remu64::RepReadFaultFlags {
+        let rows = [0, 1].map(|i| {
+            let good = [1, 3][i];
+            assert!(!GOODS.contains(&good));
+            let mut p = build(
+                Shape {
+                    form: Form::Scas,
+                    elem: 1,
+                    addr32: false,
+                    back: false,
+                    split: 0,
+                    good,
+                    repne: i == 1,
+                },
+                region,
+            );
+            p.entry_flags = ENTRY_SIGNATURE[i];
+            p.rax = u64::from(UNIFORM) + i as u64;
+            let (host, page) = on_the_host(oracle, &p, region);
+            assert_eq!(host.code, 0xc0000005);
+            assert_eq!(
+                host.access,
+                Some(HostAccess {
+                    kind: 0,
+                    address: region.end()
+                })
+            );
+            assert_eq!(host.rip, host.address);
+            assert_eq!(
+                (host.rcx, host.rdi, host.rsi, host.rax),
+                (COUNT - good, region.end(), p.rsi, p.rax)
+            );
+            assert_eq!(page, p.page);
+            u64::from(host.eflags) & STATE_FLAGS
+        });
+        read_flag_profile(rows)
+            .unwrap_or_else(|| panic!("unsupported x64 REP read-flags signature: {rows:x?}"))
+    }
+
+    #[test]
+    fn read_flags_require_a_consistent_independent_signature() {
+        for (rows, expected) in [
+            (ENTRY_SIGNATURE, remu64::RepReadFaultFlags::InstructionEntry),
+            (LAST_SIGNATURE, remu64::RepReadFaultFlags::LastComparison),
+        ] {
+            assert_eq!(read_flag_profile(rows), Some(expected));
+            for i in 0..2 {
+                for bit in [CF, PF, AF, ZF, SF, DF, OF] {
+                    let mut wrong = rows;
+                    wrong[i] ^= bit;
+                    assert_eq!(read_flag_profile(wrong), None);
+                }
+            }
+        }
+        assert_eq!(
+            read_flag_profile([ENTRY_SIGNATURE[0], LAST_SIGNATURE[1]]),
+            None
+        );
+        assert_eq!(
+            read_flag_profile([LAST_SIGNATURE[0], ENTRY_SIGNATURE[1]]),
+            None
+        );
+    }
+
     struct EngineOut {
         rax: u64,
         rcx: u64,
@@ -1432,7 +1514,7 @@ mod rep_state_at_a_fault {
     /// what the hardware met as `PAGE_NOACCESS` the engine meets as nothing
     /// mapped, and both name the same byte.
     fn in_remu64(plan: &Plan, mode: EngineMode, region: &Guarded) -> EngineOut {
-        in_remu64_guarded(plan, mode, region, None)
+        in_remu64_guarded(plan, rep_engine(mode, plan.addr32), region, None)
     }
 
     /// The same, with the upper guard page **mapped read-only** instead of
@@ -1443,11 +1525,10 @@ mod rep_state_at_a_fault {
     /// reached.
     fn in_remu64_guarded(
         plan: &Plan,
-        mode: EngineMode,
+        mut engine: Engine<OwnedMemory>,
         region: &Guarded,
         upper_guard: Option<Permission>,
     ) -> EngineOut {
-        let mut engine = rep_engine(mode, plan.addr32);
         engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
         engine
             .memory
@@ -1616,6 +1697,7 @@ mod rep_state_at_a_fault {
     fn a_fault_midway_through_a_rep_leaves_the_state_the_host_leaves() {
         let region = Guarded::new();
         let mut oracle = NativeOracle::new();
+        let read_flags = measure_read_flags64(&mut oracle, &region);
         let mut ran = 0usize;
         for form in ALL_FORMS {
             for elem in [1u64, 2, 4, 8] {
@@ -1636,7 +1718,9 @@ mod rep_state_at_a_fault {
                                     let plan = build(shape, &region);
                                     let (host, host_page) =
                                         on_the_host(&mut oracle, &plan, &region);
-                                    let out = in_remu64(&plan, EngineMode::Mode64, &region);
+                                    let engine = rep_engine(EngineMode::Mode64, plan.addr32)
+                                        .with_rep_read_fault_flags(read_flags);
+                                    let out = in_remu64_guarded(&plan, engine, &region, None);
                                     compare(&plan, &host, &host_page, &out);
                                     ran += 1;
                                 }
@@ -1753,7 +1837,7 @@ mod rep_state_at_a_fault {
                             let (host, host_page) = on_the_host(&mut oracle, &plan, &region);
                             let out = in_remu64_guarded(
                                 &plan,
-                                EngineMode::Mode64,
+                                rep_engine(EngineMode::Mode64, plan.addr32),
                                 &region,
                                 Some(Permission::READ),
                             );
