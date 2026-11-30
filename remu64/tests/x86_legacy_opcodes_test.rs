@@ -379,3 +379,97 @@ fn the_fault_lands_on_cli_after_stc_so_cf_is_set_and_if_still_set() {
         "the run must have stopped past the cli and before the sti: remu64 leaves RIP past a refused instruction (engine.rs advances it before the handler runs; the on_invalid arm says why), so this is an engine convention, not the fault RIP silicon reports"
     );
 }
+
+/// Independent Win32 witness for the short, operand-size-16 register encodings.
+/// Only AX is covered here; this does not replace the all-register differential.
+#[cfg(all(windows, target_arch = "x86"))]
+#[test]
+fn win32_inc_dec_ax_matches_silicon_and_word_model() {
+    const MASK: u32 = 0x8d5; // CF, PF, AF, ZF, SF, OF.
+    fn hardware(mut eax: u32, cf: u32, dec: bool) -> (u32, u32) {
+        let flags: u32;
+        macro_rules! fixed {
+            ($instruction:literal) => {{
+                // SAFETY: fixed AX-only arithmetic, balanced capture of EFLAGS;
+                // no runtime-supplied host instruction, address, or memory operand.
+                unsafe {
+                    core::arch::asm!(
+                        "bt {cin:e}, 0", $instruction, "pushfd", "pop {flags:e}",
+                        inout("eax") eax,
+                        cin = in(reg) cf,
+                        flags = lateout(reg) flags,
+                    );
+                }
+            }};
+        }
+        if dec {
+            fixed!(".byte 0x66, 0x48");
+        } else {
+            fixed!(".byte 0x66, 0x40");
+        }
+        (eax, flags & MASK)
+    }
+    fn model(eax: u32, cf: u32, dec: bool) -> (u32, u32) {
+        let a = eax as u16;
+        let b = if dec {
+            a.wrapping_sub(1)
+        } else {
+            a.wrapping_add(1)
+        };
+        let flags = cf
+            | (u32::from((b as u8).count_ones().is_multiple_of(2)) << 2)
+            | (u32::from(a & 15 == if dec { 0 } else { 15 }) << 4)
+            | (u32::from(b == 0) << 6)
+            | (u32::from(b >> 15) << 7)
+            | (u32::from(a == if dec { 0x8000 } else { 0x7fff }) << 11);
+        ((eax & 0xffff0000) | u32::from(b), flags)
+    }
+
+    let mut e: Engine<remu64::OwnedMemory> = Engine::new(EngineMode::Mode32);
+    let ip = 0x1000;
+    e.memory
+        .map(ip, 4096, Permission::READ | Permission::EXEC)
+        .unwrap();
+    let mut checked = 0;
+    let mut flags_set = 0;
+    let mut flags_clear = 0;
+    for dec in [false, true] {
+        e.memory
+            .write_code(ip, &[0x66, if dec { 0x48 } else { 0x40 }])
+            .unwrap();
+        for cf in 0..=1 {
+            for a in 0..=u16::MAX {
+                let full = u32::from(a.wrapping_mul(40503).wrapping_add(17)) << 16 | u32::from(a);
+                let expect = model(full, cf, dec);
+                let silicon = hardware(full, cf, dec);
+                assert_eq!(
+                    silicon, expect,
+                    "model vs i686: dec={dec}, input={full:08x}, cf={cf}"
+                );
+                e.reg_write(Register::EAX, u64::from(full));
+                // Invert every result flag that the operation defines; only CF is an input.
+                e.reg_write(
+                    Register::RFLAGS,
+                    u64::from(0x202 | cf | ((!expect.1) & (MASK & !1))),
+                );
+                e.emu_start(ip, ip + 2, 0, 1).unwrap();
+                assert_eq!(
+                    (
+                        e.reg_read(Register::EAX) as u32,
+                        (e.reg_read(Register::RFLAGS) as u32) & MASK
+                    ),
+                    silicon,
+                    "Remu vs i686: dec={dec}, input={full:08x}, cf={cf}"
+                );
+                assert_eq!(e.reg_read(Register::RIP), ip + 2);
+                flags_set |= silicon.1;
+                flags_clear |= !silicon.1 & MASK;
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!((checked, flags_set, flags_clear), (262144, MASK, MASK));
+    println!(
+        "Windows/i686; INC AX + DEC AX; 65536 words x 2 carry inputs x 2 operations = {checked} comparisons; silicon = independent model = Remu64; flag coverage set/clear={flags_set:#x}/{flags_clear:#x}; full EAX and guest EIP checked"
+    );
+}

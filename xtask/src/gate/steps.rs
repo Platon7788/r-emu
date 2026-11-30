@@ -239,7 +239,7 @@ pub(crate) const GATE: &[Step] = &[
         ],
         env: ORACLE_STRICT_ENV,
         then: &[
-            // True Win32 process: these fixed LEA/MOVBE witnesses do not
+            // True Win32 process: these fixed LEA/MOVBE/INC/DEC witnesses do not
             // exist in the Win64 harness. Unfiltered, under the same strict env.
             &[
                 "test",
@@ -252,6 +252,8 @@ pub(crate) const GATE: &[Step] = &[
                 "address_size_override_test",
                 "--test",
                 "movbe_test",
+                "--test",
+                "x86_legacy_opcodes_test",
             ],
             &[
                 "test",
@@ -556,7 +558,7 @@ mod tests {
             describe(step("test")),
             [
                 format!("{expected_env}cargo test --workspace --features rdex/oracle --no-fail-fast"),
-                format!("{expected_env}cargo test --locked -p remu64 --target i686-pc-windows-msvc --test address_size_override_test --test movbe_test"),
+                format!("{expected_env}cargo test --locked -p remu64 --target i686-pc-windows-msvc --test address_size_override_test --test movbe_test --test x86_legacy_opcodes_test"),
                 format!("{expected_env}cargo test --locked --manifest-path examples/native-mxcsr/Cargo.toml --test normalized_caller --test normalized_fma"),
                 format!("{expected_env}cargo test --locked --manifest-path examples/remu64-downstream/Cargo.toml --example paired_shapes"),
             ].join(" && ")
