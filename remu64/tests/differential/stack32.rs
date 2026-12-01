@@ -101,22 +101,19 @@
 //!   encoding at all, and their 2-byte slots reach a register-write path
 //!   (`write_reg_sized` below four bytes) that preserves the upper half of each
 //!   destination.
-//! - **`ENTER` with a nesting level above zero.** remu64 answers
-//!   `UnsupportedInstruction` for it, so a case would report "refused to
-//!   execute" on every draw rather than a divergence. Measured, not assumed:
-//!   `execute_enter` rejects any non-zero level outright. It is a gap in the
-//!   engine, not in this file.
 //! - **`POP` into a memory operand, and `PUSH r/m32`.** They reach the same
 //!   two helpers through the ordinary operand path; what would be new is the
 //!   address computation, which `decode.rs` already covers in this mode.
+//!
+//! Nested 32-bit ENTER is covered separately below: the old level-zero-only
+//! description predated the ancestor-copy implementation.
 
 #![cfg(test)]
 
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Decoder, DecoderOptions};
 
-use crate::mode32::host_supports_mode32;
-use crate::{Case, Harness, asm32};
+use crate::{Case, asm32};
 
 /// Check that a blob is exactly the 32-bit instructions its case names.
 ///
@@ -209,10 +206,6 @@ const IMAGE_ALL_SET: i32 = IMAGE_BASE | 0x8D5 | 0x400;
 /// not a pass.
 #[test]
 fn the_stack_slot_is_four_bytes() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let mut cases = Vec::new();
     for (reg, name) in GPR32 {
         cases.push(one(&format!("push {name}"), Code::Push_r32, |a| {
@@ -278,19 +271,13 @@ fn the_stack_slot_is_four_bytes() {
         ));
     }
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::StackSlots, cases);
 }
 
 /// `LEAVE` and `ENTER`, whose slots are four bytes for the same reason and
 /// whose frame register is EBP rather than RBP.
 #[test]
 fn frame_setup_and_teardown_move_esp_by_four() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         // LEAVE reads through EBP, and a drawn EBP names an address neither
         // engine has mapped — on the hardware side that is an access violation
@@ -317,9 +304,7 @@ fn frame_setup_and_teardown_move_esp_by_four() {
         }),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::StackFrame, cases);
 }
 
 /// `PUSHA`/`POPA`, in both operand sizes.
@@ -341,10 +326,6 @@ fn frame_setup_and_teardown_move_esp_by_four() {
 ///   halves are what make a mistake in it visible.
 #[test]
 fn pusha_and_popa() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         one("pushad", Code::Pushad, |a| a.pushad()),
         one("popad", Code::Popad, |a| a.popad()),
@@ -352,7 +333,24 @@ fn pusha_and_popa() {
         one("popaw", Code::Popaw, |a| a.popa()),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::StackAll, cases);
+}
+
+/// Keep source frames independent of the destination area. At level 31,
+/// the earliest read is still above entry ESP; all pushed bytes stay below.
+/// Each draw supplies new contents, not a precomputed expected frame.
+#[test]
+fn nested_enter_reads_ancestor_frames() {
+    let mut cases = Vec::new();
+    for level in [1, 3, 31, 32, 33, 255] {
+        cases.push(sequence(
+            &format!("enter 48, {level}"),
+            &[Code::Lea_r32_m, Code::Enterd_imm16_imm8],
+            move |a| {
+                a.lea(ebp, ptr(esp + 0x100))?;
+                a.enter(48, level)
+            },
+        ));
+    }
+    crate::run_fixed_group(crate::FixedGroup::StackNested, cases);
 }

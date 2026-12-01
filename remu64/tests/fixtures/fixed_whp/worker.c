@@ -105,7 +105,8 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_FCMOV (FIRST_CMP_EMPTY + 8)
 #define FIRST_X87_IO (FIRST_FCMOV + 8)
 #define FIRST_X87_ENV (FIRST_X87_IO + 32)
-#define FORM_COUNT (FIRST_X87_ENV + 8 + 14 + 10 + 1)
+#define FIRST_STACK (FIRST_X87_ENV + 8 + 14 + 10 + 1)
+#define FORM_COUNT (FIRST_STACK + 36)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -397,6 +398,47 @@ static size_t x87_env_image(uint8_t *dst, unsigned id) {
 
 // Build the complete fixed catalogue before accepting any input. The host
 // mappings have no execute permission; the mapped guest code is never writable.
+/* Closed numeric stack operations. POP ESP may produce any register
+   value, but no fixture uses it for a later access. Only the fixed
+   leave sequence reads a derived pointer, always in the data window. */
+static size_t stack_image(uint8_t *dst, unsigned id) {
+    unsigned k = id - FIRST_STACK;
+    if (k < 16) {
+        dst[0] = (uint8_t)(0x50 + k); /* PUSH / POP each GPR */
+        return 1;
+    }
+#define BYTES(...) { static const uint8_t bytes[] = {__VA_ARGS__}; \
+    C_ASSERT(sizeof(bytes) <= sizeof(((Reply *)0)->bytes)); \
+    memcpy(dst, bytes, sizeof(bytes)); return sizeof(bytes); }
+    switch (k) {
+    case 16: BYTES(0x6a,0x42)
+    case 17: BYTES(0x68,0x78,0x56,0x34,0x12)
+    case 18: BYTES(0x9c)
+    case 19: BYTES(0xc7,0x04,0x24,0x02,0x02,0,0,0x9d)
+    case 20: BYTES(0xc7,0x04,0x24,0xd7,0x0e,0,0,0x9d)
+    case 21: BYTES(0x66,0xc7,0x04,0x24,0x02,0x02,0x66,0x9d)
+    case 22: BYTES(0x66,0xc7,0x04,0x24,0xd7,0x0e,0x66,0x9d)
+    case 23: BYTES(0x83,0xe5,0x3c,0x01,0xe5,0xc9)
+    case 24: BYTES(0xc8,0,0,0)
+    case 25: BYTES(0xc8,0,1,0)
+    case 26: BYTES(0x60)
+    case 27: BYTES(0x61)
+    case 28: BYTES(0x66,0x60)
+    case 29: BYTES(0x66,0x61)
+    case 30: case 31: case 32: case 33: case 34: case 35: {
+        static const uint8_t level[] = {1,3,31,32,33,255};
+        /* LEA EBP,[ESP+100h]; ENTER 48,level. Ancestors are bounded
+           to 30 dwords by the instruction's five-bit nesting field. */
+        static const uint8_t prefix[] = {0x8d,0xac,0x24,0,1,0,0,0xc8,0x30,0};
+        memcpy(dst, prefix, sizeof(prefix));
+        dst[sizeof(prefix)] = level[k - 30];
+        return sizeof(prefix) + 1;
+    }
+    default: require(0, "unknown stack fixture"); return 0;
+    }
+#undef BYTES
+}
+
 static void build_images(void) {
     DWORD old;
     code = VirtualAlloc(NULL, FORM_COUNT * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -518,8 +560,10 @@ static void build_images(void) {
             require(n <= 48, "FCMOV fixture too long");
         } else if (i < FIRST_X87_ENV) {
             n = x87_io_image(image, i);
-        } else {
+        } else if (i < FIRST_STACK) {
             n = x87_env_image(image, i);
+        } else {
+            n = stack_image(image, i);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -685,7 +729,7 @@ int main(void) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 6, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 7, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;
