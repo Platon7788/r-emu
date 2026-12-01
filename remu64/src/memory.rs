@@ -1590,6 +1590,14 @@ pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
 const FILTER_BITS: u64 = 4096;
 const FILTER_WORDS: usize = (FILTER_BITS / 64) as usize;
 
+// A full page needs no temporary list of regions. A reservation travels with
+// its bytes until publication.
+type CopiedRegion = (MemoryRegion, Option<Arc<cow_payload::Ticket>>);
+enum PreparedPage {
+    Whole(CopiedRegion),
+    Fragments(Vec<CopiedRegion>),
+}
+
 impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// Wrap `base` with an empty overlay: every read still comes from the base,
     /// and nothing is copied until something is written.
@@ -1740,12 +1748,11 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// Select and read each captured run of one page into private storage.
     /// A later refusal leaves all runs unpublished. In particular, metadata
     /// from an earlier permission query cannot label these bytes.
-    fn copy_page(&mut self, addr: u64) -> Result<()> {
-        let page_addr = addr & !(PS - 1);
+    fn prepare_page(&self, page_addr: u64) -> Result<Option<PreparedPage>> {
         // u64::MAX is the last representable exclusive end.
         let page_end = page_addr.saturating_add(PS);
         if self.overlay_has_page(page_addr, page_end) {
-            return Ok(());
+            return Ok(None);
         }
         let size = usize::try_from(page_end - page_addr).map_err(|_| {
             EmulatorError::InternalError(format!(
@@ -1770,16 +1777,14 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
                 MaterializedRun::Mapped { len, permissions } => {
                     let end = offset + len.get();
                     if offset == 0 && end == size {
-                        self.put_payload(
+                        return Ok(Some(PreparedPage::Whole((
                             MemoryRegion {
                                 address: page_addr,
                                 data: bytes,
                                 permissions,
                             },
                             scratch,
-                        );
-                        self.bloom_insert(page_addr);
-                        return Ok(());
+                        ))));
                     }
                     if let Some((_, previous_end, previous_permissions)) = runs.last_mut()
                         && *previous_end == offset
@@ -1794,7 +1799,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
             }
         }
         if runs.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // Stage all fragment copies: no run becomes visible if a later
         // scratch-plus-fragment reservation fails. Drop bytes before tickets.
@@ -1811,10 +1816,26 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
                 t,
             ));
         }
-        for (region, ticket) in regions {
-            self.put_payload(region, ticket);
+        Ok(Some(PreparedPage::Fragments(regions)))
+    }
+
+    fn publish_page(&mut self, page_addr: u64, page: PreparedPage) {
+        match page {
+            PreparedPage::Whole((region, ticket)) => self.put_payload(region, ticket),
+            PreparedPage::Fragments(regions) => {
+                for (region, ticket) in regions {
+                    self.put_payload(region, ticket);
+                }
+            }
         }
         self.bloom_insert(page_addr);
+    }
+
+    fn copy_page(&mut self, addr: u64) -> Result<()> {
+        let page_addr = addr & !(PS - 1);
+        if let Some(page) = self.prepare_page(page_addr)? {
+            self.publish_page(page_addr, page);
+        }
         Ok(())
     }
 
@@ -1954,11 +1975,24 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// [`HookManager::on_prot_fault`](crate::hooks::HookManager::on_prot_fault),
     /// which is what recommends the repair that hits it. Keep the two in step.
     fn ensure_overlay_covers_base(&mut self, addr: u64, end: u64) -> Result<()> {
-        let mut page_addr = addr & !(PS - 1);
+        // The caller supplies a nonempty, page-aligned protect range.
+        if end - addr == PS {
+            return self.copy_page(addr);
+        }
+        // Do not publish even a readable prefix until all remaining base
+        // reads succeed. In particular a failed protect must not increase
+        // host_byte_usage() on an unmetered backing. Stage newly copied
+        // pages only; no snapshot or traversal of unrelated overlays.
+        let mut pending = Vec::new();
+        let mut page_addr = addr;
         while page_addr < end {
-            self.copy_page(page_addr)?;
-
+            if let Some(page) = self.prepare_page(page_addr)? {
+                pending.push((page_addr, page));
+            }
             page_addr += PS;
+        }
+        for (addr, page) in pending {
+            self.publish_page(addr, page);
         }
         Ok(())
     }
@@ -2420,7 +2454,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     /// If the base holds a page here that it will not let be read, the copy
     /// cannot be made — fabricating its contents is the only alternative — so
     /// this returns that page's [`EmulatorError::PermissionDenied`] and
-    /// changes no permissions. **`protect` therefore cannot make an unreadable
+    /// changes no permissions and retains no newly copied base pages. **`protect` therefore cannot make an unreadable
     /// base page readable**, which is the one repair a caller most wants it
     /// for. The failure is truthful rather than silent, but it is a failure:
     /// the page stays exactly as it was.

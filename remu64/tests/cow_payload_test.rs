@@ -1,5 +1,7 @@
 #[path = "cow_payload/gap_client.rs"]
 mod gap_client;
+#[path = "cow_payload/protect_range.rs"]
+mod protect_range;
 
 use remu64::{
     BudgetResource, CowMemory, EmulatorError, OwnedMemory, Permission, Result, memory::MemoryTrait,
