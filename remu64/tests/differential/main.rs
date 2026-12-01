@@ -3828,6 +3828,9 @@ enum FixedGroup {
     StringRepne,
     FinalScalar,
     SegmentPush,
+    VexVector,
+    VexDecode,
+    VexZero,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3838,7 +3841,11 @@ fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
 /// backend. On the fallback path this is still the actual legacy data page.
 fn run_fixed_group_with(group: FixedGroup, build: impl FnOnce(&mut Harness) -> Vec<Case>) {
     #[cfg(target_env = "msvc")]
-    let worker = fixed_whp::WhpWorker::try_build();
+    let worker = fixed_whp::WhpWorker::try_build(match group {
+        FixedGroup::VexVector => fixed_whp::Profile::Avx2,
+        FixedGroup::VexDecode | FixedGroup::VexZero => fixed_whp::Profile::Avx,
+        _ => fixed_whp::Profile::Scalar,
+    });
     #[cfg(target_env = "msvc")]
     let legacy = worker.is_none();
     #[cfg(not(target_env = "msvc"))]
@@ -3897,6 +3904,9 @@ fn run_fixed_group_with(group: FixedGroup, build: impl FnOnce(&mut Harness) -> V
         FixedGroup::StringRepne => 487..493,
         FixedGroup::FinalScalar => 493..548,
         FixedGroup::SegmentPush => 548..560,
+        FixedGroup::VexVector => 560..599,
+        FixedGroup::VexDecode => 599..601,
+        FixedGroup::VexZero => 601..603,
     };
     let count = forms.len();
     let mut h = Harness::new();

@@ -1,0 +1,221 @@
+{
+  "parent": "2467c991",
+  "historical": {
+    "FINAL62": {
+      "passed": 55,
+      "failures": {
+        "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 push 38D7h; popfd; pushfd\") draw=Some(149) code=0xc0000005 address=0x20290431 rip=0x20290431 stub_offset=0x431 guest=[0x2029044f,0x20290456)",
+        "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 pcmpeqb xmm1,xmm1; a16 maskmovdqu xmm0,xmm1\") draw=Some(100) code=0xc0000005 address=0x20320431 rip=0x20320431 stub_offset=0x431 guest=[0x2032044f,0x20320458)",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 a16 rep movsb, cx=1\") draw=Some(156) code=0xc0000005 address=0x20380431 rip=0x20380431 stub_offset=0x431 guest=[0x2038044f,0x20380452)",
+        "mode32_forms::the_near_transfers": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 call rel32 then jmp eax\") draw=Some(93) code=0xc0000005 address=0x204a0431 rip=0x204a0431 stub_offset=0x431 guest=[0x204a044f,0x204a0466)",
+        "mode32_residue::the_extended_save_area_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 xsavec; xrstor; xsavec, rfbm=7\") draw=Some(279) code=0xc0000005 address=0x205f0431 rip=0x205f0431 stub_offset=0x431 guest=[0x205f044f,0x205f075e)",
+        "mode32_residue::the_faulting_rows_fault_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 iret (16-bit, null CS in the frame)\") draw=Some(293) code=0xc0000005 address=0x20650431 rip=0x20650431 stub_offset=0x431 guest=[0x2065044f,0x20650451)",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 jno rel8_16 taken\") draw=Some(196) code=0xc0000005 address=0x207d0431 rip=0x207d0431 stub_offset=0x431 guest=[0x207d044f,0x207d0452)"
+      },
+      "whp_forms": 581,
+      "whp_comparisons": 200264
+    },
+    "FINAL62B": {
+      "passed": 58,
+      "failures": {
+        "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 a16 xlatb\") draw=Some(271) code=0xc0000005 address=0x20320431 rip=0x20320431 stub_offset=0x431 guest=[0x2032044f,0x20320451)",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 a16 stosd\") draw=Some(77) code=0xc0000005 address=0x20380431 rip=0x20380431 stub_offset=0x431 guest=[0x2038044f,0x20380451)",
+        "mode32_residue::the_faulting_rows_fault_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 ud2\") draw=Some(179) code=0xc0000005 address=0x20650431 rip=0x20650431 stub_offset=0x431 guest=[0x2065044f,0x20650451)",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 jo rel8_16 taken\") draw=Some(254) code=0xc0000005 address=0x207d0431 rip=0x207d0431 stub_offset=0x431 guest=[0x207d044f,0x207d0452)"
+      },
+      "whp_forms": 581,
+      "whp_comparisons": 200264
+    }
+  },
+  "whp_groups": 49,
+  "separate_pe32_groups": 2,
+  "vector_cases": [
+    {
+      "group": "vex_vector_forms::the_vector_vex_forms_at_bitness_32",
+      "forms": 39,
+      "per_seed": 12480
+    },
+    {
+      "group": "mode32_blind::the_high_register_bits_are_masked_at_bitness_32",
+      "forms": 2,
+      "per_seed": 640
+    },
+    {
+      "group": "mode32_blind::vzeroupper_and_vzeroall_in_the_mode",
+      "forms": 2,
+      "per_seed": 640
+    }
+  ],
+  "vector_shapes": [
+    {
+      "assembly": "vmovaps xmm0,xmmword ptr [esp-0x6f0]",
+      "bytes": "c5f828842410f9ffff"
+    },
+    {
+      "assembly": "vmovaps xmmword ptr [esp-0x6b0],xmm0",
+      "bytes": "c5f829842450f9ffff"
+    },
+    {
+      "assembly": "vmovapd xmmword ptr [esp-0x6b0],xmm0",
+      "bytes": "c5f929842450f9ffff"
+    },
+    {
+      "assembly": "vmovups xmm0,xmmword ptr [esp-0x6f9]",
+      "bytes": "c5f810842407f9ffff"
+    },
+    {
+      "assembly": "vmovups xmmword ptr [esp-0x6b9],xmm0",
+      "bytes": "c5f811842447f9ffff"
+    },
+    {
+      "assembly": "vmovupd xmmword ptr [esp-0x6b9],xmm0",
+      "bytes": "c5f911842447f9ffff"
+    },
+    {
+      "assembly": "vmovdqa xmm0,xmmword ptr [esp-0x6f0]",
+      "bytes": "c5f96f842410f9ffff"
+    },
+    {
+      "assembly": "vmovdqa xmmword ptr [esp-0x6b0],xmm0",
+      "bytes": "c5f97f842450f9ffff"
+    },
+    {
+      "assembly": "vmovdqu xmm0,xmmword ptr [esp-0x6f9]",
+      "bytes": "c5fa6f842407f9ffff"
+    },
+    {
+      "assembly": "vmovdqu xmmword ptr [esp-0x6b9],xmm0",
+      "bytes": "c5fa7f842447f9ffff"
+    },
+    {
+      "assembly": ".byte 0xc5,0xea,0x11,0xc8 # VMOVSS merge, alternate 0F11 encoding",
+      "bytes": "c5ea11c8"
+    },
+    {
+      "assembly": ".byte 0xc5,0xeb,0x11,0xc8 # VMOVSD merge, alternate 0F11 encoding",
+      "bytes": "c5eb11c8"
+    },
+    {
+      "assembly": "vpxor xmm0,xmm1,xmm2",
+      "bytes": "c5f1efc2"
+    },
+    {
+      "assembly": "vbroadcastss xmm0,dword ptr [esp-0x700]",
+      "bytes": "c4e27918842400f9ffff"
+    },
+    {
+      "assembly": "vdppd xmm0,xmm1,xmm2,0x31",
+      "bytes": "c4e37141c231"
+    },
+    {
+      "assembly": "vdpps xmm0,xmm1,xmm2,0x5d",
+      "bytes": "c4e37140c25d"
+    },
+    {
+      "assembly": "vstmxcsr dword ptr [esp-0x6c0]",
+      "bytes": "c5f8ae9c2440f9ffff"
+    },
+    {
+      "assembly": "mov dword ptr [esp-0x700],0x1fb5;vldmxcsr dword ptr [esp-0x700];vstmxcsr dword ptr [esp-0x6c0]",
+      "bytes": "c7842400f9ffffb51f0000c5f8ae942400f9ffffc5f8ae9c2440f9ffff"
+    },
+    {
+      "assembly": "vmovmskps eax,xmm1",
+      "bytes": "c5f850c1"
+    },
+    {
+      "assembly": "vmovmskpd eax,xmm1",
+      "bytes": "c5f950c1"
+    },
+    {
+      "assembly": "vpmovmskb eax,xmm1",
+      "bytes": "c5f9d7c1"
+    },
+    {
+      "assembly": "vextractps eax,xmm1,1",
+      "bytes": "c4e37917c801"
+    },
+    {
+      "assembly": "vpextrw word ptr [esp-0x6c0],xmm1,3",
+      "bytes": "c4e379158c2440f9ffff03"
+    },
+    {
+      "assembly": "vmaskmovps xmm0,xmm2,xmmword ptr [esp-0x700]",
+      "bytes": "c4e2692c842400f9ffff"
+    },
+    {
+      "assembly": "vmaskmovps xmmword ptr [esp-0x6c0],xmm2,xmm0",
+      "bytes": "c4e2692e842440f9ffff"
+    },
+    {
+      "assembly": "vmaskmovpd xmm0,xmm2,xmmword ptr [esp-0x700]",
+      "bytes": "c4e2692d842400f9ffff"
+    },
+    {
+      "assembly": "vmaskmovpd xmmword ptr [esp-0x6c0],xmm2,xmm0",
+      "bytes": "c4e2692f842440f9ffff"
+    },
+    {
+      "assembly": "vpmaskmovd xmm0,xmm2,xmmword ptr [esp-0x700]",
+      "bytes": "c4e2698c842400f9ffff"
+    },
+    {
+      "assembly": "vpmaskmovd xmmword ptr [esp-0x6c0],xmm2,xmm0",
+      "bytes": "c4e2698e842440f9ffff"
+    },
+    {
+      "assembly": "vpmaskmovq xmm0,xmm2,xmmword ptr [esp-0x700]",
+      "bytes": "c4e2e98c842400f9ffff"
+    },
+    {
+      "assembly": "vpmaskmovq xmmword ptr [esp-0x6c0],xmm2,xmm0",
+      "bytes": "c4e2e98e842440f9ffff"
+    },
+    {
+      "assembly": "vpgatherdd xmm0,[ebx+xmm1*4+0x40],xmm2",
+      "bytes": "c4e26990448b40"
+    },
+    {
+      "assembly": "vpgatherdq xmm0,[ebx+xmm1*8+0x40],xmm2",
+      "bytes": "c4e2e99044cb40"
+    },
+    {
+      "assembly": "vpgatherqd xmm0,[ebx+xmm1*2+0x40],xmm2",
+      "bytes": "c4e26991444b40"
+    },
+    {
+      "assembly": "vpgatherqq xmm0,[ebx+xmm1*8+0x40],xmm2",
+      "bytes": "c4e2e99144cb40"
+    },
+    {
+      "assembly": "vgatherdps xmm0,[ebx+xmm1*4+0x40],xmm2",
+      "bytes": "c4e26992448b40"
+    },
+    {
+      "assembly": "vgatherdpd xmm0,[ebx+xmm1*8+0x40],xmm2",
+      "bytes": "c4e2e99244cb40"
+    },
+    {
+      "assembly": "vgatherqps xmm0,[ebx+xmm1*4+0x40],xmm2",
+      "bytes": "c4e26993448b40"
+    },
+    {
+      "assembly": "vgatherqpd xmm0,[ebx+xmm1*2+0x40],xmm2",
+      "bytes": "c4e2e993444b40"
+    }
+  ],
+  "upper_capture": {
+    "rows": 48,
+    "hardware_sequences": 6,
+    "sha256": "ad50c478f41294553c67ca59541dbf641e077a5f98415a0f717868dd2b286b91"
+  },
+  "guard_cases": [
+    "ACTIVE255",
+    "ACTIVE256",
+    "GUARD",
+    "UNSHAPED-MASK",
+    "MOVED-BASE",
+    "WRONG-PROFILE"
+  ],
+  "release_accepted": false
+}

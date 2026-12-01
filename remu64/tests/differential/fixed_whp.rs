@@ -25,7 +25,12 @@ pub(super) const DATA_BASE: u64 = 0x2000_0000;
 /// CS, SS, DS, ES, FS, GS of the closed worker. Deliberately different so
 /// using the wrong register cannot pass either PUSH width by coincidence.
 pub(super) const SELECTORS: [u16; 6] = [0x11b, 0x223, 0x32b, 0x433, 0x53b, 0x643];
-const FORM_COUNT: u32 = 560;
+const FORM_COUNT: u32 = 606;
+pub(super) enum Profile {
+    Scalar,
+    Avx,
+    Avx2,
+}
 
 struct Directory(PathBuf);
 impl Directory {
@@ -104,7 +109,7 @@ impl WhpWorker {
     /// None means the helper's explicit "hypervisor unavailable" result:
     /// clean EOF *before* any hello bytes, followed by its designated status.
     /// A compiler, launch, setup or protocol failure is never a skipped test.
-    pub(super) fn try_build() -> Option<Self> {
+    pub(super) fn try_build(profile: Profile) -> Option<Self> {
         let directory = Directory::new();
         fs::write(
             directory.0.join("worker.c"),
@@ -135,7 +140,17 @@ impl WhpWorker {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let mut child = Command::new(directory.0.join("worker.exe"))
+        let mut command = Command::new(directory.0.join("worker.exe"));
+        match profile {
+            Profile::Scalar => {}
+            Profile::Avx => {
+                command.arg("--avx");
+            }
+            Profile::Avx2 => {
+                command.arg("--avx2");
+            }
+        }
+        let mut child = command
             .current_dir(&directory.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -171,7 +186,7 @@ impl WhpWorker {
         let mut h = hello.as_slice();
         assert_eq!(
             [word(&mut h), word(&mut h), word(&mut h)],
-            [MAGIC, 10, FORM_COUNT],
+            [MAGIC, 12, FORM_COUNT],
             "WHP protocol/version/catalogue length"
         );
         Some(worker)

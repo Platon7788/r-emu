@@ -4204,3 +4204,13 @@ before PUSH, selector actually pushed, stack delta, and changed flags. Rebuild
 (`cl /nologo /O2 /W4 /WX segment32.c`); selector values may vary with the host.
 The separate fixed hardware differential uses distinct selectors so a mistaken
 register cannot hide behind equal Windows segment values. The strict differential starts the upper half of the dword slot at zero so both permitted results agree. The cross-page client also starts it at a nonzero pattern and accepts only full preservation or full zero extension.
+
+### Mode32 AVX register file
+
+Run `cargo +stable test --offline --locked --test vex_upper` in the unpacked
+kit's host directory. The client sets and reads both halves of all eight
+architectural YMM registers with distinct nonzero values before NOP,
+VZEROUPPER and VZEROALL. The expected halves are a hardware capture, not
+another call to the emulator. No WHP or guest vector support is needed on
+the consuming machine. The development differential separately reproduces
+the capture against a fresh protected-mode hardware partition.

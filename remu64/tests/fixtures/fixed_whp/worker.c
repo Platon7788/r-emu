@@ -111,7 +111,10 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_STRING (MXCSR_FORM + 1)
 #define FIRST_FINAL (FIRST_STRING + 36)
 #define FIRST_SEG_PUSH (FIRST_FINAL + 55)
-#define FORM_COUNT (FIRST_SEG_PUSH + 12)
+#define FIRST_VEX (FIRST_SEG_PUSH + 12)
+#define FIRST_AVX (FIRST_VEX + 39)
+#define FIRST_UPPER_WITNESS (FIRST_AVX + 4)
+#define FORM_COUNT (FIRST_UPPER_WITNESS + 3)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -552,6 +555,54 @@ static const struct { uint8_t length, bytes[9]; } final_scalar[] = {
 };
 C_ASSERT(ARRAYSIZE(final_scalar) + FINAL_FENCES == FIRST_SEG_PUSH - FIRST_FINAL);
 
+/* Independent i686 encodings of the original 128-bit vector roster.
+   The wire contains only enum IDs and numerical state, never code. */
+static const struct { uint8_t n, bytes[31]; } vex_images[] = {
+    {9, {0xc5, 0xf8, 0x28, 0x84, 0x24, 0x10, 0xf9, 0xff, 0xff}}, /* vmovaps xmm0,xmmword ptr [esp-0x6f0] */
+    {9, {0xc5, 0xf8, 0x29, 0x84, 0x24, 0x50, 0xf9, 0xff, 0xff}}, /* vmovaps xmmword ptr [esp-0x6b0],xmm0 */
+    {9, {0xc5, 0xf9, 0x29, 0x84, 0x24, 0x50, 0xf9, 0xff, 0xff}}, /* vmovapd xmmword ptr [esp-0x6b0],xmm0 */
+    {9, {0xc5, 0xf8, 0x10, 0x84, 0x24, 0x07, 0xf9, 0xff, 0xff}}, /* vmovups xmm0,xmmword ptr [esp-0x6f9] */
+    {9, {0xc5, 0xf8, 0x11, 0x84, 0x24, 0x47, 0xf9, 0xff, 0xff}}, /* vmovups xmmword ptr [esp-0x6b9],xmm0 */
+    {9, {0xc5, 0xf9, 0x11, 0x84, 0x24, 0x47, 0xf9, 0xff, 0xff}}, /* vmovupd xmmword ptr [esp-0x6b9],xmm0 */
+    {9, {0xc5, 0xf9, 0x6f, 0x84, 0x24, 0x10, 0xf9, 0xff, 0xff}}, /* vmovdqa xmm0,xmmword ptr [esp-0x6f0] */
+    {9, {0xc5, 0xf9, 0x7f, 0x84, 0x24, 0x50, 0xf9, 0xff, 0xff}}, /* vmovdqa xmmword ptr [esp-0x6b0],xmm0 */
+    {9, {0xc5, 0xfa, 0x6f, 0x84, 0x24, 0x07, 0xf9, 0xff, 0xff}}, /* vmovdqu xmm0,xmmword ptr [esp-0x6f9] */
+    {9, {0xc5, 0xfa, 0x7f, 0x84, 0x24, 0x47, 0xf9, 0xff, 0xff}}, /* vmovdqu xmmword ptr [esp-0x6b9],xmm0 */
+    {4, {0xc5, 0xea, 0x11, 0xc8}}, /* VMOVSS merge, alternate 0F11 encoding */
+    {4, {0xc5, 0xeb, 0x11, 0xc8}}, /* VMOVSD merge, alternate 0F11 encoding */
+    {4, {0xc5, 0xf1, 0xef, 0xc2}}, /* vpxor xmm0,xmm1,xmm2 */
+    {10, {0xc4, 0xe2, 0x79, 0x18, 0x84, 0x24, 0x00, 0xf9, 0xff, 0xff}}, /* vbroadcastss xmm0,dword ptr [esp-0x700] */
+    {6, {0xc4, 0xe3, 0x71, 0x41, 0xc2, 0x31}}, /* vdppd xmm0,xmm1,xmm2,0x31 */
+    {6, {0xc4, 0xe3, 0x71, 0x40, 0xc2, 0x5d}}, /* vdpps xmm0,xmm1,xmm2,0x5d */
+    {9, {0xc5, 0xf8, 0xae, 0x9c, 0x24, 0x40, 0xf9, 0xff, 0xff}}, /* vstmxcsr dword ptr [esp-0x6c0] */
+    {29, {0xc7, 0x84, 0x24, 0x00, 0xf9, 0xff, 0xff, 0xb5, 0x1f, 0x00, 0x00, 0xc5, 0xf8, 0xae, 0x94, 0x24, 0x00, 0xf9, 0xff, 0xff, 0xc5, 0xf8, 0xae, 0x9c, 0x24, 0x40, 0xf9, 0xff, 0xff}}, /* mov dword ptr [esp-0x700],0x1fb5;vldmxcsr dword ptr [esp-0x700];vstmxcsr dword ptr [esp-0x6c0] */
+    {4, {0xc5, 0xf8, 0x50, 0xc1}}, /* vmovmskps eax,xmm1 */
+    {4, {0xc5, 0xf9, 0x50, 0xc1}}, /* vmovmskpd eax,xmm1 */
+    {4, {0xc5, 0xf9, 0xd7, 0xc1}}, /* vpmovmskb eax,xmm1 */
+    {6, {0xc4, 0xe3, 0x79, 0x17, 0xc8, 0x01}}, /* vextractps eax,xmm1,1 */
+    {11, {0xc4, 0xe3, 0x79, 0x15, 0x8c, 0x24, 0x40, 0xf9, 0xff, 0xff, 0x03}}, /* vpextrw word ptr [esp-0x6c0],xmm1,3 */
+    {10, {0xc4, 0xe2, 0x69, 0x2c, 0x84, 0x24, 0x00, 0xf9, 0xff, 0xff}}, /* vmaskmovps xmm0,xmm2,xmmword ptr [esp-0x700] */
+    {10, {0xc4, 0xe2, 0x69, 0x2e, 0x84, 0x24, 0x40, 0xf9, 0xff, 0xff}}, /* vmaskmovps xmmword ptr [esp-0x6c0],xmm2,xmm0 */
+    {10, {0xc4, 0xe2, 0x69, 0x2d, 0x84, 0x24, 0x00, 0xf9, 0xff, 0xff}}, /* vmaskmovpd xmm0,xmm2,xmmword ptr [esp-0x700] */
+    {10, {0xc4, 0xe2, 0x69, 0x2f, 0x84, 0x24, 0x40, 0xf9, 0xff, 0xff}}, /* vmaskmovpd xmmword ptr [esp-0x6c0],xmm2,xmm0 */
+    {10, {0xc4, 0xe2, 0x69, 0x8c, 0x84, 0x24, 0x00, 0xf9, 0xff, 0xff}}, /* vpmaskmovd xmm0,xmm2,xmmword ptr [esp-0x700] */
+    {10, {0xc4, 0xe2, 0x69, 0x8e, 0x84, 0x24, 0x40, 0xf9, 0xff, 0xff}}, /* vpmaskmovd xmmword ptr [esp-0x6c0],xmm2,xmm0 */
+    {10, {0xc4, 0xe2, 0xe9, 0x8c, 0x84, 0x24, 0x00, 0xf9, 0xff, 0xff}}, /* vpmaskmovq xmm0,xmm2,xmmword ptr [esp-0x700] */
+    {10, {0xc4, 0xe2, 0xe9, 0x8e, 0x84, 0x24, 0x40, 0xf9, 0xff, 0xff}}, /* vpmaskmovq xmmword ptr [esp-0x6c0],xmm2,xmm0 */
+    {7, {0xc4, 0xe2, 0x69, 0x90, 0x44, 0x8b, 0x40}}, /* vpgatherdd xmm0,[ebx+xmm1*4+0x40],xmm2 */
+    {7, {0xc4, 0xe2, 0xe9, 0x90, 0x44, 0xcb, 0x40}}, /* vpgatherdq xmm0,[ebx+xmm1*8+0x40],xmm2 */
+    {7, {0xc4, 0xe2, 0x69, 0x91, 0x44, 0x4b, 0x40}}, /* vpgatherqd xmm0,[ebx+xmm1*2+0x40],xmm2 */
+    {7, {0xc4, 0xe2, 0xe9, 0x91, 0x44, 0xcb, 0x40}}, /* vpgatherqq xmm0,[ebx+xmm1*8+0x40],xmm2 */
+    {7, {0xc4, 0xe2, 0x69, 0x92, 0x44, 0x8b, 0x40}}, /* vgatherdps xmm0,[ebx+xmm1*4+0x40],xmm2 */
+    {7, {0xc4, 0xe2, 0xe9, 0x92, 0x44, 0xcb, 0x40}}, /* vgatherdpd xmm0,[ebx+xmm1*8+0x40],xmm2 */
+    {7, {0xc4, 0xe2, 0x69, 0x93, 0x44, 0x8b, 0x40}}, /* vgatherqps xmm0,[ebx+xmm1*4+0x40],xmm2 */
+    {7, {0xc4, 0xe2, 0xe9, 0x93, 0x44, 0x4b, 0x40}}, /* vgatherqpd xmm0,[ebx+xmm1*2+0x40],xmm2 */
+};
+C_ASSERT(ARRAYSIZE(vex_images) == FIRST_AVX - FIRST_VEX);
+static int vex128;
+static void *initial_xstate;
+static UINT32 xstate_bytes;
+
 // Build the complete catalogue before reading any requests.
 static void build_images(void) {
     DWORD old;
@@ -711,7 +762,7 @@ static void build_images(void) {
             n = final_scalar[k].length;
             require(n > 0 && n <= sizeof(final_scalar[k].bytes), "invalid final scalar length");
             memcpy(image, final_scalar[k].bytes, n);
-        } else {
+        } else if (i < FIRST_VEX) {
             /* CS, SS, DS, ES, FS, GS, first dword then word. */
             static const uint8_t opcode[] = {0x0e, 0x16, 0x1e, 0x06, 0xa0, 0xa8};
             unsigned k = i - FIRST_SEG_PUSH;
@@ -720,6 +771,37 @@ static void build_images(void) {
             if (k >= ARRAYSIZE(opcode)) image[n++] = 0x66;
             if (segment >= 4) image[n++] = 0x0f;
             image[n++] = opcode[segment];
+        } else if (i < FIRST_AVX) {
+            unsigned k = i - FIRST_VEX;
+            n = vex_images[k].n;
+            require(n > 0 && n <= sizeof(vex_images[k].bytes), "invalid VEX fixture");
+            memcpy(image, vex_images[k].bytes, n);
+        } else if (i < FIRST_UPPER_WITNESS) {
+            static const uint8_t bytes[][6] = {
+                {0xc4,0xe1,0x31,0xef,0xc2}, {0xc4,0xe3,0x71,0x4c,0xc2,0x90},
+                {0xc5,0xf8,0x77}, {0xc5,0xfc,0x77}
+            };
+            static const uint8_t lens[] = {5,6,3,3};
+            n = lens[i - FIRST_AVX]; memcpy(image, bytes[i - FIRST_AVX], n);
+        } else {
+            /* Seed each upper half from the next register's low half. After NOP,
+               VZEROUPPER or VZEROALL, store all eight upper halves into the
+               private window. The protocol also observes all eight low halves. */
+            n = 0;
+            for (unsigned j = 0; j < 8; j++) {
+                image[n++] = 0xc4; image[n++] = 0xe3;
+                image[n++] = (uint8_t)(0x7d - 8*j); image[n++] = 0x18;
+                image[n++] = (uint8_t)(0xc0 + j*8 + (j+1)%8); image[n++] = 1;
+            }
+            if (i == FIRST_UPPER_WITNESS) image[n++] = 0x90;
+            else { image[n++] = 0xc5; image[n++] = i == FIRST_UPPER_WITNESS+1 ? 0xf8 : 0xfc; image[n++] = 0x77; }
+            for (unsigned j = 0; j < 8; j++) {
+                /* vextractf128 [esp-0x600 + j*16], ymmJ, 1 */
+                int32_t disp = -0x600 + (int32_t)j*16;
+                image[n++] = 0xc4; image[n++] = 0xe3; image[n++] = 0x7d; image[n++] = 0x19;
+                image[n++] = (uint8_t)(0x84 + 8*j); image[n++] = 0x24;
+                memcpy(image+n,&disp,sizeof(disp)); n+=sizeof(disp); image[n++] = 1;
+            }
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -734,7 +816,7 @@ static void setup_vp(void) {
                                  WHvX64RegisterEs,  WHvX64RegisterFs,  WHvX64RegisterGs};
     WHV_REGISTER_VALUE values[ARRAYSIZE(names)] = {0};
     values[0].Reg64 = 0x31;  // PE, ET, NE; no paging, task switch or FPU emulation.
-    values[1].Reg64 = 0x600; // OSFXSR and OSXMMEXCPT, no long mode.
+    values[1].Reg64 = vex128 ? 0x40600 : 0x600; // OSFXSR and OSXMMEXCPT, no long mode.
     for (unsigned i = 3; i < ARRAYSIZE(names); i++) {
         WHV_X64_SEGMENT_REGISTER *s = &values[i].Segment;
         s->Selector = (uint16_t)(0x11b + (i - 3) * 0x108); /* six distinct ring-three selectors */
@@ -742,6 +824,22 @@ static void setup_vp(void) {
         s->Limit = UINT32_MAX;
     }
     CHECK(WHvSetVirtualProcessorRegisters(part, 0, names, ARRAYSIZE(names), values));
+    if (vex128) {
+        WHV_REGISTER_NAME name = WHvX64RegisterXCr0;
+        WHV_REGISTER_VALUE x = {0}, seen = {0};
+        x.Reg64 = 7; /* x87, SSE, YMM */
+        CHECK(WHvSetVirtualProcessorRegisters(part, 0, &name, 1, &x));
+        CHECK(WHvGetVirtualProcessorRegisters(part, 0, &name, 1, &seen));
+        require(seen.Reg64 == 7, "VEX XCR0 mismatch");
+        /* Opaque reset image of this new VP. Never transfer XSAVE bytes
+           supplied by a caller or assume vendor-specific component offsets. */
+        const UINT32 cap = 65536;
+        initial_xstate = VirtualAlloc(NULL, cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        require(initial_xstate != NULL, "VEX XSAVE reset buffer");
+        CHECK(WHvGetVirtualProcessorState(part, 0, WHvVirtualProcessorStateTypeXsaveState,
+                                          initial_xstate, cap, &xstate_bytes));
+        require(xstate_bytes > 0 && xstate_bytes <= cap, "VEX XSAVE reset length");
+    }
 }
 
 enum { GPRS = 0, IP = 8, FL, XMMS, XSTATUS = XMMS + 8, FSTATUS, FPS, REG_COUNT = FPS + 8 };
@@ -774,11 +872,36 @@ static const WHV_REGISTER_NAME rn[REG_COUNT] = {WHvX64RegisterRax,
                                                 WHvX64RegisterFpMmx6,
                                                 WHvX64RegisterFpMmx7};
 
+/* Only the eight fixed VSIB cases have data-dependent addresses. The
+   original generator puts every enabled index in [0,255]; a disabled lane
+   adds exactly one unmapped guest page divided by the fixed scale. */
+static void check_vsib(const Request *q, unsigned k) {
+    static const struct { uint8_t elem, index, lanes, scale; } spec[] = {
+        {4,4,4,4}, {8,4,2,8}, {4,8,2,2}, {8,8,2,8},
+        {4,4,4,4}, {8,4,2,8}, {4,8,2,4}, {8,8,2,2}
+    };
+    require(k < ARRAYSIZE(spec) && q->gpr[3] == DATA + PAGE - WINDOW, "invalid gather base");
+    for (unsigned i = 0; i < spec[k].lanes; i++) {
+        unsigned w = spec[k].elem, v = spec[k].index;
+        unsigned active = q->xmm[2][(i+1)*w-1] >> 7;
+        uint64_t index = 0;
+        memcpy(&index, &q->xmm[1][i*v], v);
+        require((index & ~UINT64_C(255)) == (active ? 0 : PAGE / spec[k].scale),
+                "invalid gather lane");
+    }
+}
+
 static void observe(const Request *q, Reply *o) {
     uint32_t f = q->form;
     require(f < FORM_COUNT && q->gpr[4] == DATA + 0xc00 && (q->flags & ~0xcd5u) == 0x202u &&
                 (q->mxcsr & ~0x603fu) == 0x1f80u,
             "invalid form or state");
+    require(vex128 == (f < FIRST_VEX ? 0 : f < FIRST_AVX ? 2 : 1), "invalid VEX profile");
+    if (f >= FIRST_VEX + 31 && f < FIRST_AVX) check_vsib(q, f - (FIRST_VEX + 31));
+    if (vex128) {
+        CHECK(WHvSetVirtualProcessorState(part, 0, WHvVirtualProcessorStateTypeXsaveState,
+                                          initial_xstate, xstate_bytes));
+    }
     if (f == FINAL_XLAT)
         require(q->gpr[3] == DATA + 0x500, "invalid XLAT base");
     if (f >= FIRST_STRING && f < FIRST_FINAL) {
@@ -870,7 +993,9 @@ static HMODULE load_system_whp(void) {
     return module;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    vex128 = argc != 2 ? 0 : !strcmp(argv[1], "--avx2") ? 2 : !strcmp(argv[1], "--avx");
+    require(argc == 1 || vex128, "unknown worker profile");
     HMODULE module = load_system_whp();
     if (!module)
         return 77;
@@ -883,6 +1008,13 @@ int main(void) {
         return 77;
     require(_setmode(_fileno(stdin), _O_BINARY) >= 0 && _setmode(_fileno(stdout), _O_BINARY) >= 0,
             "binary streams");
+    if (vex128) {
+        WHV_PROCESSOR_XSAVE_FEATURES features = {0};
+        CHECK(WHvGetCapability(WHvCapabilityCodeProcessorXsaveFeatures, &features,
+                               sizeof(features), &written));
+        require(written == sizeof(features) && features.XsaveSupport &&
+                features.AvxSupport && (vex128 == 1 || features.Avx2Support), "WHP vector profile unavailable");
+    }
     CHECK(WHvCreatePartition(&part));
     UINT32 one = 1;
     WHV_EXTENDED_VM_EXITS exits = {0};
@@ -895,7 +1027,7 @@ int main(void) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 10, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 12, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;
@@ -916,6 +1048,7 @@ int main(void) {
     CHECK(WHvDeletePartition(part));
     require(VirtualFree(code, 0, MEM_RELEASE) && VirtualFree(data, 0, MEM_RELEASE),
             "release pages");
+    if (initial_xstate) require(VirtualFree(initial_xstate, 0, MEM_RELEASE), "release XSAVE reset buffer");
     require(FreeLibrary(module), "release WHP library");
     const uint32_t footer[] = {MAGIC, rows};
     emit(footer, sizeof(footer));

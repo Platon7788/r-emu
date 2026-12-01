@@ -563,7 +563,7 @@ fn lea_under_67_computes_a_sixteen_bit_address() {
 /// census sees those without help.
 #[test]
 fn the_high_register_bits_are_masked_at_bitness_32() {
-    if !host_supports_mode32() || !crate::avx::host_has_avx() {
+    if !crate::avx::host_has_avx() {
         return;
     }
     let mut cases = Vec::new();
@@ -599,9 +599,7 @@ fn the_high_register_bits_are_masked_at_bitness_32() {
         );
         cases.push(Case::mode32(name, bytes));
     }
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::VexDecode, cases);
 }
 
 // ---------------------------------------------------------------------------
@@ -614,19 +612,20 @@ fn the_high_register_bits_are_masked_at_bitness_32() {
 /// that is pinned instead.
 #[test]
 fn vzeroupper_and_vzeroall_in_the_mode() {
-    if !host_supports_mode32() || !crate::avx::host_has_avx() {
+    if !crate::avx::host_has_avx() {
         return;
     }
     let upper = vec![0xC5, 0xF8, 0x77];
     subject32(&upper, "mode32 vzeroupper", &[Code::VEX_Vzeroupper]);
     let all = vec![0xC5, 0xFC, 0x77];
     subject32(&all, "mode32 vzeroall", &[Code::VEX_Vzeroall]);
-    let mut h = Harness::new();
-    h.run_all(vec![
-        Case::mode32("mode32 vzeroupper", upper),
-        Case::mode32("mode32 vzeroall", all),
-    ]);
-    h.finish();
+    crate::run_fixed_group(
+        crate::FixedGroup::VexZero,
+        vec![
+            Case::mode32("mode32 vzeroupper", upper),
+            Case::mode32("mode32 vzeroall", all),
+        ],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -718,4 +717,97 @@ fn cli_and_sti_fault_at_cpl3_in_the_mode() {
         Case::mode32("mode32 sti at CPL 3", sti).faulting(),
     ]);
     h.finish();
+}
+
+/// Independently assemble and reobserve the fixed programs behind the public
+/// 256-bit register capture. Neither a low-only comparison nor a zero input
+/// can distinguish all three results.
+#[cfg(target_env = "msvc")]
+#[test]
+fn fixed_upper_capture_matches_live_registers_and_private_stack() {
+    use crate::{
+        X86State,
+        fixed_whp::{Profile, WhpWorker},
+    };
+    if !crate::avx::host_has_avx() {
+        return;
+    }
+    let Some(mut worker) = WhpWorker::try_build(Profile::Avx) else {
+        return;
+    };
+    let mut receipt = String::new();
+    let hex = |x: u128| {
+        x.to_le_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    for seed in 0..2 {
+        let mut input = X86State::zeroed();
+        input.gpr[..8].copy_from_slice(&[4, 5, 6, 0x20000400, 0x20000c00, 8, 7, 9]);
+        input.rflags = 0xad7;
+        input.mxcsr = 0x1f80;
+        for (i, dst) in input.xmm[..8].iter_mut().enumerate() {
+            *dst = u128::from_le_bytes(std::array::from_fn(|j| {
+                (17 + (16 * i + j) * 29 + seed * 71) as u8
+            }));
+        }
+        for op in 0..3 {
+            let code = asm32(|a| {
+                let lo = [xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7];
+                let wide = [ymm0, ymm1, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7];
+                for i in 0..8 {
+                    a.vinsertf128(wide[i], wide[i], lo[(i + 1) % 8], 1u32)?;
+                }
+                match op {
+                    0 => a.nop()?,
+                    1 => a.vzeroupper()?,
+                    _ => a.vzeroall()?,
+                }
+                for (i, y) in wide.into_iter().enumerate() {
+                    a.vextractf128(xmmword_ptr(esp - 0x600 + (i as i32) * 16), y, 1u32)?;
+                }
+                Ok(())
+            });
+            let window = vec![0xa5; 3072];
+            let (observed, bytes) = worker.observe(603 + op, &code, &input, &window);
+            let mut expected = window;
+            for i in 0..8 {
+                let lo = input.xmm[i];
+                let hi = input.xmm[(i + 1) % 8];
+                let pos = 0x200 + i * 16;
+                let top = u128::from_le_bytes(bytes[pos..pos + 16].try_into().unwrap());
+                assert_eq!(
+                    [observed.xmm[i], top],
+                    [if op < 2 { lo } else { 0 }, if op == 0 { hi } else { 0 }]
+                );
+                expected[pos..pos + 16].copy_from_slice(&top.to_le_bytes());
+                use std::fmt::Write as _;
+                writeln!(
+                    receipt,
+                    "{seed} {op} {i} {} {} {} {}",
+                    hex(lo),
+                    hex(hi),
+                    hex(observed.xmm[i]),
+                    hex(top)
+                )
+                .unwrap();
+            }
+            assert_eq!(bytes, expected);
+            assert_eq!(&observed.gpr[..8], &input.gpr[..8]);
+            assert_eq!(
+                (observed.rflags, observed.mxcsr),
+                (input.rflags, input.mxcsr)
+            );
+        }
+    }
+    worker.finish(6);
+    assert_eq!(
+        receipt,
+        include_str!("../fixtures/vex_upper32/witness.txt")
+            .lines()
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    );
 }

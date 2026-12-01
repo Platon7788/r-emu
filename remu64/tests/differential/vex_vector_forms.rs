@@ -167,7 +167,6 @@ use iced_x86::code_asm::*;
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, MemoryOperand, Register};
 
 use crate::avx::host_has_avx;
-use crate::mode32::host_supports_mode32;
 use crate::oracle::{DATA_SIZE, STACK_HI, STACK_LO, STACK_OFF};
 use crate::stack32::verify_codes32;
 use crate::{Case, Harness, LaneShape, MaskPlan, Vsib, X87_DST, X87_SRC_A, asm, asm32};
@@ -1700,13 +1699,10 @@ impl Roster32 {
 ///   to the eight XMMs and eight GPRs the mode does not have.
 #[test]
 fn the_vector_vex_forms_at_bitness_32() {
-    if !host_supports_mode32() || !host_has_avx() || !host_has_avx2() {
+    if !host_has_avx() || !host_has_avx2() {
         return;
     }
-    let r = mode32_roster();
-    let mut h = Harness::new();
-    h.run_all(r.cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::VexVector, mode32_roster().cases);
 }
 
 /// The roster [`the_vector_vex_forms_at_bitness_32`] runs. Split out so the

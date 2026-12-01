@@ -122,3 +122,7 @@ path = "../../remu64/tests/arpl_store_test.rs"
 [[test]]
 name = "segment_push"
 path = "../../remu64/tests/segment_push_test.rs"
+
+[[test]]
+name = "vex_upper"
+path = "../../remu64/tests/vex_upper_test.rs"
