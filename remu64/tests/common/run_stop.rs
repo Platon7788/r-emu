@@ -138,3 +138,112 @@ fn work_done_by_a_hook_exhausts_the_last_slot() {
         assert_eq!(e.reg_read(Register::RIP), IP + width);
     }
 }
+
+struct PlainControl;
+impl HookManager<OwnedMemory> for PlainControl {}
+const END_IP: u64 = 0x1ffe;
+const DATA: u64 = 0x5ffe;
+fn edge_engine(mode: EngineMode, code: &[u8]) -> Engine<OwnedMemory> {
+    let mut e = Engine::new(mode);
+    e.memory
+        .map(0x1000, 4096, Permission::READ | Permission::EXEC)
+        .unwrap();
+    e.memory
+        .map(0x5000, 4096, Permission::READ | Permission::WRITE)
+        .unwrap();
+    e.memory.write_code(END_IP, code).unwrap();
+    e
+}
+fn rep_at_end_of_mapping<H: HookManager<OwnedMemory>>(mode: EngineMode, h: &mut H) {
+    for n in [0u64, 1, 2, 3, 7] {
+        let mut e = edge_engine(mode, &[0xf3, 0xaa]); // REP STOSB at end of executable mapping
+        e.reg_write(Register::RAX, 0x5a);
+        e.reg_write(Register::RDI, DATA);
+        e.reg_write(Register::RCX, n);
+        let got = e.emu_start_with_reason(END_IP, 0, 0, 1, h);
+        let prefix = n.min(2);
+        assert_eq!(e.budget_spent().unwrap().instructions, prefix);
+        assert_eq!(e.reg_read(Register::RDI), DATA + prefix);
+        assert_eq!(e.reg_read(Register::RCX), n - prefix);
+        let mut early = [0; 2];
+        e.memory.read(DATA, &mut early).unwrap();
+        assert_eq!(
+            early,
+            [if n > 0 { 0x5a } else { 0 }, if n > 1 { 0x5a } else { 0 }]
+        );
+        if n > 2 {
+            assert!(
+                matches!(
+                    got,
+                    Err(remu64::EmulatorError::UnmappedMemory {
+                        address: 0x6000,
+                        size: 1,
+                        kind: remu64::AccessKind::Write
+                    })
+                ),
+                "{got:?}"
+            );
+            assert_eq!(e.reg_read(Register::RIP), END_IP);
+            e.memory
+                .map(0x6000, 4096, Permission::READ | Permission::WRITE)
+                .unwrap();
+            e.memory.write(DATA, &[0x11, 0x22]).unwrap(); // detects erroneous replay of committed stores
+            assert_eq!(
+                e.emu_start_with_reason(END_IP, 0, 0, 1, h).unwrap(),
+                RunStop::InstructionLimit
+            );
+            e.memory.read(DATA, &mut early).unwrap();
+            assert_eq!(early, [0x11, 0x22]);
+            let mut tail = [0; 6];
+            e.memory.read(0x6000, &mut tail).unwrap();
+            for (i, &v) in tail.iter().enumerate() {
+                assert_eq!(v, if (i as u64) < n - 2 { 0x5a } else { 0 });
+            }
+        } else {
+            assert_eq!(got.unwrap(), RunStop::InstructionLimit);
+        }
+        assert_eq!(e.reg_read(Register::RIP), 0x2000);
+        assert_eq!(e.reg_read(Register::RCX), 0);
+        assert_eq!(e.reg_read(Register::RDI), DATA + n);
+        assert_eq!(e.budget_spent().unwrap().instructions, n);
+        let next = e.emu_start_with_reason(0x2000, 0, 0, 1, h);
+        assert!(
+            matches!(
+                next,
+                Err(remu64::EmulatorError::UnmappedMemory {
+                    address: 0x2000,
+                    kind: remu64::AccessKind::Fetch,
+                    ..
+                })
+            ),
+            "{next:?}"
+        );
+        assert_eq!(e.budget_spent().unwrap().instructions, n);
+        assert!(!e.stop_requested());
+    }
+}
+fn invalid_at_end_of_mapping<H: HookManager<OwnedMemory>>(mode: EngineMode, h: &mut H) {
+    let mut e = edge_engine(mode, &[0x0f, 0x0b]); // UD2 in the final, permitted slot
+    assert!(matches!(
+        e.emu_start_with_reason(END_IP, 0, 0, 1, h),
+        Err(remu64::EmulatorError::InvalidOpcode)
+    ));
+    assert_eq!(e.reg_read(Register::RIP), END_IP);
+    assert_eq!(e.budget_spent().unwrap().instructions, 0);
+}
+
+#[test]
+fn counted_rep_finishes_one_slot_or_resumes_only_the_unwritten_suffix() {
+    for mode in [EngineMode::Mode16, EngineMode::Mode32, EngineMode::Mode64] {
+        rep_at_end_of_mapping(mode, &mut NoHooks);
+        rep_at_end_of_mapping(mode, &mut PlainControl);
+    }
+}
+
+#[test]
+fn a_last_slot_ud2_faults_without_retiring_or_fetching_the_next_page() {
+    for mode in [EngineMode::Mode16, EngineMode::Mode32, EngineMode::Mode64] {
+        invalid_at_end_of_mapping(mode, &mut NoHooks);
+        invalid_at_end_of_mapping(mode, &mut PlainControl);
+    }
+}
