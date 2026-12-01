@@ -192,9 +192,8 @@ enum BenchRun {
     /// A believed measurement: it parsed, and every workload reproduced its own
     /// fastest pass often enough.
     Measured(Vec<Measured>),
-    /// The numbers exist and are about some other program. The payload is
-    /// `(workload, reproductions seen, reproductions needed)`.
-    Refused(Vec<(String, usize, usize)>),
+    /// The samples exist, but at least one workload failed the density check.
+    Refused(String),
     /// There is no measurement at all: cargo failed, or the stream did not
     /// parse. `(headline, detail)`.
     Broken(String, String),
@@ -575,13 +574,13 @@ fn reproductions_required(passes: usize) -> usize {
 }
 
 /// Workloads whose fastest pass was not reproduced often enough to believe.
-fn runs_taken_on_a_busy_machine(measured: &[Measured]) -> Vec<(String, usize, usize)> {
+fn runs_taken_on_a_busy_machine(measured: &[Measured]) -> Vec<(&Measured, usize, usize)> {
     measured
         .iter()
         .filter_map(|m| {
             let need = reproductions_required(m.samples.len());
             let got = m.reproductions();
-            (got < need).then(|| (m.name.clone(), got, need))
+            (got < need).then_some((m, got, need))
         })
         .collect()
 }
@@ -749,22 +748,27 @@ fn take_one_measurement(
     if busy.is_empty() {
         BenchRun::Measured(measured)
     } else {
-        BenchRun::Refused(busy)
+        BenchRun::Refused(refusal_detail(&busy))
     }
 }
 
 /// The message a refused run prints, shared by the first measurement and the
 /// confirmation.
-fn refusal_detail(busy: &[(String, usize, usize)]) -> String {
+fn refusal_detail(busy: &[(&Measured, usize, usize)]) -> String {
     let mut detail = String::from(
-        "This run is REFUSED rather than compared. For each workload below, the \
-         fastest pass was not reproduced by enough of the others, which is what a \
-         machine that was doing something else looks like from in here — the \
-         numbers parse, they add up, and they are about the other program.\n",
+        "This run is REFUSED rather than compared. The fastest pass of each workload \
+         below did not repeat often enough. These samples do not establish the cause.\n",
     );
-    for (name, got, need) in busy {
+    for (workload, got, need) in busy {
+        let name = &workload.name;
+        let ordered = workload
+            .samples
+            .iter()
+            .map(f64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         detail.push_str(&format!(
-            "\n  {name}: {got} of the passes landed within 5% of the fastest, {need} needed"
+            "\n  {name}: {got} of the passes landed within 5% of the fastest, {need} needed\n    ns/unit in pass order: {ordered}"
         ));
     }
     detail.push_str(
@@ -895,12 +899,8 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
     let measured = match take_one_measurement(&cargo, &cargo_args, &host) {
         BenchRun::Measured(measured) => measured,
         BenchRun::Broken(headline, detail) => return fail_with(&headline, &detail, 1),
-        BenchRun::Refused(busy) => {
-            return fail_with(
-                "BENCH REFUSED — the host was not idle",
-                &refusal_detail(&busy),
-                1,
-            );
+        BenchRun::Refused(detail) => {
+            return fail_with("BENCH REFUSED — fastest pass not reproduced", &detail, 1);
         }
     };
 
@@ -992,14 +992,14 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
                     1,
                 );
             }
-            BenchRun::Refused(busy) => {
+            BenchRun::Refused(detail) => {
                 return fail_with(
                     "BENCH INCONCLUSIVE — the confirmation run was refused",
                     &format!(
                         "{}\n\nThe first measurement put these outside their bands, and \
                          nothing here says whether that was real:\n\n{}\n\nRun it again \
                          on an idle machine.",
-                        refusal_detail(&busy),
+                        detail,
                         failures.join("\n\n")
                     ),
                     1,
@@ -1513,8 +1513,39 @@ mod tests {
         ];
         let busy = runs_taken_on_a_busy_machine(&measured);
         assert_eq!(busy.len(), 1, "{busy:?}");
-        assert_eq!(busy[0].0, "decode");
+        assert_eq!(busy[0].0.name, "decode");
         assert_eq!((busy[0].1, busy[0].2), (1, 3));
+    }
+
+    #[test]
+    fn refusal_keeps_pass_order_without_promoting_a_lone_fast_pass() {
+        let detail = |row: [f64; 9]| {
+            let measured = [
+                Measured {
+                    name: "steady".into(),
+                    samples: vec![2.0; 9],
+                },
+                Measured {
+                    name: "exec_check".into(),
+                    samples: row.to_vec(),
+                },
+            ];
+            let failed = runs_taken_on_a_busy_machine(&measured);
+            assert_eq!(failed.len(), 1);
+            refusal_detail(&failed)
+        };
+        let early = detail([1.25, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]);
+        let late = detail([2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 1.25]);
+        for report in [&early, &late] {
+            assert!(
+                report.contains(
+                    "exec_check: 1 of the passes landed within 5% of the fastest, 3 needed"
+                )
+            );
+            assert!(!report.contains("steady"));
+        }
+        assert!(early.contains("ns/unit in pass order: 1.25, 2, 2, 2, 2, 2, 2, 2, 2"));
+        assert!(late.contains("ns/unit in pass order: 2, 2, 2, 2, 2, 2, 2, 2, 1.25"));
     }
 
     #[test]
