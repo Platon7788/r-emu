@@ -1,0 +1,7 @@
+# Decode-cache skip and wrap: packaged consumer
+
+[Standalone Rust client and command receipts](b803bc83-wrap-consumer.zip), SHA-256 5c97b47163a5f679e3f60f60792135bc58794c2f8e952f6a3e97ee69d9e48154. Put consumer.rs at host/examples/wrap_consumer.rs inside the extracted core SDK; run cargo +stable run --offline --locked --example wrap_consumer from host/. Windows targets: x86_64-pc-windows-msvc and i686-pc-windows-msvc.
+
+The untouched fb070e47 offline ZIP and a separate copy with the candidate decoded-IP patch gave the same answers on both native Windows ABIs. The guest cases are 16-bit IP wrap, 32-bit EIP wrap, and a 64-bit instruction crossing a page above 4 GiB (not wrap at the 64-bit ceiling). Each covered cold and warm skips of a two-byte load, removing execute permission from its continuation page before repeating, shortening it to a one-byte NOP without restoring that permission, then restoring the original bytes and permission and running once with and once without the skip hook. The denied case had the correct fetch-fault address, zero code callbacks and unchanged IP and RAX. The skip did not run the load; the final ordinary run did.
+
+Counterexample: a disposable copy of the shipping source with only the skip-path architectural IP wrap removed was rejected by the same native client (65537, expected 1). The delivered ZIP was never modified. This closes the named client scenario, not the general memory audit, benchmark or release gate.
