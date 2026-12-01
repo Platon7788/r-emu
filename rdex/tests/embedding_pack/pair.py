@@ -58,6 +58,33 @@ def checked_cache(root, base, steps):
     require(builds > 0, "no scoped Cargo build")
 
 
+def checked_build_order(j, steps, runner_build, library, external, probe_build, core_build):
+    # A cache can contain an executable left by an earlier invocation. Correct
+    # stdout and a later successful build do not connect that build to the run.
+    # Require only the two actual prerequisites, not the collector's total order.
+    producers = {}
+    for producer, roles in (
+        (external, ("downstream", "snapshot", "win32", "capture_calls", "resource_budget",
+                    "pe_import_model", "masked_simd", "selected_snapshot_calls", "controller_causes")),
+        (probe_build, ("guest_cancel",)),
+        (core_build, ("core_rep_trace", "core_fork_reset", "core_memory_hooks")),
+    ):
+        for role in roles:
+            path = PureWindowsPath(j[role]["executable"])
+            require(path not in producers, f"same executable claimed by multiple clients: {role}")
+            producers[path] = producer
+    built = set()
+    for step in steps:
+        argv = step["command"]
+        if argv[:3] == ["cargo", "+stable", "build"]:
+            built.add(tuple(argv))
+        elif argv[1:3] == ["host-lock", "--"]:
+            # Workspace suites and the compiled example have no named client receipt.
+            producer = producers.get(PureWindowsPath(argv[3]), library)
+            require(tuple(runner_build) in built and tuple(producer) in built,
+                    f"launched before its runner or target build: {PureWindowsPath(argv[3]).name}")
+
+
 def profile(j, name, commit):
     require(j["schema"] == SCHEMA and j["accepted"] is True and j["profile"] == name,
             f"not an accepted schema-{SCHEMA} {name} receipt")
@@ -158,6 +185,9 @@ def profile(j, name, commit):
     pin(core["library"])
     build = unique((a for a in builds if "--manifest-path" in a and
                     a[a.index("--manifest-path") + 1] == core["manifest"]), "core consumer build")
+    runner_build = unique((a for a in builds if any(x == "--bin" and y == "xtask"
+                                                    for x, y in zip(a, a[1:]))), "host-lock runner build")
+    checked_build_order(j, steps, runner_build, library, external, probe_build, build)
     require([b for a, b in zip(build, build[1:]) if a == "--test"] == ["rep_restart", "forked_calls"],
             "missing or unexpected core build targets")
     for receipt, src, args, check in (

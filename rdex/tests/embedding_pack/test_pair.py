@@ -71,6 +71,43 @@ def exercise(minimal, default):
         steps[2:2] = last
     reject("checkout checks ended before execution", move_end_checks_before_build)
 
+    # Saved outputs may be valid even when they came from a previous build.
+    # Moving a run immediately before its *own* producer must invalidate it;
+    # some other build having already completed is not sufficient.
+    def before_producer(j, key, build_arg):
+        steps = j["steps"]
+        build = next(s for s in steps if s["command"][:3] == ["cargo", "+stable", "build"]
+                     and build_arg in s["command"])
+        run = next(s for s in steps if s["command"][1:3] == ["host-lock", "--"] and
+                   (j[key]["executable"] == s["command"][3] if key else
+                    "test four_returns_from_a_compiled_win64_pe ... ok" in s["stdout"]))
+        if build_arg == "xtask":
+            # The workspace build still precedes this run: only the runner is late.
+            steps.remove(build)
+            steps.insert(steps.index(run) + 1, build)
+        else:
+            steps.remove(run)
+            steps.insert(steps.index(build), run)
+
+    for profile in ("minimal", "default"):
+        for key, arg in ((None, "compiled_win64_consumer"), (None, "xtask"),
+                         ("downstream", "rdex-downstream-smoke"), ("snapshot", "rdex-downstream-smoke"),
+                         ("win32", "rdex-downstream-smoke"), ("controller_causes", "rdex-downstream-smoke"),
+                         ("resource_budget", "rdex-downstream-smoke"), ("guest_cancel", "guest_cancel"),
+                         ("core_rep_trace", "forked_calls"), ("core_fork_reset", "forked_calls"),
+                         ("core_memory_hooks", "forked_calls")):
+            reject(f"{profile}: {key or 'workspace suite'} ran before {arg} build",
+                   lambda j: before_producer(j, key, arg), profile=profile)
+
+    # Relative ordering of independent consumers is not an acceptance criterion.
+    permuted = copy.deepcopy(default)
+    steps = permuted["steps"]
+    first, last = (next(i for i, s in enumerate(steps) if s["command"][1:4] ==
+                        ["host-lock", "--", permuted[key]["executable"]])
+                   for key in ("core_rep_trace", "core_memory_hooks"))
+    steps[first], steps[last] = steps[last], steps[first]
+    verify(commit, minimal, permuted)
+
     def fork_step(j):
         return next(s for s in j["steps"] if j["core_fork_reset"]["executable"] in s["command"])
 
