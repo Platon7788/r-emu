@@ -25,11 +25,29 @@ pub(super) const DATA_BASE: u64 = 0x2000_0000;
 /// CS, SS, DS, ES, FS, GS of the closed worker. Deliberately different so
 /// using the wrong register cannot pass either PUSH width by coincidence.
 pub(super) const SELECTORS: [u16; 6] = [0x11b, 0x223, 0x32b, 0x433, 0x53b, 0x643];
-const FORM_COUNT: u32 = 613;
+const FIRST_SAVE: u32 = 613;
+const FIRST_MASK: u32 = FIRST_SAVE + 3;
+const FIRST_FAULT: u32 = FIRST_MASK + 2;
+const FORM_COUNT: u32 = FIRST_FAULT + 3;
+pub(super) fn is_fault_form(form: u32) -> bool {
+    (FIRST_FAULT..FORM_COUNT).contains(&form)
+}
+fn fixture_capacity(form: u32) -> usize {
+    if (FIRST_SAVE..FIRST_MASK).contains(&form) {
+        1024
+    } else {
+        MAX_FIXTURE
+    }
+}
+fn reply_size(form: u32) -> usize {
+    REPLY_BYTES - MAX_FIXTURE + fixture_capacity(form) + if is_fault_form(form) { 12 } else { 0 }
+}
 pub(super) enum Profile {
     Scalar,
     Avx,
     Avx2,
+    EvexMask,
+    Faults,
 }
 
 struct Directory(PathBuf);
@@ -83,7 +101,8 @@ fn pump(
     for request in rx {
         stdin.write_all(&request)?;
         stdin.flush()?;
-        send(read_exact_vec(&mut stdout, REPLY_BYTES)?)?;
+        let form = u32::from_le_bytes(request[8..12].try_into().unwrap());
+        send(read_exact_vec(&mut stdout, reply_size(form))?)?;
     }
     drop(stdin);
     let footer = read_exact_vec(&mut stdout, 8)?;
@@ -143,6 +162,12 @@ impl WhpWorker {
         let mut command = Command::new(directory.0.join("worker.exe"));
         match profile {
             Profile::Scalar => {}
+            Profile::Faults => {
+                command.arg("--fixed-faults");
+            }
+            Profile::EvexMask => {
+                command.arg("--evex-mask");
+            }
             Profile::Avx => {
                 command.arg("--avx");
             }
@@ -186,7 +211,7 @@ impl WhpWorker {
         let mut h = hello.as_slice();
         assert_eq!(
             [word(&mut h), word(&mut h), word(&mut h)],
-            [MAGIC, 14, FORM_COUNT],
+            [MAGIC, 15, FORM_COUNT],
             "WHP protocol/version/catalogue length"
         );
         Some(worker)
@@ -217,9 +242,29 @@ impl WhpWorker {
         input: &X86State,
         stack: &[u8],
     ) -> (X86State, Vec<u8>) {
+        assert!(!is_fault_form(form));
+        self.exchange(form, bytes, input, stack)
+    }
+    pub(super) fn observe_fault(
+        &mut self,
+        form: u32,
+        bytes: &[u8],
+        input: &X86State,
+        stack: &[u8],
+    ) -> (X86State, Vec<u8>) {
+        assert!(is_fault_form(form));
+        self.exchange(form, bytes, input, stack)
+    }
+    fn exchange(
+        &mut self,
+        form: u32,
+        bytes: &[u8],
+        input: &X86State,
+        stack: &[u8],
+    ) -> (X86State, Vec<u8>) {
         assert!(form < FORM_COUNT, "unknown WHP form {form}");
         assert!(
-            !bytes.is_empty() && bytes.len() <= MAX_FIXTURE,
+            !bytes.is_empty() && bytes.len() <= fixture_capacity(form),
             "unmatched WHP fixture size"
         );
         assert_eq!(stack.len(), WINDOW);
@@ -247,8 +292,23 @@ impl WhpWorker {
             .send(req)
             .expect("send WHP row");
         let frame = self.receive();
-        assert_eq!(frame.len(), REPLY_BYTES, "WHP response size");
+        assert_eq!(frame.len(), reply_size(form), "WHP response size");
         let mut src = frame.as_slice();
+        if is_fault_form(form) {
+            let (body, mut tail) = src.split_at(REPLY_BYTES);
+            let want = match bytes {
+                [0x0f, 0x0b] => [6, 0, 0],
+                [0xcf] | [0x66, 0xcf] => [13, 1, 0],
+                _ => panic!("not a fixed fault subject"),
+            };
+            assert_eq!(
+                [word(&mut tail), word(&mut tail), word(&mut tail)],
+                want,
+                "wrong vector or exception error code"
+            );
+            assert!(tail.is_empty());
+            src = body;
+        }
         assert_eq!(
             [word(&mut src), word(&mut src), word(&mut src)],
             [MAGIC, self.rows, form],
@@ -256,8 +316,13 @@ impl WhpWorker {
         );
         assert_eq!(
             u64::from(word(&mut src)),
-            super::remu::CODE_BASE + bytes.len() as u64,
-            "WHP form {form} row {}: did not reach end of fixture",
+            super::remu::CODE_BASE
+                + if is_fault_form(form) {
+                    0
+                } else {
+                    bytes.len() as u64
+                },
+            "WHP form {form} row {}: wrong observation PC",
             self.rows
         );
         let mut out = X86State::zeroed();

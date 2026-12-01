@@ -393,6 +393,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// [`far_transfer_cs`](Self::far_transfer_cs) like
     /// `RETF` does; `far_branch_test.rs` pins that it loads nothing today.
     pub(crate) fn execute_iret(&mut self, inst: &Instruction) -> Result<()> {
+        // This refusal precedes any frame read or selector change. Direct
+        // callers can repair the frame or instruction and retry from its PC.
+        self.engine.cpu.rip = inst.ip();
         Err(EmulatorError::FaultsInUserMode(format!(
             "{:?} outside an interrupt handler (#GP)",
             inst.mnemonic()

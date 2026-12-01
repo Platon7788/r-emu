@@ -3837,6 +3837,10 @@ enum FixedGroup {
     VexZero,
     PopFlags,
     NearTransfer,
+    LegacySave,
+    ExtendedSave,
+    MaskCompare,
+    ArchitecturalFault,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3849,7 +3853,11 @@ fn run_fixed_group_with(group: FixedGroup, build: impl FnOnce(&mut Harness) -> V
     #[cfg(target_env = "msvc")]
     let worker = fixed_whp::WhpWorker::try_build(match group {
         FixedGroup::VexVector => fixed_whp::Profile::Avx2,
-        FixedGroup::VexDecode | FixedGroup::VexZero => fixed_whp::Profile::Avx,
+        FixedGroup::MaskCompare => fixed_whp::Profile::EvexMask,
+        FixedGroup::ArchitecturalFault => fixed_whp::Profile::Faults,
+        FixedGroup::VexDecode | FixedGroup::VexZero | FixedGroup::ExtendedSave => {
+            fixed_whp::Profile::Avx
+        }
         _ => fixed_whp::Profile::Scalar,
     });
     #[cfg(target_env = "msvc")]
@@ -3915,6 +3923,10 @@ fn run_fixed_group_with(group: FixedGroup, build: impl FnOnce(&mut Harness) -> V
         FixedGroup::VexZero => 601..603,
         FixedGroup::PopFlags => 606..609,
         FixedGroup::NearTransfer => 609..613,
+        FixedGroup::LegacySave => 613..614,
+        FixedGroup::ExtendedSave => 614..616,
+        FixedGroup::MaskCompare => 616..618,
+        FixedGroup::ArchitecturalFault => 618..621,
     };
     let count = forms.len();
     let mut h = Harness::new();
@@ -4062,14 +4074,15 @@ impl Harness {
         // what runs rather than of what a grep finds. Off unless the census
         // run set its variable; it changes nothing else.
         census::record(&case.name);
-        // CLI/STI use a per-case PE32 subject. The addr16 string roster
+        // CLI/STI and INTO use per-case PE32 subjects. The addr16 string roster
         // owns one PE32 worker shared across its cases. All data generation, guest execution and accounting
         // below remain shared with the rest of the original Mode32 suite.
         #[cfg(target_env = "msvc")]
-        let mut fixed = (case.faults
-            && case.fault_byte.is_none()
-            && matches!(case.insn.as_slice(), [0xfa | 0xfb]))
-        .then(veh::FixedWorker::build);
+        let mut fixed = match (case.faults, case.fault_byte, case.insn.as_slice()) {
+            (true, None, [0xfa | 0xfb]) => Some(veh::FixedWorker::build()),
+            (true, None, [0xce]) => Some(veh::FixedWorker::scalar32()),
+            _ => None,
+        };
         #[cfg(target_env = "msvc")]
         let whp_form = self
             .fixed_whp
@@ -4296,9 +4309,37 @@ impl Harness {
             }
 
             #[cfg(target_env = "msvc")]
-            let privilege_fault = fixed
-                .as_mut()
-                .map(|w| w.privilege(case.insn[0], &input, &stack));
+            if let Some(form) = whp_form.filter(|&f| fixed_whp::is_fault_form(f)) {
+                let t = faulting
+                    .as_mut()
+                    .expect("architectural fault must be declared");
+                let (native, window) = self
+                    .fixed_whp
+                    .as_mut()
+                    .unwrap()
+                    .0
+                    .observe_fault(form, &case.insn, &input, &stack);
+                // The worker and transport have checked the actual vector and error
+                // code on every draw; do not invent a Win32 exception record for it.
+                t.draws += 1;
+                t.host_faulted += 1;
+                remu::compare_fixed_exception(
+                    &case.insn, &input, data_base, &stack, &native, &window,
+                );
+                t.remu_refused += 1;
+                self.comparisons += 1;
+                continue;
+            }
+            #[cfg(target_env = "msvc")]
+            let privilege_fault = fixed.as_mut().map(|w| {
+                if case.insn == [0xce] {
+                    w.scalar(&case.insn, [0, 1, 6, 7].map(|i| input.gpr[i]), input.rflags)
+                        .0
+                        .expect("original INTO input must trap")
+                } else {
+                    w.privilege(case.insn[0], &input, &stack)
+                }
+            });
             #[cfg(not(target_env = "msvc"))]
             let privilege_fault: Option<veh::HostFault> = None;
             #[cfg(target_env = "msvc")]

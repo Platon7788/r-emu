@@ -1854,12 +1854,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                             // before execution, so resume from wherever it now
                             // points — the hook may have redirected it.
                             FaultOutcome::Handled => Ok(true),
-                            FaultOutcome::Declined => Err(err),
-                            // The same decline, ending the run cleanly instead
-                            // of reporting `err`. RIP stays past the
-                            // instruction: there is nothing coherent to restore
-                            // to, since it may already have half-run.
-                            FaultOutcome::Stop => Err(self.hook_requested_stop()),
+                            outcome @ (FaultOutcome::Declined | FaultOutcome::Stop) => {
+                                // UD2 is an architectural fault with no partial effects.
+                                // Keep the advance visible to a handling hook, but a
+                                // declined UD2 must be restartable at its first byte.
+                                if inst.mnemonic() == Mnemonic::Ud2
+                                    && matches!(err, EmulatorError::InvalidOpcode)
+                                {
+                                    self.engine.cpu.rip = rip;
+                                }
+                                if outcome == FaultOutcome::Stop {
+                                    Err(self.hook_requested_stop())
+                                } else {
+                                    Err(err)
+                                }
+                            }
                         }
                     }
                     Err(e) => Err(e),

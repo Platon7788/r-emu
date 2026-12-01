@@ -12,6 +12,7 @@
 
 use iced_x86::{Code, Decoder, DecoderOptions};
 
+#[cfg(not(target_env = "msvc"))]
 use crate::mode32::host_supports_mode32;
 use crate::state::{RAX_INDEX, RCX_INDEX};
 use crate::{CF, Case, Harness, OF, PF, SF, ZF};
@@ -239,6 +240,7 @@ fn the_sixteen_bit_near_branches_fault_on_the_taken_path() {
 /// OF is pinned so the encoding cannot fall through as a NOP on any draw.
 #[test]
 fn into_with_overflow_flag_set_faults() {
+    #[cfg(not(target_env = "msvc"))]
     if !host_supports_mode32() {
         return;
     }

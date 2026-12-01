@@ -4257,3 +4257,35 @@ then `cl /O2 /W4 /WX worker.c fixed.obj /Febranch32.exe`. Run
 form, variant, encoding, native origin, input AX/CX/EFLAGS (full dwords),
 access kind, fault byte, fault EIP, output EAX/ECX/EFLAGS, signed ESP change
 and the post-instruction word at entry ESP minus two.
+
+### Mode32 overflow continuation and FS:LEA
+
+From the unpacked SDK host run `cargo +stable test --offline --locked --test scalar32`.
+With OF clear, INTO falls through; with OF set, the API reports
+`FaultsInUserMode` with RIP **after** the INTO byte. This matches the x86
+Windows trap context, not the exception record's address (the opcode).
+The two FS-prefixed LEA forms produce an offset, without reading FS memory.
+Their addresses wrap at 16 or 32 bits according to the address-size prefix.
+
+The replay uses 120 Win32 observations and needs no host exception handler.
+To regenerate them in an x86 MSVC developer shell, in
+`remu64/tests/fixtures/scalar32` assemble `ml /c /coff /Fofixed.obj fixed.asm`,
+link `cl /O2 /W4 /WX worker.c fixed.obj /Fescalar32.exe`, then capture
+ASCII stdout from `python capture.py .\scalar32.exe`. The row contains the
+operation ID and encoding; input EAX, ECX, ESI, EDI, EFLAGS; instruction
+address, exception address (zero on completion), continuation EIP, exception
+code; then the four observed registers and flags.
+
+### Restart after UD2 and refused IRET
+
+**Direct Engine behavior change:** on an unhandled UD2 the saved PC now
+names the UD2 itself instead of the next instruction. An invalid-instruction
+hook still enters with PC advanced. Handled keeps the continuation or the
+hook's redirect; Declined and Stop restore the address of the faulting UD2.
+Other execute-time invalid-instruction paths keep their prior policy.
+
+When this engine refuses IRET before reading or applying the interrupt frame,
+PC now names the IRET and the stack is untouched. This does not implement a
+general interrupt return. It is intentionally different from the OF-set
+INTO trap above. Execute `cargo +stable test --offline --locked --test
+fault32_pc` from the external host to exercise repair/retry and hook outcomes.

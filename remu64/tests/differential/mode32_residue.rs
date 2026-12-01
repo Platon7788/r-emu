@@ -59,10 +59,9 @@
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Encoder, Instruction, OpKind, Register};
 
-use crate::mode32::host_supports_mode32;
 use crate::mode32::subject32;
 use crate::x87_mode32::erase_env_and_fip;
-use crate::{Case, Harness, X87_DST, X87_SRC_A, X87_SRC_B, asm32};
+use crate::{Case, X87_DST, X87_SRC_A, X87_SRC_B, asm32};
 
 // ---------------------------------------------------------------------------
 // The faulting rows
@@ -78,9 +77,6 @@ use crate::{Case, Harness, X87_DST, X87_SRC_A, X87_SRC_B, asm32};
 /// than scaffolding behind a `mov`.
 #[test]
 fn the_faulting_rows_fault_in_the_mode() {
-    if !host_supports_mode32() {
-        return;
-    }
     let ud2 = vec![0x0F, 0x0B];
     subject32(&ud2, "mode32 ud2", &[Code::Ud2]);
     let iretd = vec![0xCF];
@@ -88,17 +84,18 @@ fn the_faulting_rows_fault_in_the_mode() {
     let iretw = vec![0x66, 0xCF];
     subject32(&iretw, "mode32 iretw", &[Code::Iretw]);
 
-    let mut h = Harness::new();
-    h.run_all(vec![
-        Case::mode32("mode32 ud2", ud2).faulting(),
-        Case::mode32("mode32 iretd (null CS in the frame)", iretd)
-            .zeroing(4, 4)
-            .faulting(),
-        Case::mode32("mode32 iret (16-bit, null CS in the frame)", iretw)
-            .zeroing(2, 2)
-            .faulting(),
-    ]);
-    h.finish();
+    crate::run_fixed_group(
+        crate::FixedGroup::ArchitecturalFault,
+        vec![
+            Case::mode32("mode32 ud2", ud2).faulting(),
+            Case::mode32("mode32 iretd (null CS in the frame)", iretd)
+                .zeroing(4, 4)
+                .faulting(),
+            Case::mode32("mode32 iret (16-bit, null CS in the frame)", iretw)
+                .zeroing(2, 2)
+                .faulting(),
+        ],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +192,7 @@ fn masked_compare32(wide: bool) -> Vec<u8> {
 
 #[test]
 fn the_mask_destination_compares_in_the_mode() {
-    if !host_supports_mode32() || !crate::avx::host_has_avx() || !host_has_avx512bw_and_vl() {
+    if !crate::avx::host_has_avx() || !host_has_avx512bw_and_vl() {
         return;
     }
     let xmm = masked_compare32(false);
@@ -216,18 +213,19 @@ fn the_mask_destination_compares_in_the_mode() {
             Code::EVEX_Vpxorq_ymm_k1z_ymm_ymmm256b64,
         ],
     );
-    let mut h = Harness::new();
-    h.run_all(vec![
-        Case::mode32(
-            "mode32 evex Vpcmpeqb_kr_k1_xmm_xmmm128 then masked vpxorq",
-            xmm,
-        ),
-        Case::mode32(
-            "mode32 evex Vpcmpeqb_kr_k1_ymm_ymmm256 then masked vpxorq",
-            ymm,
-        ),
-    ]);
-    h.finish();
+    crate::run_fixed_group(
+        crate::FixedGroup::MaskCompare,
+        vec![
+            Case::mode32(
+                "mode32 evex Vpcmpeqb_kr_k1_xmm_xmmm128 then masked vpxorq",
+                xmm,
+            ),
+            Case::mode32(
+                "mode32 evex Vpcmpeqb_kr_k1_ymm_ymmm256 then masked vpxorq",
+                ymm,
+            ),
+        ],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -350,17 +348,15 @@ fn trip32(compacted: bool) -> Vec<u8> {
 
 /// `xsave.rs::the_extended_save_area`'s two 32-bit-operand trips, in the mode.
 ///
-/// Gated on `host_supports_mode32` and on AVX, which is what the `YMM` loads
+/// Gated on the selected protected-mode reference and AVX, which the `YMM` loads
 /// and component 2 need; `xsave.rs` itself runs under `avx::run`'s gate for
 /// the same reason.
 #[test]
 fn the_extended_save_area_in_the_mode() {
-    if !host_supports_mode32() || !crate::avx::host_has_avx() {
+    if !crate::avx::host_has_avx() {
         return;
     }
-    let mut h = Harness::new();
-    h.run_all(extended_save_cases());
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::ExtendedSave, extended_save_cases());
 }
 
 fn extended_save_cases() -> Vec<Case> {
@@ -402,12 +398,7 @@ fn extended_save_cases() -> Vec<Case> {
 /// the selector words the header explains.
 #[test]
 fn the_legacy_save_area_in_the_mode() {
-    if !host_supports_mode32() {
-        return;
-    }
-    let mut h = Harness::new();
-    h.run_all(vec![legacy_save_case()]);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::LegacySave, vec![legacy_save_case()]);
 }
 
 fn legacy_save_case() -> Case {

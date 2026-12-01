@@ -1,8 +1,11 @@
 //! Place beside `main.rs` in the differential target and add
 //! `mod segment_override_regression;`. Never modify the host's FS or GS.
 
+#[cfg(not(target_env = "msvc"))]
 use super::mode32::host_supports_mode32;
-use super::oracle::{Mode32Oracle, NativeOracle, STACK_HI, STACK_LO};
+#[cfg(not(target_env = "msvc"))]
+use super::oracle::Mode32Oracle;
+use super::oracle::{NativeOracle, STACK_HI, STACK_LO};
 use super::state::{
     DF, RAX_INDEX, RCX_INDEX, RDI_INDEX, RFLAGS_BASE, RSI_INDEX, RSP_INDEX, STATE_FLAGS, X86State,
 };
@@ -208,36 +211,52 @@ fn cmps_applies_gs_only_to_the_source() {
 
 #[test]
 fn mode32_lea_ignores_fs_with_both_address_sizes() {
-    if !host_supports_mode32() {
-        return;
-    }
-    let mut oracle = Mode32Oracle::new();
-    let stack = vec![0; STACK_HI - STACK_LO];
+    #[cfg(target_env = "msvc")]
+    let mut fixed = crate::veh::FixedWorker::scalar32();
+    #[cfg(not(target_env = "msvc"))]
+    let (mut oracle, stack) = {
+        if !host_supports_mode32() {
+            return;
+        }
+        (Mode32Oracle::new(), vec![0; STACK_HI - STACK_LO])
+    };
+    const ESI: u64 = 0x1234_fffc;
     for addr16 in [false, true] {
         // r/m=6 means ESI at address size 32; r/m=4 means SI at 16.
         let modrm = if addr16 { 0x44 } else { 0x46 };
         let bytes = subject(FS, addr16, &[0x8d, modrm, 8]);
-        oracle.compile(&bytes).unwrap();
-        let mut input = X86State::zeroed();
-        input.gpr[RSP_INDEX] = oracle.stack_pointer();
-        input.gpr[RSI_INDEX] = 0x1234_fffc;
-        let (host, _) = oracle.run(&input, &stack);
-        assert!(
-            oracle.last_fault().is_none(),
-            "addr16={addr16}: {:?}",
-            oracle.last_fault()
-        );
-        assert_eq!(host.gpr[RAX_INDEX], if addr16 { 4 } else { 0x1235_0004 });
+        #[cfg(target_env = "msvc")]
+        let result = {
+            let (fault, value) = fixed.scalar(&bytes, [0, 0, ESI, 0], RFLAGS_BASE);
+            assert!(fault.is_none());
+            value
+        };
+        #[cfg(not(target_env = "msvc"))]
+        let result = {
+            oracle.compile(&bytes).unwrap();
+            let mut input = X86State::zeroed();
+            input.gpr[RSP_INDEX] = oracle.stack_pointer();
+            input.gpr[RSI_INDEX] = ESI;
+            let (host, _) = oracle.run(&input, &stack);
+            assert!(
+                oracle.last_fault().is_none(),
+                "addr16={addr16}: {:?}",
+                oracle.last_fault()
+            );
+            host.gpr[RAX_INDEX]
+        };
+        assert_eq!(result, if addr16 { 4 } else { 0x1235_0004 });
         let mut emu = engine(EngineMode::Mode32, &bytes);
         emu.set_fs_base(FAKE_FS);
-        emu.reg_write(Register::RSI, input.gpr[RSI_INDEX]);
+        emu.reg_write(Register::RSI, ESI);
         emu.emu_start(CODE, CODE + bytes.len() as u64, 0, 1)
             .unwrap();
-        assert_eq!(
-            emu.reg_read(Register::RAX),
-            host.gpr[RAX_INDEX],
-            "addr16={addr16}"
-        );
+        assert_eq!(emu.reg_read(Register::RAX), result, "addr16={addr16}");
+    }
+    #[cfg(target_env = "msvc")]
+    {
+        fixed.finish(2);
+        eprintln!("PE32 FsLea: 2 original effective addresses compared");
     }
 }
 

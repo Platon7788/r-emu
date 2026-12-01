@@ -197,7 +197,24 @@ pub(super) fn fixed_refusal(
     let error = engine
         .emu_start(CODE_BASE, CODE_BASE + insn.len() as u64, 0, MAX_STEPS)
         .expect_err("fixed guest instruction unexpectedly completed");
-    if !matches!(insn, [0xfa | 0xfb]) {
+    if insn == [0xce] {
+        assert!(
+            matches!(&error,remu64::EmulatorError::FaultsInUserMode(why) if why.starts_with("INTO ")),
+            "wrong overflow refusal: {error:?}"
+        );
+        assert_eq!(native.code, 0xc0000095);
+        assert_eq!(
+            native.rip.checked_sub(native.address),
+            Some(1),
+            "exception record and continuation are different PCs"
+        );
+        assert_eq!(
+            engine.reg_read(Register::RIP) - CODE_BASE,
+            native.rip - native.address,
+            "guest overflow continuation"
+        );
+        assert_eq!(engine.reg_read(Register::RSP), state.gpr[4]);
+    } else if !matches!(insn, [0xfa | 0xfb]) {
         use remu64::{AccessKind, EmulatorError};
         let access = native.access.expect("missing native data address");
         let width = if matches!(insn.last(), Some(0xa5 | 0xab | 0xad))
@@ -266,7 +283,8 @@ pub(super) fn fixed_refusal(
         .memory
         .read(data_base, &mut page)
         .expect("guest page after fixed fault");
-    // The PE32 witness already proved its whole data page still equals this input.
+    // Data-fault witnesses checked their page; INTO has no data operand.
+    // In both cases the guest scratch page must remain unchanged.
     assert!(
         page[..STACK_LO].iter().all(|b| *b == 0) && &page[STACK_LO..] == stack,
         "guest data at refusal: {insn:02x?}"
@@ -361,6 +379,56 @@ pub(super) fn branch_refusal(
     err
 }
 
+/// WHP intercepted the architectural fault before guest handler delivery.
+#[cfg(target_env = "msvc")]
+pub(super) fn compare_fixed_exception(
+    insn: &[u8],
+    input: &X86State,
+    base: u64,
+    stack: &[u8],
+    native: &X86State,
+    native_stack: &[u8],
+) {
+    use remu64::EmulatorError;
+    let mut e = prepare_mode32(insn, input, base, stack, crate::fixed_whp::SELECTORS).unwrap();
+    let err = e
+        .emu_start(CODE_BASE, CODE_BASE + insn.len() as u64, 0, 1)
+        .expect_err("faulting subject completed");
+    match insn {
+        [0x0f, 0x0b] => assert!(matches!(err, EmulatorError::InvalidOpcode), "{err:?}"),
+        [0xcf] | [0x66, 0xcf] => {
+            assert!(matches!(err, EmulatorError::FaultsInUserMode(_)), "{err:?}")
+        }
+        _ => panic!("unexpected exception subject"),
+    }
+    assert_eq!(
+        e.reg_read(Register::RIP),
+        CODE_BASE,
+        "architectural fault PC: {insn:x?}"
+    );
+    for (i, &r) in GPR_REGS[..8].iter().enumerate() {
+        assert_eq!(e.reg_read(r), native.gpr[i]);
+        assert_eq!(native.gpr[i], input.gpr[i]);
+    }
+    let mask = crate::state::STATE_FLAGS | 0x3202;
+    assert_eq!(e.reg_read(Register::RFLAGS) & mask, native.rflags & mask);
+    assert_eq!(
+        e.reg_read(Register::CS),
+        u64::from(crate::fixed_whp::SELECTORS[0])
+    );
+    assert_eq!(
+        e.reg_read(Register::SS),
+        u64::from(crate::fixed_whp::SELECTORS[1])
+    );
+    let mut got = [0; 4096];
+    e.memory.read(base, &mut got).unwrap();
+    assert!(
+        got[..STACK_LO].iter().all(|&b| b == 0)
+            && &got[STACK_LO..] == native_stack
+            && native_stack == stack,
+        "fault changed stack"
+    );
+}
 fn prepare_mode32(
     insn: &[u8],
     state: &X86State,

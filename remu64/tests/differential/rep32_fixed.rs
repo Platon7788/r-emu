@@ -29,13 +29,14 @@ enum Profile {
     Strings,
     Memory,
     Branch,
+    Scalar,
 }
 
 impl Session {
     fn new(path: &Path, profile: Profile) -> Self {
         let mut cmd = Command::new(path);
         match profile {
-            Profile::Standard | Profile::Branch => {}
+            Profile::Standard | Profile::Branch | Profile::Scalar => {}
             Profile::Strings => {
                 cmd.arg("--a16-string");
             }
@@ -43,12 +44,11 @@ impl Session {
                 cmd.arg("--a16-memory");
             }
         }
-        let row_bytes = ROW_BYTES
-            + if matches!(profile, Profile::Branch | Profile::Memory) {
-                20
-            } else {
-                0
-            };
+        let row_bytes = match profile {
+            Profile::Scalar => 18 * 4,
+            Profile::Branch | Profile::Memory => ROW_BYTES + 20,
+            _ => ROW_BYTES,
+        };
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -161,6 +161,9 @@ impl Worker {
     pub(crate) fn branches() -> Self {
         Self::build_profile(Profile::Branch)
     }
+    pub(crate) fn scalar32() -> Self {
+        Self::build_profile(Profile::Scalar)
+    }
     fn build_profile(profile: Profile) -> Self {
         let root = std::env::temp_dir();
         let pid = std::process::id();
@@ -184,6 +187,8 @@ impl Worker {
             worker.dir.join("fixed.asm"),
             if profile == Profile::Branch {
                 &include_bytes!("../fixtures/branch16/fixed.asm")[..]
+            } else if profile == Profile::Scalar {
+                &include_bytes!("../fixtures/scalar32/fixed.asm")[..]
             } else {
                 &include_bytes!("../fixtures/rep32/fixed.asm")[..]
             },
@@ -193,6 +198,8 @@ impl Worker {
             worker.dir.join("worker.c"),
             if profile == Profile::Branch {
                 &include_bytes!("../fixtures/branch16/worker.c")[..]
+            } else if profile == Profile::Scalar {
+                &include_bytes!("../fixtures/scalar32/worker.c")[..]
             } else {
                 &include_bytes!("../fixtures/rep32/worker.c")[..]
             },
@@ -372,6 +379,91 @@ impl Worker {
         );
         f
     }
+    // Each subject is a build-time constant. The wire carries four GPRs and
+    // user arithmetic flags, never bytes to execute or pointers to install.
+    pub(crate) fn scalar(
+        &mut self,
+        bytes: &[u8],
+        regs: [u64; 4],
+        flags: u64,
+    ) -> (Option<HostFault>, u64) {
+        let op = match bytes {
+            [0xce] => 0,
+            [0x64, 0x8d, 0x46, 8] => 1,
+            [0x64, 0x67, 0x8d, 0x44, 8] => 2,
+            _ => panic!("not a scalar subject"),
+        };
+        let id = u32::try_from(self.rows).unwrap();
+        let [ax, cx, si, di] = regs.map(|x| u32::try_from(x).unwrap());
+        let header = [MAGIC, id, op, ax, cx, si, di, u32::try_from(flags).unwrap()];
+        let session = self.session.as_ref().unwrap();
+        session
+            .requests
+            .as_ref()
+            .unwrap()
+            .send(header.into_iter().flat_map(u32::to_le_bytes).collect())
+            .unwrap();
+        let reply = session.receive();
+        assert_eq!(reply.len(), 72);
+        let v = |i: usize| {
+            u64::from(u32::from_le_bytes(
+                reply[4 * i..4 * i + 4].try_into().unwrap(),
+            ))
+        };
+        assert_eq!(
+            [v(0), v(1), v(2), v(3)],
+            [
+                u64::from(MAGIC),
+                u64::from(id),
+                u64::from(op),
+                bytes.len() as u64
+            ]
+        );
+        assert_eq!(
+            &reply[64..64 + bytes.len()],
+            bytes,
+            "actual compiled scalar subject"
+        );
+        let start = v(4);
+        assert!(start >= 65536);
+        assert_eq!(v(6), start + bytes.len() as u64, "native continuation PC");
+        assert_eq!(v(13), 0, "native stack changed");
+        assert_eq!((v(14) & 3, v(15) & 3), (3, 3));
+        assert_eq!([v(9), v(10), v(11)], [regs[1], regs[2], regs[3]]);
+        assert_eq!(v(12) & 0x3ed7, flags & 0x3ed7);
+        if op == 0 {
+            assert_eq!(v(8), regs[0]);
+        }
+        self.rows += 1;
+        if op == 0 && flags & crate::OF != 0 {
+            assert_eq!(
+                (v(5), v(7)),
+                (start, 0xc0000095),
+                "not overflow on the INTO byte"
+            );
+            let f = HostFault {
+                code: v(7) as u32,
+                in_stub: true,
+                offset: 0,
+                address: v(5),
+                rip: v(6),
+                rax: v(8),
+                rcx: v(9),
+                rsi: v(10),
+                rdi: v(11),
+                eflags: v(12) as u32,
+                rsp: None,
+                cs: v(14) as u16,
+                ss: v(15) as u16,
+                access: None,
+            };
+            (Some(f), v(8))
+        } else {
+            assert_eq!((v(5), v(7)), (0, 0));
+            (None, v(8))
+        }
+    }
+
     pub(crate) fn branch_fault(
         &mut self,
         b: &[u8],

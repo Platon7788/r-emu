@@ -116,7 +116,10 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_UPPER_WITNESS (FIRST_AVX + 4)
 #define FIRST_POP_FLAGS (FIRST_UPPER_WITNESS + 3)
 #define FIRST_NEAR (FIRST_POP_FLAGS + 3)
-#define FORM_COUNT (FIRST_NEAR + 4)
+#define FIRST_SAVE (FIRST_NEAR+4)
+#define FIRST_MASK (FIRST_SAVE+3)
+#define FIRST_FAULT (FIRST_MASK+2)
+#define FORM_COUNT (FIRST_FAULT+3)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -135,10 +138,10 @@ typedef struct {
     uint32_t magic, id, form, rip, gpr[8], flags, mxcsr;
     uint8_t xmm[8][16], window[WINDOW];
     uint32_t length;
-    uint8_t bytes[256];
+    uint8_t bytes[1024];
 } Reply;
 C_ASSERT(sizeof(Request) == 3252);
-C_ASSERT(sizeof(Reply) == 3516);
+C_ASSERT(sizeof(Reply) == 3516+768);
 C_ASSERT(sizeof(precision53) + sizeof(load_ba) + 2 + 2 + sizeof(suffix) <= 48);
 C_ASSERT(sizeof(shape) + 2 + 1 + 2 + sizeof(arms) <= 48);
 
@@ -601,9 +604,69 @@ static const struct { uint8_t n, bytes[31]; } vex_images[] = {
     {7, {0xc4, 0xe2, 0xe9, 0x93, 0x44, 0x4b, 0x40}}, /* vgatherqpd xmm0,[ebx+xmm1*2+0x40],xmm2 */
 };
 C_ASSERT(ARRAYSIZE(vex_images) == FIRST_AVX - FIRST_VEX);
-static int vex128;
+static int vex128, fault_profile;
 static void *initial_xstate;
 static UINT32 xstate_bytes;
+
+/* These three fixed save/destroy/restore programs use only [ESP+constant]
+   inside the worker's private data page (ESP=DATA+0xc00). Their request
+   bitmap is always 7; XRSTOR only reads the image just saved by this VP.
+   None of the following encoding parameters comes from the wire. */
+static size_t save_image(uint8_t *image,unsigned which) {
+    size_t n=0;
+#define BYTE_(v) do { require(n < 1024, "save fixture overflow"); image[n++]=(uint8_t)((v) & 255u); } while(0)
+#define DWORD_(v) do { uint32_t val_=(uint32_t)(v); for(unsigned bi_=0;bi_<4;bi_++) BYTE_(val_>>(8*bi_)); } while(0)
+#define MEM_(reg,where) do { int off_=(where); if(off_>=-128 && off_<=127) { BYTE_(0x44+8*(reg)); BYTE_(0x24); BYTE_(off_); } else { BYTE_(0x84+8*(reg)); BYTE_(0x24); DWORD_(off_); } } while(0)
+#define MOVD_(at,v) do { BYTE_(0xc7); MEM_(0,at); DWORD_(v); } while(0)
+#define MOVW_(at,v) do { BYTE_(0x66); BYTE_(0xc7); MEM_(0,at); BYTE_(v); BYTE_((v)>>8); } while(0)
+#define AE_(reg,at) do { BYTE_(0x0f); BYTE_(0xae); MEM_(reg,at); } while(0)
+#define FLD_(at) do { BYTE_(0xdd); MEM_(0,at); } while(0)
+#define VMOV_(i,at) do { BYTE_(0xc5); BYTE_(0xfc); BYTE_(0x10); MEM_(i,at); } while(0)
+#define FNINIT_() do { BYTE_(0xdb); BYTE_(0xe3); } while(0)
+#define REQUEST_() do { BYTE_(0xb8); DWORD_(7); BYTE_(0xba); DWORD_(0); } while(0)
+    require(which < 3,"unknown save fixture");
+    const int extended=which!=0;
+    if(extended) {
+        for(int i=0;i<8;i++) VMOV_(i,-0x800+32*i);
+        MOVW_(-0x520,0xf7f); BYTE_(0xd9); MEM_(5,-0x520);
+    }
+    for(int i=0;i<8;i++) FLD_((i&1)?-0x6e0:-0x700);
+    for(int pass=0;pass<2;pass++) {
+        const int area=pass?(extended?-0x1c0:-0x300):-0x500;
+        if(extended) {
+            if(!pass) MOVD_(area+24,0x1fa0);
+            for(int j=512;j<576;j+=4) MOVD_(area+j,0);
+            REQUEST_(); BYTE_(0x0f); BYTE_(which==2?0xc7:0xae); MEM_(4,area);
+        } else AE_(0,area);
+        MOVD_(area+8,0); MOVD_(area+12,0); MOVD_(area+20,0);
+        if(!extended) for(int j=416;j<512;j+=4) MOVD_(area+j,0);
+        if(!pass) {
+            FNINIT_();
+            if(extended) {
+                for(int j=0;j<3;j++) FLD_(-0x6e0);
+                MOVD_(-0x518,0x1f90); AE_(2,-0x518);
+                for(int i=0;i<8;i++) VMOV_(i,-0x700+32*i);
+                REQUEST_(); AE_(5,area);
+            } else AE_(1,area);
+        }
+    }
+    if(extended) {
+        AE_(3,-0x510); BYTE_(0xd9); MEM_(6,-0x600);
+        for(int j=2;j<=10;j+=4) MOVW_(-0x600+j,0);
+        for(int j=12;j<=24;j+=4) MOVD_(-0x600+j,0);
+    }
+#undef REQUEST_
+#undef FNINIT_
+#undef VMOV_
+#undef FLD_
+#undef AE_
+#undef MOVW_
+#undef MOVD_
+#undef MEM_
+#undef DWORD_
+#undef BYTE_
+    return n;
+}
 
 // Build the complete catalogue before reading any requests.
 static void build_images(void) {
@@ -812,7 +875,7 @@ static void build_images(void) {
                 {0x66,0x68,0x02,0x30,0x66,0x9d,0x9c}
             };
             n = sizeof(images[0]); memcpy(image, images[i - FIRST_POP_FLAGS], n);
-        } else {
+        } else if (i < FIRST_SAVE) {
             /* No branch target comes from a request. Indirect forms derive
                it from their own return address; RET consumes an address
                deposited by the same immutable sequence, on the private page. */
@@ -828,6 +891,18 @@ static void build_images(void) {
 #undef CALL_PC
             unsigned k = i - FIRST_NEAR;
             n = images[k].n; memcpy(image,images[k].bytes,n);
+        } else if (i<FIRST_MASK) n=save_image(image,i-FIRST_SAVE);
+        else if(i<FIRST_FAULT) {
+            // Fixed MASM encodings: VPCMPEQB k1,{x,y}mm2,{x,y}mm1;
+            // VPXORQ {x,y}mm0{k1},{x,y}mm3,{x,y}mm4. No address operands.
+            static const uint8_t bytes[][12]={
+              {0x62,0xf1,0x6d,0x08,0x74,0xc9,0x62,0xf1,0xe5,0x09,0xef,0xc4},
+              {0x62,0xf1,0x6d,0x28,0x74,0xc9,0x62,0xf1,0xe5,0x29,0xef,0xc4}
+            };
+            n=sizeof(bytes[0]); memcpy(image,bytes[i-FIRST_MASK],n);
+        } else {
+            static const uint8_t subjects[][2]={{0x0f,0x0b},{0xcf,0},{0x66,0xcf}};
+            n=i==FIRST_FAULT+1?1:2;memcpy(image,subjects[i-FIRST_FAULT],n);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -853,10 +928,10 @@ static void setup_vp(void) {
     if (vex128) {
         WHV_REGISTER_NAME name = WHvX64RegisterXCr0;
         WHV_REGISTER_VALUE x = {0}, seen = {0};
-        x.Reg64 = 7; /* x87, SSE, YMM */
+        x.Reg64 = vex128 == 3 ? 0xe7u : 7u; /* add opmask/ZMM state only for the two fixed EVEX rows */
         CHECK(WHvSetVirtualProcessorRegisters(part, 0, &name, 1, &x));
         CHECK(WHvGetVirtualProcessorRegisters(part, 0, &name, 1, &seen));
-        require(seen.Reg64 == 7, "VEX XCR0 mismatch");
+        require(seen.Reg64 == x.Reg64, "vector XCR0 mismatch");
         /* Opaque reset image of this new VP. Never transfer XSAVE bytes
            supplied by a caller or assume vendor-specific component offsets. */
         const UINT32 cap = 65536;
@@ -917,12 +992,23 @@ static void check_vsib(const Request *q, unsigned k) {
     }
 }
 
-static void observe(const Request *q, Reply *o) {
+static void observe(const Request *q, Reply *o,uint32_t exception[3]) {
     uint32_t f = q->form;
     require(f < FORM_COUNT && q->gpr[4] == DATA + 0xc00 && (q->flags & ~0xcd5u) == 0x202u &&
                 (q->mxcsr & ~0x603fu) == 0x1f80u,
             "invalid form or state");
-    require(vex128 == (f < FIRST_VEX || f >= FIRST_POP_FLAGS ? 0 : f < FIRST_AVX ? 2 : 1), "invalid VEX profile");
+    const int want_vector = (f >= FIRST_MASK && f < FIRST_FAULT) ? 3 :
+                            ((f > FIRST_SAVE && f < FIRST_MASK) || (f >= FIRST_AVX && f < FIRST_POP_FLAGS)) ? 1 :
+                            (f >= FIRST_VEX && f < FIRST_AVX) ? 2 : 0;
+    require(vex128 == want_vector, "invalid vector profile");
+    require(fault_profile == (f>=FIRST_FAULT), "fault profile/subject mismatch");
+    if (f>FIRST_FAULT) {
+        /* Only the original invalid null-CS frames: no other selector can
+           reach IRET. The VP owns its stack; zero CS cannot load any target. */
+        const unsigned off=0xc00-(PAGE-WINDOW)+(f==FIRST_FAULT+1?4u:2u);
+        uint16_t cs; memcpy(&cs,q->window+off,sizeof cs);
+        require(cs==0,"IRET requires original null CS");
+    }
     if (f >= FIRST_VEX + 31 && f < FIRST_AVX) check_vsib(q, f - (FIRST_VEX + 31));
     if (vex128) {
         CHECK(WHvSetVirtualProcessorState(part, 0, WHvVirtualProcessorStateTypeXsaveState,
@@ -969,7 +1055,8 @@ static void observe(const Request *q, Reply *o) {
             "input execution state mismatch");
     WHV_RUN_VP_EXIT_CONTEXT ex;
     CHECK(WHvRunVirtualProcessor(part, 0, &ex, sizeof(ex)));
-    if (ex.ExitReason != WHvRunVpExitReasonX64Cpuid || ex.VpContext.Rip != CODE + lengths[f] ||
+    if (ex.ExitReason != (fault_profile?WHvRunVpExitReasonException:WHvRunVpExitReasonX64Cpuid) ||
+        ex.VpContext.Rip != (fault_profile?CODE:CODE+lengths[f]) ||
         ex.VpContext.ExecutionState.Cpl != 3 || !ex.VpContext.ExecutionState.Cr0Pe ||
         ex.VpContext.ExecutionState.EferLma || !ex.VpContext.Cs.Default || ex.VpContext.Cs.Long ||
         ex.VpContext.Cs.Base != 0) {
@@ -979,6 +1066,16 @@ static void observe(const Request *q, Reply *o) {
         exit(5);
     }
     CHECK(WHvGetVirtualProcessorRegisters(part, 0, rn, REG_COUNT, seen));
+    if(fault_profile) {
+        const WHV_VP_EXCEPTION_CONTEXT *trap=&ex.VpException;
+        const int gp=f!=FIRST_FAULT;
+        require(trap->ExceptionType==(gp?13:6) && trap->ExceptionInfo.ErrorCodeValid==(unsigned)gp &&
+                (!gp || trap->ErrorCode==0), "unexpected architectural exception");
+        exception[0]=trap->ExceptionType;
+        exception[1]=trap->ExceptionInfo.ErrorCodeValid;
+        exception[2]=gp?trap->ErrorCode:0;
+        require(!memcmp(data+sizeof(zero_prefix),q->window,WINDOW),"invalid subject changed its frame");
+    }
     require(seen[IP].Reg64 == ex.VpContext.Rip, "register/exit RIP mismatch");
     require(!memcmp(data, zero_prefix, sizeof(zero_prefix)), "write outside original window");
     o->magic = MAGIC;
@@ -1020,8 +1117,9 @@ static HMODULE load_system_whp(void) {
 }
 
 int main(int argc, char **argv) {
-    vex128 = argc != 2 ? 0 : !strcmp(argv[1], "--avx2") ? 2 : !strcmp(argv[1], "--avx");
-    require(argc == 1 || vex128, "unknown worker profile");
+    vex128 = argc != 2 ? 0 : !strcmp(argv[1], "--evex-mask") ? 3 : !strcmp(argv[1], "--avx2") ? 2 : !strcmp(argv[1], "--avx");
+    fault_profile = argc==2 && !strcmp(argv[1],"--fixed-faults");
+    require(argc == 1 || vex128 || fault_profile, "unknown worker profile");
     HMODULE module = load_system_whp();
     if (!module)
         return 77;
@@ -1039,21 +1137,26 @@ int main(int argc, char **argv) {
         CHECK(WHvGetCapability(WHvCapabilityCodeProcessorXsaveFeatures, &features,
                                sizeof(features), &written));
         require(written == sizeof(features) && features.XsaveSupport &&
-                features.AvxSupport && (vex128 == 1 || features.Avx2Support), "WHP vector profile unavailable");
+                features.AvxSupport && (vex128 != 2 || features.Avx2Support) &&
+                (vex128 != 3 || (features.Avx512Support && features.Avx512BWSupport && features.Avx512VLSupport)), "WHP vector profile unavailable");
     }
     CHECK(WHvCreatePartition(&part));
     UINT32 one = 1;
     WHV_EXTENDED_VM_EXITS exits = {0};
-    exits.X64CpuidExit = 1;
+    exits.X64CpuidExit = 1; exits.ExceptionExit=fault_profile!=0;
     CHECK(WHvSetPartitionProperty(part, WHvPartitionPropertyCodeProcessorCount, &one, sizeof(one)));
     CHECK(WHvSetPartitionProperty(part, WHvPartitionPropertyCodeExtendedVmExits, &exits,
                                   sizeof(exits)));
+    if(fault_profile) {
+        const UINT64 bitmap=(1u<<6)|(1u<<13);
+        CHECK(WHvSetPartitionProperty(part,WHvPartitionPropertyCodeExceptionExitBitmap,&bitmap,sizeof bitmap));
+    }
     CHECK(WHvSetupPartition(part));
     build_images();
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 14, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 15, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;
@@ -1063,8 +1166,12 @@ int main(int argc, char **argv) {
             break;
         require(got == sizeof(q) && rows < MAX_ROWS && q.magic == MAGIC && q.id == rows, "bad row");
         Reply o = {0};
-        observe(&q, &o);
-        emit(&o, sizeof(o));
+        uint32_t exception[3]={0};
+        observe(&q, &o, exception);
+        /* Short rows retain the original 256-byte instruction field. */
+        const size_t field=(q.form>=FIRST_SAVE && q.form<FIRST_MASK)?sizeof(o.bytes):256u;
+        emit(&o, FIELD_OFFSET(Reply,bytes)+field);
+        if(fault_profile) emit(exception,sizeof(exception));
         ++rows;
     }
     CHECK(WHvDeleteVirtualProcessor(part, 0));

@@ -1234,12 +1234,14 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// | | `Handled` | `Declined` / `Stop` |
     /// | --- | --- | --- |
     /// | decode-time | `address + size` (or wherever the hook wrote) | **restored to `address`** |
-    /// | execute-time | `address + size` (or wherever the hook wrote) | left at `address + size` |
+    /// | decoded UD2 | `address + size` (or wherever the hook wrote) | **restored to `address`** |
+    /// | other execute-time errors | `address + size` (or wherever the hook wrote) | left at `address + size` |
     ///
     /// The asymmetry on decline is deliberate. Nothing executed at decode time,
     /// so RIP goes back onto the faulting bytes — the address the error names —
     /// and a consumer that patches them and resumes re-runs them instead of
-    /// skipping them. At execute time RIP is past the instruction because
+    /// skipping them. A decoded UD2 also has no partial effects and restarts at
+    /// its own address when declined. For other execution errors RIP is past the instruction because
     /// `execute_instruction` requires it, not because `on_invalid` moved it;
     /// and the instruction may have half-run, so there is nothing coherent to
     /// restore to.

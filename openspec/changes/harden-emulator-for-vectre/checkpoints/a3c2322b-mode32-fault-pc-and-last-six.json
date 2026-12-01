@@ -1,0 +1,729 @@
+{
+  "parent": "a3c2322b",
+  "historical": {
+    "ACCEPT62": {
+      "seed": null,
+      "outcomes": {
+        "bcd::bcd_adjusts": "ok",
+        "bmi_forms::bmi_at_bitness_32": "ok",
+        "cases::mode32_movbe_loads_and_stores": "ok",
+        "counters32::the_jcxz_family_tests_ecx": "ok",
+        "counters32::the_loop_family_counts_in_ecx": "ok",
+        "decode::absolute_disp32_is_not_rip_relative": "ok",
+        "decode::arpl_is_not_movsxd": "ok",
+        "decode::inc_and_dec_are_not_rex_prefixes": "ok",
+        "decode::salc_exists_only_outside_long_mode": "ok",
+        "final_forms::the_final_forms_at_bitness_32": "ok",
+        "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode": "ok",
+        "mode32_blind::lea_under_67_computes_a_sixteen_bit_address": "ok",
+        "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "ok",
+        "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "ok",
+        "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "ok",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "ok",
+        "mode32_blind::vzeroupper_and_vzeroall_in_the_mode": "ok",
+        "mode32_forms::the_absolute_accumulator_moves": "ok",
+        "mode32_forms::the_conditional_branches": "ok",
+        "mode32_forms::the_group1_imm8_aliases": "ok",
+        "mode32_forms::the_near_transfers": "ok",
+        "mode32_forms::the_prefixed_arpl": "ok",
+        "mode32_forms::the_segment_pushes": "ok",
+        "mode32_forms::the_sixteen_bit_inc_and_dec": "ok",
+        "mode32_forms::the_stack_memory_forms": "ok",
+        "mode32_residue::ldmxcsr_loads_in_the_mode": "ok",
+        "mode32_residue::the_extended_save_area_in_the_mode": "ok",
+        "mode32_residue::the_faulting_rows_fault_in_the_mode": "ok",
+        "mode32_residue::the_legacy_save_area_in_the_mode": "ok",
+        "mode32_residue::the_mask_destination_compares_in_the_mode": "ok",
+        "mode32_trunc::into_with_overflow_flag_set_faults": "ok",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "ok",
+        "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes": "ok",
+        "shift_cond32::cmovcc_at_bitness_32": "ok",
+        "shift_cond32::double_shifts_at_bitness_32": "ok",
+        "shift_cond32::rotates_at_bitness_32": "ok",
+        "shift_cond32::setcc_at_bitness_32": "ok",
+        "shift_cond32::shifts_at_bitness_32": "ok",
+        "stack32::frame_setup_and_teardown_move_esp_by_four": "ok",
+        "stack32::pusha_and_popa": "ok",
+        "stack32::the_stack_slot_is_four_bytes": "ok",
+        "strings::string_rep_mode32": "ok",
+        "strings::string_repe_mode32": "ok",
+        "strings::string_repne_mode32": "ok",
+        "strings::string_single_mode32": "ok",
+        "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves": "ok",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "ok",
+        "x87_mode32::arithmetic_against_a_register": "ok",
+        "x87_mode32::arithmetic_against_memory": "ok",
+        "x87_mode32::compares": "ok",
+        "x87_mode32::conditional_moves": "ok",
+        "x87_mode32::constants_and_unary_operations": "ok",
+        "x87_mode32::integer_arithmetic": "ok",
+        "x87_mode32::integer_compares_and_classification": "ok",
+        "x87_mode32::integer_conversions": "ok",
+        "x87_mode32::load_the_environment_back": "ok",
+        "x87_mode32::loads_and_stores": "ok",
+        "x87_mode32::packed_decimal_round_trip": "ok",
+        "x87_mode32::partial_remainders_and_transcendentals": "ok",
+        "x87_mode32::save_and_restore_the_whole_state": "ok",
+        "x87_mode32::stack_control_and_the_obsolete_forms": "ok",
+        "x87_mode32::the_control_and_status_words": "ok"
+      },
+      "failures": {},
+      "whp": [
+        [
+          "Bcd",
+          "8",
+          "2560"
+        ],
+        [
+          "Bmi",
+          "13",
+          "4160"
+        ],
+        [
+          "Movbe",
+          "4",
+          "1280"
+        ],
+        [
+          "Jcxz",
+          "2",
+          "640"
+        ],
+        [
+          "Loop",
+          "6",
+          "1920"
+        ],
+        [
+          "Absolute",
+          "4",
+          "1280"
+        ],
+        [
+          "Arpl",
+          "3",
+          "960"
+        ],
+        [
+          "IncDec32",
+          "16",
+          "5120"
+        ],
+        [
+          "Salc",
+          "1",
+          "320"
+        ],
+        [
+          "FinalScalar",
+          "55",
+          "17600"
+        ],
+        [
+          "Lea16",
+          "12",
+          "3840"
+        ],
+        [
+          "PopFlags",
+          "3",
+          "960"
+        ],
+        [
+          "VexDecode",
+          "2",
+          "640"
+        ],
+        [
+          "VexZero",
+          "2",
+          "640"
+        ],
+        [
+          "Moffs",
+          "6",
+          "1920"
+        ],
+        [
+          "Jcc",
+          "32",
+          "10240"
+        ],
+        [
+          "Group1",
+          "8",
+          "2568"
+        ],
+        [
+          "NearTransfer",
+          "4",
+          "1280"
+        ],
+        [
+          "ArplWord",
+          "1",
+          "320"
+        ],
+        [
+          "SegmentPush",
+          "12",
+          "3840"
+        ],
+        [
+          "IncDec16",
+          "16",
+          "5120"
+        ],
+        [
+          "StackMemory",
+          "2",
+          "640"
+        ],
+        [
+          "Mxcsr",
+          "1",
+          "320"
+        ],
+        [
+          "ExtendedSave",
+          "2",
+          "640"
+        ],
+        [
+          "ArchitecturalFault",
+          "3",
+          "960"
+        ],
+        [
+          "LegacySave",
+          "1",
+          "320"
+        ],
+        [
+          "MaskCompare",
+          "2",
+          "640"
+        ],
+        [
+          "Cmovcc",
+          "32",
+          "10240"
+        ],
+        [
+          "DoubleShifts",
+          "10",
+          "5248"
+        ],
+        [
+          "Rotates",
+          "36",
+          "17664"
+        ],
+        [
+          "Setcc",
+          "16",
+          "5120"
+        ],
+        [
+          "Shifts",
+          "36",
+          "17664"
+        ],
+        [
+          "StackFrame",
+          "3",
+          "960"
+        ],
+        [
+          "StackAll",
+          "4",
+          "1280"
+        ],
+        [
+          "StackSlots",
+          "23",
+          "7360"
+        ],
+        [
+          "StringRep",
+          "9",
+          "2880"
+        ],
+        [
+          "StringRepe",
+          "6",
+          "1920"
+        ],
+        [
+          "StringRepne",
+          "6",
+          "1920"
+        ],
+        [
+          "StringOnce",
+          "15",
+          "4800"
+        ],
+        [
+          "VexVector",
+          "39",
+          "12480"
+        ],
+        [
+          "X87",
+          "19",
+          "6080"
+        ],
+        [
+          "X87Memory",
+          "12",
+          "3840"
+        ],
+        [
+          "X87Compare",
+          "17",
+          "5440"
+        ],
+        [
+          "X87ConditionalMove",
+          "8",
+          "2560"
+        ],
+        [
+          "X87Unary",
+          "11",
+          "3520"
+        ],
+        [
+          "X87Integer",
+          "12",
+          "3840"
+        ],
+        [
+          "X87Classify",
+          "7",
+          "2240"
+        ],
+        [
+          "X87Convert",
+          "10",
+          "3200"
+        ],
+        [
+          "X87Env",
+          "2",
+          "640"
+        ],
+        [
+          "X87Transfer",
+          "11",
+          "3520"
+        ],
+        [
+          "X87Bcd",
+          "1",
+          "320"
+        ],
+        [
+          "X87Math",
+          "10",
+          "3200"
+        ],
+        [
+          "X87Save",
+          "2",
+          "640"
+        ],
+        [
+          "X87Stack",
+          "14",
+          "4480"
+        ],
+        [
+          "X87Control",
+          "4",
+          "1280"
+        ]
+      ]
+    },
+    "ACCEPT62B": {
+      "seed": 12345,
+      "outcomes": {
+        "bcd::bcd_adjusts": "ok",
+        "bmi_forms::bmi_at_bitness_32": "ok",
+        "cases::mode32_movbe_loads_and_stores": "ok",
+        "counters32::the_jcxz_family_tests_ecx": "ok",
+        "counters32::the_loop_family_counts_in_ecx": "ok",
+        "decode::absolute_disp32_is_not_rip_relative": "ok",
+        "decode::arpl_is_not_movsxd": "ok",
+        "decode::inc_and_dec_are_not_rex_prefixes": "ok",
+        "decode::salc_exists_only_outside_long_mode": "ok",
+        "final_forms::the_final_forms_at_bitness_32": "ok",
+        "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode": "ok",
+        "mode32_blind::lea_under_67_computes_a_sixteen_bit_address": "ok",
+        "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "ok",
+        "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "ok",
+        "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "ok",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "ok",
+        "mode32_blind::vzeroupper_and_vzeroall_in_the_mode": "ok",
+        "mode32_forms::the_absolute_accumulator_moves": "ok",
+        "mode32_forms::the_conditional_branches": "ok",
+        "mode32_forms::the_group1_imm8_aliases": "ok",
+        "mode32_forms::the_near_transfers": "ok",
+        "mode32_forms::the_prefixed_arpl": "ok",
+        "mode32_forms::the_segment_pushes": "ok",
+        "mode32_forms::the_sixteen_bit_inc_and_dec": "ok",
+        "mode32_forms::the_stack_memory_forms": "ok",
+        "mode32_residue::ldmxcsr_loads_in_the_mode": "ok",
+        "mode32_residue::the_extended_save_area_in_the_mode": "ok",
+        "mode32_residue::the_faulting_rows_fault_in_the_mode": "ok",
+        "mode32_residue::the_legacy_save_area_in_the_mode": "ok",
+        "mode32_residue::the_mask_destination_compares_in_the_mode": "ok",
+        "mode32_trunc::into_with_overflow_flag_set_faults": "ok",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "ok",
+        "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes": "ok",
+        "shift_cond32::cmovcc_at_bitness_32": "ok",
+        "shift_cond32::double_shifts_at_bitness_32": "ok",
+        "shift_cond32::rotates_at_bitness_32": "ok",
+        "shift_cond32::setcc_at_bitness_32": "ok",
+        "shift_cond32::shifts_at_bitness_32": "ok",
+        "stack32::frame_setup_and_teardown_move_esp_by_four": "ok",
+        "stack32::pusha_and_popa": "ok",
+        "stack32::the_stack_slot_is_four_bytes": "ok",
+        "strings::string_rep_mode32": "ok",
+        "strings::string_repe_mode32": "ok",
+        "strings::string_repne_mode32": "ok",
+        "strings::string_single_mode32": "ok",
+        "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves": "ok",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "ok",
+        "x87_mode32::arithmetic_against_a_register": "ok",
+        "x87_mode32::arithmetic_against_memory": "ok",
+        "x87_mode32::compares": "ok",
+        "x87_mode32::conditional_moves": "ok",
+        "x87_mode32::constants_and_unary_operations": "ok",
+        "x87_mode32::integer_arithmetic": "ok",
+        "x87_mode32::integer_compares_and_classification": "ok",
+        "x87_mode32::integer_conversions": "ok",
+        "x87_mode32::load_the_environment_back": "ok",
+        "x87_mode32::loads_and_stores": "ok",
+        "x87_mode32::packed_decimal_round_trip": "ok",
+        "x87_mode32::partial_remainders_and_transcendentals": "ok",
+        "x87_mode32::save_and_restore_the_whole_state": "ok",
+        "x87_mode32::stack_control_and_the_obsolete_forms": "ok",
+        "x87_mode32::the_control_and_status_words": "ok"
+      },
+      "failures": {},
+      "whp": [
+        [
+          "Bcd",
+          "8",
+          "2560"
+        ],
+        [
+          "Bmi",
+          "13",
+          "4160"
+        ],
+        [
+          "Movbe",
+          "4",
+          "1280"
+        ],
+        [
+          "Jcxz",
+          "2",
+          "640"
+        ],
+        [
+          "Loop",
+          "6",
+          "1920"
+        ],
+        [
+          "Absolute",
+          "4",
+          "1280"
+        ],
+        [
+          "Arpl",
+          "3",
+          "960"
+        ],
+        [
+          "IncDec32",
+          "16",
+          "5120"
+        ],
+        [
+          "Salc",
+          "1",
+          "320"
+        ],
+        [
+          "FinalScalar",
+          "55",
+          "17600"
+        ],
+        [
+          "Lea16",
+          "12",
+          "3840"
+        ],
+        [
+          "PopFlags",
+          "3",
+          "960"
+        ],
+        [
+          "VexDecode",
+          "2",
+          "640"
+        ],
+        [
+          "VexZero",
+          "2",
+          "640"
+        ],
+        [
+          "Moffs",
+          "6",
+          "1920"
+        ],
+        [
+          "Jcc",
+          "32",
+          "10240"
+        ],
+        [
+          "Group1",
+          "8",
+          "2568"
+        ],
+        [
+          "NearTransfer",
+          "4",
+          "1280"
+        ],
+        [
+          "ArplWord",
+          "1",
+          "320"
+        ],
+        [
+          "SegmentPush",
+          "12",
+          "3840"
+        ],
+        [
+          "IncDec16",
+          "16",
+          "5120"
+        ],
+        [
+          "StackMemory",
+          "2",
+          "640"
+        ],
+        [
+          "Mxcsr",
+          "1",
+          "320"
+        ],
+        [
+          "ExtendedSave",
+          "2",
+          "640"
+        ],
+        [
+          "ArchitecturalFault",
+          "3",
+          "960"
+        ],
+        [
+          "LegacySave",
+          "1",
+          "320"
+        ],
+        [
+          "MaskCompare",
+          "2",
+          "640"
+        ],
+        [
+          "Cmovcc",
+          "32",
+          "10240"
+        ],
+        [
+          "DoubleShifts",
+          "10",
+          "5248"
+        ],
+        [
+          "Rotates",
+          "36",
+          "17664"
+        ],
+        [
+          "Setcc",
+          "16",
+          "5120"
+        ],
+        [
+          "Shifts",
+          "36",
+          "17664"
+        ],
+        [
+          "StackFrame",
+          "3",
+          "960"
+        ],
+        [
+          "StackAll",
+          "4",
+          "1280"
+        ],
+        [
+          "StackSlots",
+          "23",
+          "7360"
+        ],
+        [
+          "StringRep",
+          "9",
+          "2880"
+        ],
+        [
+          "StringRepe",
+          "6",
+          "1920"
+        ],
+        [
+          "StringRepne",
+          "6",
+          "1920"
+        ],
+        [
+          "StringOnce",
+          "15",
+          "4800"
+        ],
+        [
+          "VexVector",
+          "39",
+          "12480"
+        ],
+        [
+          "X87",
+          "19",
+          "6080"
+        ],
+        [
+          "X87Memory",
+          "12",
+          "3840"
+        ],
+        [
+          "X87Compare",
+          "17",
+          "5440"
+        ],
+        [
+          "X87ConditionalMove",
+          "8",
+          "2560"
+        ],
+        [
+          "X87Unary",
+          "11",
+          "3520"
+        ],
+        [
+          "X87Integer",
+          "12",
+          "3840"
+        ],
+        [
+          "X87Classify",
+          "7",
+          "2240"
+        ],
+        [
+          "X87Convert",
+          "10",
+          "3200"
+        ],
+        [
+          "X87Env",
+          "2",
+          "640"
+        ],
+        [
+          "X87Transfer",
+          "11",
+          "3520"
+        ],
+        [
+          "X87Bcd",
+          "1",
+          "320"
+        ],
+        [
+          "X87Math",
+          "10",
+          "3200"
+        ],
+        [
+          "X87Save",
+          "2",
+          "640"
+        ],
+        [
+          "X87Stack",
+          "14",
+          "4480"
+        ],
+        [
+          "X87Control",
+          "4",
+          "1280"
+        ]
+      ]
+    }
+  },
+  "hardware": {
+    "whp_groups": 55,
+    "pe32_groups": 7,
+    "independent_faults": [
+      "form=0 vector=6 error_valid=0 error=0 cpl=3 pc=10000 sp=20c00 flags=a02",
+      "form=1 vector=13 error_valid=1 error=0 cpl=3 pc=10000 sp=20c00 flags=a02",
+      "form=2 vector=13 error_valid=1 error=0 cpl=3 pc=10000 sp=20c00 flags=a02"
+    ],
+    "win32_rows": 120,
+    "win32_table_sha256": "59902d1901c0b34735fe899c1b2042a0c0882744981b5ed9054e250c465513d6"
+  },
+  "public_api": {
+    "FAULT-RED": [
+      "test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    ],
+    "FAULT-GREEN": [
+      "test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.02s",
+      "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    ],
+    "FAULT-RESTORED": [
+      "test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    ],
+    "API-x86_64-pc-windows-msvc": [
+      "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+    ],
+    "API-i686-pc-windows-msvc": [
+      "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+    ]
+  },
+  "release_accepted": false
+}
