@@ -162,8 +162,8 @@ library build on another host is not evidence of that gate passing.
 
 | Input | Use | Boundary |
 |---|---|---|
-| 64-bit Windows PE / x64 dump context | `FunctionExecutor` Win64 fixed calls; `execute_win64_variadic_function` for a variadic prototype | Name the return convention. Use the floating or aggregate reader when applicable, not an integer register by default. |
-| 32-bit Windows PE / x86 dump context | `execute_win32_function` and a known `Abi`: `Cdecl32`, `Stdcall32`, `Thiscall32`, or `Fastcall32` | Pass Win32 arguments and the correct stack cleanup convention. x64 is **not** a Win32 ABI. |
+| 64-bit Windows PE / x64 dump context | `execute_function_with_return_outcome` for fixed calls; `execute_win64_variadic_function_with_outcome` for a variadic prototype | Name the return convention. Use the floating or aggregate reader when applicable, not an integer register by default. |
+| 32-bit Windows PE / x86 dump context | `execute_win32_function_with_outcome` and a known `Abi`: `Cdecl32`, `Stdcall32`, `Thiscall32`, or `Fastcall32` | Pass Win32 arguments and the correct stack cleanup convention. x64 is **not** a Win32 ABI. |
 | WOW64 capture | Choose the captured context of the required width | The native view is not the 32-bit thread state. Cross-mode execution is not supplied by switching the ABI argument. |
 | ARM64 Windows image/context | Not an executable guest in rdex | Refused, not coerced to x64. |
 | Raw CPU, no Windows loader | `EngineMode::Mode16`, `Mode32`, or `Mode64` | Mode16 uses a flat address space, not a real-mode machine. Mode32/64 do not imply a complete CPU, OS or full ISA coverage. |
@@ -197,11 +197,13 @@ fn read_pair(
     exec.enable_tracing(false);
     let arch = process.get_architecture();
     let scalar = match arch {
-        ProcessArchitecture::X86 => exec.execute_win32_function(
+        ProcessArchitecture::X86 => exec.execute_win32_function_with_outcome(
             scalar_va, Abi::Cdecl32, vec![], ReturnKind::InRegister,
-        )?.eax,
+        )?.require_return()?.eax,
         ProcessArchitecture::X64 => {
-            exec.execute_function(scalar_va, vec![])?;
+            exec.execute_function_with_return_outcome(
+                scalar_va, vec![], ReturnKind::InRegister,
+            )?.require_return()?;
             exec.get_return_value() as u32
         }
         ProcessArchitecture::Arm64 => return Err("unsupported guest".into()),
@@ -211,9 +213,11 @@ fn read_pair(
     let mut bytes = [0; 3];
     let kind = ReturnKind::ViaHiddenPointer { size: bytes.len() };
     if arch == ProcessArchitecture::X86 {
-        exec.execute_win32_function(struct_va, Abi::Cdecl32, vec![], kind)?;
+        exec.execute_win32_function_with_outcome(struct_va, Abi::Cdecl32, vec![], kind)?
+            .require_return()?;
     } else {
-        exec.execute_function_with_return(struct_va, vec![], kind)?;
+        exec.execute_function_with_return_outcome(struct_va, vec![], kind)?
+            .require_return()?;
     }
     exec.read_return_struct_into(&mut bytes)?;
     Ok((scalar, bytes))
@@ -225,7 +229,7 @@ fn read_pair(
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Read outputs only after the corresponding call succeeds. A register return has
+Read outputs only after the corresponding call reaches its return address. A register return has
 no hidden result slot. An absent slot or a wrong buffer length leaves the
 buffer unchanged; after a guest memory read error discard its contents.
 `reset_call_stack` resets the call-site SP, not the memory overlay.
@@ -234,12 +238,9 @@ not a complete CPU reset. Use a fresh worker if `requires_discard()` is true.
 
 ### Distinguish a returned value from an early stop
 
-When using the opt-in `stop_on_declined` fault-hook policy, prefer
-`execute_function_with_return_outcome` (fixed Win64 call),
-`execute_win64_variadic_function_with_outcome` or
-`execute_win32_function_with_outcome` (explicit Win32 ABI). The old methods
-still report results and errors as before, including the legacy clean-stop
-behavior. With an outcome method:
+Use the `*_outcome` method for your guest ABI for direct integration,
+whether or not you opt in to the `stop_on_declined` policy. Do not infer
+completion from the absence of an error or by reading CPU registers:
 
 - `FunctionCallOutcome::ReachedReturnAddress(_)` means the invocation
   reached its return sentinel; it is not proof of which instruction did so.
@@ -249,6 +250,12 @@ behavior. With an outcome method:
   state; hidden-result and FString addresses are not published for this call.
 - `Err(..)` is still an error, not a clean stop. Include a wildcard in matches
   outside rdex because the outcome enum is non-exhaustive.
+
+If the caller needs a completed value or an error, call `require_return()`
+on the outcome, as in the examples. It converts a clean early stop into a typed
+`FunctionStoppedEarly` error, preserving RIP. The shorter call methods now
+apply the same rule internally: callers that used `Ok` to collect declined
+pages should switch to `*_outcome` and inspect the `StoppedEarly` branch.
 
 See [the scoped execution audit](EXECUTION-FAULT-SCOPE.md) for what has been
 hardware-checked around fault and resume and what is outside that claim.
@@ -273,11 +280,13 @@ use rdex::{Abi, FunctionExecutor, ProcessArchitecture, ReturnKind};
 // This guest returns a C int. Use the call result appropriate to its ABI.
 let convert = |exec: &mut FunctionExecutor<'_>| -> Result<i32, Box<dyn std::error::Error>> {
     Ok(match exec.vm_context.architecture() {
-        ProcessArchitecture::X86 => exec.execute_win32_function(
+        ProcessArchitecture::X86 => exec.execute_win32_function_with_outcome(
             entry, Abi::Cdecl32, vec![], ReturnKind::InRegister,
-        )?.eax as i32,
+        )?.require_return()?.eax as i32,
         ProcessArchitecture::X64 => {
-            exec.execute_function(entry, vec![])?;
+            exec.execute_function_with_return_outcome(
+                entry, vec![], ReturnKind::InRegister,
+            )?.require_return()?;
             exec.get_return_value() as i32
         }
         ProcessArchitecture::Arm64 => return Err("unsupported guest".into()),

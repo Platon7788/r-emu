@@ -28,19 +28,16 @@ fn export(pe: &PeProcess, name: &str) -> Result<u64> {
         .ok_or_else(|| "export VA overflow".into())
 }
 
-fn returned(e: &FunctionExecutor<'_>) -> Result<()> {
-    if e.vm_context.engine.cpu.rip != e.vm_context.layout.return_sentinel() {
-        return Err("guest stopped before returning to the caller".into());
-    }
-    Ok(())
-}
-
 fn check(scalar: &Path, variadic: &Path) -> Result<(u64, u32, u32)> {
     use ArgumentType::{Float, Float32, Integer};
     let scalar = open(scalar)?;
     let mut e = FunctionExecutor::new(&scalar)?;
-    e.execute_function(export(&scalar, "probe_double")?, vec![])?;
-    returned(&e)?;
+    e.execute_function_with_return_outcome(
+        export(&scalar, "probe_double")?,
+        vec![],
+        ReturnKind::InRegister,
+    )?
+    .require_return()?;
     let bits = e.win64_scalar_registers()?.xmm0_f64().to_bits();
     if bits != 123.625_f64.to_bits() {
         return Err(format!("probe_double returned bits {bits:#018x}").into());
@@ -48,17 +45,21 @@ fn check(scalar: &Path, variadic: &Path) -> Result<(u64, u32, u32)> {
 
     let score = open(variadic)?;
     let mut e = FunctionExecutor::new(&score)?;
-    e.execute_function(export(&score, "reference_score")?, vec![])?;
-    returned(&e)?;
+    e.execute_function_with_return_outcome(
+        export(&score, "reference_score")?,
+        vec![],
+        ReturnKind::InRegister,
+    )?
+    .require_return()?;
     let reference = e.get_return_value() as u32;
     e.reset_for_reuse()?;
-    e.execute_win64_variadic_function(
+    e.execute_win64_variadic_function_with_outcome(
         export(&score, "variadic_score")?,
         vec![Float32(1.25), Integer(3)],
         vec![Float32(2.5), Float(-3.5), Float32(4.25)],
         ReturnKind::InRegister,
-    )?;
-    returned(&e)?;
+    )?
+    .require_return()?;
     let direct = e.win64_scalar_registers()?.rax as u32;
     if direct != 87 || direct != reference {
         return Err(format!(

@@ -5,7 +5,7 @@ performance comparison, or a full release qualification.
 
 | Area | Qualified scope | Do not infer |
 |---|---|---|
-| Win32 / Win64 call completion | The opt-in typed `FunctionExecutor` methods separate reaching the configured return sentinel from a clean stop before it; legacy methods keep their behavior. A stopped call supplies an observed guest IP, not a return value. | The sentinel alone cannot identify the opcode that reached it. Registers and guest writes are diagnostic state, not a transaction that rolls back on stop. |
+| Win32 / Win64 call completion | Use the typed `FunctionExecutor` methods to distinguish reaching the return sentinel from a clean early stop. The shorter methods run the same path and refuse an incomplete call with `FunctionStoppedEarly`. A stopped call supplies an observed guest IP, not a return value. | The sentinel alone cannot identify the opcode that reached it. Registers and guest writes are diagnostic state, not a transaction that rolls back on stop. |
 | AVX2 gather | Paired actual Win64 silicon and direct Remu64 `9f07dbf0`: 64 cases per side, for VEX.L=1 `VPGATHERDD`, `VPGATHERDQ` and `VPGATHERQD`. Active faults and nonzero masks with a clear sign bit were exercised at every live lane, twice. Each mandatory completed lane and the faulting lane were checked before resuming from the same RIP after data changes. Both complete physical YMM registers and terminal masks were checked. | Optional progress above the faulting lane need not match hardware order. This receipt does not cover `VPGATHERQQ`, floating gathers, protected individual elements straddling a page, or native Mode32 execution. |
 | x87 FIP | Native Win64 Ryzen observation: two forms, `FISTP m32int` to a read-only page and `FLD m64fp` from a no-access page, preserve the prior FIP on access failure and record their own on success. A deferred arithmetic exception is recorded by its producer; an instruction that merely encounters an already-pending `#MF` does not replace that producer's FIP. | The native data-access result is not a PE32 or cross-vendor hardware qualification. It does not claim support for x87 FDP/FOP and their selectors, a synthesized Windows x87 exception frame, or stronger snapshot guarantees from `FXSAVE`/XSAVE. |
 
@@ -36,5 +36,5 @@ description is in [AMD64 APM Vol. 1, §6.2.5.1](https://docs.amd.com/api/khub/do
   observer-loss control, and the original run ledger. The permanent
   emulator regression is `cargo test -p remu64 --test x87_fault_fip_test`.
 - `cargo test -p rdex --test function_outcome_test` tests the public contract
-  as a direct Rust client, including the difference from opt-in legacy clean
-  stop and the absence of a stale result after a stopped call.
+  as a direct Rust client, including strict handling of opt-in clean stops and
+  the absence of a stale result after a stopped call.

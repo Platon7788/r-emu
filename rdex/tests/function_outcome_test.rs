@@ -4,7 +4,9 @@
 mod pe_fixture;
 
 use pe_fixture::{Fixture, Section, TEXT_RVA};
-use rdex::{Abi, FunctionCallOutcome, FunctionExecutor, PeProcess, ReturnKind, Win32StackMismatch};
+use rdex::{
+    Abi, FunctionCallOutcome, FunctionExecutor, FunctionStoppedEarly, PeProcess, ReturnKind,
+};
 use remu64::Register;
 
 const REFUSED: u64 = 0x28_0000;
@@ -40,28 +42,44 @@ fn opted_in(e: &mut FunctionExecutor<'_>) {
 }
 
 #[test]
-fn legacy_win64_clean_stop_does_not_prove_a_return() {
-    let pe = process(64);
-    let ip = pe.base() + u64::from(TEXT_RVA);
-    let mut e = FunctionExecutor::new(&pe).unwrap();
-    opted_in(&mut e);
+fn fixed_and_variadic_win64_entry_points_never_treat_a_stop_as_a_return() {
+    let mut silently_succeeded = Vec::new();
+    for with_environment in [false, true] {
+        let pe = process(64);
+        let ip = pe.base() + u64::from(TEXT_RVA);
+        let mut e = FunctionExecutor::new(&pe).unwrap();
+        opted_in(&mut e);
+        if with_environment {
+            e.install_windows_environment().unwrap();
+        }
+        for kind in ["scalar", "aggregate", "variadic"] {
+            e.reset_call_stack();
+            let result = match kind {
+                "scalar" => e.execute_function(ip + STOP_AT, vec![]),
+                "aggregate" => e.execute_function_with_return(ip + STOP_AT, vec![], HIDDEN),
+                _ => e.execute_win64_variadic_function(ip + STOP_AT, vec![], vec![], HIDDEN),
+            };
+            assert_eq!(e.declined_pages().last(), Some(&REFUSED));
+            assert_ne!(
+                e.vm_context.engine.reg_read(Register::RIP),
+                e.vm_context.layout.return_sentinel()
+            );
+            if result.is_ok() || e.return_slot().is_some() {
+                silently_succeeded.push((with_environment, kind));
+            }
+            if let Err(error) = result {
+                assert_eq!(
+                    error
+                        .downcast_ref::<FunctionStoppedEarly>()
+                        .map(|stop| stop.rip),
+                    Some(e.vm_context.engine.reg_read(Register::RIP))
+                );
+            }
+        }
+    }
     assert!(
-        e.execute_function_with_return(
-            ip + STOP_AT,
-            vec![],
-            ReturnKind::ViaHiddenPointer { size: 12 },
-        )
-        .is_ok()
-    );
-    assert_eq!(e.declined_pages(), &[REFUSED]);
-    assert!(e.vm_context.engine.stop_requested());
-    assert_ne!(
-        e.vm_context.engine.reg_read(Register::RIP),
-        e.vm_context.layout.return_sentinel()
-    );
-    assert!(
-        e.return_slot().is_some(),
-        "legacy publication remains compatible"
+        silently_succeeded.is_empty(),
+        "false completion: {silently_succeeded:?}"
     );
 }
 
@@ -129,12 +147,24 @@ fn typed_win32_preserves_completion_and_does_not_apply_esp_checks_to_stops() {
         assert!(e.return_slot().is_none());
         assert_eq!(e.declined_pages(), &[REFUSED]);
         e.reset_call_stack();
-        let legacy = e
+        let incomplete = e
             .execute_win32_function(ip + STOP_AT, Abi::Cdecl32, vec![], HIDDEN)
             .unwrap_err();
-        assert!(
-            legacy.downcast_ref::<Win32StackMismatch>().is_some(),
-            "{legacy:#}"
+        assert_eq!(
+            incomplete
+                .downcast_ref::<FunctionStoppedEarly>()
+                .map(|stop| stop.rip),
+            Some(rip),
+            "an unfinished call is not a stack mismatch: {incomplete:#}",
+        );
+        assert!(e.return_slot().is_none());
+        e.reset_call_stack();
+        let incomplete = e.execute_function(ip + STOP_AT, vec![]).unwrap_err();
+        assert_eq!(
+            incomplete
+                .downcast_ref::<FunctionStoppedEarly>()
+                .map(|stop| stop.rip),
+            Some(rip),
         );
         e.reset_call_stack();
         let done = e
@@ -143,6 +173,18 @@ fn typed_win32_preserves_completion_and_does_not_apply_esp_checks_to_stops() {
         assert_eq!(done, FunctionCallOutcome::ReachedReturnAddress(()));
         assert_eq!(e.vm_context.engine.reg_read(Register::EAX), 42);
     }
+}
+
+#[test]
+fn require_return_only_releases_the_completed_value() {
+    let value = FunctionCallOutcome::ReachedReturnAddress(42)
+        .require_return()
+        .unwrap();
+    assert_eq!(value, 42);
+    let early = FunctionCallOutcome::<u64>::StoppedEarly { rip: 0x4422 }
+        .require_return()
+        .unwrap_err();
+    assert_eq!(early.rip, 0x4422);
 }
 
 #[test]

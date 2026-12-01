@@ -49,6 +49,7 @@ impl std::error::Error for IncompleteEnvironmentInstall {}
 /// Completion of a checked function invocation, not merely a clean run stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[must_use = "check whether the function reached its return address before using its result"]
 pub enum FunctionCallOutcome<T> {
     /// Execution reached the invocation's return sentinel. This does not
     /// identify the opcode that reached the address.
@@ -59,6 +60,36 @@ pub enum FunctionCallOutcome<T> {
         /// Guest instruction pointer observed at the end of the run.
         rip: u64,
     },
+}
+
+/// A checked guest call stopped without reaching its return address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FunctionStoppedEarly {
+    /// Guest instruction pointer observed at the end of the run.
+    pub rip: u64,
+}
+
+impl std::fmt::Display for FunctionStoppedEarly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "guest call stopped at {:#x} before reaching its return address",
+            self.rip
+        )
+    }
+}
+
+impl std::error::Error for FunctionStoppedEarly {}
+
+impl<T> FunctionCallOutcome<T> {
+    /// Require completion before using the return value.
+    pub fn require_return(self) -> std::result::Result<T, FunctionStoppedEarly> {
+        match self {
+            Self::ReachedReturnAddress(value) => Ok(value),
+            Self::StoppedEarly { rip } => Err(FunctionStoppedEarly { rip }),
+        }
+    }
 }
 
 /// An owned snapshot of the two register locations used for ordinary Win64
@@ -590,7 +621,7 @@ impl<'a> FunctionExecutor<'a> {
     /// Call `function_address` with `args`, for a callee that returns its value
     /// in a register.
     ///
-    /// At 32 bits this legacy entry accepts only an empty argument list and
+    /// At 32 bits this convenience method accepts only an empty argument list and
     /// builds the same frame as a zero-argument [`Abi::Cdecl32`] call. Arguments
     /// (including `this`) require [`execute_win32_function`](Self::execute_win32_function)
     /// with an explicit ABI rather than an inferred Win64 register assignment.
@@ -617,55 +648,52 @@ impl<'a> FunctionExecutor<'a> {
     /// For [`ReturnKind::ViaHiddenPointer`] this allocates the return block in
     /// guest memory, passes its address as the hidden first argument, and
     /// leaves it addressable through
-    /// [`read_return_struct`](Self::read_return_struct) once the call is over.
+    /// [`read_return_struct`](Self::read_return_struct) after normal completion.
+    /// A clean stop is a [`FunctionStoppedEarly`] error. Use
+    /// [`execute_function_with_return_outcome`](Self::execute_function_with_return_outcome)
+    /// to handle it explicitly without converting it into an error.
     pub fn execute_function_with_return(
         &mut self,
         function_address: u64,
         args: Vec<ArgumentType>,
         return_kind: ReturnKind,
     ) -> Result<()> {
-        if self.vm_context.architecture() == ProcessArchitecture::X86 {
-            // No declared or hidden arguments: all four 32-bit conventions
-            // agree on this frame. Do not guess an ABI for anything else, and
-            // refuse before the Win64 marshaller can alter registers or memory.
-            Self::check_x86_compatibility_args(&args, return_kind)?;
-            return self
-                .execute_win32_function_inner(
-                    function_address,
-                    Abi::Cdecl32,
-                    Vec::new(),
-                    return_kind,
-                    true,
-                )
-                .map(|_| ());
-        }
-
-        self.execute_win64_frame(
-            function_address,
-            Win64Arguments::Fixed(args),
-            return_kind,
-            true,
-        )
-        .map(|_| ())
+        self.execute_fixed_call(function_address, args, return_kind, true)?
+            .require_return()
+            .map_err(Into::into)
     }
 
-    /// Like the legacy fixed-argument call, but distinguishes a clean early
-    /// stop from reaching the return address. Does not publish hidden result
-    /// or output-string addresses on a stopped run.
+    /// Call a fixed-argument function and report whether it reached its return
+    /// address. Hidden result and output-string addresses are not published
+    /// on a stopped run. For an explicit Win32 ABI, use
+    /// [`execute_win32_function_with_outcome`](Self::execute_win32_function_with_outcome).
     pub fn execute_function_with_return_outcome(
         &mut self,
         function_address: u64,
         args: Vec<ArgumentType>,
         return_kind: ReturnKind,
     ) -> Result<FunctionCallOutcome<()>> {
+        self.execute_fixed_call(function_address, args, return_kind, false)
+    }
+
+    fn execute_fixed_call(
+        &mut self,
+        function_address: u64,
+        args: Vec<ArgumentType>,
+        return_kind: ReturnKind,
+        trace_win32_summary: bool,
+    ) -> Result<FunctionCallOutcome<()>> {
         if self.vm_context.architecture() == ProcessArchitecture::X86 {
+            // All four 32-bit conventions agree on the no-argument frame.
+            // Refuse any other signature before changing registers or memory.
             Self::check_x86_compatibility_args(&args, return_kind)?;
             return self
-                .execute_win32_function_with_outcome(
+                .execute_win32_function_inner(
                     function_address,
                     Abi::Cdecl32,
                     vec![],
                     return_kind,
+                    trace_win32_summary,
                 )
                 .map(|end| match end {
                     FunctionCallOutcome::ReachedReturnAddress(_) => {
@@ -677,18 +705,13 @@ impl<'a> FunctionExecutor<'a> {
                 });
         }
 
-        self.execute_win64_frame(
-            function_address,
-            Win64Arguments::Fixed(args),
-            return_kind,
-            false,
-        )
+        self.execute_win64_frame(function_address, Win64Arguments::Fixed(args), return_kind)
     }
 
     fn check_x86_compatibility_args(args: &[ArgumentType], return_kind: ReturnKind) -> Result<()> {
         if !args.is_empty() || return_kind != ReturnKind::InRegister {
             bail!(
-                "an x86 call with {} argument(s) and {return_kind:?} must use execute_win32_function with an explicit 32-bit Abi and Win32Argument values",
+                "an x86 call with {} argument(s) and {return_kind:?} must use execute_win32_function_with_outcome with an explicit 32-bit Abi and Win32Argument values",
                 args.len()
             );
         }
@@ -702,7 +725,8 @@ impl<'a> FunctionExecutor<'a> {
     /// including when it spills to the stack. Supply integer arguments with
     /// the signedness/value required by the C prototype and default promotions.
     /// Hidden return pointers are inserted by `return_kind`, not by the caller.
-    /// Rejects an x86 process before changing the current frame.
+    /// Rejects an x86 process before changing the current frame. A clean stop
+    /// is a [`FunctionStoppedEarly`] error.
     pub fn execute_win64_variadic_function(
         &mut self,
         function_address: u64,
@@ -710,16 +734,14 @@ impl<'a> FunctionExecutor<'a> {
         tail: Vec<ArgumentType>,
         return_kind: ReturnKind,
     ) -> Result<()> {
-        if self.vm_context.architecture() != ProcessArchitecture::X64 {
-            bail!("execute_win64_variadic_function requires a Win64 process");
-        }
-        self.execute_win64_frame(
+        self.execute_win64_variadic_function_with_outcome(
             function_address,
-            Win64Arguments::Variadic { named, tail },
+            named,
+            tail,
             return_kind,
-            true,
-        )
-        .map(|_| ())
+        )?
+        .require_return()
+        .map_err(Into::into)
     }
 
     /// Variadic Win64 call with an explicit completion outcome; like the
@@ -738,7 +760,6 @@ impl<'a> FunctionExecutor<'a> {
             function_address,
             Win64Arguments::Variadic { named, tail },
             return_kind,
-            false,
         )
     }
 
@@ -747,7 +768,6 @@ impl<'a> FunctionExecutor<'a> {
         function_address: u64,
         args: Win64Arguments,
         return_kind: ReturnKind,
-        legacy_publish_on_stop: bool,
     ) -> Result<FunctionCallOutcome<()>> {
         self.check_environment_install()?;
         let return_address = self.vm_context.layout.return_sentinel();
@@ -782,14 +802,10 @@ impl<'a> FunctionExecutor<'a> {
             &mut hooks,
         )?;
 
-        let completion = match end {
-            RunEnd::Reached => FunctionCallOutcome::ReachedReturnAddress(()),
-            RunEnd::Stopped => FunctionCallOutcome::StoppedEarly {
+        if end == RunEnd::Stopped {
+            return Ok(FunctionCallOutcome::StoppedEarly {
                 rip: self.vm_context.engine.reg_read(Register::RIP),
-            },
-        };
-        if !legacy_publish_on_stop && end == RunEnd::Stopped {
-            return Ok(completion);
+            });
         }
 
         if hooks.tracer.is_enabled() {
@@ -806,7 +822,7 @@ impl<'a> FunctionExecutor<'a> {
             (Some(address), ReturnKind::ViaHiddenPointer { size }) => Some((address, size)),
             _ => None,
         };
-        Ok(completion)
+        Ok(FunctionCallOutcome::ReachedReturnAddress(()))
     }
 
     /// Call `function_address` under one of the four 32-bit conventions, with
@@ -828,9 +844,10 @@ impl<'a> FunctionExecutor<'a> {
     /// not padded — the *return value is unaffected* and the damage is a guest
     /// ESP wrong by the difference, with the corruption surfacing far from its
     /// cause. Nothing else in a call's result can see that, so it is checked
-    /// here, once, for every 32-bit call this crate makes. On disagreement the
+    /// here, once, for every 32-bit call that reaches its return address. On disagreement the
     /// error can be downcast to [`Win32StackMismatch`]; other execution errors
-    /// retain their own causes.
+    /// retain their own causes. A clean stop is [`FunctionStoppedEarly`],
+    /// not a stack mismatch.
     pub fn execute_win32_function(
         &mut self,
         function_address: u64,
@@ -838,7 +855,9 @@ impl<'a> FunctionExecutor<'a> {
         args: Vec<Win32Argument>,
         return_kind: ReturnKind,
     ) -> Result<Win32CallOutcome> {
-        self.execute_win32_function_inner(function_address, abi, args, return_kind, false)
+        self.execute_win32_function_with_outcome(function_address, abi, args, return_kind)?
+            .require_return()
+            .map_err(Into::into)
     }
 
     /// Like the explicit Win32 call, but a clean stop before the return
@@ -851,21 +870,11 @@ impl<'a> FunctionExecutor<'a> {
         args: Vec<Win32Argument>,
         return_kind: ReturnKind,
     ) -> Result<FunctionCallOutcome<Win32CallOutcome>> {
-        let (marshalled, end, _) =
-            self.run_win32_frame(function_address, abi, args, return_kind)?;
-        match end {
-            RunEnd::Reached => self
-                .finish_win32_frame(marshalled, abi, return_kind, None)
-                .map(FunctionCallOutcome::ReachedReturnAddress),
-            RunEnd::Stopped => Ok(FunctionCallOutcome::StoppedEarly {
-                rip: self.vm_context.engine.reg_read(Register::RIP),
-            }),
-        }
+        self.execute_win32_function_inner(function_address, abi, args, return_kind, false)
     }
 
     // Share the complete 32-bit call path, including metadata and ESP checks.
-    // Only the legacy entry prints a per-call trace summary; the explicit
-    // public entry has never printed one.
+    // The register-only convenience entry retains its per-call trace summary.
     fn execute_win32_function_inner(
         &mut self,
         function_address: u64,
@@ -873,15 +882,22 @@ impl<'a> FunctionExecutor<'a> {
         args: Vec<Win32Argument>,
         return_kind: ReturnKind,
         trace_summary: bool,
-    ) -> Result<Win32CallOutcome> {
-        let (marshalled, _, instructions) =
+    ) -> Result<FunctionCallOutcome<Win32CallOutcome>> {
+        let (marshalled, end, instructions) =
             self.run_win32_frame(function_address, abi, args, return_kind)?;
-        self.finish_win32_frame(
-            marshalled,
-            abi,
-            return_kind,
-            trace_summary.then_some(instructions),
-        )
+        match end {
+            RunEnd::Reached => self
+                .finish_win32_frame(
+                    marshalled,
+                    abi,
+                    return_kind,
+                    trace_summary.then_some(instructions),
+                )
+                .map(FunctionCallOutcome::ReachedReturnAddress),
+            RunEnd::Stopped => Ok(FunctionCallOutcome::StoppedEarly {
+                rip: self.vm_context.engine.reg_read(Register::RIP),
+            }),
+        }
     }
 
     fn run_win32_frame(
