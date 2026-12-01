@@ -2349,20 +2349,24 @@ unmasked the engine reports `UnsupportedInstruction` instead of simulating
 pending #MF delivery. When both operands are occupied the predicate selects
 the full 80-bit value. See the [native observation and reproduction](../openspec/changes/harden-emulator-for-vectre/checkpoints/2f423dc6-fcmov-tags.md).
 
-**x87 stores to memory.** For `FIST`, `FISTP` and `FISTTP`, masked inexact
-conversion sets sticky PE; C1 is set only when rounding increased the
-magnitude (never for truncation). A masked invalid conversion writes the
-integer indefinite and sets IE; an empty ST(0) also sets SF. If this
-instruction would raise an **unmasked** invalid or precision exception,
-Remu64 reports `UnsupportedInstruction` before storing or popping. In
-particular, native hardware may complete a store with a precision exception
-pending; the refusal is not an implementation of deferred #MF delivery.
+**x87 integer and packed-decimal stores.** FIST/FISTP/FISTTP and FBSTP
+publish the rounded result and sticky PE after a successful inexact store.
+C1 reports an increase in the rounded magnitude, not the signed value.
+A precision-unmasked store completes, including its requested pop; the
+next waiting x87 instruction reports `FaultsInUserMode` (#MF). An
+invalid-unmasked store checks destination write permissions first but does
+not write or pop. It leaves IE pending (also SF for an empty stack).
+Masked invalid conversions store the appropriate indefinite instead.
 
-A rejected destination write does not commit these integer-store status
-updates or a pop. Narrow floating stores and packed-BCD stores likewise
-defer their IE update until the write succeeds. See the [native PE32
-matrix and guest retry tests](../openspec/changes/harden-emulator-for-vectre/checkpoints/0515541e-x87-integer-stores.md). These guarantees concern the
-listed stores, not all x87 exceptions or arbitrary memory backends.
+Clients can inspect the status with FNSTSW, clear the pending exception
+with FNCLEX and resume at the waiting instruction without reissuing
+the store. From the offline ZIP's `host/` directory, run
+`cargo +stable test --locked --offline --test x87_store_retry`. The client
+uses only guest instructions, mapped bytes, the public error and RIP.
+A suppressed store never materializes a COW page or calls the data-write
+hook; mapping or protection faults can still invoke the repair hook.
+See the [hardware matrices and fault/repair checks](../openspec/changes/harden-emulator-for-vectre/checkpoints/8802c18b-x87-store-completion.md).
+This is not a guest exception dispatcher or a policy for all x87 arithmetic.
 
 **x87 restored state and retry.** Guest control-word and state-image loads
 canonicalize FCW; raw CPU-context interchange does not. After a restore,

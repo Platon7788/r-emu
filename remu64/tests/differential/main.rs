@@ -3807,6 +3807,9 @@ enum FixedGroup {
     X87Control,
     X87Env,
     X87Save,
+    X87Stack,
+    X87Math,
+    X87Bcd,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3849,6 +3852,9 @@ fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
         FixedGroup::X87Control => 346..350,
         FixedGroup::X87Env => 350..352,
         FixedGroup::X87Save => 352..354,
+        FixedGroup::X87Stack => 354..368,
+        FixedGroup::X87Math => 368..378,
+        FixedGroup::X87Bcd => 378..379,
     };
     let count = forms.len();
     #[cfg(target_env = "msvc")]

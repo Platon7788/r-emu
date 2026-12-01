@@ -105,7 +105,7 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_FCMOV (FIRST_CMP_EMPTY + 8)
 #define FIRST_X87_IO (FIRST_FCMOV + 8)
 #define FIRST_X87_ENV (FIRST_X87_IO + 32)
-#define FORM_COUNT (FIRST_X87_ENV + 8)
+#define FORM_COUNT (FIRST_X87_ENV + 8 + 14 + 10 + 1)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -332,7 +332,55 @@ static size_t x87_env_image(uint8_t *dst, unsigned id) {
                 ERASE28(0xa0),ERASE28(0x110))
     case 7: FIX(FULL,0x66,MEM(0xdd,6,0xa0),0x66,MEM(0xdd,4,0xa0),
                 0x66,MEM(0xdd,6,0x110),ERASE14(0xa0),ERASE14(0x110))
-    default: require(0, "unknown x87 environment fixture"); return 0;
+    // A filled stack, non-default CW, the specific control operation, and
+    // the same two independent memory outputs as the Rust test. FNINIT
+    // empties the stack, so only its environment is read.
+#define STORE_A MEM(0xdd,3,0x40)
+#define STORE_B MEM(0xdd,3,0x50)
+#define ENV MEM(0xd9,6,0x80)
+#define STACK(op,b) FIX(FULL,UP,op,b,ENV,STORE_A,STORE_B,ERASE28(0x80))
+    case 8:  STACK(0xd9,0xd0) // FNOP
+    case 9:  STACK(0xd9,0xf6) // FDECSTP
+    case 10: STACK(0xd9,0xf7) // FINCSTP
+    case 11: STACK(0xdb,0xe2) // FNCLEX
+    case 12: STACK(0xdb,0xe0) // FNENI
+    case 13: STACK(0xdb,0xe1) // FNDISI
+    case 14: STACK(0xdb,0xe4) // FNSETPM
+    case 15: FIX(FULL,UP,0xdb,0xe3,ENV,ERASE28(0x80)) // FNINIT
+    case 16: STACK(0xdf,0xc0) // FFREEP ST(0)
+    case 17: STACK(0xd9,0xd9) // FSTPNCE ST(1)
+    case 18: STACK(0xdf,0xd1)
+    case 19: STACK(0xdf,0xd9)
+    case 20: STACK(0xdd,0xc9)
+    case 21: STACK(0xdf,0xc9)
+    // FNSTSW AX; SAHF; JP back over this fixed FPREM/FPREM1. Only the
+    // completed remainder is portable; the original cases specify bounds
+    // or unpinned result slots separately for the transcendental functions.
+#define REDUCE(sub) 0xd9,sub,0xdf,0xe0,0x9e,0x7a,0xf9
+#define CLEAR_EAX 0x31,0xc0
+#define QUARTER 0xd9,0xe8,0xd9,0xe8,0xde,0xc1,0xd9,0xc0,0xde,0xc1,0xd9,0xe8,0xde,0xf1
+    case 22: FIX(LOAD_B,LOAD_A,REDUCE(0xf8),STORE_A,STORE_B,CLEAR_EAX)
+    case 23: FIX(LOAD_B,LOAD_A,REDUCE(0xf5),STORE_A,STORE_B,CLEAR_EAX)
+    case 24: FIX(0xd9,0xe8,LOAD_A,REDUCE(0xf8),0xd9,0xf0,STORE_A,STORE_B,CLEAR_EAX)
+    case 25: FIX(LOAD_B,LOAD_A,0xd9,0xf1,STORE_A)
+    case 26: FIX(LOAD_B,QUARTER,LOAD_A,REDUCE(0xf8),0xdd,0xd9,0xd9,0xf9,STORE_A,CLEAR_EAX)
+    case 27: FIX(LOAD_B,LOAD_A,0xd9,0xf3,STORE_A)
+    case 28: FIX(LOAD_A,0xd9,0xfe,STORE_A)
+    case 29: FIX(LOAD_A,0xd9,0xff,STORE_A)
+    case 30: FIX(0xd9,0xee,LOAD_A,0xd9,0xfb,STORE_A,STORE_B)
+    case 31: FIX(0xd9,0xee,LOAD_A,0xd9,0xf2,STORE_A,STORE_B)
+    // Drawn signed 52-bit integer -> packed decimal image -> integer.
+    case 32: FIX(MEM(0x8b,0,0),MEM(0x8b,2,4),0xc1,0xe2,12,0xc1,0xfa,12,
+        MEM(0x89,0,0x1b0),MEM(0x89,2,0x1b4),MEM(0xdf,5,0x1b0),
+        MEM(0xdf,6,0x1a0),MEM(0xdf,4,0x1a0),MEM(0xdf,7,0x40))
+    default: require(0, "unknown x87 state/math fixture"); return 0;
+#undef QUARTER
+#undef CLEAR_EAX
+#undef REDUCE
+#undef STACK
+#undef ENV
+#undef STORE_B
+#undef STORE_A
     }
 #undef FIX
 #undef UP
@@ -637,7 +685,7 @@ int main(void) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 5, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 6, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;

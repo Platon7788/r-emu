@@ -48,6 +48,11 @@ mapped pages, run just the downstream context contract:
 
     cargo +stable test --locked --offline --test x87_context
 
+To inspect a deferred x87 integer/BCD store fault, clear it in guest code,
+and resume without replaying the store, run from host/:
+
+    cargo +stable test --locked --offline --test x87_store_retry
+
 Restoring registers does not restore memory. Supply the destination engine
 with the code and data it should see before resuming at the saved RIP.
 

@@ -1179,11 +1179,10 @@ fn fcmov_both_predicate_paths_match_native_or_refuse_pending_underflow() {
     }
 }
 
-/// Compare FIST/FISTP/FISTTP as public guest instructions against a fixed
-/// no-wait native PE32 capture. Pending exceptions are a refusal boundary:
-/// do not claim that Remu64 implements the native partial-completion state.
+/// Native no-wait capture includes the precise destination, status and
+/// tag word even when the next waiting instruction must report #MF.
 #[test]
-fn integer_store_status_matches_silicon_or_refuses_pending_exception() {
+fn integer_store_status_matches_silicon_including_pending_exception() {
     const ROWS: &str = include_str!("fixtures/x87_int_store32/amd-pe32.txt");
     let ops = [
         [0xdf, 0x16],
@@ -1198,6 +1197,7 @@ fn integer_store_status_matches_silicon_or_refuses_pending_exception() {
     for mode in [EngineMode::Mode32, EngineMode::Mode64] {
         let mut e = engine_at(mode);
         e.reg_write(Register::RSI, DATA + 32); // destination
+        e.memory.write(CODE + 16, &[0x9b]).unwrap();
         let mut rows = ROWS.lines();
         let mut wrong = [0usize; 3];
         let mut first = [None; 3];
@@ -1237,7 +1237,7 @@ fn integer_store_status_matches_silicon_or_refuses_pending_exception() {
                         f.control_word = cw;
                         f.status_word = h(6) & !0x3800;
                         assert_eq!(f.status_word_with_top(), h(6));
-                        let pre = (f.status_word_with_top(), f.tag_word, f.read_st(0));
+                        let pre_value = f.read_st(0);
                         e.memory.write(DATA + 32, &[0xa5; 8]).unwrap();
                         e.reg_write(Register::RFLAGS, 0xad7);
                         let result = e.emu_start(CODE, CODE + 2, 0, 1);
@@ -1252,18 +1252,22 @@ fn integer_store_status_matches_silicon_or_refuses_pending_exception() {
                         } else {
                             2
                         };
-                        let ok = if pending {
-                            matches!(result,Err(remu64::EmulatorError::UnsupportedInstruction(ref why)) if why.contains("unmasked x87"))
-                                && pre == (f.status_word_with_top(), f.tag_word, f.read_st(0))
-                                && written == [0xa5; 8]
+                        let expected = u64::from_str_radix(v[9], 16).unwrap().to_be_bytes();
+                        let ok = result.is_ok()
+                            && written == expected
+                            && (f.status_word_with_top(), f.tag_word) == (h(7), h(8))
+                            && (bucket != 1 || pre_value.to_bytes() == f.read_st(0).to_bytes())
+                            && f.control_word == cw
+                            && e.reg_read(Register::RFLAGS) == 0xad7;
+                        let wait = e.emu_start(CODE + 16, CODE + 17, 0, 1);
+                        let wait_ok = if pending {
+                            matches!(wait,Err(remu64::EmulatorError::FaultsInUserMode(ref why)) if why.contains("#MF"))
+                                && e.reg_read(Register::RIP) == CODE + 16
                         } else {
-                            let expected = u64::from_str_radix(v[9], 16).unwrap().to_be_bytes();
-                            result.is_ok()
-                                && written == expected
-                                && (f.status_word_with_top(), f.tag_word) == (h(7), h(8))
+                            wait.is_ok()
                         };
                         counts[bucket] += 1;
-                        if !ok || f.control_word != cw || e.reg_read(Register::RFLAGS) != 0xad7 {
+                        if !ok || !wait_ok {
                             wrong[bucket] += 1;
                             first[bucket].get_or_insert(row);
                         }

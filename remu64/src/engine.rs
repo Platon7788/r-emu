@@ -2044,54 +2044,31 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn mem_write_with_hooks(&mut self, address: u64, buf: &[u8]) -> Result<()> {
         self.hooks.on_mem_write(self.engine, address, buf)?;
 
-        // Try to write memory, handle faults with hooks
-        match self.guest_store(address, buf) {
-            Ok(()) => Ok(()),
-            Err(EmulatorError::UnmappedMemory {
-                address: fault_addr,
-                size: fault_size,
-                ..
-            }) => {
-                // Nothing mapped there - the mapping hook may fix it.
-                match self.hooks.on_mem_fault(
-                    self.engine,
-                    AccessKind::Write,
-                    fault_addr,
-                    fault_size,
-                )? {
-                    // Hook handled the fault, retry the whole access - once.
-                    FaultOutcome::Handled => self.guest_store(address, buf),
-                    // No hook handled the fault, return the original error
-                    FaultOutcome::Declined => Err(EmulatorError::UnmappedMemory {
-                        address: fault_addr,
-                        size: fault_size,
-                        kind: AccessKind::Write,
-                    }),
-                    FaultOutcome::Stop => Err(self.hook_requested_stop()),
-                }
+        if let Err(error) = self.guest_store(address, buf) {
+            self.repair_write_fault(error)?;
+            return self.guest_store(address, buf);
+        }
+        Ok(())
+    }
+
+    /// The caller retries its original operation exactly once after a repair.
+    /// A permission-only probe must not turn into a byte write on retry.
+    #[cold]
+    fn repair_write_fault(&mut self, error: EmulatorError) -> Result<()> {
+        let kind = AccessKind::Write;
+        let action = match error {
+            EmulatorError::UnmappedMemory { address, size, .. } => {
+                self.hooks.on_mem_fault(self.engine, kind, address, size)?
             }
-            Err(EmulatorError::PermissionDenied {
-                address: fault_addr,
-                size: fault_size,
-                ..
-            }) => {
-                // Mapped read-only - the protection hook may fix it.
-                match self.hooks.on_prot_fault(
-                    self.engine,
-                    AccessKind::Write,
-                    fault_addr,
-                    fault_size,
-                )? {
-                    FaultOutcome::Handled => self.guest_store(address, buf),
-                    FaultOutcome::Declined => Err(EmulatorError::PermissionDenied {
-                        address: fault_addr,
-                        size: fault_size,
-                        kind: AccessKind::Write,
-                    }),
-                    FaultOutcome::Stop => Err(self.hook_requested_stop()),
-                }
+            EmulatorError::PermissionDenied { address, size, .. } => {
+                self.hooks.on_prot_fault(self.engine, kind, address, size)?
             }
-            Err(e) => Err(e),
+            other => return Err(other),
+        };
+        match action {
+            FaultOutcome::Handled => Ok(()),
+            FaultOutcome::Declined => Err(error.with_access_kind(kind)),
+            FaultOutcome::Stop => Err(self.hook_requested_stop()),
         }
     }
 

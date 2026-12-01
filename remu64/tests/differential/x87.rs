@@ -138,18 +138,11 @@
 //! - Control/environment loads canonicalize the guest control word and derive
 //!   ES/B from unmasked exception flags. See `x87_control_word_test`. This is
 //!   state-image fidelity, not delivery of deferred guest x87 exceptions.
-//! - **`FBLD` above 2^53, through anything but an `m64fp` store.** Eighteen
-//!   digits reach 1.67e18 and the hardware's 64-bit significand holds every one
-//!   of those exactly; this engine's `f64` does not. Where the value leaves
-//!   through `FSTP m64fp` the two still agree exactly, because each rounds one
-//!   exact integer to a double exactly once — so the full-range case is
-//!   compared, not skipped. The `fbld; fbstp` round trip is the one that cannot
-//!   be: it never leaves the register on the host, so it is exact there and
-//!   lossy here. That case masks its source to fourteen digits rather than
-//!   widening the comparison, and the bytes it does compare are compared
-//!   exactly. Same root cause as the `m80fp` entry above, and as `FILD
-//!   m64int` — which is covered now, under a source masked inside the sequence
-//!   to a sign-extended 52 bits. See `the_wide_integer_load`.
+//! - Packed-decimal load/store round trips cover full eighteen-digit images
+//!   and a separate fourteen-digit population for long carries. The register
+//!   holds binary80; rounding through binary64 is not the reference. Native
+//!   conversion flags and pending exceptions are checked in
+//!   `x87_bcd_store_test`, not inferred from a round trip.
 //! - **`FPREM`/`FPREM1`'s condition codes.** The remainder *value* is covered
 //!   now — it is exact — but the quotient's C0/C1/C3 bits and the "did this
 //!   fully reduce" C2 bit are not, for the same reason the arithmetic status

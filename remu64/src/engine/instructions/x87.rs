@@ -52,6 +52,25 @@ fn refresh_x87_summary(fpu: &mut crate::cpu::FpuState) {
     fpu.status_word = (fpu.status_word & !0x8080) | if pending { 0x8080 } else { 0 };
 }
 
+#[derive(Clone, Copy)]
+enum IntegerDestination {
+    Binary(usize),
+    PackedBcd,
+}
+
+/// Encode an already range-checked integer as eighteen little-endian decimal
+/// digits. The sign of the original operand preserves negative zero.
+fn packed_decimal(value: i64, negative: bool) -> [u8; 10] {
+    let mut remaining = value.unsigned_abs();
+    let mut bytes = [0; 10];
+    for byte in &mut bytes[..9] {
+        *byte = (remaining % 10) as u8 | (((remaining / 10) % 10) as u8) << 4;
+        remaining /= 100;
+    }
+    bytes[9] = u8::from(negative) << 7;
+    bytes
+}
+
 /// The bytes of the 512-byte legacy save image that hold the **x87 state
 /// component** — component 0 of an XSAVE area: FCW, FSW, the abridged tag
 /// byte, the reserved byte and FOP/FIP/FDP at 0-23, then the eight ST slots at
@@ -589,66 +608,74 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let mode = super::RoundingMode::from_x87_control_word(self.engine.cpu.fpu.control_word);
-        self.store_st0_as_integer(inst, width, mode)?;
-
-        if pops {
-            self.engine.cpu.fpu.pop();
-        }
-        Ok(())
+        self.store_st0_as_integer(inst, IntegerDestination::Binary(width), mode, pops)
     }
 
-    /// Convert ST(0) to a `width`-byte integer under `mode` and store it,
-    /// raising invalid operation if it did not fit. Shared by `FIST`, `FISTP`
-    /// and `FISTTP`, which differ only in the rounding mode they pass and in
-    /// whether they pop afterwards.
-    ///
-    /// The integer indefinite is also a legal minimum, so invalid cannot be
-    /// inferred from the stored bits. PE is sticky; C1 describes an increment
-    /// of the rounded magnitude, not an increase of the signed value.
+    /// Convert once in binary80. Masked invalid stores the destination's
+    /// indefinite; unmasked invalid suppresses write and pop, but not the
+    /// write-permission check. Inexact stores complete before reporting #P.
     fn store_st0_as_integer(
         &mut self,
         inst: &Instruction,
-        width: usize,
+        dest: IntegerDestination,
         mode: super::RoundingMode,
+        pops: bool,
     ) -> Result<()> {
         use crate::f80::IntegerRounding;
-
         let fpu = &self.engine.cpu.fpu;
-        let bits = (width * 8) as u32;
+        let value = fpu.read_st(0);
         let empty = fpu.tag_of(0) == crate::cpu::FPU_TAG_EMPTY;
-        let (stored, status) = if empty {
+        let (size, bits) = match dest {
+            IntegerDestination::Binary(size) => (size, (size * 8) as u32),
+            IntegerDestination::PackedBcd => (10, 64),
+        };
+        let (integer, rounding) = if empty {
             (-1i64 << (bits - 1), IntegerRounding::Invalid)
         } else {
-            fpu.read_st(0).to_int_with_status(bits, mode)
+            value.to_int_with_status(bits, mode)
         };
-        let raised = match status {
-            IntegerRounding::Exact => 0,
-            IntegerRounding::Invalid => {
-                if fpu.control_word & FPU_SW_INVALID == 0 {
-                    return Err(EmulatorError::UnsupportedInstruction(
-                        "unmasked x87 invalid integer store".into(),
-                    ));
-                }
-                FPU_SW_INVALID | if empty { FPU_SW_STACK_FAULT } else { 0 }
-            }
-            IntegerRounding::Inexact {
-                increased_magnitude,
-            } => {
-                if fpu.control_word & FPU_SW_PRECISION == 0 {
-                    // Hardware can store/pop with #P pending. We do not
-                    // model its deferred delivery; do not claim completion.
-                    return Err(EmulatorError::UnsupportedInstruction(
-                        "unmasked x87 inexact integer store".into(),
-                    ));
-                }
-                FPU_SW_PRECISION | if increased_magnitude { FPU_SW_C1 } else { 0 }
-            }
+        // The BCD limit must be checked *after* rounding, as an integer.
+        let invalid = rounding == IntegerRounding::Invalid
+            || matches!(dest, IntegerDestination::PackedBcd) && integer.unsigned_abs() >= BCD_LIMIT;
+        let suppressed = invalid && fpu.control_word & FPU_SW_INVALID == 0;
+        let raised = if invalid {
+            FPU_SW_INVALID | if empty { FPU_SW_STACK_FAULT } else { 0 }
+        } else if let IntegerRounding::Inexact {
+            increased_magnitude,
+        } = rounding
+        {
+            FPU_SW_PRECISION | if increased_magnitude { FPU_SW_C1 } else { 0 }
+        } else {
+            0
         };
-        // Do not publish flags or pop if the destination rejected the write.
+
         let addr = self.calculate_memory_address(inst, 0)?;
-        self.write_memory_sized(addr, stored as u64, width)?;
+        if suppressed {
+            if let Err(error) = self.check_suppressed_x87_store(addr, size) {
+                self.repair_write_fault(error)?;
+                self.check_suppressed_x87_store(addr, size)?;
+            }
+        } else {
+            match dest {
+                IntegerDestination::Binary(width) => {
+                    self.write_memory_sized(addr, integer as u64, width)?
+                }
+                IntegerDestination::PackedBcd => {
+                    let bytes = if invalid {
+                        BCD_INDEFINITE
+                    } else {
+                        packed_decimal(integer, value.is_sign_negative())
+                    };
+                    self.mem_write_with_hooks(addr, &bytes)?;
+                }
+            }
+        }
         let fpu = &mut self.engine.cpu.fpu;
         fpu.status_word = (fpu.status_word & !FPU_SW_C1) | raised;
+        refresh_x87_summary(fpu);
+        if pops && !suppressed {
+            fpu.pop();
+        }
         Ok(())
     }
 
@@ -665,8 +692,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// under the default round-to-nearest, where a great many values round and
     /// truncate to the same integer.
     ///
-    /// The pop is unconditional: there is no non-popping form, unlike
-    /// `FIST`/`FISTP`.
+    /// Every encoding requests a pop; an unmasked invalid conversion suppresses it.
     ///
     /// Out of range is `float_to_int_checked`'s answer, the integer indefinite,
     /// not a saturated value — see [`execute_fist`](Self::execute_fist), whose note
@@ -686,10 +712,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        self.store_st0_as_integer(inst, width, super::RoundingMode::Zero)?;
-
-        self.engine.cpu.fpu.pop();
-        Ok(())
+        self.store_st0_as_integer(
+            inst,
+            IntegerDestination::Binary(width),
+            super::RoundingMode::Zero,
+            true,
+        )
     }
 
     /// The signed integer an `m16int` / `m32int` operand denotes, as the `f64`
@@ -1462,55 +1490,46 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// * **A value that does not fit stores [`BCD_INDEFINITE`] and raises
     ///   `IE`.** It does not saturate to eighteen nines and it does not wrap.
     ///   `1e18`, `-1e18`, both infinities and every NaN all take this path.
-    /// * **The pop happens either way**, indefinite included.
-    ///
-    /// The precision exception this raises on an inexact rounding is not
-    /// modelled, in company with the rest of the status word's arithmetic flags
-    /// — see [`FPU_SW_INVALID`]'s note. `IE` is set, because it is how a guest
-    /// learns the store failed rather than succeeded; no oracle case reads it
-    /// back, for the same reason none reads the status word after arithmetic,
-    /// so it is modelled from the SDM and the host measurement rather than
-    /// gated. What *is* gated is the indefinite image itself, byte for byte.
+    /// * A masked invalid conversion writes the indefinite and pops. An
+    ///   unmasked invalid conversion checks destination permissions but writes
+    ///   nothing and does not pop. Inexact conversion stores the rounded
+    ///   value and pops even when #P is pending for the next waiting operation.
     pub(crate) fn execute_fbstp(&mut self, inst: &Instruction) -> Result<()> {
-        let value = self.engine.cpu.fpu.read_st(0);
         let mode = super::RoundingMode::from_x87_control_word(self.engine.cpu.fpu.control_word);
-        let rounded = value.round_to_integral(mode);
-        // The bound is checked on the *integer*, exactly. An `f64` could not do
-        // that -- eighteen nines round up to `1e18` in it -- so this test used
-        // to be an inexact `< 1e18` with a paragraph explaining which values it
-        // let through by accident. `to_int_checked` reports the magnitude and
-        // whether it fitted, and eighteen digits fit in a `u64` with room.
-        let (magnitude, overflowed) = rounded.to_int_checked(64, super::RoundingMode::Zero);
-        let fits = !overflowed && magnitude.unsigned_abs() < BCD_LIMIT;
+        self.store_st0_as_integer(inst, IntegerDestination::PackedBcd, mode, true)
+    }
 
-        let image = if fits {
-            let mut remaining = magnitude.unsigned_abs();
-            let mut bytes = [0u8; 10];
-            for byte in bytes[..9].iter_mut() {
-                *byte = (remaining % 10) as u8 | (((remaining / 10) % 10) as u8) << 4;
-                remaining /= 100;
+    /// Only for a suppressed store (2–10 bytes). Query guest write permission,
+    /// not a readable slice, a writable COW page, or fabricated write data.
+    fn check_suppressed_x87_store(&self, addr: u64, len: usize) -> Result<()> {
+        use crate::{AccessKind, Permission};
+        for offset in 0..len {
+            let address = addr.checked_add(offset as u64).ok_or_else(|| {
+                EmulatorError::InvalidArgument(
+                    "x87 store destination wraps the address space".into(),
+                )
+            })?;
+            let size = len - offset;
+            let kind = AccessKind::Write;
+            match self.engine.memory.permissions(address) {
+                Ok(p) if p.contains(Permission::WRITE) => {}
+                Ok(_) | Err(EmulatorError::PermissionDenied { .. }) => {
+                    return Err(EmulatorError::PermissionDenied {
+                        address,
+                        size,
+                        kind,
+                    });
+                }
+                Err(EmulatorError::UnmappedMemory { .. }) => {
+                    return Err(EmulatorError::UnmappedMemory {
+                        address,
+                        size,
+                        kind,
+                    });
+                }
+                Err(other) => return Err(other),
             }
-            // The sign comes off the *rounded* value, which is what carries it
-            // through the cases where the digits are all zero: rounding a
-            // negative operand can only produce a negative result or a negative
-            // zero, never a positive one, so -0.4 under round-to-nearest lands
-            // on -0.0 and stores the 0x80 the hardware stores. Reading the sign
-            // off the magnitude instead — after `abs()` — loses every one of
-            // them, and `fbstp -0.5 rc=nearest` is the pinned case that says so.
-            if rounded.is_sign_negative() {
-                bytes[9] = 0x80;
-            }
-            bytes
-        } else {
-            BCD_INDEFINITE
-        };
-
-        let addr = self.calculate_memory_address(inst, 0)?;
-        self.mem_write_with_hooks(addr, &image)?;
-        if !fits {
-            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
         }
-        self.engine.cpu.fpu.pop();
         Ok(())
     }
 

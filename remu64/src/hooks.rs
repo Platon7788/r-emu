@@ -698,6 +698,10 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// A data write is **about to be attempted**, with the bytes it intends to
     /// store.
     ///
+    /// Unmasked-invalid x87 integer/BCD stores produce no data bytes and do
+    /// not call this hook. Their destination permission check can still call
+    /// the appropriate mapping/protection fault hook.
+    ///
     /// The asymmetry with reads is deliberate and worth knowing: a write's
     /// bytes exist before the access, so there is nothing a post-write hook
     /// would add and there is none. The consequence is that this fires for

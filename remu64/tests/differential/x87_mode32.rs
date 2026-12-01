@@ -24,6 +24,11 @@
 //! control and status words. So this file runs x87 in the mode, and the rows
 //! close for the ordinary reason — a case ran them against the silicon.
 //!
+//! On Windows/MSVC all groups in this file have finite, independently
+//! encoded WHP fixtures. The helper receives numeric state plus a form ID,
+//! never test-supplied executable bytes. Other supported hosts retain their
+//! existing oracle selection. A receipt counts a form only after execution.
+//!
 //! # What makes that a real comparison rather than a second copy
 //!
 //! It is fair to ask what a Mode32 x87 case measures that its `CODE64` sibling
@@ -91,11 +96,11 @@
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Instruction, MemoryOperand, Register as IcedRegister};
 
-use crate::mode32::{host_supports_mode32, subject32};
+use crate::mode32::subject32;
 use crate::state::{RAX_INDEX, RBX_INDEX};
 use crate::{
-    BRANCH_NOT_TAKEN, BRANCH_TAKEN, CF, Case, Harness, Mode32Reach, OF, PF, SF, X87_DST, X87_ENV,
-    X87_SRC_A, X87_SRC_B, ZF, asm32,
+    BRANCH_NOT_TAKEN, BRANCH_TAKEN, CF, Case, Mode32Reach, OF, PF, SF, X87_DST, X87_ENV, X87_SRC_A,
+    X87_SRC_B, ZF, asm32,
 };
 
 /// A second destination slot, for the sequences that store twice.
@@ -1150,10 +1155,6 @@ fn state_case(
 /// status and tag words afterwards and both live register values.
 #[test]
 fn stack_control_and_the_obsolete_forms() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         state_case("mode32 fnop", Code::Fnop, 2, |a| a.fnop()),
         state_case("mode32 fdecstp", Code::Fdecstp, 2, |a| a.fdecstp()),
@@ -1205,9 +1206,7 @@ fn stack_control_and_the_obsolete_forms() {
         ),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Stack, cases);
 }
 
 /// `FNSAVE` and `FRSTOR` at both image sizes, through a save-restore-save round
@@ -1424,10 +1423,6 @@ fn push_quarter(a: &mut CodeAssembler) -> Result<(), IcedError> {
 
 #[test]
 fn partial_remainders_and_transcendentals() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let prem = |name: &str, subject: Code, op: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
         seq(name, 64, &[subject], move |a| {
             let mut again = a.create_label();
@@ -1525,9 +1520,7 @@ fn partial_remainders_and_transcendentals() {
         .unpinned_slot(X87_DST2),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Math, cases);
 }
 
 /// `FLDENV` at both image sizes, over an image the hardware itself wrote.
@@ -1601,10 +1594,6 @@ fn load_the_environment_back() {
 /// shifts write their own flags, which are the shifts' and not x87's.
 #[test]
 fn packed_decimal_round_trip() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         seq(
             "mode32 fbstp m80bcd; fbld m80bcd",
@@ -1627,7 +1616,5 @@ fn packed_decimal_round_trip() {
         .defined(0),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::X87Bcd, cases);
 }

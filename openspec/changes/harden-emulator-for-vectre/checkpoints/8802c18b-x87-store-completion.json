@@ -1,0 +1,1133 @@
+{
+  "parent": "8802c18b",
+  "suite": {
+    "BASELINE": {
+      "passed": 0,
+      "setup_faults": 1,
+      "outcomes": {
+        "x87_mode32::stack_control_and_the_obsolete_forms": "FAILED"
+      }
+    },
+    "BASE-THREE": {
+      "passed": 1,
+      "setup_faults": 2,
+      "outcomes": {
+        "x87_mode32::packed_decimal_round_trip": "ok",
+        "x87_mode32::partial_remainders_and_transcendentals": "FAILED",
+        "x87_mode32::stack_control_and_the_obsolete_forms": "FAILED"
+      }
+    },
+    "ROLLBACK": {
+      "passed": 1,
+      "setup_faults": 2,
+      "outcomes": {
+        "x87_mode32::packed_decimal_round_trip": "ok",
+        "x87_mode32::partial_remainders_and_transcendentals": "FAILED",
+        "x87_mode32::stack_control_and_the_obsolete_forms": "FAILED"
+      }
+    },
+    "SHIP62": {
+      "passed": 33,
+      "setup_faults": 29,
+      "outcomes": {
+        "bcd::bcd_adjusts": "ok",
+        "bmi_forms::bmi_at_bitness_32": "FAILED",
+        "cases::mode32_movbe_loads_and_stores": "ok",
+        "counters32::the_jcxz_family_tests_ecx": "ok",
+        "counters32::the_loop_family_counts_in_ecx": "ok",
+        "decode::absolute_disp32_is_not_rip_relative": "FAILED",
+        "decode::arpl_is_not_movsxd": "FAILED",
+        "decode::inc_and_dec_are_not_rex_prefixes": "ok",
+        "decode::salc_exists_only_outside_long_mode": "ok",
+        "final_forms::the_final_forms_at_bitness_32": "FAILED",
+        "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode": "ok",
+        "mode32_blind::lea_under_67_computes_a_sixteen_bit_address": "FAILED",
+        "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "FAILED",
+        "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "FAILED",
+        "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "FAILED",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "FAILED",
+        "mode32_blind::vzeroupper_and_vzeroall_in_the_mode": "FAILED",
+        "mode32_forms::the_absolute_accumulator_moves": "FAILED",
+        "mode32_forms::the_conditional_branches": "ok",
+        "mode32_forms::the_group1_imm8_aliases": "ok",
+        "mode32_forms::the_near_transfers": "FAILED",
+        "mode32_forms::the_prefixed_arpl": "FAILED",
+        "mode32_forms::the_segment_pushes": "FAILED",
+        "mode32_forms::the_sixteen_bit_inc_and_dec": "ok",
+        "mode32_forms::the_stack_memory_forms": "FAILED",
+        "mode32_residue::ldmxcsr_loads_in_the_mode": "FAILED",
+        "mode32_residue::the_extended_save_area_in_the_mode": "FAILED",
+        "mode32_residue::the_faulting_rows_fault_in_the_mode": "FAILED",
+        "mode32_residue::the_legacy_save_area_in_the_mode": "FAILED",
+        "mode32_residue::the_mask_destination_compares_in_the_mode": "FAILED",
+        "mode32_trunc::into_with_overflow_flag_set_faults": "FAILED",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "FAILED",
+        "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes": "ok",
+        "shift_cond32::cmovcc_at_bitness_32": "ok",
+        "shift_cond32::double_shifts_at_bitness_32": "ok",
+        "shift_cond32::rotates_at_bitness_32": "ok",
+        "shift_cond32::setcc_at_bitness_32": "ok",
+        "shift_cond32::shifts_at_bitness_32": "ok",
+        "stack32::frame_setup_and_teardown_move_esp_by_four": "ok",
+        "stack32::pusha_and_popa": "FAILED",
+        "stack32::the_stack_slot_is_four_bytes": "FAILED",
+        "strings::string_rep_mode32": "FAILED",
+        "strings::string_repe_mode32": "FAILED",
+        "strings::string_repne_mode32": "FAILED",
+        "strings::string_single_mode32": "FAILED",
+        "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves": "ok",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "FAILED",
+        "x87_mode32::arithmetic_against_a_register": "ok",
+        "x87_mode32::arithmetic_against_memory": "ok",
+        "x87_mode32::compares": "ok",
+        "x87_mode32::conditional_moves": "ok",
+        "x87_mode32::constants_and_unary_operations": "ok",
+        "x87_mode32::integer_arithmetic": "ok",
+        "x87_mode32::integer_compares_and_classification": "ok",
+        "x87_mode32::integer_conversions": "ok",
+        "x87_mode32::load_the_environment_back": "ok",
+        "x87_mode32::loads_and_stores": "ok",
+        "x87_mode32::packed_decimal_round_trip": "ok",
+        "x87_mode32::partial_remainders_and_transcendentals": "ok",
+        "x87_mode32::save_and_restore_the_whole_state": "ok",
+        "x87_mode32::stack_control_and_the_obsolete_forms": "ok",
+        "x87_mode32::the_control_and_status_words": "ok"
+      }
+    },
+    "SHIP62B": {
+      "passed": 33,
+      "setup_faults": 29,
+      "outcomes": {
+        "bcd::bcd_adjusts": "ok",
+        "bmi_forms::bmi_at_bitness_32": "FAILED",
+        "cases::mode32_movbe_loads_and_stores": "ok",
+        "counters32::the_jcxz_family_tests_ecx": "ok",
+        "counters32::the_loop_family_counts_in_ecx": "ok",
+        "decode::absolute_disp32_is_not_rip_relative": "FAILED",
+        "decode::arpl_is_not_movsxd": "FAILED",
+        "decode::inc_and_dec_are_not_rex_prefixes": "ok",
+        "decode::salc_exists_only_outside_long_mode": "ok",
+        "final_forms::the_final_forms_at_bitness_32": "FAILED",
+        "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode": "ok",
+        "mode32_blind::lea_under_67_computes_a_sixteen_bit_address": "FAILED",
+        "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "FAILED",
+        "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "FAILED",
+        "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "FAILED",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "FAILED",
+        "mode32_blind::vzeroupper_and_vzeroall_in_the_mode": "FAILED",
+        "mode32_forms::the_absolute_accumulator_moves": "FAILED",
+        "mode32_forms::the_conditional_branches": "ok",
+        "mode32_forms::the_group1_imm8_aliases": "ok",
+        "mode32_forms::the_near_transfers": "FAILED",
+        "mode32_forms::the_prefixed_arpl": "FAILED",
+        "mode32_forms::the_segment_pushes": "FAILED",
+        "mode32_forms::the_sixteen_bit_inc_and_dec": "ok",
+        "mode32_forms::the_stack_memory_forms": "FAILED",
+        "mode32_residue::ldmxcsr_loads_in_the_mode": "FAILED",
+        "mode32_residue::the_extended_save_area_in_the_mode": "FAILED",
+        "mode32_residue::the_faulting_rows_fault_in_the_mode": "FAILED",
+        "mode32_residue::the_legacy_save_area_in_the_mode": "FAILED",
+        "mode32_residue::the_mask_destination_compares_in_the_mode": "ok",
+        "mode32_trunc::into_with_overflow_flag_set_faults": "FAILED",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "FAILED",
+        "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes": "ok",
+        "shift_cond32::cmovcc_at_bitness_32": "ok",
+        "shift_cond32::double_shifts_at_bitness_32": "ok",
+        "shift_cond32::rotates_at_bitness_32": "ok",
+        "shift_cond32::setcc_at_bitness_32": "ok",
+        "shift_cond32::shifts_at_bitness_32": "ok",
+        "stack32::frame_setup_and_teardown_move_esp_by_four": "FAILED",
+        "stack32::pusha_and_popa": "FAILED",
+        "stack32::the_stack_slot_is_four_bytes": "FAILED",
+        "strings::string_rep_mode32": "FAILED",
+        "strings::string_repe_mode32": "FAILED",
+        "strings::string_repne_mode32": "FAILED",
+        "strings::string_single_mode32": "FAILED",
+        "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves": "ok",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "FAILED",
+        "x87_mode32::arithmetic_against_a_register": "ok",
+        "x87_mode32::arithmetic_against_memory": "ok",
+        "x87_mode32::compares": "ok",
+        "x87_mode32::conditional_moves": "ok",
+        "x87_mode32::constants_and_unary_operations": "ok",
+        "x87_mode32::integer_arithmetic": "ok",
+        "x87_mode32::integer_compares_and_classification": "ok",
+        "x87_mode32::integer_conversions": "ok",
+        "x87_mode32::load_the_environment_back": "ok",
+        "x87_mode32::loads_and_stores": "ok",
+        "x87_mode32::packed_decimal_round_trip": "ok",
+        "x87_mode32::partial_remainders_and_transcendentals": "ok",
+        "x87_mode32::save_and_restore_the_whole_state": "ok",
+        "x87_mode32::stack_control_and_the_obsolete_forms": "ok",
+        "x87_mode32::the_control_and_status_words": "ok"
+      }
+    },
+    "NEXT-STACK": {
+      "passed": 1,
+      "setup_faults": 2,
+      "outcomes": {
+        "stack32::frame_setup_and_teardown_move_esp_by_four": "ok",
+        "stack32::pusha_and_popa": "FAILED",
+        "stack32::the_stack_slot_is_four_bytes": "FAILED"
+      }
+    }
+  },
+  "fixed_backend_inventory": {
+    "fixed": {
+      "bcd::bcd_adjusts": {
+        "group": "Bcd",
+        "forms": 8,
+        "completed_comparisons": 2560
+      },
+      "cases::mode32_movbe_loads_and_stores": {
+        "group": "Movbe",
+        "forms": 4,
+        "completed_comparisons": 1280
+      },
+      "counters32::the_jcxz_family_tests_ecx": {
+        "group": "Jcxz",
+        "forms": 2,
+        "completed_comparisons": 640
+      },
+      "counters32::the_loop_family_counts_in_ecx": {
+        "group": "Loop",
+        "forms": 6,
+        "completed_comparisons": 1920
+      },
+      "decode::inc_and_dec_are_not_rex_prefixes": {
+        "group": "IncDec32",
+        "forms": 16,
+        "completed_comparisons": 5120
+      },
+      "decode::salc_exists_only_outside_long_mode": {
+        "group": "Salc",
+        "forms": 1,
+        "completed_comparisons": 320
+      },
+      "mode32_forms::the_conditional_branches": {
+        "group": "Jcc",
+        "forms": 32,
+        "completed_comparisons": 10240
+      },
+      "mode32_forms::the_group1_imm8_aliases": {
+        "group": "Group1",
+        "forms": 8,
+        "completed_comparisons": 2568
+      },
+      "mode32_forms::the_sixteen_bit_inc_and_dec": {
+        "group": "IncDec16",
+        "forms": 16,
+        "completed_comparisons": 5120
+      },
+      "shift_cond32::cmovcc_at_bitness_32": {
+        "group": "Cmovcc",
+        "forms": 32,
+        "completed_comparisons": 10240
+      },
+      "shift_cond32::double_shifts_at_bitness_32": {
+        "group": "DoubleShifts",
+        "forms": 10,
+        "completed_comparisons": 5248
+      },
+      "shift_cond32::rotates_at_bitness_32": {
+        "group": "Rotates",
+        "forms": 36,
+        "completed_comparisons": 17664
+      },
+      "shift_cond32::setcc_at_bitness_32": {
+        "group": "Setcc",
+        "forms": 16,
+        "completed_comparisons": 5120
+      },
+      "shift_cond32::shifts_at_bitness_32": {
+        "group": "Shifts",
+        "forms": 36,
+        "completed_comparisons": 17664
+      },
+      "x87_mode32::arithmetic_against_a_register": {
+        "group": "X87",
+        "forms": 19,
+        "completed_comparisons": 6080
+      },
+      "x87_mode32::arithmetic_against_memory": {
+        "group": "X87Memory",
+        "forms": 12,
+        "completed_comparisons": 3840
+      },
+      "x87_mode32::compares": {
+        "group": "X87Compare",
+        "forms": 17,
+        "completed_comparisons": 5440
+      },
+      "x87_mode32::conditional_moves": {
+        "group": "X87ConditionalMove",
+        "forms": 8,
+        "completed_comparisons": 2560
+      },
+      "x87_mode32::integer_arithmetic": {
+        "group": "X87Integer",
+        "forms": 12,
+        "completed_comparisons": 3840
+      },
+      "x87_mode32::integer_compares_and_classification": {
+        "group": "X87Classify",
+        "forms": 7,
+        "completed_comparisons": 2240
+      },
+      "x87_mode32::constants_and_unary_operations": {
+        "group": "X87Unary",
+        "forms": 11,
+        "completed_comparisons": 3520
+      },
+      "x87_mode32::integer_conversions": {
+        "group": "X87Convert",
+        "forms": 10,
+        "completed_comparisons": 3200
+      },
+      "x87_mode32::loads_and_stores": {
+        "group": "X87Transfer",
+        "forms": 11,
+        "completed_comparisons": 3520
+      },
+      "x87_mode32::the_control_and_status_words": {
+        "group": "X87Control",
+        "forms": 4,
+        "completed_comparisons": 1280
+      },
+      "x87_mode32::load_the_environment_back": {
+        "group": "X87Env",
+        "forms": 2,
+        "completed_comparisons": 640
+      },
+      "x87_mode32::save_and_restore_the_whole_state": {
+        "group": "X87Save",
+        "forms": 2,
+        "completed_comparisons": 640
+      },
+      "x87_mode32::stack_control_and_the_obsolete_forms": {
+        "group": "X87Stack",
+        "forms": 14,
+        "completed_comparisons": 4480
+      },
+      "x87_mode32::partial_remainders_and_transcendentals": {
+        "group": "X87Math",
+        "forms": 10,
+        "completed_comparisons": 3200
+      },
+      "x87_mode32::packed_decimal_round_trip": {
+        "group": "X87Bcd",
+        "forms": 1,
+        "completed_comparisons": 320
+      }
+    },
+    "outside_fixed": [
+      "bmi_forms::bmi_at_bitness_32",
+      "decode::absolute_disp32_is_not_rip_relative",
+      "decode::arpl_is_not_movsxd",
+      "final_forms::the_final_forms_at_bitness_32",
+      "mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode",
+      "mode32_blind::lea_under_67_computes_a_sixteen_bit_address",
+      "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone",
+      "mode32_blind::the_high_register_bits_are_masked_at_bitness_32",
+      "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k",
+      "mode32_blind::the_string_operations_under_67_address_sixteen_bits",
+      "mode32_blind::vzeroupper_and_vzeroall_in_the_mode",
+      "mode32_forms::the_absolute_accumulator_moves",
+      "mode32_forms::the_near_transfers",
+      "mode32_forms::the_prefixed_arpl",
+      "mode32_forms::the_segment_pushes",
+      "mode32_forms::the_stack_memory_forms",
+      "mode32_residue::ldmxcsr_loads_in_the_mode",
+      "mode32_residue::the_extended_save_area_in_the_mode",
+      "mode32_residue::the_faulting_rows_fault_in_the_mode",
+      "mode32_residue::the_legacy_save_area_in_the_mode",
+      "mode32_residue::the_mask_destination_compares_in_the_mode",
+      "mode32_trunc::into_with_overflow_flag_set_faults",
+      "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path",
+      "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes",
+      "stack32::frame_setup_and_teardown_move_esp_by_four",
+      "stack32::pusha_and_popa",
+      "stack32::the_stack_slot_is_four_bytes",
+      "strings::string_rep_mode32",
+      "strings::string_repe_mode32",
+      "strings::string_repne_mode32",
+      "strings::string_single_mode32",
+      "veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves",
+      "vex_vector_forms::the_vector_vex_forms_at_bitness_32"
+    ]
+  },
+  "forms": 363,
+  "hardware_comparisons_per_seed": 130504,
+  "seeds": [
+    "0x5eed0000c0ffee01",
+    "12345"
+  ],
+  "host": "AMD Ryzen 9 9950X3D 16-Core Processor",
+  "api_tests": {
+    "API-X64": 397,
+    "API-I686": 397,
+    "X64-X87": 49
+  },
+  "mode32_x87": {
+    "MODE32-X87": {
+      "X87": {
+        "forms": 19,
+        "comparisons": 6080
+      },
+      "X87Memory": {
+        "forms": 12,
+        "comparisons": 3840
+      },
+      "X87CompareState": {
+        "forms": 4,
+        "comparisons": 1280
+      },
+      "X87Compare": {
+        "forms": 17,
+        "comparisons": 5440
+      },
+      "X87ConditionalMove": {
+        "forms": 8,
+        "comparisons": 2560
+      },
+      "X87Unary": {
+        "forms": 11,
+        "comparisons": 3520
+      },
+      "X87Integer": {
+        "forms": 12,
+        "comparisons": 3840
+      },
+      "X87Classify": {
+        "forms": 7,
+        "comparisons": 2240
+      },
+      "X87Convert": {
+        "forms": 10,
+        "comparisons": 3200
+      },
+      "X87Env": {
+        "forms": 2,
+        "comparisons": 640
+      },
+      "X87Transfer": {
+        "forms": 11,
+        "comparisons": 3520
+      },
+      "X87CompareEmpty": {
+        "forms": 8,
+        "comparisons": 2560
+      },
+      "X87Bcd": {
+        "forms": 1,
+        "comparisons": 320
+      },
+      "X87Math": {
+        "forms": 10,
+        "comparisons": 3200
+      },
+      "X87Save": {
+        "forms": 2,
+        "comparisons": 640
+      },
+      "X87Stack": {
+        "forms": 14,
+        "comparisons": 4480
+      },
+      "X87Control": {
+        "forms": 4,
+        "comparisons": 1280
+      }
+    },
+    "MODE32-X87B": {
+      "X87": {
+        "forms": 19,
+        "comparisons": 6080
+      },
+      "X87Memory": {
+        "forms": 12,
+        "comparisons": 3840
+      },
+      "X87CompareState": {
+        "forms": 4,
+        "comparisons": 1280
+      },
+      "X87Compare": {
+        "forms": 17,
+        "comparisons": 5440
+      },
+      "X87ConditionalMove": {
+        "forms": 8,
+        "comparisons": 2560
+      },
+      "X87Unary": {
+        "forms": 11,
+        "comparisons": 3520
+      },
+      "X87Integer": {
+        "forms": 12,
+        "comparisons": 3840
+      },
+      "X87Classify": {
+        "forms": 7,
+        "comparisons": 2240
+      },
+      "X87Convert": {
+        "forms": 10,
+        "comparisons": 3200
+      },
+      "X87Env": {
+        "forms": 2,
+        "comparisons": 640
+      },
+      "X87Transfer": {
+        "forms": 11,
+        "comparisons": 3520
+      },
+      "X87CompareEmpty": {
+        "forms": 8,
+        "comparisons": 2560
+      },
+      "X87Bcd": {
+        "forms": 1,
+        "comparisons": 320
+      },
+      "X87Math": {
+        "forms": 10,
+        "comparisons": 3200
+      },
+      "X87Save": {
+        "forms": 2,
+        "comparisons": 640
+      },
+      "X87Stack": {
+        "forms": 14,
+        "comparisons": 4480
+      },
+      "X87Control": {
+        "forms": 4,
+        "comparisons": 1280
+      }
+    }
+  },
+  "aggregate_mode32_x87": {
+    "forms": 152,
+    "completed": 48640
+  },
+  "next_remainder_probe": {
+    "Mode32": {
+      "refused": 0,
+      "sticky_or_summary": 312,
+      "result": 114,
+      "wrong_rows": 312
+    },
+    "Mode64": {
+      "refused": 0,
+      "sticky_or_summary": 312,
+      "result": 114,
+      "wrong_rows": 312
+    }
+  },
+  "native_bcd": {
+    "inputs": 36,
+    "profiles": 4,
+    "rounding_modes": 4,
+    "total": 576,
+    "completed": 456,
+    "invalid_pending": 48,
+    "precision_pending": 72
+  },
+  "native_binary": {
+    "total": 3328,
+    "completed": 2632,
+    "invalid_pending": 278,
+    "precision_pending": 418
+  },
+  "native_access": {
+    "forms": 9,
+    "rows": 270,
+    "read_only_faults": 135
+  },
+  "strict_environment": {
+    "REMU64_REQUIRE_AVX": "1",
+    "REMU64_REQUIRE_AVX2": "1",
+    "REMU64_REQUIRE_FMA": "1",
+    "RDEX_REQUIRE_WIN64_ORACLE": "1",
+    "RDEX_REQUIRE_WINAPI_ORACLE": "1",
+    "RDEX_REQUIRE_PE_SYMBOLIZER_ORACLE": "1",
+    "RDEX_REQUIRE_PE_LOAD_ORACLE": "1",
+    "RDEX_REQUIRE_MINIDUMP_ORACLE": "1",
+    "RDEX_REQUIRE_PE_PROCESS_ORACLE": "1",
+    "RDEX_REQUIRE_WOW64_ORACLE": "1",
+    "RDEX_REQUIRE_WIN32_ABI_ORACLE": "1",
+    "RDEX_REQUIRE_WIN32_JOIN_ORACLE": "1",
+    "RDEX_REQUIRE_API_CENSUS": "1",
+    "RDEX_REQUIRE_STRUCTURE_CENSUS": "1",
+    "RDEX_REQUIRE_PE_EXCEPTION_ORACLE": "1",
+    "RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE": "1",
+    "RDEX_REQUIRE_MINIDUMP_EXCEPTION_ORACLE": "1",
+    "RDEX_REQUIRE_PE_CERTIFICATES_ORACLE": "1",
+    "RDEX_REQUIRE_UNWIND_ORACLE": "1",
+    "RDEX_REQUIRE_PE_RESOURCES_ORACLE": "1",
+    "RDEX_REQUIRE_VIRTUAL_UNWIND_ORACLE": "1",
+    "RDEX_REQUIRE_SEH_ORACLE": "1",
+    "RDEX_REQUIRE_SEH32_ORACLE": "1",
+    "RDEX_REQUIRE_LOADER_PARITY_ORACLE": "1",
+    "RDEX_REQUIRE_CXX_FIXTURES": "1",
+    "RDEX_REQUIRE_DEMANGLE_ORACLE": "1",
+    "RDEX_REQUIRE_PE_SEEDS_ORACLE": "1",
+    "RDEX_REQUIRE_PE_PROVENANCE_ORACLE": "1",
+    "RDEX_REQUIRE_CXX_EH_ORACLE": "1",
+    "RDEX_REQUIRE_APISET_ORACLE": "1",
+    "RDEX_REQUIRE_RTTI_ORACLE": "1",
+    "RDEX_REQUIRE_CALL_STACK_ORACLE": "1",
+    "RDEX_REQUIRE_MODULE_SET_ORACLE": "1",
+    "RDEX_REQUIRE_MODULE_SOURCE_PARITY_ORACLE": "1",
+    "RDEX_REQUIRE_LOADED_IMAGE_ORACLE": "1",
+    "RDEX_REQUIRE_OLD_DISK_VIEW_PIN": "1",
+    "RDEX_REQUIRE_SNAPSHOT_PARITY_ORACLE": "1",
+    "RDEX_REQUIRE_CROSS_CAPTURE_ORACLE": "1",
+    "RDEX_REQUIRE_ADMIN_SHARE": "1",
+    "RDEX_REQUIRE_DUMP_FOLDER_CORPUS": "1",
+    "RDEX_REQUIRE_POINTER_TABLES_ORACLE": "1",
+    "RDEX_REQUIRE_PARSED_IMAGE_ORACLE": "1",
+    "RDEX_REQUIRE_FUNCTION_MAP_ORACLE": "1",
+    "RDEX_REQUIRE_CANCEL_ORACLE": "1",
+    "RDEX_REQUIRE_CLR_ORACLE": "1",
+    "RDEX_REQUIRE_PE_IMPORTS_MEMORY_ORACLE": "1",
+    "RDEX_REQUIRE_IMPORT_TERMINATOR_ORACLE": "1",
+    "RDEX_REQUIRE_GUEST_LIMITS_ORACLE": "1",
+    "RDEX_REQUIRE_HEAP_ORACLE": "1",
+    "RDEX_REQUIRE_RESOURCE_FACTS_ORACLE": "1",
+    "RDEX_REQUIRE_FRAME_FACTS_ORACLE": "1",
+    "RDEX_REQUIRE_MAPPED_SECTIONS_ORACLE": "1",
+    "RDEX_REQUIRE_CRT_HELPERS_ORACLE": "1",
+    "RDEX_REQUIRE_X86_OPTOUT_HOST": "1",
+    "RDEX_REQUIRE_X86_COUNTED_BYTES_HOST": "1",
+    "RDEX_REQUIRE_PROBE_ORACLE": "1",
+    "RDEX_REQUIRE_PROBE_REACH": "1",
+    "RDEX_REQUIRE_WIN32_METADATA_ORACLE": "1",
+    "REMU64_REQUIRE_MODE32": "1",
+    "REMU64_REQUIRE_SSE3": "1",
+    "REMU64_REQUIRE_SSE41": "1",
+    "REMU64_REQUIRE_SSE42": "1",
+    "REMU64_REQUIRE_AVX512F": "1",
+    "REMU64_REQUIRE_AVX512VL": "1",
+    "REMU64_REQUIRE_AVX512BW": "1",
+    "REMU64_REQUIRE_AVX512DQ": "1",
+    "REMU64_REQUIRE_PCLMULQDQ": "1",
+    "REMU64_REQUIRE_VPCLMULQDQ": "1",
+    "REMU64_REQUIRE_ADX": "1",
+    "REMU64_REQUIRE_MOVBE": "1",
+    "REMU64_REQUIRE_F16C": "1",
+    "REMU64_REQUIRE_BMI1": "1",
+    "REMU64_REQUIRE_BMI2": "1",
+    "REMU64_REQUIRE_SHA": "1",
+    "REMU64_REQUIRE_AES": "1",
+    "REMU64_REQUIRE_VAES": "1",
+    "REMU64_REQUIRE_CMPXCHG16B": "1",
+    "REMU64_REQUIRE_HANDWRITTEN_CENSUS": "1"
+  },
+  "execution": {
+    "BASELINE-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "8b55ac4da3076d0ef80186ca3acbfb44d8328328f80efb4abc8b809343dd8c86",
+      "stderr_sha256": "e05a1e930a55a533892c6e2c9a9f1c1a75ec3ef188af5149c9a4586f9bfbfdf9"
+    },
+    "BASELINE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::stack_control_and_the_obsolete_forms --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "8d4f89fd0853a29a183eaf484d2b555775f1dbb616cd63f742263acd2502ac0a",
+      "stderr_sha256": "1a9a1cd6bdbc3ee98a25f320b97454584e12c6b322cd353dcb6c3ee016334226"
+    },
+    "BASE-THREE-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "0df0dd2c5760053b1239e3ce36dd8a69c43faa75110193f10c3aeebc0b486676",
+      "stderr_sha256": "b95194ab24ab7d22012b5e92cdd46b5d16aa049d9a2989f2196d8492650a2fa8"
+    },
+    "BASE-THREE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::partial_remainders_and_transcendentals x87_mode32::packed_decimal_round_trip --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "9e6709fb11d09980742c560c077e46502a7d38a7bf14c3fc9b455cfb8c4eed5b",
+      "stderr_sha256": "30e70f9cdabe69f0662d05dd7f10c80ad5961faf198bdf72c713c3293cfcb97a"
+    },
+    "FIRST-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "c4f767dcdfc01c8efbec169cf03153adfdc4a9db7dc830629fe5a8bb596dc5b0",
+      "stderr_sha256": "215c041df81ea39af2b2ba73262db766568609ad147d21d47768241f546f9c95"
+    },
+    "FIRST": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::partial_remainders_and_transcendentals x87_mode32::packed_decimal_round_trip --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "7255439d71871dfbecd5156c6d06b37f21b7bf834d349a1770c07a5223b87795",
+      "stderr_sha256": "152ae741572e10b5f484050fc327cb141c459024a856a5207f11d488dba20032"
+    },
+    "QUAL-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "627cfc54f3474b8ed82b49c5d986daa8a4ccfa6064ede742b39cc2012973665f",
+      "stderr_sha256": "816e01f8d0f19cd0c4c5d8d95692d15ffc8c73457a1bac656c34e3825ab1d7fb"
+    },
+    "QUAL": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::partial_remainders_and_transcendentals x87_mode32::packed_decimal_round_trip --test-threads=1 --nocapture",
+      "exit": 0,
+      "stdout_sha256": "0041f65faac252559297f0facda658dec83c5eeef1c24ec88eb1fb167ae46fbc",
+      "stderr_sha256": "62b9acac9fc4484325eb34d7aded7329bd97d8db7c5ad86b6cd06f10a0c70ebb"
+    },
+    "BUILD-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\bcd.cmd",
+      "exit": 0,
+      "stdout_sha256": "97894f36dea018895481a90a0cf3aa8b6ecdadae5def9f2712960d1b82b12c87",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "NATIVE-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\bcd.exe",
+      "exit": 0,
+      "stdout_sha256": "797ed5ec8cbe9800f70b35b63e106fcf72d65bb3abd212667eac91f7fefefe05",
+      "stderr_sha256": "68a9dea64593234ccc5282e7e77a8cc4d7bf69e9590393cd8a31aa1b449d917a"
+    },
+    "BUILD-OD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\bcd.cmd",
+      "exit": 0,
+      "stdout_sha256": "97894f36dea018895481a90a0cf3aa8b6ecdadae5def9f2712960d1b82b12c87",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "NATIVE-OD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\bcd.exe",
+      "exit": 0,
+      "stdout_sha256": "797ed5ec8cbe9800f70b35b63e106fcf72d65bb3abd212667eac91f7fefefe05",
+      "stderr_sha256": "68a9dea64593234ccc5282e7e77a8cc4d7bf69e9590393cd8a31aa1b449d917a"
+    },
+    "ACCESS-BUILD-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\access.cmd",
+      "exit": 0,
+      "stdout_sha256": "c36825d6236fbd9f30667f4a70030ff304d923503cfd11069b75a7d0aa11a68b",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "ACCESS-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\access.exe",
+      "exit": 0,
+      "stdout_sha256": "1a458a661f7a648b842380c519887e2aabf431a330c60fc368344291550bd577",
+      "stderr_sha256": "1b631045848444ed57a9ba08a3b056b9db1127d7598f32e834b0a3434ec01a8f"
+    },
+    "ACCESS-BUILD-OD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\access.cmd",
+      "exit": 0,
+      "stdout_sha256": "c36825d6236fbd9f30667f4a70030ff304d923503cfd11069b75a7d0aa11a68b",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "ACCESS-OD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\access.exe",
+      "exit": 0,
+      "stdout_sha256": "1a458a661f7a648b842380c519887e2aabf431a330c60fc368344291550bd577",
+      "stderr_sha256": "1b631045848444ed57a9ba08a3b056b9db1127d7598f32e834b0a3434ec01a8f"
+    },
+    "NATIVE-CHECK": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\fixtures\\x87_bcd32\\check_rows.py D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\fixtures\\x87_bcd32\\amd-pe32.txt",
+      "exit": 0,
+      "stdout_sha256": "0b3eccd1c9a44ddc1b33e4c401e89c8aafbd58f814afed508e97844f920453a6",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "OD-CHECK": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\fixtures\\x87_bcd32\\check_rows.py D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\NATIVE-OD.out",
+      "exit": 0,
+      "stdout_sha256": "0b3eccd1c9a44ddc1b33e4c401e89c8aafbd58f814afed508e97844f920453a6",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "BAD-DEST": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\fixtures\\x87_bcd32\\check_rows.py D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\bad-row.txt",
+      "exit": 1,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "4cfc1d519da803fe3d34808fb5111a12b78a1cd30c4a052d72a5161d6e16494d"
+    },
+    "BAD-STATUS": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\fixtures\\x87_bcd32\\check_rows.py D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\bad-row.txt",
+      "exit": 1,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "0ea653eca61b0c46b133ffe85547e71566b6011879cae573eb89a62e8a3bee69"
+    },
+    "BAD-EDGE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\fixtures\\x87_bcd32\\check_rows.py D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\bad-row.txt",
+      "exit": 1,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "0dd938278ccccc3595bd197eb6b0cd2c3072a213343fa48be3678aaed83e2164"
+    },
+    "FMT-TEST": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustfmt +stable --edition 2024 D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\x87_bcd_store_test.rs",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "BCD-RED": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_bcd_store_test",
+      "exit": 101,
+      "stdout_sha256": "67924c45b7a121baca53216f492a7ab78f532e18c6d65496e5cafa1690fcf410",
+      "stderr_sha256": "cbe66d42364a4a5c72dc12c56d8ba1b696a3f4919b8f04fd0a4760649ea02d32"
+    },
+    "FMT-IMPL": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustfmt +stable --edition 2024 D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\src\\engine.rs",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "BCD-GREEN": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_bcd_store_test",
+      "exit": 0,
+      "stdout_sha256": "1e2e43a6576098f388cbe2291a8f7b9d4ed7d4fca8f97cd543478292f86953f9",
+      "stderr_sha256": "3ada5a737a0161c9f32e00260abe7fc232eb4687dec1892038560f0fa46e8ef8"
+    },
+    "ALL-ACCESS-BUILD-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\access.cmd",
+      "exit": 0,
+      "stdout_sha256": "498d3dbc8f63fec723bb78d0ada1f33b7e4187dc47789fb774d53b189398b576",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "ALL-ACCESS-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\access.exe",
+      "exit": 0,
+      "stdout_sha256": "0ed2fad365eb35551538fb3c82b5a81aca8f59da1ac7785221a751e69d047a05",
+      "stderr_sha256": "1b631045848444ed57a9ba08a3b056b9db1127d7598f32e834b0a3434ec01a8f"
+    },
+    "ALL-ACCESS-BUILD-OD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\access.cmd",
+      "exit": 0,
+      "stdout_sha256": "498d3dbc8f63fec723bb78d0ada1f33b7e4187dc47789fb774d53b189398b576",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "ALL-ACCESS-OD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\access.exe",
+      "exit": 0,
+      "stdout_sha256": "0ed2fad365eb35551538fb3c82b5a81aca8f59da1ac7785221a751e69d047a05",
+      "stderr_sha256": "1b631045848444ed57a9ba08a3b056b9db1127d7598f32e834b0a3434ec01a8f"
+    },
+    "INT-FMT": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustfmt +stable --edition 2024 D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\x87_bcd_store_test.rs D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\x87_test.rs",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "INTEGER-RED": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test integer_store_status_matches_silicon_including_pending_exception",
+      "exit": 101,
+      "stdout_sha256": "b4845ed54b2a53c8ba2603ba1a178ac0564f4280a36146627a3e234d621cb810",
+      "stderr_sha256": "9a3d9b4ecf5bb6aaef077318eb3a238e185423ceb5bd58861a29c6b719a8fbc3"
+    },
+    "INT-FMT-IMPL": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustfmt +stable --edition 2024 D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\differential\\x87_mode32.rs D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\src\\engine\\instructions\\x87.rs",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "INTEGER-GREEN": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test --test x87_bcd_store_test",
+      "exit": 0,
+      "stdout_sha256": "27cbf523c34261ff5a0c4817b8749ee4a1136e273278ddf6746b56e0d86beccb",
+      "stderr_sha256": "29250478ec03c4ef6dbfb56ebefaae36e52542bdb6f080d5f96a280cff68f1be"
+    },
+    "FMT-COW": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustfmt +stable --edition 2024 D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\x87_bcd_store_test.rs",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "VERIFY-ACCESS": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\fixtures\\x87_bcd32\\check_rows.py --access D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\ALL-ACCESS-O2.out",
+      "exit": 0,
+      "stdout_sha256": "81fe83206a0a0f45a5d9a66d87b8ce134a4589251fae51718f672a8a06f1732a",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "BCD-COW": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_bcd_store_test",
+      "exit": 101,
+      "stdout_sha256": "9a0c9e7eac560c59ef193d6872eaf79da55cc818aeeb182e5a725ada5adb609a",
+      "stderr_sha256": "9af7e5a71577319246a1fde9a9ad4739c044dd1c9aa6157abce0f7bd95e3bd34"
+    },
+    "FMT-COW-CONTROLS": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustfmt +stable --edition 2024 D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\x87_bcd_store_test.rs",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "BCD-COW-CONTROLS": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_bcd_store_test",
+      "exit": 0,
+      "stdout_sha256": "7656dc489083cd3574ade7e38cd342ffa52ccaa794a4e3709ff00d2ecc569c06",
+      "stderr_sha256": "1a5e7a1b7de1cd26db18fce8f790ccda842228dcc6cfef2325a137c873e8c03f"
+    },
+    "FAULTFP-BUILD-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\faultfp.cmd",
+      "exit": 0,
+      "stdout_sha256": "330ff8af2ed2af3345df3867b7329e900d9a3f0669b9ac445bf24bef305b9f94",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "FAULTFP-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\faultfp.exe",
+      "exit": 0,
+      "stdout_sha256": "bfb2af687fa8b8831d319db77af69e97ce87d43616b87df72012e8d589e9d3d4",
+      "stderr_sha256": "cbf95f7eb5d4b1a79f9f34a16354ef6b36a9e9a25fbde3f7a6b0ccf996ee2233"
+    },
+    "FAULTFP-BUILD-OD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\faultfp.cmd",
+      "exit": 0,
+      "stdout_sha256": "330ff8af2ed2af3345df3867b7329e900d9a3f0669b9ac445bf24bef305b9f94",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "FAULTFP-OD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\faultfp.exe",
+      "exit": 0,
+      "stdout_sha256": "bfb2af687fa8b8831d319db77af69e97ce87d43616b87df72012e8d589e9d3d4",
+      "stderr_sha256": "cbf95f7eb5d4b1a79f9f34a16354ef6b36a9e9a25fbde3f7a6b0ccf996ee2233"
+    },
+    "RESTORE-BCD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_bcd_store_test",
+      "exit": 101,
+      "stdout_sha256": "4a357188cf92ff2b81e1d712c7c235f448a76d99128d7dc6125c8f7feef6eaa7",
+      "stderr_sha256": "b10400bd52df666ed6f5edf00d4a26ee859595719ccf1343701a8d85845966d3"
+    },
+    "DETAIL-BUILD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\detail.cmd",
+      "exit": 0,
+      "stdout_sha256": "c26d5f752cf2abf11eb285bdae5ef364954a9f73133b30b83573a32178e6df59",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "DETAIL-CPU": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\detail.exe",
+      "exit": 0,
+      "stdout_sha256": "53b9d69f03d9f67221e338e6c1326a28e6ee7778fc6cd11cfd3dcc743e374b5b",
+      "stderr_sha256": "c034013570a6ec2a6303eaa30d21ce675cc042d67c132c1d6aac6338f1f4c0e4"
+    },
+    "RESTORE-INT": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_test integer_store_status_matches_silicon_including_pending_exception",
+      "exit": 101,
+      "stdout_sha256": "b8b71bcde9006b856e94c3ff48307cb7b306bc96ebfef48359cb13ca6a18a778",
+      "stderr_sha256": "f8318ac99414f24e6db9123dd769521336bec3cf452c0a5cc15afdf117c5bfdf"
+    },
+    "NEG-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "045aca03dd6ad9526605f80e0ec76b9e2d9377535b5f1320b8f1dfa681ebf8f3",
+      "stderr_sha256": "21c19f28878ef3df17652c30646fd323581809f9dcf735cedb395a3c6c606a26"
+    },
+    "NEG": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::partial_remainders_and_transcendentals x87_mode32::packed_decimal_round_trip --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "4a3b6e6be3e7511a31c3617a63f7c8f227faaecc93bf5a111112f635d14956f6",
+      "stderr_sha256": "fb2f8c61762558045101e17d3f9a32bd176e849ea3e26165e47ee5faef6d7f79"
+    },
+    "ROLLBACK-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "057e5556236f7bff7057006cd825dd9b168f08c9405af25a052e3ebdc68e371a",
+      "stderr_sha256": "b15f82d7ef800bb18769d7f5609a0dd0c1930044b2935de996e07010e8eedad9"
+    },
+    "ROLLBACK": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::partial_remainders_and_transcendentals x87_mode32::packed_decimal_round_trip --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "23b53168c0ef7eba222f3a609c78b12b6ef0be3a2c87318e84b3e837e88c112b",
+      "stderr_sha256": "fb253a64b920b9ffea49b8e0071d124533827928a4c7de16911c8b7120d4c6ae"
+    },
+    "SHIP-build": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test differential --no-run --message-format=json",
+      "exit": 0,
+      "stdout_sha256": "fd4e3b72caf23b682105dd5d36c82ed9f1fdb7863af8c9d2d770458827d6b1bb",
+      "stderr_sha256": "b5f3b0a5083d1d9e77d29a1ac70d538c1f9d03995c45c1c09ee30ccf38767a33"
+    },
+    "SHIP": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::partial_remainders_and_transcendentals x87_mode32::packed_decimal_round_trip --test-threads=1 --nocapture",
+      "exit": 0,
+      "stdout_sha256": "fc906c468782f8bc87ae5e4dc7e803f0426fe97e9a497d80f1cb7d4d6b347605",
+      "stderr_sha256": "05f57e77fd9cfaf7ac4c2040d0f3546a5618e5057a1a0e2b98b2386155d7c536"
+    },
+    "SHIP62": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact bcd::bcd_adjusts bmi_forms::bmi_at_bitness_32 cases::mode32_movbe_loads_and_stores counters32::the_jcxz_family_tests_ecx counters32::the_loop_family_counts_in_ecx decode::absolute_disp32_is_not_rip_relative decode::arpl_is_not_movsxd decode::inc_and_dec_are_not_rex_prefixes decode::salc_exists_only_outside_long_mode final_forms::the_final_forms_at_bitness_32 mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode mode32_blind::lea_under_67_computes_a_sixteen_bit_address mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone mode32_blind::the_high_register_bits_are_masked_at_bitness_32 mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k mode32_blind::the_string_operations_under_67_address_sixteen_bits mode32_blind::vzeroupper_and_vzeroall_in_the_mode mode32_forms::the_absolute_accumulator_moves mode32_forms::the_conditional_branches mode32_forms::the_group1_imm8_aliases mode32_forms::the_near_transfers mode32_forms::the_prefixed_arpl mode32_forms::the_segment_pushes mode32_forms::the_sixteen_bit_inc_and_dec mode32_forms::the_stack_memory_forms mode32_residue::ldmxcsr_loads_in_the_mode mode32_residue::the_extended_save_area_in_the_mode mode32_residue::the_faulting_rows_fault_in_the_mode mode32_residue::the_legacy_save_area_in_the_mode mode32_residue::the_mask_destination_compares_in_the_mode mode32_trunc::into_with_overflow_flag_set_faults mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes shift_cond32::cmovcc_at_bitness_32 shift_cond32::double_shifts_at_bitness_32 shift_cond32::rotates_at_bitness_32 shift_cond32::setcc_at_bitness_32 shift_cond32::shifts_at_bitness_32 stack32::frame_setup_and_teardown_move_esp_by_four stack32::pusha_and_popa stack32::the_stack_slot_is_four_bytes strings::string_rep_mode32 strings::string_repe_mode32 strings::string_repne_mode32 strings::string_single_mode32 veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves vex_vector_forms::the_vector_vex_forms_at_bitness_32 x87_mode32::arithmetic_against_a_register x87_mode32::arithmetic_against_memory x87_mode32::compares x87_mode32::conditional_moves x87_mode32::constants_and_unary_operations x87_mode32::integer_arithmetic x87_mode32::integer_compares_and_classification x87_mode32::integer_conversions x87_mode32::load_the_environment_back x87_mode32::loads_and_stores x87_mode32::packed_decimal_round_trip x87_mode32::partial_remainders_and_transcendentals x87_mode32::save_and_restore_the_whole_state x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::the_control_and_status_words --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "f252e24adedfda8e26049c79f323a0f45c790a55e6c53ac6b85501d996461252",
+      "stderr_sha256": "fbf423022333adba8869efeecb67df7aa93eb6a6eb7688a8403ddbdd37c98726"
+    },
+    "FMT-SDK": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustfmt +stable --edition 2024 D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\stack32\\remu64\\tests\\x87_store_consumer_test.rs",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "SHIP62B": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe --exact bcd::bcd_adjusts bmi_forms::bmi_at_bitness_32 cases::mode32_movbe_loads_and_stores counters32::the_jcxz_family_tests_ecx counters32::the_loop_family_counts_in_ecx decode::absolute_disp32_is_not_rip_relative decode::arpl_is_not_movsxd decode::inc_and_dec_are_not_rex_prefixes decode::salc_exists_only_outside_long_mode final_forms::the_final_forms_at_bitness_32 mode32_blind::cli_and_sti_fault_at_cpl3_in_the_mode mode32_blind::lea_under_67_computes_a_sixteen_bit_address mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone mode32_blind::the_high_register_bits_are_masked_at_bitness_32 mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k mode32_blind::the_string_operations_under_67_address_sixteen_bits mode32_blind::vzeroupper_and_vzeroall_in_the_mode mode32_forms::the_absolute_accumulator_moves mode32_forms::the_conditional_branches mode32_forms::the_group1_imm8_aliases mode32_forms::the_near_transfers mode32_forms::the_prefixed_arpl mode32_forms::the_segment_pushes mode32_forms::the_sixteen_bit_inc_and_dec mode32_forms::the_stack_memory_forms mode32_residue::ldmxcsr_loads_in_the_mode mode32_residue::the_extended_save_area_in_the_mode mode32_residue::the_faulting_rows_fault_in_the_mode mode32_residue::the_legacy_save_area_in_the_mode mode32_residue::the_mask_destination_compares_in_the_mode mode32_trunc::into_with_overflow_flag_set_faults mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes shift_cond32::cmovcc_at_bitness_32 shift_cond32::double_shifts_at_bitness_32 shift_cond32::rotates_at_bitness_32 shift_cond32::setcc_at_bitness_32 shift_cond32::shifts_at_bitness_32 stack32::frame_setup_and_teardown_move_esp_by_four stack32::pusha_and_popa stack32::the_stack_slot_is_four_bytes strings::string_rep_mode32 strings::string_repe_mode32 strings::string_repne_mode32 strings::string_single_mode32 veh::rep_state_at_a_fault::a_fault_midway_through_a_rep_in_mode32_leaves_the_state_the_host_leaves vex_vector_forms::the_vector_vex_forms_at_bitness_32 x87_mode32::arithmetic_against_a_register x87_mode32::arithmetic_against_memory x87_mode32::compares x87_mode32::conditional_moves x87_mode32::constants_and_unary_operations x87_mode32::integer_arithmetic x87_mode32::integer_compares_and_classification x87_mode32::integer_conversions x87_mode32::load_the_environment_back x87_mode32::loads_and_stores x87_mode32::packed_decimal_round_trip x87_mode32::partial_remainders_and_transcendentals x87_mode32::save_and_restore_the_whole_state x87_mode32::stack_control_and_the_obsolete_forms x87_mode32::the_control_and_status_words --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "a59a965f75aa194a79f9608db1f4eeb155d984b055a0b0570d1912a52e34bb11",
+      "stderr_sha256": "e142b62f1425ac47c2af1b9089d5a5ae3b518a06ef7232e7ac215d4e26fde508"
+    },
+    "X64-X87": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe x87:: --test-threads=1 --nocapture",
+      "exit": 0,
+      "stdout_sha256": "8aca6457d990efc1e339506b81342ab653162db84f4ab46c313d23dca3214efc",
+      "stderr_sha256": "322ab6c170d99ee470d6a64e95e6995d9ad4cc7cc0ec82c2286293059464f9d7"
+    },
+    "MODE32-X87": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe x87_mode32:: --test-threads=1 --nocapture",
+      "exit": 0,
+      "stdout_sha256": "1c0edb89aa97d9597f331faa12368f34f7339db64214236573188f0b5d8558fd",
+      "stderr_sha256": "78926a3feb3c3c07733c01b5bffad520194cb13dbfdecc0361abdb7404f39dbd"
+    },
+    "MODE32-X87B": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe x87_mode32:: --test-threads=1 --nocapture",
+      "exit": 0,
+      "stdout_sha256": "e85b87371b79e4ba24680c6bdf3f082916039ee0f59cd9597d0f04372bf0b68b",
+      "stderr_sha256": "cd4e83bc73cd7041fa627d9916a2ba06a9c776920b1ed4689e39712bed7fa98a"
+    },
+    "OLD-KIT-BUILD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -IB D:\\GitHub\\Rust_Projects\\remu64\\xtask\\package_core.py D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\baseline.zip",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "b5981622fe09a8dd791e5ef5150b7072b52e0d9571dc3c74459e0461dc27c7b1"
+    },
+    "OLD-KIT-x86_64-pc-windows-msvc": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked --target x86_64-pc-windows-msvc --test x87_store_retry",
+      "exit": 101,
+      "stdout_sha256": "7969529b91744ea5d05821583e9bbee912b6ee7ac89e6f890400ff6e50cd9f51",
+      "stderr_sha256": "37efc7bcaca4af040f664f4a57b2a80d7e254c9e4cdd0177a069b4cab615a447"
+    },
+    "OLD-KIT-i686-pc-windows-msvc": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked --target i686-pc-windows-msvc --test x87_store_retry",
+      "exit": 101,
+      "stdout_sha256": "4786dfba21b6ac20db1f8c5083b52788fdaa770847004a3696d95fb1b8df7d5d",
+      "stderr_sha256": "307f9ec5e5c6ca49b0a3d2555cac65361554ffc31ebd8b114a8a6523fa25b67b"
+    },
+    "OLD-KIT-CLEAN": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable clean --target-dir D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\OLD-KIT-cache",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "00f513994542248ae4c7f14140fe681a1644fe2d17c3c11ee9783efa31b5f0b2"
+    },
+    "HOST": {
+      "command": "LC_ALL=C LANG=C.UTF-8 powershell.exe -NoProfile -NonInteractive -Command \"(Get-CimInstance Win32_Processor).Name\"",
+      "exit": 0,
+      "stdout_sha256": "1c4f2fbb38159c989e51deb60a840af899879253302aeb7ac569300dc7684c90",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "PACKER-UNIT": {
+      "command": "LC_ALL=C LANG=C.UTF-8 C:\\Users\\Platon\\AppData\\Local\\Programs\\Python\\Python315\\python.exe -B -m unittest discover -s xtask -p test_package_core.py",
+      "exit": 1,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "3c71efd3a2d4f8375258f95614779a1daa56285826ed21de5f76d0181b5ac0c5"
+    },
+    "NEXT-STACK": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/ae0808840854518e\\out\\differential-ae0808840854518e.exe stack32:: --test-threads=1 --nocapture",
+      "exit": 101,
+      "stdout_sha256": "33e35352945cfe157c2dea89bcdb9d049fe548347d715b1304c0740e60c4078d",
+      "stderr_sha256": "426798b30b05dcb133ec82d91e19c2409d1c81f0d1e43d148ae0f4625a8c6b86"
+    },
+    "REM-BUILD-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem.cmd",
+      "exit": 0,
+      "stdout_sha256": "09f5a55afb369380f3ec1e94e03c61d2b713d431ebdd7d78d6dcd80a9aec1e13",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "REM-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem.exe",
+      "exit": 0,
+      "stdout_sha256": "6439bd4d06835c2df48e21138c613e0782602214796d8168e999804a0308bf16",
+      "stderr_sha256": "fb5fefb18645c6d1b6740f24733d7498d8f2674b944b57bc6f2ff5b9342faf25"
+    },
+    "REM-BUILD-OD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem.cmd",
+      "exit": 0,
+      "stdout_sha256": "09f5a55afb369380f3ec1e94e03c61d2b713d431ebdd7d78d6dcd80a9aec1e13",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "REM-OD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem.exe",
+      "exit": 0,
+      "stdout_sha256": "6439bd4d06835c2df48e21138c613e0782602214796d8168e999804a0308bf16",
+      "stderr_sha256": "fb5fefb18645c6d1b6740f24733d7498d8f2674b944b57bc6f2ff5b9342faf25"
+    },
+    "REM-LINK": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustc +stable --edition=2024 D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem_client.rs -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\alloca\\1c67e14336a9ec94\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\alloca\\5a8e786b9e1e6f98\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\anes\\fff28c51b7b8278c\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\anstyle\\86a8ad65783994fe\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\autocfg\\d5fd2920465428c1\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\bitflags\\6eb967e6348884f8\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\cast\\4a9827e95bdb66dd\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\cc\\e461119455d1549d\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\cfg-if\\c8bd55c15862100f\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\chacha20\\544791728c36390e\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\ciborium-io\\78e72d7916371e2d\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\ciborium-ll\\621ecb061c14b5f4\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\ciborium\\cb0d7b446e76c4f5\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\clap\\898075679d25c71e\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\clap_builder\\97ac0f1cf63b80c0\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\clap_lex\\29023616743fd7c2\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\core_detect\\5206b2636f9e935b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\cpufeatures\\feac0efd605099d5\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\criterion-plot\\0c07034393e813f6\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\criterion\\2bfe3fc56d797d6c\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\either\\7087cd7256e2284b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\find-msvc-tools\\ff673cc5eb2d4e20\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\getrandom\\195eb2bea6f22aec\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\getrandom\\ec2931bd12a4249d\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\half\\54243e06cf54a535\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\iced-x86\\0572cc5ad4cc11d5\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\itertools\\f8e2dc4b4c55ffae\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\itoa\\b3ce467e042e560e\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\lazy_static\\1b4559e793036338\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\memchr\\b65c699358e9b5bb\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\num-traits\\3d4a4029fe92ec20\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\num-traits\\af55e165d89c7d55\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\oorandom\\6ef9ff464e40bf87\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\page_size\\6dd8b6ec302ef3b5\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\proc-macro2\\a7058cd1df7f2108\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\proc-macro2\\a861432dd3f64e8c\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\proptest\\d53e5198d541fa95\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\quote\\5ddf43a8bf73807f\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\quote\\921ba678eeb11ea9\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\rand\\bebd997d7b751b99\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\rand_core\\cbe181224bfcf4b3\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\rand_xorshift\\25fa279037a35873\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\regex-automata\\3a804fe201e4d467\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\regex-syntax\\52838b168ecdd46c\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\regex\\59b1ec01e56a525d\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64\\ae0808840854518e\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64\\b9003c9ebdd89850\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\same-file\\6b8c7b2ab248a25b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde\\61b28fb1544e0a32\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde\\f0d4f2dd8c846d0b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde_core\\4c1b5ae881fdcdac\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde_core\\5bf668d66a6e8dc4\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde_derive\\ecd09add7dcc5f46\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde_json\\572f3f871f60da87\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde_json\\8c0989f8907c2ba7\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\shlex\\f1c51aa589378e2f\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\syn\\977bcea8de5467c1\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\syn\\f86a3494d6cbd42d\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\tinytemplate\\5bf93e6e22237c0b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\unarray\\837b976d93ea01e0\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\unicode-ident\\2779944a5d73f7ef\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\walkdir\\1b054485bc75e289\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\winapi-util\\6de701b1eac88e1b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\winapi\\d50fe454153db750\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\winapi\\f91b8ee097330520\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\windows-link\\2970197bc9f37b90\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\windows-sys\\def5cab75fc4564b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\zerocopy-derive\\1740b81cac357793\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\zerocopy\\e027ee2e8219ab59\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\zerocopy\\f281d384150ef462\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\zmij\\4473c5315a992209\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\zmij\\dd3303318addb444\\out --extern remu64=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/b9003c9ebdd89850\\out\\libremu64-b9003c9ebdd89850.rlib -o D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem_client.exe",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "REM-CLIENT": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem_client.exe",
+      "exit": 0,
+      "stdout_sha256": "a20b9442665f7661ab7d63d0d70fb22fedfeeff83e9a970d4c8fb897d1e4d33e",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "API-X64": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --test x87_bcd_store_test --test x87_context_test --test x87_control_word_test --test x87_f2xm1_test --test x87_fyl2x_power_test --test x87_remainder_test --test x87_rom_test --test x87_rotation_test --test x87_state_test --test x87_store_consumer_test --test x87_test --test x87_transcendental_test --test xsave_state_test --test atomic_rmw_commit_test --test fault_state_transaction_test --test mem_fault_test --test cow_payload_test --test rmw_fault_regression_test --test hook_control_test --test memory_adapters_test -- --test-threads=1",
+      "exit": 0,
+      "stdout_sha256": "1eebca31e7f0fd909353431d8cbf6c58033a8657805848027f9464c5486aa771",
+      "stderr_sha256": "4e4519ec6fd6acaee422d130c0bbf5a4049d1641bd1fb103ad7c8db1b386edf6"
+    },
+    "NEXT-REM-Od-BUILD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\NEXT-REM-Od.cmd",
+      "exit": 0,
+      "stdout_sha256": "919bf13b2e981e05699649138467f4ab01a025fbbd798d759367d9144bb7fea0",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "NEXT-REM-Od": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem_ext.exe",
+      "exit": 0,
+      "stdout_sha256": "43332ab31c60b8a8f6bc0c47d94e1cb3c1a944741313566d0164dc17dc44ecf0",
+      "stderr_sha256": "158cd4101796b430e425dbef832b98ca4cbd4cfeb087f3159361cae35feb7233"
+    },
+    "NEXT-REM-O2-BUILD": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cmd.exe /d /c D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\NEXT-REM-O2.cmd",
+      "exit": 0,
+      "stdout_sha256": "919bf13b2e981e05699649138467f4ab01a025fbbd798d759367d9144bb7fea0",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "NEXT-REM-O2": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\debug\\xtask.exe host-lock -- D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem_ext.exe",
+      "exit": 0,
+      "stdout_sha256": "43332ab31c60b8a8f6bc0c47d94e1cb3c1a944741313566d0164dc17dc44ecf0",
+      "stderr_sha256": "158cd4101796b430e425dbef832b98ca4cbd4cfeb087f3159361cae35feb7233"
+    },
+    "NEXT-REM-FMT": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustfmt +stable --edition 2024 D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem_matrix.rs",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "NEXT-REM-LINK": {
+      "command": "LC_ALL=C LANG=C.UTF-8 rustc +stable --edition=2024 --test D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem_matrix.rs -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\alloca\\1c67e14336a9ec94\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\alloca\\5a8e786b9e1e6f98\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\anes\\fff28c51b7b8278c\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\anstyle\\86a8ad65783994fe\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\autocfg\\d5fd2920465428c1\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\bitflags\\6eb967e6348884f8\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\cast\\4a9827e95bdb66dd\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\cc\\e461119455d1549d\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\cfg-if\\c8bd55c15862100f\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\chacha20\\544791728c36390e\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\ciborium-io\\78e72d7916371e2d\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\ciborium-ll\\621ecb061c14b5f4\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\ciborium\\cb0d7b446e76c4f5\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\clap\\898075679d25c71e\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\clap_builder\\97ac0f1cf63b80c0\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\clap_lex\\29023616743fd7c2\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\core_detect\\5206b2636f9e935b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\cpufeatures\\feac0efd605099d5\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\criterion-plot\\0c07034393e813f6\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\criterion\\2bfe3fc56d797d6c\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\either\\7087cd7256e2284b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\find-msvc-tools\\ff673cc5eb2d4e20\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\getrandom\\195eb2bea6f22aec\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\getrandom\\ec2931bd12a4249d\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\half\\54243e06cf54a535\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\iced-x86\\0572cc5ad4cc11d5\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\itertools\\f8e2dc4b4c55ffae\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\itoa\\b3ce467e042e560e\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\lazy_static\\1b4559e793036338\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\memchr\\b65c699358e9b5bb\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\num-traits\\3d4a4029fe92ec20\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\num-traits\\af55e165d89c7d55\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\oorandom\\6ef9ff464e40bf87\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\page_size\\6dd8b6ec302ef3b5\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\proc-macro2\\a7058cd1df7f2108\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\proc-macro2\\a861432dd3f64e8c\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\proptest\\d53e5198d541fa95\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\quote\\5ddf43a8bf73807f\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\quote\\921ba678eeb11ea9\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\rand\\bebd997d7b751b99\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\rand_core\\cbe181224bfcf4b3\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\rand_xorshift\\25fa279037a35873\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\regex-automata\\3a804fe201e4d467\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\regex-syntax\\52838b168ecdd46c\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\regex\\59b1ec01e56a525d\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64\\ae0808840854518e\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64\\b9003c9ebdd89850\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\same-file\\6b8c7b2ab248a25b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde\\61b28fb1544e0a32\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde\\f0d4f2dd8c846d0b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde_core\\4c1b5ae881fdcdac\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde_core\\5bf668d66a6e8dc4\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde_derive\\ecd09add7dcc5f46\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde_json\\572f3f871f60da87\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\serde_json\\8c0989f8907c2ba7\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\shlex\\f1c51aa589378e2f\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\syn\\977bcea8de5467c1\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\syn\\f86a3494d6cbd42d\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\tinytemplate\\5bf93e6e22237c0b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\unarray\\837b976d93ea01e0\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\unicode-ident\\2779944a5d73f7ef\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\walkdir\\1b054485bc75e289\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\winapi-util\\6de701b1eac88e1b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\winapi\\d50fe454153db750\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\winapi\\f91b8ee097330520\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\windows-link\\2970197bc9f37b90\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\windows-sys\\def5cab75fc4564b\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\zerocopy-derive\\1740b81cac357793\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\zerocopy\\e027ee2e8219ab59\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\zerocopy\\f281d384150ef462\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\zmij\\4473c5315a992209\\out -L dependency=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\zmij\\dd3303318addb444\\out --extern remu64=D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\cache\\debug\\build\\remu64/b9003c9ebdd89850\\out\\libremu64-b9003c9ebdd89850.rlib -o D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem_matrix.exe",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "NEXT-REM-RED": {
+      "command": "LC_ALL=C LANG=C.UTF-8 D:\\GitHub\\Rust_Projects\\remu64\\target\\verification\\stack-8802c18b\\rem_matrix.exe --nocapture",
+      "exit": 101,
+      "stdout_sha256": "6f622fbe6248d81cbc3f0724ea2ea57373d2a03f64821a751a2015ccc1a02181",
+      "stderr_sha256": "417850049ea4984d808bb74d07eebb4af1f28c40c1942bbeff3beaf9b21f1ebf"
+    },
+    "NEXT-REM-CHECKOUT": {
+      "command": "LC_ALL=C LANG=C.UTF-8 git worktree add --detach D:\\GitHub\\Rust_Projects\\remu64\\.claude\\worktrees\\rem32 8802c18b",
+      "exit": 0,
+      "stdout_sha256": "126a1b7bd1f522ce9d17310d023fb61a546e7c8d54bc9d12f69e61214a5af45e",
+      "stderr_sha256": "9c35b8dc666f5522a2f86372fb964e45a6dc07baab1405e030bc37b543c480ac"
+    },
+    "API-I686": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable test --offline --locked -p remu64 --target i686-pc-windows-msvc --test x87_bcd_store_test --test x87_context_test --test x87_control_word_test --test x87_f2xm1_test --test x87_fyl2x_power_test --test x87_remainder_test --test x87_rom_test --test x87_rotation_test --test x87_state_test --test x87_store_consumer_test --test x87_test --test x87_transcendental_test --test xsave_state_test --test atomic_rmw_commit_test --test fault_state_transaction_test --test mem_fault_test --test cow_payload_test --test rmw_fault_regression_test --test hook_control_test --test memory_adapters_test -- --test-threads=1",
+      "exit": 0,
+      "stdout_sha256": "83c851dd0ea3bc619af40685410ac3b942eca4e73844a2d2259d4ee332909190",
+      "stderr_sha256": "385d32161905991c4a9be125fd512eb227f364b98cc422553c6e780c791814c5"
+    },
+    "CLIPPY": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable clippy --offline --locked -p remu64 --lib --test differential --test x87_bcd_store_test --test x87_test -- -D warnings",
+      "exit": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "8d26ad988521e1d64eb0a981ec7fc4f01572e9b9a36076dba6d945782cf4a90d"
+    },
+    "PACKAGE": {
+      "command": "LC_ALL=C LANG=C.UTF-8 cargo +stable package --locked --offline --allow-dirty --list -p remu64",
+      "exit": 0,
+      "stdout_sha256": "b5b8898bf2e08c9d06bf3b2f7f670510bba3e1053baba95ff3b5fb4583b14eda",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "full_strict_gate": "not run on this candidate",
+  "push": false
+}
