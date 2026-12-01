@@ -1,0 +1,151 @@
+use remu64::{
+    BudgetResource, CowMemory, EmulatorError, Engine, EngineMode, OwnedMemory, Permission,
+    Register, RunStop, hooks::NoHooks, memory::MemoryTrait,
+};
+use std::io::{BufWriter, Write, stdout};
+use std::sync::Arc;
+type Base = Arc<dyn MemoryTrait<4096> + Send + Sync>;
+const IP: u64 = 0x3000;
+const DST: u64 = 0x5ffe;
+const SRC: u64 = 0x6070;
+const SEED: u32 = 0xffef_1a63;
+const STEP: u32 = 0x1010_0107;
+const TOTAL: usize = 500000;
+const CODE: [u8; 10] = [0x8b, 0x07, 0x03, 0x06, 0x89, 0x07, 0xff, 0xc9, 0x75, 0xf6];
+fn mem() -> OwnedMemory {
+    let mut m = OwnedMemory::new();
+    m.map(IP, 4096, Permission::READ | Permission::EXEC)
+        .unwrap();
+    for p in [0x5000, 0x6000] {
+        m.map(p, 4096, Permission::READ | Permission::WRITE)
+            .unwrap();
+    }
+    m.write_code(IP, &CODE).unwrap();
+    m.write(DST - 1, &[0x81, 0, 0, 0, 0, 0x7e]).unwrap();
+    m.write(DST, &SEED.to_le_bytes()).unwrap();
+    m.write(SRC, &STEP.to_le_bytes()).unwrap();
+    m
+}
+fn init<M: MemoryTrait>(m: M) -> Engine<M> {
+    let mut e = Engine::new_memory(EngineMode::Mode64, m);
+    for (reg, x) in [
+        (Register::RIP, IP),
+        (Register::RCX, 100000),
+        (Register::RDI, DST),
+        (Register::RSI, SRC),
+        (Register::RFLAGS, 2),
+    ] {
+        e.reg_write(reg, x);
+    }
+    e
+}
+fn row<M: MemoryTrait>(e: &Engine<M>) -> ([u64; 6], [u8; 6], [u8; 4]) {
+    let mut a = [0; 6];
+    let mut b = [0; 4];
+    e.memory.read(DST - 1, &mut a).unwrap();
+    e.memory.read(SRC, &mut b).unwrap();
+    let mut regs = [
+        Register::RIP,
+        Register::RAX,
+        Register::RCX,
+        Register::RDI,
+        Register::RSI,
+        Register::RFLAGS,
+    ]
+    .map(|k| e.reg_read(k));
+    regs[5] &= 0x8d5;
+    (regs, a, b)
+}
+fn run<M: MemoryTrait>(tag: &str, e: &mut Engine<M>, mut done: usize, out: &mut impl Write) {
+    for end in (257..TOTAL).step_by(257).chain(std::iter::once(TOTAL)) {
+        let why = e
+            .emu_start_with_reason(
+                e.reg_read(Register::RIP),
+                IP + 10,
+                0,
+                end - done,
+                &mut NoHooks,
+            )
+            .unwrap();
+        assert_eq!(
+            why,
+            if end == TOTAL {
+                RunStop::Until
+            } else {
+                RunStop::InstructionLimit
+            }
+        );
+        assert_eq!(e.budget_spent().unwrap().instructions, end as u64);
+        let (regs, a, b) = row(e);
+        write!(out, "{tag},{end}").unwrap();
+        for v in regs {
+            write!(out, ",{v}").unwrap();
+        }
+        write!(out, ",").unwrap();
+        for v in a {
+            write!(out, "{v:02x}").unwrap();
+        }
+        write!(out, ",").unwrap();
+        for v in b {
+            write!(out, "{v:02x}").unwrap();
+        }
+        writeln!(out).unwrap();
+        done = end;
+    }
+}
+fn cow() -> Engine<CowMemory<Base>> {
+    let backing: Base = Arc::new(mem());
+    init(CowMemory::new(backing))
+}
+fn main() {
+    let mut out = BufWriter::new(stdout().lock());
+    run("owned", &mut init(mem()), 0, &mut out);
+    let mut base = cow();
+    base.set_host_byte_limit(Some(5 * 4096)).unwrap();
+    // Only the left guard page is private in the snapshot; the right page still comes from the immutable base.
+    base.memory.write_u8(DST - 1, 0x81).unwrap();
+    assert_eq!(base.memory.host_byte_usage(), Some(4096));
+    let initial = row(&base);
+    let mut first = base.clone();
+    let mut second = base.clone();
+    run("cow-a", &mut first, 0, &mut out);
+    assert_eq!(row(&base), initial);
+    assert_eq!(row(&second), initial);
+    let first_final = row(&first);
+    run("cow-b", &mut second, 0, &mut out);
+    assert_eq!(row(&first), first_final);
+    assert_eq!(row(&base), initial);
+    assert_eq!(base.memory.host_byte_usage(), Some(5 * 4096));
+    let mut refuse = cow();
+    refuse.set_host_byte_limit(Some(4096)).unwrap();
+    refuse.set_instruction_budget(Some(TOTAL as u64)).unwrap();
+    assert_eq!(
+        refuse
+            .emu_start_with_reason(IP, IP + 10, 0, 2, &mut NoHooks)
+            .unwrap(),
+        RunStop::InstructionLimit
+    );
+    let before = row(&refuse);
+    assert_eq!(before.0[0], IP + 4);
+    let err = refuse
+        .emu_start_with_reason(IP + 4, IP + 10, 0, 1, &mut NoHooks)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EmulatorError::BudgetExhausted {
+                resource: BudgetResource::HostMemory,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(row(&refuse), before);
+    assert_eq!(refuse.memory.host_byte_usage(), Some(0));
+    assert_eq!(refuse.budget_spent().unwrap().instructions, 2);
+    assert!(!refuse.requires_discard());
+    refuse.set_host_byte_limit(Some(8192)).unwrap();
+    run("cow-retry", &mut refuse, 2, &mut out);
+    assert_eq!(refuse.memory.host_byte_usage(), Some(8192));
+    out.flush().unwrap();
+}

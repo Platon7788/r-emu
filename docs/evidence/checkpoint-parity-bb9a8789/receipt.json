@@ -1,0 +1,30 @@
+{
+  "scope": "x64 synthetic arithmetic; masked flags, named GPRs, guarded data and addresses. Not a speed or release result.",
+  "head": "bb9a8789c843d7190742450aebac81b93a3ad759",
+  "engine_tree": "2d6e2a88d64b129bf543441c8147d539f5c28dfb",
+  "sdk_sources": 52,
+  "exe": "c1e5797597661469ff0939cf9c8d42db0fbb48e7b0b2e8820e55acaeaf907ca4",
+  "caller": "c056f8afab14a26e9cf3170bfc9bedb86985de1c1b4b14b33f7c0c11d0bd9fe2",
+  "peer": "939ac216e9ce42cb302e3b8cff0986f7dae3aad6be1ee27855781f64cdebfe29",
+  "remu": "2f2d799fdc442d5a2474a57f26f09ef4d7875aa7769970a80584ccc94338c864",
+  "comparison": "live Unicorn matches independent model at 1946 checkpoints; negative controls rejected: 10\nAll 4 Remu64 lanes agree at every checkpoint.",
+  "clock_comparison": false,
+  "lanes": [
+    "owned",
+    "cow-a",
+    "cow-b",
+    "cow-retry"
+  ],
+  "checkpoints_per_lane": 1946,
+  "retired_per_lane": 500000,
+  "core_sha256": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1",
+  "wheel_sha256": "d7107500c64ce5c168fbff6bef9485b5db1350050036f4cea568650cf8bdbdf5",
+  "capture_zip_sha256": "2799b73873935929442cfdb437491da461e68ed3c96366229495dc122dfd9df7",
+  "file_hashes": {
+    "client.rs.txt": "c056f8afab14a26e9cf3170bfc9bedb86985de1c1b4b14b33f7c0c11d0bd9fe2",
+    "Cargo.lock": "25379f50beda3703c4203b066356447316bd266721a1c2e91266431944ad226d",
+    "peer.py": "f590486ad3512c257636217288ae9e42da4a640a75ab24421bc2c0cccd280557"
+  },
+  "compiler": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-pc-windows-msvc\nrelease: 1.100.0\nLLVM version: 23.1.5",
+  "build_target": "x86_64-pc-windows-msvc"
+}
