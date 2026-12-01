@@ -52,7 +52,7 @@ use crate::hooks::{
     CpuidOutcome, DescriptorTable, DescriptorTableOutcome, FaultOutcome, HookAction, HookManager,
     NoHooks, PortInOutcome, SystemRegister, SystemRegisterOutcome, TscOutcome, TscRead, XcrOutcome,
 };
-use crate::memory::{MemoryTrait, Permission};
+use crate::memory::{MemoryTrait, Permission, PermissionSpan};
 use iced_x86::{
     Decoder, DecoderOptions, EncodingKind, Instruction, Mnemonic, OpKind, Register as IcedRegister,
 };
@@ -916,6 +916,14 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// restarts rather than returning immediately. See
     /// [`HookManager`] for what a hook may and may
     /// not change while it holds the engine.
+    ///
+    /// For memory backings with different rights inside a page, the
+    /// decoded byte range is checked after fetching and before the code
+    /// hook (including on a decode-cache hit). An exact-range refusal
+    /// returns a fetch error directly: the already fetched bytes are not
+    /// replayed through mapping or protection hooks. A caller may
+    /// repair the mapping explicitly and resume at the same address.
+    /// Existing fetch and page-start repair callbacks are unchanged.
     pub fn emu_start_with_hooks<H: HookManager<M, PS>>(
         &mut self,
         begin: u64,
@@ -2327,8 +2335,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         /// `CHUNK_SIZE` moves it rather than leaving a stale literal behind.
         const BUFFER_LEN: usize = MAX_INSTRUCTION_LEN + CHUNK_SIZE;
 
+        // All returns that consume decoded bytes use the same exact check.
+        // Refusing here neither replays the fetch hooks nor retires any work.
         let mut inst_bytes = [0u8; BUFFER_LEN];
         let mut inst_len = 0usize;
+        let first = self.next_ip(rip, 0);
+        let mut restart = None;
 
         loop {
             // A stop requested before we got here (from `on_pre_code`) or by a
@@ -2342,6 +2354,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
             // Calculate the next address to read from
             let next_addr = self.next_ip(rip, inst_len);
+            if decoded_fetch_address(first, restart, inst_len) != next_addr {
+                restart = Some((inst_len, next_addr));
+            }
 
             // How many bytes we can read before the next page boundary.
             //
@@ -2441,6 +2456,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     .decode_cache
                     .lookup(rip, bitness, &inst_bytes[..inst_len])
             {
+                self.validate_instruction_execute(first, restart, inst.len())?;
                 return Ok(DecodeOutcome::Decoded(inst));
             }
 
@@ -2451,6 +2467,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
             match decoder.last_error() {
                 iced_x86::DecoderError::None => {
+                    self.validate_instruction_execute(first, restart, inst.len())?;
                     // Only the instruction's own `inst.len()` bytes are what
                     // the cache compares, even though a fixed-width prefix of
                     // the buffer is what gets stored: the tail of the fetch
@@ -2472,12 +2489,27 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // iced still reports how many bytes it consumed before
                     // giving up, which is what lets `on_invalid` skip past
                     // undecodable bytes instead of the run dying here.
+                    self.validate_instruction_execute(first, restart, inst.len())?;
                     return Ok(DecodeOutcome::Invalid { len: inst.len() });
                 }
                 iced_x86::DecoderError::NoMoreBytes => {}
                 err => unreachable!("Unhandled iced_x86 error {err:?}"),
             }
         }
+    }
+
+    fn validate_instruction_execute(
+        &self,
+        first: u64,
+        restart: Option<(usize, u64)>,
+        len: usize,
+    ) -> Result<()> {
+        validate_decoded_execute(
+            len,
+            |offset| decoded_fetch_address(first, restart, offset),
+            |addr| self.engine.memory.permission_span(addr),
+            |addr| self.engine.memory.permissions(addr),
+        )
     }
 
     fn execute_instruction(&mut self, inst: &Instruction) -> Result<()> {
@@ -4617,5 +4649,224 @@ mod register_map_tests {
                 );
             }
         }
+    }
+}
+
+// Bytes within a chunk come from consecutive linear addresses; a new
+// fetch may start at a wrapped instruction pointer. Reuse the actual
+// discontinuity, not a byte-by-byte guest-IP calculation.
+fn decoded_fetch_address(first: u64, restart: Option<(usize, u64)>, offset: usize) -> u64 {
+    match restart {
+        Some((split, at)) if offset >= split => at.wrapping_add((offset - split) as u64),
+        _ => first.wrapping_add(offset as u64),
+    }
+}
+
+// Only permission metadata is consulted; the caller names the instruction's
+// bytes, not any extra bytes fetched for decoder lookahead.
+fn validate_decoded_execute(
+    len: usize,
+    address: impl Fn(usize) -> u64,
+    mut span: impl FnMut(u64) -> PermissionSpan,
+    mut point: impl FnMut(u64) -> Result<Permission>,
+) -> Result<()> {
+    let mut offset = 0;
+    while offset < len {
+        let at = address(offset);
+        let (permissions, end) = match span(at) {
+            PermissionSpan::Mapped { end, permissions } if end > at => (permissions, end),
+            PermissionSpan::Unmapped { end } if end > at => {
+                return Err(EmulatorError::UnmappedMemory {
+                    address: at,
+                    size: 1,
+                    kind: AccessKind::Fetch,
+                });
+            }
+            // No progress or no proof: a byte query must answer, even for
+            // an adapter whose storage does not lend a contiguous region.
+            _ => (
+                point(at).map_err(|e| e.with_access_kind(AccessKind::Fetch))?,
+                at,
+            ),
+        };
+        if !permissions.contains(Permission::EXEC) {
+            return Err(EmulatorError::PermissionDenied {
+                address: at,
+                size: 1,
+                kind: AccessKind::Fetch,
+            });
+        }
+        let count = (end - at).min((len - offset) as u64).max(1) as usize;
+        let delta = count - 1;
+        // A proof about consecutive linear addresses does not prove a
+        // wrapped guest IP. At most one byte is charged on that iteration.
+        if at.checked_add(delta as u64) == Some(address(offset + delta)) {
+            offset += count;
+        } else {
+            offset += 1;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod execute_range_tests {
+    use super::*;
+    use PermissionSpan::{Mapped, Unknown, Unmapped};
+
+    #[test]
+    fn source_addresses_follow_the_actual_fetch_chunks() {
+        // The metadata path treats bytes within a chunk as linear, even
+        // for a backing whose page is bigger than the guest IP space.
+        let first = 0xffff;
+        assert_eq!(decoded_fetch_address(first, None, 1), 0x10000);
+        let split = Some((1, 0));
+        assert_eq!(decoded_fetch_address(first, split, 0), 0xffff);
+        assert_eq!(decoded_fetch_address(first, split, 1), 0);
+        assert_eq!(decoded_fetch_address(first, split, 2), 1);
+    }
+
+    #[test]
+    fn permission_proof_does_not_cover_bytes_past_the_instruction() {
+        let mut queries = Vec::new();
+        let result = validate_decoded_execute(
+            2,
+            |offset| 10 + offset as u64,
+            |at| {
+                queries.push(at);
+                Mapped {
+                    end: 12,
+                    permissions: Permission::EXEC,
+                }
+            },
+            |_| panic!("the known range needs no point probe"),
+        );
+        assert!(result.is_ok());
+        assert_eq!(queries, [10]);
+    }
+
+    #[test]
+    fn the_first_non_executable_byte_is_reported_as_a_fetch_denial() {
+        let result = validate_decoded_execute(
+            3,
+            |offset| 10 + offset as u64,
+            |at| {
+                if at < 12 {
+                    Mapped {
+                        end: 12,
+                        permissions: Permission::READ | Permission::EXEC,
+                    }
+                } else {
+                    Mapped {
+                        end: 15,
+                        permissions: Permission::READ,
+                    }
+                }
+            },
+            |_| panic!("known coverage needs no point probe"),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(EmulatorError::PermissionDenied {
+                    address: 12,
+                    size: 1,
+                    kind: AccessKind::Fetch
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_or_unknown_span_requires_an_exact_point_answer() {
+        let mut queries = Vec::new();
+        let result = validate_decoded_execute(
+            3,
+            |offset| 10 + offset as u64,
+            |at| {
+                if at == 10 {
+                    Mapped {
+                        end: at,
+                        permissions: Permission::EXEC,
+                    }
+                } else {
+                    Unknown
+                }
+            },
+            |at| {
+                queries.push(at);
+                if at == 10 {
+                    Ok(Permission::EXEC)
+                } else {
+                    Err(EmulatorError::UnmappedMemory {
+                        address: at,
+                        size: 1,
+                        kind: AccessKind::Read,
+                    })
+                }
+            },
+        );
+        assert!(
+            matches!(
+                result,
+                Err(EmulatorError::UnmappedMemory {
+                    address: 11,
+                    size: 1,
+                    kind: AccessKind::Fetch
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(queries, [10, 11]);
+    }
+
+    #[test]
+    fn an_interval_proof_cannot_jump_over_ip_width_wrap() {
+        let mut queries = Vec::new();
+        let result = validate_decoded_execute(
+            3,
+            |offset| (65535 + offset as u64) & 0xffff,
+            |at| {
+                queries.push(at);
+                if at == 65535 {
+                    Mapped {
+                        end: 65539,
+                        permissions: Permission::EXEC,
+                    }
+                } else {
+                    Unmapped { end: 16 }
+                }
+            },
+            |_| panic!("known coverage needs no point probe"),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(EmulatorError::UnmappedMemory {
+                    address: 0,
+                    size: 1,
+                    kind: AccessKind::Fetch
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(queries, [65535, 0]);
+    }
+
+    #[test]
+    fn unknown_backing_can_prove_the_whole_range_byte_by_byte() {
+        let mut queries = Vec::new();
+        let result = validate_decoded_execute(
+            3,
+            |offset| 10 + offset as u64,
+            |_| Unknown,
+            |at| {
+                queries.push(at);
+                Ok(Permission::EXEC)
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(queries, [10, 11, 12]);
     }
 }
