@@ -242,8 +242,8 @@ impl Model {
     /// two is the bug this file exists to keep from coming back.
     ///
     /// The error is stated the way `copy_page` states it — at the page base,
-    /// page-sized, as a `Read` — because that is what the callers see: `unmap`
-    /// and `protect` propagate it untouched, and only `write` runs it through
+    /// page-sized, as a `Read` — because that is what the callers see: `protect`
+    /// propagates it untouched, and only `write` runs it through
     /// `restate_fault`.
     fn copy_page(&mut self, page: usize) -> Result<(), EmulatorError> {
         if self.overlay[page].is_some() {
@@ -356,30 +356,12 @@ impl Model {
         Ok(None)
     }
 
-    /// `ensure_overlay_covers_base`: `unmap` and `protect` only ever edit the
-    /// overlay, so a base-backed page has to be copied in before they can see
-    /// it.
-    ///
-    /// A page absent from both is skipped — the overlay-only carve that follows
-    /// already reports the right thing. A page the base holds but will not hand
-    /// over is neither absent nor copyable, so it fails the whole operation,
-    /// and the pages before it stay copied in.
-    fn cover_base(&mut self, first: usize, count: usize) -> Result<(), EmulatorError> {
-        for p in first..first + count {
-            match self.copy_page(p) {
-                Ok(()) | Err(EmulatorError::UnmappedMemory { .. }) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
     /// Mirrors `CowMemory::unmap`: overlay-only pages, or nothing.
     ///
     /// A base-backed page is refused rather than unmapped, because `CowMemory`
     /// has no way to edit its base and dropping the overlay copy would revert
     /// the page instead of removing it. The check runs over the whole range
-    /// before anything is touched, and notably *without* `cover_base` — a
+    /// before anything is touched, and without copying base pages — a
     /// refused `unmap` must not leave pages copied into the overlay as a side
     /// effect. See
     /// `an_unmap_of_a_base_backed_page_is_refused_instead_of_silently_reverting_it`.
@@ -411,21 +393,30 @@ impl Model {
         Ok(None)
     }
 
-    /// Mirrors `CowMemory::protect`. Pages absent from both overlay and base
-    /// are passed over rather than created; the operation fails only when the
-    /// whole range is absent.
+    /// Protect is atomic: an unreadable base page refuses the whole edit.
+    /// This four-page specification can use an independent deep copy rather
+    /// than the production implementation's allocation and staging strategy.
     fn protect(&mut self, first: usize, count: usize, perms: Permission) -> Outcome {
-        self.cover_base(first, count)?;
-        if !(first..first + count).any(|p| self.overlay[p].is_some()) {
+        let mut next = self.clone();
+        let mut mapped = false;
+        for page in first..first + count {
+            match next.copy_page(page) {
+                Ok(()) => {
+                    next.overlay[page].as_mut().expect("copied page").perms = perms;
+                    mapped = true;
+                }
+                Err(EmulatorError::UnmappedMemory { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !mapped {
             return Err(EmulatorError::UnmappedMemory {
                 address: page_addr(first),
                 size: count * PS as usize,
                 kind: AccessKind::Write,
             });
         }
-        for ov in self.overlay[first..first + count].iter_mut().flatten() {
-            ov.perms = perms;
-        }
+        *self = next;
         Ok(None)
     }
 }
@@ -1093,6 +1084,52 @@ fn clones_are_independent_and_each_agrees_with_its_own_model() {
         reached >= SHARED_OVERLAY_STEP_FLOOR,
         "only {reached} steps wrote or protected a page another live clone's overlay also held; the floor is {SHARED_OVERLAY_STEP_FLOOR}. The generator has stopped reaching the copy-on-write path this property exists for"
     );
+}
+
+#[test]
+fn refused_protect_keeps_the_readable_prefix_in_the_base() {
+    // Reads cannot distinguish an unnecessary copy from its original base page.
+    let layout = [Some(Perms::Rw), Some(Perms::W), None, None];
+    let mut mem = Cow::new(build_base(&layout));
+    let mut model = Model::new(layout.map(|p| p.map(Perms::get)));
+    let denied = Op::Protect {
+        first: 0,
+        count: 2,
+        perms: Perms::None,
+    };
+    let overlap = Op::Map {
+        first: 0,
+        count: 1,
+        perms: Perms::None,
+    };
+
+    let want = Err(EmulatorError::PermissionDenied {
+        address: page_addr(1),
+        size: PS as usize,
+        kind: AccessKind::Read,
+    });
+    assert!(agree(&apply(&mut mem, denied), &want));
+    assert!(agree(&apply_model(&mut model, denied), &want));
+    assert_eq!(
+        mem.overlay_regions().count(),
+        0,
+        "guest refusal retained a prefix"
+    );
+    assert!(
+        model.overlay.iter().all(Option::is_none),
+        "model retained a prefix"
+    );
+    compare(&mut mem, &mut model, &[overlap]).unwrap();
+
+    // A later successful edit of that same prefix belongs in the overlay.
+    let retry = Op::Protect {
+        first: 0,
+        count: 1,
+        perms: Perms::R,
+    };
+    compare(&mut mem, &mut model, &[retry, overlap]).unwrap();
+    assert_eq!(mem.overlay_regions().count(), 1);
+    assert!(model.overlay[0].is_some());
 }
 
 /// A `CowMemory` cannot unmap what its base holds, so it refuses — it does not
