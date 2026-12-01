@@ -1985,6 +1985,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// that only grants `EXEC` will fault again.
     fn fetch_with_hooks(&mut self, address: u64, buf: &mut [u8]) -> Result<()> {
         self.hooks.on_fetch(self.engine, address, buf.len())?;
+        if self.engine.stop_requested {
+            // A plain fetch hook can stop before the access. Do not send a
+            // read to an external backing or let its fault replace the stop.
+            return Err(self.hook_requested_stop());
+        }
         self.engine.check_work_boundary()?;
 
         match self.engine.memory.read(address, buf) {
@@ -2339,8 +2344,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Refusing here neither replays the fetch hooks nor retires any work.
         let mut inst_bytes = [0u8; BUFFER_LEN];
         let mut inst_len = 0usize;
-        let first = self.next_ip(rip, 0);
-        let mut restart = None;
+        // The embedding host supplies the initial IP. Only sequential
+        // advancement (including a continuation fetch) wraps at guest width.
+        let first = rip;
+        let mut next_addr = first;
+        // A host IP can first lose its upper bits, and then sequential
+        // fetches can wrap the guest IP. Even the narrowest IP is 16 bits,
+        // so the decoder window is too short for a second sequential wrap.
+        let mut restarts: FetchRestarts = [None; 2];
 
         loop {
             // A stop requested before we got here (from `on_pre_code`) or by a
@@ -2352,10 +2363,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 return Ok(DecodeOutcome::Stopped);
             }
 
-            // Calculate the next address to read from
-            let next_addr = self.next_ip(rip, inst_len);
-            if decoded_fetch_address(first, restart, inst_len) != next_addr {
-                restart = Some((inst_len, next_addr));
+            if decoded_fetch_address(first, &restarts, inst_len) != next_addr {
+                let Some(slot) = restarts.iter_mut().find(|slot| slot.is_none()) else {
+                    return Err(EmulatorError::InternalError(format!(
+                        "unexpected third fetch address discontinuity at {next_addr:#x}"
+                    )));
+                };
+                *slot = Some((inst_len, next_addr));
             }
 
             // How many bytes we can read before the next page boundary.
@@ -2368,10 +2382,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // computed `0 - next_addr`, underflowing to a huge `wanted` that
             // the buffer-bound check below would have reported as an internal
             // error. This form cannot overflow: the offset is always < PS.
-            let bytes_until_page_boundary = (PS - (next_addr & (PS - 1))) as usize;
+            let bytes_until_page_boundary = PS - (next_addr & (PS - 1));
 
-            // Read either 16 bytes or until page boundary, whichever is smaller
-            let wanted = bytes_until_page_boundary.min(CHUNK_SIZE);
+            // Clamp before converting to the host's address width. A sparse
+            // backing can expose a logical page larger than host usize.
+            let wanted = bytes_until_page_boundary.min(CHUNK_SIZE as u64) as usize;
 
             // The refusal the buffer bound is worth having. `get_mut` is what
             // decides it, so a violation is an error rather than a shortened
@@ -2456,7 +2471,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     .decode_cache
                     .lookup(rip, bitness, &inst_bytes[..inst_len])
             {
-                self.validate_instruction_execute(first, restart, inst.len())?;
+                self.validate_instruction_execute(first, &restarts, inst.len())?;
                 return Ok(DecodeOutcome::Decoded(inst));
             }
 
@@ -2467,7 +2482,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
             match decoder.last_error() {
                 iced_x86::DecoderError::None => {
-                    self.validate_instruction_execute(first, restart, inst.len())?;
+                    self.validate_instruction_execute(first, &restarts, inst.len())?;
                     // Only the instruction's own `inst.len()` bytes are what
                     // the cache compares, even though a fixed-width prefix of
                     // the buffer is what gets stored: the tail of the fetch
@@ -2489,10 +2504,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // iced still reports how many bytes it consumed before
                     // giving up, which is what lets `on_invalid` skip past
                     // undecodable bytes instead of the run dying here.
-                    self.validate_instruction_execute(first, restart, inst.len())?;
+                    self.validate_instruction_execute(first, &restarts, inst.len())?;
                     return Ok(DecodeOutcome::Invalid { len: inst.len() });
                 }
-                iced_x86::DecoderError::NoMoreBytes => {}
+                iced_x86::DecoderError::NoMoreBytes => {
+                    next_addr = self.next_ip(rip, inst_len);
+                }
                 err => unreachable!("Unhandled iced_x86 error {err:?}"),
             }
         }
@@ -2501,12 +2518,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn validate_instruction_execute(
         &self,
         first: u64,
-        restart: Option<(usize, u64)>,
+        restarts: &FetchRestarts,
         len: usize,
     ) -> Result<()> {
         validate_decoded_execute(
             len,
-            |offset| decoded_fetch_address(first, restart, offset),
+            |offset| decoded_fetch_address(first, restarts, offset),
             |addr| self.engine.memory.permission_span(addr),
             |addr| self.engine.memory.permissions(addr),
         )
@@ -4660,14 +4677,22 @@ mod register_map_tests {
     }
 }
 
-// Bytes within a chunk come from consecutive linear addresses; a new
-// fetch may start at a wrapped instruction pointer. Reuse the actual
-// discontinuity, not a byte-by-byte guest-IP calculation.
-fn decoded_fetch_address(first: u64, restart: Option<(usize, u64)>, offset: usize) -> u64 {
-    match restart {
-        Some((split, at)) if offset >= split => at.wrapping_add((offset - split) as u64),
-        _ => first.wrapping_add(offset as u64),
+// Bytes within a chunk come from consecutive linear addresses. Record
+// the actual discontinuities when a later chunk starts somewhere else.
+type FetchRestarts = [Option<(usize, u64)>; 2];
+
+fn decoded_fetch_address(first: u64, restarts: &FetchRestarts, offset: usize) -> u64 {
+    if let Some((split, at)) = restarts[0] {
+        if let Some((later, at_later)) = restarts[1]
+            && offset >= later
+        {
+            return at_later.wrapping_add((offset - later) as u64);
+        }
+        if offset >= split {
+            return at.wrapping_add((offset - split) as u64);
+        }
     }
+    first.wrapping_add(offset as u64)
 }
 
 // Only permission metadata is consulted; the caller names the instruction's
@@ -4727,11 +4752,11 @@ mod execute_range_tests {
         // The metadata path treats bytes within a chunk as linear, even
         // for a backing whose page is bigger than the guest IP space.
         let first = 0xffff;
-        assert_eq!(decoded_fetch_address(first, None, 1), 0x10000);
-        let split = Some((1, 0));
-        assert_eq!(decoded_fetch_address(first, split, 0), 0xffff);
-        assert_eq!(decoded_fetch_address(first, split, 1), 0);
-        assert_eq!(decoded_fetch_address(first, split, 2), 1);
+        assert_eq!(decoded_fetch_address(first, &[None, None], 1), 0x10000);
+        let split = [Some((1, 0)), None];
+        assert_eq!(decoded_fetch_address(first, &split, 0), 0xffff);
+        assert_eq!(decoded_fetch_address(first, &split, 1), 0);
+        assert_eq!(decoded_fetch_address(first, &split, 2), 1);
     }
 
     #[test]

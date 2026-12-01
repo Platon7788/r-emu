@@ -4,8 +4,8 @@ use std::cell::RefCell;
 
 use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait};
 use remu64::{
-    AccessKind, Engine, EngineMode, FaultOutcome, HookAction, HookManager, OwnedMemory, Permission,
-    Register, Result,
+    AccessKind, EmulatorError, Engine, EngineMode, FaultOutcome, HookAction, HookManager,
+    OwnedMemory, Permission, Register, Result, RunStop,
 };
 
 const PAGE: u64 = 0x1000;
@@ -16,11 +16,19 @@ struct ObservedMemory {
     inner: OwnedMemory,
     permission_queries: RefCell<Vec<u64>>,
     read_ranges: RefCell<Vec<(u64, usize)>>,
+    deny_read_at: Option<u64>,
+    deny_execute_at: Option<u64>,
 }
 
 impl MemoryTrait for ObservedMemory {
     fn find_region(&self, address: u64) -> Option<MemoryRegionRef<'_>> {
-        self.inner.find_region(address)
+        // A backing with finer permission granularity cannot lend a whole
+        // region whose rights would disagree with its point query.
+        if self.deny_execute_at.is_some() {
+            None
+        } else {
+            self.inner.find_region(address)
+        }
     }
 
     fn find_region_mut(&mut self, address: u64) -> Option<MemoryRegionMut<'_>> {
@@ -29,6 +37,13 @@ impl MemoryTrait for ObservedMemory {
 
     fn read(&self, address: u64, buf: &mut [u8]) -> Result<()> {
         self.read_ranges.borrow_mut().push((address, buf.len()));
+        if self.deny_read_at == Some(address) {
+            return Err(EmulatorError::PermissionDenied {
+                address,
+                size: buf.len(),
+                kind: AccessKind::Read,
+            });
+        }
         self.inner.read(address, buf)
     }
 
@@ -38,7 +53,12 @@ impl MemoryTrait for ObservedMemory {
 
     fn permissions(&self, address: u64) -> Result<Permission> {
         self.permission_queries.borrow_mut().push(address);
-        self.inner.permissions(address)
+        let permissions = self.inner.permissions(address)?;
+        Ok(if self.deny_execute_at == Some(address) {
+            permissions - Permission::EXEC
+        } else {
+            permissions
+        })
     }
 
     fn map(&mut self, address: u64, size: usize, permissions: Permission) -> Result<()> {
@@ -52,6 +72,84 @@ impl MemoryTrait for ObservedMemory {
     fn protect(&mut self, address: u64, size: usize, permissions: Permission) -> Result<()> {
         self.inner.protect(address, size, permissions)
     }
+}
+
+#[test]
+fn stopped_fetch_does_not_read_the_current_external_window() {
+    struct StopFetch(Option<u64>);
+
+    impl HookManager<ObservedMemory> for StopFetch {
+        fn on_fetch(
+            &mut self,
+            engine: &mut Engine<ObservedMemory>,
+            _address: u64,
+            _size: usize,
+        ) -> Result<()> {
+            if let Some(target) = self.0 {
+                engine.reg_write(Register::RIP, target);
+            }
+            engine.emu_stop();
+            Ok(())
+        }
+    }
+
+    for redirect in [None, Some(PAGE + 0x80)] {
+        let mut e = engine();
+        let resume = redirect.unwrap_or(PAGE);
+        e.memory.write(resume, &[0xb8, 42, 0, 0, 0]).unwrap(); // MOV EAX, 42
+        e.memory.deny_read_at = Some(PAGE);
+        let result = e.emu_start_with_reason(PAGE, 0, 0, 1, &mut StopFetch(redirect));
+        assert!(matches!(result, Ok(RunStop::Stopped)), "{result:?}");
+        assert!(e.memory.read_ranges.borrow().is_empty());
+        assert_eq!(e.reg_read(Register::RIP), resume);
+        assert_eq!(e.reg_read(Register::RAX), 0);
+        assert_eq!(e.budget_spent().unwrap().instructions, 0);
+
+        e.memory.deny_read_at = None;
+        e.emu_start(resume, resume + 5, 0, 1).unwrap();
+        assert_eq!(e.reg_read(Register::RIP), resume + 5);
+        assert_eq!(e.reg_read(Register::RAX), 42);
+    }
+}
+
+#[test]
+fn subpage_external_permissions_hold_for_cold_cached_and_invalid_decodes() {
+    let mut e = engine();
+    let ip = PAGE + 0x40;
+    let mov_eax = [0xb8, 42, 0, 0, 0];
+    e.memory.write(ip, &mov_eax).unwrap();
+    let reject = |e: &mut Engine<ObservedMemory>, at| {
+        e.memory.deny_execute_at = Some(at);
+        e.memory.permission_queries.borrow_mut().clear();
+        let instructions = e.budget_spent().unwrap().instructions;
+        let result = e.emu_start(ip, 0, 0, 1);
+        assert!(
+            matches!(result, Err(EmulatorError::PermissionDenied {
+                address, size: 1, kind: AccessKind::Fetch
+            }) if address == at),
+            "{result:?}"
+        );
+        assert!(e.memory.permission_queries.borrow().contains(&at));
+        assert_eq!(e.reg_read(Register::RIP), ip);
+        assert_eq!(e.budget_spent().unwrap().instructions, instructions);
+    };
+
+    reject(&mut e, ip + 2); // Cold decoder.
+    // Permission for lookahead is not permission to execute those bytes.
+    e.memory.deny_execute_at = Some(ip + mov_eax.len() as u64);
+    e.emu_start(ip, 0, 0, 1).unwrap();
+    assert_eq!(e.reg_read(Register::RAX), 42);
+    e.reg_write(Register::RAX, 0);
+    reject(&mut e, ip + 2); // Same bytes and IP, now in the decode cache.
+    assert_eq!(e.reg_read(Register::RAX), 0);
+
+    e.memory.deny_execute_at = None;
+    e.memory.write(ip, &[0xff, 0xff]).unwrap();
+    assert!(matches!(
+        e.emu_start(ip, 0, 0, 1),
+        Err(EmulatorError::InvalidInstruction(address)) if address == ip
+    ));
+    reject(&mut e, ip + 1); // Decode-time invalid still consumes these bytes.
 }
 
 fn engine() -> Engine<ObservedMemory> {
