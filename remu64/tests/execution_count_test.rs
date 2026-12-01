@@ -15,6 +15,7 @@ const FIRST_UNMAPPED: u64 = PAGE + 0x1000;
 struct ObservedMemory {
     inner: OwnedMemory,
     permission_queries: RefCell<Vec<u64>>,
+    read_ranges: RefCell<Vec<(u64, usize)>>,
 }
 
 impl MemoryTrait for ObservedMemory {
@@ -24,6 +25,15 @@ impl MemoryTrait for ObservedMemory {
 
     fn find_region_mut(&mut self, address: u64) -> Option<MemoryRegionMut<'_>> {
         self.inner.find_region_mut(address)
+    }
+
+    fn read(&self, address: u64, buf: &mut [u8]) -> Result<()> {
+        self.read_ranges.borrow_mut().push((address, buf.len()));
+        self.inner.read(address, buf)
+    }
+
+    fn host_byte_usage(&self) -> Option<u64> {
+        self.inner.host_byte_usage()
     }
 
     fn permissions(&self, address: u64) -> Result<Permission> {

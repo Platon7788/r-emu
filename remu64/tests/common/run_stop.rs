@@ -161,6 +161,7 @@ fn rep_at_end_of_mapping<H: HookManager<OwnedMemory>>(mode: EngineMode, h: &mut 
         e.reg_write(Register::RDI, DATA);
         e.reg_write(Register::RCX, n);
         let got = e.emu_start_with_reason(END_IP, 0, 0, 1, h);
+        assert!(!e.stop_requested());
         let prefix = n.min(2);
         assert_eq!(e.budget_spent().unwrap().instructions, prefix);
         assert_eq!(e.reg_read(Register::RDI), DATA + prefix);
@@ -192,6 +193,7 @@ fn rep_at_end_of_mapping<H: HookManager<OwnedMemory>>(mode: EngineMode, h: &mut 
                 e.emu_start_with_reason(END_IP, 0, 0, 1, h).unwrap(),
                 RunStop::InstructionLimit
             );
+            assert!(!e.stop_requested());
             e.memory.read(DATA, &mut early).unwrap();
             assert_eq!(early, [0x11, 0x22]);
             let mut tail = [0; 6];
@@ -222,14 +224,60 @@ fn rep_at_end_of_mapping<H: HookManager<OwnedMemory>>(mode: EngineMode, h: &mut 
         assert!(!e.stop_requested());
     }
 }
-fn invalid_at_end_of_mapping<H: HookManager<OwnedMemory>>(mode: EngineMode, h: &mut H) {
-    let mut e = edge_engine(mode, &[0x0f, 0x0b]); // UD2 in the final, permitted slot
-    assert!(matches!(
-        e.emu_start_with_reason(END_IP, 0, 0, 1, h),
-        Err(remu64::EmulatorError::InvalidOpcode)
-    ));
-    assert_eq!(e.reg_read(Register::RIP), END_IP);
-    assert_eq!(e.budget_spent().unwrap().instructions, 0);
+impl HookManager<super::ObservedMemory> for PlainControl {}
+
+fn invalid_at_end_of_mapping<H: HookManager<super::ObservedMemory>>(mode: EngineMode, h: &mut H) {
+    // The successor is mapped. A stray discarded fetch would otherwise leave
+    // the same fault and registers; observe the backing, not just the error.
+    for slots in [1, 2, usize::MAX] {
+        let mut mem = super::ObservedMemory::default();
+        for page in [0x1000, 0x2000] {
+            mem.map(page, 4096, Permission::READ | Permission::EXEC)
+                .unwrap();
+        }
+        mem.inner
+            .write_code(END_IP - 1, &[0x90, 0x0f, 0x0b, 0x90])
+            .unwrap();
+        let mut e = Engine::new_memory(mode, mem);
+        let got = e.emu_start_with_reason(END_IP - 1, 0, 0, slots, h);
+        if slots == 1 {
+            assert_eq!(got.unwrap(), RunStop::InstructionLimit);
+        } else {
+            assert!(
+                matches!(got, Err(remu64::EmulatorError::InvalidOpcode)),
+                "{got:?}"
+            );
+        }
+        assert!(!e.stop_requested());
+        assert_eq!(e.reg_read(Register::RIP), END_IP);
+        assert_eq!(e.budget_spent().unwrap().instructions, 1); // only NOP retired
+        {
+            let reads = e.memory.read_ranges.borrow();
+            assert!(reads.iter().any(|&(a, _)| a == END_IP - 1));
+            assert_eq!(reads.iter().any(|&(a, _)| a == END_IP), slots != 1);
+            assert!(reads.iter().all(|&(a, n)| a + n as u64 <= 0x2000));
+            let perms = e.memory.permission_queries.borrow();
+            assert!(!perms.is_empty() && perms.iter().all(|&a| a < 0x2000));
+        }
+
+        // Positive control: an explicit start on the successor must appear in both ledgers.
+        e.memory.read_ranges.borrow_mut().clear();
+        e.memory.permission_queries.borrow_mut().clear();
+        assert_eq!(
+            e.emu_start_with_reason(0x2000, 0, 0, 1, h).unwrap(),
+            RunStop::InstructionLimit
+        );
+        assert!(
+            e.memory
+                .read_ranges
+                .borrow()
+                .iter()
+                .any(|&(a, n)| a == 0x2000 && n > 0)
+        );
+        assert!(e.memory.permission_queries.borrow().contains(&0x2000));
+        assert!(!e.stop_requested());
+        assert_eq!(e.budget_spent().unwrap().instructions, 2);
+    }
 }
 
 #[test]
