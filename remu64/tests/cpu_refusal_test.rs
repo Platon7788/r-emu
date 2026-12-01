@@ -1,6 +1,6 @@
 use remu64::{
-    BudgetResource, CowMemory, EmulatorError, Engine, EngineMode, HookManager, OwnedMemory,
-    Permission, Register, Result, hooks::NoHooks, memory::MemoryTrait,
+    BudgetResource, CowMemory, EmulatorError, Engine, EngineMode, HookAction, HookManager,
+    OwnedMemory, Permission, Register, Result, hooks::NoHooks, memory::MemoryTrait,
 };
 use std::sync::Arc;
 type Base = Arc<dyn MemoryTrait<64> + Send + Sync>;
@@ -235,4 +235,73 @@ fn nested_opaque_refusal_cannot_be_converted_to_a_clean_outer_stop() {
         e.emu_start(IP, IP + 4, 0, 1),
         Err(EmulatorError::InvalidArgument(_))
     ));
+}
+
+struct OpaqueInner;
+impl HookManager<C, 64> for OpaqueInner {}
+
+struct SwallowsRefusal {
+    stop: bool,
+    seen: Vec<u64>,
+    interrupts: u32,
+}
+impl SwallowsRefusal {
+    fn refuse(&self, engine: &mut E) {
+        host(engine.emu_start_with_hooks(IP + 1, IP + 5, 0, 1, &mut OpaqueInner));
+        assert!(engine.requires_discard());
+    }
+}
+impl HookManager<C, 64> for SwallowsRefusal {
+    fn on_pre_code(&mut self, _: &mut E, at: u64) -> Result<HookAction> {
+        self.seen.push(at);
+        // Keep even the deliberately broken control finite.
+        Ok(if self.seen.len() == 1 {
+            HookAction::Continue
+        } else {
+            HookAction::Stop
+        })
+    }
+    fn on_code(&mut self, engine: &mut E, _: u64, _: usize) -> Result<HookAction> {
+        if self.stop {
+            self.refuse(engine);
+            Ok(HookAction::Stop)
+        } else {
+            Ok(HookAction::Continue)
+        }
+    }
+    fn on_interrupt(&mut self, engine: &mut E, vector: u64, size: usize) -> Result<()> {
+        assert_eq!((vector, size), (3, 1));
+        self.interrupts += 1;
+        self.refuse(engine);
+        Ok(())
+    }
+}
+fn check_swallowed_refusal(stop: bool) {
+    let mut engine = guest(&[0xcc, 0xc8, 0, 0, 1], 64);
+    engine.reg_write(Register::RIP, IP);
+    let mut outer = SwallowsRefusal {
+        stop,
+        seen: vec![],
+        interrupts: 0,
+    };
+    let result = engine.emu_resume_with_hooks(&mut outer);
+    assert_eq!(
+        outer.seen,
+        [IP],
+        "discarded worker started a second outer instruction"
+    );
+    assert_eq!(outer.interrupts, u32::from(!stop));
+    assert!(
+        matches!(result, Err(EmulatorError::InvalidArgument(_))),
+        "{result:?}"
+    );
+    assert!(engine.requires_discard());
+}
+#[test]
+fn raw_outer_stop_cannot_swallow_a_nested_discard() {
+    check_swallowed_refusal(true);
+}
+#[test]
+fn raw_outer_success_cannot_swallow_a_nested_discard() {
+    check_swallowed_refusal(false);
 }
