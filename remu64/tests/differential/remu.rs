@@ -281,6 +281,86 @@ pub(super) fn compat_selectors() -> [u16; 6] {
     [super::mode32::COMPAT32_CS, s.ss, s.ds, s.es, s.fs, s.gs]
 }
 
+/// Replay at the actual native instruction address, so relative targets and the
+/// two return-address bytes are comparable without a normalization formula.
+#[cfg(target_env = "msvc")]
+pub(super) struct BranchWitness<'a> {
+    pub ip: u64,
+    pub delta: i32,
+    pub fault: &'a super::veh::HostFault,
+    pub page: &'a [u8],
+}
+
+#[cfg(target_env = "msvc")]
+pub(super) fn branch_refusal(
+    insn: &[u8],
+    state: &X86State,
+    base: u64,
+    stack: &[u8],
+    witness: BranchWitness<'_>,
+) -> remu64::EmulatorError {
+    use remu64::{AccessKind, EmulatorError};
+    let mut e = prepare_mode32(insn, state, base, stack, compat_selectors()).unwrap();
+    let BranchWitness {
+        ip,
+        delta,
+        fault: f,
+        page,
+    } = witness;
+    let codepage = ip & !4095;
+    assert!(codepage >= 65536 && codepage != base);
+    // Native .text and a guest-only scratch page cannot alias.
+    if codepage != CODE_BASE {
+        e.memory
+            .map(codepage, 4096, Permission::READ | Permission::EXEC)
+            .unwrap();
+    }
+    if ip + insn.len() as u64 > codepage + 4096 {
+        e.memory
+            .map(codepage + 4096, 4096, Permission::READ | Permission::EXEC)
+            .unwrap();
+    }
+    e.memory.write_code(ip, insn).unwrap();
+    let end = ip + insn.len() as u64;
+    let err = e
+        .emu_start(ip, end, 0, 2)
+        .expect_err("taken branch must fetch from low memory");
+    let a = f.access.unwrap();
+    assert!(
+        matches!(err,EmulatorError::UnmappedMemory{kind:AccessKind::Fetch,address,..} if address==a.address),
+        "wrong fetch: {insn:x?} {err:?} {f:?}"
+    );
+    assert_eq!(
+        (f.code, a.kind, f.address, f.rip),
+        (0xc0000005, 8, a.address, a.address)
+    );
+    assert!(a.address < 65536 && f.cs & 3 == 3 && f.ss & 3 == 3);
+    assert_eq!(e.reg_read(Register::RIP), f.rip);
+    for (i, &r) in GPR_REGS[..8].iter().enumerate() {
+        let want = match i {
+            0 => f.rax,
+            1 => f.rcx,
+            4 => state.gpr[4].checked_add_signed(i64::from(delta)).unwrap(),
+            6 => f.rsi,
+            7 => f.rdi,
+            _ => state.gpr[i],
+        };
+        assert_eq!(e.reg_read(r), want, "{r:?}: {insn:x?}");
+    }
+    let mask = crate::state::STATE_FLAGS | 0x3202;
+    assert_eq!(
+        e.reg_read(Register::RFLAGS) & mask,
+        u64::from(f.eflags) & mask
+    );
+    let mut got = [0u8; 4096];
+    e.memory.read(base, &mut got).unwrap();
+    assert!(
+        got == page,
+        "branch stack or surrounding memory differs: {insn:x?}"
+    );
+    err
+}
+
 fn prepare_mode32(
     insn: &[u8],
     state: &X86State,

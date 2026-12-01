@@ -4239,3 +4239,21 @@ kind (0 read/1 write) and fault byte. Its sources live together in
 `remu64/tests/fixtures/addr16_memory`; assemble `memory32.asm` with x86
 `ml /c /coff`, and compile/link `memory32.c` with that object using x86 MSVC.
 No host exception handler or native fixture compiler is needed by SDK clients.
+
+### Mode32 branches: a committed instruction followed by a fetch fault
+
+From the unpacked SDK host run `cargo +stable test --offline --locked --test branch16_fetch`.
+It replays 141 ordinary Win32 observations at their original code addresses:
+all 47 operand-size-overridden near-branch forms, three pinned inputs each.
+The public error must be an unmapped **fetch** at the CPU's actual address,
+not a data fault at the branch. CALL/RET must already have changed ESP, a CALL
+must have written the native two-byte return address, and LOOP must already
+have updated its count. No native compiler or hypervisor is needed for replay.
+
+To refresh the rows from an x86 MSVC developer shell, build the fixed fixture in
+`remu64/tests/fixtures/branch16` using `ml /c /coff /Fofixed.obj fixed.asm`,
+then `cl /O2 /W4 /WX worker.c fixed.obj /Febranch32.exe`. Run
+`python capture.py .\branch32.exe` and capture stdout (ASCII). Rows contain
+form, variant, encoding, native origin, input AX/CX/EFLAGS (full dwords),
+access kind, fault byte, fault EIP, output EAX/ECX/EFLAGS, signed ESP change
+and the post-instruction word at entry ESP minus two.

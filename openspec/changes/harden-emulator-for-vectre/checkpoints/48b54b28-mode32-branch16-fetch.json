@@ -1,0 +1,26 @@
+{
+  "parent": "48b54b28",
+  "historical": {
+    "FINAL62": {
+      "passed": 60,
+      "failures": {
+        "mode32_residue::the_extended_save_area_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 xsavec; xrstor; xsavec, rfbm=7\") draw=Some(89) code=0xc0000005 address=0x20530431 rip=0x20530431 stub_offset=0x431 guest=[0x2053044f,0x2053075e)",
+        "mode32_residue::the_faulting_rows_fault_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 ud2\") draw=Some(154) code=0xc0000005 address=0x20590431 rip=0x20590431 stub_offset=0x431 guest=[0x2059044f,0x20590451)"
+      }
+    },
+    "FINAL62B": {
+      "passed": 61,
+      "failures": {
+        "mode32_residue::the_mask_destination_compares_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 evex Vpcmpeqb_kr_k1_ymm_ymmm256 then masked vpxorq\") draw=Some(230) code=0xc0000005 address=0x20650431 rip=0x20650431 stub_offset=0x431 guest=[0x2065044f,0x2065045b)"
+      }
+    }
+  },
+  "whp_groups": 51,
+  "pe32_groups": 5,
+  "original_forms": 47,
+  "draws_per_form": 320,
+  "per_seed": 15040,
+  "public_rows": 141,
+  "capture_sha256": "becbc722300aeb6a18905e09ad56e29d6d59852cf5f2cc54f39c4c58741ecce4",
+  "release_accepted": false
+}

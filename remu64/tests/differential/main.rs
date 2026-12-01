@@ -2472,6 +2472,8 @@ pub struct Harness {
     fixed_whp: Option<(fixed_whp::WhpWorker, std::ops::Range<u32>)>,
     #[cfg(target_env = "msvc")]
     fixed_addr16: Option<veh::FixedWorker>,
+    #[cfg(target_env = "msvc")]
+    fixed_branch: Option<veh::FixedWorker>,
     seed: u64,
     iters: usize,
     failures: Vec<String>,
@@ -3950,6 +3952,8 @@ impl Harness {
             fixed_whp: None,
             #[cfg(target_env = "msvc")]
             fixed_addr16: None,
+            #[cfg(target_env = "msvc")]
+            fixed_branch: None,
             seed: env_num("REMU64_DIFF_SEED", DEFAULT_SEED),
             iters: env_num("REMU64_DIFF_ITERS", DEFAULT_ITERS as u64) as usize,
             failures: Vec::new(),
@@ -4076,7 +4080,12 @@ impl Harness {
             .as_ref()
             .map(|w| w.base() + STACK_HI as u64)
             .or(whp_form.map(|_| fixed_whp::DATA_BASE))
-            .or_else(|| self.fixed_addr16.as_ref().map(|w| w.base()));
+            .or_else(|| {
+                self.fixed_addr16
+                    .as_ref()
+                    .or(self.fixed_branch.as_ref())
+                    .map(|w| w.base())
+            });
         #[cfg(not(target_env = "msvc"))]
         let fixed_page: Option<u64> = None;
         #[cfg(target_env = "msvc")]
@@ -4300,6 +4309,13 @@ impl Harness {
             #[cfg(not(target_env = "msvc"))]
             let string_fault: Option<veh::HostFault> = None;
             #[cfg(target_env = "msvc")]
+            let branch = self
+                .fixed_branch
+                .as_mut()
+                .map(|w| w.branch_fault(&case.insn, &input, data_base, &stack));
+            #[cfg(not(target_env = "msvc"))]
+            let branch: Option<(veh::HostFault, remu64::EmulatorError)> = None;
+            #[cfg(target_env = "msvc")]
             let whp_result = whp_form.map(|form| {
                 self.fixed_whp
                     .as_mut()
@@ -4309,7 +4325,12 @@ impl Harness {
             });
             #[cfg(not(target_env = "msvc"))]
             let whp_result = None;
-            let (native_result, host_fault) = if let Some(f) = privilege_fault.or(string_fault) {
+            let (native_result, host_fault) = if let Some(f) = branch
+                .as_ref()
+                .map(|b| b.0)
+                .or(privilege_fault)
+                .or(string_fault)
+            {
                 (None, Some(f))
             } else if let Some(result) = whp_result {
                 (Some(result), None)
@@ -4336,7 +4357,10 @@ impl Harness {
                     Some(f) => Some(remu::fixed_refusal(
                         &case.insn, &input, data_base, &stack, &f,
                     )),
-                    None => remu::run_mode32(&case.insn, &input, data_base, &stack).err(),
+                    None => match branch {
+                        Some((_, err)) => Some(err),
+                        None => remu::run_mode32(&case.insn, &input, data_base, &stack).err(),
+                    },
                 };
                 if let Some(t) = &mut faulting {
                     t.draws += 1;

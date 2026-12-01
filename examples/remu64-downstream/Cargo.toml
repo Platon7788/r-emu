@@ -134,3 +134,7 @@ path = "../../remu64/tests/addr16_strings_test.rs"
 [[test]]
 name = "addr16_memory"
 path = "../../remu64/tests/addr16_memory_test.rs"
+
+[[test]]
+name = "branch16_fetch"
+path = "../../remu64/tests/branch16_fetch_test.rs"

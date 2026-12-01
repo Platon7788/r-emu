@@ -28,13 +28,14 @@ enum Profile {
     Standard,
     Strings,
     Memory,
+    Branch,
 }
 
 impl Session {
     fn new(path: &Path, profile: Profile) -> Self {
         let mut cmd = Command::new(path);
         match profile {
-            Profile::Standard => {}
+            Profile::Standard | Profile::Branch => {}
             Profile::Strings => {
                 cmd.arg("--a16-string");
             }
@@ -42,7 +43,12 @@ impl Session {
                 cmd.arg("--a16-memory");
             }
         }
-        let row_bytes = ROW_BYTES + if profile == Profile::Memory { 20 } else { 0 };
+        let row_bytes = ROW_BYTES
+            + if matches!(profile, Profile::Branch | Profile::Memory) {
+                20
+            } else {
+                0
+            };
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -152,6 +158,9 @@ impl Worker {
     pub(crate) fn addr16_memory() -> Self {
         Self::build_profile(Profile::Memory)
     }
+    pub(crate) fn branches() -> Self {
+        Self::build_profile(Profile::Branch)
+    }
     fn build_profile(profile: Profile) -> Self {
         let root = std::env::temp_dir();
         let pid = std::process::id();
@@ -173,12 +182,20 @@ impl Worker {
         };
         fs::write(
             worker.dir.join("fixed.asm"),
-            include_bytes!("../fixtures/rep32/fixed.asm"),
+            if profile == Profile::Branch {
+                &include_bytes!("../fixtures/branch16/fixed.asm")[..]
+            } else {
+                &include_bytes!("../fixtures/rep32/fixed.asm")[..]
+            },
         )
         .unwrap();
         fs::write(
             worker.dir.join("worker.c"),
-            include_bytes!("../fixtures/rep32/worker.c"),
+            if profile == Profile::Branch {
+                &include_bytes!("../fixtures/branch16/worker.c")[..]
+            } else {
+                &include_bytes!("../fixtures/rep32/worker.c")[..]
+            },
         )
         .unwrap();
         for (tool, args) in [
@@ -354,6 +371,109 @@ impl Worker {
             "fixed fault changed native registers"
         );
         f
+    }
+    pub(crate) fn branch_fault(
+        &mut self,
+        b: &[u8],
+        state: &crate::X86State,
+        base: u64,
+        stack: &[u8],
+    ) -> (HostFault, remu64::EmulatorError) {
+        let op: u32 = match b {
+            [0x66, k @ 0x70..=0x7f, 4] => 2 * u32::from(k - 0x70),
+            [0x66, 0x0f, k @ 0x80..=0x8f, 4, 0] => 2 * u32::from(k - 0x80) + 1,
+            [0x66, 0xe9, 4, 0] => 32,
+            [0x66, 0xeb, 4] => 33,
+            [0x66, 0xe8, 4, 0] => 34,
+            [0x66, 0xff, 0xe0] => 35,
+            [0x66, 0xff, 0xd0] => 36,
+            [0x66, 0xc3] => 37,
+            [0x66, 0xc2, 0, 0] => 38,
+            [0x66, 0xe2, 4] => 39,
+            [0x66, 0x67, 0xe2, 4] => 40,
+            [0x66, 0xe1, 4] => 41,
+            [0x66, 0x67, 0xe1, 4] => 42,
+            [0x66, 0xe0, 4] => 43,
+            [0x66, 0x67, 0xe0, 4] => 44,
+            [0x66, 0xe3, 4] => 45,
+            [0x66, 0x67, 0xe3, 4] => 46,
+            _ => panic!("not a fixed branch {b:x?}"),
+        };
+        let id = u32::try_from(self.rows).unwrap();
+        let mut input = Vec::with_capacity(36 + PAGE as usize);
+        let regs = [0, 1, 6, 7].map(|i| u32::try_from(state.gpr[i]).unwrap());
+        for v in [
+            MAGIC,
+            id,
+            self.base,
+            op,
+            regs[0],
+            regs[1],
+            regs[2],
+            regs[3],
+            u32::try_from(state.rflags).unwrap(),
+        ] {
+            input.extend(v.to_le_bytes());
+        }
+        input.resize(36 + crate::STACK_LO, 0);
+        input.extend(stack);
+        assert_eq!(input.len(), 36 + PAGE as usize);
+        let session = self.session.as_ref().unwrap();
+        session.requests.as_ref().unwrap().send(input).unwrap();
+        let raw = session.receive();
+        assert_eq!(raw.len(), ROW_BYTES + 20);
+        let v = |p: usize| u32::from_le_bytes(raw[p..p + 4].try_into().unwrap());
+        assert_eq!([v(0), v(4), v(8)], [MAGIC, id, op]);
+        let origin = u64::from(v(ROW_BYTES));
+        let n = v(ROW_BYTES + 4) as usize;
+        assert!(n <= 5);
+        assert_eq!(
+            b,
+            &raw[ROW_BYTES + 12..ROW_BYTES + 12 + n],
+            "measured branch opcode"
+        );
+        let delta = v(ROW_BYTES + 8) as i32;
+        assert_eq!(
+            delta,
+            match op {
+                34 | 36 => -2,
+                37 | 38 => 2,
+                _ => 0,
+            }
+        );
+        let f = HostFault {
+            in_stub: false,
+            offset: 0,
+            code: v(20),
+            address: u64::from(v(16)),
+            rip: u64::from(v(12)),
+            access: Some(HostAccess {
+                kind: u64::from(v(24)),
+                address: u64::from(v(28)),
+            }),
+            rax: u64::from(v(32)),
+            rcx: u64::from(v(36)),
+            rsi: u64::from(v(40)),
+            rdi: u64::from(v(44)),
+            eflags: v(48),
+            cs: v(52) as u16,
+            ss: v(56) as u16,
+            rsp: None,
+        };
+        let result = crate::remu::branch_refusal(
+            b,
+            state,
+            base,
+            stack,
+            crate::remu::BranchWitness {
+                ip: origin,
+                delta,
+                fault: &f,
+                page: &raw[64..ROW_BYTES],
+            },
+        );
+        self.rows += 1;
+        (f, result)
     }
     fn exchange(
         &mut self,

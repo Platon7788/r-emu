@@ -76,6 +76,7 @@ const CONDITIONS: [(&str, Code, Code); 16] = [
 
 #[test]
 fn the_sixteen_bit_near_branches_fault_on_the_taken_path() {
+    #[cfg(not(target_env = "msvc"))]
     if !host_supports_mode32() {
         return;
     }
@@ -219,7 +220,18 @@ fn the_sixteen_bit_near_branches_fault_on_the_taken_path() {
     assert_eq!(cases.len(), 47, "the residue was 47 encodings");
 
     let mut h = Harness::new();
+    #[cfg(target_env = "msvc")]
+    {
+        h.fixed_branch = Some(crate::veh::FixedWorker::branches());
+    }
     h.run_all(cases);
+    #[cfg(target_env = "msvc")]
+    if let Some(mut w) = h.fixed_branch.take() {
+        let expected = h.iters.checked_mul(47).unwrap();
+        w.finish(expected);
+        assert_eq!(h.comparisons, expected);
+        eprintln!("PE32 Branch16: 47 original forms; {expected} taken fetches compared");
+    }
     h.finish();
 }
 
