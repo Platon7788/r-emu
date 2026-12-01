@@ -22,7 +22,10 @@ const REPLY_BYTES: usize = (4 + 8 + 2) * 4 + 8 * 16 + WINDOW + 4 + MAX_FIXTURE;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) const DATA_BASE: u64 = 0x2000_0000;
-const FORM_COUNT: u32 = 548;
+/// CS, SS, DS, ES, FS, GS of the closed worker. Deliberately different so
+/// using the wrong register cannot pass either PUSH width by coincidence.
+pub(super) const SELECTORS: [u16; 6] = [0x11b, 0x223, 0x32b, 0x433, 0x53b, 0x643];
+const FORM_COUNT: u32 = 560;
 
 struct Directory(PathBuf);
 impl Directory {
@@ -168,7 +171,7 @@ impl WhpWorker {
         let mut h = hello.as_slice();
         assert_eq!(
             [word(&mut h), word(&mut h), word(&mut h)],
-            [MAGIC, 9, FORM_COUNT],
+            [MAGIC, 10, FORM_COUNT],
             "WHP protocol/version/catalogue length"
         );
         Some(worker)

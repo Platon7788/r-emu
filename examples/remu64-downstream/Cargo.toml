@@ -118,3 +118,7 @@ path = "../../remu64/tests/x87_remainder_native_test.rs"
 [[test]]
 name = "arpl_store"
 path = "../../remu64/tests/arpl_store_test.rs"
+
+[[test]]
+name = "segment_push"
+path = "../../remu64/tests/segment_push_test.rs"

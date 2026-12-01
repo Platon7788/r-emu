@@ -1,0 +1,454 @@
+{
+  "parent": "3aa256ca",
+  "historical": {
+    "FULL62": {
+      "passed": 53,
+      "failures": {
+        "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 push 38D7h; popfd; pushfd\") draw=Some(17) code=0xc0000005 address=0x20290431 rip=0x20290431 stub_offset=0x431 guest=[0x2029044f,0x20290456)",
+        "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 vpblendvb xmm0,xmm1,xmm2,xmm1 (is4=90h)\") draw=Some(184) code=0xc0000005 address=0x202f0431 rip=0x202f0431 stub_offset=0x431 guest=[0x202f044f,0x202f0455)",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 a16 movsb\") draw=Some(264) code=0xc0000005 address=0x203b0431 rip=0x203b0431 stub_offset=0x431 guest=[0x203b044f,0x203b0451)",
+        "mode32_blind::vzeroupper_and_vzeroall_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 vzeroupper\") draw=Some(111) code=0xc0000005 address=0x20410431 rip=0x20410431 stub_offset=0x431 guest=[0x2041044f,0x20410452)",
+        "mode32_residue::the_extended_save_area_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 xsave; xrstor; xsave, rfbm=7\") draw=Some(150) code=0xc0000005 address=0x20650431 rip=0x20650431 stub_offset=0x431 guest=[0x2065044f,0x2065075e)",
+        "mode32_residue::the_mask_destination_compares_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 evex Vpcmpeqb_kr_k1_xmm_xmmm128 then masked vpxorq\") draw=Some(58) code=0xc0000005 address=0x20770431 rip=0x20770431 stub_offset=0x431 guest=[0x2077044f,0x2077045b)",
+        "mode32_trunc::into_with_overflow_flag_set_faults": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 into of-set\") draw=Some(92) code=0xc0000005 address=0x207d0431 rip=0x207d0431 stub_offset=0x431 guest=[0x207d044f,0x207d0450)",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 jno rel8_16 taken\") draw=Some(99) code=0xc0000005 address=0x20830431 rip=0x20830431 stub_offset=0x431 guest=[0x2083044f,0x20830452)",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "Mode32 oracle setup fault, not a guest result: case=Some(\"vmovapd [esp],xmm0 16-byte aligned\") draw=Some(238) code=0xc0000005 address=0x20b00431 rip=0x20b00431 stub_offset=0x431 guest=[0x20b0044f,0x20b00458)"
+      },
+      "whp_forms": 538,
+      "whp_comparisons": 186504
+    },
+    "FULL62B": {
+      "passed": 57,
+      "failures": {
+        "mode32_blind::the_high_register_bits_are_masked_at_bitness_32": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 vpblendvb xmm0,xmm1,xmm2,xmm1 (is4=90h)\") draw=Some(33) code=0xc0000005 address=0x202f0431 rip=0x202f0431 stub_offset=0x431 guest=[0x202f044f,0x202f0455)",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 a16 movsb\") draw=Some(142) code=0xc0000005 address=0x203b0431 rip=0x203b0431 stub_offset=0x431 guest=[0x203b044f,0x203b0451)",
+        "mode32_residue::the_extended_save_area_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 xsave; xrstor; xsave, rfbm=7\") draw=Some(212) code=0xc0000005 address=0x20650431 rip=0x20650431 stub_offset=0x431 guest=[0x2065044f,0x2065075e)",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 jno rel8_16 taken\") draw=Some(120) code=0xc0000005 address=0x20830431 rip=0x20830431 stub_offset=0x431 guest=[0x2083044f,0x20830452)",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "Mode32 oracle setup fault, not a guest result: case=Some(\"vmovss xmm0,xmm2,xmm1 0F11 at 32\") draw=Some(2) code=0xc0000005 address=0x20b00431 rip=0x20b00431 stub_offset=0x431 guest=[0x20b0044f,0x20b00453)"
+      },
+      "whp_forms": 538,
+      "whp_comparisons": 186504
+    }
+  },
+  "verified_fixed_whp_groups": 46,
+  "additional_fixed_pe32_groups": 2,
+  "win32": [
+    "CS 4 0023 0023 4 00000000",
+    "SS 4 002b 002b 4 00000000",
+    "DS 4 002b 002b 4 00000000",
+    "ES 4 002b 002b 4 00000000",
+    "FS 4 0053 0053 4 00000000",
+    "GS 4 002b 002b 4 00000000",
+    "CS 2 0023 0023 2 00000000",
+    "SS 2 002b 002b 2 00000000",
+    "DS 2 002b 002b 2 00000000",
+    "ES 2 002b 002b 2 00000000",
+    "FS 2 0053 0053 2 00000000",
+    "GS 2 002b 002b 2 00000000"
+  ],
+  "whp_controls": [
+    {
+      "reg": "CS",
+      "width": 4,
+      "flags": 514,
+      "initial": 0,
+      "word": 283,
+      "high_after": "0000"
+    },
+    {
+      "reg": "SS",
+      "width": 4,
+      "flags": 514,
+      "initial": 0,
+      "word": 547,
+      "high_after": "0000"
+    },
+    {
+      "reg": "DS",
+      "width": 4,
+      "flags": 514,
+      "initial": 0,
+      "word": 811,
+      "high_after": "0000"
+    },
+    {
+      "reg": "ES",
+      "width": 4,
+      "flags": 514,
+      "initial": 0,
+      "word": 1075,
+      "high_after": "0000"
+    },
+    {
+      "reg": "FS",
+      "width": 4,
+      "flags": 514,
+      "initial": 0,
+      "word": 1339,
+      "high_after": "0000"
+    },
+    {
+      "reg": "GS",
+      "width": 4,
+      "flags": 514,
+      "initial": 0,
+      "word": 1603,
+      "high_after": "0000"
+    },
+    {
+      "reg": "CS",
+      "width": 2,
+      "flags": 514,
+      "initial": 0,
+      "word": 283,
+      "high_after": null
+    },
+    {
+      "reg": "SS",
+      "width": 2,
+      "flags": 514,
+      "initial": 0,
+      "word": 547,
+      "high_after": null
+    },
+    {
+      "reg": "DS",
+      "width": 2,
+      "flags": 514,
+      "initial": 0,
+      "word": 811,
+      "high_after": null
+    },
+    {
+      "reg": "ES",
+      "width": 2,
+      "flags": 514,
+      "initial": 0,
+      "word": 1075,
+      "high_after": null
+    },
+    {
+      "reg": "FS",
+      "width": 2,
+      "flags": 514,
+      "initial": 0,
+      "word": 1339,
+      "high_after": null
+    },
+    {
+      "reg": "GS",
+      "width": 2,
+      "flags": 514,
+      "initial": 0,
+      "word": 1603,
+      "high_after": null
+    },
+    {
+      "reg": "CS",
+      "width": 4,
+      "flags": 2775,
+      "initial": 0,
+      "word": 283,
+      "high_after": "0000"
+    },
+    {
+      "reg": "SS",
+      "width": 4,
+      "flags": 2775,
+      "initial": 0,
+      "word": 547,
+      "high_after": "0000"
+    },
+    {
+      "reg": "DS",
+      "width": 4,
+      "flags": 2775,
+      "initial": 0,
+      "word": 811,
+      "high_after": "0000"
+    },
+    {
+      "reg": "ES",
+      "width": 4,
+      "flags": 2775,
+      "initial": 0,
+      "word": 1075,
+      "high_after": "0000"
+    },
+    {
+      "reg": "FS",
+      "width": 4,
+      "flags": 2775,
+      "initial": 0,
+      "word": 1339,
+      "high_after": "0000"
+    },
+    {
+      "reg": "GS",
+      "width": 4,
+      "flags": 2775,
+      "initial": 0,
+      "word": 1603,
+      "high_after": "0000"
+    },
+    {
+      "reg": "CS",
+      "width": 2,
+      "flags": 2775,
+      "initial": 0,
+      "word": 283,
+      "high_after": null
+    },
+    {
+      "reg": "SS",
+      "width": 2,
+      "flags": 2775,
+      "initial": 0,
+      "word": 547,
+      "high_after": null
+    },
+    {
+      "reg": "DS",
+      "width": 2,
+      "flags": 2775,
+      "initial": 0,
+      "word": 811,
+      "high_after": null
+    },
+    {
+      "reg": "ES",
+      "width": 2,
+      "flags": 2775,
+      "initial": 0,
+      "word": 1075,
+      "high_after": null
+    },
+    {
+      "reg": "FS",
+      "width": 2,
+      "flags": 2775,
+      "initial": 0,
+      "word": 1339,
+      "high_after": null
+    },
+    {
+      "reg": "GS",
+      "width": 2,
+      "flags": 2775,
+      "initial": 0,
+      "word": 1603,
+      "high_after": null
+    },
+    {
+      "reg": "CS",
+      "width": 4,
+      "flags": 514,
+      "initial": 165,
+      "word": 283,
+      "high_after": "0000"
+    },
+    {
+      "reg": "SS",
+      "width": 4,
+      "flags": 514,
+      "initial": 165,
+      "word": 547,
+      "high_after": "0000"
+    },
+    {
+      "reg": "DS",
+      "width": 4,
+      "flags": 514,
+      "initial": 165,
+      "word": 811,
+      "high_after": "0000"
+    },
+    {
+      "reg": "ES",
+      "width": 4,
+      "flags": 514,
+      "initial": 165,
+      "word": 1075,
+      "high_after": "0000"
+    },
+    {
+      "reg": "FS",
+      "width": 4,
+      "flags": 514,
+      "initial": 165,
+      "word": 1339,
+      "high_after": "0000"
+    },
+    {
+      "reg": "GS",
+      "width": 4,
+      "flags": 514,
+      "initial": 165,
+      "word": 1603,
+      "high_after": "0000"
+    },
+    {
+      "reg": "CS",
+      "width": 2,
+      "flags": 514,
+      "initial": 165,
+      "word": 283,
+      "high_after": null
+    },
+    {
+      "reg": "SS",
+      "width": 2,
+      "flags": 514,
+      "initial": 165,
+      "word": 547,
+      "high_after": null
+    },
+    {
+      "reg": "DS",
+      "width": 2,
+      "flags": 514,
+      "initial": 165,
+      "word": 811,
+      "high_after": null
+    },
+    {
+      "reg": "ES",
+      "width": 2,
+      "flags": 514,
+      "initial": 165,
+      "word": 1075,
+      "high_after": null
+    },
+    {
+      "reg": "FS",
+      "width": 2,
+      "flags": 514,
+      "initial": 165,
+      "word": 1339,
+      "high_after": null
+    },
+    {
+      "reg": "GS",
+      "width": 2,
+      "flags": 514,
+      "initial": 165,
+      "word": 1603,
+      "high_after": null
+    },
+    {
+      "reg": "CS",
+      "width": 4,
+      "flags": 2775,
+      "initial": 165,
+      "word": 283,
+      "high_after": "0000"
+    },
+    {
+      "reg": "SS",
+      "width": 4,
+      "flags": 2775,
+      "initial": 165,
+      "word": 547,
+      "high_after": "0000"
+    },
+    {
+      "reg": "DS",
+      "width": 4,
+      "flags": 2775,
+      "initial": 165,
+      "word": 811,
+      "high_after": "0000"
+    },
+    {
+      "reg": "ES",
+      "width": 4,
+      "flags": 2775,
+      "initial": 165,
+      "word": 1075,
+      "high_after": "0000"
+    },
+    {
+      "reg": "FS",
+      "width": 4,
+      "flags": 2775,
+      "initial": 165,
+      "word": 1339,
+      "high_after": "0000"
+    },
+    {
+      "reg": "GS",
+      "width": 4,
+      "flags": 2775,
+      "initial": 165,
+      "word": 1603,
+      "high_after": "0000"
+    },
+    {
+      "reg": "CS",
+      "width": 2,
+      "flags": 2775,
+      "initial": 165,
+      "word": 283,
+      "high_after": null
+    },
+    {
+      "reg": "SS",
+      "width": 2,
+      "flags": 2775,
+      "initial": 165,
+      "word": 547,
+      "high_after": null
+    },
+    {
+      "reg": "DS",
+      "width": 2,
+      "flags": 2775,
+      "initial": 165,
+      "word": 811,
+      "high_after": null
+    },
+    {
+      "reg": "ES",
+      "width": 2,
+      "flags": 2775,
+      "initial": 165,
+      "word": 1075,
+      "high_after": null
+    },
+    {
+      "reg": "FS",
+      "width": 2,
+      "flags": 2775,
+      "initial": 165,
+      "word": 1339,
+      "high_after": null
+    },
+    {
+      "reg": "GS",
+      "width": 2,
+      "flags": 2775,
+      "initial": 165,
+      "word": 1603,
+      "high_after": null
+    }
+  ],
+  "avx_preflight": {
+    "host_default": [
+      "host hr=00000000 size=8 xsave=1 avx=1 avx2=1",
+      "default hr=00000000 size=8 xsave=1 avx=1 avx2=1",
+      "select hr=00000000",
+      "setup hr=00000000",
+      "configured hr=00000000 size=8 xsave=1 avx=1 avx2=1"
+    ],
+    "minimal_override": [
+      "host hr=00000000 size=8 xsave=1 avx=1 avx2=1",
+      "default hr=00000000 size=8 xsave=1 avx=1 avx2=1",
+      "select hr=00000000",
+      "setup hr=c0350005"
+    ],
+    "fixed_instruction": "C5 F9 EF C1",
+    "legacy_exit": 5,
+    "osxsave_xcr0_7_exit": 0
+  },
+  "release_accepted": false
+}

@@ -110,7 +110,8 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define MXCSR_FORM (FIRST_SCALAR + 41)
 #define FIRST_STRING (MXCSR_FORM + 1)
 #define FIRST_FINAL (FIRST_STRING + 36)
-#define FORM_COUNT (FIRST_FINAL + 55)
+#define FIRST_SEG_PUSH (FIRST_FINAL + 55)
+#define FORM_COUNT (FIRST_SEG_PUSH + 12)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -508,7 +509,7 @@ C_ASSERT(ARRAYSIZE(string_shapes) * 3 == FIRST_FINAL - FIRST_STRING);
 /* After the 24 register-form fence encodings, this table is the entire
    scalar roster. No request supplies an opcode, displacement or length. */
 #define FINAL_FENCES 24
-#define FINAL_XLAT (FORM_COUNT - 7)
+#define FINAL_XLAT (FIRST_SEG_PUSH - 7)
 static const struct { uint8_t length, bytes[9]; } final_scalar[] = {
     /* nop/PAUSE */
     {1, {0x90}},
@@ -549,7 +550,7 @@ static const struct { uint8_t length, bytes[9]; } final_scalar[] = {
     {3, {0x66, 0xf7, 0xfb}},
     {2, {0xf7, 0xfb}},
 };
-C_ASSERT(ARRAYSIZE(final_scalar) + FINAL_FENCES == FORM_COUNT - FIRST_FINAL);
+C_ASSERT(ARRAYSIZE(final_scalar) + FINAL_FENCES == FIRST_SEG_PUSH - FIRST_FINAL);
 
 // Build the complete catalogue before reading any requests.
 static void build_images(void) {
@@ -705,11 +706,20 @@ static void build_images(void) {
             image[1] = 0xae;
             image[2] = (uint8_t)(0xe8 + i - FIRST_FINAL);
             n = 3;
-        } else {
+        } else if (i < FIRST_SEG_PUSH) {
             unsigned k = i - FIRST_FINAL - FINAL_FENCES;
             n = final_scalar[k].length;
             require(n > 0 && n <= sizeof(final_scalar[k].bytes), "invalid final scalar length");
             memcpy(image, final_scalar[k].bytes, n);
+        } else {
+            /* CS, SS, DS, ES, FS, GS, first dword then word. */
+            static const uint8_t opcode[] = {0x0e, 0x16, 0x1e, 0x06, 0xa0, 0xa8};
+            unsigned k = i - FIRST_SEG_PUSH;
+            unsigned segment = k % ARRAYSIZE(opcode);
+            n = 0;
+            if (k >= ARRAYSIZE(opcode)) image[n++] = 0x66;
+            if (segment >= 4) image[n++] = 0x0f;
+            image[n++] = opcode[segment];
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -727,7 +737,7 @@ static void setup_vp(void) {
     values[1].Reg64 = 0x600; // OSFXSR and OSXMMEXCPT, no long mode.
     for (unsigned i = 3; i < ARRAYSIZE(names); i++) {
         WHV_X64_SEGMENT_REGISTER *s = &values[i].Segment;
-        s->Selector = i == 3 ? 0x1b : 0x23;
+        s->Selector = (uint16_t)(0x11b + (i - 3) * 0x108); /* six distinct ring-three selectors */
         s->Attributes = (uint16_t)(i == 3 ? 0xc0fb : 0xc0f3); // present, DPL 3, 32-bit, flat
         s->Limit = UINT32_MAX;
     }
@@ -885,7 +895,7 @@ int main(void) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 9, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 10, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;

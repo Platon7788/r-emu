@@ -721,6 +721,11 @@ const PUSH_SLOT: i32 = -4;
 /// this was written; `remu.rs`'s `run_mode32` seeds those six values, and the
 /// comment there says where they come from.
 ///
+/// The fixed WHP backend instead starts both sides with six distinct
+/// ring-three selectors on flat segments. Swapping two segment registers
+/// therefore changes the pushed word even if both would alias on Windows.
+/// The original compatibility-excursion inputs still apply on fallback.
+///
 /// # Why every `PUSHD` case blanks its slot first, which is the delicate part
 ///
 /// **The upper two bytes of a 32-bit `PUSH Sreg` are not architecturally
@@ -760,10 +765,6 @@ const PUSH_SLOT: i32 = -4;
 /// the segment a `PUSH` names is the whole content of these encodings.
 #[test]
 fn the_segment_pushes() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let mut cases = Vec::new();
     for (label, wide, narrow) in [
         ("cs", &[0x0Eu8][..], Code::Pushd_CS),
@@ -792,7 +793,5 @@ fn the_segment_pushes() {
         cases.push(Case::mode32(name, bytes));
     }
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::SegmentPush, cases);
 }

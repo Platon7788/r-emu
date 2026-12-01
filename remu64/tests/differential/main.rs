@@ -3827,6 +3827,7 @@ enum FixedGroup {
     StringRepe,
     StringRepne,
     FinalScalar,
+    SegmentPush,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3895,6 +3896,7 @@ fn run_fixed_group_with(group: FixedGroup, build: impl FnOnce(&mut Harness) -> V
         FixedGroup::StringRepe => 481..487,
         FixedGroup::StringRepne => 487..493,
         FixedGroup::FinalScalar => 493..548,
+        FixedGroup::SegmentPush => 548..560,
     };
     let count = forms.len();
     let mut h = Harness::new();
@@ -4054,6 +4056,12 @@ impl Harness {
             .or(whp_form.map(|_| fixed_whp::DATA_BASE));
         #[cfg(not(target_env = "msvc"))]
         let fixed_page: Option<u64> = None;
+        #[cfg(target_env = "msvc")]
+        let entry_selectors = whp_form
+            .map(|_| fixed_whp::SELECTORS)
+            .unwrap_or_else(remu::compat_selectors);
+        #[cfg(not(target_env = "msvc"))]
+        let entry_selectors = remu::compat_selectors();
         let (data_base, rsp) = if let Some(page) = fixed_page {
             (page, page + STACK_OFF as u64)
         } else {
@@ -4352,22 +4360,27 @@ impl Harness {
                 t.observe(&input);
             }
 
-            let (emulated, emulated_stack, end_rip) =
-                match remu::run_mode32(&case.insn, &input, data_base, &stack) {
-                    Ok(result) => result,
-                    Err(e) => {
-                        if !reported {
-                            reported = true;
-                            self.failures.push(format!(
-                                "{} ({}): remu64 refused to execute at iter {iter}: {e:?}\n{}",
-                                case.name,
-                                disasm(case),
-                                describe_input(case, &input)
-                            ));
-                        }
-                        continue;
+            let (emulated, emulated_stack, end_rip) = match remu::run_mode32_with_selectors(
+                &case.insn,
+                &input,
+                data_base,
+                &stack,
+                entry_selectors,
+            ) {
+                Ok(result) => result,
+                Err(e) => {
+                    if !reported {
+                        reported = true;
+                        self.failures.push(format!(
+                            "{} ({}): remu64 refused to execute at iter {iter}: {e:?}\n{}",
+                            case.name,
+                            disasm(case),
+                            describe_input(case, &input)
+                        ));
                     }
-                };
+                    continue;
+                }
+            };
             self.comparisons += 1;
 
             if let Some(diff) = compare(

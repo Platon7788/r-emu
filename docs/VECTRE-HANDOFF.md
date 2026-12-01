@@ -4189,3 +4189,18 @@ length, not necessarily 32. A successful post-read hook receives the complete
 trace records to reconstruct these reads. This does not change gather, masked
 access semantics, the permissions available to the embedder, or the RIP
 contract. [Hardware and repair witness](evidence/ymm-page-store/README.md).
+
+### Mode32 segment PUSH client
+
+Run `cargo +stable test --offline --locked --test segment_push` from the
+unpacked kit's host directory. The test checks CS, SS, DS, ES, FS and GS at
+word and dword operand sizes through the public register/memory API, including
+an unaligned push across adjacent mapped pages. It checks final ESP, flags,
+instruction completion and both pages. No hypervisor is needed by the client.
+
+The checked-in Win32 capture reports register name, operand bytes, selector read
+before PUSH, selector actually pushed, stack delta, and changed flags. Rebuild
+`remu64/tests/fixtures/segment32/segment32.c` with the x86 MSVC compiler
+(`cl /nologo /O2 /W4 /WX segment32.c`); selector values may vary with the host.
+The separate fixed hardware differential uses distinct selectors so a mistaken
+register cannot hide behind equal Windows segment values. The strict differential starts the upper half of the dword slot at zero so both permitted results agree. The cross-page client also starts it at a nonzero pattern and accepts only full preservation or full zero extension.

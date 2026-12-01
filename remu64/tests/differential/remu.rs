@@ -151,7 +151,17 @@ pub fn run_mode32(
     data_base: u64,
     stack: &[u8],
 ) -> remu64::Result<(X86State, Vec<u8>, u64)> {
-    let mut engine = prepare_mode32(insn, state, data_base, stack)?;
+    run_mode32_with_selectors(insn, state, data_base, stack, compat_selectors())
+}
+
+pub(super) fn run_mode32_with_selectors(
+    insn: &[u8],
+    state: &X86State,
+    data_base: u64,
+    stack: &[u8],
+    selectors: [u16; 6],
+) -> remu64::Result<(X86State, Vec<u8>, u64)> {
+    let mut engine = prepare_mode32(insn, state, data_base, stack, selectors)?;
     let end = CODE_BASE + insn.len() as u64;
     engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)?;
 
@@ -187,7 +197,8 @@ pub(super) fn privilege_refusal(
         [0xfb] => "Sti",
         _ => panic!("not a fixed privilege instruction"),
     };
-    let mut engine = prepare_mode32(insn, state, data_base, stack).expect("privilege guest setup");
+    let mut engine = prepare_mode32(insn, state, data_base, stack, compat_selectors())
+        .expect("privilege guest setup");
     let error = engine
         .emu_start(CODE_BASE, CODE_BASE + 1, 0, MAX_STEPS)
         .expect_err("guest completed a user-mode CLI/STI");
@@ -221,11 +232,19 @@ pub(super) fn privilege_refusal(
     error
 }
 
+/// Legacy far transfer changes only CS. The remaining selectors belong to
+/// the calling thread, unlike the independent WHP partition's selectors.
+pub(super) fn compat_selectors() -> [u16; 6] {
+    let s = super::oracle::host_selectors();
+    [super::mode32::COMPAT32_CS, s.ss, s.ds, s.es, s.fs, s.gs]
+}
+
 fn prepare_mode32(
     insn: &[u8],
     state: &X86State,
     data_base: u64,
     stack: &[u8],
+    selectors: [u16; 6],
 ) -> remu64::Result<Engine<OwnedMemory>> {
     assert!(
         !(CODE_BASE..CODE_BASE + 0x1000).contains(&data_base),
@@ -252,28 +271,17 @@ fn prepare_mode32(
     // changes nothing; for those it is the whole point of the case. See
     // `Case::rounding`.
     engine.cpu.mxcsr = state.mxcsr;
-    // The six selectors the *excursion* runs under, so a Mode32 instruction
-    // that reads one is given the same input on both sides. Exactly one of
-    // them differs from the 64-bit path's, and the split is a measurement
-    // rather than a reading of the stub: `mode32_forms.rs`'s
-    // `the_segment_pushes` runs a `push` of each of the six inside the
-    // excursion and reads the bytes back, and what comes out is CS =
-    // `COMPAT32_CS` -- the selector the far jump installed -- with SS, DS, ES,
-    // FS and GS all still holding the values `oracle::host_selectors` reads off
-    // this thread, because the far jump loads CS and nothing else.
-    //
-    // Inert for every case but those twelve, for the reason the 64-bit block
-    // above gives: remu64 keeps a segment's base separately from its selector
-    // and leaves every base at zero, so no address computation moves.
-    let sel = super::oracle::host_selectors();
     for (reg, value) in [
-        (Register::CS, super::mode32::COMPAT32_CS),
-        (Register::SS, sel.ss),
-        (Register::DS, sel.ds),
-        (Register::ES, sel.es),
-        (Register::FS, sel.fs),
-        (Register::GS, sel.gs),
-    ] {
+        Register::CS,
+        Register::SS,
+        Register::DS,
+        Register::ES,
+        Register::FS,
+        Register::GS,
+    ]
+    .into_iter()
+    .zip(selectors)
+    {
         engine.reg_write(reg, value as u64);
     }
 
