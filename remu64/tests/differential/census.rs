@@ -3874,7 +3874,7 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 175;
 /// The same 161-binary census recorded 1,383 distinct (bitness, encoding) pairs.
 /// Measured on f8d6fe21: 1,387 rows, adding VMASKMOVDQU in both modes and
 /// 16-bit INC/DEC in long mode; no previously recorded row disappeared.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1656;
+const HAND_WRITTEN_ROW_FLOOR: usize = 1657;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.
