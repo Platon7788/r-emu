@@ -115,7 +115,8 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_AVX (FIRST_VEX + 39)
 #define FIRST_UPPER_WITNESS (FIRST_AVX + 4)
 #define FIRST_POP_FLAGS (FIRST_UPPER_WITNESS + 3)
-#define FORM_COUNT (FIRST_POP_FLAGS + 3)
+#define FIRST_NEAR (FIRST_POP_FLAGS + 3)
+#define FORM_COUNT (FIRST_NEAR + 4)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -803,7 +804,7 @@ static void build_images(void) {
                 image[n++] = (uint8_t)(0x84 + 8*j); image[n++] = 0x24;
                 memcpy(image+n,&disp,sizeof(disp)); n+=sizeof(disp); image[n++] = 1;
             }
-        } else {
+        } else if (i < FIRST_NEAR) {
             /* The popped flags images come from embedded immediates, never the request. */
             static const uint8_t images[][7] = {
                 {0x68,0x02,0x30,0x00,0x00,0x9d,0x9c},
@@ -811,6 +812,22 @@ static void build_images(void) {
                 {0x66,0x68,0x02,0x30,0x66,0x9d,0x9c}
             };
             n = sizeof(images[0]); memcpy(image, images[i - FIRST_POP_FLAGS], n);
+        } else {
+            /* No branch target comes from a request. Indirect forms derive
+               it from their own return address; RET consumes an address
+               deposited by the same immutable sequence, on the private page. */
+#define CALL_PC 0xe8,0,0,0,0,0x58
+#define SCRUB_RET 0xc7,0x44,0x24,0xfc,0,0,0,0
+            static const struct { uint8_t n, bytes[39]; } images[] = {
+                {15,{0xe9,5,0,0,0,0xbf,0x4e,0,0,0,0xbf,0x7a,0,0,0}},
+                {23,{CALL_PC,SCRUB_RET,0x05,16,0,0,0,0xff,0xe0,0x31,0xc0}},
+                {34,{CALL_PC,SCRUB_RET,0x05,28,0,0,0,0xff,0xd0,SCRUB_RET,0x31,0xc0,0xeb,1,0xc3}},
+                {39,{CALL_PC,SCRUB_RET,0x05,31,0,0,0,0xff,0xd0,0x83,0xec,4,SCRUB_RET,0x31,0xc0,0xeb,3,0xc2,4,0}}
+            };
+#undef SCRUB_RET
+#undef CALL_PC
+            unsigned k = i - FIRST_NEAR;
+            n = images[k].n; memcpy(image,images[k].bytes,n);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -1036,7 +1053,7 @@ int main(int argc, char **argv) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 13, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 14, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;

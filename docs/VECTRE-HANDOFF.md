@@ -4225,3 +4225,17 @@ registers and the full backing page. A completed zero-count REP must advance
 the instruction pointer without touching the page. A fault address is the
 data byte, not the instruction pointer. Rebuild the native capture with x86
 MSVC from `remu64/tests/fixtures/addr16_strings/string32.c`.
+
+### Mode32 effective-address data faults
+
+Run `cargo +stable test --offline --locked --test addr16_memory` from the
+unpacked host. The five fixed cases cover XLAT (including a 16-bit wrap),
+loads, stores, a failed PUSH and a masked byte write. They compare the native
+fault's data address and read/write kind against the public error, preserve
+the stack pointer on the failed push, and distinguish a preceding completed
+PCMPEQB from the faulting MASKMOVDQU. The Win32 capture includes all 256 AL
+values for three base offsets; columns are case index, offset, AL, access
+kind (0 read/1 write) and fault byte. Its sources live together in
+`remu64/tests/fixtures/addr16_memory`; assemble `memory32.asm` with x86
+`ml /c /coff`, and compile/link `memory32.c` with that object using x86 MSVC.
+No host exception handler or native fixture compiler is needed by SDK clients.

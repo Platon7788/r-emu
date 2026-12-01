@@ -77,13 +77,10 @@
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register as IcedRegister};
 
-use crate::mode32::host_supports_mode32;
 use crate::oracle::{STACK_LO, STACK_OFF};
 use crate::stack32::verify_codes32;
 use crate::state::{RAX_INDEX, RBX_INDEX};
-use crate::{
-    AF, BRANCH_NOT_TAKEN, BRANCH_TAKEN, CF, Case, Harness, Mode32Reach, OF, PF, SF, ZF, asm32,
-};
+use crate::{AF, BRANCH_NOT_TAKEN, BRANCH_TAKEN, CF, Case, Mode32Reach, OF, PF, SF, ZF, asm32};
 
 /// Every flag the harness compares. `ARPL` writes `ZF` and the SDM's flag line
 /// stops there — which, by the manual's own convention, means the other five
@@ -397,10 +394,6 @@ fn sequence(
 /// below ESP by four, which is exactly the slot the `call` wrote.
 #[test]
 fn the_near_transfers() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let mut cases = Vec::new();
 
     // `JMP rel32`, jumping over an arm that would set the wrong witness. A
@@ -502,9 +495,7 @@ fn the_near_transfers() {
         },
     ));
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::NearTransfer, cases);
 }
 
 /// `ARPL r/m16, r16` — the `66`-prefixed encoding of the instruction

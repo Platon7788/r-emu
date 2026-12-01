@@ -130,6 +130,7 @@
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
 
+#[cfg(not(target_env = "msvc"))]
 use crate::mode32::host_supports_mode32;
 use crate::mode32::subject32;
 use crate::state::{RBP_INDEX, RBX_INDEX, RCX_INDEX, RDI_INDEX, RSI_INDEX};
@@ -241,7 +242,7 @@ fn the_string_operations_under_67_address_sixteen_bits() {
     let mut h = Harness::new();
     #[cfg(target_env = "msvc")]
     {
-        h.fixed_strings = Some(crate::veh::FixedWorker::addr16_strings());
+        h.fixed_addr16 = Some(crate::veh::FixedWorker::addr16_strings());
     }
     let inside = h.mode32_data_base() + INSIDE;
     let pinned = |case: Case| case.pin_gpr(RSI_INDEX, inside).pin_gpr(RDI_INDEX, inside);
@@ -288,7 +289,7 @@ fn the_string_operations_under_67_address_sixteen_bits() {
     assert_eq!(cases.len(), 18, "eight bare, eight repe/rep, two repne");
     h.run_all(cases);
     #[cfg(target_env = "msvc")]
-    if let Some(mut w) = h.fixed_strings.take() {
+    if let Some(mut w) = h.fixed_addr16.take() {
         let expected = h.iters.checked_mul(18).unwrap();
         w.finish(expected);
         assert_eq!(h.comparisons, expected);
@@ -396,10 +397,15 @@ fn pinned_addr16_fault_rows_check_the_guest_without_a_native_excursion() {
 /// the page.
 #[test]
 fn the_implicit_and_explicit_addresses_under_67_fault_below_64k() {
+    #[cfg(not(target_env = "msvc"))]
     if !host_supports_mode32() {
         return;
     }
     let mut h = Harness::new();
+    #[cfg(target_env = "msvc")]
+    {
+        h.fixed_addr16 = Some(crate::veh::FixedWorker::addr16_memory());
+    }
     let inside = h.mode32_data_base() + INSIDE;
     let mut cases = Vec::new();
 
@@ -431,7 +437,15 @@ fn the_implicit_and_explicit_addresses_under_67_fault_below_64k() {
             .faulting(),
     );
 
+    assert_eq!(cases.len(), 5);
     h.run_all(cases);
+    #[cfg(target_env = "msvc")]
+    if let Some(mut w) = h.fixed_addr16.take() {
+        let expected = h.iters.checked_mul(5).unwrap();
+        w.finish(expected);
+        assert_eq!(h.comparisons, expected);
+        eprintln!("PE32 Addr16Memory: 5 original forms; {expected} subject faults compared");
+    }
     h.finish();
 }
 

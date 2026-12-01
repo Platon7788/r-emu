@@ -2471,7 +2471,7 @@ pub struct Harness {
     #[cfg(target_env = "msvc")]
     fixed_whp: Option<(fixed_whp::WhpWorker, std::ops::Range<u32>)>,
     #[cfg(target_env = "msvc")]
-    fixed_strings: Option<veh::FixedWorker>,
+    fixed_addr16: Option<veh::FixedWorker>,
     seed: u64,
     iters: usize,
     failures: Vec<String>,
@@ -3834,6 +3834,7 @@ enum FixedGroup {
     VexDecode,
     VexZero,
     PopFlags,
+    NearTransfer,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3911,6 +3912,7 @@ fn run_fixed_group_with(group: FixedGroup, build: impl FnOnce(&mut Harness) -> V
         FixedGroup::VexDecode => 599..601,
         FixedGroup::VexZero => 601..603,
         FixedGroup::PopFlags => 606..609,
+        FixedGroup::NearTransfer => 609..613,
     };
     let count = forms.len();
     let mut h = Harness::new();
@@ -3947,7 +3949,7 @@ impl Harness {
             #[cfg(target_env = "msvc")]
             fixed_whp: None,
             #[cfg(target_env = "msvc")]
-            fixed_strings: None,
+            fixed_addr16: None,
             seed: env_num("REMU64_DIFF_SEED", DEFAULT_SEED),
             iters: env_num("REMU64_DIFF_ITERS", DEFAULT_ITERS as u64) as usize,
             failures: Vec::new(),
@@ -3995,7 +3997,7 @@ impl Harness {
     /// this paragraph and contradicting it in the next.
     pub fn mode32_data_base(&mut self) -> u64 {
         #[cfg(target_env = "msvc")]
-        if let Some(worker) = &self.fixed_strings {
+        if let Some(worker) = &self.fixed_addr16 {
             return worker.base();
         }
         #[cfg(target_env = "msvc")]
@@ -4074,7 +4076,7 @@ impl Harness {
             .as_ref()
             .map(|w| w.base() + STACK_HI as u64)
             .or(whp_form.map(|_| fixed_whp::DATA_BASE))
-            .or_else(|| self.fixed_strings.as_ref().map(|w| w.base()));
+            .or_else(|| self.fixed_addr16.as_ref().map(|w| w.base()));
         #[cfg(not(target_env = "msvc"))]
         let fixed_page: Option<u64> = None;
         #[cfg(target_env = "msvc")]
@@ -4292,9 +4294,9 @@ impl Harness {
             let privilege_fault: Option<veh::HostFault> = None;
             #[cfg(target_env = "msvc")]
             let string_fault = self
-                .fixed_strings
+                .fixed_addr16
                 .as_mut()
-                .map(|w| w.string_fault(&case.insn, &input, &stack));
+                .map(|w| w.addr16_fault(&case.insn, &input, &stack));
             #[cfg(not(target_env = "msvc"))]
             let string_fault: Option<veh::HostFault> = None;
             #[cfg(target_env = "msvc")]

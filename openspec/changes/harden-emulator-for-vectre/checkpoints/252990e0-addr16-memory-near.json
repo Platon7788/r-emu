@@ -1,0 +1,30 @@
+{
+  "parent": "252990e0",
+  "historical": {
+    "FINAL62": {
+      "passed": 60,
+      "failures": {
+        "mode32_residue::the_extended_save_area_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 xsave; xrstor; xsave, rfbm=7\") draw=Some(210) code=0xc0000005 address=0x20530431 rip=0x20530431 stub_offset=0x431 guest=[0x2053044f,0x2053075e)",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 jno rel8_16 taken\") draw=Some(212) code=0xc0000005 address=0x20710431 rip=0x20710431 stub_offset=0x431 guest=[0x2071044f,0x20710452)"
+      },
+      "whp_forms": 588,
+      "whp_comparisons": 202504
+    },
+    "FINAL62B": {
+      "passed": 61,
+      "failures": {
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 jp rel8_16 taken\") draw=Some(120) code=0xc0000005 address=0x20710431 rip=0x20710431 stub_offset=0x431 guest=[0x2071044f,0x20710452)"
+      },
+      "whp_forms": 588,
+      "whp_comparisons": 202504
+    }
+  },
+  "whp_groups": 51,
+  "fixed_pe32_groups": 4,
+  "public": {
+    "rows": 3840,
+    "native_sha256": "35ab4c1b9df519a54bd942d900b37ab137f5ca297515a4c46aa1644d1ce7793d",
+    "normalized_fixture_sha256": "8a8b9a60e7de79a537dd4394d021088e070dbb61acbdeb0787f037656a473003"
+  },
+  "release_accepted": false
+}

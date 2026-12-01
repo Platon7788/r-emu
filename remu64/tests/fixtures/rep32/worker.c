@@ -43,7 +43,14 @@ void a16_cmpsb_one(void);
 void a16_cmpsb_rep(void);
 void a16_cmpsb_repne(void);
 static const unsigned char a16_lengths[] = {2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 3, 2, 3, 3};
-enum { CLI_ID = 30, STI_ID, A16_FIRST };
+enum { CLI_ID = 30, STI_ID, A16_FIRST, MEM_FIRST = A16_FIRST + ARRAYSIZE(a16_lengths) };
+void loadxlat(void), loadbx(void), storebp(void), pushbxsi(void), storemask(void);
+static const unsigned char mem_len[] = {2,3,4,3,9};
+uint32_t operand_base, operand_sp;
+const unsigned char *sequence_start;
+unsigned char init_vec[32];
+static struct { uint32_t length, offset; unsigned char bytes[12]; } mem_reply;
+C_ASSERT(sizeof(mem_reply)==20);
 static void (*const operations[])(void) = {SIX(movs), SIX(stos), SIX(lods),
                                            SIX(scas), SIX(cmps), op_cli, op_sti,
     a16_movsb_one, a16_movsb_rep, a16_movsd_one,
@@ -52,8 +59,9 @@ static void (*const operations[])(void) = {SIX(movs), SIX(stos), SIX(lods),
     a16_lodsb_rep, a16_lodsd_one, a16_lodsd_rep,
     a16_scasb_one, a16_scasb_rep, a16_scasb_repne,
     a16_cmpsb_one, a16_cmpsb_rep, a16_cmpsb_repne,
+    loadxlat, loadbx, storebp, pushbxsi, storemask,
 };
-C_ASSERT(ARRAYSIZE(operations) - A16_FIRST == ARRAYSIZE(a16_lengths));
+C_ASSERT(ARRAYSIZE(operations) - MEM_FIRST == ARRAYSIZE(mem_len));
 enum { TAG, ID, BASE, OP, AX, CX, SI, DI, FL, IN_WORDS };
 enum {
   OUT_TAG,
@@ -80,7 +88,7 @@ static int at_subject(EXCEPTION_POINTERS *e) {
   const EXCEPTION_RECORD *rec = e->ExceptionRecord;
   const CONTEXT *c = e->ContextRecord;
   const int privilege = op == CLI_ID || op == STI_ID;
-  const unsigned len = op >= A16_FIRST ? a16_lengths[op-A16_FIRST] : privilege ? 1 : (op % 6) / 2 == 1 ? 3 : 2;
+  const unsigned len = op >= MEM_FIRST ? 0 : op >= A16_FIRST ? a16_lengths[op-A16_FIRST] : privilege ? 1 : (op % 6) / 2 == 1 ? 3 : 2;
   __asm { cld }
   if (!site || rec->ExceptionAddress != site || c->Eip != (uintptr_t)site)
     return EXCEPTION_CONTINUE_SEARCH;
@@ -103,17 +111,30 @@ static int at_subject(EXCEPTION_POINTERS *e) {
   reply[EFLAGS_] = c->EFlags;
   reply[CS_] = c->SegCs;
   reply[SS_] = c->SegSs;
-  memcpy(&reply[ENCODING], site, len);
+  if (op >= MEM_FIRST) {
+    const unsigned k = op - MEM_FIRST;
+    static const unsigned char ones[16] = {255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255};
+    const unsigned char *xmm = &c->ExtendedRegisters[FIELD_OFFSET(XSAVE_FORMAT, XmmRegisters)];
+    if ((c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) != CONTEXT_EXTENDED_REGISTERS ||
+        c->Esp != operand_sp || c->Ebx != operand_base || c->Ebp != operand_base ||
+        memcmp(xmm,init_vec,16) || memcmp(xmm+16,k==4 ? ones : init_vec+16,16))
+      return EXCEPTION_CONTINUE_SEARCH;
+    mem_reply.offset = (uint32_t)(site - sequence_start);
+    mem_reply.length = mem_len[k];
+    if (mem_reply.offset != (k==4 ? 4u : 0u)) return EXCEPTION_CONTINUE_SEARCH;
+    memcpy(mem_reply.bytes,sequence_start,mem_reply.length);
+  } else memcpy(&reply[ENCODING], site, len);
   return EXCEPTION_EXECUTE_HANDLER;
 }
 int main(int argc, char **argv) {
-  const int a16 = argc == 2 && !strcmp(argv[1], "--a16-string");
+  const int memory = argc == 2 && !strcmp(argv[1], "--a16-memory");
+  const int a16 = memory || (argc == 2 && !strcmp(argv[1], "--a16-string"));
   if (argc != 1 && !a16) return 3;
   if (a16) {
     MEMORY_BASIC_INFORMATION q;
     if (!VirtualQuery((void *)(uintptr_t)0x800, &q, sizeof q) ||
         q.State != MEM_FREE || (uintptr_t)q.BaseAddress > 0x800 ||
-        (uintptr_t)q.BaseAddress + q.RegionSize < 0x804) return 5;
+        (uintptr_t)q.BaseAddress + q.RegionSize < 0x900) return 5;
   }
   uint32_t in[IN_WORDS];
   unsigned char bytes[PAGE], *area = NULL;
@@ -164,7 +185,15 @@ int main(int argc, char **argv) {
           return 4;
     }
     if ((in[OP] >= A16_FIRST) != a16) return 3;
-    if (a16) {
+    if ((in[OP] >= MEM_FIRST) != memory) return 3;
+    if (memory) {
+      /* BX/BP are never addresses supplied by the request. The only other
+         data addresses used are DI on the mask store and SI in [BX+SI]. */
+      if ((in[OP] == MEM_FIRST + 3 && in[SI] != 0) ||
+          (in[OP] == MEM_FIRST + 4 && in[DI] != base + 0x800)) return 4;
+      if (fread(init_vec, sizeof init_vec, 1, stdin) != 1) return 2;
+      operand_base = base + 0x800;
+    } else if (a16) {
       /* Both original wide pointers must be inside our own aligned page.
          The immutable address override narrows them to exactly 0x800. */
       if (in[SI] != base + 0x800 || in[DI] != base + 0x800 ||
@@ -188,7 +217,8 @@ int main(int argc, char **argv) {
     __except (at_subject(GetExceptionInformation())) {
     }
     if (fwrite(reply, sizeof reply, 1, stdout) != 1 ||
-        fwrite(data, PAGE, 1, stdout) != 1 || fflush(stdout))
+        fwrite(data, PAGE, 1, stdout) != 1 ||
+        (memory && fwrite(&mem_reply, sizeof mem_reply, 1, stdout) != 1) || fflush(stdout))
       return 7;
     ++processed;
   }

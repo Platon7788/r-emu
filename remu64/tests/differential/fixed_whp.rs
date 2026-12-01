@@ -25,7 +25,7 @@ pub(super) const DATA_BASE: u64 = 0x2000_0000;
 /// CS, SS, DS, ES, FS, GS of the closed worker. Deliberately different so
 /// using the wrong register cannot pass either PUSH width by coincidence.
 pub(super) const SELECTORS: [u16; 6] = [0x11b, 0x223, 0x32b, 0x433, 0x53b, 0x643];
-const FORM_COUNT: u32 = 609;
+const FORM_COUNT: u32 = 613;
 pub(super) enum Profile {
     Scalar,
     Avx,
@@ -186,7 +186,7 @@ impl WhpWorker {
         let mut h = hello.as_slice();
         assert_eq!(
             [word(&mut h), word(&mut h), word(&mut h)],
-            [MAGIC, 13, FORM_COUNT],
+            [MAGIC, 14, FORM_COUNT],
             "WHP protocol/version/catalogue length"
         );
         Some(worker)

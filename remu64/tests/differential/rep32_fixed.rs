@@ -23,10 +23,26 @@ struct Session {
     responses: Receiver<io::Result<Vec<u8>>>,
     pump: Option<JoinHandle<()>>,
 }
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Profile {
+    Standard,
+    Strings,
+    Memory,
+}
+
 impl Session {
-    fn new(path: &Path, a16: bool) -> Self {
+    fn new(path: &Path, profile: Profile) -> Self {
         let mut cmd = Command::new(path);
-        if a16 { cmd.arg("--a16-string"); }
+        match profile {
+            Profile::Standard => {}
+            Profile::Strings => {
+                cmd.arg("--a16-string");
+            }
+            Profile::Memory => {
+                cmd.arg("--a16-memory");
+            }
+        }
+        let row_bytes = ROW_BYTES + if profile == Profile::Memory { 20 } else { 0 };
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -51,7 +67,7 @@ impl Session {
                 for row in rx {
                     input.write_all(&row)?;
                     input.flush()?;
-                    send(read_frame(ROW_BYTES)?)?;
+                    send(read_frame(row_bytes)?)?;
                 }
                 drop(input);
                 let footer = read_frame(8)?;
@@ -127,9 +143,16 @@ impl Worker {
         assert_eq!(self.rows, expected);
         self.session.as_mut().unwrap().finish(expected);
     }
-    pub(crate) fn build() -> Self { Self::build_profile(false) }
-    pub(crate) fn addr16_strings() -> Self { Self::build_profile(true) }
-    fn build_profile(a16: bool) -> Self {
+    pub(crate) fn build() -> Self {
+        Self::build_profile(Profile::Standard)
+    }
+    pub(crate) fn addr16_strings() -> Self {
+        Self::build_profile(Profile::Strings)
+    }
+    pub(crate) fn addr16_memory() -> Self {
+        Self::build_profile(Profile::Memory)
+    }
+    fn build_profile(profile: Profile) -> Self {
         let root = std::env::temp_dir();
         let pid = std::process::id();
         let dir = (0u32..128)
@@ -190,7 +213,7 @@ impl Worker {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        let session = Session::new(&worker.dir.join("rep32.exe"), a16);
+        let session = Session::new(&worker.dir.join("rep32.exe"), profile);
         let hello = session.receive();
         let (words, tail) = hello.as_chunks::<4>();
         assert!(tail.is_empty() && words.len() == 4);
@@ -252,12 +275,17 @@ impl Worker {
             0xfb => 31,
             _ => panic!("not CLI/STI"),
         };
-        let f=self.unchanged_fault(op,&[opcode],state,stack);
-        assert_eq!(f.code,0xc0000096,"not a privileged-instruction exception");
+        let f = self.unchanged_fault(op, &[opcode], state, stack);
+        assert_eq!(f.code, 0xc0000096, "not a privileged-instruction exception");
         f
     }
-    pub(crate) fn string_fault(&mut self, bytes:&[u8], state:&crate::X86State, stack:&[u8])->HostFault {
-        let op=match bytes {
+    pub(crate) fn addr16_fault(
+        &mut self,
+        bytes: &[u8],
+        state: &crate::X86State,
+        stack: &[u8],
+    ) -> HostFault {
+        let op = match bytes {
             [0x67, 0xa4] => 32,
             [0x67, 0xf3, 0xa4] => 33,
             [0x67, 0xa5] => 34,
@@ -276,17 +304,37 @@ impl Worker {
             [0x67, 0xa6] => 47,
             [0x67, 0xf3, 0xa6] => 48,
             [0x67, 0xf2, 0xa6] => 49,
-            _=>panic!("not a fixed address-size string instruction"),
+            [0x67, 0xd7] => 50,
+            [0x67, 0x8b, 7] => 51,
+            [0x67, 0x89, 0x46, 0x10] => 52,
+            [0x67, 0xff, 0x30] => 53,
+            [0x66, 0x0f, 0x74, 0xc9, 0x67, 0x66, 0x0f, 0xf7, 0xc1] => 54,
+            _ => panic!("not a fixed address-size instruction"),
         };
-        let f=self.unchanged_fault(op,bytes,state,stack);
-        assert_eq!(f.code,0xc0000005,"not a data access violation");
+        let inside = self.base() + 0x800;
+        match op {
+            50 | 51 => assert_eq!(state.gpr[3], inside),
+            52 => assert_eq!(state.gpr[5], inside),
+            53 => assert_eq!((state.gpr[3], state.gpr[6]), (inside, 0)),
+            54 => assert_eq!(state.gpr[7], inside),
+            _ => {}
+        }
+        let f = self.unchanged_fault(op, bytes, state, stack);
+        assert_eq!(f.code, 0xc0000005, "not a data access violation");
         f
     }
-    fn unchanged_fault(&mut self, op:u32, bytes:&[u8], state:&crate::X86State, stack:&[u8])->HostFault {
+    fn unchanged_fault(
+        &mut self,
+        op: u32,
+        bytes: &[u8],
+        state: &crate::X86State,
+        stack: &[u8],
+    ) -> HostFault {
         let regs = [0, 1, 6, 7].map(|i| state.gpr[i]);
         let mut page = [0; PAGE as usize];
         page[crate::STACK_LO..crate::STACK_HI].copy_from_slice(stack);
-        let (f, after) = self.exchange(op, bytes, regs, state.rflags, &page);
+        let aux = (op >= 50).then(|| [state.xmm[0], state.xmm[1]]);
+        let (f, after) = self.exchange_aux(op, bytes, regs, state.rflags, &page, aux);
         assert_eq!(after, page, "fixed fault changed native data");
 
         assert!(
@@ -315,6 +363,17 @@ impl Worker {
         flags: u64,
         page: &[u8],
     ) -> (HostFault, Vec<u8>) {
+        self.exchange_aux(op, b, regs, flags, page, None)
+    }
+    fn exchange_aux(
+        &mut self,
+        op: u32,
+        b: &[u8],
+        regs: [u64; 4],
+        flags: u64,
+        page: &[u8],
+        aux: Option<[u128; 2]>,
+    ) -> (HostFault, Vec<u8>) {
         let id = u32::try_from(self.rows).expect("PE32 row identifier");
         let [ax, cx, si, di] = regs.map(|n| u32::try_from(n).unwrap());
         let header = [
@@ -334,6 +393,11 @@ impl Worker {
             input.extend(x.to_le_bytes());
         }
         input.extend(page);
+        if let Some(vector) = aux {
+            for x in vector {
+                input.extend(x.to_le_bytes());
+            }
+        }
         // No executable path or instruction bytes are accepted over the pipe.
         let session = self.session.as_ref().unwrap();
         session
@@ -345,7 +409,7 @@ impl Worker {
         let raw = session.receive();
         assert_eq!(
             raw.len(),
-            16 * 4 + PAGE as usize,
+            ROW_BYTES + if aux.is_some() { 20 } else { 0 },
             "incomplete/extra PE32 observation"
         );
         let mut words = [0u32; 16];
@@ -353,17 +417,32 @@ impl Worker {
             *x = u32::from_le_bytes(*chunk);
         }
         assert_eq!(&words[..3], &[header[0], id, op], "row identity");
-        let mut packed = [0u8; 4];
-        packed[..b.len()].copy_from_slice(b);
-        assert_eq!(
-            words[15],
-            u32::from_le_bytes(packed),
-            "measured instruction bytes"
-        );
+        let offset = if aux.is_some() {
+            let trailer = &raw[ROW_BYTES..];
+            let length = u32::from_le_bytes(trailer[..4].try_into().unwrap()) as usize;
+            let pos = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
+            assert!(pos < length as u32 && length <= 12);
+            assert_eq!(b, &trailer[8..8 + length], "measured memory sequence");
+            assert_eq!(
+                pos,
+                if op == 54 { 4 } else { 0 },
+                "actual faulting instruction offset"
+            );
+            u64::from(pos)
+        } else {
+            let mut packed = [0u8; 4];
+            packed[..b.len()].copy_from_slice(b);
+            assert_eq!(
+                words[15],
+                u32::from_le_bytes(packed),
+                "measured instruction bytes"
+            );
+            0
+        };
         let v = |i: usize| u64::from(words[i]);
         let host = HostFault {
             in_stub: true,
-            offset: 0,
+            offset,
             code: words[5],
             address: v(4),
             rip: v(3),
@@ -381,7 +460,7 @@ impl Worker {
             }),
         };
         self.rows += 1;
-        (host, raw[64..].to_vec())
+        (host, raw[64..ROW_BYTES].to_vec())
     }
 }
 

@@ -1,9 +1,11 @@
 ; Win32 only. Every test subject is compiled into .text. Pointers from the
 ; request are checked against the worker's private allocation in worker.c.
-.386
+.686
+.xmm
 .model flat, C
 extern init_ax:dword, init_cx:dword, init_si:dword, init_di:dword
 extern init_flags:dword, site:dword
+extern operand_base:dword, operand_sp:dword, sequence_start:dword, init_vec:byte
 .code
 fixed macro procname, first, second, third
     local subject
@@ -63,4 +65,47 @@ fixed a16_scasb_repne, 067h, 0f2h, 0aeh
 fixed a16_cmpsb_one, 067h, 0a6h
 fixed a16_cmpsb_rep, 067h, 0f3h, 0a6h
 fixed a16_cmpsb_repne, 067h, 0f2h, 0a6h
+; Fixed operands, actual fault label and full sequence independently observed.
+one macro symbol, b0,b1,b2,b3,b4,masksetup
+    local fault_here, sequence
+    symbol proc uses ebp ebx esi edi
+        mov ebx,operand_base
+        mov ebp,ebx
+        mov edi,init_di
+        mov esi,init_si
+        mov eax,init_ax
+        mov ecx,init_cx
+        movups xmm0,xmmword ptr init_vec
+        movups xmm1,xmmword ptr init_vec+16
+        pushfd
+        push init_flags
+        popfd
+        mov site,offset fault_here
+        mov sequence_start,offset sequence
+        mov operand_sp,esp
+    sequence:
+        ifnb <masksetup>
+            pcmpeqb xmm1,xmm1
+        endif
+    fault_here:
+        db b0,b1
+        ifnb <b2>
+            db b2
+        endif
+        ifnb <b3>
+            db b3
+        endif
+        ifnb <b4>
+            db b4
+        endif
+        mov esp,operand_sp
+        popfd
+        ret
+    symbol endp
+endm
+one loadxlat,067h,0d7h
+one loadbx,067h,08bh,007h
+one storebp,067h,089h,046h,010h
+one pushbxsi,067h,0ffh,030h
+one storemask,067h,066h,00fh,0f7h,0c1h,yes
 end
