@@ -1968,6 +1968,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.execute_vmaskmov(inst, "VMASKMOVPD", 64)
     }
 
+    // Partial VEX.128 progress updates the low destination only. The
+    // normal write, including upper-half zeroing, happens on completion.
+    fn write_gather_partial_destination(
+        &mut self,
+        reg: Register,
+        is_ymm: bool,
+        bytes: [u8; 32],
+    ) -> Result<()> {
+        if is_ymm {
+            self.write_vec_bytes(reg, true, bytes)
+        } else {
+            let lo = u128::from_le_bytes(bytes[..16].try_into().unwrap());
+            self.engine.cpu.try_write_xmm_legacy(reg, lo)
+        }
+    }
+
     /// VPGATHER{DD,QD,DQ,QQ} / VGATHER{DPS,QPS,DPD,QPD}: gather from a VSIB
     /// memory operand — `base + sign_extend(vector_index[i]) * scale + disp` —
     /// under a per-element vector MASK. Integer and float forms are
@@ -2037,7 +2053,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let n = dst_elems.min(idx_elems);
 
         let mut dst_bytes = self.read_vec_bytes(dst_reg, dst_is_ymm)?;
-        let mask_bytes = self.read_vec_bytes(mask_reg, dst_is_ymm)?;
+        let mut mask_bytes = self.read_vec_bytes(mask_reg, dst_is_ymm)?;
         let index_bytes = self.read_vec_bytes(idx_reg, idx_is_ymm)?;
 
         // base + disp: the non-index part of the VSIB address. The vector index
@@ -2062,6 +2078,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             0
         };
 
+        // The SDM sign-extends each active mask sign bit. The unused
+        // destination and mask tail may be cleared even on a fault.
+        for lane in mask_bytes[..n * elem_bytes].chunks_exact_mut(elem_bytes) {
+            let active = lane[elem_bytes - 1] & 0x80 != 0;
+            lane.fill(if active { 0xff } else { 0 });
+        }
+        mask_bytes[n * elem_bytes..].fill(0);
+        dst_bytes[n * elem_bytes..].fill(0);
+        self.write_vec_bytes(mask_reg, dst_is_ymm, mask_bytes)?;
+        self.write_gather_partial_destination(dst_reg, dst_is_ymm, dst_bytes)?;
+
+        // Low-to-high reads meet the architectural ordering requirement.
+        // Publish each completed element before the next read can fault
+        // or call a repair hook. This is progress, not retirement of an
+        // instruction or a new host-resource checkpoint.
         for i in 0..n {
             let moff = i * elem_bytes;
             // The mask element's high bit is the top bit of its last byte.
@@ -2079,26 +2110,29 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 }
                 addr = addr.wrapping_add(seg_base);
 
-                let value = self.read_memory_sized(addr, elem_bytes)?;
+                let value = match self.read_memory_sized(addr, elem_bytes) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        // Restore the default continuation to this
+                        // instruction; a data hook's redirect still wins.
+                        if self.engine.cpu.rip == self.next_ip(inst.ip(), inst.len()) {
+                            self.engine.cpu.rip = inst.ip();
+                        }
+                        return Err(error);
+                    }
+                };
                 let vb = value.to_le_bytes();
                 dst_bytes[moff..moff + elem_bytes].copy_from_slice(&vb[..elem_bytes]);
+                mask_bytes[moff..moff + elem_bytes].fill(0);
+                self.write_gather_partial_destination(dst_reg, dst_is_ymm, dst_bytes)?;
+                self.write_vec_bytes(mask_reg, dst_is_ymm, mask_bytes)?;
             }
             // A masked-out element leaves dst[i] unchanged.
         }
-        // Destination elements above the active count are zeroed.
-        for i in n..dst_elems {
-            let moff = i * elem_bytes;
-            dst_bytes[moff..moff + elem_bytes].fill(0);
-        }
-
-        self.write_vec_bytes(dst_reg, dst_is_ymm, dst_bytes)?;
-
-        // Per the SDM, the entire mask register is cleared to 0 on completion.
-        if dst_is_ymm {
-            self.engine.cpu.try_write_ymm(mask_reg, [0, 0])
-        } else {
-            self.engine.cpu.try_write_xmm(mask_reg, 0)
-        }
+        // Each active lane cleared its mask; inactive bits and the tail
+        // were cleared at entry. Complete the VEX destination write now;
+        // the scalar execution path retires once.
+        self.write_vec_bytes(dst_reg, dst_is_ymm, dst_bytes)
     }
 
     pub(crate) fn execute_vpgatherdd(&mut self, inst: &Instruction) -> Result<()> {
