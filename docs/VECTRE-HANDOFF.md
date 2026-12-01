@@ -5,6 +5,8 @@ dependency, feature and guest-mode matrix, call/return examples, error handling
 and acceptance commands. This longer document also contains historical results
 from several revisions. Dated counts and performance observations describe the
 named run, not necessarily the checkout you are using.
+The [integration status](REMU64-INTEGRATION-STATUS.md) records recent validated
+changes and what still blocks release of the source crates.
 
 ## FACTS 30 status (2026-11-10): published; the held-out judgement of x86 discovery FAILED — read before relying on x86 starts
 

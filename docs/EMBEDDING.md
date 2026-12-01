@@ -19,6 +19,8 @@ Use **rdex** to call a Windows function from a PE or a captured process. Use
 This is the contract of the emulator checkout, not validation of an external
 application. The [detailed handoff](VECTRE-HANDOFF.md) records individual APIs
 and migrations; [CLAIMS.md](CLAIMS.md) gives the limits of the ISA and oracle evidence.
+See [integration status](REMU64-INTEGRATION-STATUS.md) for recent qualified
+changes, remaining checks, and the difference between direct embedding and release.
 
 ## Distinguish a scheduling slice from a cumulative limit
 
