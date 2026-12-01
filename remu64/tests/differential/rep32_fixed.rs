@@ -24,8 +24,10 @@ struct Session {
     pump: Option<JoinHandle<()>>,
 }
 impl Session {
-    fn new(path: &Path) -> Self {
-        let mut child = Command::new(path)
+    fn new(path: &Path, a16: bool) -> Self {
+        let mut cmd = Command::new(path);
+        if a16 { cmd.arg("--a16-string"); }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -125,7 +127,9 @@ impl Worker {
         assert_eq!(self.rows, expected);
         self.session.as_mut().unwrap().finish(expected);
     }
-    pub(crate) fn build() -> Self {
+    pub(crate) fn build() -> Self { Self::build_profile(false) }
+    pub(crate) fn addr16_strings() -> Self { Self::build_profile(true) }
+    fn build_profile(a16: bool) -> Self {
         let root = std::env::temp_dir();
         let pid = std::process::id();
         let dir = (0u32..128)
@@ -186,7 +190,7 @@ impl Worker {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        let session = Session::new(&worker.dir.join("rep32.exe"));
+        let session = Session::new(&worker.dir.join("rep32.exe"), a16);
         let hello = session.receive();
         let (words, tail) = hello.as_chunks::<4>();
         assert!(tail.is_empty() && words.len() == 4);
@@ -248,12 +252,43 @@ impl Worker {
             0xfb => 31,
             _ => panic!("not CLI/STI"),
         };
+        let f=self.unchanged_fault(op,&[opcode],state,stack);
+        assert_eq!(f.code,0xc0000096,"not a privileged-instruction exception");
+        f
+    }
+    pub(crate) fn string_fault(&mut self, bytes:&[u8], state:&crate::X86State, stack:&[u8])->HostFault {
+        let op=match bytes {
+            [0x67, 0xa4] => 32,
+            [0x67, 0xf3, 0xa4] => 33,
+            [0x67, 0xa5] => 34,
+            [0x67, 0xf3, 0xa5] => 35,
+            [0x67, 0xaa] => 36,
+            [0x67, 0xf3, 0xaa] => 37,
+            [0x67, 0xab] => 38,
+            [0x67, 0xf3, 0xab] => 39,
+            [0x67, 0xac] => 40,
+            [0x67, 0xf3, 0xac] => 41,
+            [0x67, 0xad] => 42,
+            [0x67, 0xf3, 0xad] => 43,
+            [0x67, 0xae] => 44,
+            [0x67, 0xf3, 0xae] => 45,
+            [0x67, 0xf2, 0xae] => 46,
+            [0x67, 0xa6] => 47,
+            [0x67, 0xf3, 0xa6] => 48,
+            [0x67, 0xf2, 0xa6] => 49,
+            _=>panic!("not a fixed address-size string instruction"),
+        };
+        let f=self.unchanged_fault(op,bytes,state,stack);
+        assert_eq!(f.code,0xc0000005,"not a data access violation");
+        f
+    }
+    fn unchanged_fault(&mut self, op:u32, bytes:&[u8], state:&crate::X86State, stack:&[u8])->HostFault {
         let regs = [0, 1, 6, 7].map(|i| state.gpr[i]);
         let mut page = [0; PAGE as usize];
         page[crate::STACK_LO..crate::STACK_HI].copy_from_slice(stack);
-        let (f, after) = self.exchange(op, &[opcode], regs, state.rflags, &page);
-        assert_eq!(after, page, "CLI/STI changed native data");
-        assert_eq!(f.code, 0xc0000096, "not a privileged-instruction exception");
+        let (f, after) = self.exchange(op, bytes, regs, state.rflags, &page);
+        assert_eq!(after, page, "fixed fault changed native data");
+
         assert!(
             f.address != 0 && f.address == f.rip,
             "not the native subject EIP"
@@ -263,12 +298,12 @@ impl Worker {
         assert_eq!(
             u64::from(f.eflags) & mask,
             state.rflags & mask,
-            "CLI/STI changed native flags"
+            "fixed fault changed native flags"
         );
         assert_eq!(
             [f.rax, f.rcx, f.rsi, f.rdi],
             regs,
-            "CLI/STI changed native registers"
+            "fixed fault changed native registers"
         );
         f
     }
@@ -340,7 +375,7 @@ impl Worker {
             eflags: words[12],
             cs: words[13] as u16,
             ss: words[14] as u16,
-            access: (op < 30).then_some(HostAccess {
+            access: (words[5] == 0xc0000005).then_some(HostAccess {
                 kind: v(6),
                 address: v(7),
             }),

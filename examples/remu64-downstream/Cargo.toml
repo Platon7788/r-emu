@@ -126,3 +126,7 @@ path = "../../remu64/tests/segment_push_test.rs"
 [[test]]
 name = "vex_upper"
 path = "../../remu64/tests/vex_upper_test.rs"
+
+[[test]]
+name = "addr16_strings"
+path = "../../remu64/tests/addr16_strings_test.rs"

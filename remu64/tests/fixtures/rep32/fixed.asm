@@ -44,4 +44,23 @@ family stos, 0aah, 0abh
 family lods, 0ach, 0adh
 family scas, 0aeh, 0afh
 family cmps, 0a6h, 0a7h
+; Fixed address-size string instructions, never constructed from a request.
+fixed a16_movsb_one, 067h, 0a4h
+fixed a16_movsb_rep, 067h, 0f3h, 0a4h
+fixed a16_movsd_one, 067h, 0a5h
+fixed a16_movsd_rep, 067h, 0f3h, 0a5h
+fixed a16_stosb_one, 067h, 0aah
+fixed a16_stosb_rep, 067h, 0f3h, 0aah
+fixed a16_stosd_one, 067h, 0abh
+fixed a16_stosd_rep, 067h, 0f3h, 0abh
+fixed a16_lodsb_one, 067h, 0ach
+fixed a16_lodsb_rep, 067h, 0f3h, 0ach
+fixed a16_lodsd_one, 067h, 0adh
+fixed a16_lodsd_rep, 067h, 0f3h, 0adh
+fixed a16_scasb_one, 067h, 0aeh
+fixed a16_scasb_rep, 067h, 0f3h, 0aeh
+fixed a16_scasb_repne, 067h, 0f2h, 0aeh
+fixed a16_cmpsb_one, 067h, 0a6h
+fixed a16_cmpsb_rep, 067h, 0f3h, 0a6h
+fixed a16_cmpsb_repne, 067h, 0f2h, 0a6h
 end

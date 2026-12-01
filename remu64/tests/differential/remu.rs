@@ -185,49 +185,68 @@ pub(super) fn run_mode32_with_selectors(
 
 /// Use the same engine setup as the normal differential, but keep the engine
 /// after a refusal: accepting an error after changing IF is still wrong.
-pub(super) fn privilege_refusal(
+pub(super) fn fixed_refusal(
     insn: &[u8],
     state: &X86State,
     data_base: u64,
     stack: &[u8],
     native: &super::veh::HostFault,
 ) -> remu64::EmulatorError {
-    let name = match insn {
-        [0xfa] => "Cli",
-        [0xfb] => "Sti",
-        _ => panic!("not a fixed privilege instruction"),
-    };
     let mut engine = prepare_mode32(insn, state, data_base, stack, compat_selectors())
-        .expect("privilege guest setup");
+        .expect("fixed Mode32 guest setup");
     let error = engine
-        .emu_start(CODE_BASE, CODE_BASE + 1, 0, MAX_STEPS)
-        .expect_err("guest completed a user-mode CLI/STI");
-    assert!(
-        matches!(&error,remu64::EmulatorError::FaultsInUserMode(why) if why.split_whitespace().next()==Some(name)),
-        "expected {name} privilege refusal, got {error:?}"
-    );
-    // RF is applied by native exception dispatch; it isn't a result of CLI/STI.
+        .emu_start(CODE_BASE, CODE_BASE + insn.len() as u64, 0, MAX_STEPS)
+        .expect_err("fixed guest instruction unexpectedly completed");
+    if insn.first() == Some(&0x67) {
+        use remu64::{AccessKind, EmulatorError};
+        let access = native.access.expect("missing native data address");
+        let width = if matches!(insn.last(), Some(0xa5 | 0xab | 0xad)) {
+            4
+        } else {
+            1
+        };
+        let expected = match access.kind {
+            0 => AccessKind::Read,
+            1 => AccessKind::Write,
+            _ => panic!("not a native data access"),
+        };
+        assert!(
+            matches!(&error,EmulatorError::UnmappedMemory{address,size,kind} if *address==access.address && *size==width && *kind==expected),
+            "addr16 access disagrees: {error:?}, native {access:?}"
+        );
+    } else {
+        let name = match insn {
+            [0xfa] => "Cli",
+            [0xfb] => "Sti",
+            _ => panic!("not a fixed refusal"),
+        };
+        assert!(
+            matches!(&error,remu64::EmulatorError::FaultsInUserMode(why) if why.split_whitespace().next()==Some(name)),
+            "expected {name} privilege refusal, got {error:?}"
+        );
+    }
+    // RF is applied by native exception dispatch; it isn't a result of the faulting subject.
     let mask = super::state::STATE_FLAGS | super::state::RFLAGS_BASE | (3 << 12);
     assert_eq!(
         engine.flags_read().bits() & mask,
         u64::from(native.eflags) & mask,
-        "{name}: guest flags at refusal"
+        "guest flags at refusal: {insn:02x?}"
     );
     let guest = [0, 1, 6, 7].map(|i| engine.reg_read(GPR_REGS[i]));
     assert_eq!(
         guest,
         [native.rax, native.rcx, native.rsi, native.rdi],
-        "{name}: guest registers at refusal"
+        "guest registers at refusal: {insn:02x?}"
     );
     let mut page = [0u8; STACK_HI];
     engine
         .memory
         .read(data_base, &mut page)
-        .expect("guest page after privilege fault");
+        .expect("guest page after fixed fault");
     // The PE32 witness already proved its whole data page still equals this input.
     assert!(
         page[..STACK_LO].iter().all(|b| *b == 0) && &page[STACK_LO..] == stack,
-        "{name}: guest data at refusal"
+        "guest data at refusal: {insn:02x?}"
     );
     error
 }

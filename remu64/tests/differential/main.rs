@@ -2470,6 +2470,8 @@ pub struct Harness {
     mode32: Option<Mode32Oracle>,
     #[cfg(target_env = "msvc")]
     fixed_whp: Option<(fixed_whp::WhpWorker, std::ops::Range<u32>)>,
+    #[cfg(target_env = "msvc")]
+    fixed_strings: Option<veh::FixedWorker>,
     seed: u64,
     iters: usize,
     failures: Vec<String>,
@@ -3831,6 +3833,7 @@ enum FixedGroup {
     VexVector,
     VexDecode,
     VexZero,
+    PopFlags,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3907,6 +3910,7 @@ fn run_fixed_group_with(group: FixedGroup, build: impl FnOnce(&mut Harness) -> V
         FixedGroup::VexVector => 560..599,
         FixedGroup::VexDecode => 599..601,
         FixedGroup::VexZero => 601..603,
+        FixedGroup::PopFlags => 606..609,
     };
     let count = forms.len();
     let mut h = Harness::new();
@@ -3942,6 +3946,8 @@ impl Harness {
             mode32: None,
             #[cfg(target_env = "msvc")]
             fixed_whp: None,
+            #[cfg(target_env = "msvc")]
+            fixed_strings: None,
             seed: env_num("REMU64_DIFF_SEED", DEFAULT_SEED),
             iters: env_num("REMU64_DIFF_ITERS", DEFAULT_ITERS as u64) as usize,
             failures: Vec::new(),
@@ -3988,6 +3994,10 @@ impl Harness {
     /// were one block until the review noticed that `data_base` was carrying
     /// this paragraph and contradicting it in the next.
     pub fn mode32_data_base(&mut self) -> u64 {
+        #[cfg(target_env = "msvc")]
+        if let Some(worker) = &self.fixed_strings {
+            return worker.base();
+        }
         #[cfg(target_env = "msvc")]
         if self.fixed_whp.is_some() {
             return fixed_whp::DATA_BASE;
@@ -4046,8 +4056,8 @@ impl Harness {
         // what runs rather than of what a grep finds. Off unless the census
         // run set its variable; it changes nothing else.
         census::record(&case.name);
-        // Use a fixed ordinary PE32 subject only for the two operand-free
-        // privilege rows. All data generation, guest execution and accounting
+        // CLI/STI use a per-case PE32 subject. The addr16 string roster
+        // owns one PE32 worker shared across its cases. All data generation, guest execution and accounting
         // below remain shared with the rest of the original Mode32 suite.
         #[cfg(target_env = "msvc")]
         let mut fixed = (case.faults
@@ -4063,7 +4073,8 @@ impl Harness {
         let fixed_page = fixed
             .as_ref()
             .map(|w| w.base() + STACK_HI as u64)
-            .or(whp_form.map(|_| fixed_whp::DATA_BASE));
+            .or(whp_form.map(|_| fixed_whp::DATA_BASE))
+            .or_else(|| self.fixed_strings.as_ref().map(|w| w.base()));
         #[cfg(not(target_env = "msvc"))]
         let fixed_page: Option<u64> = None;
         #[cfg(target_env = "msvc")]
@@ -4280,6 +4291,13 @@ impl Harness {
             #[cfg(not(target_env = "msvc"))]
             let privilege_fault: Option<veh::HostFault> = None;
             #[cfg(target_env = "msvc")]
+            let string_fault = self
+                .fixed_strings
+                .as_mut()
+                .map(|w| w.string_fault(&case.insn, &input, &stack));
+            #[cfg(not(target_env = "msvc"))]
+            let string_fault: Option<veh::HostFault> = None;
+            #[cfg(target_env = "msvc")]
             let whp_result = whp_form.map(|form| {
                 self.fixed_whp
                     .as_mut()
@@ -4289,7 +4307,7 @@ impl Harness {
             });
             #[cfg(not(target_env = "msvc"))]
             let whp_result = None;
-            let (native_result, host_fault) = if let Some(f) = privilege_fault {
+            let (native_result, host_fault) = if let Some(f) = privilege_fault.or(string_fault) {
                 (None, Some(f))
             } else if let Some(result) = whp_result {
                 (Some(result), None)
@@ -4312,8 +4330,8 @@ impl Harness {
                 );
             }
             if case.faults || host_fault.is_some() {
-                let refusal = match privilege_fault {
-                    Some(f) => Some(remu::privilege_refusal(
+                let refusal = match privilege_fault.or(string_fault) {
+                    Some(f) => Some(remu::fixed_refusal(
                         &case.insn, &input, data_base, &stack, &f,
                     )),
                     None => remu::run_mode32(&case.insn, &input, data_base, &stack).err(),

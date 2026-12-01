@@ -234,19 +234,29 @@ const STRING_OPS: [(&str, u8, Code); 8] = [
 /// element on both engines: a 16-bit `SI`/`DI` cannot name the data page.
 #[test]
 fn the_string_operations_under_67_address_sixteen_bits() {
+    #[cfg(not(target_env = "msvc"))]
     if !host_supports_mode32() {
         return;
     }
     let mut h = Harness::new();
+    #[cfg(target_env = "msvc")]
+    {
+        h.fixed_strings = Some(crate::veh::FixedWorker::addr16_strings());
+    }
     let inside = h.mode32_data_base() + INSIDE;
     let pinned = |case: Case| case.pin_gpr(RSI_INDEX, inside).pin_gpr(RDI_INDEX, inside);
     let mut cases = Vec::new();
     for (mnemonic, op, code) in STRING_OPS {
+        let kind = if matches!(op, 0xaa | 0xab) {
+            remu64::AccessKind::Write
+        } else {
+            remu64::AccessKind::Read
+        };
         let bare = vec![0x67, op];
         let name = format!("mode32 a16 {mnemonic}");
         subject32(&bare, &name, &[code]);
         assert_addr16_implicit(&bare, &name);
-        cases.push(pinned(Case::mode32(name, bare)).faulting());
+        cases.push(pinned(Case::mode32(name, bare)).faulting_at(kind, inside & 0xffff));
 
         let repeated = vec![0x67, 0xF3, op];
         let prefix = if matches!(op, 0xAE | 0xA6) {
@@ -260,7 +270,7 @@ fn the_string_operations_under_67_address_sixteen_bits() {
         cases.push(
             pinned(Case::mode32(name, repeated))
                 .pin_gpr(RCX_INDEX, 1)
-                .faulting(),
+                .faulting_at(kind, inside & 0xffff),
         );
 
         if matches!(op, 0xAE | 0xA6) {
@@ -271,12 +281,19 @@ fn the_string_operations_under_67_address_sixteen_bits() {
             cases.push(
                 pinned(Case::mode32(name, repne))
                     .pin_gpr(RCX_INDEX, 1)
-                    .faulting(),
+                    .faulting_at(kind, inside & 0xffff),
             );
         }
     }
     assert_eq!(cases.len(), 18, "eight bare, eight repe/rep, two repne");
     h.run_all(cases);
+    #[cfg(target_env = "msvc")]
+    if let Some(mut w) = h.fixed_strings.take() {
+        let expected = h.iters.checked_mul(18).unwrap();
+        w.finish(expected);
+        assert_eq!(h.comparisons, expected);
+        eprintln!("PE32 Addr16Strings: 18 original forms; {expected} subject faults compared");
+    }
     h.finish();
 }
 
@@ -646,9 +663,6 @@ const IMAGE_PRIVILEGED_ALL_SET: i32 = IMAGE_PRIVILEGED | 0x8D5;
 /// this OS sets, and `NT` is a task-switch request.
 #[test]
 fn popfd_at_cpl3_leaves_if_and_iopl_alone() {
-    if !host_supports_mode32() {
-        return;
-    }
     let build = |image: i32| {
         asm32(move |a| {
             a.push(image)?;
@@ -683,9 +697,7 @@ fn popfd_at_cpl3_leaves_if_and_iopl_alone() {
         subject32(&bytes, name, &subjects);
         cases.push(Case::mode32(name, bytes));
     }
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::PopFlags, cases);
 }
 
 // ---------------------------------------------------------------------------

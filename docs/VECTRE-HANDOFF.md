@@ -4214,3 +4214,14 @@ VZEROUPPER and VZEROALL. The expected halves are a hardware capture, not
 another call to the emulator. No WHP or guest vector support is needed on
 the consuming machine. The development differential separately reproduces
 the capture against a fresh protected-mode hardware partition.
+
+### Mode32 string data faults with a 16-bit address
+
+Run `cargo +stable test --offline --locked --test addr16_strings` from the
+unpacked host. The 72 Win32 observations use 18 fixed instructions, distinct
+source/destination offsets in both orders, and CX zero or one with nonzero
+upper ECX. The client checks access kind, exact byte, operand width, four
+registers and the full backing page. A completed zero-count REP must advance
+the instruction pointer without touching the page. A fault address is the
+data byte, not the instruction pointer. Rebuild the native capture with x86
+MSVC from `remu64/tests/fixtures/addr16_strings/string32.c`.

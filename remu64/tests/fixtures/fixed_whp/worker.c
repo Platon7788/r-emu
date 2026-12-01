@@ -114,7 +114,8 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_VEX (FIRST_SEG_PUSH + 12)
 #define FIRST_AVX (FIRST_VEX + 39)
 #define FIRST_UPPER_WITNESS (FIRST_AVX + 4)
-#define FORM_COUNT (FIRST_UPPER_WITNESS + 3)
+#define FIRST_POP_FLAGS (FIRST_UPPER_WITNESS + 3)
+#define FORM_COUNT (FIRST_POP_FLAGS + 3)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -783,7 +784,7 @@ static void build_images(void) {
             };
             static const uint8_t lens[] = {5,6,3,3};
             n = lens[i - FIRST_AVX]; memcpy(image, bytes[i - FIRST_AVX], n);
-        } else {
+        } else if (i < FIRST_POP_FLAGS) {
             /* Seed each upper half from the next register's low half. After NOP,
                VZEROUPPER or VZEROALL, store all eight upper halves into the
                private window. The protocol also observes all eight low halves. */
@@ -802,6 +803,14 @@ static void build_images(void) {
                 image[n++] = (uint8_t)(0x84 + 8*j); image[n++] = 0x24;
                 memcpy(image+n,&disp,sizeof(disp)); n+=sizeof(disp); image[n++] = 1;
             }
+        } else {
+            /* The popped flags images come from embedded immediates, never the request. */
+            static const uint8_t images[][7] = {
+                {0x68,0x02,0x30,0x00,0x00,0x9d,0x9c},
+                {0x68,0xd7,0x38,0x00,0x00,0x9d,0x9c},
+                {0x66,0x68,0x02,0x30,0x66,0x9d,0x9c}
+            };
+            n = sizeof(images[0]); memcpy(image, images[i - FIRST_POP_FLAGS], n);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -896,7 +905,7 @@ static void observe(const Request *q, Reply *o) {
     require(f < FORM_COUNT && q->gpr[4] == DATA + 0xc00 && (q->flags & ~0xcd5u) == 0x202u &&
                 (q->mxcsr & ~0x603fu) == 0x1f80u,
             "invalid form or state");
-    require(vex128 == (f < FIRST_VEX ? 0 : f < FIRST_AVX ? 2 : 1), "invalid VEX profile");
+    require(vex128 == (f < FIRST_VEX || f >= FIRST_POP_FLAGS ? 0 : f < FIRST_AVX ? 2 : 1), "invalid VEX profile");
     if (f >= FIRST_VEX + 31 && f < FIRST_AVX) check_vsib(q, f - (FIRST_VEX + 31));
     if (vex128) {
         CHECK(WHvSetVirtualProcessorState(part, 0, WHvVirtualProcessorStateTypeXsaveState,
@@ -1027,7 +1036,7 @@ int main(int argc, char **argv) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 12, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 13, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;

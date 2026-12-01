@@ -24,9 +24,36 @@ DECL(cmps);
 #define SIX(n)                                                                 \
   op##n##bf3, op##n##bf2, op##n##wf3, op##n##wf2, op##n##df3, op##n##df2
 void op_cli(void), op_sti(void);
-enum { CLI_ID = 30, STI_ID };
+void a16_movsb_one(void);
+void a16_movsb_rep(void);
+void a16_movsd_one(void);
+void a16_movsd_rep(void);
+void a16_stosb_one(void);
+void a16_stosb_rep(void);
+void a16_stosd_one(void);
+void a16_stosd_rep(void);
+void a16_lodsb_one(void);
+void a16_lodsb_rep(void);
+void a16_lodsd_one(void);
+void a16_lodsd_rep(void);
+void a16_scasb_one(void);
+void a16_scasb_rep(void);
+void a16_scasb_repne(void);
+void a16_cmpsb_one(void);
+void a16_cmpsb_rep(void);
+void a16_cmpsb_repne(void);
+static const unsigned char a16_lengths[] = {2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 3, 2, 3, 3};
+enum { CLI_ID = 30, STI_ID, A16_FIRST };
 static void (*const operations[])(void) = {SIX(movs), SIX(stos), SIX(lods),
-                                           SIX(scas), SIX(cmps), op_cli, op_sti};
+                                           SIX(scas), SIX(cmps), op_cli, op_sti,
+    a16_movsb_one, a16_movsb_rep, a16_movsd_one,
+    a16_movsd_rep, a16_stosb_one, a16_stosb_rep,
+    a16_stosd_one, a16_stosd_rep, a16_lodsb_one,
+    a16_lodsb_rep, a16_lodsd_one, a16_lodsd_rep,
+    a16_scasb_one, a16_scasb_rep, a16_scasb_repne,
+    a16_cmpsb_one, a16_cmpsb_rep, a16_cmpsb_repne,
+};
+C_ASSERT(ARRAYSIZE(operations) - A16_FIRST == ARRAYSIZE(a16_lengths));
 enum { TAG, ID, BASE, OP, AX, CX, SI, DI, FL, IN_WORDS };
 enum {
   OUT_TAG,
@@ -53,7 +80,7 @@ static int at_subject(EXCEPTION_POINTERS *e) {
   const EXCEPTION_RECORD *rec = e->ExceptionRecord;
   const CONTEXT *c = e->ContextRecord;
   const int privilege = op == CLI_ID || op == STI_ID;
-  const unsigned len = privilege ? 1 : (op % 6) / 2 == 1 ? 3 : 2;
+  const unsigned len = op >= A16_FIRST ? a16_lengths[op-A16_FIRST] : privilege ? 1 : (op % 6) / 2 == 1 ? 3 : 2;
   __asm { cld }
   if (!site || rec->ExceptionAddress != site || c->Eip != (uintptr_t)site)
     return EXCEPTION_CONTINUE_SEARCH;
@@ -79,7 +106,15 @@ static int at_subject(EXCEPTION_POINTERS *e) {
   memcpy(&reply[ENCODING], site, len);
   return EXCEPTION_EXECUTE_HANDLER;
 }
-int main(void) {
+int main(int argc, char **argv) {
+  const int a16 = argc == 2 && !strcmp(argv[1], "--a16-string");
+  if (argc != 1 && !a16) return 3;
+  if (a16) {
+    MEMORY_BASIC_INFORMATION q;
+    if (!VirtualQuery((void *)(uintptr_t)0x800, &q, sizeof q) ||
+        q.State != MEM_FREE || (uintptr_t)q.BaseAddress > 0x800 ||
+        (uintptr_t)q.BaseAddress + q.RegionSize < 0x804) return 5;
+  }
   uint32_t in[IN_WORDS];
   unsigned char bytes[PAGE], *area = NULL;
   DWORD old;
@@ -100,8 +135,9 @@ int main(void) {
       break;
   }
   if (!area || (uintptr_t)area != base ||
-      !VirtualProtect(area + PAGE, PAGE, PAGE_READWRITE, &old))
+      !VirtualProtect(area + (a16 ? 0 : PAGE), PAGE, PAGE_READWRITE, &old))
     return 5;
+  unsigned char *const data = area + (a16 ? 0 : PAGE);
   const uint32_t hello[] = {MAGIC, base, process_machine, native_machine};
   if (fwrite(hello, sizeof hello, 1, stdout) != 1 || fflush(stdout))
     return 7;
@@ -127,8 +163,15 @@ int main(void) {
         if (in[k] < base + 24 || in[k] > base + 3 * PAGE - 25)
           return 4;
     }
+    if ((in[OP] >= A16_FIRST) != a16) return 3;
+    if (a16) {
+      /* Both original wide pointers must be inside our own aligned page.
+         The immutable address override narrows them to exactly 0x800. */
+      if (in[SI] != base + 0x800 || in[DI] != base + 0x800 ||
+          (a16_lengths[in[OP]-A16_FIRST] == 3 && in[CX] != 1)) return 4;
+    }
     memset(reply, 0, sizeof reply);
-    memcpy(area + PAGE, bytes, PAGE);
+    memcpy(data, bytes, PAGE);
     op = in[OP];
     init_ax = in[AX];
     init_cx = in[CX];
@@ -145,7 +188,7 @@ int main(void) {
     __except (at_subject(GetExceptionInformation())) {
     }
     if (fwrite(reply, sizeof reply, 1, stdout) != 1 ||
-        fwrite(area + PAGE, PAGE, 1, stdout) != 1 || fflush(stdout))
+        fwrite(data, PAGE, 1, stdout) != 1 || fflush(stdout))
       return 7;
     ++processed;
   }
