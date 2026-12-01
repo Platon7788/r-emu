@@ -13,6 +13,7 @@ use iced_x86::{Code, Instruction};
 const FPU_SW_INVALID: u16 = 0x0001;
 const FPU_SW_DENORMAL: u16 = 0x0002;
 const FPU_SW_ZERO_DIVIDE: u16 = 0x0004;
+const FPU_SW_UNDERFLOW: u16 = 0x0010;
 const FPU_SW_PRECISION: u16 = 0x0020;
 
 /// The condition-code bits a comparison writes. C0/C2/C3 carry the result and
@@ -279,31 +280,35 @@ fn x87_binary(first: F80, second: F80, op: impl FnOnce(F80, F80) -> F80) -> F80 
     // None of this was reachable while the stack was an `f64` — no double widens
     // into an encoding whose integer bit disagrees with its exponent — so the
     // whole branch arrived with the 80-bit register file.
-    if first.is_unsupported() || second.is_unsupported() {
+    let (ca, cb) = (first.class(), second.class());
+    if ca == Class::Unsupported || cb == Class::Unsupported {
         return F80::INDEFINITE;
     }
-    match (first.is_nan(), second.is_nan()) {
-        (true, true) => match second.significand.cmp(&first.significand) {
+    if let Some(value) = x87_nan_result(first, second, ca, cb) {
+        return value;
+    }
+    let result = op(first, second);
+    if result.is_nan() {
+        F80::INDEFINITE
+    } else {
+        result
+    }
+}
+
+/// Quiet the selected NaN, if any. Pure selection: callers handle empty,
+/// unsupported and signalling operands before publishing the result.
+fn x87_nan_result(first: F80, second: F80, ca: Class, cb: Class) -> Option<F80> {
+    Some(match (ca, cb) {
+        (Class::Nan, Class::Nan) => match second.significand.cmp(&first.significand) {
             std::cmp::Ordering::Greater => second.quieted(),
             std::cmp::Ordering::Less => first.quieted(),
             std::cmp::Ordering::Equal if !first.is_sign_negative() => first.quieted(),
             std::cmp::Ordering::Equal => second.quieted(),
         },
-        (true, false) => first.quieted(),
-        (false, true) => second.quieted(),
-        // Neither source is a NaN, so a NaN result can only be an invalid
-        // operation — `inf - inf`, `0 * inf`, `0 / 0`, `inf / inf` — whose
-        // answer is the QNaN indefinite rather than whatever the arithmetic
-        // happened to return.
-        (false, false) => {
-            let result = op(first, second);
-            if result.is_nan() {
-                F80::INDEFINITE
-            } else {
-                result
-            }
-        }
-    }
+        (Class::Nan, _) => first.quieted(),
+        (_, Class::Nan) => second.quieted(),
+        _ => return None,
+    })
 }
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
@@ -1665,19 +1670,63 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let fpu = &mut self.engine.cpu.fpu;
         let a = fpu.read_st(0);
         let b = fpu.read_st(1);
-        let mut quotient = Some(0);
-        let result = x87_binary(a, b, |a, b| {
-            if a.is_infinite() || b.is_zero() {
-                return F80::INDEFINITE;
+        let empty = fpu.tag_of(0) == crate::cpu::FPU_TAG_EMPTY
+            || fpu.tag_of(1) == crate::cpu::FPU_TAG_EMPTY;
+        let (ca, cb) = (a.class(), b.class());
+        let nan = x87_nan_result(a, b, ca, cb);
+        let indefinite = empty
+            || ca == Class::Unsupported
+            || cb == Class::Unsupported
+            || (nan.is_none() && (ca == Class::Infinity || cb == Class::Zero));
+        // Operand exceptions are alternatives, not an OR of all classes:
+        // a quiet NaN, for example, wins over a denormal or a zero divisor.
+        let flags = if empty {
+            FPU_SW_INVALID | FPU_SW_STACK_FAULT
+        } else if indefinite || (nan.is_some() && (a.is_signalling() || b.is_signalling())) {
+            FPU_SW_INVALID
+        } else if nan.is_none() && (ca == Class::Denormal || cb == Class::Denormal) {
+            FPU_SW_DENORMAL
+        } else {
+            0
+        };
+        if flags != 0 {
+            fpu.status_word |= flags;
+            refresh_x87_summary(fpu);
+            if flags & !fpu.control_word & 0x3f != 0 {
+                // A pre-computation exception leaves both stack values and
+                // tags alone. It is the next waiting instruction that faults.
+                if empty {
+                    fpu.status_word &= !FPU_SW_C1;
+                }
+                return Ok(());
             }
-            let (r, q) = f80::remainder_step(a, b, nearest);
-            quotient = q;
-            r
-        });
-        fpu.status_word &= !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3);
-        if a.is_signalling() || b.is_signalling() {
-            fpu.status_word |= FPU_SW_INVALID;
         }
+        let (result, quotient) = if indefinite {
+            (F80::INDEFINITE, Some(0))
+        } else if let Some(value) = nan {
+            (value, Some(0))
+        } else {
+            f80::remainder_step(a, b, nearest)
+        };
+        // A nonzero tiny remainder is exact. With underflow masked it
+        // does not set UE; with UM clear x87 commits a normalized
+        // exponent-wrapped result (bias adjustment +3*2^13) and raises UE.
+        let result = if fpu.control_word & FPU_SW_UNDERFLOW == 0
+            && result.biased_exponent() == 0
+            && result.significand != 0
+        {
+            let shift = result.significand.leading_zeros();
+            fpu.status_word |= FPU_SW_UNDERFLOW;
+            refresh_x87_summary(fpu);
+            F80::new(
+                result.is_sign_negative(),
+                0x6001 - shift as u16,
+                result.significand << shift,
+            )
+        } else {
+            result
+        };
+        fpu.status_word &= !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3);
         match quotient {
             None => fpu.status_word |= FPU_SW_C2,
             Some(q) => {

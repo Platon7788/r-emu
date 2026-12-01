@@ -2349,6 +2349,18 @@ unmasked the engine reports `UnsupportedInstruction` instead of simulating
 pending #MF delivery. When both operands are occupied the predicate selects
 the full 80-bit value. See the [native observation and reproduction](../openspec/changes/harden-emulator-for-vectre/checkpoints/2f423dc6-fcmov-tags.md).
 
+**x87 partial remainder (FPREM/FPREM1).** A masked zero divisor or infinite
+dividend produces the indefinite result and sets invalid, unless NaN handling
+takes precedence. An unmasked invalid or denormal operand leaves both input
+registers in place. In contrast, an unmasked tiny nonzero result completes
+with a scaled binary80 result and underflow pending. In all three cases
+FNSTSW/FXSAVE can observe the status before the next waiting instruction
+reports #MF. Inspect status and data, not just the numerical output.
+From the unpacked SDK's `host/` directory, run
+`cargo +stable test --offline --locked --test x87_remainder_status`.
+[Scope, CPU capture and exact-rational checker](../openspec/changes/harden-emulator-for-vectre/checkpoints/17b8aaff-x87-remainder.md).
+Do not assume bit-identical intermediate results for partially reduced inputs.
+
 **x87 integer and packed-decimal stores.** FIST/FISTP/FISTTP and FBSTP
 publish the rounded result and sticky PE after a successful inexact store.
 C1 reports an increase in the rounded magnitude, not the signed value.
