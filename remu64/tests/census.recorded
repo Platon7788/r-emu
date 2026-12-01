@@ -91,7 +91,7 @@ code32_accounted_pct: 100.0
 handwritten_unchecked: 1710
 handwritten_population: 2279
 handwritten_binaries: 175
-handwritten_encodings: 1657
+handwritten_encodings: 1658
 handwritten_checked_pct: 25.0
 
 [structure-census]

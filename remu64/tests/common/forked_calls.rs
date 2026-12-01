@@ -116,3 +116,6 @@ fn forks_inherit_current_overlay_but_not_each_others_results() {
         );
     }
 }
+
+#[path = "forked_fetch.rs"]
+mod forked_fetch;
