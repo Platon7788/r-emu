@@ -26,6 +26,11 @@ around the rdex run and on reading the text for Unicorn.
 
 * `python -IB verify.py` checks the saved source identities and all 12 streams
   against the independent arithmetic without loading any PE or Python package.
+  The offline verifier identifies this specific published observation: relabeling
+  the engine, peer, timing or release status does not make it a new result.
+  Receipt whitespace, ZIP member order and compression do not affect identity.
+  Run `python -IB test_snapshot.py` for the data-only regression checks. This
+  is drift detection against the checked-in evidence, not a signature.
 * For a fresh measurement on Windows, use a clean tracked checkout, installed
   stable Rust with cached dependencies, MSVC x86/x64, and a trusted local
   Unicorn 2.1.4 wheel installation. Run one build at a time. From this folder:
