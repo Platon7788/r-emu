@@ -26,7 +26,7 @@ use crate::symbolizer::Symbolizer;
 use crate::tracer::InstructionTracer;
 use crate::vm_context::{VMContext, call_site_rsp};
 use crate::win32_call::{Abi, MarshalledWin32Call, SLOT, Win32Argument, setup_win32_call};
-use crate::winapi::WindowsEnvironment;
+use crate::winapi::{WindowsEnvironment, exceptions::RunEnd};
 use crate::zero_fill::ZeroPageFiller;
 use anyhow::{Context, Result, anyhow, bail};
 use remu64::Register;
@@ -45,6 +45,21 @@ impl std::fmt::Display for IncompleteEnvironmentInstall {
 }
 
 impl std::error::Error for IncompleteEnvironmentInstall {}
+
+/// Completion of a checked function invocation, not merely a clean run stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FunctionCallOutcome<T> {
+    /// Execution reached the invocation's return sentinel. This does not
+    /// identify the opcode that reached the address.
+    ReachedReturnAddress(T),
+    /// A clean stop before reaching the return sentinel. Registers and guest
+    /// memory remain available for diagnosis, but are not a returned value.
+    StoppedEarly {
+        /// Guest instruction pointer observed at the end of the run.
+        rip: u64,
+    },
+}
 
 /// An owned snapshot of the two register locations used for ordinary Win64
 /// scalar results. The prototype determines which view is meaningful.
@@ -613,12 +628,7 @@ impl<'a> FunctionExecutor<'a> {
             // No declared or hidden arguments: all four 32-bit conventions
             // agree on this frame. Do not guess an ABI for anything else, and
             // refuse before the Win64 marshaller can alter registers or memory.
-            if !args.is_empty() || return_kind != ReturnKind::InRegister {
-                bail!(
-                    "an x86 call with {} argument(s) and {return_kind:?} must use execute_win32_function with an explicit 32-bit Abi and Win32Argument values",
-                    args.len()
-                );
-            }
+            Self::check_x86_compatibility_args(&args, return_kind)?;
             return self
                 .execute_win32_function_inner(
                     function_address,
@@ -630,7 +640,59 @@ impl<'a> FunctionExecutor<'a> {
                 .map(|_| ());
         }
 
-        self.execute_win64_frame(function_address, Win64Arguments::Fixed(args), return_kind)
+        self.execute_win64_frame(
+            function_address,
+            Win64Arguments::Fixed(args),
+            return_kind,
+            true,
+        )
+        .map(|_| ())
+    }
+
+    /// Like the legacy fixed-argument call, but distinguishes a clean early
+    /// stop from reaching the return address. Does not publish hidden result
+    /// or output-string addresses on a stopped run.
+    pub fn execute_function_with_return_outcome(
+        &mut self,
+        function_address: u64,
+        args: Vec<ArgumentType>,
+        return_kind: ReturnKind,
+    ) -> Result<FunctionCallOutcome<()>> {
+        if self.vm_context.architecture() == ProcessArchitecture::X86 {
+            Self::check_x86_compatibility_args(&args, return_kind)?;
+            return self
+                .execute_win32_function_with_outcome(
+                    function_address,
+                    Abi::Cdecl32,
+                    vec![],
+                    return_kind,
+                )
+                .map(|end| match end {
+                    FunctionCallOutcome::ReachedReturnAddress(_) => {
+                        FunctionCallOutcome::ReachedReturnAddress(())
+                    }
+                    FunctionCallOutcome::StoppedEarly { rip } => {
+                        FunctionCallOutcome::StoppedEarly { rip }
+                    }
+                });
+        }
+
+        self.execute_win64_frame(
+            function_address,
+            Win64Arguments::Fixed(args),
+            return_kind,
+            false,
+        )
+    }
+
+    fn check_x86_compatibility_args(args: &[ArgumentType], return_kind: ReturnKind) -> Result<()> {
+        if !args.is_empty() || return_kind != ReturnKind::InRegister {
+            bail!(
+                "an x86 call with {} argument(s) and {return_kind:?} must use execute_win32_function with an explicit 32-bit Abi and Win32Argument values",
+                args.len()
+            );
+        }
+        Ok(())
     }
 
     /// Call a prototyped Microsoft x64 variadic function. Pass the declared
@@ -655,6 +717,28 @@ impl<'a> FunctionExecutor<'a> {
             function_address,
             Win64Arguments::Variadic { named, tail },
             return_kind,
+            true,
+        )
+        .map(|_| ())
+    }
+
+    /// Variadic Win64 call with an explicit completion outcome; like the
+    /// fixed-argument typed call, publishes outputs only on return.
+    pub fn execute_win64_variadic_function_with_outcome(
+        &mut self,
+        function_address: u64,
+        named: Vec<ArgumentType>,
+        tail: Vec<ArgumentType>,
+        return_kind: ReturnKind,
+    ) -> Result<FunctionCallOutcome<()>> {
+        if self.vm_context.architecture() != ProcessArchitecture::X64 {
+            bail!("execute_win64_variadic_function requires a Win64 process");
+        }
+        self.execute_win64_frame(
+            function_address,
+            Win64Arguments::Variadic { named, tail },
+            return_kind,
+            false,
         )
     }
 
@@ -663,7 +747,8 @@ impl<'a> FunctionExecutor<'a> {
         function_address: u64,
         args: Win64Arguments,
         return_kind: ReturnKind,
-    ) -> Result<()> {
+        legacy_publish_on_stop: bool,
+    ) -> Result<FunctionCallOutcome<()>> {
         self.check_environment_install()?;
         let return_address = self.vm_context.layout.return_sentinel();
 
@@ -689,13 +774,23 @@ impl<'a> FunctionExecutor<'a> {
             hooks = hooks.with_environment(environment);
         }
 
-        ExecutionController::execute_guest_with_profile(
+        let end = ExecutionController::execute_guest_with_profile(
             self.require_masked_simd,
             &mut self.vm_context.engine,
             function_address,
             return_address,
             &mut hooks,
         )?;
+
+        let completion = match end {
+            RunEnd::Reached => FunctionCallOutcome::ReachedReturnAddress(()),
+            RunEnd::Stopped => FunctionCallOutcome::StoppedEarly {
+                rip: self.vm_context.engine.reg_read(Register::RIP),
+            },
+        };
+        if !legacy_publish_on_stop && end == RunEnd::Stopped {
+            return Ok(completion);
+        }
 
         if hooks.tracer.is_enabled() {
             hooks
@@ -711,7 +806,7 @@ impl<'a> FunctionExecutor<'a> {
             (Some(address), ReturnKind::ViaHiddenPointer { size }) => Some((address, size)),
             _ => None,
         };
-        Ok(())
+        Ok(completion)
     }
 
     /// Call `function_address` under one of the four 32-bit conventions, with
@@ -746,6 +841,28 @@ impl<'a> FunctionExecutor<'a> {
         self.execute_win32_function_inner(function_address, abi, args, return_kind, false)
     }
 
+    /// Like the explicit Win32 call, but a clean stop before the return
+    /// sentinel reports the guest RIP rather than attempting an ESP check or
+    /// publishing return data from an unfinished frame.
+    pub fn execute_win32_function_with_outcome(
+        &mut self,
+        function_address: u64,
+        abi: Abi,
+        args: Vec<Win32Argument>,
+        return_kind: ReturnKind,
+    ) -> Result<FunctionCallOutcome<Win32CallOutcome>> {
+        let (marshalled, end, _) =
+            self.run_win32_frame(function_address, abi, args, return_kind)?;
+        match end {
+            RunEnd::Reached => self
+                .finish_win32_frame(marshalled, abi, return_kind, None)
+                .map(FunctionCallOutcome::ReachedReturnAddress),
+            RunEnd::Stopped => Ok(FunctionCallOutcome::StoppedEarly {
+                rip: self.vm_context.engine.reg_read(Register::RIP),
+            }),
+        }
+    }
+
     // Share the complete 32-bit call path, including metadata and ESP checks.
     // Only the legacy entry prints a per-call trace summary; the explicit
     // public entry has never printed one.
@@ -757,6 +874,23 @@ impl<'a> FunctionExecutor<'a> {
         return_kind: ReturnKind,
         trace_summary: bool,
     ) -> Result<Win32CallOutcome> {
+        let (marshalled, _, instructions) =
+            self.run_win32_frame(function_address, abi, args, return_kind)?;
+        self.finish_win32_frame(
+            marshalled,
+            abi,
+            return_kind,
+            trace_summary.then_some(instructions),
+        )
+    }
+
+    fn run_win32_frame(
+        &mut self,
+        function_address: u64,
+        abi: Abi,
+        args: Vec<Win32Argument>,
+        return_kind: ReturnKind,
+    ) -> Result<(MarshalledWin32Call, RunEnd, u64)> {
         if self.vm_context.architecture() != ProcessArchitecture::X86 {
             return Err(anyhow!(
                 "execute_win32_function is the 32-bit path, but this executor's guest is {:?}: a \
@@ -786,14 +920,23 @@ impl<'a> FunctionExecutor<'a> {
             hooks = hooks.with_environment(environment);
         }
 
-        ExecutionController::execute_guest_with_profile(
+        let end = ExecutionController::execute_guest_with_profile(
             self.require_masked_simd,
             &mut self.vm_context.engine,
             function_address,
             return_address,
             &mut hooks,
         )?;
+        Ok((marshalled, end, hooks.instruction_count))
+    }
 
+    fn finish_win32_frame(
+        &mut self,
+        marshalled: MarshalledWin32Call,
+        abi: Abi,
+        return_kind: ReturnKind,
+        trace_summary: Option<u64>,
+    ) -> Result<Win32CallOutcome> {
         let outcome = Win32CallOutcome {
             entry_esp: marshalled.entry_esp,
             esp_after: self.vm_context.engine.reg_read(Register::ESP),
@@ -803,10 +946,11 @@ impl<'a> FunctionExecutor<'a> {
             marshalled,
         };
         outcome.check_stack_discipline(abi)?;
-        if trace_summary && hooks.tracer.is_enabled() {
-            hooks
-                .tracer
-                .write_call_summary(hooks.instruction_count)
+        if let Some(instructions) = trace_summary
+            && self.tracer.is_enabled()
+        {
+            self.tracer
+                .write_call_summary(instructions)
                 .map_err(|error| {
                     remu64::EmulatorError::HookError(format!("trace sink: {error}"))
                 })?;

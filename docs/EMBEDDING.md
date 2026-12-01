@@ -232,6 +232,27 @@ buffer unchanged; after a guest memory read error discard its contents.
 `reset_for_reuse` drops the overlay and invalidates published outputs; it is
 not a complete CPU reset. Use a fresh worker if `requires_discard()` is true.
 
+### Distinguish a returned value from an early stop
+
+When using the opt-in `stop_on_declined` fault-hook policy, prefer
+`execute_function_with_return_outcome` (fixed Win64 call),
+`execute_win64_variadic_function_with_outcome` or
+`execute_win32_function_with_outcome` (explicit Win32 ABI). The old methods
+still report results and errors as before, including the legacy clean-stop
+behavior. With an outcome method:
+
+- `FunctionCallOutcome::ReachedReturnAddress(_)` means the invocation
+  reached its return sentinel; it is not proof of which instruction did so.
+  At this point the matching return-value reader or Win32 outcome may be used.
+- `FunctionCallOutcome::StoppedEarly { rip }` gives the observed guest IP.
+  Do not consume registers or memory as a returned value. They are diagnostic
+  state; hidden-result and FString addresses are not published for this call.
+- `Err(..)` is still an error, not a clean stop. Include a wildcard in matches
+  outside rdex because the outcome enum is non-exhaustive.
+
+See [the scoped execution audit](EXECUTION-FAULT-SCOPE.md) for what has been
+hardware-checked around fault and resume and what is outside that claim.
+
 ### Reuse the overlay or start an independent job?
 
 `reset_for_reuse()` restores guest memory to its base and rebuilds the stack.

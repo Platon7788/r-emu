@@ -12,7 +12,7 @@ use crate::symbolizer::Symbolizer;
 use crate::syscall::GuestEngine;
 use crate::tracer::InstructionTracer;
 use crate::winapi::WindowsEnvironment;
-use crate::winapi::exceptions::RunError;
+use crate::winapi::exceptions::{RunEnd, RunError};
 use crate::zero_fill::ZeroPageFiller;
 use anyhow::Result;
 use iced_x86::Formatter;
@@ -395,8 +395,23 @@ impl ExecutionController {
         end_address: u64,
         hooks: &mut ExecutionHooks<'_, '_, P>,
     ) -> Result<()> {
+        Self::execute_guest_outcome(engine, start_address, end_address, hooks).map(|_| ())
+    }
+
+    fn execute_guest_outcome<P: ProcessTrait + ?Sized>(
+        engine: &mut GuestEngine,
+        start_address: u64,
+        end_address: u64,
+        hooks: &mut ExecutionHooks<'_, '_, P>,
+    ) -> Result<RunEnd> {
         let Some(environment) = hooks.environment.take() else {
-            return Self::execute_with_hooks(engine, start_address, end_address, hooks);
+            return engine
+                .emu_start_with_reason(start_address, end_address, 0, 0, hooks)
+                .map(|stop| match stop {
+                    remu64::RunStop::Until => RunEnd::Reached,
+                    _ => RunEnd::Stopped,
+                })
+                .map_err(Self::describe);
         };
         let result = environment.run_guest(engine, hooks, start_address, end_address, "the run");
         let source = match &result {
@@ -405,7 +420,7 @@ impl ExecutionController {
         };
         hooks.environment = Some(environment);
         match result {
-            Ok(_) => Ok(()),
+            Ok(end) => Ok(end),
             Err(RunError::NoModel(no_model)) => {
                 Err(anyhow::Error::new(GuestCallFailed { no_model }))
             }
@@ -427,11 +442,12 @@ impl ExecutionController {
         start: u64,
         end: u64,
         hooks: &mut ExecutionHooks<'_, '_, P>,
-    ) -> Result<()> {
+    ) -> Result<RunEnd> {
         if checked {
-            engine.with_masked_simd_profile(|e| Self::execute_guest(e, start, end, hooks))?
+            engine
+                .with_masked_simd_profile(|e| Self::execute_guest_outcome(e, start, end, hooks))?
         } else {
-            Self::execute_guest(engine, start, end, hooks)
+            Self::execute_guest_outcome(engine, start, end, hooks)
         }
     }
 

@@ -200,8 +200,8 @@ pub use address_space::{
 pub use diagnostics::{Diagnostics, Refusal, Severity};
 pub use execution_controller::{ExecutionController, ExecutionHooks};
 pub use executor::{
-    FunctionExecutor, IncompleteEnvironmentInstall, Win32CallOutcome, Win32StackMismatch,
-    Win64ScalarRegisters,
+    FunctionCallOutcome, FunctionExecutor, IncompleteEnvironmentInstall, Win32CallOutcome,
+    Win32StackMismatch, Win64ScalarRegisters,
 };
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
 pub use minidump_loader::{ExceptionRecord, MinidumpLoader, ThreadInfo, TokenInfo, Wow64View};

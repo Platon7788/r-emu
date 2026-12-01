@@ -2525,13 +2525,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // from silently widening the AVX-512 exposure.
         evex::guard(inst)?;
 
-        if updates_fpu_instruction_pointer(inst.mnemonic()) {
-            // Waiting x87 data instructions check before touching FIP or their
-            // operands. Keep the pending-state read off the integer hot path.
-            self.check_x87_wait(inst.ip())?;
-            self.engine.cpu.fpu.last_instruction_pointer = inst.ip();
+        if !updates_fpu_instruction_pointer(inst.mnemonic()) {
+            return self.dispatch_instruction(inst);
         }
 
+        // A pending #MF belongs to the previous x87 instruction. An operand
+        // fault or a declined hook also leaves that instruction's FIP intact.
+        // A new deferred x87 exception, by contrast, is recorded by the data
+        // handler as a successful state update and names this instruction.
+        self.check_x87_wait(inst.ip())?;
+        self.dispatch_instruction(inst)?;
+        self.engine.cpu.fpu.last_instruction_pointer = inst.ip();
+        Ok(())
+    }
+
+    fn dispatch_instruction(&mut self, inst: &Instruction) -> Result<()> {
         match inst.mnemonic() {
             Mnemonic::Mov => self.execute_mov(inst),
             Mnemonic::Movbe => self.execute_movbe(inst),
