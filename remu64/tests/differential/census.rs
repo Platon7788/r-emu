@@ -3812,7 +3812,8 @@ fn hand_written_census() -> &'static HandWritten {
 /// A complete Cargo-selected census measured 161 nonempty binaries after the RORX test fix.
 /// Measured on f8d6fe21: all 162 binaries ran, including vmaskmovdqu_test.
 /// All 175 eligible binaries ran on the 9cdbf7f6-based complete census.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 175;
+/// Includes the new gather partial-state, x87 fault FIP, and fetch geometry suites.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 178;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
@@ -3874,7 +3875,7 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 175;
 /// The same 161-binary census recorded 1,383 distinct (bitness, encoding) pairs.
 /// Measured on f8d6fe21: 1,387 rows, adding VMASKMOVDQU in both modes and
 /// 16-bit INC/DEC in long mode; no previously recorded row disappeared.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1658;
+const HAND_WRITTEN_ROW_FLOOR: usize = 1660;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.

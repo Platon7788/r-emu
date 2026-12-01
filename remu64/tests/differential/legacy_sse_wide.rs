@@ -439,11 +439,44 @@ static FAMILIES: &[Family] = &[
         why: "XRSTOR's XMM restore preserves bits 255:128 for a state-component reason and not because it is legacy SSE - there is no encoding for it to be VEX.128 in the first place. Proving it needs a stub that restores from a save area, which this instruction-under-test harness does not build; xsave.rs covers the area itself, as memory bytes.",
     },
     Family {
+        file: "avx2_integer.rs",
+        marker: "",
+        why: "Only the incomplete XMM-destination gather uses this write, not legacy SSE. gather_partial_state_test.rs observes the nonzero destination high half at a fault and zero after retry; vex_vector_forms.rs also compares whole vectors on ordinary completion.",
+    },
+    Family {
         file: "x87.rs",
         marker: "",
         why: "execute_fxrstor, for exactly the reason system.rs's entry gives.",
     },
 ];
+
+// A VEX gather uses the same preserving write for a different reason. Do
+// not let the externally tested gather path cover any other use in its file.
+fn gather_preserving_write_is_scoped(source: &str) -> bool {
+    const CALL: &str = "write_xmm_legacy(";
+    let Some((_, rest)) = source.split_once("\n    fn write_gather_partial_destination(") else {
+        return false;
+    };
+    let Some((body, _)) = rest.split_once("\n    }\n") else {
+        return false;
+    };
+    source.matches(CALL).count() == 1 && body.matches(CALL).count() == 1
+}
+
+#[test]
+fn the_partial_gather_evidence_covers_only_its_preserving_write() {
+    let source = include_str!("../../src/engine/instructions/avx2_integer.rs");
+    assert!(gather_preserving_write_is_scoped(source));
+    let missing = source.replace("try_write_xmm_legacy(", "try_write_xmm(");
+    assert!(!gather_preserving_write_is_scoped(&missing));
+    let unrelated = "\n    fn unrelated(&mut self) { self.cpu.try_write_xmm_legacy(reg, v); }\n";
+    assert!(!gather_preserving_write_is_scoped(&format!(
+        "{missing}{unrelated}"
+    )));
+    assert!(!gather_preserving_write_is_scoped(&format!(
+        "{source}{unrelated}"
+    )));
+}
 
 /// Every engine file that writes an XMM register through the legacy preserve
 /// path has a representative here, or a recorded reason it does not.
@@ -469,6 +502,12 @@ fn every_legacy_write_family_has_a_representative() {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("read an engine source file");
+        if path.file_name().and_then(|name| name.to_str()) == Some("avx2_integer.rs") {
+            assert!(
+                gather_preserving_write_is_scoped(&text),
+                "the gather fault evidence covers exactly the one preserving write in write_gather_partial_destination; give a new or moved call its own proof"
+            );
+        }
         if text.contains("write_xmm_legacy(") {
             callers.push(
                 path.file_name()

@@ -13,6 +13,7 @@ const EDGE: u64 = DATA + PAGE as u64;
 const GATHER: [u8; 6] = [0xc4, 0xe2, 0x69, 0x90, 0x04, 0x89];
 const OLD: [u32; 4] = [700, 701, 702, 703];
 const UPPER: u128 = 0x8899_aabb_ccdd_eeff_0011_2233_4455_6677;
+const MASK_UPPER: u128 = 0x7ffe_abcd_1234_5678_fedc_dead_beef_9876;
 
 fn packed(values: [u32; 4]) -> u128 {
     values
@@ -49,7 +50,7 @@ fn begin(mode: EngineMode, lane: usize, active: bool) -> Engine<OwnedMemory> {
     }
     e.ymm_write(Register::YMM0, [packed(OLD), UPPER]);
     e.xmm_write(Register::XMM1, packed(indices));
-    e.xmm_write(Register::XMM2, packed(mask));
+    e.ymm_write(Register::YMM2, [packed(mask), MASK_UPPER]);
     e.reg_write(Register::RCX, DATA);
     e.set_instruction_budget(Some(1)).unwrap();
     e
@@ -58,7 +59,7 @@ fn begin(mode: EngineMode, lane: usize, active: bool) -> Engine<OwnedMemory> {
 #[test]
 fn gather_preserves_completed_lanes_and_unretired_pc_for_restart() {
     for mode in [EngineMode::Mode32, EngineMode::Mode64] {
-        for lane in 1..4 {
+        for lane in 0..4 {
             let mut e = begin(mode, lane, true);
             let stop = e.emu_start(CODE, CODE + GATHER.len() as u64, 0, 1);
             assert!(
@@ -97,7 +98,7 @@ fn gather_preserves_completed_lanes_and_unretired_pc_for_restart() {
             expected[lane] = 404;
             assert_eq!(lanes(e.xmm_read(Register::XMM0)), expected);
             assert_eq!(e.ymm_read(Register::YMM0)[1], 0);
-            assert_eq!(e.xmm_read(Register::XMM2), 0);
+            assert_eq!(e.ymm_read(Register::YMM2), [0, 0]);
             assert_eq!(e.budget_spent().unwrap().instructions, 1);
         }
     }
@@ -112,7 +113,7 @@ fn gather_with_disabled_element_does_not_read_its_data() {
             let mut want = [100, 101, 102, 103];
             want[lane] = OLD[lane];
             assert_eq!(lanes(e.xmm_read(Register::XMM0)), want);
-            assert_eq!(e.xmm_read(Register::XMM2), 0);
+            assert_eq!(e.ymm_read(Register::YMM2), [0, 0]);
             assert_eq!(e.budget_spent().unwrap().instructions, 1);
         }
     }
