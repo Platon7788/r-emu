@@ -247,8 +247,8 @@ impl Trampolines {
         let index = self.slots.len();
         if index >= self.capacity() {
             return Err(EmulatorError::HookError(format!(
-                "out of API trampoline slots ({} of {}) while registering `{}`. Ask for more with \
-                 WindowsEnvironment::with_trampoline_slots.",
+                "out of API trampoline slots ({} of {}) while registering `{}`. Configure a fresh \
+                 environment with WindowsEnvironment::with_trampoline_slots before installation.",
                 index,
                 self.capacity(),
                 name

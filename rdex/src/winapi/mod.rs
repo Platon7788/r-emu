@@ -254,7 +254,7 @@ use anyhow::Context;
 use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Register, Result};
 
-use crate::address_space::AddressSpaceLayout;
+use crate::address_space::{AddressSpaceLayout, Band};
 use crate::pe_resources::{EMULATED_RESOURCE_LANGUAGES, ResourceLanguages};
 use crate::process_trait::{
     DynamicFunctionTable, HandleEntry, ModuleInfo, ProcessArchitecture, ProcessTrait,
@@ -1072,53 +1072,92 @@ impl WindowsEnvironment {
     }
 
     /// Put the trampoline page somewhere other than
-    /// [`DEFAULT_TRAMPOLINE_BASE`]. Only meaningful before [`install`](Self::install).
+    /// [`DEFAULT_TRAMPOLINE_BASE`]. Once mapped, only the same band is accepted.
+    /// If mapping moved the band, finish [`install`](Self::install) first:
+    /// it checks the new placement before publishing it in the layout.
     ///
     /// `base` must be page-aligned. This is the escape hatch for a dump that
     /// already owns the default range, so it is used by hand with an address
     /// read off a memory map — and [`MemoryTrait::map`] *asserts* alignment
     /// rather than returning an error, so an unaligned value would abort the
     /// process inside `install` instead of being reported here.
-    pub fn with_trampoline_base(mut self, base: u64) -> Result<Self> {
+    pub fn with_trampoline_base(self, base: u64) -> Result<Self> {
         check_page_aligned("trampoline base", base)?;
         // Moved in the layout too, so there is one statement of where the band
         // is rather than two — and so the move is checked against the other
         // bands and against the guest's pointer width.
-        self.layout = self
-            .layout
-            .with_trampoline_base(base)
-            .map_err(|error| EmulatorError::InvalidArgument(error.to_string()))?;
-        let slots = self.state.trampolines.capacity();
-        self.state.trampolines = Trampolines::with_slots(base, slots);
-        Ok(self)
+        let table = &self.state.trampolines;
+        let slots = if self.layout.trampolines().size == table.region_size() as u64 {
+            self.layout.trampoline_slots()
+        } else {
+            table.capacity()
+        };
+        self.configure_trampolines(base, slots)
     }
 
     /// Size the trampoline region for at least `slots` emulated imports,
-    /// instead of [`DEFAULT_TRAMPOLINE_SLOTS`]. Only meaningful before
-    /// [`install`](Self::install).
+    /// instead of [`DEFAULT_TRAMPOLINE_SLOTS`]. Once mapped, only requests
+    /// that round to the same band are accepted; registered slots are retained.
+    /// As with [`with_trampoline_base`](Self::with_trampoline_base), the layout
+    /// must already describe the live mapping.
     ///
     /// A PE loaded from disk needs one slot per distinct import — see
     /// [`DEFAULT_TRAMPOLINE_SLOTS`] for what real binaries ask for — and the
     /// default is sized from that measurement, so this is for an image that
     /// exceeds even it. The region is rounded up to a whole page, so the
     /// capacity may be larger than the request; nothing is ever rounded down.
-    pub fn with_trampoline_slots(mut self, slots: usize) -> Result<Self> {
+    pub fn with_trampoline_slots(self, slots: usize) -> Result<Self> {
         // The sizing and the band are one decision, not two: on a 32-bit layout
         // a region that outgrows its band puts trampoline addresses somewhere a
         // 4-byte import thunk cannot name. `AddressSpaceLayout` refuses that
         // here, where the number is chosen, instead of leaving it to the first
         // thunk that cannot hold its own address.
-        self.layout = self
-            .layout
-            .with_trampoline_slots(slots)
-            .map_err(|error| EmulatorError::InvalidArgument(error.to_string()))?;
         let base = self.state.trampolines.base();
-        self.state.trampolines = Trampolines::with_slots(base, slots);
+        self.configure_trampolines(base, slots)
+    }
+
+    fn configure_trampolines(mut self, base: u64, slots: usize) -> Result<Self> {
+        let layout = self
+            .layout
+            .with_trampoline_region(base, slots)
+            .map_err(|error| EmulatorError::InvalidArgument(error.to_string()))?;
+        let table = &self.state.trampolines;
+        let mapped = table
+            .is_installed()
+            .then(|| (table.base(), table.region_size() as u64));
+        let proposed = layout.trampolines();
+        if !self.keep_live_band(self.layout.trampolines(), proposed, mapped)? {
+            self.state.trampolines =
+                Trampolines::with_slots(proposed.base, layout.trampoline_slots());
+        }
+        self.layout = layout;
         Ok(self)
     }
 
+    // Installation may have mapped one component before failing on the other.
+    // Its live state belongs to the engine: a builder has no engine to migrate it in.
+    fn keep_live_band(
+        &self,
+        current: Band,
+        proposed: Band,
+        mapped: Option<(u64, u64)>,
+    ) -> Result<bool> {
+        if mapped.is_none() && !self.is_installed() {
+            return Ok(false);
+        }
+        if current == proposed && mapped == Some((proposed.base, proposed.size)) {
+            return Ok(true);
+        }
+        Err(EmulatorError::InvalidArgument(format!(
+            "cannot reconfigure the installed {} band; configure a fresh environment before installation",
+            current.name
+        )))
+    }
+
     /// Put the heap somewhere other than [`DEFAULT_HEAP_BASE`], or give it a
-    /// different size. Only meaningful before [`install`](Self::install).
+    /// different size. Once mapped, only the same band is accepted; live
+    /// allocations are retained. Finish [`install`](Self::install) before
+    /// reapplying a band that moved during mapping.
     ///
     /// `base` and `size` must both be page-aligned and `size` non-zero, for the
     /// reason given on [`with_trampoline_base`](Self::with_trampoline_base).
@@ -1130,11 +1169,18 @@ impl WindowsEnvironment {
                 "heap size must not be zero".to_string(),
             ));
         }
-        self.layout = self
+        let layout = self
             .layout
             .with_heap_region(base, size)
             .map_err(|error| EmulatorError::InvalidArgument(error.to_string()))?;
-        self.state.heap = HeapAllocator::new(base, size);
+        if !self.keep_live_band(
+            self.layout.heap(),
+            layout.heap(),
+            self.state.heap.installed_region(),
+        )? {
+            self.state.heap = HeapAllocator::new(base, size);
+        }
+        self.layout = layout;
         Ok(self)
     }
 

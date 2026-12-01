@@ -459,7 +459,14 @@ impl AddressSpaceLayout {
     /// point the size is chosen, rather than at the first import whose thunk
     /// cannot hold its own address. X6's point exactly: the sizing and the band
     /// are one decision.
-    pub fn with_trampoline_slots(mut self, slots: usize) -> Result<Self> {
+    pub fn with_trampoline_slots(self, slots: usize) -> Result<Self> {
+        self.with_trampoline_region(self.trampolines.base, slots)
+    }
+
+    /// Validate the complete band in one step, including when a client configured
+    /// an unmapped table directly before changing one of its dimensions.
+    pub(crate) fn with_trampoline_region(mut self, base: u64, slots: usize) -> Result<Self> {
+        self.trampolines.base = base;
         self.trampolines.size = trampoline_region_size(slots)?;
         self.trampoline_slots = slots;
         self.validate()?;

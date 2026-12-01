@@ -125,6 +125,10 @@ enum AllocationSource {
 }
 
 impl HeapAllocator {
+    pub(super) fn installed_region(&self) -> Option<(u64, u64)> {
+        self.installed.then_some((self.base, self.size))
+    }
+
     /// An allocator over `[base, base + size)`. Nothing is mapped until
     /// [`install`](Self::install).
     pub fn new(base: u64, size: u64) -> Self {

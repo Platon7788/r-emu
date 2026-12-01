@@ -178,3 +178,213 @@ fn no_environment_and_an_unattempted_custom_configuration_are_not_failed_install
         assert_eq!(exec.get_return_value(), 42);
     }
 }
+
+#[test]
+fn same_live_layout_preserves_heap_blocks_and_named_services() {
+    let mut lost = vec![];
+    for x86 in [true, false] {
+        let image = image(x86);
+        for case in 0..3 {
+            let mut exec = FunctionExecutor::new(&image).unwrap();
+            exec.install_windows_environment().unwrap();
+            let block = exec.heap_alloc(27).unwrap();
+            let env = exec.environment.take().unwrap();
+            let heap = env.layout().heap();
+            let band = env.layout().trampolines();
+            let slots = env.state().trampolines.capacity();
+            let size = env.state().heap.block_size(block).unwrap();
+            let service = env
+                .state()
+                .trampolines
+                .address_of("GetProcessHeap")
+                .unwrap();
+            let env = match case {
+                0 => env.with_heap_region(heap.base, heap.size),
+                1 => env.with_trampoline_base(band.base),
+                _ => env.with_trampoline_slots(slots),
+            }
+            .unwrap();
+            exec.environment = Some(env);
+            let env = exec.install_windows_environment().unwrap();
+            if env.state().heap.block_size(block) != Some(size)
+                || env.state().trampolines.address_of("GetProcessHeap") != Some(service)
+            {
+                lost.push((x86, case));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "ready but lost live state: {lost:?}");
+}
+
+#[test]
+fn moving_a_live_band_is_refused_even_when_only_that_component_was_installed() {
+    use rdex::winapi::WindowsEnvironment;
+    for x86 in [true, false] {
+        let image = image(x86);
+        for ready in [true, false] {
+            for case in 0..3 {
+                let mut exec = FunctionExecutor::new(&image).unwrap();
+                let mut env = WindowsEnvironment::from_process(&image).unwrap();
+                let layout = *env.layout();
+                let slots = env.state().trampolines.capacity() + 1;
+                // All requests are valid for a fresh environment; the refusal must be about live state.
+                layout
+                    .with_heap_region(0x5200_0000, layout.heap().size)
+                    .unwrap();
+                layout.with_trampoline_base(0x5300_0000).unwrap();
+                layout.with_trampoline_slots(slots).unwrap();
+                if ready {
+                    env.install(&mut exec.vm_context.engine).unwrap();
+                } else if case == 0 {
+                    env.state_mut()
+                        .heap
+                        .install(&mut exec.vm_context.engine)
+                        .unwrap();
+                } else {
+                    env.state_mut()
+                        .trampolines
+                        .install(&mut exec.vm_context.engine)
+                        .unwrap();
+                }
+                let err = match case {
+                    0 => env.with_heap_region(0x5200_0000, layout.heap().size),
+                    1 => env.with_trampoline_base(0x5300_0000),
+                    _ => env.with_trampoline_slots(slots),
+                }
+                .err()
+                .expect("cannot move a mapped band with a configuration builder");
+                assert!(
+                    matches!(err, EmulatorError::InvalidArgument(ref msg) if msg.contains("installed") && msg.contains(if case == 0 {layout.heap().name} else {layout.trampolines().name})),
+                    "{err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_install_keeps_rounded_trampolines_and_can_still_move_the_unmapped_heap() {
+    for x86 in [true, false] {
+        let image = image(x86);
+        let mut exec = FunctionExecutor::new(&image).unwrap();
+        let limit =
+            exec.budget_spent().unwrap().host_bytes + exec.vm_context.layout.trampolines().size;
+        exec.set_budget(Budget {
+            host_bytes: Some(limit),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            exec.install_windows_environment()
+                .err()
+                .unwrap()
+                .downcast_ref::<EmulatorError>(),
+            Some(EmulatorError::BudgetExhausted {
+                resource: BudgetResource::HostMemory,
+                ..
+            })
+        ));
+        exec.clear_budget().unwrap();
+        let mut env = exec.environment.take().unwrap();
+        assert!(!env.is_installed() && env.state().trampolines.is_installed());
+        let addr = env
+            .state_mut()
+            .trampolines
+            .reserve("partial-install-service", None)
+            .unwrap();
+        let slots = env.state().trampolines.capacity();
+        let size = env.layout().heap().size;
+        let env = env
+            .with_trampoline_slots(slots - 1)
+            .unwrap()
+            .with_heap_region(0x5200_0000, size)
+            .unwrap();
+        assert_eq!(env.layout().trampoline_slots(), slots - 1);
+        assert_eq!(env.state().trampolines.capacity(), slots);
+        exec.environment = Some(env);
+        let env = exec.install_windows_environment().unwrap();
+        assert_eq!(
+            env.state()
+                .trampolines
+                .address_of("partial-install-service"),
+            Some(addr)
+        );
+        assert_eq!(env.state().heap.handle(), 0x5200_0000);
+        exec.execute_function(image.base() + u64::from(TEXT_RVA), vec![])
+            .unwrap();
+        assert_eq!(exec.get_return_value(), 42);
+    }
+}
+
+#[test]
+fn configuring_one_dimension_preserves_an_unmapped_custom_tables_other_dimension() {
+    use rdex::winapi::{Trampolines, WindowsEnvironment};
+    for x86 in [true, false] {
+        let image = image(x86);
+        for move_base in [true, false] {
+            let mut env = WindowsEnvironment::from_process(&image).unwrap();
+            let custom = Trampolines::with_slots(0x5300_0000, 1000);
+            let custom_capacity = custom.capacity();
+            let custom_bytes = custom.region_size() as u64;
+            env.state_mut().trampolines = custom;
+            let env = if move_base {
+                let env = env.with_trampoline_base(0x5400_0000).unwrap();
+                assert_eq!(env.state().trampolines.capacity(), custom_capacity);
+                assert_eq!(env.layout().trampolines().size, custom_bytes);
+                env
+            } else {
+                let env = env.with_trampoline_slots(65536).unwrap();
+                assert_eq!(env.state().trampolines.base(), 0x5300_0000);
+                assert_eq!(env.layout().trampolines().base, 0x5300_0000);
+                env
+            };
+            assert_eq!(
+                env.state().trampolines.base(),
+                env.layout().trampolines().base
+            );
+            assert_eq!(
+                env.state().trampolines.region_size() as u64,
+                env.layout().trampolines().size
+            );
+        }
+    }
+}
+
+#[test]
+fn a_builder_cannot_adopt_a_directly_mapped_band_on_behalf_of_install() {
+    use rdex::winapi::{Trampolines, WindowsEnvironment};
+    for x86 in [true, false] {
+        let image = image(x86);
+        for finish_first in [false, true] {
+            let mut exec = FunctionExecutor::new(&image).unwrap();
+            let mut env = WindowsEnvironment::from_process(&image).unwrap();
+            let slots = env.layout().trampoline_slots();
+            let actual = 0x5300_0000;
+            env.state_mut().trampolines = Trampolines::with_slots(actual, slots);
+            env.state_mut()
+                .trampolines
+                .install(&mut exec.vm_context.engine)
+                .unwrap();
+            let address = env
+                .state_mut()
+                .trampolines
+                .reserve("before-adoption", None)
+                .unwrap();
+            assert_ne!(env.layout().trampolines().base, actual);
+            if finish_first {
+                env.install(&mut exec.vm_context.engine).unwrap();
+                let env = env.with_trampoline_base(actual).unwrap();
+                assert_eq!(env.layout().trampolines().base, actual);
+                assert_eq!(
+                    env.state().trampolines.address_of("before-adoption"),
+                    Some(address)
+                );
+            } else {
+                assert!(matches!(
+                    env.with_trampoline_base(actual),
+                    Err(EmulatorError::InvalidArgument(_))
+                ));
+            }
+        }
+    }
+}

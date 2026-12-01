@@ -4302,3 +4302,13 @@ the unfinished layer; the raw environment field can retain it for retry.
 This rule does not turn off bare arithmetic calls on an ordinary executor
 that never requested Windows services. It is not a guard on direct raw-engine
 or WindowsEnvironment operations.
+
+The heap and trampoline builders configure resources; they do not migrate live
+guest memory. Reapplying the same effective, installed band retains heap blocks
+and registered service addresses. A different band returns `InvalidArgument`.
+These builders consume the environment, including on error: do not take a live
+environment out of an executor to ask whether a new configuration would fit.
+Configure a fresh environment and engine for a different live layout. After a
+partial install, an as-yet-unmapped component can still be configured for retry
+on the same engine. If a collision moved an installed component, let `install`
+check and adopt that placement before reapplying its band.
