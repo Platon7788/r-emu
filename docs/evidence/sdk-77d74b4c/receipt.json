@@ -1,0 +1,48 @@
+{
+  "engine_commit": "77d74b4cfa6f1b9d3a3817de8b3fb9be3cbae4db",
+  "kit_sha256": "a314e16ef540e3564de86a47ad7b0f107b6164d8373be169cfa1ff4117b5392d",
+  "companion_sha256": "5a3c65d0f08ca968d4206fdf2ac4d8cc3777f3d478b825383e8dc62f27eb3347",
+  "consumer": {
+    "x86_64-pc-windows-msvc": {
+      "observations": 1792,
+      "cases": 512,
+      "executable_sha256": "fd61a2cd743997022003b34bc101694da257644f5fe12fdd87ae5914431691db",
+      "output_sha256": "d5d42d1aec2394446f951ad834a574fa83c5a7c45a31b3d5ce3a6c6f5a4dc506",
+      "controls": {
+        "CF": "row 1703, (bits, seed, cuts, stop) (64, 7, 9, 4) expected (8203, 4294967294, 1, 14991848668903550176, 0) observed (64, 7, 9, 4, 8203, 4294967294, 1, 14991848668903550176, 1)",
+        "omit": "rows wanted 1792, got 1791",
+        "duplicate": "rows wanted 1792, got 1793"
+      }
+    },
+    "i686-pc-windows-msvc": {
+      "observations": 1792,
+      "cases": 512,
+      "executable_sha256": "8a6f9f5cc24fbdef327f02eff44e86b7fb63b9c4db0677509746ef228be66c38",
+      "output_sha256": "d5d42d1aec2394446f951ad834a574fa83c5a7c45a31b3d5ce3a6c6f5a4dc506",
+      "controls": {
+        "CF": "row 1703, (bits, seed, cuts, stop) (64, 7, 9, 4) expected (8203, 4294967294, 1, 14991848668903550176, 0) observed (64, 7, 9, 4, 8203, 4294967294, 1, 14991848668903550176, 1)",
+        "omit": "rows wanted 1792, got 1791",
+        "duplicate": "rows wanted 1792, got 1793"
+      }
+    }
+  },
+  "public_clients": {
+    "x86_64-pc-windows-msvc": {
+      "targets": 32,
+      "passed": 146,
+      "smoke": true,
+      "memory": true,
+      "budget": true
+    },
+    "i686-pc-windows-msvc": {
+      "targets": 32,
+      "passed": 146,
+      "smoke": true,
+      "memory": true,
+      "budget": true
+    }
+  },
+  "fresh_native_run": false,
+  "timing": false,
+  "release_certified": false
+}

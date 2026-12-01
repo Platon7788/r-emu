@@ -1,0 +1,83 @@
+//! An external, fixed-input caller. No program, register or path comes from stdin.
+use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register, RunStop};
+use remu64::{hooks::NoHooks, memory::MemoryTrait};
+use std::io::{self, Write};
+
+const BASE: u64 = 0x1fff;
+const CODE: [u8; 16] = [
+    0x83, 0xc0, 1, 0x83, 0xd1, 0, 0x83, 0xe8, 1, 0x83, 0xd9, 0, 0xff, 0xc0, 0xff, 0xc9,
+];
+const SEEDS: [(u32, u32); 8] = [
+    (0, 0),
+    (u32::MAX, u32::MAX),
+    (0x7fff_ffff, 0x8000_0000),
+    (0x8000_0000, 0x7fff_ffff),
+    (15, 255),
+    (255, 16),
+    (0x1234_5678, 0xdb97_5310),
+    (0xffff_fffe, 1),
+];
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut expected = [0; 8192];
+    expected[4095..4095 + CODE.len()].copy_from_slice(&CODE);
+    for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+        let wide = mode == EngineMode::Mode64;
+        let bits = if wide { 64 } else { 32 };
+        let regs = if wide {
+            [Register::RAX, Register::RCX, Register::RBX]
+        } else {
+            [Register::EAX, Register::ECX, Register::EBX]
+        };
+        let hi: u64 = if wide { 0xd00d_beef_0000_0000 } else { 0 };
+        for (seed, &(a, c)) in SEEDS.iter().enumerate() {
+            for cuts in 0u8..32 {
+                let mut e: Engine<OwnedMemory> = Engine::new(mode);
+                for addr in [0x1000, 0x2000] {
+                    e.memory
+                        .map(addr, 4096, Permission::READ | Permission::EXEC)?;
+                }
+                e.memory.write_code(BASE, &CODE)?;
+                for (reg, val) in
+                    regs.into_iter()
+                        .zip([hi | u64::from(a), hi | u64::from(c), hi | 0x2468_ace0])
+                {
+                    e.reg_write(reg, val);
+                }
+                e.reg_write(Register::RFLAGS, 2 | (seed as u64 & 1));
+                let mut ip = BASE;
+                let mut prior = 0;
+                for stop in 1usize..=6 {
+                    if stop < 6 && (cuts & (1 << (stop - 1))) == 0 {
+                        continue;
+                    }
+                    assert_eq!(
+                        e.emu_start_with_reason(ip, 0, 0, stop - prior, &mut NoHooks)?,
+                        RunStop::InstructionLimit
+                    );
+                    ip = e.reg_read(Register::RIP);
+                    assert_eq!(e.budget_spent()?.instructions, stop as u64);
+                    let mut image = [0; 8192];
+                    e.memory.read(0x1000, &mut image)?;
+                    assert_eq!(
+                        image.as_slice(),
+                        expected.as_slice(),
+                        "changed guest memory"
+                    );
+                    writeln!(
+                        out,
+                        "{bits},{seed},{cuts},{stop},{ip},{},{},{},{}",
+                        e.reg_read(regs[0]),
+                        e.reg_read(regs[1]),
+                        e.reg_read(regs[2]),
+                        e.reg_read(Register::RFLAGS) & 0x8d5
+                    )?;
+                    prior = stop;
+                }
+            }
+        }
+    }
+    out.flush()?;
+    Ok(())
+}

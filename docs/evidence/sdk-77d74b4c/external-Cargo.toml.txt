@@ -1,0 +1,11 @@
+[package]
+name = "remu-kit-resume-client"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+remu64 = { path = "../kit 1/engine-kit/remu64", default-features = false }
