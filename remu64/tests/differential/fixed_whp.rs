@@ -22,7 +22,7 @@ const REPLY_BYTES: usize = (4 + 8 + 2) * 4 + 8 * 16 + WINDOW + 4 + MAX_FIXTURE;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) const DATA_BASE: u64 = 0x2000_0000;
-const FORM_COUNT: u32 = 493;
+const FORM_COUNT: u32 = 548;
 
 struct Directory(PathBuf);
 impl Directory {
@@ -168,7 +168,7 @@ impl WhpWorker {
         let mut h = hello.as_slice();
         assert_eq!(
             [word(&mut h), word(&mut h), word(&mut h)],
-            [MAGIC, 8, FORM_COUNT],
+            [MAGIC, 9, FORM_COUNT],
             "WHP protocol/version/catalogue length"
         );
         Some(worker)

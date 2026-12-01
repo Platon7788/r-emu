@@ -1,0 +1,35 @@
+{
+  "parent": "03e93342",
+  "historical": {
+    "FULL62": {
+      "passed": 55,
+      "failed": {
+        "mode32_blind::the_implicit_and_explicit_addresses_under_67_fault_below_64k": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 a16 xlatb\") draw=Some(160) code=0xc0000005 address=0x20350431 rip=0x20350431 stub_offset=0x431 guest=[0x2035044f,0x20350451)",
+        "mode32_forms::the_segment_pushes": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 push gs (16-bit operand)\") draw=Some(292) code=0xc0000005 address=0x20590431 rip=0x20590431 stub_offset=0x431 guest=[0x2059044f,0x20590452)",
+        "mode32_residue::the_extended_save_area_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 xsave; xrstor; xsave, rfbm=7\") draw=Some(265) code=0xc0000005 address=0x20680431 rip=0x20680431 stub_offset=0x431 guest=[0x2068044f,0x2068075e)",
+        "mode32_residue::the_mask_destination_compares_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 evex Vpcmpeqb_kr_k1_ymm_ymmm256 then masked vpxorq\") draw=Some(0) code=0xc0000005 address=0x207a0431 rip=0x207a0431 stub_offset=0x431 guest=[0x207a044f,0x207a045b)",
+        "mode32_trunc::into_with_overflow_flag_set_faults": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 into of-set\") draw=Some(6) code=0xc0000005 address=0x20800431 rip=0x20800431 stub_offset=0x431 guest=[0x2080044f,0x20800450)",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 jne rel16 taken\") draw=Some(6) code=0xc0000005 address=0x20860431 rip=0x20860431 stub_offset=0x431 guest=[0x2086044f,0x20860454)",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "Mode32 oracle setup fault, not a guest result: case=Some(\"vmovdqu [esp],xmm0 unaligned\") draw=Some(40) code=0xc0000005 address=0x20b30431 rip=0x20b30431 stub_offset=0x431 guest=[0x20b3044f,0x20b30458)"
+      },
+      "whp_forms": 526,
+      "whp_comparisons": 182664
+    },
+    "FULL62B": {
+      "passed": 56,
+      "failed": {
+        "mode32_blind::popfd_at_cpl3_leaves_if_and_iopl_alone": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 push 38D7h; popfd; pushfd\") draw=Some(227) code=0xc0000005 address=0x20290431 rip=0x20290431 stub_offset=0x431 guest=[0x2029044f,0x20290456)",
+        "mode32_blind::the_string_operations_under_67_address_sixteen_bits": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 a16 movsd\") draw=Some(87) code=0xc0000005 address=0x203b0431 rip=0x203b0431 stub_offset=0x431 guest=[0x203b044f,0x203b0451)",
+        "mode32_forms::the_segment_pushes": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 push ss (32-bit operand)\") draw=Some(224) code=0xc0000005 address=0x20590431 rip=0x20590431 stub_offset=0x431 guest=[0x2059044f,0x20590450)",
+        "mode32_residue::the_extended_save_area_in_the_mode": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 xsave; xrstor; xsave, rfbm=7\") draw=Some(139) code=0xc0000005 address=0x20680431 rip=0x20680431 stub_offset=0x431 guest=[0x2068044f,0x2068075e)",
+        "mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path": "Mode32 oracle setup fault, not a guest result: case=Some(\"mode32 jb rel8_16 taken\") draw=Some(172) code=0xc0000005 address=0x20860431 rip=0x20860431 stub_offset=0x431 guest=[0x2086044f,0x20860452)",
+        "vex_vector_forms::the_vector_vex_forms_at_bitness_32": "Mode32 oracle setup fault, not a guest result: case=Some(\"vmovdqu [esp],xmm0 unaligned\") draw=Some(275) code=0xc0000005 address=0x20b30431 rip=0x20b30431 stub_offset=0x431 guest=[0x20b3044f,0x20b30458)"
+      },
+      "whp_forms": 526,
+      "whp_comparisons": 182664
+    }
+  },
+  "verified_fixed_whp_groups": 45,
+  "additional_fixed_pe32_groups": 2,
+  "release_accepted": false
+}

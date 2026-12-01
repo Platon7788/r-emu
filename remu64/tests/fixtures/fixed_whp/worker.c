@@ -109,7 +109,8 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_SCALAR (FIRST_STACK + 36)
 #define MXCSR_FORM (FIRST_SCALAR + 41)
 #define FIRST_STRING (MXCSR_FORM + 1)
-#define FORM_COUNT (FIRST_STRING + 36)
+#define FIRST_FINAL (FIRST_STRING + 36)
+#define FORM_COUNT (FIRST_FINAL + 55)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -503,7 +504,52 @@ static const StringShape string_shapes[] = {
     {0xf3,0xa4,1,1}, {0xf3,0xaa,0,1}, {0xf3,0xac,1,0},
     {0xf3,0xae,0,1}, {0xf3,0xa6,1,1}, {0xf2,0xae,0,1}, {0xf2,0xa6,1,1},
 };
-C_ASSERT(ARRAYSIZE(string_shapes) * 3 == FORM_COUNT - FIRST_STRING);
+C_ASSERT(ARRAYSIZE(string_shapes) * 3 == FIRST_FINAL - FIRST_STRING);
+/* After the 24 register-form fence encodings, this table is the entire
+   scalar roster. No request supplies an opcode, displacement or length. */
+#define FINAL_FENCES 24
+#define FINAL_XLAT (FORM_COUNT - 7)
+static const struct { uint8_t length, bytes[9]; } final_scalar[] = {
+    /* nop/PAUSE */
+    {1, {0x90}},
+    {2, {0x66, 0x90}},
+    {2, {0xf3, 0x90}},
+    {8, {0x0f, 0x1f, 0x84, 0x24, 0x00, 0xf9, 0xff, 0xff}},
+    {9, {0x66, 0x0f, 0x1f, 0x84, 0x24, 0x00, 0xf9, 0xff, 0xff}},
+    /* flag operations */
+    {1, {0xf8}},
+    {1, {0xf9}},
+    {1, {0xf5}},
+    {1, {0xfc}},
+    {1, {0xfd}},
+    {1, {0x9f}},
+    {1, {0x9e}},
+    /* sign extension */
+    {2, {0x66, 0x98}},
+    {1, {0x98}},
+    {2, {0x66, 0x99}},
+    {1, {0x99}},
+    /* NOT */
+    {2, {0xf6, 0xd3}},
+    {3, {0x66, 0xf7, 0xd3}},
+    {2, {0xf7, 0xd3}},
+    /* XCHG */
+    {2, {0x66, 0x91}},
+    {1, {0x91}},
+    {2, {0x86, 0xcb}},
+    {3, {0x66, 0x87, 0xcb}},
+    {2, {0x87, 0xcb}},
+    /* XLAT */
+    {1, {0xd7}},
+    /* DIV/IDIV */
+    {2, {0xf6, 0xf3}},
+    {3, {0x66, 0xf7, 0xf3}},
+    {2, {0xf7, 0xf3}},
+    {2, {0xf6, 0xfb}},
+    {3, {0x66, 0xf7, 0xfb}},
+    {2, {0xf7, 0xfb}},
+};
+C_ASSERT(ARRAYSIZE(final_scalar) + FINAL_FENCES == FORM_COUNT - FIRST_FINAL);
 
 // Build the complete catalogue before reading any requests.
 static void build_images(void) {
@@ -646,7 +692,7 @@ static void build_images(void) {
             };
             n = sizeof(bytes);
             memcpy(image, bytes, n);
-        } else {
+        } else if (i < FIRST_FINAL) {
             unsigned k = i - FIRST_STRING;
             const StringShape *string_form = &string_shapes[k / 3];
             unsigned width = k % 3; /* byte, word, dword */
@@ -654,6 +700,16 @@ static void build_images(void) {
             if (string_form->prefix) image[n++] = string_form->prefix;
             if (width == 1) image[n++] = 0x66;
             image[n++] = string_form->byte_opcode + (width != 0);
+        } else if (i < FIRST_FINAL + FINAL_FENCES) {
+            image[0] = 0x0f;
+            image[1] = 0xae;
+            image[2] = (uint8_t)(0xe8 + i - FIRST_FINAL);
+            n = 3;
+        } else {
+            unsigned k = i - FIRST_FINAL - FINAL_FENCES;
+            n = final_scalar[k].length;
+            require(n > 0 && n <= sizeof(final_scalar[k].bytes), "invalid final scalar length");
+            memcpy(image, final_scalar[k].bytes, n);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -713,7 +769,9 @@ static void observe(const Request *q, Reply *o) {
     require(f < FORM_COUNT && q->gpr[4] == DATA + 0xc00 && (q->flags & ~0xcd5u) == 0x202u &&
                 (q->mxcsr & ~0x603fu) == 0x1f80u,
             "invalid form or state");
-    if (f >= FIRST_STRING) {
+    if (f == FINAL_XLAT)
+        require(q->gpr[3] == DATA + 0x500, "invalid XLAT base");
+    if (f >= FIRST_STRING && f < FIRST_FINAL) {
         const StringShape *string_form = &string_shapes[(f - FIRST_STRING) / 3];
         /* The original generator's maxima are 24 iterations, four bytes
            each. These fixed starts fit the window in either direction. */
@@ -827,7 +885,7 @@ int main(void) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 8, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 9, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;

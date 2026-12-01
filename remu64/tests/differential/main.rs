@@ -3826,6 +3826,7 @@ enum FixedGroup {
     StringRep,
     StringRepe,
     StringRepne,
+    FinalScalar,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -3893,6 +3894,7 @@ fn run_fixed_group_with(group: FixedGroup, build: impl FnOnce(&mut Harness) -> V
         FixedGroup::StringRep => 472..481,
         FixedGroup::StringRepe => 481..487,
         FixedGroup::StringRepne => 487..493,
+        FixedGroup::FinalScalar => 493..548,
     };
     let count = forms.len();
     let mut h = Harness::new();

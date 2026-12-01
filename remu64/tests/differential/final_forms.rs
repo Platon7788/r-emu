@@ -105,7 +105,6 @@ use iced_x86::code_asm::*;
 use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register as IcedRegister};
 
 use crate::avx::host_has_avx;
-use crate::mode32::host_supports_mode32;
 use crate::stack32::verify_codes32;
 use crate::{
     AF, BRANCH_NOT_TAKEN, BRANCH_TAKEN, CF, Case, DivPlan, Harness, OF, PF, SF, X87_DST, X87_SRC_A,
@@ -2833,13 +2832,7 @@ impl Roster32 {
 /// printed report are where the number is measured.)
 #[test]
 fn the_final_forms_at_bitness_32() {
-    if !host_supports_mode32() {
-        return;
-    }
-    let r = mode32_roster();
-    let mut h = Harness::new();
-    h.run_all(r.cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::FinalScalar, mode32_roster().cases);
 }
 
 /// The roster [`the_final_forms_at_bitness_32`] runs. Split out so the

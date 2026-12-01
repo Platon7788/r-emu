@@ -1,0 +1,8 @@
+# Fixed hardware reference for the Mode32 final scalar group
+
+On parent `03e93342`, seed 12345 stopped at legacy setup offset 0x431, before executing the selected LFENCE alias. This is not a guest result. The emulator and public API are unchanged. Only the test binary and its self-contained fixed catalogue changed.
+
+- The unchanged 55-case Rust roster now compares mode32 execution with independently enumerated immutable WHP images (24 fence encodings, NOP/PAUSE, flag updates, sign extensions, NOT, XCHG, XLAT, DIV and IDIV). XLAT takes its base only inside the private scratch window. No arbitrary instruction bytes, displacement or host pointer are accepted. Compiler, protocol, row count, instruction bytes and architectural state checks remain mandatory; the protocol version is 9 on both ends.
+- The original inputs, randomness, divide preconditions, defined-flag masks and round counts did not change. Both seeds completed 17,600 comparisons for this group. A deliberate change of a fence encoding was rejected; restoring the baseline in an isolated copy removed the fixed witness, and reapplying restored it.
+- Complete historical 62-case sweep, default: 55/62; seed 12345: 56/62. All red cases reported legacy setup offset 0x431. Each sweep has 45 fixed WHP groups, 526 forms and 182,664 hardware comparisons. Two different groups have fixed PE32 fault witnesses in addition. This is 47 of 62 historical groups, not a percent-complete claim for the emulator. [Per-seed failure list](./03e93342-mode32-final-scalar.json).
+- This is not a full strict gate, a benchmark or release acceptance. VectRE unchanged.
