@@ -1,0 +1,9 @@
+# COW range-edit atomicity and fork/reset client
+
+b496f4d675b88a24f6cf5ae6106769f1aa8ec917: an unmetered two-page protect on a readable prefix and unreadable suffix used to refuse the operation yet retain a new private copy of the prefix. The public retained-byte counter went from 64 to 128; the metered path correctly stayed at 64. Stage only new pages until their reads have all succeeded. A single whole page uses no temporary region list. A failed operation now preserves existing data, permissions, fork state and the public byte gauge; an initially empty overlay can still install a zero ceiling. A subsequent valid two-page protect updates both views in the edited fork and neither page in its sibling. No VectRE or benchmark record change.
+
+The exported-client regression failed on the original, passed on the candidate, failed again with original bytes, and passed after reapplication. Native Windows x64 and x86 both passed; the workspace passed 76 tests across nine targets and targeted Clippy and workspace formatting. These are not a full release gate.
+
+7a8a8fb1: the maintained forked_calls consumer now checks skipped and executed instructions in 16-, 32- and 64-bit guest modes with and without a COW ceiling. Parent, child, sibling and grandchild keep their own decoder-visible bytes and rights across reset. Two intentionally broken copies were rejected. All 175 handwritten binaries were remeasured without blessing the data: 1,658 distinct mode/encoding rows; the sole addition relative to the prior collected rows was CODE16 Mov_r8_imm8. The two READMEs and binding floor match. This covers the named page-boundary behavior, not arbitrary remote or subpage execution permissions.
+
+[Raw output and source delta](b496f4d6-cow-protect-and-fork.zip), SHA-256 af83ee2ae478d7836f4ab60781befff92bb6367cd29016a87d153d45f8d5220a.
