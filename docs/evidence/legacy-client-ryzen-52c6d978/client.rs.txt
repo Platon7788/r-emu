@@ -1,0 +1,149 @@
+use remu64::{
+    Engine, EngineMode, HookAction, HookManager, OwnedMemory, Permission, Register, Result,
+    hooks::NoHooks, memory::MemoryTrait,
+};
+use std::time::Instant;
+const N: u32 = 100_000;
+const IP: u64 = 0x3000;
+const DST: u64 = 0x5ffe;
+const SRC: u64 = 0x6070;
+const STEP: u32 = 0x1010_0107;
+const SEED: u32 = 0xffef_1a63;
+const CODE: [u8; 10] = [0x8b, 0x07, 0x03, 0x06, 0x89, 0x07, 0xff, 0xc9, 0x75, 0xf6];
+struct Trace {
+    code: u32,
+    read: u32,
+    post: u32,
+    store: u32,
+    last: u32,
+}
+impl HookManager<OwnedMemory> for Trace {
+    fn on_code(&mut self, _: &mut Engine<OwnedMemory>, a: u64, n: usize) -> Result<HookAction> {
+        assert_eq!((a, n), (IP + u64::from(self.code % 5) * 2, 2));
+        self.code += 1;
+        Ok(HookAction::Continue)
+    }
+    fn on_mem_read(&mut self, _: &mut Engine<OwnedMemory>, a: u64, n: usize) -> Result<()> {
+        assert_eq!((a, n), (if self.read % 2 == 0 { DST } else { SRC }, 4));
+        self.read += 1;
+        Ok(())
+    }
+    fn on_mem_post_read(&mut self, _: &mut Engine<OwnedMemory>, a: u64, b: &[u8]) -> Result<()> {
+        let (dst, val) = if self.post % 2 == 0 {
+            (DST, self.last)
+        } else {
+            (SRC, STEP)
+        };
+        assert_eq!(a, dst);
+        assert_eq!(b, val.to_le_bytes());
+        self.post += 1;
+        Ok(())
+    }
+    fn on_mem_write(&mut self, _: &mut Engine<OwnedMemory>, a: u64, b: &[u8]) -> Result<()> {
+        self.last = self.last.wrapping_add(STEP);
+        assert_eq!(a, DST);
+        assert_eq!(b, self.last.to_le_bytes());
+        self.store += 1;
+        Ok(())
+    }
+}
+fn run(lane: usize) -> Result<u128> {
+    let mut e: Engine<OwnedMemory> = Engine::new(EngineMode::Mode64);
+    e.memory
+        .map(IP, 4096, Permission::READ | Permission::EXEC)?;
+    for a in [0x5000, 0x6000] {
+        e.memory
+            .map(a, 4096, Permission::READ | Permission::WRITE)?;
+    }
+    e.memory.write_code(IP, &CODE)?;
+    e.memory.write(DST - 1, &[0x81, 0, 0, 0, 0, 0x7e])?;
+    e.memory.write(DST, &SEED.to_le_bytes())?;
+    e.memory.write(SRC, &STEP.to_le_bytes())?;
+    for (r, v) in [
+        (Register::RDI, DST),
+        (Register::RSI, SRC),
+        (Register::RCX, u64::from(N)),
+        (Register::RFLAGS, 2),
+    ] {
+        e.reg_write(r, v);
+    }
+    let total = 5 * N as usize;
+    let mut t = Trace {
+        code: 0,
+        read: 0,
+        post: 0,
+        store: 0,
+        last: SEED,
+    };
+    let mut ip = IP;
+    let mut spent = 0;
+    let mut starts = 0;
+    let at = Instant::now();
+    while spent < total {
+        let slots = if lane == 2 {
+            (total - spent).min(257)
+        } else {
+            total - spent
+        };
+        if lane == 0 {
+            e.emu_start_with_hooks(ip, IP + 10, 0, slots, &mut NoHooks)?;
+        } else {
+            e.emu_start_with_hooks(ip, IP + 10, 0, slots, &mut t)?;
+        }
+        spent += slots;
+        starts += 1;
+        ip = e.reg_read(Register::RIP);
+        assert_eq!(
+            ip,
+            if spent == total {
+                IP + 10
+            } else {
+                IP + 2 * ((spent % 5) as u64)
+            }
+        );
+    }
+    let ns = at.elapsed().as_nanos();
+    assert!(ns > 0);
+    let finalval = SEED.wrapping_add(STEP.wrapping_mul(N));
+    let carry = finalval < STEP;
+    assert_eq!(
+        (ip, e.reg_read(Register::RAX), e.reg_read(Register::RCX)),
+        (IP + 10, finalval.into(), 0)
+    );
+    assert_eq!(
+        (e.reg_read(Register::RDI), e.reg_read(Register::RSI)),
+        (DST, SRC)
+    );
+    assert_eq!(
+        e.reg_read(Register::RFLAGS) & 0x8d5,
+        0x44 | u64::from(carry)
+    );
+    assert!(!e.stop_requested());
+    let mut bytes = [0; 6];
+    e.memory.read(DST - 1, &mut bytes)?;
+    assert_eq!((bytes[0], bytes[5]), (0x81, 0x7e));
+    assert_eq!(bytes[1..5], finalval.to_le_bytes());
+    let mut source = [0; 4];
+    e.memory.read(SRC, &mut source)?;
+    assert_eq!(source, STEP.to_le_bytes());
+    if lane != 0 {
+        assert_eq!(
+            (t.code, t.read, t.post, t.store, t.last),
+            (N * 5, N * 2, N * 2, N, finalval)
+        );
+    }
+    assert_eq!(starts, if lane == 2 { total.div_ceil(257) } else { 1 });
+    Ok(ns)
+}
+fn main() -> Result<()> {
+    let smoke = std::env::args().nth(1).as_deref() == Some("check");
+    let names = ["cross-page", "traced-common", "traced-chunks-257"];
+    for round in 0..if smoke { 1 } else { 6 } {
+        for j in 0..3 {
+            let i = (round + j) % 3;
+            let ns = run(i)?;
+            println!("{round},{},{},{ns}", names[i], N * 5);
+        }
+    }
+    Ok(())
+}

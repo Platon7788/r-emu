@@ -1,0 +1,45 @@
+{
+  "historical": "4657ff17f115ba68b90dc27e17e29022b14543a2",
+  "head": "52c6d978c7f545daea98d886f6df258620a7f735",
+  "client": "7023cc668f33d5089e2a5ef3ca01ace7087eabadb0dac1e7a586eab2f683a835",
+  "executables": {
+    "historical": "298821e2f0dcbda98e1b16229ff2cfe0433f914f4dc59d9c32ac67832db49b4a",
+    "current": "d98395bc5d16984434571c8477521e697644af499b593ff56253e5c8e5230743"
+  },
+  "deps": {
+    "historical": {
+      "bitflags": "2.13.2",
+      "iced-x86": "1.22.0"
+    },
+    "current": {
+      "bitflags": "2.13.2",
+      "iced-x86": "1.22.0"
+    }
+  },
+  "pairs": 30,
+  "dense_pairs": 30,
+  "median_pct": {
+    "cross-page": 36.66213164846802,
+    "traced-common": 32.11878771917438,
+    "traced-chunks-257": 32.11773785626893
+  },
+  "p95_pct": {
+    "cross-page": 38.23150623451128,
+    "traced-common": 35.198541723678915,
+    "traced-chunks-257": 35.43301987594303
+  },
+  "all_pairs_qualified": true,
+  "protected_within_five_percent": false,
+  "scope": "same current Ryzen; common API only, no cumulative quota, no Unicorn. Separate capabilities, no release verdict.",
+  "native_capture_sha256": "6f272d7047398a4b02cca1401c67da35feb982516eba1e85343cfbd98d3aa68c",
+  "toolchain": [
+    "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "binary: rustc",
+    "commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a",
+    "commit-date: 2026-11-09",
+    "host: x86_64-pc-windows-msvc",
+    "release: 1.100.0",
+    "LLVM version: 23.1.5"
+  ],
+  "host": "AMD Ryzen 9 9950X3D, Windows 11 Pro 10.0.26300, x86_64-pc-windows-msvc; default scheduling."
+}
