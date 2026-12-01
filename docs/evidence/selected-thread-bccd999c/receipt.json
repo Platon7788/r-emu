@@ -1,0 +1,45 @@
+{
+  "commit": "bccd999c00e9de29debdc0abe14908b093a4216a",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "source_git_blobs": {
+    "examples/rdex-downstream/tests/snapshot_call.rs": "90eda64ece65ae80e9f81c6e39347f3584e7a3ea",
+    "examples/rdex-downstream/Cargo.toml": "0ddab4e393de03164da6995cf0896edc29952d8f",
+    "examples/rdex-downstream/Cargo.lock": "a0f0c7f45b6765f9d91fbeb65bff88f013f1a6c5",
+    "rdex/src": "3df43a11cd863d4b1e3ae66df8a94cd8a39c0885",
+    "remu64/src": "2d6e2a88d64b129bf543441c8147d539f5c28dfb"
+  },
+  "targets": {
+    "x86_64-pc-windows-msvc": {
+      "exe_sha256": "33282d872365eff2acd84f595b883e23b86efb87da20ff1ec8f8138d02f29969",
+      "stdout_sha256": "61684b947776a88c4c3c07a803e66d0ce9c286cc8f84a95def34fc53f8e4fc55",
+      "executable": "snapshot_call-ad284814b9099387.exe",
+      "features": [],
+      "fresh": false,
+      "exit": 0,
+      "fixture_sha256": "81135d1c21d046b199dfc38fe476a0af2e3af15a90eb0286414c49e132714b82",
+      "calls": [
+        "selected-call tid=13 bits=32 origins=image_static teb=0x30000 return=20",
+        "selected-call tid=35 bits=32 origins=image_static teb=0x31000 return=42",
+        "selected-call tid=35 bits=32 origins=current teb=0x31000 unmapped_read=0x410040 size=4",
+        "selected-call tid=35 bits=64 origins=current teb=0x100030000 return=42",
+        "selected-call tid=13 bits=64 origins=current teb=0x30000 wrong_width=32"
+      ]
+    },
+    "i686-pc-windows-msvc": {
+      "exe_sha256": "6af6cbfa64f3e33774b1390ba871cc1565192e787f2b5a999315dd37d56f9d63",
+      "stdout_sha256": "9201e82e66a4df093161c7443d6e8e1a32ce82f2bbdf09d366d9f6353e9ed05f",
+      "executable": "snapshot_call-e8a6215bcb25d44e.exe",
+      "features": [],
+      "fresh": false,
+      "exit": 0,
+      "fixture_sha256": "81135d1c21d046b199dfc38fe476a0af2e3af15a90eb0286414c49e132714b82",
+      "calls": [
+        "selected-call tid=13 bits=32 origins=image_static teb=0x30000 return=20",
+        "selected-call tid=35 bits=32 origins=image_static teb=0x31000 return=42",
+        "selected-call tid=35 bits=32 origins=current teb=0x31000 unmapped_read=0x410040 size=4",
+        "selected-call tid=35 bits=64 origins=current teb=0x100030000 return=42",
+        "selected-call tid=13 bits=64 origins=current teb=0x30000 wrong_width=32"
+      ]
+    }
+  }
+}

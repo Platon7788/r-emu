@@ -299,7 +299,7 @@ recorded path to disambiguate duplicate leaf names. The memory itself is the
 world's address space, not a whitelist of modules. Folder and reconstructed
 image permissions are effective emulation rights, not proof of historical
 OS page protections. See the [standalone two-world call test](../examples/rdex-downstream/tests/snapshot_call.rs)
-for executable success and refusal cases.
+for executable success and refusal cases. The [Windows x86/x64 consumer receipt](evidence/selected-thread-bccd999c/README.md) shows how to reproduce both host builds from the same source.
 
 ## Diagnostics and acceptance
 

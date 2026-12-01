@@ -1,0 +1,187 @@
+{
+  "gated": "77d74b4cfa6f1b9d3a3817de8b3fb9be3cbae4db",
+  "source_equivalent_to": "bccd999c00e9de29debdc0abe14908b093a4216a",
+  "gate_exit": 101,
+  "log_sha256": "a82af04b36a822d1c66049dae41d23cab7494d1af08ccb05664cdd45c3c94ba8",
+  "distinct_named_passes": 98,
+  "groups": {
+    "AU-01": {
+      "ancestor": "805c07f083693c5e6e43bca60fd4459da28498e3",
+      "targets": {
+        "cmov_memory_source_test": [
+          "cmov_memory_source_is_read_for_both_outcomes"
+        ]
+      }
+    },
+    "AU-02": {
+      "ancestor": "050fef8ee2ef5101aa9202131b58e8e747d6e73e",
+      "targets": {
+        "fault_state_transaction_test": [
+          "faulted_dec_store_keeps_entry_flags",
+          "pop_memory_success_moves_rsp_and_copies_the_stack_value",
+          "faulted_inc_store_keeps_entry_flags",
+          "faulted_sub_store_keeps_entry_flags",
+          "push_success_moves_rsp_and_writes_exactly_one_slot",
+          "faulted_add_store_keeps_entry_flags",
+          "faulted_pop_memory_keeps_original_rsp_for_both_memory_fault_kinds",
+          "repaired_pop_memory_exposes_old_rsp_then_commits_one_increment",
+          "repaired_push_exposes_old_rsp_and_commits_one_decrement",
+          "faulted_push_keeps_the_original_rsp_for_both_memory_fault_kinds",
+          "pop_rsp_relative_uses_post_increment_address_without_publishing_rsp_before_commit",
+          "arithmetic_success_commits_result_flags_instead_of_always_restoring_entry_flags",
+          "repaired_arithmetic_store_exposes_entry_state_then_commits_result_flags"
+        ],
+        "carry_callback_regression_test": [
+          "inc_preserves_write_callback_cf_set",
+          "dec_preserves_repair_callback_cf_clear",
+          "inc_preserves_repair_callback_cf_clear",
+          "dec_preserves_repair_callback_cf_set",
+          "dec_preserves_write_callback_cf_set",
+          "inc_preserves_write_callback_cf_clear",
+          "inc_preserves_repair_callback_cf_set",
+          "dec_preserves_write_callback_cf_clear"
+        ],
+        "pop_compatibility_test": [
+          "pop_rsp_register_keeps_the_popped_value_not_the_increment",
+          "mode32_pop_esp_register_zero_extends_the_popped_dword",
+          "mode32_pop_memory_uses_wrapped_post_esp_and_keeps_old_sp_visible_until_commit",
+          "mode64_addr32_pop_memory_truncates_post_esp_before_adding_gs_base"
+        ]
+      }
+    },
+    "AU-03/data-only": {
+      "ancestor": "6ba1d0c99754389168e0fecd76bc2e987e56f6a3",
+      "targets": {
+        "@memory::overlap_index_tests::": [
+          "memory::overlap_index_tests::agrees_with_a_linear_reference_on_half_open_ranges",
+          "memory::overlap_index_tests::a_small_edit_does_not_inspect_a_whole_fragmented_map"
+        ]
+      }
+    },
+    "AU-04": {
+      "ancestor": "ed64baff06470222181cdb5b47197c25663b3e75",
+      "targets": {
+        "execution_count_test": [
+          "checked_profile_distinguishes_refusal_from_engine_failure",
+          "mxcsr_profile::every_unmasked_exception_is_detected_before_fetch",
+          "run_stop::cooperative_timeout_is_not_a_hook_stop",
+          "run_stop::a_hook_paused_rep_is_not_reported_as_count_exhaustion",
+          "mxcsr_profile::guest_unmask_between_instructions_blocks_the_conversion",
+          "embedding_count_one_slot_can_load_three_rep_elements",
+          "mxcsr_profile::code_hook_cannot_accidentally_admit_an_unmasked_conversion",
+          "embedding_count_repaired_rep_restarts_only_the_faulting_suffix",
+          "count_stops_before_pre_code_and_fetch_at_the_next_unmapped_address",
+          "run_stop::work_done_by_a_hook_exhausts_the_last_slot",
+          "mxcsr_profile::completed_last_slot_is_not_reclassified_but_checked_restart_refuses",
+          "embedding_count_skip_spends_the_last_slot_without_fetching_the_next_page",
+          "a_handled_decode_invalid_consumes_one_legacy_count_slot",
+          "run_stop::address_and_count_can_stop_at_identical_cpu_state",
+          "run_stop::hooks_and_errors_do_not_inherit_a_previous_limit",
+          "embedding_count_rep_allowance_belongs_to_the_caller_across_starts",
+          "embedding_count_bounded_restart_and_raw_resume_have_different_limits",
+          "pre_code_emu_stop_beats_the_unmapped_entry_and_preserves_the_resume_target",
+          "a_handled_execute_invalid_does_not_consume_a_second_legacy_count_slot",
+          "embedding_count_does_not_mask_a_last_slot_fault_or_redispatch_a_repair"
+        ]
+      }
+    },
+    "AU-05": {
+      "ancestor": "02bb0fe95a82e4e5d806fc22fb732f6250204cc9",
+      "targets": {
+        "aggregate_budget_test": [
+          "foreign_backing_is_not_reported_as_zero_bytes",
+          "individual_setters_still_start_only_their_own_epochs",
+          "replace_and_clear_preserve_measured_work_and_refusals_change_nothing",
+          "shared_cow_refuses_atomic_clear_without_changing_cpu_or_service_limits",
+          "repeated_work_resumes_against_absolute_ceilings",
+          "repeated_work_resumes_against_absolute_ceilings_mode32",
+          "unbounded_memory_callback_can_reenter_and_both_instructions_are_counted",
+          "repeated_work_resumes_against_absolute_ceilings_mode16",
+          "rep_budget_wraps_at_the_overridden_address_width_mode32",
+          "rep_budget_wraps_at_the_overridden_address_width_mode64"
+        ],
+        "wall_time_budget_test": [
+          "zero_wall_allowance_refuses_before_callbacks_fetch_and_guest_effects",
+          "refreshing_wall_epoch_never_refills_the_other_resources",
+          "a_wall_epoch_cannot_be_replaced_in_an_active_hook"
+        ]
+      }
+    },
+    "AU-06": {
+      "ancestor": "ea7c028bbe9c7549212d5c9fea9465d9cab40f27",
+      "targets": {
+        "@segment_override_regression::": [
+          "segment_override_regression::cmps_applies_gs_only_to_the_source",
+          "segment_override_regression::lea_is_an_offset_but_mov_uses_gs_in_both_long_mode_address_sizes",
+          "segment_override_regression::lods_applies_gs_to_the_source",
+          "segment_override_regression::mode32_fs_source_wraps_si_without_wrapping_the_segment_base",
+          "segment_override_regression::movs_applies_gs_only_to_the_source",
+          "segment_override_regression::mode32_lea_ignores_fs_with_both_address_sizes"
+        ]
+      }
+    },
+    "AU-07": {
+      "ancestor": "56e85c1eda63d70943ae26e9ddb81ee297bddd40",
+      "targets": {
+        "handler_trace_loop": [
+          "handler_loop::report_tests::reporting_hook_and_deadline_are_partial_even_at_the_requested_rip",
+          "the_trace_is_not_empty_by_construction",
+          "a_stop_address_of_zero_is_refused_rather_than_silently_disabled",
+          "a_dump_without_the_handler_in_it_is_refused_by_name",
+          "an_input_the_process_could_not_have_stored_is_refused",
+          "a_fault_is_reported_as_a_fault_and_nothing_is_invented_to_avoid_it",
+          "reporting_fetch_fault_does_not_blame_the_last_completed_instruction",
+          "a_run_that_never_reached_the_end_condition_says_which_happened",
+          "the_trace_replays_to_the_state_the_engine_ended_in",
+          "zero_fill_is_off_and_that_is_measured_and_not_assumed",
+          "the_loop_runs_a_handler_out_of_a_dump_and_the_trace_survives_the_format",
+          "reporting_same_rip_and_trace_length_do_not_identify_the_stop",
+          "inputs_reach_the_guest_and_never_reach_the_dump_file"
+        ]
+      }
+    },
+    "AU-08": {
+      "ancestor": "206708e11a9eefc39402a96275fb3d6be724341f",
+      "targets": {
+        "peb_provenance": [
+          "public_known_byte_query_is_width_specific_and_does_not_sample_data",
+          "win32_explicit_zero_survives_a_separate_cdecl_call",
+          "explicit_zero_is_a_value_after_a_committed_guest_store",
+          "a_write_establishes_only_the_bytes_it_supplies"
+        ],
+        "write_watch_test": [
+          "refused_stores_do_not_mark_bytes_and_raw_views_are_not_witnesses",
+          "coverage_matches_a_byte_model_across_subpage_and_word_boundaries",
+          "cpu_undo_restores_the_write_witness_alongside_the_bytes"
+        ]
+      }
+    },
+    "AU-09/fresh-call": {
+      "ancestor": "cc0827de2670bab2a1f62f88ac01a90d4f458e3b",
+      "targets": {
+        "snapshot_call": [
+          "fresh_calls_keep_thread_world_and_origin_policy_together"
+        ],
+        "dump_folder_threads_test": [
+          "captured_only_minidump_call_source_retains_the_loaders_permission_evidence",
+          "producer_findings_are_aggregated_one_entry_per_code_and_reason",
+          "a_threads_come_from_the_manifest_and_a_duplicate_keeps_the_first",
+          "c_the_declared_pebs_go_to_the_snapshots_environment_blocks",
+          "b_a_claimed_unwritten_fp_group_is_disowned_and_a_minidump_says_none",
+          "selected_view_proves_the_listed_thread_from_the_folder_bytes",
+          "authored_folder_calls_use_the_selected_thread_and_a_fresh_stack"
+        ]
+      }
+    },
+    "staged-install": {
+      "ancestor": "0950db529044360f5b261c9c8d6a11a9dbbc6125",
+      "targets": {
+        "environment_install_budget": [
+          "trampoline_refusal_keeps_the_host_byte_cause",
+          "peb_republish_refusal_keeps_the_host_byte_cause",
+          "heap_refusal_keeps_the_host_byte_cause"
+        ]
+      }
+    }
+  }
+}
