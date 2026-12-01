@@ -74,3 +74,107 @@ fn peb_republish_refusal_keeps_the_host_byte_cause() {
         check(x86, 2);
     }
 }
+
+/// Retrying repairs the existing environment; raising the limit alone does not.
+#[test]
+fn incomplete_install_does_not_run_a_guest_or_bind_an_empty_import_table() {
+    use rdex::{IncompleteEnvironmentInstall, ReturnKind, win32_call::Abi};
+    use remu64::Register;
+    for x86 in [true, false] {
+        let image = image(x86);
+        let scalar = image.base() + u64::from(TEXT_RVA);
+        for stage in 0..3 {
+            let mut exec = FunctionExecutor::new(&image).unwrap();
+            let layout = exec.vm_context.layout;
+            let cap = exec.budget_spent().unwrap().host_bytes
+                + match stage {
+                    0 => 0,
+                    1 => layout.trampolines().size,
+                    _ => layout.trampolines().size + layout.heap().size,
+                };
+            exec.set_budget(Budget {
+                host_bytes: Some(cap),
+                ..Default::default()
+            })
+            .unwrap();
+            let err = exec.install_windows_environment().err().unwrap();
+            assert!(matches!(
+                err.downcast_ref::<EmulatorError>(),
+                Some(EmulatorError::BudgetExhausted {
+                    resource: BudgetResource::HostMemory,
+                    ..
+                })
+            ));
+            assert!(!exec.environment.as_ref().unwrap().is_installed());
+            assert!(exec.windows_environment().is_none());
+
+            exec.clear_budget().unwrap();
+            let registers = |e: &FunctionExecutor<'_>| {
+                [Register::RIP, Register::RSP, Register::RAX]
+                    .map(|r| e.vm_context.engine.reg_read(r))
+            };
+            let before = (registers(&exec), exec.budget_spent().unwrap());
+            let declined = |result: anyhow::Result<()>| {
+                let error = result.expect_err("an incomplete environment is not ready");
+                assert!(error.is::<IncompleteEnvironmentInstall>(), "{error:#}");
+            };
+            declined(exec.execute_function(scalar, vec![]));
+            if x86 {
+                declined(
+                    exec.execute_win32_function(
+                        scalar,
+                        Abi::Cdecl32,
+                        vec![],
+                        ReturnKind::InRegister,
+                    )
+                    .map(|_| ()),
+                );
+            } else {
+                declined(exec.execute_win64_variadic_function(
+                    scalar,
+                    vec![],
+                    vec![],
+                    ReturnKind::InRegister,
+                ));
+            }
+            declined(exec.heap_alloc(8).map(|_| ()));
+            declined(exec.heap_free(0));
+            declined(exec.bind_pe_imports(image.image()).map(|_| ()));
+            declined(exec.bind_pe_delay_imports(image.image()).map(|_| ()));
+            assert_eq!((registers(&exec), exec.budget_spent().unwrap()), before);
+
+            assert!(exec.install_windows_environment().unwrap().is_installed());
+            assert!(exec.windows_environment().unwrap().is_installed());
+            let block = exec.heap_alloc(8).unwrap();
+            exec.heap_free(block).unwrap();
+            exec.execute_function(scalar, vec![]).unwrap();
+            assert_eq!(exec.get_return_value(), 42);
+            exec.bind_pe_imports(image.image()).unwrap();
+            exec.bind_pe_delay_imports(image.image()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn no_environment_and_an_unattempted_custom_configuration_are_not_failed_installs() {
+    for x86 in [true, false] {
+        let image = image(x86);
+        let scalar = image.base() + u64::from(TEXT_RVA);
+        let mut exec = FunctionExecutor::new(&image).unwrap();
+        assert!(exec.windows_environment().is_none());
+        exec.execute_function(scalar, vec![]).unwrap();
+        assert_eq!(exec.get_return_value(), 42);
+
+        let custom = rdex::winapi::WindowsEnvironment::from_process(&image)
+            .unwrap()
+            .with_trampoline_slots(65536)
+            .unwrap();
+        let configured_band = custom.layout().trampolines();
+        exec.environment = Some(custom);
+        assert!(!exec.windows_environment().unwrap().is_installed());
+        let installed = exec.install_windows_environment().unwrap();
+        assert_eq!(installed.layout().trampolines(), configured_band);
+        exec.execute_function(scalar, vec![]).unwrap();
+        assert_eq!(exec.get_return_value(), 42);
+    }
+}

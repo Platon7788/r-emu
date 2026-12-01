@@ -32,6 +32,20 @@ use anyhow::{Context, Result, anyhow, bail};
 use remu64::Register;
 use remu64::memory::MemoryTrait as _;
 
+/// A previous Windows environment installation did not finish. Retry installation
+/// or discard the executor before invoking a function or using its heap/import helpers.
+/// The original installation error carries the reason setup failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncompleteEnvironmentInstall;
+
+impl std::fmt::Display for IncompleteEnvironmentInstall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Windows environment installation is incomplete; retry installation or discard the executor")
+    }
+}
+
+impl std::error::Error for IncompleteEnvironmentInstall {}
+
 /// An owned snapshot of the two register locations used for ordinary Win64
 /// scalar results. The prototype determines which view is meaningful.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +210,8 @@ pub struct FunctionExecutor<'a> {
     /// [`install_windows_environment`](Self::install_windows_environment) has
     /// put one in. Absent by default: a caller who does not ask for it gets the
     /// engine's own behaviour, where a `SYSCALL` is a no-op.
+    /// After a failed installation this field can retain partially applied setup
+    /// for retry. Its presence does not establish readiness.
     pub environment: Option<WindowsEnvironment>,
     /// The opt-in zero-page responder for pages the dump never captured.
     /// Disabled until [`enable_zero_fill`](Self::enable_zero_fill) turns it on,
@@ -356,9 +372,23 @@ impl<'a> FunctionExecutor<'a> {
             .expect("the environment was just installed"))
     }
 
-    /// The emulated Windows API layer, if one has been installed.
+    /// The installed or caller-configured Windows layer. A partially installed
+    /// layer is retained for retry, but is not exposed here as usable.
     pub fn windows_environment(&mut self) -> Option<&mut WindowsEnvironment> {
-        self.environment.as_mut()
+        self.environment
+            .as_mut()
+            .filter(|env| !env.install_incomplete())
+    }
+
+    fn check_environment_install(&self) -> Result<()> {
+        if self
+            .environment
+            .as_ref()
+            .is_some_and(WindowsEnvironment::install_incomplete)
+        {
+            return Err(IncompleteEnvironmentInstall.into());
+        }
+        Ok(())
     }
 
     /// Answer a read or write of a page the dump never captured with a zeroed
@@ -634,6 +664,7 @@ impl<'a> FunctionExecutor<'a> {
         args: Win64Arguments,
         return_kind: ReturnKind,
     ) -> Result<()> {
+        self.check_environment_install()?;
         let return_address = self.vm_context.layout.return_sentinel();
 
         self.clear_frame_outputs();
@@ -735,6 +766,7 @@ impl<'a> FunctionExecutor<'a> {
             ));
         }
 
+        self.check_environment_install()?;
         let return_address = self.vm_context.layout.return_sentinel();
         self.clear_frame_outputs();
         let marshalled =
@@ -1014,6 +1046,7 @@ impl<'a> FunctionExecutor<'a> {
         // instead would borrow all of `self` and leave the engine unreachable
         // for the rest of the expression. Doing the dance here is why callers
         // no longer have to.
+        self.check_environment_install()?;
         let environment = self.environment.as_mut().context(
             "install_windows_environment() must run before there is a heap to allocate from",
         )?;
@@ -1035,6 +1068,7 @@ impl<'a> FunctionExecutor<'a> {
     /// That is a real bug in whatever asked, not something to shrug at, which
     /// is why it is an error rather than a `bool` a caller can drop.
     pub fn heap_free(&mut self, address: u64) -> Result<()> {
+        self.check_environment_install()?;
         let environment = self.environment.as_mut().context(
             "install_windows_environment() must run before there is a heap to free a block back to",
         )?;
@@ -1128,6 +1162,7 @@ impl FunctionExecutor<'_> {
         // Two disjoint field borrows, the same dance `heap_alloc` does and for
         // the same reason: the environment and the engine are separate fields,
         // and going through `windows_environment()` would borrow all of `self`.
+        self.check_environment_install()?;
         let environment: &mut WindowsEnvironment = self.environment.as_mut().context(
             "install_windows_environment() must run before there are trampolines to bind imports \
              to — the trampoline region's address is chosen by probing the guest address space \

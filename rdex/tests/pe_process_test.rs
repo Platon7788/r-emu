@@ -1236,3 +1236,48 @@ fn readback_win32_stack_discipline_failure_has_no_aggregate() -> anyhow::Result<
 fn readback_win32_marshalling_failure_has_no_previous_aggregate() -> anyhow::Result<()> {
     check_failed_win32_readback(rdex::Abi::Thiscall32, vec![rdex::Win32Argument::Float(1.0)])
 }
+
+#[test]
+fn incomplete_install_refuses_before_clearing_published_frame_outputs() -> anyhow::Result<()> {
+    use rdex::{Budget, IncompleteEnvironmentInstall, ReturnKind};
+    let pe = PeProcess::from_bytes(
+        "staged-output.dll",
+        &Fixture::x64()
+            .section(Section::text(vec![
+                0xc6, 0x01, 0x41, 0x48, 0x89, 0xc8,
+                0xc3, // mov byte [rcx],41; mov rax,rcx; ret
+            ]))
+            .build(),
+    )?;
+    let start = pe.base() + u64::from(TEXT_RVA);
+    let mut exec = FunctionExecutor::new(&pe)?;
+    // Configured by the caller, but installation has never been attempted.
+    exec.environment = Some(rdex::winapi::WindowsEnvironment::from_process(&pe)?);
+    let kind = ReturnKind::ViaHiddenPointer { size: 16 };
+    exec.execute_function_with_return(start, vec![readback_pe64_string()], kind)?;
+    let slot = exec.return_slot().unwrap();
+    let result = exec.read_return_struct()?;
+    assert_eq!(result[0], 0x41);
+    let strings = exec.read_fstring_outputs_bounded(1)?;
+    assert_eq!(strings.len(), 1);
+    assert_eq!(strings[0].data.as_deref(), Some(&[65][..]));
+    exec.set_budget(Budget {
+        host_bytes: Some(exec.budget_spent()?.host_bytes),
+        ..Default::default()
+    })?;
+    assert!(exec.install_windows_environment().is_err());
+    exec.clear_budget()?;
+    let refused = exec.execute_function(start, vec![]).unwrap_err();
+    assert!(refused.is::<IncompleteEnvironmentInstall>());
+    assert_eq!(exec.return_slot(), Some(slot));
+    assert_eq!(exec.read_return_struct()?, result);
+    let strings = exec.read_fstring_outputs_bounded(1)?;
+    assert_eq!(strings.len(), 1);
+    assert_eq!(strings[0].data.as_deref(), Some(&[65][..]));
+    exec.reset_for_reuse()?;
+    assert!(exec.environment.is_none());
+    assert!(exec.return_slot().is_none());
+    exec.execute_function_with_return(start, vec![readback_pe64_string()], kind)?;
+    assert_eq!(exec.read_return_struct()?[0], 0x41);
+    Ok(())
+}

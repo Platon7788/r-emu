@@ -4289,3 +4289,16 @@ PC now names the IRET and the stack is untouched. This does not implement a
 general interrupt return. It is intentionally different from the OF-set
 INTO trap above. Execute `cargo +stable test --offline --locked --test
 fault32_pc` from the external host to exercise repair/retry and hook outcomes.
+
+### Partial Windows service installation
+
+Check the result of install_windows_environment. A typed budget refusal from
+setup still identifies the failing resource. Raising that limit permits a
+retry; it does not finish setup. On an otherwise valid call, FunctionExecutor
+returns IncompleteEnvironmentInstall before constructing a frame, using the
+heap, or updating either import table. Earlier argument, parsing and ABI/width
+errors retain their precedence. The installed-state accessor does not publish
+the unfinished layer; the raw environment field can retain it for retry.
+This rule does not turn off bare arithmetic calls on an ordinary executor
+that never requested Windows services. It is not a guard on direct raw-engine
+or WindowsEnvironment operations.

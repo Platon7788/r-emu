@@ -318,8 +318,13 @@ Windows services and the zero-fill policy are opt-in; see the
 resource ceilings before installing Windows services if setup must be metered.
 A host-byte refusal during installation is a typed engine error, not evidence
 of an occupied address. Installation is not atomic: earlier mappings can
-remain. Do not use a partially installed environment. Raise the limit and
-retry installation on the same executor, or discard it. Configure the
+remain. After a partial installation, high-level calls, heap helpers and
+import binding refuse with `rdex::IncompleteEnvironmentInstall` rather than
+executing or using the unfinished services. Raising the limit alone does not
+finish setup: retry installation on the same executor, or discard it.
+The public raw environment field can retain the staged object for retry;
+its presence is not proof of readiness. A fresh executor that never requested
+services still supports ordinary calls without them. Configure the
 resource ceilings with `FunctionExecutor::set_budget`; defaults are not a
 worker isolation policy. Inspect typed causes rather than error text:
 

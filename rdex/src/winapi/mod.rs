@@ -869,6 +869,13 @@ impl<'a> ApiCall<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Installation {
+    Configured,
+    Incomplete,
+    Ready,
+}
+
 /// The emulated Windows a dumped function runs against.
 ///
 /// Build one, [`install`](Self::install) it into an engine (which reserves the
@@ -904,7 +911,7 @@ pub struct WindowsEnvironment {
     /// environment's TEB is the one `GetLastError`, TLS, FLS and the SEH
     /// dispatcher's stack bounds read, so it is recorded once, here.
     teb_notes: crate::diagnostics::Diagnostics,
-    installed: bool,
+    installation: Installation,
 }
 
 impl WindowsEnvironment {
@@ -936,7 +943,7 @@ impl WindowsEnvironment {
             synthetic_peb: None,
             teb_proof: None,
             teb_notes: crate::diagnostics::Diagnostics::new(),
-            installed: false,
+            installation: Installation::Configured,
         }
     }
 
@@ -1154,10 +1161,13 @@ impl WindowsEnvironment {
     /// copies it back into its own `vm_context.layout`; a caller on the
     /// `from_process` path has to read it from here.
     pub fn install(&mut self, engine: &mut GuestEngine) -> Result<()> {
-        if self.installed {
+        if self.is_installed() {
             return Ok(());
         }
 
+        // Retain this object, including any successful substeps, for retry.
+        // Set the state before even the first fallible mapping.
+        self.installation = Installation::Incomplete;
         self.state.trampolines.install(engine)?;
         self.state.heap.install(engine)?;
         self.adopt_where_the_net_put_them(engine)?;
@@ -1187,12 +1197,12 @@ impl WindowsEnvironment {
                 })?;
         }
 
-        // `installed` is set last, after the default API set is in place. Set
+        // Readiness is published last, after the default API set is in place. Set
         // before, a failure inside `register_defaults` would leave a
         // half-registered environment that reports `is_installed()` and whose
         // idempotence check then refuses to try again.
         self.register_defaults()?;
-        self.installed = true;
+        self.installation = Installation::Ready;
         Ok(())
     }
 
@@ -1286,9 +1296,13 @@ impl WindowsEnvironment {
         Ok(())
     }
 
-    /// Whether [`install`](Self::install) has run.
+    /// Whether [`install`](Self::install) completed successfully.
     pub fn is_installed(&self) -> bool {
-        self.installed
+        self.installation == Installation::Ready
+    }
+
+    pub(crate) fn install_incomplete(&self) -> bool {
+        self.installation == Installation::Incomplete
     }
 
     /// Read-only view of the heap, TLS bookkeeping, modules and trampolines.

@@ -1,0 +1,386 @@
+{
+  "engine_parent": "bccd999c00e9de29debdc0abe14908b093a4216a",
+  "ship": false,
+  "reason": "No complete pair met the unchanged 3-of-9 within 5% repeatability rule for every workload on both arms",
+  "workload_processes_failing_density": {
+    "hot_loop": 3,
+    "straight_line": 7,
+    "cold_line": 6,
+    "decode": 2,
+    "fetch": 1,
+    "inst_bytes_buf": 3,
+    "exec_check": 7
+  },
+  "unusable_pairs": 4,
+  "stock": {
+    "parent": "bccd999c00e9de29debdc0abe14908b093a4216a",
+    "protocol": "four alternating AB/BA matched stock-release pairs; positive/slower; no Unicorn",
+    "counts": {
+      "hot_loop": 3000000,
+      "straight_line": 3000000,
+      "cold_line": 3000000,
+      "decode": 12000000,
+      "fetch": 30000000,
+      "inst_bytes_buf": 100000000,
+      "exec_check": 50000000
+    },
+    "rows": [
+      {
+        "name": "pair-0-before",
+        "minima": {
+          "hot_loop": 30.5017,
+          "straight_line": 32.2591,
+          "cold_line": 49.6526,
+          "decode": 16.4199,
+          "fetch": 8.9412,
+          "inst_bytes_buf": 3.144,
+          "exec_check": 2.1989
+        },
+        "reproductions": {
+          "hot_loop": 3,
+          "straight_line": 2,
+          "cold_line": 2,
+          "decode": 6,
+          "fetch": 6,
+          "inst_bytes_buf": 8,
+          "exec_check": 3
+        }
+      },
+      {
+        "name": "pair-0-after",
+        "minima": {
+          "hot_loop": 27.2908,
+          "straight_line": 29.347,
+          "cold_line": 46.6831,
+          "decode": 16.4459,
+          "fetch": 4.3881,
+          "inst_bytes_buf": 3.1444,
+          "exec_check": 1.9692
+        },
+        "reproductions": {
+          "hot_loop": 7,
+          "straight_line": 2,
+          "cold_line": 2,
+          "decode": 7,
+          "fetch": 6,
+          "inst_bytes_buf": 8,
+          "exec_check": 2
+        }
+      },
+      {
+        "name": "pair-1-after",
+        "minima": {
+          "hot_loop": 27.4364,
+          "straight_line": 29.437,
+          "cold_line": 46.4393,
+          "decode": 16.4388,
+          "fetch": 4.3827,
+          "inst_bytes_buf": 3.1432,
+          "exec_check": 2.2781
+        },
+        "reproductions": {
+          "hot_loop": 2,
+          "straight_line": 2,
+          "cold_line": 2,
+          "decode": 3,
+          "fetch": 3,
+          "inst_bytes_buf": 3,
+          "exec_check": 2
+        }
+      },
+      {
+        "name": "pair-1-before",
+        "minima": {
+          "hot_loop": 30.5729,
+          "straight_line": 32.4499,
+          "cold_line": 51.3036,
+          "decode": 16.5194,
+          "fetch": 8.9876,
+          "inst_bytes_buf": 3.3441,
+          "exec_check": 2.1836
+        },
+        "reproductions": {
+          "hot_loop": 2,
+          "straight_line": 2,
+          "cold_line": 2,
+          "decode": 1,
+          "fetch": 2,
+          "inst_bytes_buf": 1,
+          "exec_check": 1
+        }
+      },
+      {
+        "name": "pair-2-before",
+        "minima": {
+          "hot_loop": 30.9166,
+          "straight_line": 32.6554,
+          "cold_line": 49.5405,
+          "decode": 16.4045,
+          "fetch": 8.9515,
+          "inst_bytes_buf": 3.1439,
+          "exec_check": 2.2005
+        },
+        "reproductions": {
+          "hot_loop": 3,
+          "straight_line": 2,
+          "cold_line": 2,
+          "decode": 3,
+          "fetch": 3,
+          "inst_bytes_buf": 2,
+          "exec_check": 1
+        }
+      },
+      {
+        "name": "pair-2-after",
+        "minima": {
+          "hot_loop": 27.2628,
+          "straight_line": 29.276,
+          "cold_line": 45.8669,
+          "decode": 16.3157,
+          "fetch": 4.3866,
+          "inst_bytes_buf": 3.1524,
+          "exec_check": 1.9611
+        },
+        "reproductions": {
+          "hot_loop": 6,
+          "straight_line": 2,
+          "cold_line": 2,
+          "decode": 3,
+          "fetch": 7,
+          "inst_bytes_buf": 6,
+          "exec_check": 1
+        }
+      },
+      {
+        "name": "pair-3-after",
+        "minima": {
+          "hot_loop": 27.203,
+          "straight_line": 29.7415,
+          "cold_line": 45.7781,
+          "decode": 16.3188,
+          "fetch": 4.3829,
+          "inst_bytes_buf": 3.1721,
+          "exec_check": 1.9738
+        },
+        "reproductions": {
+          "hot_loop": 3,
+          "straight_line": 3,
+          "cold_line": 3,
+          "decode": 2,
+          "fetch": 4,
+          "inst_bytes_buf": 4,
+          "exec_check": 2
+        }
+      },
+      {
+        "name": "pair-3-before",
+        "minima": {
+          "hot_loop": 30.5246,
+          "straight_line": 32.2754,
+          "cold_line": 50.5778,
+          "decode": 16.336,
+          "fetch": 8.9506,
+          "inst_bytes_buf": 3.1665,
+          "exec_check": 2.4793
+        },
+        "reproductions": {
+          "hot_loop": 2,
+          "straight_line": 2,
+          "cold_line": 3,
+          "decode": 4,
+          "fetch": 3,
+          "inst_bytes_buf": 2,
+          "exec_check": 1
+        }
+      }
+    ],
+    "rounds": [
+      {
+        "usable": false,
+        "delta": {
+          "hot_loop": -10.526954235337694,
+          "straight_line": -9.027220226230725,
+          "cold_line": -5.980552881420098,
+          "decode": 0.15834444789555313,
+          "fetch": -50.92269494027648,
+          "inst_bytes_buf": 0.012722646310425745,
+          "exec_check": -10.446132156987586
+        }
+      },
+      {
+        "usable": false,
+        "delta": {
+          "hot_loop": -10.259085660830348,
+          "straight_line": -9.284774375267713,
+          "cold_line": -9.481400915335382,
+          "decode": -0.48791118321488414,
+          "fetch": -51.23614758111176,
+          "inst_bytes_buf": -6.0075954666427345,
+          "exec_check": 4.327715698845913
+        }
+      },
+      {
+        "usable": false,
+        "delta": {
+          "hot_loop": -11.818246508348263,
+          "straight_line": -10.348671276419829,
+          "cold_line": -7.4153470392910865,
+          "decode": -0.5413148831113324,
+          "fetch": -50.99592247109423,
+          "inst_bytes_buf": 0.27036483348708007,
+          "exec_check": -10.879345603271972
+        }
+      },
+      {
+        "usable": false,
+        "delta": {
+          "hot_loop": -10.88171507570943,
+          "straight_line": -7.85087094195579,
+          "cold_line": -9.48973660380642,
+          "decode": -0.10528893241918968,
+          "fetch": -51.03233302795343,
+          "inst_bytes_buf": 0.17685141323227072,
+          "exec_check": -20.388819424837646
+        }
+      }
+    ],
+    "median": {},
+    "eligible_for_review": false,
+    "release_accepted": false,
+    "exe_sha": {
+      "before": "d9519c30883d862261e91dadb25279c9bdbe313e211554105f889550381c2c56",
+      "after": "cce07386c391e2e68482f4699e7ef38adc7cfdbbd087205221dea1ae100bebc0"
+    },
+    "text_size_change": {
+      "bytes": 2512,
+      "percent": 0.23956847156841052
+    },
+    "timing_eligible": false
+  },
+  "raw_streams": {
+    "pair-0-after.out": [
+      "remu64-bench 1",
+      "protocol: warmup=1 passes=9 interleaved=1",
+      "workload: hot_loop insns=3000000 samples=27.2908,27.3929,27.8945,28.3177,29.0387,28.1900,28.1531,28.0721,29.4703",
+      "workload: straight_line insns=3000000 samples=29.7591,29.3470,31.9799,31.3358,31.4176,32.9180,31.6517,32.0435,31.3579",
+      "workload: cold_line insns=3000000 samples=46.7458,46.6831,49.3833,49.1871,52.6187,50.5074,50.4036,49.0339,51.5465",
+      "workload: decode insns=12000000 samples=16.4459,16.4952,17.0463,17.0271,17.9268,17.4387,17.2035,16.9348,17.0113",
+      "workload: fetch insns=30000000 samples=4.3881,4.3962,4.5170,4.5542,5.1731,4.6407,4.6134,4.5904,4.5366",
+      "workload: inst_bytes_buf insns=100000000 samples=3.1444,3.1512,3.2651,3.2145,3.4624,3.2662,3.2338,3.2404,3.2581",
+      "workload: exec_check insns=50000000 samples=1.9692,2.1212,2.2157,2.0725,2.2615,2.1511,2.1132,2.0223,2.8618"
+    ],
+    "pair-0-before.out": [
+      "remu64-bench 1",
+      "protocol: warmup=1 passes=9 interleaved=1",
+      "workload: hot_loop insns=3000000 samples=30.7786,30.5017,32.2503,31.6930,34.8671,34.0229,43.1033,43.8150,33.3722",
+      "workload: straight_line insns=3000000 samples=32.2764,32.2591,35.3351,34.7717,42.8950,35.2581,47.1815,34.9634,34.6160",
+      "workload: cold_line insns=3000000 samples=49.8189,49.6526,70.5643,53.1895,54.6774,53.8316,59.1734,53.4116,52.7939",
+      "workload: decode insns=12000000 samples=16.4316,16.4199,17.0575,17.0402,17.3248,17.2569,17.5779,17.1618,17.0636",
+      "workload: fetch insns=30000000 samples=8.9412,9.3661,9.4162,9.2584,9.2394,9.6792,9.3003,9.2737,9.4834",
+      "workload: inst_bytes_buf insns=100000000 samples=3.1440,3.2970,3.3065,3.2444,3.2483,3.2339,3.2321,3.2441,3.2384",
+      "workload: exec_check insns=50000000 samples=2.1989,2.2908,2.4612,2.3613,2.3750,3.0778,2.3757,2.3932,2.2927"
+    ],
+    "pair-1-after.out": [
+      "remu64-bench 1",
+      "protocol: warmup=1 passes=9 interleaved=1",
+      "workload: hot_loop insns=3000000 samples=27.4364,27.5613,32.4995,28.9360,53.0014,45.3894,39.3327,35.6353,34.5849",
+      "workload: straight_line insns=3000000 samples=29.5947,29.4370,40.1129,33.2040,56.6486,47.6426,38.7201,36.6680,37.0224",
+      "workload: cold_line insns=3000000 samples=46.4393,46.8710,56.0752,51.8443,77.3967,76.0958,63.0152,57.6004,63.1618",
+      "workload: decode insns=12000000 samples=16.4388,16.7024,17.1765,20.7744,23.4713,21.4536,19.9119,19.1892,20.7049",
+      "workload: fetch insns=30000000 samples=4.3827,4.4032,4.5940,5.5741,5.2635,5.9391,5.0297,4.9617,4.9269",
+      "workload: inst_bytes_buf insns=100000000 samples=3.1432,3.1541,3.2813,3.7904,3.7026,3.6156,3.6792,3.4859,3.7912",
+      "workload: exec_check insns=50000000 samples=2.2781,2.3685,2.4082,3.5528,3.1399,2.8761,3.0218,2.7789,3.1858"
+    ],
+    "pair-1-before.out": [
+      "remu64-bench 1",
+      "protocol: warmup=1 passes=9 interleaved=1",
+      "workload: hot_loop insns=3000000 samples=30.5934,30.5729,44.5062,40.0444,46.5663,51.7554,44.9699,47.1140,41.5922",
+      "workload: straight_line insns=3000000 samples=32.4960,32.4499,43.6025,48.2557,49.6851,64.2710,44.3180,52.8935,43.3876",
+      "workload: cold_line insns=3000000 samples=51.4684,51.3036,66.9325,67.0011,65.1688,89.9866,69.6454,80.2151,57.4545",
+      "workload: decode insns=12000000 samples=16.5194,17.5736,19.7201,20.7430,20.3056,23.4204,20.0388,21.4770,17.8772",
+      "workload: fetch insns=30000000 samples=8.9876,10.4092,10.1067,9.9342,10.4090,11.0781,10.3131,10.7378,9.4161",
+      "workload: inst_bytes_buf insns=100000000 samples=3.3441,4.1121,3.6679,3.6743,3.8892,3.7620,3.7709,3.9813,3.5239",
+      "workload: exec_check insns=50000000 samples=2.1836,2.9031,2.7858,3.0115,3.0283,3.0303,3.1545,3.9471,3.1231"
+    ],
+    "pair-2-after.out": [
+      "remu64-bench 1",
+      "protocol: warmup=1 passes=9 interleaved=1",
+      "workload: hot_loop insns=3000000 samples=27.5013,27.2628,28.7079,29.5844,28.4331,28.1350,28.3924,28.2817,28.7351",
+      "workload: straight_line insns=3000000 samples=29.7867,29.2760,31.3051,31.3416,31.5928,31.5174,33.0668,31.2994,32.2299",
+      "workload: cold_line insns=3000000 samples=46.2855,45.8669,48.3570,49.8641,49.6416,50.8243,48.5677,48.8975,50.1128",
+      "workload: decode insns=12000000 samples=16.3907,16.3157,19.4485,17.2863,17.1403,16.8743,17.1346,17.8930,17.3117",
+      "workload: fetch insns=30000000 samples=4.3940,4.3866,5.2343,4.5604,4.5305,4.5163,4.6447,4.5753,4.5189",
+      "workload: inst_bytes_buf insns=100000000 samples=3.1524,3.1678,3.4001,3.2420,3.2194,3.2377,3.3475,3.3607,3.2128",
+      "workload: exec_check insns=50000000 samples=1.9611,2.1133,2.0990,2.1020,2.1067,2.1154,2.7057,2.2493,2.1067"
+    ],
+    "pair-2-before.out": [
+      "remu64-bench 1",
+      "protocol: warmup=1 passes=9 interleaved=1",
+      "workload: hot_loop insns=3000000 samples=30.9166,30.9924,34.2365,33.9705,33.8165,36.5703,32.0502,33.4139,43.9791",
+      "workload: straight_line insns=3000000 samples=32.7007,32.6554,36.0313,34.6974,35.9644,37.8431,35.9075,38.3023,44.2126",
+      "workload: cold_line insns=3000000 samples=49.5739,49.5405,53.3414,59.7019,54.3861,54.7987,52.5305,53.1627,53.8417",
+      "workload: decode insns=12000000 samples=16.4267,16.4045,17.4156,17.6679,20.1132,17.3674,16.6675,18.0911,17.7183",
+      "workload: fetch insns=30000000 samples=8.9515,9.5183,9.5970,9.3919,10.0365,9.5350,9.4125,9.3574,9.9698",
+      "workload: inst_bytes_buf insns=100000000 samples=3.1439,3.3308,3.3439,3.3462,3.3102,3.2351,3.3067,3.3149,3.3721",
+      "workload: exec_check insns=50000000 samples=2.2005,2.4051,2.4452,2.4726,2.8436,2.3658,2.3853,2.4183,2.4110"
+    ],
+    "pair-3-after.out": [
+      "remu64-bench 1",
+      "protocol: warmup=1 passes=9 interleaved=1",
+      "workload: hot_loop insns=3000000 samples=27.2030,28.0052,34.5803,27.8676,30.2237,30.0074,30.0595,31.1255,30.0112",
+      "workload: straight_line insns=3000000 samples=29.7415,30.0094,31.4382,29.9507,31.5986,33.0425,33.5481,32.6244,31.8759",
+      "workload: cold_line insns=3000000 samples=45.7781,46.3739,50.3094,47.0819,50.0666,49.3087,49.1755,51.4909,49.4073",
+      "workload: decode insns=12000000 samples=16.3188,16.5037,17.7869,17.4721,17.3948,17.7937,17.2080,17.2639,18.0241",
+      "workload: fetch insns=30000000 samples=4.3829,4.4276,4.6625,4.5653,4.6237,4.6300,4.9423,4.6245,4.5766",
+      "workload: inst_bytes_buf insns=100000000 samples=3.1721,3.1976,3.3429,3.2900,3.3705,3.4776,3.3657,3.3288,3.3481",
+      "workload: exec_check insns=50000000 samples=1.9738,2.1819,2.0346,2.1584,2.1014,2.3692,2.2243,2.1258,2.0962"
+    ],
+    "pair-3-before.out": [
+      "remu64-bench 1",
+      "protocol: warmup=1 passes=9 interleaved=1",
+      "workload: hot_loop insns=3000000 samples=30.5751,30.5246,32.3517,33.1961,35.9536,32.2935,40.8772,32.5595,36.0644",
+      "workload: straight_line insns=3000000 samples=32.3620,32.2754,35.0559,36.1360,35.7828,35.1186,46.8651,50.3316,34.9033",
+      "workload: cold_line insns=3000000 samples=50.6287,50.5778,54.4079,62.3553,54.6423,51.2085,54.5510,54.5101,55.0908",
+      "workload: decode insns=12000000 samples=16.4017,16.3360,16.4954,17.6349,17.4077,16.8734,17.3715,17.3451,18.2122",
+      "workload: fetch insns=30000000 samples=8.9506,9.3890,9.1112,9.5111,9.9171,9.4712,9.4141,9.9582,9.6064",
+      "workload: inst_bytes_buf insns=100000000 samples=3.1665,3.3424,3.2660,3.3495,3.3650,3.3411,3.3313,3.5632,3.3644",
+      "workload: exec_check insns=50000000 samples=2.4793,2.6502,2.6140,3.4945,2.7417,2.6782,2.9100,2.8986,2.6504"
+    ]
+  },
+  "deployment_trial": {
+    "scope": "independent real metered-clone and precise-refusal external consumer; all four lanes validate the full golden checkpoint tuple, no trace or peer-time comparison",
+    "executables": {
+      "base": "cd5bae59d798573681ea5ec4619b3ebcb85b9bcdb6143011a3cace4b1af2949d",
+      "both": "01f330202fd0e2efa7f431ad8014d14a12778d0e918ce5af7ea39e8a656cc476",
+      "wrong-witness": "9a22ea15736356c1c5f24b9105eb4791789c01c33a99f2f221af7edaf343f3ce"
+    },
+    "source": "43d00fb6ff280aad9b0d09e8f8116f5d4d1274d9c29cfb2d3839c1bc64111943",
+    "fixed_data": "d60a750972d7322af43aa8c3f59fae6cb411b8f487be45bcb1d3124787e36216",
+    "rows_per_process": 31136,
+    "matched_pairs": 24,
+    "dense": 24,
+    "external_overlap_pairs": 0,
+    "med_pct": {
+      "cpu_ns": -6.666666666666665,
+      "cycles": -7.194238105308359,
+      "owned": -10.343351478312961,
+      "cow-a": -6.880172990253886,
+      "cow-b": -6.952310006486979,
+      "cow-retry": -6.583525742200614
+    },
+    "p95_pct": {
+      "cpu_ns": -6.521739130434778,
+      "cycles": -5.642133708888197,
+      "owned": -8.574451181611241,
+      "cow-a": -5.589343849408957,
+      "cow-b": -6.025287801974222,
+      "cow-retry": -5.547612239062049
+    },
+    "cpu_evidence": true,
+    "snapshot_guard": true,
+    "wall_eligible": true,
+    "eligible_for_stock": true,
+    "release": false
+  },
+  "scope": "Only the distinct deployment trial passed. Stock minima/ratios are not release evidence; the canonical follow-up did not run. No measured cause assigned to noise."
+}

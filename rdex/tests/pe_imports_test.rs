@@ -996,3 +996,46 @@ fn a_va_based_delay_descriptor_left_out_names_its_name_field_a_va() {
     );
     assert!(!entry.message.contains("at RVA"), "{}", entry.message);
 }
+
+#[test]
+fn incomplete_install_keeps_both_import_tables_unchanged_until_retry() -> anyhow::Result<()> {
+    use rdex::{Budget, IncompleteEnvironmentInstall};
+    let (file, regular, delay) = image_with_delay_imports(8);
+    let pe = PeProcess::from_bytes("staged-imports.dll", &file)?;
+    let mut exec = FunctionExecutor::new(&pe)?;
+    let slots = [
+        regular.slot_of("GetCurrentThreadId"),
+        delay.slot_of("GetCurrentThreadId"),
+        delay.slot_of("SomeApiNobodyHasWritten"),
+        delay.ordinal_slot_of("WS2_32.dll", 115),
+    ]
+    .map(|rva| pe.base() + u64::from(rva));
+    let values = |e: &FunctionExecutor<'_>| slots.map(|slot| slot_value(e, slot));
+    let original = values(&exec);
+    // Let trampoline mapping succeed, but not the following heap mapping.
+    let cap = exec.budget_spent()?.host_bytes + exec.vm_context.layout.trampolines().size;
+    exec.set_budget(Budget {
+        host_bytes: Some(cap),
+        ..Default::default()
+    })?;
+    assert!(exec.install_windows_environment().is_err());
+    exec.clear_budget()?;
+    assert!(
+        exec.bind_pe_imports(pe.image())
+            .unwrap_err()
+            .is::<IncompleteEnvironmentInstall>()
+    );
+    assert!(
+        exec.bind_pe_delay_imports(pe.image())
+            .unwrap_err()
+            .is::<IncompleteEnvironmentInstall>()
+    );
+    assert_eq!(values(&exec), original);
+    exec.install_windows_environment()?;
+    assert_eq!(exec.bind_pe_imports(pe.image())?.len(), 1);
+    assert_eq!(exec.bind_pe_delay_imports(pe.image())?.len(), 3);
+    for (after, before) in values(&exec).into_iter().zip(original) {
+        assert_ne!(after, before);
+    }
+    Ok(())
+}
