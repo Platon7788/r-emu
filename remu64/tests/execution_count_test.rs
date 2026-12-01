@@ -152,6 +152,80 @@ fn subpage_external_permissions_hold_for_cold_cached_and_invalid_decodes() {
     reject(&mut e, ip + 1); // Decode-time invalid still consumes these bytes.
 }
 
+#[test]
+fn one_homogeneous_fetch_needs_no_duplicate_point_query() {
+    let mut e = engine();
+    let ip = PAGE + 0x40;
+    e.memory.write(ip, &[0xb8, 42, 0, 0, 0]).unwrap();
+    // The safe shortcut is needed on both a cold decoder and a cache hit.
+    for _ in 0..2 {
+        e.reg_write(Register::RAX, 0);
+        e.memory.permission_queries.borrow_mut().clear();
+        e.memory.read_ranges.borrow_mut().clear();
+        e.emu_start(ip, 0, 0, 1).unwrap();
+        assert_eq!(e.reg_read(Register::RAX), 42);
+        assert_eq!(*e.memory.read_ranges.borrow(), [(ip, 16)]);
+        assert_eq!(
+            *e.memory.permission_queries.borrow(),
+            [ip],
+            "the initial point check and the post-fetch span prove the instruction"
+        );
+    }
+}
+
+#[test]
+fn continuation_fetch_hook_can_revoke_the_already_fetched_first_page() {
+    struct RevokeOnContinuation;
+
+    impl HookManager<ObservedMemory> for RevokeOnContinuation {
+        fn on_fetch(
+            &mut self,
+            engine: &mut Engine<ObservedMemory>,
+            address: u64,
+            _: usize,
+        ) -> Result<()> {
+            if address == FIRST_UNMAPPED {
+                engine
+                    .memory
+                    .protect(PAGE, 0x1000, Permission::READ | Permission::WRITE)?;
+            }
+            Ok(())
+        }
+    }
+
+    for warmed in [false, true] {
+        let mut e = engine();
+        e.memory
+            .map(FIRST_UNMAPPED, 0x1000, Permission::ALL)
+            .unwrap();
+        let ip = FIRST_UNMAPPED - 2;
+        e.memory.write(ip, &[0xb8, 42, 0, 0, 0]).unwrap();
+        if warmed {
+            e.emu_start(ip, 0, 0, 1).unwrap();
+        }
+        let spent = e.budget_spent().unwrap().instructions;
+        e.reg_write(Register::RAX, 0);
+        e.memory.read_ranges.borrow_mut().clear();
+        let result = e.emu_start_with_hooks(ip, 0, 0, 1, &mut RevokeOnContinuation);
+        assert!(
+            matches!(
+                result,
+                Err(EmulatorError::PermissionDenied {
+                    address, size: 1, kind: AccessKind::Fetch
+                }) if address == ip
+            ),
+            "cache warmed={warmed}: {result:?}"
+        );
+        assert_eq!(
+            *e.memory.read_ranges.borrow(),
+            [(ip, 2), (FIRST_UNMAPPED, 16)]
+        );
+        assert_eq!(e.reg_read(Register::RAX), 0);
+        assert_eq!(e.reg_read(Register::RIP), ip);
+        assert_eq!(e.budget_spent().unwrap().instructions, spent);
+    }
+}
+
 fn engine() -> Engine<ObservedMemory> {
     let mut memory = ObservedMemory::default();
     memory.map(PAGE, 0x1000, Permission::ALL).unwrap();

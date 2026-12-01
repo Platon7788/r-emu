@@ -2415,7 +2415,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // faults). An instruction that straddles a page boundary reaches
             // this for its continuation page too, so the same hook that can
             // make the first page executable can fix that one as well.
-            self.check_executable(next_addr)?;
+            //
+            // For a single fetched window a fresh homogeneous span can
+            // prove both the start byte and every potential decoded byte.
+            // There are no hooks between this proof and the decoder. Never
+            // reuse it on a later chunk: its fetch/repair hooks may revoke
+            // the first chunk's rights, including on a decode-cache hit.
+            let proven_single_fetch = inst_len == 0
+                && matches!(
+                    self.engine.memory.permission_span(next_addr),
+                    PermissionSpan::Mapped { end, permissions }
+                        if end.checked_sub(next_addr).is_some_and(|n| n >= wanted as u64)
+                            && permissions.contains(Permission::EXEC)
+                );
+            if !proven_single_fetch {
+                self.check_executable(next_addr)?;
+            }
 
             // That check can run the fault hooks too, so it is another place a
             // consumer can ask to stop before this instruction executes.
@@ -2471,7 +2486,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     .decode_cache
                     .lookup(rip, bitness, &inst_bytes[..inst_len])
             {
-                self.validate_instruction_execute(first, &restarts, inst.len())?;
+                if !proven_single_fetch {
+                    self.validate_instruction_execute(first, &restarts, inst.len())?;
+                }
                 return Ok(DecodeOutcome::Decoded(inst));
             }
 
@@ -2482,7 +2499,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
             match decoder.last_error() {
                 iced_x86::DecoderError::None => {
-                    self.validate_instruction_execute(first, &restarts, inst.len())?;
+                    if !proven_single_fetch {
+                        self.validate_instruction_execute(first, &restarts, inst.len())?;
+                    }
                     // Only the instruction's own `inst.len()` bytes are what
                     // the cache compares, even though a fixed-width prefix of
                     // the buffer is what gets stored: the tail of the fetch
@@ -2504,7 +2523,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // iced still reports how many bytes it consumed before
                     // giving up, which is what lets `on_invalid` skip past
                     // undecodable bytes instead of the run dying here.
-                    self.validate_instruction_execute(first, &restarts, inst.len())?;
+                    if !proven_single_fetch {
+                        self.validate_instruction_execute(first, &restarts, inst.len())?;
+                    }
                     return Ok(DecodeOutcome::Invalid { len: inst.len() });
                 }
                 iced_x86::DecoderError::NoMoreBytes => {
