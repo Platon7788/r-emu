@@ -148,7 +148,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Decoder, DecoderOptions};
 
-use crate::mode32::host_supports_mode32;
 use crate::stack32::verify_codes32;
 use crate::state::RCX_INDEX;
 use crate::{
@@ -1380,13 +1379,11 @@ impl Roster32 {
 /// Every row's destination is `EBX`, drawn full width and compared full width.
 #[test]
 fn bmi_at_bitness_32() {
-    if !host_supports_mode32() || !host_has_bmi1() || !host_has_bmi2() {
+    if !host_has_bmi1() || !host_has_bmi2() {
         return;
     }
     let r = mode32_roster();
-    let mut h = Harness::new();
-    h.run_all(r.cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::Bmi, r.cases);
 }
 
 /// The roster [`bmi_at_bitness_32`] runs. Split out so the whole-file

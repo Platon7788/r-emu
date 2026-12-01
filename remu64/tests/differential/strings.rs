@@ -58,7 +58,6 @@
 //! `main.rs` checks each of those was reached rather than assuming it.
 
 use super::state::{DF, Rng, X86State};
-use crate::mode32::host_supports_mode32;
 use crate::{Case, Harness, asm};
 use iced_x86::code_asm::*;
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
@@ -584,9 +583,13 @@ fn run_mode32(repeat: Repeat) {
         .map(|(name, bytes, plan)| Case::string_mode32(name, bytes, plan))
         .collect();
     assert!(!cases.is_empty(), "empty Mode32 string roster");
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    let group = match repeat {
+        Repeat::Once => crate::FixedGroup::StringOnce,
+        Repeat::Always => crate::FixedGroup::StringRep,
+        Repeat::WhileEqual => crate::FixedGroup::StringRepe,
+        Repeat::WhileNotEqual => crate::FixedGroup::StringRepne,
+    };
+    crate::run_fixed_group(group, cases);
 }
 
 // ---------------------------------------------------------------------------
@@ -685,33 +688,21 @@ fn string_repne_addr32() {
 
 #[test]
 fn string_single_mode32() {
-    if !host_supports_mode32() {
-        return;
-    }
     run_mode32(Repeat::Once);
 }
 
 #[test]
 fn string_rep_mode32() {
-    if !host_supports_mode32() {
-        return;
-    }
     run_mode32(Repeat::Always);
 }
 
 #[test]
 fn string_repe_mode32() {
-    if !host_supports_mode32() {
-        return;
-    }
     run_mode32(Repeat::WhileEqual);
 }
 
 #[test]
 fn string_repne_mode32() {
-    if !host_supports_mode32() {
-        return;
-    }
     run_mode32(Repeat::WhileNotEqual);
 }
 

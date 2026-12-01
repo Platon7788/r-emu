@@ -106,7 +106,10 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_X87_IO (FIRST_FCMOV + 8)
 #define FIRST_X87_ENV (FIRST_X87_IO + 32)
 #define FIRST_STACK (FIRST_X87_ENV + 8 + 14 + 10 + 1)
-#define FORM_COUNT (FIRST_STACK + 36)
+#define FIRST_SCALAR (FIRST_STACK + 36)
+#define MXCSR_FORM (FIRST_SCALAR + 41)
+#define FIRST_STRING (MXCSR_FORM + 1)
+#define FORM_COUNT (FIRST_STRING + 36)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -396,8 +399,6 @@ static size_t x87_env_image(uint8_t *dst, unsigned id) {
 #undef DISP
 }
 
-// Build the complete fixed catalogue before accepting any input. The host
-// mappings have no execute permission; the mapped guest code is never writable.
 /* Closed numeric stack operations. POP ESP may produce any register
    value, but no fixture uses it for a later access. Only the fixed
    leave sequence reads a derived pointer, always in the data window. */
@@ -439,6 +440,72 @@ static size_t stack_image(uint8_t *dst, unsigned id) {
 #undef BYTES
 }
 
+/* Only compiled images can be selected. No guest addresses or instruction
+   bytes are accepted from the request. Absolute operands name the data page. */
+static const struct { uint8_t length, bytes[8]; } scalar_images[] = {
+    /* BMI: fixed register-only encodings, in original roster order. */
+    {5, {0xc4, 0xe2, 0x78, 0xf2, 0xd9}},
+    {5, {0xc4, 0xe2, 0x70, 0xf7, 0xd8}},
+    {5, {0xc4, 0xe2, 0x60, 0xf3, 0xd8}},
+    {5, {0xc4, 0xe2, 0x60, 0xf3, 0xd0}},
+    {5, {0xc4, 0xe2, 0x60, 0xf3, 0xc8}},
+    {5, {0xc4, 0xe2, 0x70, 0xf5, 0xd8}},
+    {5, {0xc4, 0xe2, 0x73, 0xf6, 0xde}},
+    {5, {0xc4, 0xe2, 0x7b, 0xf5, 0xd9}},
+    {5, {0xc4, 0xe2, 0x7a, 0xf5, 0xd9}},
+    {6, {0xc4, 0xe3, 0x7b, 0xf0, 0xd8, 0x25}},
+    {5, {0xc4, 0xe2, 0x72, 0xf7, 0xd8}},
+    {5, {0xc4, 0xe2, 0x71, 0xf7, 0xd8}},
+    {5, {0xc4, 0xe2, 0x73, 0xf7, 0xd8}},
+    /* LEA: 16-bit address, with 32-bit and 16-bit destinations. */
+    {3, {0x67, 0x8d, 0x00}},
+    {3, {0x67, 0x8d, 0x01}},
+    {3, {0x67, 0x8d, 0x02}},
+    {3, {0x67, 0x8d, 0x03}},
+    {5, {0x67, 0x8d, 0x84, 0x00, 0x80}},
+    {5, {0x67, 0x8d, 0x85, 0x00, 0x80}},
+    {5, {0x67, 0x8d, 0x86, 0x00, 0x80}},
+    {5, {0x67, 0x8d, 0x87, 0x00, 0x80}},
+    {4, {0x67, 0x8d, 0x40, 0xff}},
+    {4, {0x66, 0x67, 0x8d, 0x00}},
+    {6, {0x66, 0x67, 0x8d, 0x85, 0x00, 0x80}},
+    {5, {0x67, 0x8d, 0x06, 0x34, 0xf2}},
+    /* Fixed source/destination at entry ESP+40h. */
+    {6, {0x8d, 0x5c, 0x24, 0x40, 0xff, 0x33}},
+    {6, {0x8d, 0x5c, 0x24, 0x40, 0x8f, 0x03}},
+    /* Operand-size-prefixed ARPL. */
+    {3, {0x66, 0x63, 0xd1}},
+    /* ARPL register and fixed DATA+500h. */
+    {2, {0x63, 0xc3}},
+    {2, {0x63, 0xf7}},
+    {6, {0x63, 0x05, 0x00, 0x05, 0x00, 0x20}},
+    /* Absolute ModRM operands at DATA+500h. */
+    {6, {0x8b, 0x0d, 0x00, 0x05, 0x00, 0x20}},
+    {6, {0x89, 0x0d, 0x00, 0x05, 0x00, 0x20}},
+    {6, {0x03, 0x05, 0x00, 0x05, 0x00, 0x20}},
+    {6, {0x01, 0x05, 0x00, 0x05, 0x00, 0x20}},
+    /* Accumulator moffs forms, all at DATA+520h. */
+    {5, {0xa0, 0x20, 0x05, 0x00, 0x20}},
+    {6, {0x66, 0xa1, 0x20, 0x05, 0x00, 0x20}},
+    {5, {0xa1, 0x20, 0x05, 0x00, 0x20}},
+    {5, {0xa2, 0x20, 0x05, 0x00, 0x20}},
+    {6, {0x66, 0xa3, 0x20, 0x05, 0x00, 0x20}},
+    {5, {0xa3, 0x20, 0x05, 0x00, 0x20}},
+};
+C_ASSERT(ARRAYSIZE(scalar_images) == MXCSR_FORM - FIRST_SCALAR);
+C_ASSERT(DATA == 0x20000000u); /* embedded disp32 and moffs operands */
+
+/* Each family has three fixed operand sizes (byte/word/dword). Input
+   can select neither an opcode nor an address for a string operation. */
+typedef struct { uint8_t prefix, byte_opcode, src, dst; } StringShape;
+static const StringShape string_shapes[] = {
+    {0,0xa4,1,1}, {0,0xaa,0,1}, {0,0xac,1,0}, {0,0xae,0,1}, {0,0xa6,1,1},
+    {0xf3,0xa4,1,1}, {0xf3,0xaa,0,1}, {0xf3,0xac,1,0},
+    {0xf3,0xae,0,1}, {0xf3,0xa6,1,1}, {0xf2,0xae,0,1}, {0xf2,0xa6,1,1},
+};
+C_ASSERT(ARRAYSIZE(string_shapes) * 3 == FORM_COUNT - FIRST_STRING);
+
+// Build the complete catalogue before reading any requests.
 static void build_images(void) {
     DWORD old;
     code = VirtualAlloc(NULL, FORM_COUNT * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -562,8 +629,31 @@ static void build_images(void) {
             n = x87_io_image(image, i);
         } else if (i < FIRST_STACK) {
             n = x87_env_image(image, i);
-        } else {
+        } else if (i < FIRST_SCALAR) {
             n = stack_image(image, i);
+        } else if (i < MXCSR_FORM) {
+            unsigned k = i - FIRST_SCALAR;
+            n = scalar_images[k].length;
+            require(n > 0 && n <= sizeof(scalar_images[k].bytes), "invalid scalar fixture size");
+            memcpy(image, scalar_images[k].bytes, n);
+        } else if (i == MXCSR_FORM) {
+            /* Store a valid constant MXCSR, load it, then expose its value in
+               the original output slot. Neither operand is supplied by input. */
+            static const uint8_t bytes[] = {
+                0xc7,0x84,0x24,0x20,0xf9,0xff,0xff,0xb5,0x1f,0,0,
+                0x0f,0xae,0x94,0x24,0x20,0xf9,0xff,0xff,
+                0x0f,0xae,0x9c,0x24,0x40,0xf9,0xff,0xff
+            };
+            n = sizeof(bytes);
+            memcpy(image, bytes, n);
+        } else {
+            unsigned k = i - FIRST_STRING;
+            const StringShape *string_form = &string_shapes[k / 3];
+            unsigned width = k % 3; /* byte, word, dword */
+            n = 0;
+            if (string_form->prefix) image[n++] = string_form->prefix;
+            if (width == 1) image[n++] = 0x66;
+            image[n++] = string_form->byte_opcode + (width != 0);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -623,6 +713,14 @@ static void observe(const Request *q, Reply *o) {
     require(f < FORM_COUNT && q->gpr[4] == DATA + 0xc00 && (q->flags & ~0xcd5u) == 0x202u &&
                 (q->mxcsr & ~0x603fu) == 0x1f80u,
             "invalid form or state");
+    if (f >= FIRST_STRING) {
+        const StringShape *string_form = &string_shapes[(f - FIRST_STRING) / 3];
+        /* The original generator's maxima are 24 iterations, four bytes
+           each. These fixed starts fit the window in either direction. */
+        require((!string_form->prefix || q->gpr[1] <= 24) &&
+                (!string_form->src || q->gpr[6] == DATA + 0x500) &&
+                (!string_form->dst || q->gpr[7] == DATA + 0x700), "invalid string window or count");
+    }
     if (mapped != f) {
         if (mapped < FORM_COUNT)
             CHECK(WHvUnmapGpaRange(part, CODE, PAGE));
@@ -729,7 +827,7 @@ int main(void) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 7, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 8, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;

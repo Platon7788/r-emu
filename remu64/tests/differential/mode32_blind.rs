@@ -429,9 +429,6 @@ fn the_implicit_and_explicit_addresses_under_67_fault_below_64k() {
 /// 16-bit-destination forms.
 #[test]
 fn lea_under_67_computes_a_sixteen_bit_address() {
-    if !host_supports_mode32() {
-        return;
-    }
     const BX: Option<usize> = Some(RBX_INDEX);
     const BP: Option<usize> = Some(RBP_INDEX);
     const SI: Option<usize> = Some(RSI_INDEX);
@@ -529,9 +526,7 @@ fn lea_under_67_computes_a_sixteen_bit_address() {
     cases.push(Case::mode32("mode32 lea eax,[0F234h]", bytes));
 
     assert_eq!(cases.len(), 12);
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::Lea16, cases);
 }
 
 // ---------------------------------------------------------------------------

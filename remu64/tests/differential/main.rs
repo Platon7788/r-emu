@@ -3814,9 +3814,27 @@ enum FixedGroup {
     StackFrame,
     StackAll,
     StackNested,
+    Bmi,
+    Lea16,
+    StackMemory,
+    ArplWord,
+    Arpl,
+    Absolute,
+    Moffs,
+    Mxcsr,
+    StringOnce,
+    StringRep,
+    StringRepe,
+    StringRepne,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
+    run_fixed_group_with(group, |_| cases);
+}
+
+/// Cases that embed an absolute operand must assemble it after selecting the
+/// backend. On the fallback path this is still the actual legacy data page.
+fn run_fixed_group_with(group: FixedGroup, build: impl FnOnce(&mut Harness) -> Vec<Case>) {
     #[cfg(target_env = "msvc")]
     let worker = fixed_whp::WhpWorker::try_build();
     #[cfg(target_env = "msvc")]
@@ -3863,16 +3881,29 @@ fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
         FixedGroup::StackFrame => 402..405,
         FixedGroup::StackAll => 405..409,
         FixedGroup::StackNested => 409..415,
+        FixedGroup::Bmi => 415..428,
+        FixedGroup::Lea16 => 428..440,
+        FixedGroup::StackMemory => 440..442,
+        FixedGroup::ArplWord => 442..443,
+        FixedGroup::Arpl => 443..446,
+        FixedGroup::Absolute => 446..450,
+        FixedGroup::Moffs => 450..456,
+        FixedGroup::Mxcsr => 456..457,
+        FixedGroup::StringOnce => 457..472,
+        FixedGroup::StringRep => 472..481,
+        FixedGroup::StringRepe => 481..487,
+        FixedGroup::StringRepne => 487..493,
     };
     let count = forms.len();
-    #[cfg(target_env = "msvc")]
-    let extra: usize = cases.iter().map(|case| case.cl_cf_tail.len()).sum();
-    assert_eq!(cases.len(), count, "{group:?} roster");
     let mut h = Harness::new();
     #[cfg(target_env = "msvc")]
     {
         h.fixed_whp = worker.map(|worker| (worker, forms));
     }
+    let cases = build(&mut h);
+    #[cfg(target_env = "msvc")]
+    let extra: usize = cases.iter().map(|case| case.cl_cf_tail.len()).sum();
+    assert_eq!(cases.len(), count, "{group:?} roster");
     h.run_all(cases);
     #[cfg(target_env = "msvc")]
     if let Some((mut worker, remaining)) = h.fixed_whp.take() {
@@ -3943,6 +3974,10 @@ impl Harness {
     /// were one block until the review noticed that `data_base` was carrying
     /// this paragraph and contradicting it in the next.
     pub fn mode32_data_base(&mut self) -> u64 {
+        #[cfg(target_env = "msvc")]
+        if self.fixed_whp.is_some() {
+            return fixed_whp::DATA_BASE;
+        }
         self.mode32
             .get_or_insert_with(Mode32Oracle::new)
             .data_base()
@@ -4014,7 +4049,7 @@ impl Harness {
         let fixed_page = fixed
             .as_ref()
             .map(|w| w.base() + STACK_HI as u64)
-            .or(whp_form.map(|_| 0x2000_0000u64));
+            .or(whp_form.map(|_| fixed_whp::DATA_BASE));
         #[cfg(not(target_env = "msvc"))]
         let fixed_page: Option<u64> = None;
         let (data_base, rsp) = if let Some(page) = fixed_page {

@@ -50,9 +50,8 @@ use iced_x86::code_asm::*;
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register as IcedRegister};
 
 use crate::bcd::verify32 as verify_mnemonic;
-use crate::mode32::host_supports_mode32;
 use crate::oracle::{STACK_LO, STACK_OFF};
-use crate::{AF, CF, Case, Harness, Mode32Reach, OF, PF, SF, ZF, asm32};
+use crate::{AF, CF, Case, Mode32Reach, OF, PF, SF, ZF, asm32};
 
 /// Where the absolute-`disp32` cases point, as an offset into the data page.
 ///
@@ -274,21 +273,15 @@ fn verify_arpl(bytes: &[u8], name: &str) -> Instruction {
 /// ARPL's condition, not merely a varying dword.
 #[test]
 fn arpl_is_not_movsxd() {
-    if !host_supports_mode32() {
-        return;
-    }
+    crate::run_fixed_group_with(crate::FixedGroup::Arpl, |h| {
+        let abs = h.mode32_data_base() + ABS_OFF as u64;
 
-    let mut h = Harness::new();
-    let abs = h.mode32_data_base() + ABS_OFF as u64;
-
-    let cases = vec![
-        arpl_reg(/* ebx */ 3, /* eax */ 0),
-        arpl_reg(/* edi */ 7, /* esi */ 6),
-        arpl_abs(abs, /* eax */ 0),
-    ];
-
-    h.run_all(cases);
-    h.finish();
+        vec![
+            arpl_reg(/* ebx */ 3, /* eax */ 0),
+            arpl_reg(/* edi */ 7, /* esi */ 6),
+            arpl_abs(abs, /* eax */ 0),
+        ]
+    });
 }
 
 /// A `mod=00, rm=101` memory operand: an absolute `disp32` in 32-bit mode,
@@ -377,48 +370,42 @@ const ALL: u64 = CF | PF | AF | ZF | SF | OF;
 /// `ALL`. The two ADDs keep the default full arithmetic set.
 #[test]
 fn absolute_disp32_is_not_rip_relative() {
-    if !host_supports_mode32() {
-        return;
-    }
+    crate::run_fixed_group_with(crate::FixedGroup::Absolute, |h| {
+        let abs = h.mode32_data_base() + ABS_OFF as u64;
 
-    let mut h = Harness::new();
-    let abs = h.mode32_data_base() + ABS_OFF as u64;
-
-    let cases = vec![
-        absolute(
-            "mov ecx, [disp32]",
-            Mnemonic::Mov,
-            asm32(|a| a.mov(ecx, dword_ptr(abs))),
-            1,
-            abs,
-        )
-        .defined(ALL),
-        absolute(
-            "mov [disp32], ecx",
-            Mnemonic::Mov,
-            asm32(|a| a.mov(dword_ptr(abs), ecx)),
-            0,
-            abs,
-        )
-        .defined(ALL),
-        absolute(
-            "add eax, [disp32]",
-            Mnemonic::Add,
-            asm32(|a| a.add(eax, dword_ptr(abs))),
-            1,
-            abs,
-        ),
-        absolute(
-            "add [disp32], eax",
-            Mnemonic::Add,
-            asm32(|a| a.add(dword_ptr(abs), eax)),
-            0,
-            abs,
-        ),
-    ];
-
-    h.run_all(cases);
-    h.finish();
+        vec![
+            absolute(
+                "mov ecx, [disp32]",
+                Mnemonic::Mov,
+                asm32(|a| a.mov(ecx, dword_ptr(abs))),
+                1,
+                abs,
+            )
+            .defined(ALL),
+            absolute(
+                "mov [disp32], ecx",
+                Mnemonic::Mov,
+                asm32(|a| a.mov(dword_ptr(abs), ecx)),
+                0,
+                abs,
+            )
+            .defined(ALL),
+            absolute(
+                "add eax, [disp32]",
+                Mnemonic::Add,
+                asm32(|a| a.add(eax, dword_ptr(abs))),
+                1,
+                abs,
+            ),
+            absolute(
+                "add [disp32], eax",
+                Mnemonic::Add,
+                asm32(|a| a.add(dword_ptr(abs), eax)),
+                0,
+                abs,
+            ),
+        ]
+    });
 }
 
 /// `SALC` — opcode `D6`, `AL <- CF ? FFh : 00h`, and #UD in 64-bit mode.

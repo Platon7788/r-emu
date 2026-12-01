@@ -106,7 +106,7 @@ fn the_faulting_rows_fault_in_the_mode() {
 // ---------------------------------------------------------------------------
 
 /// The MXCSR image `final_forms.rs` and `vex_vector_forms.rs` load: the
-/// default with rounding toward zero and every exception masked, so no bit
+/// default rounding with sticky status bits and every exception masked, so no bit
 /// outside `MXCSR_MASK` is set and the host does not `#GP`.
 const MXCSR_IMAGE: i32 = 0x1FB5;
 
@@ -114,9 +114,6 @@ const MXCSR_IMAGE: i32 = 0x1FB5;
 /// `[esp+disp]`. The store is what puts the loaded value into the comparison.
 #[test]
 fn ldmxcsr_loads_in_the_mode() {
-    if !host_supports_mode32() {
-        return;
-    }
     let bytes = asm32(|a| {
         a.mov(dword_ptr(esp + X87_SRC_B), MXCSR_IMAGE)?;
         a.ldmxcsr(dword_ptr(esp + X87_SRC_B))?;
@@ -124,9 +121,7 @@ fn ldmxcsr_loads_in_the_mode() {
     });
     let name = "mode32 ldmxcsr [esp] then stmxcsr";
     subject32(&bytes, name, &[Code::Ldmxcsr_m32, Code::Stmxcsr_m32]);
-    let mut h = Harness::new();
-    h.run_all(vec![Case::mode32(name, bytes)]);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::Mxcsr, vec![Case::mode32(name, bytes)]);
 }
 
 // ---------------------------------------------------------------------------

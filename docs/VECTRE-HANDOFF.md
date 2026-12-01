@@ -2349,6 +2349,16 @@ unmasked the engine reports `UnsupportedInstruction` instead of simulating
 pending #MF delivery. When both operands are occupied the predicate selects
 the full 80-bit value. See the [native observation and reproduction](../openspec/changes/harden-emulator-for-vectre/checkpoints/2f423dc6-fcmov-tags.md).
 
+**Mode32 ARPL memory destination.** A selector that needs no adjustment
+only requires read permission, even on a read-only page. When an adjustment
+is needed, a failed two-byte write leaves the selector and ZF unchanged;
+write and protection callbacks see the entry flags. A handled fault commits
+the selector before ZF. The ordinary data-fault convention still applies:
+save the instruction address to retry; RIP is the decoded fall-through.
+From the unpacked SDK's `host/` directory, run
+`cargo +stable test --offline --locked --test arpl_store`.
+[Native evidence and limits](../openspec/changes/harden-emulator-for-vectre/checkpoints/0b7302db-scalar-mode32.md).
+
 **x87 partial remainder (FPREM/FPREM1).** A masked zero divisor or infinite
 dividend produces the indefinite result and sets invalid, unless NaN handling
 takes precedence. An unmasked invalid or denormal operand leaves both input

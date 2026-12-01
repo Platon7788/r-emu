@@ -339,10 +339,6 @@ fn one(
 /// divergence rather than an accident that cancels out.
 #[test]
 fn the_stack_memory_forms() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let cases = vec![
         sequence(
             "mode32 push dword [ebx]",
@@ -362,9 +358,7 @@ fn the_stack_memory_forms() {
         ),
     ];
 
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::run_fixed_group(crate::FixedGroup::StackMemory, cases);
 }
 
 /// A short sequence: assemble at bitness 32, pin every encoding in it.
@@ -528,10 +522,6 @@ fn the_near_transfers() {
 /// adjustment at all.
 #[test]
 fn the_prefixed_arpl() {
-    if !host_supports_mode32() {
-        return;
-    }
-
     let name = "mode32 arpl cx, dx";
     let bytes = asm32(|a| a.arpl(cx, dx));
     verify_codes32(&bytes, name, &[Code::Arpl_rm16_r16]);
@@ -540,13 +530,14 @@ fn the_prefixed_arpl() {
         "{name}: this row exists because it is the 66-prefixed encoding"
     );
 
-    let mut h = Harness::new();
-    h.run_all(vec![
-        Case::mode32(name, bytes)
-            .defined(ALL)
-            .reaching(Mode32Reach::ArplReg { dest: 1, src: 2 }),
-    ]);
-    h.finish();
+    crate::run_fixed_group(
+        crate::FixedGroup::ArplWord,
+        vec![
+            Case::mode32(name, bytes)
+                .defined(ALL)
+                .reaching(Mode32Reach::ArplReg { dest: 1, src: 2 }),
+        ],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -608,62 +599,58 @@ const _: () = {
 /// field to decide it has no ModRM field to read.
 #[test]
 fn the_absolute_accumulator_moves() {
-    if !host_supports_mode32() {
-        return;
-    }
+    crate::run_fixed_group_with(crate::FixedGroup::Moffs, |h| {
+        let abs = h.mode32_data_base() + MOFFS_OFF as u64;
 
-    let mut h = Harness::new();
-    let abs = h.mode32_data_base() + MOFFS_OFF as u64;
+        let mut cases = Vec::new();
+        for (name, prefix, opcode, code) in [
+            (
+                "mode32 mov al, [moffs8]",
+                &[][..],
+                0xA0u8,
+                Code::Mov_AL_moffs8,
+            ),
+            (
+                "mode32 mov ax, [moffs16]",
+                &[0x66][..],
+                0xA1,
+                Code::Mov_AX_moffs16,
+            ),
+            (
+                "mode32 mov eax, [moffs32]",
+                &[][..],
+                0xA1,
+                Code::Mov_EAX_moffs32,
+            ),
+            (
+                "mode32 mov [moffs8], al",
+                &[][..],
+                0xA2,
+                Code::Mov_moffs8_AL,
+            ),
+            (
+                "mode32 mov [moffs16], ax",
+                &[0x66][..],
+                0xA3,
+                Code::Mov_moffs16_AX,
+            ),
+            (
+                "mode32 mov [moffs32], eax",
+                &[][..],
+                0xA3,
+                Code::Mov_moffs32_EAX,
+            ),
+        ] {
+            let mut bytes = prefix.to_vec();
+            bytes.push(opcode);
+            bytes.extend_from_slice(&(abs as u32).to_le_bytes());
+            verify_codes32(&bytes, name, &[code]);
+            verify_moffs32(&bytes, name, abs);
+            cases.push(Case::mode32(name, bytes).reaching(Mode32Reach::Data { offset: MOFFS_OFF }));
+        }
 
-    let mut cases = Vec::new();
-    for (name, prefix, opcode, code) in [
-        (
-            "mode32 mov al, [moffs8]",
-            &[][..],
-            0xA0u8,
-            Code::Mov_AL_moffs8,
-        ),
-        (
-            "mode32 mov ax, [moffs16]",
-            &[0x66][..],
-            0xA1,
-            Code::Mov_AX_moffs16,
-        ),
-        (
-            "mode32 mov eax, [moffs32]",
-            &[][..],
-            0xA1,
-            Code::Mov_EAX_moffs32,
-        ),
-        (
-            "mode32 mov [moffs8], al",
-            &[][..],
-            0xA2,
-            Code::Mov_moffs8_AL,
-        ),
-        (
-            "mode32 mov [moffs16], ax",
-            &[0x66][..],
-            0xA3,
-            Code::Mov_moffs16_AX,
-        ),
-        (
-            "mode32 mov [moffs32], eax",
-            &[][..],
-            0xA3,
-            Code::Mov_moffs32_EAX,
-        ),
-    ] {
-        let mut bytes = prefix.to_vec();
-        bytes.push(opcode);
-        bytes.extend_from_slice(&(abs as u32).to_le_bytes());
-        verify_codes32(&bytes, name, &[code]);
-        verify_moffs32(&bytes, name, abs);
-        cases.push(Case::mode32(name, bytes).reaching(Mode32Reach::Data { offset: MOFFS_OFF }));
-    }
-
-    h.run_all(cases);
-    h.finish();
+        cases
+    });
 }
 
 /// Pin that a `CODE32` `moffs` blob really is the ModRM-less absolute form, and

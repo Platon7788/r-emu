@@ -44,12 +44,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dest = self.read_operand(inst, 0)?;
         let src = self.read_operand(inst, 1)?;
 
-        if dest & 3 < src & 3 {
-            self.engine.cpu.rflags.insert(Flags::ZF);
+        let adjust = dest & 3 < src & 3;
+        if adjust {
+            // A failed store (or a declining hook) must not publish ZF.
+            // Unlike an unconditional RMW, a non-adjusting ARPL needs
+            // only read access, even to a read-only destination.
             self.write_operand(inst, 0, (dest & !3) | (src & 3))?;
-        } else {
-            self.engine.cpu.rflags.remove(Flags::ZF);
         }
+        self.engine.cpu.rflags.set(Flags::ZF, adjust);
         Ok(())
     }
 
