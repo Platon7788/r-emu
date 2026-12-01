@@ -1,0 +1,94 @@
+{
+  "engine": "014310f19d182befa79cbd1410eff6c90721951b",
+  "compiler": "MSVC 19.52.37029",
+  "report": {
+    "variants": {
+      "32-Od": {
+        "dll": "e0c2f582d7fae6052279d7c148558a5f9cdfec7526f180144e6adb942664e9e8",
+        "text_sha256": "0d90f9e750ee44e8cafca375db82f56e4b3b481ae27ff60da6792a6ee9b26844",
+        "text_bytes": 171,
+        "calls": 40
+      },
+      "32-O2": {
+        "dll": "b1c06aa5400337de8782d866552b39d2c4d6f807bf3cbae2fc92bda454389e32",
+        "text_sha256": "bac0fa13bf74864217d30796aaa56436437be3ff6bd9618d79172d5051522984",
+        "text_bytes": 95,
+        "calls": 40
+      },
+      "64-Od": {
+        "dll": "ec4461e5eca211db4b37c46f0e4ce9d78354032893d57d695ff846997acb1cff",
+        "text_sha256": "d0ff95d91e4c2fe821abaf7fd1342e11bafcdd98d85eb5e130562d8f5559c939",
+        "text_bytes": 232,
+        "calls": 40
+      },
+      "64-O2": {
+        "dll": "4453276521fc4803e0e8eb9e8573be403a517ee0f82e67b03743f910f8ea71a8",
+        "text_sha256": "30e3236118a8d6235ca59fde2e253a71a93a793c9f8162e2222a2fc15cb80b8e",
+        "text_bytes": 124,
+        "calls": 40
+      }
+    },
+    "unicorn": {
+      "name": "Unicorn",
+      "binding": "2.1.4",
+      "native_version": 33621247,
+      "arch": "x86-64",
+      "core_sha256": "010d85dce84b8f6ffaec3d5420f1b5f7768f859eb831be574c7da23e656ee8f1"
+    },
+    "negative_controls": 4,
+    "projection": "uint32 return and all 18 buffer/guard words after each call",
+    "timing": false,
+    "release": false
+  },
+  "build": {
+    "variants": {
+      "32-Od": {
+        "rva": 4096,
+        "dll": "e0c2f582d7fae6052279d7c148558a5f9cdfec7526f180144e6adb942664e9e8",
+        "native": "5688e69cb86d7ed3dd5815c019bc0dae483f4ef755d0eda57dce9f7caef66882",
+        "native_stdout": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+        "remu_stdout": "e233f6cc7b8f062973155f85e28970d3556887fc94c7db96e72ec5fd51b0b30f"
+      },
+      "32-O2": {
+        "rva": 4096,
+        "dll": "b1c06aa5400337de8782d866552b39d2c4d6f807bf3cbae2fc92bda454389e32",
+        "native": "9b5a856c68ae05af9dafaa87ea1172de09f5cac99a35eead5310b4ee5fa06a80",
+        "native_stdout": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+        "remu_stdout": "e233f6cc7b8f062973155f85e28970d3556887fc94c7db96e72ec5fd51b0b30f"
+      },
+      "64-Od": {
+        "rva": 4096,
+        "dll": "ec4461e5eca211db4b37c46f0e4ce9d78354032893d57d695ff846997acb1cff",
+        "native": "a08d84ae332f8be444b75a5489593825652a4e1c4b14600c38cc3cc1a8e0e9d2",
+        "native_stdout": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+        "remu_stdout": "e233f6cc7b8f062973155f85e28970d3556887fc94c7db96e72ec5fd51b0b30f"
+      },
+      "64-O2": {
+        "rva": 4096,
+        "dll": "4453276521fc4803e0e8eb9e8573be403a517ee0f82e67b03743f910f8ea71a8",
+        "native": "b0e5320eb16c09a026258270b5f6c3546671cb2f000c3aaa5324ed13cf3d56ad",
+        "native_stdout": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+        "remu_stdout": "e233f6cc7b8f062973155f85e28970d3556887fc94c7db96e72ec5fd51b0b30f"
+      }
+    },
+    "consumer": "0ef14cc7ae12230d369fe1492d9ecda103bade17cbbf5f5c118fc559e188a495"
+  },
+  "files": {
+    "32-Od-native.out": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+    "32-Od-remu.out": "e233f6cc7b8f062973155f85e28970d3556887fc94c7db96e72ec5fd51b0b30f",
+    "32-Od-unicorn.csv": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+    "32-O2-native.out": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+    "32-O2-remu.out": "e233f6cc7b8f062973155f85e28970d3556887fc94c7db96e72ec5fd51b0b30f",
+    "32-O2-unicorn.csv": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+    "64-Od-native.out": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+    "64-Od-remu.out": "e233f6cc7b8f062973155f85e28970d3556887fc94c7db96e72ec5fd51b0b30f",
+    "64-Od-unicorn.csv": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+    "64-O2-native.out": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+    "64-O2-remu.out": "e233f6cc7b8f062973155f85e28970d3556887fc94c7db96e72ec5fd51b0b30f",
+    "64-O2-unicorn.csv": "a9220f0b98f4baad7596e210556db3b45004162566779f3d4f5a32d24d8ac5a3",
+    "arith.c": "3a845b313587c213a775d3f2a25a97fcd699b458fbc0847750664b79fbd3afb0",
+    "native.c": "68022dd6adcf46f028f7c48aac798e289b315b2a48cbeb0ac9e5eaf9eb99a0af",
+    "client.rs": "67d65b4e43786a076052d0cd33fd907ab16adf481cc1d9b7080b5714b3abe77a",
+    "compare.py": "e3bf8247e73eb3a8acff73e9f1a89a3bc544b52f94bda88dd60e4c0b705e23a5"
+  }
+}

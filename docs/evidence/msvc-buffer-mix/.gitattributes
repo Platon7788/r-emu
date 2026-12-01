@@ -1,0 +1,6 @@
+# The receipt verifies the exact source and stream bytes used for this observation.
+arith.c -text
+native.c -text
+client.rs -text
+compare.py -text
+observations.zip binary
