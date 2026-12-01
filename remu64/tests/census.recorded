@@ -70,29 +70,29 @@
 # `<section>_measured`.
 
 [differential-census]
-measured: 2026-11-26
-mode32_tests: 60
-mode32_cases: 669
-code64_covered: 2306
+measured: 2026-12-01
+mode32_tests: 65
+mode32_cases: 692
+code64_covered: 2307
 code64_uncovered: 0
 code64_exempt: 135
-code64_total: 2441
+code64_total: 2442
 code64_covered_pct: 94.5
 code64_exempt_pct: 5.5
 code64_accounted_pct: 100.0
 code32_covered: 588
-code32_twin_covered: 1568
+code32_twin_covered: 1569
 code32_exempt: 132
 code32_residue: 0
-code32_total: 2288
+code32_total: 2289
 code32_covered_or_twin_pct: 94.2
 code32_exempt_pct: 5.8
 code32_accounted_pct: 100.0
-handwritten_unchecked: 1891
-handwritten_population: 2281
-handwritten_binaries: 154
-handwritten_encodings: 1308
-handwritten_checked_pct: 17.1
+handwritten_unchecked: 1710
+handwritten_population: 2279
+handwritten_binaries: 175
+handwritten_encodings: 1656
+handwritten_checked_pct: 25.0
 
 [structure-census]
 measured: 2026-09-21

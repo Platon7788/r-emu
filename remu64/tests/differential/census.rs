@@ -431,7 +431,7 @@ const BYTES_MARKER: &str = "code-census-bytes:";
 /// (hardening wave 3, task 1): the two IOPL-gated instructions refused in the
 /// mode, the first privileged rows the oracle has compared at all.
 /// 60 suites / 669 cases after the four native Win32 MOVBE cases.
-const MODE32_FLOOR: usize = 60;
+const MODE32_FLOOR: usize = 65;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
@@ -477,7 +477,7 @@ const MODE32_FLOOR: usize = 60;
 /// surface -- so the `Code` census counts them under
 /// [`PRIVILEGED_REFUSAL_FLOOR`] rather than as `CODE32` coverage, and this
 /// number is the one that says the cases ran in the mode.
-const MODE32_CASE_FLOOR: usize = 669;
+const MODE32_CASE_FLOOR: usize = 692;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -540,6 +540,23 @@ fn failed_before_finishing(output: &str, census: &str) -> Vec<String> {
     failed.sort();
     failed.dedup();
     failed
+}
+
+/// Keep the reason beside the failing test, rather than picking an unrelated
+/// (expected) one-draw reach-tally panic elsewhere in the child output.
+fn early_panic_excerpt(output: &str, name: &str) -> String {
+    let prefix = format!("thread '{name}' ");
+    let mut lines = output.lines().skip_while(|line| !line.starts_with(&prefix));
+    let reason = lines.next().and_then(|_| {
+        lines
+            .map(str::trim)
+            .take_while(|line| !line.starts_with("---- ") && !line.starts_with("thread '"))
+            .find(|line| !line.is_empty())
+    });
+    match reason {
+        Some(line) => format!("{name}: {}", line.chars().take(240).collect::<String>()),
+        None => name.to_owned(),
+    }
 }
 
 /// Note the `Code` variants a case is about to execute.
@@ -931,11 +948,26 @@ fn collect_census() -> Result<CensusRun, String> {
         ));
     }
     let census = census.map_err(|e| format!("reading census {}: {e}", path.display()))?;
-    let unfinished = failed_before_finishing(&format!("{stdout}\n{stderr}"), &census);
+    let combined = format!("{stdout}\n{stderr}");
+    let unfinished = failed_before_finishing(&combined, &census);
     if !unfinished.is_empty() {
+        let detail = unfinished
+            .iter()
+            .map(|name| early_panic_excerpt(&combined, name))
+            .collect::<Vec<_>>()
+            .join("\n  ");
+        // One-draw reach tallies legitimately fail *after* the roster. Save
+        // the original streams only for an early failure, not those tallies.
+        let saved = crate::census_sibling::child_failed_saved(
+            "remu64-diff-census",
+            "early-roster",
+            run.status.success(),
+            &stdout,
+            &stderr,
+        )
+        .unwrap_or_default();
         return Err(format!(
-            "these tests of the census child failed before their harness finished its roster, so their remaining cases were never counted:\n  {}",
-            unfinished.join("\n  ")
+            "these tests of the census child failed before their harness finished its roster, so their remaining cases were never counted:\n  {detail}\n{saved}"
         ));
     }
 
@@ -1502,7 +1534,7 @@ fn first_missing_feature() -> Option<&'static str> {
 /// unrelated reasons -- four rows out of a harness exemption, two out of an
 /// engine-shaped one -- and the sum is what the census measures, not what either
 /// wave predicted alone.
-const CODE64_COVERED_FLOOR: usize = 2306;
+const CODE64_COVERED_FLOOR: usize = 2307;
 
 /// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and
 /// therefore holds on every host this suite runs on.
@@ -2013,7 +2045,7 @@ const GAP_LIST_HEADER: &str = "\
 /// measured 21 for two commits, and writing the rule on the constant is what
 /// that defect's fix did. A floor and not a pin, so a wave that raises the
 /// number is not a red build.
-const CODE64_SOLO_FLOOR: usize = 2083;
+const CODE64_SOLO_FLOOR: usize = 2088;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 ///
@@ -2078,7 +2110,7 @@ const CODE64_SOLO_FLOOR: usize = 2083;
 /// which were twin-covered and are their own subject now. The string rows are
 /// not here: they were subjects already, at address size 32, and a second
 /// case at address size 16 is a second case and not a second row.
-const CODE32_SOLO_FLOOR: usize = 361;
+const CODE32_SOLO_FLOOR: usize = 364;
 
 /// The floor on `CODE32` rows that are **twin-covered** — X9's rule.
 ///
@@ -2162,7 +2194,7 @@ const CODE32_SOLO_FLOOR: usize = 361;
 /// residue was two rather than zero. That is the shape a future engine fix
 /// to a per-mode rule will take, and the answer is the one this file gave:
 /// a case in the mode, not a wider exemption.
-const CODE32_TWIN_FLOOR: usize = 1568;
+const CODE32_TWIN_FLOOR: usize = 1569;
 
 /// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
 /// holds on every host this suite runs on.
@@ -2307,7 +2339,7 @@ const BOUNDARY_REACHED_FLOOR: usize = 221;
 /// [`CODE32_TWIN_FLOOR`]: the two `VZERO*` rows the probe rejected mid-way
 /// through that file are covered by cases in the mode, so no probed row is
 /// left standing rejected.
-const CODE32_PROBED_FLOOR: usize = 1568;
+const CODE32_PROBED_FLOOR: usize = 1569;
 
 /// The floor on rows the oracle executed that are **outside the claimed set
 /// because they are privileged**, each the whole blob of a `.faulting()` case
@@ -3779,7 +3811,8 @@ fn hand_written_census() -> &'static HandWritten {
 /// Measured with the packed FMA memory test in the eligible population.
 /// A complete Cargo-selected census measured 161 nonempty binaries after the RORX test fix.
 /// Measured on f8d6fe21: all 162 binaries ran, including vmaskmovdqu_test.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 162;
+/// All 175 eligible binaries ran on the 9cdbf7f6-based complete census.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 175;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
@@ -3841,7 +3874,7 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 162;
 /// The same 161-binary census recorded 1,383 distinct (bitness, encoding) pairs.
 /// Measured on f8d6fe21: 1,387 rows, adding VMASKMOVDQU in both modes and
 /// 16-bit INC/DEC in long mode; no previously recorded row disappeared.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1387;
+const HAND_WRITTEN_ROW_FLOOR: usize = 1656;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.
@@ -4481,6 +4514,17 @@ mode32-census: counters32::the_loop_family_counts_in_ecx\tloop
             failed_before_finishing(output, &format!("{census}{FINISHED_MARKER} b::y\n"))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn early_panic_names_the_unfinished_test_not_another_tests_tally() {
+        let log = "thread 'a::tally' (1) panicked at x:1:\nexpected one-draw tally\n\nthread 'a::early' (2) panicked at x:2:\n\nwrong observation PC\nthread 'a::empty' (3) panicked at x:3:\n---- next stdout ----\nunrelated";
+        assert_eq!(
+            early_panic_excerpt(log, "a::early"),
+            "a::early: wrong observation PC"
+        );
+        assert_eq!(early_panic_excerpt(log, "a::empty"), "a::empty");
+        assert_eq!(early_panic_excerpt(log, "a::absent"), "a::absent");
     }
 
     /// A census line the child could not write is read back from its

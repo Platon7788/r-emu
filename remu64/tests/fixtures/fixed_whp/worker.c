@@ -119,7 +119,8 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_SAVE (FIRST_NEAR+4)
 #define FIRST_MASK (FIRST_SAVE+3)
 #define FIRST_FAULT (FIRST_MASK+2)
-#define FORM_COUNT (FIRST_FAULT+3)
+#define WORD_AND (FIRST_FAULT+3)
+#define FORM_COUNT (WORD_AND+1)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -900,9 +901,13 @@ static void build_images(void) {
               {0x62,0xf1,0x6d,0x28,0x74,0xc9,0x62,0xf1,0xe5,0x29,0xef,0xc4}
             };
             n=sizeof(bytes[0]); memcpy(image,bytes[i-FIRST_MASK],n);
-        } else {
+        } else if (i < WORD_AND) {
             static const uint8_t subjects[][2]={{0x0f,0x0b},{0xcf,0},{0x66,0xcf}};
             n=i==FIRST_FAULT+1?1:2;memcpy(image,subjects[i-FIRST_FAULT],n);
+        } else {
+            // Fixed AND AX,0xfddf: the accumulator form, not the ModRM alias.
+            static const uint8_t word_and[]={0x66,0x25,0xdf,0xfd};
+            n=sizeof(word_and); memcpy(image,word_and,n);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -1001,8 +1006,8 @@ static void observe(const Request *q, Reply *o,uint32_t exception[3]) {
                             ((f > FIRST_SAVE && f < FIRST_MASK) || (f >= FIRST_AVX && f < FIRST_POP_FLAGS)) ? 1 :
                             (f >= FIRST_VEX && f < FIRST_AVX) ? 2 : 0;
     require(vex128 == want_vector, "invalid vector profile");
-    require(fault_profile == (f>=FIRST_FAULT), "fault profile/subject mismatch");
-    if (f>FIRST_FAULT) {
+    require(fault_profile == (f>=FIRST_FAULT && f<WORD_AND), "fault profile/subject mismatch");
+    if (fault_profile && f>FIRST_FAULT) {
         /* Only the original invalid null-CS frames: no other selector can
            reach IRET. The VP owns its stack; zero CS cannot load any target. */
         const unsigned off=0xc00-(PAGE-WINDOW)+(f==FIRST_FAULT+1?4u:2u);
@@ -1156,7 +1161,7 @@ int main(int argc, char **argv) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 15, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 16, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;

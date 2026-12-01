@@ -1,0 +1,91 @@
+{
+  "parent": "9cdbf7f61fcdea7ec056b6de7902535499b87cd7",
+  "scope": "strict differential census subset only",
+  "release_accepted": false,
+  "previous_floors": [
+    162,
+    1387
+  ],
+  "measured_floors": [
+    175,
+    1656
+  ],
+  "observed_on_source_tree": "9cdbf7f61fcdea7ec056b6de7902535499b87cd7",
+  "eligible_added": [
+    "addr16_memory_test",
+    "addr16_strings_test",
+    "arpl_store_test",
+    "branch16_fetch_test",
+    "fault32_pc_test",
+    "scalar32_test",
+    "segment_push_test",
+    "vex_upper_test",
+    "x87_bcd_store_test",
+    "x87_control_word_test",
+    "x87_remainder_native_test",
+    "x87_rotation_test",
+    "x87_store_consumer_test"
+  ],
+  "eligible_removed": [],
+  "negative_guard_sha256": "5c55788f59ff2c8aa4cb7928ebf4af4a4f01b6392a8a431885e9945492ff1fd3",
+  "initial_census_sha256": "e5df98aae811673c419bb98d145c82ebd4ee2134bc8978b69d098f44db009fed",
+  "gap": {
+    "parent": "9cdbf7f61fcdea7ec056b6de7902535499b87cd7",
+    "historical": "a260f15a4ac785e04d709e99eef9481b0dd9a911",
+    "current_measured": 587,
+    "old_declared": 588,
+    "old_records": 588,
+    "old_only": {
+      "CODE32 And_AX_imm16": [
+        {
+          "group": "x87_mode32::integer_conversions",
+          "case": "mode32 fist m16int; fnstsw ax",
+          "bytes": "dd842400f9ffffdf942440f9ffffdfe06625dffd"
+        },
+        {
+          "group": "x87_mode32::integer_conversions",
+          "case": "mode32 fist m32int; fnstsw ax",
+          "bytes": "dd842400f9ffffdb942440f9ffffdfe06625dffd"
+        },
+        {
+          "group": "x87_mode32::integer_conversions",
+          "case": "mode32 fistp m16int; fnstsw ax",
+          "bytes": "dd842400f9ffffdf9c2440f9ffffdfe06625dffd"
+        },
+        {
+          "group": "x87_mode32::integer_conversions",
+          "case": "mode32 fisttp m64int (rc=up); fnstsw ax",
+          "bytes": "66c7842470f9ffff7f0bd9ac2470f9ffffdd842400f9ffffdd8c2440f9ffffdfe06625dffd"
+        }
+      ]
+    },
+    "new_only": []
+  },
+  "observed": {
+    "measured": "2026-12-01",
+    "mode32_tests": "65",
+    "mode32_cases": "692",
+    "code64_covered": "2307",
+    "code64_uncovered": "0",
+    "code64_exempt": "135",
+    "code64_total": "2442",
+    "code64_covered_pct": "94.5",
+    "code64_exempt_pct": "5.5",
+    "code64_accounted_pct": "100.0",
+    "code32_covered": "588",
+    "code32_twin_covered": "1569",
+    "code32_exempt": "132",
+    "code32_residue": "0",
+    "code32_total": "2289",
+    "code32_covered_or_twin_pct": "94.2",
+    "code32_exempt_pct": "5.8",
+    "code32_accounted_pct": "100.0",
+    "handwritten_unchecked": "1710",
+    "handwritten_population": "2279",
+    "handwritten_binaries": "175",
+    "handwritten_encodings": "1656",
+    "handwritten_checked_pct": "25.0"
+  },
+  "negative_fixture_sha256": "62f79a5f1b964f63599732c0ee5efba07ac3d2179e1fd471ed76cd7e5e7de060",
+  "complete_log_sha256": "dce5827a3168e036f842539eb459fa7790166c458d0a6acd06e17e01e86606bf"
+}

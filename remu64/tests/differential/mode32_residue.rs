@@ -477,3 +477,20 @@ fn both_saved_masks_are_checked_against_their_own_profile() {
         }
     }
 }
+
+/// AND AX,imm16 used to occur only as a mask following FNSTSW. The x87
+/// comparisons now observe the unmasked status instead. Exercise the exact
+/// accumulator encoding as its own subject, including the unmodified high
+/// half of EAX. Only AF is undefined for AND.
+#[test]
+fn and_ax_immediate_as_the_subject_in_mode32() {
+    let bytes = vec![0x66, 0x25, 0xdf, 0xfd];
+    subject32(&bytes, "mode32 and ax, imm16", &[Code::And_AX_imm16]);
+    crate::run_fixed_group(
+        crate::FixedGroup::WordAccumulatorLogic,
+        vec![
+            Case::mode32("mode32 and ax, imm16", bytes)
+                .defined(crate::CF | crate::PF | crate::ZF | crate::SF | crate::OF),
+        ],
+    );
+}
