@@ -738,9 +738,51 @@
 # deleted from the harness and left here fails rather than sitting in this file
 # as a figure nothing re-takes.
 
-host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
-measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 6abafaa2e4f7fd00 40
+host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
+measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
+engine-digest: 2c3bf89226ebe8e7 52
+note: **Re-taken on a different host on 2026-12-02. This replaces the Intel
+note: record; it does not extend it.** Every figure above this line and every
+note: `note:` below that names an Intel number describes the i7-11700 record of
+note: 2026-09-18 (engine 6abafaa2e4f7fd00 40): absolutes hot 42.40, straight
+note: 39.46, cold 64.41, decode 23.05, fetch 9.13, inst_bytes_buf 2.43,
+note: exec_check 4.31; ratios decode_share 0.5437 +/- 7%, straight_vs_hot
+note: 0.9308 +/- 4%, cold_vs_hot 1.5191 +/- 11%, modelled_share 1.0197 +/- 5%.
+note: Those ratios do not transfer to this Ryzen: the engine that took them
+note: (4657ff17 under Rust 1.100.1) missed all four bands here in every one of
+note: six qualified pairs, so a red bench on this host was a statement about
+note: the CPU, and the real regression underneath it could not be told apart.
+note: **The regression was real and was found before re-taking anything.**
+note: Paired, interleaved, CPU-pinned runs of the stock `ratios` binary on this
+note: host, 8 rotated rounds, no foreign compiler: 4657ff17 hot 25.02 /
+note: straight 26.71 / cold 44.82 ns/insn, c60e1012 32.39 / 32.77 / 53.16
+note: (+29% / +23% / +19%). Ablations, each compiled out of c60e1012 alone:
+note: the four `check_work_boundary` calls per instruction 27.95 / 29.83 /
+note: 48.36; the step/recovery wrapper with its phase writes 31.89 / 33.34 /
+note: 52.50; the `admit` closure 32.60 / 33.30 / 53.76. The fix keeps every
+note: call and every refusal and returns from an inlined test of the three
+note: conditions the full check reads: 27.79 / 29.27 / 48.30 (-14.2% / -10.7%
+note: / -9.1% against c60e1012). **What is left against 4657ff17, +11% / +9.6%
+note: / +7.8%, is open and unattributed**; it is not absorbed into this record
+note: as a cost anyone accepted.
+note: Why pinned. Unpinned, the first run on this host spread 51% within one
+note: run (`hot_loop`) and was refused: Windows moves the process between the
+note: two CCDs, whose L3s differ (96 vs 32 MiB). Pinned to the V-cache CCD
+note: the same binary repeats. The pin is a condition of this record: a run
+note: without it is not comparable with these numbers.
+note: Bands by the preamble's rule, from the first pass of nine runs of
+note: `cargo xtask bench` (each run's confirmation pass is not a sample):
+note: worst deviation from the median decode_share 0.72%, straight_vs_hot
+note: 1.14%, cold_vs_hot 1.30%, modelled_share 0.84% -- every band is the 4%
+note: floor. One confirmation pass (run 04) put modelled_share at 1.4189 with
+note: the other three in line; it is recorded here rather than hidden, and a
+note: repeat of it in a first pass is exactly what this band will refuse.
+note: Controls, both pinned the same way, same evening. ccf1ed3b against
+note: this record: all four ratios ok (0.6257 / 1.0602 / 1.7316 / 1.2610).
+note: c60e1012 -- the engine before the fix, i.e. the real regression --
+note: against this record: BENCH FAILED, decode_share 0.5446 then 0.5572 on
+note: the confirmation pass (-13%, -11%, band 4%), so the record does see a
+note: same-host per-instruction cost of this size.
 note: Re-digested on 2026-11-16 (dependency bump + Rust 1.100) with a note,
 note: NOT a re-take, and this one does not claim the numbers held. Under
 note: remu64/src only cpu.rs changed: load_tag_word walks st_regs by iterator
@@ -1178,15 +1220,15 @@ note: said two of them had, reproducibly, and that is what the record is for.
 # band narrower than the measured spread would be a ratchet that cries wolf.
 #
 # All seven are re-taken as a set, as always.
-absolute: hot_loop 42.40
-absolute: straight_line 39.46
-absolute: cold_line 64.41
-absolute: decode 23.05
-absolute: fetch 9.13
-absolute: inst_bytes_buf 2.43
-absolute: exec_check 4.31
+absolute: hot_loop 27.01
+absolute: straight_line 28.76
+absolute: cold_line 46.75
+absolute: decode 16.96
+absolute: fetch 9.28
+absolute: inst_bytes_buf 3.30
+absolute: exec_check 2.23
 
-ratio: decode_share 0.5437 +/- 7%
+ratio: decode_share 0.6264 +/- 4%
 note: What a full decode costs, over what an instruction costs. It used to be
 note: the ceiling on what a decode cache could return; since P4.1 it is the
 note: *record* of what one did return, read from the other side.
@@ -1240,7 +1282,7 @@ note: asked for 4% and 9% is already wider; nothing was narrowed either, because
 note: this afternoon's quiet is a property of the afternoon.
 
 
-ratio: straight_vs_hot 0.9308 +/- 4%
+ratio: straight_vs_hot 1.0599 +/- 4%
 note: A 1025-address loop against a 3-address loop. It is 1.07, and **it is the
 note: only one of the four that P4.1 did not move** -- which is the right
 note: answer and not a disappointment. The record used to say "this is the ratio
@@ -1287,7 +1329,7 @@ note: 1.0657 -> 1.0890, +2.2%, which is the largest of the four and still under
 note: half a band.
 
 
-ratio: cold_vs_hot 1.5191 +/- 11%
+ratio: cold_vs_hot 1.7278 +/- 4%
 note: A workload with *no* address reuse at all -- three million instructions,
 note: each executed exactly once, nine megabytes of mapped code -- against one
 note: with total reuse. **This is the ratio the decode cache moved**, 1.0573 ->
@@ -1351,7 +1393,7 @@ note: deviation and the answer is the same no: a band that held nine of nine is
 note: not the band that needs widening.
 
 
-ratio: modelled_share 1.0197 +/- 5%
+ratio: modelled_share 1.2606 +/- 4%
 note: `(decode + fetch + inst_bytes_buf + 2 x exec_check) / hot_loop`: five
 note: components of the decode path, each measured standing alone, over the
 note: whole instruction. `exec_check` counts twice because `check_executable` is
