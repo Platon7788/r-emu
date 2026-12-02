@@ -2424,6 +2424,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // advancement (including a continuation fetch) wraps at guest width.
         let first = rip;
         let mut next_addr = first;
+        // The guest IP can wrap before the next backing page does. Both
+        // boundaries are powers of two, so the smaller interval supplies
+        // the nearer boundary even at a host-supplied starting address.
+        let fetch_boundary = match bitness {
+            16 => PS.min(1 << 16),
+            32 => PS.min(1 << 32),
+            _ => PS,
+        };
         // A host IP can first lose its upper bits, and then sequential
         // fetches can wrap the guest IP. Even the narrowest IP is 16 bits,
         // so the decoder window is too short for a second sequential wrap.
@@ -2448,7 +2456,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 *slot = Some((inst_len, next_addr));
             }
 
-            // How many bytes we can read before the next page boundary.
+            // How many bytes we can read before the next page or IP boundary.
             //
             // Written as the distance from the page *offset* rather than as
             // `page_start + PS - next_addr`, which is the fifth plain `+` this
@@ -2458,11 +2466,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // computed `0 - next_addr`, underflowing to a huge `wanted` that
             // the buffer-bound check below would have reported as an internal
             // error. This form cannot overflow: the offset is always < PS.
-            let bytes_until_page_boundary = PS - (next_addr & (PS - 1));
+            let bytes_until_boundary = fetch_boundary - (next_addr & (fetch_boundary - 1));
 
             // Clamp before converting to the host's address width. A sparse
             // backing can expose a logical page larger than host usize.
-            let wanted = bytes_until_page_boundary.min(FETCH_CHUNK_SIZE as u64) as usize;
+            let wanted = bytes_until_boundary.min(FETCH_CHUNK_SIZE as u64) as usize;
 
             // The refusal the buffer bound is worth having. `get_mut` is what
             // decides it, so a violation is an error rather than a shortened
@@ -2533,9 +2541,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // The second refusal, guarding the other road to the same hang.
             // The buffer check above catches an accumulated length that grows
             // too fast; this catches one that does not grow. `wanted` is at
-            // least one — `bytes_until_page_boundary` is `page_end -
-            // next_addr` with `next_addr` inside that page, so it cannot be
-            // zero — and a fetch that leaves the accumulator where it was
+            // least one — the distance from an address to the end of its
+            // current interval cannot be zero — so a fetch that leaves the
+            // accumulator where it was
             // means the next iteration re-reads the same bytes, decodes the
             // same too-short window, and asks for more again, forever.
             //

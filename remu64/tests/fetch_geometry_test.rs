@@ -9,6 +9,8 @@ use std::cell::RefCell;
 mod external_fetch_refresh;
 #[path = "common/thin_fetch.rs"]
 mod thin_fetch;
+#[path = "common/wide_ip_wrap.rs"]
+mod wide_ip_wrap;
 
 #[derive(Default)]
 struct Fetches(Vec<(u64, usize)>);
