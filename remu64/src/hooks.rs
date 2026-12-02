@@ -654,6 +654,9 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// lookahead window rather than the final instruction length. A single
     /// instruction can produce more than one fetch when it straddles a page
     /// boundary. A repair can retry a chunk without another `on_fetch` call.
+    /// If that window ends after the instruction, the engine can re-read the
+    /// available prefix without another callback; an unused, unavailable
+    /// suffix does not cause a fault hook.
     fn on_fetch(&mut self, engine: &mut Engine<M, PS>, address: u64, size: usize) -> Result<()> {
         let _ = (engine, address, size);
         Ok(())

@@ -7,6 +7,8 @@ use std::cell::RefCell;
 
 #[path = "common/external_fetch_refresh.rs"]
 mod external_fetch_refresh;
+#[path = "common/thin_fetch.rs"]
+mod thin_fetch;
 
 #[derive(Default)]
 struct Fetches(Vec<(u64, usize)>);

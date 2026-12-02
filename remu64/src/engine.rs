@@ -1387,6 +1387,11 @@ struct ExecutionContext<'a, H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS:
     recovery: Recovery,
 }
 
+/// A fetch asks for up to 16 bytes, but a decoded instruction uses at most 15.
+const FETCH_CHUNK_SIZE: usize = 16;
+const MAX_INSTRUCTION_LEN: usize = 15;
+const DECODE_BUFFER_LEN: usize = MAX_INSTRUCTION_LEN + FETCH_CHUNK_SIZE;
+
 /// What came back from trying to turn the bytes at RIP into an instruction.
 ///
 /// Fetching runs hooks (`on_fetch`, plus `on_mem_fault` when a fetch crosses
@@ -1987,8 +1992,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         &mut self,
         address: u64,
         buf: &mut [u8],
-        allow_window_proof: bool,
-    ) -> Result<bool> {
+        prior: &[u8],
+        rip: u64,
+        bitness: u32,
+    ) -> Result<(usize, bool)> {
         self.hooks.on_fetch(self.engine, address, buf.len())?;
         if self.engine.stop_requested {
             // A plain fetch hook can stop before the access. Do not send a
@@ -1997,17 +2004,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         self.engine.check_work_boundary()?;
 
-        if allow_window_proof && self.engine.memory.try_read_execute_window(address, buf) {
-            return Ok(true);
+        let wanted = buf.len();
+        if prior.is_empty() && self.engine.memory.try_read_execute_window(address, buf) {
+            return Ok((wanted, true));
         }
 
-        match self.engine.memory.read(address, buf) {
-            Ok(()) => Ok(false),
-            Err(EmulatorError::UnmappedMemory {
+        let fault = match self.read_decode_window(address, buf, prior, rip, bitness) {
+            Ok(size) => return Ok((size, false)),
+            Err(error) => error,
+        };
+
+        match fault {
+            EmulatorError::UnmappedMemory {
                 address: fault_addr,
                 size: fault_size,
                 ..
-            }) => {
+            } => {
                 match self.hooks.on_mem_fault(
                     self.engine,
                     AccessKind::Fetch,
@@ -2016,10 +2028,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )? {
                     FaultOutcome::Handled => {
                         self.engine.check_work_boundary()?;
-                        self.engine
-                            .memory
-                            .read(address, buf)
-                            .map(|()| false)
+                        self.read_decode_window(address, buf, prior, rip, bitness)
+                            .map(|size| (size, false))
                             .map_err(|e| e.with_access_kind(AccessKind::Fetch))
                     }
                     FaultOutcome::Declined => Err(EmulatorError::UnmappedMemory {
@@ -2030,11 +2040,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     FaultOutcome::Stop => Err(self.hook_requested_stop()),
                 }
             }
-            Err(EmulatorError::PermissionDenied {
+            EmulatorError::PermissionDenied {
                 address: fault_addr,
                 size: fault_size,
                 ..
-            }) => {
+            } => {
                 match self.hooks.on_prot_fault(
                     self.engine,
                     AccessKind::Fetch,
@@ -2043,10 +2053,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )? {
                     FaultOutcome::Handled => {
                         self.engine.check_work_boundary()?;
-                        self.engine
-                            .memory
-                            .read(address, buf)
-                            .map(|()| false)
+                        self.read_decode_window(address, buf, prior, rip, bitness)
+                            .map(|size| (size, false))
                             .map_err(|e| e.with_access_kind(AccessKind::Fetch))
                     }
                     FaultOutcome::Declined => Err(EmulatorError::PermissionDenied {
@@ -2060,8 +2068,71 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // Every error that gets here is some other variant - the two arms
             // above take both kinds `with_access_kind` would touch - so there
             // is nothing to relabel.
-            Err(e) => Err(e),
+            e => Err(e),
         }
+    }
+
+    #[inline]
+    fn read_decode_window(
+        &self,
+        address: u64,
+        buf: &mut [u8],
+        prior: &[u8],
+        rip: u64,
+        bitness: u32,
+    ) -> Result<usize> {
+        match self.engine.memory.read(address, buf) {
+            Ok(()) => Ok(buf.len()),
+            Err(error) => self
+                .complete_fetch_prefix(address, buf, prior, rip, bitness, &error)?
+                .ok_or(error),
+        }
+    }
+
+    /// A sparse source can supply every byte of this instruction while
+    /// refusing the tail of the lookahead window. Never trust bytes left by
+    /// the failed read. Read only the proven prefix again and omit the fault
+    /// callback only when those actual bytes are sufficient to decode.
+    #[cold]
+    fn complete_fetch_prefix(
+        &self,
+        address: u64,
+        buf: &mut [u8],
+        prior: &[u8],
+        rip: u64,
+        bitness: u32,
+        fault: &EmulatorError,
+    ) -> Result<Option<usize>> {
+        let (&fault_at, &missing) = match fault {
+            EmulatorError::UnmappedMemory { address, size, .. }
+            | EmulatorError::PermissionDenied { address, size, .. } => (address, size),
+            _ => return Ok(None),
+        };
+        let Some(prefix) = fault_at
+            .checked_sub(address)
+            .and_then(|n| usize::try_from(n).ok())
+        else {
+            return Ok(None);
+        };
+        if prefix == 0 || missing == 0 || buf.len().checked_sub(prefix) != Some(missing) {
+            return Ok(None);
+        }
+
+        let mut probe = [0; DECODE_BUFFER_LEN];
+        let end = prior.len() + prefix;
+        probe[..prior.len()].copy_from_slice(prior);
+        self.engine
+            .memory
+            .read(address, &mut probe[prior.len()..end])?;
+        let mut decoder = Decoder::with_ip(bitness, &probe[..end], rip, DecoderOptions::NONE);
+        let inst = decoder.decode();
+        if decoder.last_error() == iced_x86::DecoderError::NoMoreBytes
+            || !(1..=end).contains(&inst.len())
+        {
+            return Ok(None);
+        }
+        buf[..prefix].copy_from_slice(&probe[prior.len()..end]);
+        Ok(Some(prefix))
     }
 
     /// Write data for the guest, offering a fault to the hook that can repair it.
@@ -2288,7 +2359,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// The bound. The loop iterates again only on `NoMoreBytes`, and iced
     /// reports that only when it ran out of bytes part-way through an
-    /// instruction — which cannot happen once the buffer holds `CHUNK_SIZE`
+    /// instruction — which cannot happen once the buffer holds `FETCH_CHUNK_SIZE`
     /// = 16 bytes, because no x86-64 instruction is longer than
     /// `MAX_INSTRUCTION_LEN` = 15 (SDM Vol. 2 §2.3.11); with 16 bytes in hand
     /// iced either decodes or says `InvalidInstruction`. So a fetch only ever
@@ -2345,17 +2416,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         rip: u64,
         bitness: u32,
     ) -> Result<DecodeOutcome> {
-        /// How many bytes one fetch asks for, page permitting.
-        const CHUNK_SIZE: usize = 16;
-        /// The longest an x86-64 instruction can be — SDM Vol. 2 §2.3.11.
-        const MAX_INSTRUCTION_LEN: usize = 15;
-        /// The bound argued above, written as the sum it is so that changing
-        /// `CHUNK_SIZE` moves it rather than leaving a stale literal behind.
-        const BUFFER_LEN: usize = MAX_INSTRUCTION_LEN + CHUNK_SIZE;
-
         // All returns that consume decoded bytes use the same exact check.
         // Refusing here neither replays the fetch hooks nor retires any work.
-        let mut inst_bytes = [0u8; BUFFER_LEN];
+        let mut inst_bytes = [0u8; DECODE_BUFFER_LEN];
         let mut inst_len = 0usize;
         // The embedding host supplies the initial IP. Only sequential
         // advancement (including a continuation fetch) wraps at guest width.
@@ -2399,7 +2462,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
             // Clamp before converting to the host's address width. A sparse
             // backing can expose a logical page larger than host usize.
-            let wanted = bytes_until_page_boundary.min(CHUNK_SIZE as u64) as usize;
+            let wanted = bytes_until_page_boundary.min(FETCH_CHUNK_SIZE as u64) as usize;
 
             // The refusal the buffer bound is worth having. `get_mut` is what
             // decides it, so a violation is an error rather than a shortened
@@ -2407,17 +2470,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // decoder a truncated window, and a truncated window says
             // `NoMoreBytes`, which this loop answers by fetching again. That is
             // the infinite loop this whole design exists to make impossible.
-            let Some(chunk) = inst_bytes.get_mut(inst_len..inst_len + wanted) else {
+            let (prior, remaining) = inst_bytes.split_at_mut(inst_len);
+            let Some(chunk) = remaining.get_mut(..wanted) else {
                 return Err(EmulatorError::InternalError(format!(
                     "decoding at {rip:#x}: {inst_len} bytes accumulated and {wanted} more \
-                     wanted at {next_addr:#x} overruns the {BUFFER_LEN}-byte instruction \
+                     wanted at {next_addr:#x} overruns the {DECODE_BUFFER_LEN}-byte instruction \
                      buffer, which the bound on `decode_instruction_with_page_boundaries` \
                      says cannot happen"
                 )));
             };
 
             // Read more bytes
-            let fetched_with_exec = self.fetch_with_hooks(next_addr, chunk, inst_len == 0)?;
+            let (mut fetched, fetched_with_exec) =
+                self.fetch_with_hooks(next_addr, chunk, prior, rip, bitness)?;
 
             // `on_fetch` and the fault hooks just ran and may have asked to stop.
             if self.engine.stop_requested {
@@ -2439,7 +2504,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     && matches!(
                         self.engine.memory.permission_span(next_addr),
                         PermissionSpan::Mapped { end, permissions }
-                            if end.checked_sub(next_addr).is_some_and(|n| n >= wanted as u64)
+                            if end.checked_sub(next_addr).is_some_and(|n| n >= fetched as u64)
                                 && permissions.contains(Permission::EXEC)
                     ));
             let refresh = !proven_single_fetch && self.check_executable(next_addr)?;
@@ -2451,12 +2516,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             if refresh {
-                // The repair may have replaced the bytes we just fetched or
-                // withdrawn READ. Read this chunk once more without offering
-                // a second hook cycle; errors still describe a fetch.
-                self.engine
-                    .memory
-                    .read(next_addr, chunk)
+                // Retry the original window, not the old prefix: the repair
+                // may have replaced it with a shorter or longer instruction.
+                // The same bounded read proof applies, without another hook.
+                fetched = self
+                    .read_decode_window(next_addr, chunk, prior, rip, bitness)
                     .map_err(|e| e.with_access_kind(AccessKind::Fetch))?;
             }
 
@@ -2464,7 +2528,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // moves the accumulated length, and that length is what drives the
             // address of the next fetch above.
             let before = inst_len;
-            inst_len += wanted;
+            inst_len += fetched;
 
             // The second refusal, guarding the other road to the same hang.
             // The buffer check above catches an accumulated length that grows
@@ -2485,7 +2549,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // `Invalid` for the same reason, one outcome along.
             if inst_len <= before {
                 return Err(EmulatorError::InternalError(format!(
-                    "decoding at {rip:#x}: a fetch of {wanted} bytes at {next_addr:#x} left \
+                    "decoding at {rip:#x}: a fetch of {fetched} bytes at {next_addr:#x} left \
                      the accumulated length at {inst_len}, so the next iteration would read \
                      the same bytes again and this loop would not terminate"
                 )));
@@ -2531,8 +2595,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // would turn every patch of a *following* instruction into
                     // a miss here.
                     //
-                    // `first_chunk` cannot fail — `BUFFER_LEN` is
-                    // `MAX_INSTRUCTION_LEN + CHUNK_SIZE` — and if it ever did,
+                    // `first_chunk` cannot fail — `DECODE_BUFFER_LEN` is
+                    // `MAX_INSTRUCTION_LEN + FETCH_CHUNK_SIZE` — and if it ever did,
                     // not caching is the right answer for a cache.
                     if let Some(head) = inst_bytes.first_chunk::<MAX_INSTRUCTION_LEN>() {
                         self.engine
