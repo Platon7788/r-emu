@@ -651,3 +651,5 @@
   - [x] 70f24c93 4.3 diagnostic: unchanged strict run, hardware differential 646/646 and census 178/1660. Sole red test is the stale perf fingerprint; all skipped tail commands qualified separately on the same revision. [Result and limits](../../../docs/REMU64-PERF-GATE-OPUS-HANDOFF.md#строгий-гейт-на-70f24c93). Full gate and push remain open.
 
   - [x] 34e381d0 1.2/2.5/3.2 narrow arithmetic subcheck: seven additional VEX.L=0 gather forms, 128 validated native/direct cases per side, every active lane and aligned or crossing access; mandatory progress and restart qualified, optional upper fault differences recorded. [Scope and replay](../../../docs/EXECUTION-FAULT-SCOPE.md#vex128-restart-and-exception-snapshot-boundaries). No speed, full snapshot parity, full gate, or push claim.
+
+  - [x] a5203fde 1.2/2.5/3.2 Mode32 arithmetic subcheck: all 16 AVX2 gather forms, 480 actual Win32/direct pairs, exact fault and restart plus masked controls, lower and upper exception state observed. [Scope and replay](../../../docs/EXECUTION-FAULT-SCOPE.md#native-win32-and-mode32). No full snapshot, performance, full gate, or push claim.

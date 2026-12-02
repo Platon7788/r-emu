@@ -6,7 +6,7 @@ performance comparison, or a full release qualification.
 | Area | Qualified scope | Do not infer |
 |---|---|---|
 | Win32 / Win64 call completion | Use the typed `FunctionExecutor` methods to distinguish reaching the return sentinel from a clean early stop. The shorter methods run the same path and refuse an incomplete call with `FunctionStoppedEarly`. A stopped call supplies an observed guest IP, not a return value. | The sentinel alone cannot identify the opcode that reached it. Registers and guest writes are diagnostic state, not a transaction that rolls back on stop. |
-| AVX2 gather | Paired actual Win64 silicon and direct Remu64: 64 cases per side for VEX.L=1 `VPGATHERDD`, `VPGATHERDQ` and `VPGATHERQD`; an additional 192 cases per side for `VPGATHERQQ` and all four floating gather families at VEX.L=1. The extension covers both aligned and straddling elements. Required lanes, YMM masks, the first inaccessible byte and same-RIP resume after data changes were checked. | Optional progress above the faulting lane need not match hardware order. These native receipts do not cover Mode32, all encoding widths, or all host microarchitectures. |
+| AVX2 gather | Paired actual Win64 silicon and direct Remu64: 64 cases per side for VEX.L=1 `VPGATHERDD`, `VPGATHERDQ` and `VPGATHERQD`; an additional 192 cases per side for `VPGATHERQQ` and all four floating gather families at VEX.L=1. The extension covers both aligned and straddling elements. Required lanes, YMM masks, the first inaccessible byte and same-RIP resume after data changes were checked. | Optional progress above the faulting lane need not match hardware order. These particular Win64 receipts are narrower than the separate width and Win32 matrices below; no cross-vendor hardware qualification is implied. |
 | x87 FIP | Native Win64 Ryzen observation: two forms, `FISTP m32int` to a read-only page and `FLD m64fp` from a no-access page, preserve the prior FIP on access failure and record their own on success. A deferred arithmetic exception is recorded by its producer; an instruction that merely encounters an already-pending `#MF` does not replace that producer's FIP. | The native data-access result is not a PE32 or cross-vendor hardware qualification. It does not claim support for x87 FDP/FOP and their selectors, a synthesized Windows x87 exception frame, or stronger snapshot guarantees from `FXSAVE`/XSAVE. |
 
 For Remu64, a non-control x87 operation records its IP after its handler
@@ -48,6 +48,32 @@ allows early zeroing of unused portions on exception. See the
 Keep the checked restart contract separate: this is not a portable exception snapshot guarantee,
 nor a change to the emulator's vendor-independent policy.
 
+## Native Win32 and Mode32
+
+At a5203fde, a PE32 Windows test ran all eight AVX2 gather mnemonics at
+both VEX lengths on the Ryzen test host. The independent direct Rust test
+used an i686 Remu64 build in Mode32. There were 480 pairs across 16 forms:
+160 VEX.128 and 320 VEX.256. Both covered every active lane at both an
+aligned and a page-crossing address, plus sign-clear controls. All 240
+active cases faulted at the expected byte and instruction address; all
+240 controls completed without touching the inaccessible element.
+
+The native exception record exposed both the lower XMM registers and the
+high YMM halves in every fault case. The verifier checked the required
+completed and pending lane state (552 low-half and 128 high-half
+destination/mask pairs). The harness then changed the data underlying
+completed lanes and resumed at the same IP without rewinding the vector
+registers. All 480 final full YMM destinations and masks agreed, including
+the sign-clear controls. Direct Remu64 also reported no retirement at
+fault and exactly one after completion. The replay rejects six injected
+errors and separately rejects classifying missing required upper state
+as a full pass.
+
+Only the tested VSIB and page geometries on this CPU are qualified. This
+does not require equality of optional fault state, test every addressing
+form or processor implementation, or replace a strict gate or a
+performance comparison.
+
 ## Reproducible receipts
 
 - [AVX2 gather: native and direct comparison](evidence/avx2-gather-fault-9f07dbf0.zip).
@@ -61,6 +87,9 @@ nor a change to the emulator's vendor-independent policy.
 - [Additional VEX.128 native and direct matrix](evidence/avx2-gather-vex128-34e381d0.zip).
   SHA-256 85ae97e7b060a554c204f7c44e1e9d9c2ed208f41c29f0be680de0bffe9db398. Extract and run python -B verify.py
   to recheck the complete saved observations.
+- [All 16 AVX2 gather forms: native PE32 and Remu64 Mode32](evidence/avx2-gather-win32-a5203fde.zip).
+  SHA-256 09a907e911d97bf60a38685ce679734aeab3271191c2c76728f49058a4f26018. Extract and run `python -B verify.py`
+  to check the pinned inputs, both raw streams, and verifier controls.
 - [x87: native experiment](evidence/x87-fip-fault-9f07dbf0.zip). Includes the
   observer, independent checker, raw runs for each optimization, the
   observer-loss control, and the original run ledger. The permanent
