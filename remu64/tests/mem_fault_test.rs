@@ -2563,3 +2563,128 @@ fn repaired_ymm_read_reloads_the_complete_operand() {
         }
     }
 }
+
+#[derive(Default)]
+struct RefreshFetch {
+    deny_at_fetch: bool,
+    remove_read_at_repair: bool,
+    patch_at: u64,
+    fetches: Vec<(u64, usize)>,
+    repairs: Vec<(AccessKind, u64, usize)>,
+}
+
+impl HookManager<OwnedMemory> for RefreshFetch {
+    fn on_fetch(
+        &mut self,
+        e: &mut Engine<OwnedMemory>,
+        address: u64,
+        size: usize,
+    ) -> remu64::Result<()> {
+        self.fetches.push((address, size));
+        if self.deny_at_fetch {
+            self.deny_at_fetch = false;
+            e.memory
+                .protect(address & !0xfff, 0x1000, Permission::READ)?;
+        }
+        Ok(())
+    }
+
+    fn on_prot_fault(
+        &mut self,
+        e: &mut Engine<OwnedMemory>,
+        kind: AccessKind,
+        address: u64,
+        size: usize,
+    ) -> remu64::Result<FaultOutcome> {
+        self.repairs.push((kind, address, size));
+        e.memory.write_code(self.patch_at, &[42])?;
+        let rights = if self.remove_read_at_repair {
+            Permission::EXEC
+        } else {
+            Permission::READ | Permission::EXEC
+        };
+        e.memory.protect(address & !0xfff, 0x1000, rights)?;
+        Ok(FaultOutcome::Handled)
+    }
+}
+
+fn warmed_fetch(rip: u64) -> Engine<OwnedMemory> {
+    let mut engine = engine();
+    engine
+        .memory
+        .protect(CODE_TAIL, 0x1000, Permission::ALL)
+        .unwrap();
+    // mov eax, 7: valid with the same width in a 32- or 64-bit instruction stream.
+    engine.memory.write_code(rip, &[0xb8, 7, 0, 0, 0]).unwrap();
+    engine.emu_start(rip, 0, 0, 1).unwrap();
+    assert_eq!(engine.reg_read(Register::RAX), 7);
+    engine.reg_write(Register::RAX, 99);
+    engine
+}
+
+#[test]
+fn a_repaired_fetch_uses_new_bytes_in_the_first_chunk() {
+    let mut engine = warmed_fetch(CODE);
+    let mut hooks = RefreshFetch {
+        deny_at_fetch: true,
+        patch_at: CODE + 1,
+        ..RefreshFetch::default()
+    };
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 1, &mut hooks)
+        .unwrap();
+    assert_eq!(hooks.fetches, [(CODE, 16)]);
+    assert_eq!(hooks.repairs, [(AccessKind::Fetch, CODE, 1)]);
+    assert_eq!(engine.reg_read(Register::RAX), 42);
+    assert_eq!(engine.reg_read(Register::RIP), CODE + 5);
+}
+
+#[test]
+fn a_repaired_fetch_uses_new_bytes_on_the_continuation() {
+    let rip = CODE_TAIL - 1;
+    let mut engine = warmed_fetch(rip);
+    engine
+        .memory
+        .protect(CODE_TAIL, 0x1000, Permission::READ)
+        .unwrap();
+    let mut hooks = RefreshFetch {
+        patch_at: CODE_TAIL,
+        ..RefreshFetch::default()
+    };
+    engine
+        .emu_start_with_hooks(rip, 0, 0, 1, &mut hooks)
+        .unwrap();
+    assert_eq!(hooks.fetches, [(rip, 1), (CODE_TAIL, 16)]);
+    assert_eq!(hooks.repairs, [(AccessKind::Fetch, CODE_TAIL, 1)]);
+    assert_eq!(engine.reg_read(Register::RAX), 42);
+    assert_eq!(engine.reg_read(Register::RIP), rip + 5);
+}
+
+#[test]
+fn a_repaired_fetch_does_not_use_stale_bytes_when_read_is_revoked() {
+    let rip = CODE_TAIL - 1;
+    let mut engine = warmed_fetch(rip);
+    engine
+        .memory
+        .protect(CODE_TAIL, 0x1000, Permission::READ)
+        .unwrap();
+    let before = engine.budget_spent().unwrap().instructions;
+    let mut hooks = RefreshFetch {
+        patch_at: CODE_TAIL,
+        remove_read_at_repair: true,
+        ..RefreshFetch::default()
+    };
+    let result = engine.emu_start_with_hooks(rip, 0, 0, 1, &mut hooks);
+    assert_eq!(hooks.fetches, [(rip, 1), (CODE_TAIL, 16)]);
+    assert_eq!(hooks.repairs, [(AccessKind::Fetch, CODE_TAIL, 1)]);
+    expect_denied(
+        result,
+        AccessKind::Fetch,
+        CODE_TAIL,
+        16,
+        "refresh after protection repair",
+    );
+    assert_eq!(engine.reg_read(Register::RAX), 99);
+    assert_eq!(engine.reg_read(Register::RIP), rip);
+    assert_eq!(engine.budget_spent().unwrap().instructions, before);
+}

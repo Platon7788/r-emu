@@ -2127,9 +2127,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// data/fetch paths return their retry's failure raw and never re-offer it,
     /// so they are strictly one hook per access.
     ///
-    /// The retry here re-reads nothing - it only asks for the permissions
-    /// again - so a hook that grants `EXEC` has done enough. That is *not* true
-    /// of [`Self::fetch_with_hooks`], which really does re-read.
+    /// The retry here only asks for permissions again. A successful result is
+    /// `true` if a repair hook ran: if the caller fetched a chunk before the
+    /// permissions check, it must refresh that chunk before decoding it.
     ///
     /// # How often this runs, and how many faults one instruction can offer
     ///
@@ -2193,7 +2193,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// The regression pins are `remu64/tests/fetch_hook_test.rs` for the counts
     /// and the ordering, and `mem_fault_test.rs` for the sizes.
-    fn check_executable(&mut self, address: u64) -> Result<()> {
+    fn check_executable(&mut self, address: u64) -> Result<bool> {
         /// A permission check knows only that *some* instruction byte is wanted.
         const PROBE_SIZE: usize = 1;
 
@@ -2208,8 +2208,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             kind: AccessKind::Fetch,
         };
 
-        let perms = match self.engine.memory.permissions(address) {
-            Ok(perms) => perms,
+        let (perms, repaired) = match self.engine.memory.permissions(address) {
+            Ok(perms) => (perms, false),
             Err(EmulatorError::UnmappedMemory { .. }) => {
                 match self.hooks.on_mem_fault(
                     self.engine,
@@ -2224,10 +2224,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 }
                 self.engine.check_work_boundary()?;
                 // The hook says it mapped the page: look exactly once more.
-                self.engine
+                let perms = self
+                    .engine
                     .memory
                     .permissions(address)
-                    .map_err(|e| e.with_access_kind(AccessKind::Fetch))?
+                    .map_err(|e| e.with_access_kind(AccessKind::Fetch))?;
+                (perms, true)
             }
             // Any other variant is fatal. Relabel it anyway, so a custom
             // `MemoryTrait` that answers with something else does not have its
@@ -2236,7 +2238,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         if perms.contains(Permission::EXEC) {
-            return Ok(());
+            return Ok(repaired);
         }
 
         match self
@@ -2257,7 +2259,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             .permissions(address)
             .map_err(|e| e.with_access_kind(AccessKind::Fetch))?;
         if perms.contains(Permission::EXEC) {
-            Ok(())
+            Ok(true)
         } else {
             Err(denied())
         }
@@ -2440,14 +2442,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                             if end.checked_sub(next_addr).is_some_and(|n| n >= wanted as u64)
                                 && permissions.contains(Permission::EXEC)
                     ));
-            if !proven_single_fetch {
-                self.check_executable(next_addr)?;
-            }
+            let refresh = !proven_single_fetch && self.check_executable(next_addr)?;
 
             // That check can run the fault hooks too, so it is another place a
             // consumer can ask to stop before this instruction executes.
             if self.engine.stop_requested {
                 return Ok(DecodeOutcome::Stopped);
+            }
+
+            if refresh {
+                // The repair may have replaced the bytes we just fetched or
+                // withdrawn READ. Read this chunk once more without offering
+                // a second hook cycle; errors still describe a fetch.
+                self.engine
+                    .memory
+                    .read(next_addr, chunk)
+                    .map_err(|e| e.with_access_kind(AccessKind::Fetch))?;
             }
 
             // The bytes are already in place; this is the *only* thing that

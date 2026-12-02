@@ -653,7 +653,7 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// `size` is the size of the chunk being read, which is the decoder's
     /// lookahead window rather than the final instruction length. A single
     /// instruction can produce more than one fetch when it straddles a page
-    /// boundary.
+    /// boundary. A repair can retry a chunk without another `on_fetch` call.
     fn on_fetch(&mut self, engine: &mut Engine<M, PS>, address: u64, size: usize) -> Result<()> {
         let _ = (engine, address, size);
         Ok(())
@@ -772,10 +772,12 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// A fetch reaches this hook from two different places, and they retry
     /// differently:
     ///
-    /// - The **executability check** before an instruction is fetched fires
-    ///   when a page lacks `EXEC`, and its retry only asks for the permissions
-    ///   again. Granting `EXEC` is enough; the page's bytes are not re-read
-    ///   because they were never read.
+    /// - The **executability check** fires when a page lacks `EXEC`. It asks
+    ///   for permissions again before fetching the instruction. If a repair
+    ///   instead occurs after reading a decoder chunk (for example on a
+    ///   continuation page), the engine refreshes that chunk once before
+    ///   decoding, without firing another hook. The backing must still allow
+    ///   reading it. This is not a snapshot of all previously fetched chunks.
     /// - The **fetch itself** fires when the code page cannot be *read* — it is
     ///   mapped `EXEC` but without `READ` — and its retry is a real re-read. A
     ///   hook that grants only `EXEC` there has not fixed anything and will get
