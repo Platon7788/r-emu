@@ -8,8 +8,12 @@ use iced_x86::{Code, Instruction};
 /// Invalid-operation and denormal-operand flags in the x87 status word (Intel
 /// SDM Vol. 1, §8.1.3).
 ///
-/// Divide also records ZE. Integer stores model PE and rounding direction;
-/// this does not generalize to all arithmetic or to unmasked #MF delivery.
+/// Divide also records ZE. Integer stores model PE and rounding direction, and
+/// FST/FSTP the rounding direction alone; arithmetic models neither. An
+/// unmasked IE, ZE or DE in arithmetic, integer stores or FPREM leaves the
+/// destination and stack alone and is delivered as #MF at the next waiting
+/// instruction (`check_x87_wait`); the compare and FCMOV families still
+/// refuse their unmasked cases.
 const FPU_SW_INVALID: u16 = 0x0001;
 const FPU_SW_DENORMAL: u16 = 0x0002;
 const FPU_SW_ZERO_DIVIDE: u16 = 0x0004;
@@ -30,7 +34,8 @@ const FPU_SW_C3: u16 = 1 << 14;
 /// The caller supplies its instruction-specific default result only on success.
 fn record_stack_underflow(fpu: &mut crate::cpu::FpuState, family: &str) -> Result<()> {
     if fpu.control_word & 1 == 0 {
-        // Pending unmasked x87 exception delivery is not implemented.
+        // The unmasked stack-fault outcome is not modelled for these
+        // families, so refuse rather than guess at it.
         return Err(EmulatorError::UnsupportedInstruction(format!(
             "unmasked x87 stack underflow in {family} family"
         )));
@@ -354,7 +359,33 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Operands are already in mathematical order, including reverse and
     /// popping forms. Classify the inputs, not the result: infinity / zero
     /// also produces infinity but does not signal ZE (Intel SDM Vol. 1 §8.5.3).
-    fn binary_arithmetic(&mut self, op: FpuOp, a: F80, b: F80, denormal_source: bool) -> F80 {
+    ///
+    /// `status_before` is the status word as it stood before the instruction
+    /// fetched its operands, so an IE or DE its memory operand's conversion
+    /// already raised counts as this instruction's own.
+    ///
+    /// `None` means an **unmasked** exception was raised and the caller must
+    /// neither write the destination nor pop. IE, ZE and DE are all
+    /// pre-computation exceptions (SDM Vol. 1 §8.5.1-§8.5.3): unmasked, "the
+    /// destination operand and the FPU register stack are not modified", the
+    /// flag is set with ES and B (§8.1.3.3, §8.6), and #MF is delivered at the
+    /// next waiting x87 instruction, which `check_x87_wait` already does for
+    /// every one of them. This is the same suppress-and-defer outcome
+    /// `store_st0_as_integer` and `execute_fprem` implement, rather than the
+    /// refusal the FCOMI family gives: the architecture defines it fully, and
+    /// a client can inspect, clear and resume from it. C1 is left as it was;
+    /// the instruction produced no result whose rounding it could report.
+    ///
+    /// OE, UE and PE are post-computation exceptions and are not modelled on
+    /// this path at all, masked or unmasked.
+    fn binary_arithmetic(
+        &mut self,
+        op: FpuOp,
+        a: F80,
+        b: F80,
+        denormal_source: bool,
+        status_before: u16,
+    ) -> Option<F80> {
         let (precision, mode) = self.x87_rounding();
         let result = x87_binary(a, b, |x, y| match op {
             FpuOp::Add => f80::add(x, y, precision, mode),
@@ -379,7 +410,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             self.record_denormal(denormal_source);
         }
-        result
+        let fpu = &mut self.engine.cpu.fpu;
+        let raised = fpu.status_word & !status_before;
+        refresh_x87_summary(fpu);
+        if raised & !fpu.control_word & 0x3f != 0 {
+            return None;
+        }
+        // C1 is the round-up indicator here (SDM Vol. 2, FADD/FSUB/FMUL/FDIV
+        // "FPU Flags Affected"). The direction of an inexact result is not
+        // computed, so it is cleared: right for every exact result, and no
+        // longer a stale bit from whatever instruction set it last.
+        fpu.status_word &= !FPU_SW_C1;
+        Some(result)
     }
 
     /// Index of the `ST(i)` operand of a register-form x87 instruction.
@@ -451,8 +493,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )));
             }
         };
-        self.engine.cpu.fpu.push(value);
+        self.push_clearing_c1(value);
         Ok(())
+    }
+
+    /// Push a loaded value and clear C1. For every load (FLD, FILD, FBLD and
+    /// the constants) SDM Vol. 2 defines C1 as "set to 1 if stack overflow
+    /// occurred; otherwise, set to 0". Stack overflow is not modelled, so the
+    /// load clears it; a C1 left behind by a rounding store must not survive.
+    ///
+    /// Deliberately not folded into `FpuState::push`: FPTAN, FSINCOS and
+    /// FXTRACT push too, and their C1 means something else.
+    fn push_clearing_c1(&mut self, value: F80) {
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.push(value);
+        fpu.status_word &= !FPU_SW_C1;
     }
 
     /// FLD1 / FLDZ / FLDPI / FLDL2E / FLDL2T / FLDLG2 / FLDLN2: push a constant.
@@ -528,23 +583,42 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             inst.code(),
             Code::Fst_m32fp | Code::Fstp_m32fp | Code::Fst_m64fp | Code::Fstp_m64fp
         ) && (value.is_signalling() || value.is_unsupported());
-        match inst.code() {
+        // C1 is the round-up indicator (SDM Vol. 2, FST/FSTP "FPU Flags
+        // Affected"): 1 when the stored value's magnitude exceeds the
+        // register's, 0 otherwise. The narrowed value widens back exactly, so
+        // the comparison is the definition itself. The 80-bit and register
+        // forms are exact and always clear it.
+        let rounded_up = |stored: F80| {
+            value.is_finite()
+                && stored.abs().partial_cmp_ieee(value.abs()) == Some(std::cmp::Ordering::Greater)
+        };
+        let round_up = match inst.code() {
             Code::Fst_m32fp | Code::Fstp_m32fp => {
                 let addr = self.calculate_memory_address(inst, 0)?;
-                self.write_memory_sized(addr, value.to_ieee_bits(8, 23, mode), 4)?;
+                let bits = value.to_ieee_bits(8, 23, mode);
+                self.write_memory_sized(addr, bits, 4)?;
+                rounded_up(F80::from_f32_bits(bits as u32))
             }
             Code::Fst_m64fp | Code::Fstp_m64fp => {
                 let addr = self.calculate_memory_address(inst, 0)?;
-                self.write_memory_sized(addr, value.to_ieee_bits(11, 52, mode), 8)?;
+                let bits = value.to_ieee_bits(11, 52, mode);
+                self.write_memory_sized(addr, bits, 8)?;
+                rounded_up(F80::from_f64(f64::from_bits(bits)))
             }
-            Code::Fstp_m80fp => self.write_f80(inst, value)?,
+            Code::Fstp_m80fp => {
+                self.write_f80(inst, value)?;
+                false
+            }
             // The destination is resolved before the pop, exactly as for FLD.
             _ => {
                 let index = Self::sti_index(inst);
                 self.engine.cpu.fpu.write_st(index, value);
+                false
             }
-        }
+        };
 
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.status_word = (fpu.status_word & !FPU_SW_C1) | if round_up { FPU_SW_C1 } else { 0 };
         if invalid {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
         }
@@ -578,7 +652,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )));
             }
         };
-        self.engine.cpu.fpu.push(value);
+        self.push_clearing_c1(value);
         Ok(())
     }
 
@@ -799,6 +873,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
+        let status_before = self.engine.cpu.fpu.status_word;
         let source = self.int_source(inst)?;
         let dst = self.engine.cpu.fpu.read_st(0);
         let (a, b) = if reversed {
@@ -806,8 +881,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             (dst, source)
         };
-        let result = self.binary_arithmetic(op, a, b, false);
-        self.engine.cpu.fpu.write_st(0, result);
+        if let Some(result) = self.binary_arithmetic(op, a, b, false, status_before) {
+            self.engine.cpu.fpu.write_st(0, result);
+        }
         Ok(())
     }
 
@@ -1205,6 +1281,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         // The memory forms take ST(0) as their destination and have one
         // operand; the register forms name both, destination first.
+        let status_before = self.engine.cpu.fpu.status_word;
         let (dst_index, source, denormal, pops) = match inst.code() {
             Fadd_m32fp | Fadd_m64fp | Fmul_m32fp | Fmul_m64fp | Fsub_m32fp | Fsub_m64fp
             | Fsubr_m32fp | Fsubr_m64fp | Fdiv_m32fp | Fdiv_m64fp | Fdivr_m32fp | Fdivr_m64fp => {
@@ -1235,7 +1312,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // The hardware computes into a 64-bit significand under a 15-bit
         // exponent and the store rounds again; `f80::add` and friends do the
         // first of those two roundings, `execute_fst` the second.
-        let result = self.binary_arithmetic(op, a, b, denormal);
+        // An unmasked exception suppresses the write *and* the pop.
+        let Some(result) = self.binary_arithmetic(op, a, b, denormal, status_before) else {
+            return Ok(());
+        };
         self.engine.cpu.fpu.write_st(dst_index, result);
         if pops {
             self.engine.cpu.fpu.pop();
@@ -1572,7 +1652,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         let value = F80::from_u64_with_sign(digits, bytes[9] & 0x80 != 0);
 
-        self.engine.cpu.fpu.push(value);
+        self.push_clearing_c1(value);
         Ok(())
     }
 
@@ -1633,16 +1713,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// FABS / FCHS: clear or flip ST(0)'s sign bit. Per the SDM neither one
     /// raises an exception for any operand, including a signalling NaN, so
-    /// the payload — and its signalling bit — passes through untouched.
+    /// the payload — and its signalling bit — passes through untouched. Both
+    /// set C1 to 0 (SDM Vol. 2, "FPU Flags Affected").
     pub(crate) fn execute_fabs(&mut self, _inst: &Instruction) -> Result<()> {
-        let value = self.engine.cpu.fpu.read_st(0).abs();
-        self.engine.cpu.fpu.write_st(0, value);
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.write_st(0, fpu.read_st(0).abs());
+        fpu.status_word &= !FPU_SW_C1;
         Ok(())
     }
 
     pub(crate) fn execute_fchs(&mut self, _inst: &Instruction) -> Result<()> {
-        let value = -self.engine.cpu.fpu.read_st(0);
-        self.engine.cpu.fpu.write_st(0, value);
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.write_st(0, -fpu.read_st(0));
+        fpu.status_word &= !FPU_SW_C1;
         Ok(())
     }
 
@@ -2177,7 +2260,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// FXCH: swap ST(0) and ST(i) — values and tags both, which `write_st`
     /// gives for free since a tag is only ever a function of the value it
-    /// describes.
+    /// describes. C1 is set to 0 (SDM Vol. 2, "FPU Flags Affected").
     pub(crate) fn execute_fxch(&mut self, inst: &Instruction) -> Result<()> {
         let index = inst.op_register(1).number() as u8;
         let fpu = &mut self.engine.cpu.fpu;
@@ -2185,6 +2268,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let b = fpu.read_st(index);
         fpu.write_st(0, b);
         fpu.write_st(index, a);
+        fpu.status_word &= !FPU_SW_C1;
         Ok(())
     }
 

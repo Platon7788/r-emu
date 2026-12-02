@@ -125,12 +125,18 @@
 //!   would diverge constantly and say nothing. The invalid-operation and
 //!   denormal flags *are* modelled and are compared after the loads, stores and
 //!   compares, which is where they can be read cleanly. Dedicated masked-division tests
-//!   also compare ZE directly, independently of the precision bit.
+//!   also compare ZE directly, independently of the precision bit, and two
+//!   rosters at the end of this file read the status word after arithmetic
+//!   on fixed exact operands, where PE and round-up cannot arise.
 //! - Integer stores are tested separately from arithmetic: both PE and C1
 //!   are observed in [`integer_stores_through_the_status_word`].
-//! - **Unmasked FPU exceptions.** `FNINIT` masks all six, and the sequences
-//!   never unmask them: an unmasked invalid operation would raise #MF inside the
-//!   stub and take the test process down, the same reason DIV is excluded.
+//! - **Unmasked FPU exceptions, mostly.** `FNINIT` masks all six, and most
+//!   sequences never unmask them: #MF taken inside the stub would take the
+//!   test process down, the same reason DIV is excluded. The exception is
+//!   `unmasked_arithmetic_exceptions_leave_the_stack_and_set_the_summary`,
+//!   which unmasks IE or ZE and then touches only no-wait instructions, ending
+//!   in an `FNSAVE` that reinitialises the FPU, so the pending exception is
+//!   observed and never delivered.
 //! - **Stack overflow.** Pushing onto a full stack is an invalid operation whose
 //!   masked result — the QNaN indefinite, with C1 clear and the stack fault flag
 //!   set — remu64 does not model. It is a real gap, but one that needs the
@@ -4308,11 +4314,24 @@ const ONE_AND_A_HALF_F64: i64 = 0x3FF8_0000_0000_0000;
 /// everything but C0, C2 and C3, which the SDM leaves undefined for most of
 /// them. C1 is bit 9 and stays in.
 const SW_BUT_C0_C2_C3: i32 = 0xBAFF;
+/// The overflow and underflow flags, for the one row that masks them out.
+const SW_OE: i32 = 0x0008;
+/// See [`SW_OE`].
+const SW_UE: i32 = 0x0010;
 
 /// `fld A; fld1; fld1; fld 1.5; fistp m16int` (C1 = 1, PE set, ST(0) and ST(1)
 /// both one so exact two-operand rows need no further load), then `op`, then
 /// the status word with the undefined condition codes masked off.
 fn c1_case(name: &'static str, op: fn(&mut CodeAssembler) -> Result<(), IcedError>) -> Case {
+    c1_case_masked(name, SW_BUT_C0_C2_C3, op)
+}
+
+/// [`c1_case`] with the status bits compared given explicitly.
+fn c1_case_masked(
+    name: &'static str,
+    compared: i32,
+    op: fn(&mut CodeAssembler) -> Result<(), IcedError>,
+) -> Case {
     Case::x87(
         name,
         64,
@@ -4328,7 +4347,7 @@ fn c1_case(name: &'static str, op: fn(&mut CodeAssembler) -> Result<(), IcedErro
             a.fistp(word_ptr(rsp + X87_DST))?;
             op(a)?;
             a.fnstsw(ax)?;
-            a.and(ax, SW_BUT_C0_C2_C3)
+            a.and(ax, compared)
         }),
     )
 }
@@ -4338,13 +4357,14 @@ fn c1_case(name: &'static str, op: fn(&mut CodeAssembler) -> Result<(), IcedErro
 /// Each row is an instruction whose "FPU Flags Affected" entry in SDM Vol. 2
 /// fixes C1 without reference to an inexact result: the loads (`FLD`, `FILD`,
 /// `FBLD`, the constants) set it only on stack overflow and clear it
-/// otherwise; `FXCH`, `FABS`, `FCHS` and `FCOMI` clear it; `FST`/`FSTP` and
+/// otherwise; `FXCH`, `FABS` and `FCHS` clear it; `FST`/`FSTP` and
 /// `FADD`/`FIADD` report round-up in it, which for the exact operations here
 /// is 0. A stale C1 = 1 carried over from the store is what each row catches.
 ///
 /// Not here, deliberately: `FCMOVcc`, whose entry defines C1 only on stack
-/// underflow, and every inexact arithmetic or narrowing store, where C1 is the
-/// round-up indicator this engine does not compute.
+/// underflow; every inexact arithmetic result, where C1 is the round-up
+/// indicator this engine does not compute; and `FCOMI`, which on this AMD host
+/// leaves the stale C1 in place and which the engine therefore leaves alone.
 #[test]
 fn c1_after_a_rounding_store() {
     let cases = vec![
@@ -4385,7 +4405,19 @@ fn c1_after_a_rounding_store() {
         c1_case("fistp rounds up; fiadd m16int 0", |a| {
             a.fiadd(word_ptr(rsp + X87_BCD))
         }),
-        c1_case("fistp rounds up; fcomi st,st(1)", |a| a.fcomi(st0, st1)),
+        // A drawn binary64 narrowed to binary32: C1 is the round-up indicator
+        // and is computed, so this row compares it against the host's on
+        // values that round both ways. OE and UE are masked out of the
+        // comparison because this store does not model them; PE is already
+        // sticky from the FISTP in front.
+        c1_case_masked(
+            "fistp rounds up; fld m64fp; fst m32fp",
+            SW_BUT_C0_C2_C3 & !(SW_OE | SW_UE),
+            |a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fst(dword_ptr(rsp + X87_DST2))
+            },
+        ),
     ];
     let mut h = Harness::new();
     h.run_all(cases);

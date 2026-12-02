@@ -1452,17 +1452,60 @@ fn float_and_bcd_store_do_not_commit_invalid_before_a_failed_write() {
 fn unmasked_arithmetic_exception_suppresses_write_and_pop() {
     // (what, control word, operand pushes, instruction, ST values afterwards,
     // status word read by FNSTSW AX)
-    let rows: [(&str, u16, &[u8], &[u8], &[f64], u16); 5] = [
+    type Row = (
+        &'static str,
+        u16,
+        &'static [u8],
+        &'static [u8],
+        &'static [f64],
+        u16,
+    );
+    let rows: [Row; 5] = [
         // fld1; fldz; fdivp st(1),st
-        ("fdivp 1/0", 0x037B, &[0xD9, 0xE8, 0xD9, 0xEE], &[0xDE, 0xF9], &[0.0, 1.0], 0xB084),
+        (
+            "fdivp 1/0",
+            0x037B,
+            &[0xD9, 0xE8, 0xD9, 0xEE],
+            &[0xDE, 0xF9],
+            &[0.0, 1.0],
+            0xB084,
+        ),
         // fldz; fldz; fdivp st(1),st
-        ("fdivp 0/0", 0x037E, &[0xD9, 0xEE, 0xD9, 0xEE], &[0xDE, 0xF9], &[0.0, 0.0], 0xB081),
+        (
+            "fdivp 0/0",
+            0x037E,
+            &[0xD9, 0xEE, 0xD9, 0xEE],
+            &[0xDE, 0xF9],
+            &[0.0, 0.0],
+            0xB081,
+        ),
         // fld1; fldz; fdiv st,st(1) is 0/1 and raises nothing; fdivr is 1/0
-        ("fdivr st,st(1)", 0x037B, &[0xD9, 0xE8, 0xD9, 0xEE], &[0xD8, 0xF9], &[0.0, 1.0], 0xB084),
+        (
+            "fdivr st,st(1)",
+            0x037B,
+            &[0xD9, 0xE8, 0xD9, 0xEE],
+            &[0xD8, 0xF9],
+            &[0.0, 1.0],
+            0xB084,
+        ),
         // fld1; fidiv dword [rsi+16] (zero)
-        ("fidiv m32int 0", 0x037B, &[0xD9, 0xE8], &[0xDA, 0x76, 0x10], &[1.0], 0xB884),
+        (
+            "fidiv m32int 0",
+            0x037B,
+            &[0xD9, 0xE8],
+            &[0xDA, 0x76, 0x10],
+            &[1.0],
+            0xB884,
+        ),
         // fld1; fadd qword [rsi+24] (signalling NaN)
-        ("fadd m64fp sNaN", 0x037E, &[0xD9, 0xE8], &[0xDC, 0x46, 0x18], &[1.0], 0xB881),
+        (
+            "fadd m64fp sNaN",
+            0x037E,
+            &[0xD9, 0xE8],
+            &[0xDC, 0x46, 0x18],
+            &[1.0],
+            0xB881,
+        ),
     ];
     for (what, cw, pushes, op, stack, status) in rows {
         let mut e = engine_at(EngineMode::Mode64);
@@ -1487,7 +1530,11 @@ fn unmasked_arithmetic_exception_suppresses_write_and_pop() {
             matches!(stop, Err(remu64::EmulatorError::FaultsInUserMode(ref why)) if why.contains("#MF")),
             "{what}: expected #MF at the FWAIT, got {stop:?}"
         );
-        assert_eq!(e.reg_read(Register::RIP), wait, "{what}: #MF names the FWAIT");
+        assert_eq!(
+            e.reg_read(Register::RIP),
+            wait,
+            "{what}: #MF names the FWAIT"
+        );
         assert_eq!(e.memory.read_u8(DATA + 64).unwrap(), 0, "{what}");
         assert_eq!(e.reg_read(Register::AX) as u16, status, "{what}: FNSTSW AX");
         let fpu = &e.cpu.fpu;
