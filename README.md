@@ -557,7 +557,7 @@ mode.
 
 Only a minority of the suite runs a case in `Mode32` — the census prints how many tests, how
 many cases, and how many `CODE32` rows have a case of their own (<!-- census:mode32_tests -->65<!-- /census --> / <!-- census:mode32_cases -->692<!-- /census --> / <!-- census:code32_covered -->588<!-- /census --> of <!-- census:code32_total -->2289<!-- /census --> on
-<!-- census:differential_census_measured -->2026-12-01<!-- /census -->); the rest is twin-covered, which the census defines and floors separately. Everything
+<!-- census:differential_census_measured -->2026-12-02<!-- /census -->); the rest is twin-covered, which the census defines and floors separately. Everything
 twin-covered is the *same* handler, proven in 64-bit mode and then probed in both modes from
 identical state — real evidence for the arithmetic, and evidence for what the modes do
 differently only where the probe can reach it. That was closed on 2026-09-17
@@ -593,7 +593,7 @@ because conflating them has caused a wrong claim here before:
 | the census | every encoding `isa_surface.expected` says the engine *claims and executes* | is there an oracle case behind this encoding? |
 | `cargo xtask coverage` | every distinct encoding that actually appears in 101 shipped binaries (the 58 x64 + 43 x86 of the recorded sweep) | does the engine run the code people ship? |
 
-On **<!-- census:differential_census_measured -->2026-12-01<!-- /census -->** the census answered **CODE64: <!-- census:code64_covered -->2307<!-- /census --> covered / <!-- census:code64_uncovered -->0<!-- /census --> uncovered / <!-- census:code64_exempt -->135<!-- /census --> named exemptions
+On **<!-- census:differential_census_measured -->2026-12-02<!-- /census -->** the census answered **CODE64: <!-- census:code64_covered -->2307<!-- /census --> covered / <!-- census:code64_uncovered -->0<!-- /census --> uncovered / <!-- census:code64_exempt -->135<!-- /census --> named exemptions
 of <!-- census:code64_total -->2442<!-- /census -->**, and **CODE32: <!-- census:code32_covered -->588<!-- /census --> covered / <!-- census:code32_twin_covered -->1569<!-- /census --> twin-covered / <!-- census:code32_exempt -->132<!-- /census --> exempt / <!-- census:code32_residue -->0<!-- /census --> residue of <!-- census:code32_total -->2289<!-- /census -->**. That snapshot is carried here to say
 what shape the answer has; it moves with every wave, the command above is the authority, and the
 numbers in this paragraph and in the table below are held to `remu64/tests/census.recorded` — the
@@ -718,7 +718,7 @@ flowchart LR
 | **Hostile input, fuzzed** | Snapshot from 2026-09-27: `clr_metadata` ~173 M inputs and 3,301 saved inputs compared with System.Reflection.Metadata, 0 unnamed disagreements; `pointer_tables` ~1.1 M inputs after its generator fixes; `demangle` 6.2 M inputs; `pe_relocations` and `minidump_streams` 30 min each. Ten findings in rdex and its vendored demanglers were fixed with committed regressions. Target resource oracles bound work relative to input; mapped-image readers are bounded relative to the mapped address space, capped at 1 GiB. This dated run is not a fresh measurement of all six current targets. | `██████░░░░` see note | `cargo xtask fuzz <target> --time <s>` — off-line, **not a gate step**; the gate replays `rdex/tests/fuzz_regressions/`; details in [the consumer ledger](docs/VECTRE-REQUESTS-STATUS.md) |
 | **Instruments audited** | probed by injection in tasks 64, 86 and 91 (2026-09-06 to 2026-09-11); **not re-counted since**, and every oracle added after that is unprobed unless its own task says otherwise | not re-measured | `docs/plans/production.md`, "The instruments, probed rather than trusted — 2026-09-11" |
 | **Mutation coverage** | `remu64`: all 8 files in the sweep's scope measured (2026-09-03 to 2026-09-13) · 2615 mutants · 426 survivors, every one named and argued; the other 32 of the engine's 40 files are outside the scope, listed with the price of each. `rdex`: 2 files outside that sweep (`pe_relocations.rs`, `pe_exports.rs`, 2026-09-19) · 202 mutants · 21 survivors | `██░░░░░░░░` 8 of 40 engine files | `cargo xtask mutants --recheck` (the 8-file scope, `remu64/tests/mutants.recorded`); `rdex/tests/mutants.recorded` |
-| **Hand-written checks** | <!-- census:handwritten_unchecked -->1710<!-- /census --> of <!-- census:handwritten_population -->2279<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->178<!-- /census --> binaries, <!-- census:handwritten_encodings -->1660<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->25.0<!-- /census -->% | the census command above |
+| **Hand-written checks** | <!-- census:handwritten_unchecked -->1709<!-- /census --> of <!-- census:handwritten_population -->2279<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->178<!-- /census --> binaries, <!-- census:handwritten_encodings -->1662<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->25.0<!-- /census -->% | the census command above |
 
 **Read the last three rows as the honest ones.** The rows above them say what has been proven;
 these say what has not been *asked*. Every number in a census row — the ISA rows, the structures row, the
