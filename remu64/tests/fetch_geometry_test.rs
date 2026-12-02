@@ -5,6 +5,9 @@ use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait};
 use remu64::{Engine, EngineMode, HookManager, Permission, Register};
 use std::cell::RefCell;
 
+#[path = "common/external_fetch_refresh.rs"]
+mod external_fetch_refresh;
+
 #[derive(Default)]
 struct Fetches(Vec<(u64, usize)>);
 

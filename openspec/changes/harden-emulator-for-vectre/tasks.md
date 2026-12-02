@@ -1,5 +1,17 @@
 [Решения и критерии закрытия всех десяти открытых пунктов](checkpoints/blocker-decisions.md) — 0.4, 1.2, 1.5, 2.1, 2.5, 3.1, 3.2, 3.3, 4.3, 5.2. Выбранный способ проверки не означает, что пункт выполнен.
 
+[Приоритеты независимого аудита на 69d654a5](checkpoints/post-69d654a5-audit-order.md) ·
+[Контракт завершения вложенного вызова](specs/rdex-guest-call-completion/spec.md).
+
+## Follow-up from the independent audit on 69d654a5
+
+- [x] A.1 Verify external backing refresh on `69d654a5`: all 15 cases on each of Windows x64/i686. The pinned earlier i686 library failed all three test groups with stale results or a false success after READ removal. The same fixture is part of `fetch_geometry_test`, without adding a test target.
+- [x] A.2 Windows guest-call completion uses the observed `RunStop::Until`; all 21 standing call tests, five direct outcome tests and seven fetch tests passed on Windows x64 and i686. The original host-x64 client reproduced six false returns across both guest modes. Existing stop message and landing handling kept. No full-gate claim.
+- [ ] A.3 Reproduce real frame-preparation COW quota refusal; preserve its typed cause and verify recovery or terminal worker disposition.
+- [ ] A.4 Verify delegated REP, nested stop and redirect contracts, and the terminal-worker entry boundary.
+- [ ] A.5 Verify thin backing/decoder lookahead semantics and document limits independently of native or peer acceptance.
+- [ ] A.6 Accept current performance evidence without weakening the gate, then pass the full strict gate and publish the exact verified commit.
+
 ## 0. Provenance and controls
 
 - [x] 0.1 Record the audited source identity and inspect tracked differences. HEAD `4657ff17f115ba68b90dc27e17e29022b14543a2`; `git diff --quiet HEAD` returned 0 before creating the change. Existing untracked files are not inputs or outputs of this audit.

@@ -1497,7 +1497,7 @@ pub fn record_for_fault(
 /// What a nested guest call ended with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallOutcome {
-    /// The callee returned through its sentinel: `Rax`.
+    /// The engine reached this call's return sentinel: the value in EAX or RAX.
     Returned(u64),
     /// An unwind inside the call landed in a frame above it: the context to
     /// continue in, for the owner of that frame.
@@ -2873,7 +2873,9 @@ impl WindowsEnvironment {
     /// callee reads them (the stack pointer is put back afterwards
     /// whichever popped) — one depth deeper than the current run, and hand
     /// back what it returned in `Rax` (`Eax`) — or the context an unwind
-    /// inside it landed in above it. See the module docs.
+    /// inside it landed in above it. A clean stop without an unwind landing
+    /// returns a hook error, not the current contents of the result register.
+    /// See the module docs.
     ///
     /// `purpose` names the callee for messages and `while_dispatching` the
     /// record being dispatched when the call is a handler's, so a fault
@@ -3258,15 +3260,16 @@ impl WindowsEnvironment {
                     rest,
                     last_instruction: None,
                 };
-                let result = engine.emu_start_with_hooks(start, until, 0, 0, &mut run);
+                let result = engine.emu_start_with_reason(start, until, 0, 0, &mut run);
                 (result, run.last_instruction)
             };
             let rip = engine.try_reg_read(Register::RIP)?;
             let (record, context, context_flags, engine_error) = match result {
-                Ok(()) => {
-                    if !engine.stop_requested() {
-                        return Ok(RunEnd::Reached);
-                    }
+                // A hook can stop without setting the engine's stop flag,
+                // even after setting RIP to this call's sentinel. Only the
+                // orchestrator can say that the sentinel boundary was reached.
+                Ok(remu64::RunStop::Until) => return Ok(RunEnd::Reached),
+                Ok(_) => {
                     if let Some(landing) = self.state.exceptions.landing.take() {
                         if landing.depth == self.state.exceptions.depth {
                             // This run's own frames: continue here.

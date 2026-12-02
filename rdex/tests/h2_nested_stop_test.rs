@@ -1,5 +1,8 @@
 //! Public call_guest boundary witness only, not automatic runtime exhaustion.
 //! Guest INC/RET bytes are interpreted by remu64. No unsafe or native guest call.
+#[path = "common/nested_completion.rs"]
+mod nested_completion;
+
 use std::sync::Arc;
 
 use rdex::process_trait::VmMemory;
