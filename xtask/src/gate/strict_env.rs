@@ -534,6 +534,16 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // metadata leg would skip and the gate would still be green. The
     // pre-flight refuses a missing or wrong store at `[1/N]` as well.
     ("RDEX_REQUIRE_WIN32_METADATA_ORACLE", "1"),
+    // `rdex/tests/rich_toolchain_host_oracle.rs` — task R-RICH. Every MSVC
+    // toolset installed beside the one `cc` finds builds a C, C++, MASM,
+    // resource and import-library input at both widths, and the Rich
+    // passport (tool kinds, the exact toolset of each build, the linker) is
+    // held to the tools' own banners; clang-cl with `link.exe` and
+    // `lld-link` is held to the measured facts. A host without MSVC or the
+    // pinned clang-cl skips it, so unset the passport's table would be held
+    // to the unit tests' synthetic entries alone and the gate would still be
+    // green.
+    ("RDEX_REQUIRE_TOOLCHAIN_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE3", "1"),
     ("REMU64_REQUIRE_SSE41", "1"),
