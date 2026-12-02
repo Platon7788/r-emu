@@ -1440,3 +1440,96 @@ fn float_and_bcd_store_do_not_commit_invalid_before_a_failed_write() {
         );
     }
 }
+
+// ------------------------------------------------- unmasked arithmetic, C1
+
+/// An unmasked IE or ZE in the arithmetic family is a pre-computation
+/// exception (SDM Vol. 1 §8.5.1, §8.5.3): no write, no pop, the flag plus ES
+/// and B, and #MF at the next waiting instruction. The differential case
+/// `unmasked_arithmetic_exceptions_leave_the_stack_and_set_the_summary` holds
+/// the same rows against the host; this one also takes the #MF at the `FWAIT`.
+#[test]
+fn unmasked_arithmetic_exception_suppresses_write_and_pop() {
+    // (what, control word, operand pushes, instruction, ST values afterwards,
+    // status word read by FNSTSW AX)
+    let rows: [(&str, u16, &[u8], &[u8], &[f64], u16); 5] = [
+        // fld1; fldz; fdivp st(1),st
+        ("fdivp 1/0", 0x037B, &[0xD9, 0xE8, 0xD9, 0xEE], &[0xDE, 0xF9], &[0.0, 1.0], 0xB084),
+        // fldz; fldz; fdivp st(1),st
+        ("fdivp 0/0", 0x037E, &[0xD9, 0xEE, 0xD9, 0xEE], &[0xDE, 0xF9], &[0.0, 0.0], 0xB081),
+        // fld1; fldz; fdiv st,st(1) is 0/1 and raises nothing; fdivr is 1/0
+        ("fdivr st,st(1)", 0x037B, &[0xD9, 0xE8, 0xD9, 0xEE], &[0xD8, 0xF9], &[0.0, 1.0], 0xB084),
+        // fld1; fidiv dword [rsi+16] (zero)
+        ("fidiv m32int 0", 0x037B, &[0xD9, 0xE8], &[0xDA, 0x76, 0x10], &[1.0], 0xB884),
+        // fld1; fadd qword [rsi+24] (signalling NaN)
+        ("fadd m64fp sNaN", 0x037E, &[0xD9, 0xE8], &[0xDC, 0x46, 0x18], &[1.0], 0xB881),
+    ];
+    for (what, cw, pushes, op, stack, status) in rows {
+        let mut e = engine_at(EngineMode::Mode64);
+        e.reg_write(Register::RSI, DATA);
+        e.memory.write(DATA, &cw.to_le_bytes()).unwrap();
+        e.memory.write(DATA + 16, &0u32.to_le_bytes()).unwrap();
+        e.memory
+            .write(DATA + 24, &0x7FF0_0000_0000_0001u64.to_le_bytes())
+            .unwrap();
+        // fninit; fldcw [rsi]; pushes; op; fnstsw ax; fwait; mov byte [rsi+64],1
+        let mut code = vec![0xDB, 0xE3, 0xD9, 0x2E];
+        code.extend_from_slice(pushes);
+        code.extend_from_slice(op);
+        code.extend_from_slice(&[0xDF, 0xE0]);
+        let wait = CODE + code.len() as u64;
+        code.extend_from_slice(&[0x9B, 0xC6, 0x46, 0x40, 0x01]);
+        let end = CODE + code.len() as u64;
+        e.memory.write(CODE, &code).unwrap();
+
+        let stop = e.emu_start(CODE, end, 0, 0);
+        assert!(
+            matches!(stop, Err(remu64::EmulatorError::FaultsInUserMode(ref why)) if why.contains("#MF")),
+            "{what}: expected #MF at the FWAIT, got {stop:?}"
+        );
+        assert_eq!(e.reg_read(Register::RIP), wait, "{what}: #MF names the FWAIT");
+        assert_eq!(e.memory.read_u8(DATA + 64).unwrap(), 0, "{what}");
+        assert_eq!(e.reg_read(Register::AX) as u16, status, "{what}: FNSTSW AX");
+        let fpu = &e.cpu.fpu;
+        assert_eq!(fpu.top as usize, 8 - stack.len(), "{what}: TOP moved");
+        for (i, value) in stack.iter().enumerate() {
+            assert_eq!(fpu.read_st_f64(i as u8), *value, "{what}: ST({i})");
+        }
+    }
+}
+
+/// C1 reports the round-up of the last rounding instruction, but the SDM
+/// defines it for each instruction separately, and the loads, FXCH, FABS,
+/// FCHS and an exact FADD all leave it 0. After `FISTP` rounds 1.5 up to 2,
+/// none of them may carry the stale 1 forward.
+#[test]
+fn c1_does_not_survive_the_next_instruction_that_defines_it() {
+    let rows: [(&str, &[u8]); 7] = [
+        ("fld m64fp", &[0xDD, 0x46, 0x08]),
+        ("fild m16int", &[0xDF, 0x46, 0x10]),
+        ("fld st(0)", &[0xD9, 0xC0]),
+        ("fld1; fxch st(1)", &[0xD9, 0xE8, 0xD9, 0xC9]),
+        ("fabs", &[0xD9, 0xE1]),
+        ("fchs", &[0xD9, 0xE0]),
+        ("fld1; faddp", &[0xD9, 0xE8, 0xDE, 0xC1]),
+    ];
+    for (what, op) in rows {
+        let mut e = engine_at(EngineMode::Mode64);
+        e.reg_write(Register::RSI, DATA);
+        e.memory.write(DATA + 8, &1.5f64.to_le_bytes()).unwrap();
+        // fninit; fld1; fld qword [rsi+8]; fistp word [rsi+16]; fnstsw ax
+        let prefix = [
+            0xDB, 0xE3, 0xD9, 0xE8, 0xDD, 0x46, 0x08, 0xDF, 0x5E, 0x10, 0xDF, 0xE0,
+        ];
+        e.memory.write(CODE, &prefix).unwrap();
+        e.emu_start(CODE, CODE + prefix.len() as u64, 0, 0).unwrap();
+        assert_eq!(e.reg_read(Register::AX) & 0x0200, 0x0200, "{what}: setup");
+        // op; fnstsw ax
+        let mut code = op.to_vec();
+        code.extend_from_slice(&[0xDF, 0xE0]);
+        e.memory.write(CODE + 0x100, &code).unwrap();
+        e.emu_start(CODE + 0x100, CODE + 0x100 + code.len() as u64, 0, 0)
+            .unwrap();
+        assert_eq!(e.reg_read(Register::AX) & 0x0200, 0, "{what}: C1 is stale");
+    }
+}

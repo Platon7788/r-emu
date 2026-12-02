@@ -4127,3 +4127,267 @@ fn erase_incomparable_fxsave_fields(a: &mut CodeAssembler, at: i32) -> Result<()
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Unmasked arithmetic exceptions, and C1 after the instruction that follows a
+// rounding store.
+//
+// An unmasked invalid-operation, zero-divide or denormal-operand exception is
+// a pre-computation exception (Intel SDM Vol. 1 §8.5.1-§8.5.3, §8.6): the
+// destination and TOP stay as they were, the flag is set together with ES and
+// B, and #MF is taken at the *next waiting* x87 instruction. That makes the
+// state between the two observable on the host without a fault, provided
+// nothing after the faulting instruction waits. So these sequences touch only
+// no-wait instructions once the exception is raised: `FNSTSW AX` reads the
+// status word with ES and B in it, and `FNSAVE` writes the whole state,
+// register file included, and then reinitialises the FPU, which is what clears
+// the pending exception before the stub returns to the test process.
+//
+// The operands are fixed (one, zero, a signalling NaN, an integer zero) rather
+// than drawn. A drawn pair would make most results inexact, and PE and the
+// round-up meaning of C1 after arithmetic are not modelled.
+// ---------------------------------------------------------------------------
+
+/// Sixteen bytes for the fixed operands, clear of every other slot this file
+/// uses.
+const X87_FIXED: i32 = X87_BCD2 + 0x10;
+
+/// A signalling binary64 NaN: all-ones exponent, quiet bit clear, payload 1.
+const SNAN_F64: i64 = 0x7FF0_0000_0000_0001;
+
+/// `FCW` with ZM (bit 2) clear and the other five exceptions masked.
+const CW_UNMASK_ZE: i32 = 0x037B;
+/// `FCW` with IM (bit 0) clear and the other five exceptions masked.
+const CW_UNMASK_IE: i32 = 0x037E;
+
+/// Six drawn values, so `FNSAVE`'s register image holds nothing the host left
+/// behind; then the flags those loads may have raised are cleared **before**
+/// the control word unmasks anything. Otherwise a sticky IE from a drawn
+/// signalling NaN would become pending at the `FLDCW` and fault the next
+/// instruction on the host.
+fn six_drawn_then(a: &mut CodeAssembler, control: i32) -> Result<(), IcedError> {
+    for i in 0..6 {
+        let src = if i % 2 == 0 { X87_SRC_A } else { X87_SRC_B };
+        a.fld(qword_ptr(rsp + src))?;
+    }
+    a.fnclex()?;
+    load_control_word(a, control)
+}
+
+/// `setup` pushes the two operands that complete an eight-deep stack, `op` is
+/// the instruction under test, and everything after it is no-wait.
+fn unmasked_case(
+    name: &'static str,
+    control: i32,
+    setup: fn(&mut CodeAssembler) -> Result<(), IcedError>,
+    op: fn(&mut CodeAssembler) -> Result<(), IcedError>,
+) -> Case {
+    Case::x87(
+        name,
+        64,
+        seq(move |a| {
+            six_drawn_then(a, control)?;
+            setup(a)?;
+            op(a)?;
+            a.fnstsw(ax)?;
+            a.fnsave(ptr(rsp + X87_SAVE))?;
+            erase_env_and_fip(a, X87_SAVE, true)
+        }),
+    )
+}
+
+fn one_over_zero(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.fld1()?;
+    a.fldz()
+}
+
+fn zero_over_one(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.fldz()?;
+    a.fld1()
+}
+
+fn zero_over_zero(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.fldz()?;
+    a.fldz()
+}
+
+fn ones_and_a_signalling_nan(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.mov(rax, SNAN_F64)?;
+    a.mov(qword_ptr(rsp + X87_FIXED), rax)?;
+    a.fld1()?;
+    a.fld1()
+}
+
+fn ones_and_an_integer_zero(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.mov(dword_ptr(rsp + X87_FIXED), 0i32)?;
+    a.fld1()?;
+    a.fld1()
+}
+
+/// Each unmasked case beside the same sequence with every exception masked,
+/// so the pair pins both halves: the masked one writes, pops and leaves ES
+/// clear; the unmasked one does none of that and sets ES and B.
+#[test]
+fn unmasked_arithmetic_exceptions_leave_the_stack_and_set_the_summary() {
+    let cases = vec![
+        unmasked_case(
+            "unmasked ZE: fdivp st(1),st; fnstsw ax; fnsave",
+            CW_UNMASK_ZE,
+            one_over_zero,
+            |a| a.fdivp(st1, st0),
+        ),
+        unmasked_case(
+            "masked ZE: fdivp st(1),st; fnstsw ax; fnsave",
+            CW_DEFAULT_PRECISION,
+            one_over_zero,
+            |a| a.fdivp(st1, st0),
+        ),
+        unmasked_case(
+            "unmasked ZE: fdivr st,st(1); fnstsw ax; fnsave",
+            CW_UNMASK_ZE,
+            zero_over_one,
+            |a| a.fdivr_2(st0, st1),
+        ),
+        unmasked_case(
+            "unmasked IE: fdivp st(1),st 0/0; fnstsw ax; fnsave",
+            CW_UNMASK_IE,
+            zero_over_zero,
+            |a| a.fdivp(st1, st0),
+        ),
+        unmasked_case(
+            "masked IE: fdivp st(1),st 0/0; fnstsw ax; fnsave",
+            CW_DEFAULT_PRECISION,
+            zero_over_zero,
+            |a| a.fdivp(st1, st0),
+        ),
+        // Zero times zero is exact and raises nothing: with IM clear it must
+        // still write and leave ES clear.
+        unmasked_case(
+            "unmasked IM, no exception: fmul st,st(1); fnstsw ax; fnsave",
+            CW_UNMASK_IE,
+            zero_over_zero,
+            |a| a.fmul_2(st0, st1),
+        ),
+        // The memory operand's IE is raised by its conversion, before the
+        // arithmetic sees the value; it must still suppress the write.
+        unmasked_case(
+            "unmasked IE: fadd m64fp sNaN; fnstsw ax; fnsave",
+            CW_UNMASK_IE,
+            ones_and_a_signalling_nan,
+            |a| a.fadd(qword_ptr(rsp + X87_FIXED)),
+        ),
+        unmasked_case(
+            "masked IE: fadd m64fp sNaN; fnstsw ax; fnsave",
+            CW_DEFAULT_PRECISION,
+            ones_and_a_signalling_nan,
+            |a| a.fadd(qword_ptr(rsp + X87_FIXED)),
+        ),
+        unmasked_case(
+            "unmasked ZE: fidiv m32int 0; fnstsw ax; fnsave",
+            CW_UNMASK_ZE,
+            ones_and_an_integer_zero,
+            |a| a.fidiv(dword_ptr(rsp + X87_FIXED)),
+        ),
+        unmasked_case(
+            "masked ZE: fidiv m32int 0; fnstsw ax; fnsave",
+            CW_DEFAULT_PRECISION,
+            ones_and_an_integer_zero,
+            |a| a.fidiv(dword_ptr(rsp + X87_FIXED)),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// `1.5` as binary64. Under round-to-nearest-even it stores as the integer 2,
+/// an inexact conversion that rounded **up**, so `FISTP` leaves C1 set.
+const ONE_AND_A_HALF_F64: i64 = 0x3FF8_0000_0000_0000;
+
+/// The status bits every row of [`c1_after_a_rounding_store`] defines:
+/// everything but C0, C2 and C3, which the SDM leaves undefined for most of
+/// them. C1 is bit 9 and stays in.
+const SW_BUT_C0_C2_C3: i32 = 0xBAFF;
+
+/// `fld A; fld1; fld1; fld 1.5; fistp m16int` (C1 = 1, PE set, ST(0) and ST(1)
+/// both one so exact two-operand rows need no further load), then `op`, then
+/// the status word with the undefined condition codes masked off.
+fn c1_case(name: &'static str, op: fn(&mut CodeAssembler) -> Result<(), IcedError>) -> Case {
+    Case::x87(
+        name,
+        64,
+        seq(move |a| {
+            a.mov(rax, ONE_AND_A_HALF_F64)?;
+            a.mov(qword_ptr(rsp + X87_FIXED), rax)?;
+            a.mov(qword_ptr(rsp + X87_BCD), 0i32)?;
+            a.mov(word_ptr(rsp + X87_BCD + 8), 0i32)?;
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            a.fld1()?;
+            a.fld1()?;
+            a.fld(qword_ptr(rsp + X87_FIXED))?;
+            a.fistp(word_ptr(rsp + X87_DST))?;
+            op(a)?;
+            a.fnstsw(ax)?;
+            a.and(ax, SW_BUT_C0_C2_C3)
+        }),
+    )
+}
+
+/// C1 after the instruction that follows a rounding integer store.
+///
+/// Each row is an instruction whose "FPU Flags Affected" entry in SDM Vol. 2
+/// fixes C1 without reference to an inexact result: the loads (`FLD`, `FILD`,
+/// `FBLD`, the constants) set it only on stack overflow and clear it
+/// otherwise; `FXCH`, `FABS`, `FCHS` and `FCOMI` clear it; `FST`/`FSTP` and
+/// `FADD`/`FIADD` report round-up in it, which for the exact operations here
+/// is 0. A stale C1 = 1 carried over from the store is what each row catches.
+///
+/// Not here, deliberately: `FCMOVcc`, whose entry defines C1 only on stack
+/// underflow, and every inexact arithmetic or narrowing store, where C1 is the
+/// round-up indicator this engine does not compute.
+#[test]
+fn c1_after_a_rounding_store() {
+    let cases = vec![
+        c1_case("fistp rounds up; fld m64fp", |a| {
+            a.fld(qword_ptr(rsp + X87_SRC_A))
+        }),
+        c1_case("fistp rounds up; fld m32fp", |a| {
+            a.fld(dword_ptr(rsp + X87_SRC_B))
+        }),
+        c1_case("fistp rounds up; fld m80fp", |a| {
+            a.fld(tword_ptr(rsp + X87_SRC_A))
+        }),
+        c1_case("fistp rounds up; fld st(0)", |a| a.fld(st0)),
+        c1_case("fistp rounds up; fild m16int", |a| {
+            a.fild(word_ptr(rsp + X87_SRC_A))
+        }),
+        c1_case("fistp rounds up; fild m32int", |a| {
+            a.fild(dword_ptr(rsp + X87_SRC_A))
+        }),
+        c1_case("fistp rounds up; fild m64int", |a| {
+            a.fild(qword_ptr(rsp + X87_SRC_A))
+        }),
+        c1_case("fistp rounds up; fbld m80bcd", |a| {
+            a.fbld(tword_ptr(rsp + X87_BCD))
+        }),
+        c1_case("fistp rounds up; fld1", |a| a.fld1()),
+        c1_case("fistp rounds up; fxch st(1)", |a| a.fxch(st0, st1)),
+        c1_case("fistp rounds up; fabs", |a| a.fabs()),
+        c1_case("fistp rounds up; fchs", |a| a.fchs()),
+        c1_case("fistp rounds up; fst m64fp", |a| {
+            a.fst(qword_ptr(rsp + X87_DST2))
+        }),
+        c1_case("fistp rounds up; fstp m80fp", |a| {
+            a.fstp(tword_ptr(rsp + X87_DST2))
+        }),
+        c1_case("fistp rounds up; fstp st(1)", |a| a.fstp(st1)),
+        c1_case("fistp rounds up; faddp 1+1", |a| a.faddp(st1, st0)),
+        c1_case("fistp rounds up; fiadd m16int 0", |a| {
+            a.fiadd(word_ptr(rsp + X87_BCD))
+        }),
+        c1_case("fistp rounds up; fcomi st,st(1)", |a| a.fcomi(st0, st1)),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
