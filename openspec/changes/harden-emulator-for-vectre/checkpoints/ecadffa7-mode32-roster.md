@@ -1,9 +1,0 @@
-# Mode32: strict failures replayed, not a release pass
-
-The [machine-readable receipt](ecadffa7-mode32-roster.json) lists the exact original tests, outcomes, seed, binaries and log digests. The list comes from the strict gate on 77d0aa87; the baseline for this replay is ecadffa7. To select the roster use the keys of stages.original62.outcomes as separate exact filters on the differential integration test, in the ordinary optimized test profile, with the strict gate oracle settings, one libtest thread and the recorded seed (320 draws per harness case).
-
-- The isolated SALC test reached the physical CPU and matched Remu64. On the full baseline roster 14 passed, 46 failed in host setup before the guest and two failed in comparisons. SALC itself was not consistently green.
-- For the paired save areas we now check each MXCSR_MASK against its own independently established profile rather than requiring identical host and emulator profiles. A negative control rejects the wrong mask and changes to the neighboring bytes. For conditional REP read faults we measure the Mode32 host flag profile using independent shapes, not the scored input. The guest engine and the scored cases did not change.
-- On the modified roster 19 passed and 43 stopped before guest entry at offset 0x431. Both previously failing comparisons passed. The same binary pinned to one CPU still had 45 setup failures; its ordinary-affinity control had 42. This does not isolate the cause, but CPU migration is not necessary to reproduce it.
-- The independent stock benchmark refused the fetch sample: only 2/9 passes fell within 5% of the fastest (minimum 3). No external compiler was observed at the sampling instants. No ratchet, hash, or Unicorn timing was updated.
-- This checkpoint is not a complete strict gate. The native Mode32 setup failure remains open; no release or push is certified.

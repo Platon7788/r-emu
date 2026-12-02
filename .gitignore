@@ -28,3 +28,8 @@ StringEncryptionFun_x64.dmp
 # Optional checkout-local identity of the qualified dump records
 /local-records/gate-records.sha256
 /local-records/gate-store-witness.tsv
+
+# Opaque evidence archives are never tracked (CLAUDE.md "Never track"); guarded by xtask.
+*.zip
+# Agent checkpoints of openspec changes stay local for the same reason.
+openspec/changes/*/checkpoints/

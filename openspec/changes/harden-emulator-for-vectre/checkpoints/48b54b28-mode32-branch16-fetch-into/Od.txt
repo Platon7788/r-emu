@@ -1,2 +1,0 @@
-OF=0 trapped=0 code=00000000 site=000812c4 record=00000000 eip=00000000 flags=00000206 sp_delta=0 eax=7fffffff
-OF=1 trapped=1 code=c0000095 site=000812c4 record=000812c4 eip=000812c5 flags=00000a96 sp_delta=0 eax=80000000

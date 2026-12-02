@@ -1,5 +1,0 @@
-# Mode32: backward LOOP-family control flow and flag visibility
-
-Added tests to the already-required address_size_override_test target. Baseline and restored copies had zero matching tests on both ABIs (Cargo's success alone was insufficient); after applying and reapplying, two tests ran on i686 and one on x64. Independent closed-form predictions, a native PE32 witness, and the public engine agree across 59 distinct cases. The three Windows i686 test targets from the gate passed (17+2+22); x64 address-size target passed 15/15. A wrong-width control failed. No engine change or gate exemption.
-
-The actual pinned peer showed a reproducible flags difference, including with guest PUSHFD and on a one-iteration input. See docs/evidence/mode32-backward-loop for conditions, raw captured rows, the exact peer identity and the reproducer. Missing/duplicate observations, a failed test summary, and a non-i686 image were rejected. The full strict gate and its independent Mode32 setup blocker remain open; this is not a speed claim.
