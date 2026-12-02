@@ -56,6 +56,8 @@
 //! about the *code* checked against a fixture that could not have contradicted
 //! it, written into a doc comment where nothing re-ran it.
 
+#[path = "common/atomic_write_batch.rs"]
+mod atomic_write_batch;
 #[path = "common/materialize.rs"]
 mod coupled_fixture;
 

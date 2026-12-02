@@ -7,9 +7,10 @@
 
 - [x] A.1 Verify external backing refresh on `69d654a5`: all 15 cases on each of Windows x64/i686. The pinned earlier i686 library failed all three test groups with stale results or a false success after READ removal. The same fixture is part of `fetch_geometry_test`, without adding a test target.
 - [x] A.2 Windows guest-call completion uses the observed `RunStop::Until`; all 21 standing call tests, five direct outcome tests and seven fetch tests passed on Windows x64 and i686. The original host-x64 client reproduced six false returns across both guest modes. Existing stop message and landing handling kept. No full-gate claim.
-- [ ] A.3 Reproduce real frame-preparation COW quota refusal; preserve its typed cause and verify recovery or terminal worker disposition.
-- [ ] A.4 Verify delegated REP, nested stop and redirect contracts, and the terminal-worker entry boundary.
+- [x] A.3 Reproduce real frame-preparation COW quota refusal; preserve its typed cause and verify recovery or terminal worker disposition.
+- [x] A.4 Verify delegated REP, nested stop and redirect contracts, and the terminal-worker entry boundary.
 - [x] A.5 Verify thin backing/decoder lookahead semantics and document limits independently of native or peer acceptance. Thin windows passed all 105 targeted tests per host; the large-page IP-wrap follow-up passed all 42 per host. Strict targeted Clippy passed on x64/i686. See [thin windows](checkpoints/49ad2585-thin-decode-qualification.md) and [wide IP wrap](checkpoints/e16c7a26-wide-ip-qualification.md).
+- Evidence and acceptance order for A.3–A.5: [Windows caller and thin decode](checkpoints/49ad2585-caller-and-thin-decode.md). Baseline failures below are independent of the release gate.
 - [ ] A.6 Accept current performance evidence without weakening the gate, then pass the full strict gate and publish the exact verified commit.
 
 ## 0. Provenance and controls

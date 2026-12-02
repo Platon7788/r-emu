@@ -268,7 +268,7 @@ fn only_enforced_resources_construct_runtime_budget_refusals() {
             ),
             (
                 "rdex/src/winapi/exceptions.rs",
-                "Err(RunError::Engine(error @ EmulatorError::BudgetExhausted { .. })) => Err(error),",
+                "error @ EmulatorError::BudgetExhausted { .. } => error,",
             ),
         ],
         "Only the resource ledgers, declaration, Display and exact typed forwarding are allowed: {found:#?}"

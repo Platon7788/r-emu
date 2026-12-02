@@ -1,7 +1,13 @@
-//! Public call_guest boundary witness only, not automatic runtime exhaustion.
+//! Public call_guest boundary witnesses, including real stack quota refusal.
 //! Guest INC/RET bytes are interpreted by remu64. No unsafe or native guest call.
+#[path = "common/frame_quota.rs"]
+mod frame_quota;
 #[path = "common/nested_completion.rs"]
 mod nested_completion;
+#[path = "common/rep_order.rs"]
+mod rep_order;
+#[path = "common/terminal_worker.rs"]
+mod terminal_worker;
 
 use std::sync::Arc;
 

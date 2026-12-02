@@ -432,16 +432,18 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// completed elements, use [`HookManager::on_rep_iteration`]. A nonzero
     /// `emu_start` timeout is also checked at those boundaries. `count`
     /// continues to count the REP as one instruction, not one per element.
+    /// A nested run has its own stop request; its outcome does not clear
+    /// or set a stop request in the calling run.
     pub fn emu_stop(&mut self) {
         self.stop_requested = true;
     }
 
-    /// Whether a stop has been requested. Set by [`emu_stop`](Self::emu_stop)
-    /// and cleared only at the entry of a run, so after a run that a stop ended
-    /// this still reports `true` — which is how a caller tells "the hooks
-    /// stopped it" from "it reached `until`".
-    /// A cooperative REP pause, including an in-flight timeout, also sets it;
-    /// this flag alone does not identify the stop reason or prove completion.
+    /// The stop flag of the active run or, while idle, the last top-level run.
+    /// A run clears its flag on entry. A nested run restores its caller's
+    /// flag on return; use [`emu_start_with_reason`](Self::emu_start_with_reason)
+    /// to observe the nested outcome independently.
+    /// A cooperative REP pause, including an in-flight timeout, also sets it.
+    /// This flag alone does not identify the stop reason or prove completion.
     pub fn stop_requested(&self) -> bool {
         self.stop_requested
     }

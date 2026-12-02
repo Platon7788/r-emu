@@ -484,12 +484,13 @@ pub enum XcrOutcome {
 /// such restore. See [`on_invalid`](Self::on_invalid) for the full table.
 ///
 /// A RIP write from `on_pre_code`, `on_fetch`, `on_code`, or
-/// `on_mem_fault`/`on_prot_fault` on a fetch is **silently discarded**: `step`
-/// snapshots RIP before `on_pre_code` and unconditionally rewrites it from that
-/// snapshot once the instruction is decoded. To redirect from those, write RIP
-/// *and* call
-/// [`Engine::emu_stop`] — the stop leaves RIP where you put it — then start or
-/// resume the run again.
+/// `on_mem_fault`/`on_prot_fault` on a fetch does not redirect an instruction
+/// that is allowed to continue: `step` advances from the original IP.
+/// Before decoding finishes, write RIP and request a clean stop before
+/// resuming. In `on_code`, write RIP and return [`HookAction::Stop`].
+/// Calling [`Engine::emu_stop`] from `on_code` and returning
+/// [`HookAction::Continue`] instead finishes the current instruction and
+/// does not preserve that RIP write.
 ///
 /// Returning `Err` from a hook aborts the run with that error — use it only for
 /// an actual failure, never as a way to stop a run that is going fine. The one
@@ -591,9 +592,11 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// It is also the only hook that may answer [`HookAction::Skip`], for the
     /// same reason: it is the only one that knows how far to skip.
     ///
-    /// A RIP write from here is **discarded** — `step` rewrites RIP from a
-    /// snapshot taken before `on_pre_code`. To redirect, write RIP and call
-    /// [`Engine::emu_stop`](crate::Engine::emu_stop), then resume.
+    /// To redirect without executing the current instruction, write RIP and
+    /// return [`HookAction::Stop`], then resume. A RIP write followed by
+    /// [`HookAction::Continue`] is not a redirect; even if this hook calls
+    /// [`Engine::emu_stop`](crate::Engine::emu_stop), the current instruction
+    /// finishes before the run stops.
     fn on_code(
         &mut self,
         engine: &mut Engine<M, PS>,

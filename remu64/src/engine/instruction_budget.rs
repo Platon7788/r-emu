@@ -121,6 +121,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
 pub(super) struct RunScope<'a, M: MemoryTrait<PS>, const PS: u64> {
     pub(super) engine: &'a mut Engine<M, PS>,
     previous: Phase,
+    previous_stop: bool,
 }
 impl<'a, M: MemoryTrait<PS>, const PS: u64> RunScope<'a, M, PS> {
     pub(super) fn enter(engine: &'a mut Engine<M, PS>) -> Result<Self> {
@@ -139,7 +140,12 @@ impl<'a, M: MemoryTrait<PS>, const PS: u64> RunScope<'a, M, PS> {
             engine.wall.enter();
         }
         let previous = std::mem::replace(&mut engine.work.phase, Phase::Active);
-        Ok(Self { engine, previous })
+        let previous_stop = engine.stop_requested;
+        Ok(Self {
+            engine,
+            previous,
+            previous_stop,
+        })
     }
     /// Sample the end even if a count, address, or hook would otherwise
     /// return success after an overlong callback. Faults propagate unchanged.
@@ -155,6 +161,10 @@ impl<M: MemoryTrait<PS>, const PS: u64> Drop for RunScope<'_, M, PS> {
     fn drop(&mut self) {
         if self.previous == Phase::Idle {
             self.engine.wall.pause(); // also on early errors and panic unwind
+        } else {
+            // A nested run starts with its own stop flag. Its caller receives
+            // the outcome rather than inheriting or losing a stop request.
+            self.engine.stop_requested = self.previous_stop;
         }
         self.engine.work.phase = self.previous;
     }

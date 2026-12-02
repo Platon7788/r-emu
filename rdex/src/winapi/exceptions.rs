@@ -1494,6 +1494,102 @@ pub fn record_for_fault(
 // The dispatcher
 // ---------------------------------------------------------------------------
 
+// Both frame preparation and execution forward an actual resource refusal.
+// Only non-budget errors may be decorated with a nested caller's context.
+fn contextualize_nested_error(
+    error: EmulatorError,
+    context: impl FnOnce(EmulatorError) -> EmulatorError,
+) -> EmulatorError {
+    match error {
+        error @ EmulatorError::BudgetExhausted { .. } => error,
+        other => context(other),
+    }
+}
+
+fn nested_frame_write_error(
+    purpose: &str,
+    slot: &str,
+    address: u64,
+    error: EmulatorError,
+) -> EmulatorError {
+    contextualize_nested_error(error, |error| {
+        EmulatorError::HookError(format!(
+            "calling {purpose}: the {slot} slot at {address:#x} cannot be written ({error}); the guest stack is exhausted"
+        ))
+    })
+}
+
+fn prepare_win32_nested_frame(
+    engine: &mut GuestEngine,
+    rsp_before: u64,
+    sentinel: u32,
+    args: &[u64],
+    purpose: &str,
+) -> Result<u64> {
+    for (index, &value) in args.iter().enumerate().rev() {
+        if u32::try_from(value).is_err() {
+            return Err(EmulatorError::HookError(format!(
+                "calling {purpose}: argument {index} ({value:#x}) does not fit in a 32-bit slot"
+            )));
+        }
+    }
+    let top = rsp_before & !0xf;
+    let args_bytes = args.len().checked_mul(4).ok_or_else(|| {
+        EmulatorError::HookError(format!("calling {purpose}: argument byte count overflow"))
+    })?;
+    let first_arg = top.checked_sub(args_bytes as u64).ok_or_else(|| {
+        EmulatorError::HookError(format!(
+            "no room below esp {rsp_before:#x} for the call frame of {purpose}"
+        ))
+    })?;
+    let esp = first_arg.checked_sub(4).ok_or_else(|| {
+        EmulatorError::HookError(format!(
+            "no room below esp {rsp_before:#x} for the return address of {purpose}"
+        ))
+    })?;
+    let len = args_bytes.checked_add(4).ok_or_else(|| {
+        EmulatorError::HookError(format!("calling {purpose}: frame byte count overflow"))
+    })?;
+
+    // Keep common handler calls on the stack. Larger explicit host argument
+    // lists are validated and allocated before touching guest memory.
+    let mut inline = [0; 36];
+    let mut heap = Vec::new();
+    let frame = if len <= inline.len() {
+        &mut inline[..len]
+    } else {
+        heap.try_reserve_exact(len).map_err(|error| {
+            EmulatorError::HookError(format!(
+                "calling {purpose}: cannot stage a {len}-byte guest frame ({error})"
+            ))
+        })?;
+        heap.resize(len, 0);
+        &mut heap[..]
+    };
+    frame[..4].copy_from_slice(&sentinel.to_le_bytes());
+    for (slot, &value) in frame[4..].as_chunks_mut::<4>().0.iter_mut().zip(args) {
+        *slot = (value as u32).to_le_bytes();
+    }
+    engine.memory.write_atomic(esp, frame).map_err(|error| {
+        let address = match &error {
+            EmulatorError::UnmappedMemory { address, .. }
+            | EmulatorError::PermissionDenied { address, .. }
+                if (*address >= esp && *address < top) =>
+            {
+                *address & !3
+            }
+            _ => esp,
+        };
+        let slot = if address == esp {
+            "return-address"
+        } else {
+            "argument"
+        };
+        nested_frame_write_error(purpose, slot, address, error)
+    })?;
+    Ok(esp)
+}
+
 /// What a nested guest call ended with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallOutcome {
@@ -1543,6 +1639,18 @@ impl HookManager<CowMemory<VmMemory>> for GuestRun<'_> {
     ) -> Result<remu64::HookAction> {
         self.last_instruction = Some((address, size));
         self.rest.on_code(engine, address, size)
+    }
+
+    fn on_rep_iteration(
+        &mut self,
+        engine: &GuestEngine,
+        address: u64,
+    ) -> Result<remu64::HookAction> {
+        self.rest.on_rep_iteration(engine, address)
+    }
+
+    fn on_rep_retired(&mut self, engine: &GuestEngine, address: u64) {
+        self.rest.on_rep_retired(engine, address);
     }
 
     fn on_fetch(&mut self, engine: &mut GuestEngine, address: u64, size: usize) -> Result<()> {
@@ -2875,6 +2983,9 @@ impl WindowsEnvironment {
     /// back what it returned in `Rax` (`Eax`) — or the context an unwind
     /// inside it landed in above it. A clean stop without an unwind landing
     /// returns a hook error, not the current contents of the result register.
+    /// A worker marked for discard is refused before its stack or registers
+    /// are changed. Restore an intact CPU and memory checkpoint and retry
+    /// on a fresh worker, not on the refused worker.
     /// See the module docs.
     ///
     /// `purpose` names the callee for messages and `while_dispatching` the
@@ -2914,6 +3025,14 @@ impl WindowsEnvironment {
                     .as_ref()
                     .map_or(HandlerRole::GuestCall, HandlerRegistration::role)
             });
+        // Consume per-call dispatcher metadata, but never prepare the guest
+        // frame for a run that the engine would refuse to admit.
+        if engine.requires_discard() {
+            return Err(EmulatorError::InvalidArgument(
+                "discard this worker and restore an intact CPU and memory checkpoint before running again"
+                    .into(),
+            ));
+        }
         if depth >= MAX_GUEST_CALL_DEPTH {
             return Err(EmulatorError::HookError(format!(
                 "guest calls are nested {MAX_GUEST_CALL_DEPTH} deep and {purpose} would be the next: the handlers are recursing{}",
@@ -2926,40 +3045,11 @@ impl WindowsEnvironment {
         }
         let rsp_before = engine.try_reg_read(Register::RSP)?;
         let sentinel = if self.is_x86() {
-            // The 32-bit frame: the arguments right to left, four bytes
-            // each, then the four-byte return address.
+            // Same frame as right-to-left stack pushes, prepared as one
+            // operation so a refusal cannot publish a partial call frame.
             let sentinel = nested_sentinel_32(depth + 1);
-            let mut esp = rsp_before & !0xf;
-            for (index, value) in args.iter().enumerate().rev() {
-                let value = u32::try_from(*value).map_err(|_| {
-                    EmulatorError::HookError(format!(
-                        "calling {purpose}: argument {index} ({value:#x}) does not fit in a 32-bit slot"
-                    ))
-                })?;
-                esp = esp.checked_sub(4).ok_or_else(|| {
-                    EmulatorError::HookError(format!(
-                        "no room below esp {rsp_before:#x} for the call frame of {purpose}"
-                    ))
-                })?;
-                engine.memory.write_u32(esp, value).map_err(|error| {
-                    EmulatorError::HookError(format!(
-                        "calling {purpose}: the argument slot at {esp:#x} cannot be written ({error}); the guest stack is exhausted"
-                    ))
-                })?;
-            }
-            esp = esp.checked_sub(4).ok_or_else(|| {
-                EmulatorError::HookError(format!(
-                    "no room below esp {rsp_before:#x} for the return address of {purpose}"
-                ))
-            })?;
-            engine
-                .memory
-                .write_u32(esp, sentinel as u32)
-                .map_err(|error| {
-                    EmulatorError::HookError(format!(
-                        "calling {purpose}: the return-address slot at {esp:#x} cannot be written ({error}); the guest stack is exhausted"
-                    ))
-                })?;
+            let esp =
+                prepare_win32_nested_frame(engine, rsp_before, sentinel as u32, args, purpose)?;
             engine.try_reg_write(Register::RSP, esp)?;
             sentinel
         } else {
@@ -2973,11 +3063,12 @@ impl WindowsEnvironment {
                     ))
                 })?;
             let sentinel = nested_sentinel(depth + 1);
-            engine.memory.write_u64(call_rsp, sentinel).map_err(|error| {
-                EmulatorError::HookError(format!(
-                    "calling {purpose}: the return-address slot at {call_rsp:#x} cannot be written ({error}); the guest stack is exhausted"
-                ))
-            })?;
+            engine
+                .memory
+                .write_u64(call_rsp, sentinel)
+                .map_err(|error| {
+                    nested_frame_write_error(purpose, "return-address", call_rsp, error)
+                })?;
             engine.try_reg_write(Register::RSP, call_rsp)?;
             // Every one of the four is written, the unused ones with zero —
             // what the `[u64; 4]` this took before wave 5 task 6 did, and
@@ -3122,8 +3213,7 @@ impl WindowsEnvironment {
             Err(RunError::UnhandledWithFrameEvidence(unhandled)) => {
                 Err(self.nested_exception_error(*unhandled, depth, purpose, while_dispatching))
             }
-            Err(RunError::Engine(error @ EmulatorError::BudgetExhausted { .. })) => Err(error),
-            Err(RunError::Engine(error)) => {
+            Err(RunError::Engine(error)) => Err(contextualize_nested_error(error, |error| {
                 let message = format!(
                     "{purpose} (guest-call depth {}) failed: {}",
                     depth + 1,
@@ -3136,13 +3226,13 @@ impl WindowsEnvironment {
                     records.unsupported_source = Some(std::sync::Arc::new(error));
                     let (wrapped, id) = records.tag_error(EmulatorError::HookError(message));
                     records.unsupported_error = Some(id);
-                    return Err(wrapped);
+                    return wrapped;
                 }
-                Err(match source {
+                match source {
                     Some(id) => id.wrap(message),
                     None => EmulatorError::HookError(message),
-                })
-            }
+                }
+            })),
         }
     }
     fn nested_exception_error(

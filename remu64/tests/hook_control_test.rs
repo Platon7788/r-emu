@@ -9,6 +9,9 @@
 //! execute was unconditionally fatal even when the consumer was willing to
 //! emulate it itself.
 
+#[path = "common/stop_scope.rs"]
+mod stop_scope;
+
 use remu64::hooks::{FaultOutcome, HookAction, HookManager};
 use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register, memory::MemoryTrait as _};
 

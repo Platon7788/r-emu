@@ -50,6 +50,65 @@ impl Journal {
         self.entries.clear();
     }
 }
+struct AtomicWrite<'a, T: MemoryTrait<PS>, const PS: u64> {
+    memory: &'a mut CowMemory<T, PS>,
+    journal: Journal,
+}
+
+impl<T: MemoryTrait<PS>, const PS: u64> Drop for AtomicWrite<'_, T, PS> {
+    fn drop(&mut self) {
+        self.memory.restore(&mut self.journal);
+    }
+}
+
+impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
+    /// Store a contiguous buffer without exposing part of it on a write
+    /// failure. With a payload limit, a refused write also restores the
+    /// previously retained pages and write-watch state.
+    ///
+    /// This is useful for constructing a frame across pages. It retains
+    /// preimages only for affected chunks instead of cloning private
+    /// payload merely to stage a mixed private/base-backed write.
+    pub fn write_atomic(&mut self, at: u64, bytes: &[u8]) -> Result<()> {
+        let end = region_end(at, bytes.len(), "write")?;
+        if bytes.is_empty()
+            || self.member.is_none()
+            || self
+                .key_at(at)
+                .is_some_and(|key| self.overlay[&key].end() >= end)
+        {
+            return self.write(at, bytes);
+        }
+
+        let mut batch = AtomicWrite {
+            memory: self,
+            journal: Journal::default(),
+        };
+        let mut pos = at;
+        while pos < end {
+            // A present chunk uses at most one overlay region. A missing
+            // chunk can materialize only its own base page and therefore
+            // cannot force a copy of a different, already private chunk.
+            let next = batch
+                .memory
+                .key_at(pos)
+                .map_or_else(
+                    || pos.saturating_add(PS - (pos & (PS - 1))),
+                    |key| batch.memory.overlay[&key].end(),
+                )
+                .min(end);
+            batch.memory.cpu_write(
+                pos,
+                &bytes[(pos - at) as usize..(next - at) as usize],
+                &mut batch.journal,
+            )?;
+            pos = next;
+        }
+        batch.journal.clear();
+        Ok(())
+    }
+}
+
 impl<T: MemoryTrait<PS>, const PS: u64> StoreTarget for CowMemory<T, PS> {
     fn cpu_write(&mut self, at: u64, bytes: &[u8], j: &mut Journal) -> Result<()> {
         let end = region_end(at, bytes.len(), "write")?;
