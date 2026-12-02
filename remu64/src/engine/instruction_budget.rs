@@ -101,7 +101,29 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
 
     /// Recheck after a pre-execution callback. A child may have spent the
     /// remaining allowance and left its own RIP in the shared CPU.
+    ///
+    /// Runs up to four times per instruction, so "nothing is armed" is an
+    /// inlined test of exactly the three conditions the full check reads, and
+    /// the full check is the out-of-line `#[cold]` body below. Measured on
+    /// 2026-12-02 (Ryzen 9 9950X3D, paired interleaved runs of the stock
+    /// `ratios` bench against c60e1012): compiling these calls out recovered
+    /// 4.6 of the 7.6 ns/insn `hot_loop` lost since 4657ff17. The split keeps
+    /// every call site and every refusal; it only stops paying an out-of-line
+    /// call and a `Result<(), EmulatorError>` when nothing can fire.
+    #[inline(always)]
     pub(super) fn check_work_boundary(&mut self) -> Result<()> {
+        if self.host_worker != super::Worker::Discard
+            && self.work.limit.is_none()
+            && self.wall.limit.is_none()
+        {
+            return Ok(());
+        }
+        self.check_work_boundary_armed()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_work_boundary_armed(&mut self) -> Result<()> {
         if self.host_worker == super::Worker::Discard {
             self.reject_discarded()?;
         }
