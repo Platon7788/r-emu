@@ -24,6 +24,30 @@ reliably expose it. The first VEH's `FNSTENV` captured the low offset; a separat
 controlled sticky-precision case captured the full pointer. The architectural
 description is in [AMD64 APM Vol. 1, §6.2.5.1](https://docs.amd.com/api/khub/documents/sfvvekC9mDflu6vd3R0NXA/content#page=332).
 
+## VEX.128 restart and exception snapshot boundaries
+
+Seven additional VEX.L=0 forms were run on Ryzen/Win64 and Remu64 at
+34e381d0: VPGATHERDQ, VPGATHERQD, VPGATHERQQ, VGATHERDPS, VGATHERDPD,
+VGATHERQPS and VGATHERQPD. VPGATHERDD was already covered separately and
+is not counted here. The 128 cases on each side include 64 read faults
+and 64 sign-clear controls, across all active lane positions and both
+aligned and crossing-page elements. Checks cover the first inaccessible
+byte and faulting RIP, required completed and pending lanes, resumed and
+masked results, and full destination and mask after success. The direct
+client also checks that a guest fault did not retire the instruction and
+that completing it charges exactly once.
+
+This does not imply bit-identical fault snapshots. The observed Ryzen
+Windows exception context left the physical high YMM mask nonzero in all
+64 fault cases; Remu64 cleared it. For narrow QD/QPS, the unused XMM lanes
+also differed before completion. These bits were recorded, not silently
+matched or synthesized. Intel's operation descriptions clear the unused
+mask before the loads; the prose on mixed data and index widths also
+allows early zeroing of unused portions on exception. See the
+[Intel SDM, VPGATHER and VGATHER operation descriptions](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2597).
+Keep the checked restart contract separate: this is not a portable exception snapshot guarantee,
+nor a change to the emulator's vendor-independent policy.
+
 ## Reproducible receipts
 
 - [AVX2 gather: native and direct comparison](evidence/avx2-gather-fault-9f07dbf0.zip).
@@ -34,6 +58,9 @@ description is in [AMD64 APM Vol. 1, §6.2.5.1](https://docs.amd.com/api/khub/do
 - [AVX2 gather extension: QQ, floating and straddling elements](evidence/avx2-gather-extended-82ae3afe.zip).
   Includes the native and Remu64 raw observations plus the verifier and
   exact five-form manifest (192 cases per side).
+- [Additional VEX.128 native and direct matrix](evidence/avx2-gather-vex128-34e381d0.zip).
+  SHA-256 85ae97e7b060a554c204f7c44e1e9d9c2ed208f41c29f0be680de0bffe9db398. Extract and run python -B verify.py
+  to recheck the complete saved observations.
 - [x87: native experiment](evidence/x87-fip-fault-9f07dbf0.zip). Includes the
   observer, independent checker, raw runs for each optimization, the
   observer-loss control, and the original run ledger. The permanent
