@@ -169,7 +169,7 @@ flowchart TB
         MEM["memory.rs · MemoryTrait<br/>OwnedMemory · CowMemory"]
         HOOK["hooks.rs · HookManager"]
         TRACE["trace.rs · DeltaRecorder<br/>per-instruction state delta"]
-        ERR["error.rs · EmulatorError<br/>budget.rs · Budget, vocabulary only"]
+        ERR["error.rs · EmulatorError<br/>budget.rs · Budget and resource accounting"]
     end
 
     subgraph RDEX["rdex · the Windows machine layer + the rdex CLI"]
@@ -616,11 +616,16 @@ invented constant; and **`Mode16`** is flat-model-only and does *not* halt — i
 and reads the wrong address, which is why it carries the loudest warning of the four. AVX-512 is
 refused per feature, as above.
 
-**Cumulative resource budgets are not yet enforced.** `emu_start` already
-accepts a per-call instruction count and timeout, but the public `Budget` types remain
-vocabulary: no engine path charges their instruction, wall-time, call or host-memory
-limits. See [`remu64/src/budget.rs`](remu64/src/budget.rs). Parser ceilings do not establish
-a cumulative execution budget.
+**Resource budgets apply across runs on the same engine**, including resumed
+and nested runs. `Engine::set_budget` sets ceilings on instruction work, host
+wall-clock time, serviced calls and host memory payload without resetting usage.
+`budget_spent` reports usage when the memory backing can report its payload.
+These ceilings are separate from `emu_start`'s per-call instruction count and
+timeout. Wall-time checks are cooperative, and calls count only where the
+embedder uses `charge_call`, as `rdex` does for emulated Windows services.
+The host-memory ceiling requires a supporting backing and limits tracked
+payload, not total process memory or guest address space. Budget refusals use
+`EmulatorError::BudgetExhausted`. See [`remu64/src/budget.rs`](remu64/src/budget.rs).
 
 Beyond the engine, the deliverable is a 2×2 — run a function out of a minidump *or* a PE file,
 at *either* width. **All four cells now load, and all four run**, at the oracle strength each has
@@ -692,7 +697,7 @@ flowchart LR
     P3["Phase 3 · 32-bit process layer<br/>done"]
     P4["Phase 4 · performance<br/>P4.0-P4.3 done, and H9<br/>open: basic-block translation, long-term"]
     P5["Phase 5 · product<br/>P5.2, P5.5, P5.6 done · P5.1, P5.3 decided against<br/>open: P5.4, TUI breakpoints and state editing"]
-    W6["Wave 6 · rdex for VectRE<br/>H10 placement, sparse images, reader hardening and facts facade delivered<br/>open: cumulative budgets, remaining audits, unpacking by emulation"]
+    W6["Wave 6 · rdex for VectRE<br/>H10 placement, sparse images, reader hardening, facts facade and resource budgets delivered<br/>open: remaining audits, unpacking by emulation"]
     CL["Class recovery<br/>evidence tiers and virtual-call queries delivered<br/>remaining work: see the class-recovery plan"]
     KIT["Program-model kit<br/>captured-heap walker delivered<br/>object census and further work: see plans and merge status"]
     P1 --> P2 --> P3 --> P4 --> P5
@@ -776,7 +781,8 @@ establish a delivered API.
   walker is in `main`; consult the plans and merge status for later pieces.
 - [Wave-6 plan](docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md) — reader
   hardening and VectRE integration, including its 2026-09-28 addendum. Its September
-  stop point is historical; resource budgets and unpacking by emulation remain open.
+  stop point is historical; cumulative resource budgets are implemented. Unpacking by
+  emulation remains open.
 - [docs/plans/hardening.md](docs/plans/hardening.md) — H1–H4 and H7–H10 are complete;
   H5 (TUI) remains open. [DOREALIZATSIYA.md](DOREALIZATSIYA.md) carries the original
   operational contract and journal.
