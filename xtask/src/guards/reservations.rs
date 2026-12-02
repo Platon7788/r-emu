@@ -986,6 +986,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "NumberParameters, held to EXCEPTION_MAXIMUM_PARAMETERS (15) on the line before",
     ),
     (
+        "winapi/exceptions.rs",
+        "len",
+        1,
+        "prepare_win32_nested_frame's heap fallback for a Win32 guest-call frame: 4 bytes per entry of the caller's own in-memory `&[u64]` argument slice plus the return address, checked_mul/checked_add on the lines before, used only past the 36-byte inline frame and reserved fallibly with try_reserve_exact; the host's argument list, never a count any file declares (afc056f0)",
+    ),
+    (
         "winapi/heap.rs",
         "plan.committed as usize",
         1,
