@@ -18,6 +18,8 @@ struct ObservedMemory {
     read_ranges: RefCell<Vec<(u64, usize)>>,
     deny_read_at: Option<u64>,
     deny_execute_at: Option<u64>,
+    provide_fused_window: bool,
+    fused_reads: RefCell<Vec<(u64, usize)>>,
 }
 
 impl MemoryTrait for ObservedMemory {
@@ -45,6 +47,18 @@ impl MemoryTrait for ObservedMemory {
             });
         }
         self.inner.read(address, buf)
+    }
+
+    fn try_read_execute_window(&self, address: u64, buf: &mut [u8]) -> bool {
+        if !self.provide_fused_window
+            || self.deny_read_at == Some(address)
+            || self.deny_execute_at.is_some()
+            || !self.inner.try_read_execute_window(address, buf)
+        {
+            return false;
+        }
+        self.fused_reads.borrow_mut().push((address, buf.len()));
+        true
     }
 
     fn host_byte_usage(&self) -> Option<u64> {
@@ -224,6 +238,39 @@ fn continuation_fetch_hook_can_revoke_the_already_fetched_first_page() {
         assert_eq!(e.reg_read(Register::RIP), ip);
         assert_eq!(e.budget_spent().unwrap().instructions, spent);
     }
+}
+
+#[test]
+fn engine_uses_one_fused_read_only_when_the_backing_proves_the_window() {
+    let mut e = engine();
+    let ip = PAGE + 0x40;
+    e.memory.write(ip, &[0xb8, 42, 0, 0, 0]).unwrap();
+    e.memory.provide_fused_window = true;
+    // The cold decoder and cache hit both consult current authority.
+    for _ in 0..2 {
+        e.reg_write(Register::RAX, 0);
+        e.memory.fused_reads.borrow_mut().clear();
+        e.memory.read_ranges.borrow_mut().clear();
+        e.emu_start(ip, 0, 0, 1).unwrap();
+        assert_eq!(e.reg_read(Register::RAX), 42);
+        assert_eq!(*e.memory.fused_reads.borrow(), [(ip, 16)]);
+        assert!(e.memory.read_ranges.borrow().is_empty());
+    }
+    // A denied ordinary read retains the same fault kind, address, size
+    // and lack of retired work. It cannot inherit the earlier proof.
+    e.memory.deny_read_at = Some(ip);
+    e.memory.fused_reads.borrow_mut().clear();
+    let before = e.budget_spent().unwrap().instructions;
+    let result = e.emu_start(ip, 0, 0, 1);
+    assert!(
+        matches!(result, Err(EmulatorError::PermissionDenied {
+        address, size: 16, kind: AccessKind::Fetch
+    }) if address == ip),
+        "{result:?}"
+    );
+    assert!(e.memory.fused_reads.borrow().is_empty());
+    assert_eq!(*e.memory.read_ranges.borrow(), [(ip, 16)]);
+    assert_eq!(e.budget_spent().unwrap().instructions, before);
 }
 
 fn engine() -> Engine<ObservedMemory> {

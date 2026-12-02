@@ -179,3 +179,49 @@ fn metadata_follows_both_mode16_fetch_discontinuities() {
     assert_eq!(e.reg_read(Register::EAX), 42);
     assert_eq!(e.reg_read(Register::RIP), 3);
 }
+
+#[test]
+fn fused_execute_read_proves_all_bytes_or_leaves_output_untouched() {
+    const START: u64 = 0x3000;
+    let mut m = remu64::OwnedMemory::<4096>::default();
+    for (addr, rights) in [
+        (START, Permission::READ | Permission::EXEC),
+        (START + 4096, Permission::READ),
+        (START + 8192, Permission::EXEC),
+        (START + 12288, Permission::READ | Permission::EXEC),
+        (START + 16384, Permission::READ | Permission::EXEC),
+    ] {
+        m.map(addr, 4096, rights).unwrap();
+    }
+    m.write_code(START + 4092, &[1, 2, 3, 4]).unwrap();
+
+    let mut good = [0xa5; 4];
+    assert!(m.try_read_execute_window(START + 4092, &mut good));
+    assert_eq!(good, [1, 2, 3, 4]);
+
+    for addr in [
+        START - 1,
+        START + 4094,
+        START + 4096,
+        START + 8192,
+        u64::MAX - 1,
+    ] {
+        let mut got = [0xa5; 4];
+        assert!(!m.try_read_execute_window(addr, &mut got), "{addr:#x}");
+        assert_eq!(got, [0xa5; 4], "{addr:#x}");
+    }
+
+    // Two separately mapped regions still cannot prove a single source,
+    // even when both allow reading and execution.
+    let seam = START + 16384;
+    assert_eq!(m.find_region(seam - 1).unwrap().end(), seam);
+    let mut cross = [0xa5; 4];
+    assert!(!m.try_read_execute_window(seam - 2, &mut cross));
+    assert_eq!(cross, [0xa5; 4]);
+    assert!(!m.try_read_execute_window(START, &mut []));
+
+    // An external memory implementation has not opted in.
+    let mut untouched = [0xa5; 4];
+    assert!(!SparsePage.try_read_execute_window(PAGE_START, &mut untouched));
+    assert_eq!(untouched, [0xa5; 4]);
+}

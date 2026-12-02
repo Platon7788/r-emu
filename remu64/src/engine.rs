@@ -1983,7 +1983,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Unlike [`Self::check_executable`], the retry here is a real re-read: a
     /// code page that is mapped `EXEC` but not `READ` reaches this, and a hook
     /// that only grants `EXEC` will fault again.
-    fn fetch_with_hooks(&mut self, address: u64, buf: &mut [u8]) -> Result<()> {
+    fn fetch_with_hooks(
+        &mut self,
+        address: u64,
+        buf: &mut [u8],
+        allow_window_proof: bool,
+    ) -> Result<bool> {
         self.hooks.on_fetch(self.engine, address, buf.len())?;
         if self.engine.stop_requested {
             // A plain fetch hook can stop before the access. Do not send a
@@ -1992,8 +1997,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         self.engine.check_work_boundary()?;
 
+        if allow_window_proof && self.engine.memory.try_read_execute_window(address, buf) {
+            return Ok(true);
+        }
+
         match self.engine.memory.read(address, buf) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(false),
             Err(EmulatorError::UnmappedMemory {
                 address: fault_addr,
                 size: fault_size,
@@ -2010,6 +2019,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         self.engine
                             .memory
                             .read(address, buf)
+                            .map(|()| false)
                             .map_err(|e| e.with_access_kind(AccessKind::Fetch))
                     }
                     FaultOutcome::Declined => Err(EmulatorError::UnmappedMemory {
@@ -2036,6 +2046,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         self.engine
                             .memory
                             .read(address, buf)
+                            .map(|()| false)
                             .map_err(|e| e.with_access_kind(AccessKind::Fetch))
                     }
                     FaultOutcome::Declined => Err(EmulatorError::PermissionDenied {
@@ -2404,7 +2415,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             };
 
             // Read more bytes
-            self.fetch_with_hooks(next_addr, chunk)?;
+            let fetched_with_exec = self.fetch_with_hooks(next_addr, chunk, inst_len == 0)?;
 
             // `on_fetch` and the fault hooks just ran and may have asked to stop.
             if self.engine.stop_requested {
@@ -2421,13 +2432,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // There are no hooks between this proof and the decoder. Never
             // reuse it on a later chunk: its fetch/repair hooks may revoke
             // the first chunk's rights, including on a decode-cache hit.
-            let proven_single_fetch = inst_len == 0
-                && matches!(
-                    self.engine.memory.permission_span(next_addr),
-                    PermissionSpan::Mapped { end, permissions }
-                        if end.checked_sub(next_addr).is_some_and(|n| n >= wanted as u64)
-                            && permissions.contains(Permission::EXEC)
-                );
+            let proven_single_fetch = fetched_with_exec
+                || (inst_len == 0
+                    && matches!(
+                        self.engine.memory.permission_span(next_addr),
+                        PermissionSpan::Mapped { end, permissions }
+                            if end.checked_sub(next_addr).is_some_and(|n| n >= wanted as u64)
+                                && permissions.contains(Permission::EXEC)
+                    ));
             if !proven_single_fetch {
                 self.check_executable(next_addr)?;
             }

@@ -901,6 +901,19 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
         Ok(MaterializedRun::Unsupported)
     }
 
+    /// Optional fast path for one nonempty, contiguous decoder window.
+    ///
+    /// A successful call must initialize the entire buffer with readable
+    /// and executable bytes from the same selected source and agree with
+    /// its regular read and exact permission queries. Return false without
+    /// modifying the buffer or performing any observable read if the whole
+    /// window cannot be proved. The normal fetch then retains its faults
+    /// and hooks. By default a backing never opts in.
+    #[doc(hidden)]
+    fn try_read_execute_window(&self, _addr: u64, _buf: &mut [u8]) -> bool {
+        false
+    }
+
     /// Read `buf.len()` bytes starting at `addr`.
     ///
     /// A fault names the first byte that could not be satisfied and how many
@@ -1328,6 +1341,28 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
         Ok(MaterializedRun::Unmapped {
             len: materialized_prefix(addr, boundary, dst.len())?,
         })
+    }
+
+    #[inline]
+    fn try_read_execute_window(&self, addr: u64, buf: &mut [u8]) -> bool {
+        if buf.is_empty() {
+            return false;
+        }
+        let Some(region) = self.find_region(addr) else {
+            return false;
+        };
+        if !region
+            .permissions
+            .contains(Permission::READ | Permission::EXEC)
+        {
+            return false;
+        }
+        let offset = region.offset(addr);
+        let Some(bytes) = region.data[offset..].get(..buf.len()) else {
+            return false;
+        };
+        buf.copy_from_slice(bytes);
+        true
     }
 
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
