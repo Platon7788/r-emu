@@ -42,7 +42,7 @@ fn rc4(key: &[u8], text: &[u8]) -> Vec<u8> {
 
 fn xtea(key: [u32; 4], text: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    for block in text.chunks_exact(8) {
+    for block in text.as_chunks::<8>().0 {
         let mut v0 = u32::from_le_bytes(block[..4].try_into().unwrap());
         let mut v1 = u32::from_le_bytes(block[4..].try_into().unwrap());
         let mix = |v: u32| ((v << 4) ^ (v >> 5)).wrapping_add(v);
