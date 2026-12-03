@@ -1221,6 +1221,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// untouched. So write rights are proven for all sixteen bytes (each at
     /// its own wrapped address) before a selected byte is written, and only
     /// the selected bytes reach the write hook and memory.
+    ///
+    /// Checking the masked-off bytes is **the AMD-observed choice** of an
+    /// implementation-specific behaviour (AMD Ryzen 9 9950X3D, AuthenticAMD),
+    /// not an architectural rule: another implementation may skip them, and
+    /// the oracle compares those rows in full only on an AuthenticAMD host.
     pub(crate) fn execute_maskmovdqu(&mut self, inst: &Instruction) -> Result<()> {
         let base = self.implicit_di_pointer(inst)?;
         let data_reg = self.convert_register(inst.op_register(1))?;

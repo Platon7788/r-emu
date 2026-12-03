@@ -1176,6 +1176,20 @@ mod rep_state_at_a_fault {
         let mut table = Vec::new();
         let mut mismatches = Vec::new();
         let mut host_faults = 0usize;
+        // MASKMOVDQU rows that have a masked-off byte in the guard page are
+        // vendor-conditional. The SDM (MASKMOVDQU, "Exceptions associated
+        // with addressing memory and page faults may still be signaled
+        // (implementation dependent)" for an all-zero mask, and #PF listed as
+        // "implementation specific") does not say whether a byte the mask
+        // clears may fault. The AuthenticAMD reference host faults on such
+        // bytes and remu64 follows it, so those rows are compared in full
+        // only there. Elsewhere only the architectural part is compared: a
+        // selected guard byte faults, nothing is committed, and the address
+        // is checked when the first guard byte is selected. A row in which
+        // only masked-off bytes reach the guard is excluded and counted.
+        let amd = host_is_authentic_amd();
+        let mut vendor_conditional = 0usize;
+        let mut excluded = 0usize;
         for form in forms.iter().filter(|f| avx2 || !f.needs_avx2) {
             let mut oracle = NativeOracle::new();
             oracle.compile(&form.bytes, form.vex).unwrap();
@@ -1277,8 +1291,36 @@ mod rep_state_at_a_fault {
                         );
                         host_faults += usize::from(host_fault.is_some());
                         let host_answer = host_fault.map(|f| (f.kind, f.address));
-                        let agrees = engine_fault.is_ok_and(|a| host_answer == a.map(|a| (1, a)))
-                            && host_page == engine_page;
+                        // A MASKMOVDQU byte in the guard page whose mask bit is
+                        // clear: whether it faults is the vendor's choice.
+                        let guard_bytes = in_page..form.width;
+                        let masked_off_in_guard =
+                            form.elem == 1 && guard_bytes.clone().any(|i| !selected(i));
+                        vendor_conditional += usize::from(masked_off_in_guard);
+                        let agrees = if masked_off_in_guard && !amd {
+                            if !guard_bytes.clone().any(&**selected) {
+                                // Only a masked-off byte could fault: nothing
+                                // architectural is left to compare.
+                                excluded += 1;
+                                table.push(format!("{row}  [excluded: not AuthenticAMD]"));
+                                continue;
+                            }
+                            // A selected byte must fault, and nothing may be
+                            // committed. The reported address is defined only
+                            // when the first guard byte is itself selected.
+                            let address_defined = selected(in_page);
+                            host_fault.is_some_and(|f| f.kind == 1)
+                                && engine_fault.as_ref().is_ok_and(|a| a.is_some())
+                                && host_page == seed
+                                && engine_page == seed
+                                && (!address_defined
+                                    || engine_fault
+                                        .as_ref()
+                                        .is_ok_and(|a| *a == host_fault.map(|f| f.address)))
+                        } else {
+                            engine_fault.is_ok_and(|a| host_answer == a.map(|a| (1, a)))
+                                && host_page == engine_page
+                        };
                         if !agrees {
                             mismatches.push(row.clone());
                         }
@@ -1290,6 +1332,15 @@ mod rep_state_at_a_fault {
         for row in &table {
             println!("{row}");
         }
+        println!(
+            "masked stores: {} rows, {vendor_conditional} vendor-conditional MASKMOVDQU rows ({}), {excluded} excluded",
+            table.len(),
+            if amd {
+                "compared in full on AuthenticAMD"
+            } else {
+                "architectural part only"
+            },
+        );
         assert!(
             host_faults > 0,
             "no row faulted on the host; the guard pages are not guarding"
@@ -1301,6 +1352,15 @@ mod rep_state_at_a_fault {
             table.len(),
             mismatches.join("\n")
         );
+    }
+
+    /// Whether the host's CPUID vendor string is `AuthenticAMD`, read the way
+    /// `alignment_rule.rs` reads it.
+    fn host_is_authentic_amd() -> bool {
+        let id = std::arch::x86_64::__cpuid(0);
+        id.ebx.to_le_bytes() == *b"Auth"
+            && id.edx.to_le_bytes() == *b"enti"
+            && id.ecx.to_le_bytes() == *b"cAMD"
     }
 
     /// Which pointer the case aims at a guard page. `MovsSrc` and `Movs` are
