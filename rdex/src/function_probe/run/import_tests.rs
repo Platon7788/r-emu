@@ -116,7 +116,8 @@ fn execute_guest_keeps_its_message_and_exposes_the_typed_cause() {
     let mut hooks = ExecutionHooks::new(&p, &mut tracer, None);
     hooks.environment = executor.environment.as_mut();
     let error =
-        ExecutionController::execute_guest(engine, base(true) + 0x1000, 0, &mut hooks).unwrap_err();
+        ExecutionController::execute_guest_with_outcome(engine, base(true) + 0x1000, 0, &mut hooks)
+            .unwrap_err();
     assert_eq!(
         error.to_string(),
         format!(
@@ -279,7 +280,15 @@ fn t_n1_i10_plain_callers_keep_volatiles_and_get_the_wide_return() {
     let mut tracer = InstructionTracer::new(false);
     let mut hooks = ExecutionHooks::new(&p, &mut tracer, None);
     hooks.environment = env.state.executor.environment.as_mut();
-    ExecutionController::execute_guest(engine, base(false) + 0x1000, 0x1234, &mut hooks).unwrap();
+    ExecutionController::execute_guest_with_outcome(
+        engine,
+        base(false) + 0x1000,
+        0x1234,
+        &mut hooks,
+    )
+    .unwrap()
+    .require_return()
+    .unwrap();
     assert_eq!(engine.reg_read(Register::EAX), ticks & 0xffff_ffff);
     assert_eq!(engine.reg_read(Register::EDX), ticks >> 32);
     assert_eq!(engine.reg_read(Register::ECX), 0x12345678);

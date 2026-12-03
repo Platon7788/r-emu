@@ -1856,12 +1856,13 @@ fn run_with_own_hooks(
         inner: ExecutionHooks::new(&PROCESS, &mut tracer, None).with_environment(environment),
         instructions: 0,
     };
-    let result = ExecutionController::execute_with_hooks(
+    let result = ExecutionController::execute_with_hooks_outcome(
         &mut executor.vm_context.engine,
         CODE,
         sentinel,
         &mut hooks,
-    );
+    )
+    .and_then(|outcome| Ok(outcome.require_return()?));
     assert!(hooks.instructions > 0, "the caller's hooks saw the run");
     let engine = &executor.vm_context.engine;
     let rip_after = engine.reg_read(remu64::Register::RIP);

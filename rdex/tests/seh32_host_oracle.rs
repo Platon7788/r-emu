@@ -1051,12 +1051,13 @@ mod oracle {
             let mut tracer = rdex::tracer::InstructionTracer::new(false);
             let mut hooks = rdex::ExecutionHooks::new(&process, &mut tracer, None)
                 .with_environment(executor.environment.as_mut().unwrap());
-            rdex::ExecutionController::execute_with_hooks(
+            rdex::ExecutionController::execute_with_hooks_outcome(
                 &mut executor.vm_context.engine,
                 entry,
                 sentinel,
                 &mut hooks,
             )
+            .and_then(|outcome| Ok(outcome.require_return()?))
             .map(|()| executor.vm_context.engine.reg_read(remu64::Register::EAX) as u32)
         } else {
             executor

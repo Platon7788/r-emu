@@ -164,7 +164,7 @@ library build on another host is not evidence of that gate passing.
 
 | Input | Use | Boundary |
 |---|---|---|
-| 64-bit Windows PE / x64 dump context | `execute_function_with_return_outcome` for fixed calls; `execute_win64_variadic_function_with_outcome` for a variadic prototype | Name the return convention. Use the floating or aggregate reader when applicable, not an integer register by default. |
+| 64-bit Windows PE / x64 dump context | `execute_win64_function_with_registers` for fixed calls; `execute_win64_variadic_function_with_registers` for a variadic prototype (each carries RAX and XMM0 only in a completed outcome) | Name the return convention. Use the floating or aggregate reader when applicable, not an integer register by default. |
 | 32-bit Windows PE / x86 dump context | `execute_win32_function_with_outcome` and a known `Abi`: `Cdecl32`, `Stdcall32`, `Thiscall32`, or `Fastcall32` | Pass Win32 arguments and the correct stack cleanup convention. x64 is **not** a Win32 ABI. |
 | WOW64 capture | Choose the captured context of the required width | The native view is not the 32-bit thread state. Cross-mode execution is not supplied by switching the ABI argument. |
 | ARM64 Windows image/context | Not an executable guest in rdex | Refused, not coerced to x64. |
@@ -202,12 +202,9 @@ fn read_pair(
         ProcessArchitecture::X86 => exec.execute_win32_function_with_outcome(
             scalar_va, Abi::Cdecl32, vec![], ReturnKind::InRegister,
         )?.require_return()?.eax,
-        ProcessArchitecture::X64 => {
-            exec.execute_function_with_return_outcome(
-                scalar_va, vec![], ReturnKind::InRegister,
-            )?.require_return()?;
-            exec.get_return_value() as u32
-        }
+        ProcessArchitecture::X64 => exec.execute_win64_function_with_registers(
+            scalar_va, vec![], ReturnKind::InRegister,
+        )?.require_return()?.rax as u32,
         ProcessArchitecture::Arm64 => return Err("unsupported guest".into()),
     };
 
@@ -247,6 +244,8 @@ completion from the absence of an error or by reading CPU registers:
 - `FunctionCallOutcome::ReachedReturnAddress(_)` means the invocation
   reached its return sentinel; it is not proof of which instruction did so.
   At this point the matching return-value reader or Win32 outcome may be used.
+  The Win64 `*_with_registers` calls carry RAX and XMM0 in this variant, so
+  the type says the value is a return value.
 - `FunctionCallOutcome::StoppedEarly { rip }` gives the observed guest IP.
   Do not consume registers or memory as a returned value. They are diagnostic
   state; hidden-result and FString addresses are not published for this call.
@@ -285,12 +284,9 @@ let convert = |exec: &mut FunctionExecutor<'_>| -> Result<i32, Box<dyn std::erro
         ProcessArchitecture::X86 => exec.execute_win32_function_with_outcome(
             entry, Abi::Cdecl32, vec![], ReturnKind::InRegister,
         )?.require_return()?.eax as i32,
-        ProcessArchitecture::X64 => {
-            exec.execute_function_with_return_outcome(
-                entry, vec![], ReturnKind::InRegister,
-            )?.require_return()?;
-            exec.get_return_value() as i32
-        }
+        ProcessArchitecture::X64 => exec.execute_win64_function_with_registers(
+            entry, vec![], ReturnKind::InRegister,
+        )?.require_return()?.rax as i32,
         ProcessArchitecture::Arm64 => return Err("unsupported guest".into()),
     })
 };

@@ -698,9 +698,9 @@ previous completed frame.
 
 - Architecture follows the dump: a 32-bit dump runs in `EngineMode::Mode32`
   (WOW64 dumps: `load_native_view_of_wow64` / `wow64_view()` if you need the 64-bit side).
-- `ExecutionController::execute_with_hooks(..)` is the entry when you need your
+- `ExecutionController::execute_with_hooks_outcome(..)` (formerly `execute_with_hooks`, now deprecated) is the entry when you need your
   own `HookManager` (trace, breakpoints, API interception). **Which entry
-  dispatches what:** `FunctionExecutor` (through `execute_guest`) owns the run and
+  dispatches what:** `FunctionExecutor` (through `execute_guest_with_outcome`) owns the run and
   dispatches everything below; on `execute_with_hooks` with rdex's `ExecutionHooks`
   inside yours, an `int3` or a `RaiseException` is dispatched from inside the hook
   (a handler that continues continues the run; one nothing handles is the run's
@@ -708,7 +708,7 @@ previous completed frame.
   `WindowsEnvironment::take_unhandled_exception`; an `__except` that would unwind
   is refused by name, because only a run rdex owns can restart the engine at the
   landing), while a hardware fault stays the engine's error as it always was.
-  Use `execute_guest` for the whole dispatch.
+  Use `execute_guest_with_outcome` for the whole dispatch.
 - **A fault is delivered to the guest's handlers first (wave 5, task 3).** With
   the environment installed, an `Err` the engine raises at a guest RIP — an access
   violation, `ud2`, `cli`, a divide by zero, `int3`, and `RaiseException` — becomes
@@ -4314,3 +4314,46 @@ Configure a fresh environment and engine for a different live layout. After a
 partial install, an as-yet-unmapped component can still be configured for retry
 on the same engine. If a collision moved an installed component, let `install`
 check and adopt that placement before reapplying its band.
+
+### Masked stores across a page boundary
+
+`VMASKMOVPS/PD`, `VPMASKMOVD/Q` and `[V]MASKMOVDQU` stores are now one store
+each. If any byte the store needs is refused, **none** of the selected elements
+is written. Previously each element was written in turn, so a fault on element
+k left elements 0..k-1 in guest memory. The fault names the first refused byte
+and a size reaching the end of the last selected element. A `Handled` repair
+gets one retry for the whole instruction.
+
+Which bytes may fault was measured on the reference host (oracle row set
+`masked_stores_at_a_guard_page`, 240 rows):
+
+- `VMASKMOV`/`VPMASKMOV`: an element whose mask bit is clear is never checked
+  and never faults.
+- `[V]MASKMOVDQU`: all sixteen bytes are checked whatever the mask says, an
+  empty mask included. The SDM calls this implementation specific; remu64
+  follows this host.
+
+`on_mem_write` still fires once per selected element (once per selected byte
+for `MASKMOVDQU`), before the check, so it records attempts. In `Mode32` and
+under a `67` prefix, each element's offset now wraps at the address size before
+the segment base is added. The `VMASKMOV` loads use the same rule.
+
+### Typed completion from the controller and for Win64 return values
+
+`ExecutionController::execute_guest` and `ExecutionController::execute_with_hooks`
+are deprecated, because both return `Ok(())` for a clean stop as well as for
+reaching the end address. Their replacements are `execute_guest_with_outcome`
+and `execute_with_hooks_outcome`. Each returns `FunctionCallOutcome<()>`:
+`StoppedEarly { rip }` for a hook stop such as the zero-page filler's, and
+`ReachedReturnAddress(())` only at the end address. The deprecated functions
+keep their behaviour.
+
+`FunctionExecutor::execute_win64_function_with_registers` and
+`execute_win64_variadic_function_with_registers` return
+`FunctionCallOutcome<Win64ScalarRegisters>`. RAX and XMM0 are captured when the
+callee reaches its return address and are available only in that variant, as
+`Win32CallOutcome` is for the 32-bit frame. `get_return_value` and
+`win64_scalar_registers` are unchanged and still read the registers as they
+are now. `FunctionCallOutcome` and `FunctionStoppedEarly` are now defined in
+`execution_controller` and re-exported from `executor` and the crate root, so
+every existing path still names them.

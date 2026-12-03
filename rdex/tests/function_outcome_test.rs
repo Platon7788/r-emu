@@ -207,3 +207,128 @@ fn without_the_opt_in_a_guest_fault_is_still_an_error() {
         assert!(e.return_slot().is_none());
     }
 }
+
+/// The Win64 return registers are tied to completion by type, as the Win32
+/// frame's are: a completed call carries them, a clean stop carries only its
+/// RIP, and a run the instruction budget ends is an error, not a return.
+#[test]
+fn win64_return_registers_arrive_only_with_completion() {
+    use rdex::{Budget, Win64ScalarRegisters};
+    for with_environment in [false, true] {
+        let pe = process(64);
+        let ip = pe.base() + u64::from(TEXT_RVA);
+        let mut e = FunctionExecutor::new(&pe).unwrap();
+        opted_in(&mut e);
+        if with_environment {
+            e.install_windows_environment().unwrap();
+        }
+        let returned = |outcome: FunctionCallOutcome<Win64ScalarRegisters>| match outcome {
+            FunctionCallOutcome::ReachedReturnAddress(registers) => registers,
+            other => panic!("the scalar callee returns: {other:?}"),
+        };
+
+        let fixed = returned(
+            e.execute_win64_function_with_registers(ip + SCALAR, vec![], ReturnKind::InRegister)
+                .unwrap(),
+        );
+        assert_eq!(fixed.rax as u32, 42);
+        assert_eq!(fixed, e.win64_scalar_registers().unwrap());
+        e.reset_call_stack();
+        let variadic = returned(
+            e.execute_win64_variadic_function_with_registers(
+                ip + SCALAR,
+                vec![],
+                vec![],
+                ReturnKind::InRegister,
+            )
+            .unwrap(),
+        );
+        assert_eq!(variadic.rax as u32, 42);
+
+        // A hook stop (the zero-page filler declining a page) is not a return.
+        for variadic in [false, true] {
+            e.reset_call_stack();
+            let stopped = if variadic {
+                e.execute_win64_variadic_function_with_registers(
+                    ip + STOP_AT,
+                    vec![],
+                    vec![],
+                    ReturnKind::InRegister,
+                )
+            } else {
+                e.execute_win64_function_with_registers(
+                    ip + STOP_AT,
+                    vec![],
+                    ReturnKind::InRegister,
+                )
+            }
+            .unwrap();
+            let rip = e.vm_context.engine.reg_read(Register::RIP);
+            assert_eq!(stopped, FunctionCallOutcome::StoppedEarly { rip });
+            assert!(stopped.require_return().is_err());
+        }
+
+        // An instruction budget that ends the call first is an error.
+        e.reset_call_stack();
+        let spent = e.budget_spent().unwrap().instructions;
+        e.set_budget(Budget {
+            instructions: Some(spent + 1),
+            ..Default::default()
+        })
+        .unwrap();
+        let error = e
+            .execute_win64_function_with_registers(ip + SCALAR, vec![], ReturnKind::InRegister)
+            .expect_err("a call its budget ends must not complete");
+        assert!(
+            matches!(
+                error.downcast_ref::<rdex::EmulatorError>(),
+                Some(rdex::EmulatorError::BudgetExhausted { .. })
+            ),
+            "{error:#}"
+        );
+    }
+
+    // The controller's own typed entry point: the same stop is a stop there.
+    for (start, reached) in [(STOP_AT, false), (SCALAR, true)] {
+        use rdex::{CallingConvention, ExecutionController, ExecutionHooks};
+        let pe = process(64);
+        let ip = pe.base() + u64::from(TEXT_RVA);
+        let mut e = FunctionExecutor::new(&pe).unwrap();
+        opted_in(&mut e);
+        let sentinel = e.vm_context.layout.return_sentinel();
+        CallingConvention::setup_fastcall(
+            &mut e.vm_context,
+            vec![],
+            sentinel,
+            ReturnKind::InRegister,
+        )
+        .unwrap();
+        let mut tracer = rdex::tracer::InstructionTracer::new(false);
+        let mut hooks =
+            ExecutionHooks::new(&pe, &mut tracer, None).with_zero_fill(&mut e.zero_fill);
+        let outcome = ExecutionController::execute_guest_with_outcome(
+            &mut e.vm_context.engine,
+            ip + start,
+            sentinel,
+            &mut hooks,
+        )
+        .unwrap();
+        let rip = e.vm_context.engine.reg_read(Register::RIP);
+        if reached {
+            assert_eq!(outcome, FunctionCallOutcome::ReachedReturnAddress(()));
+            assert_eq!(rip, sentinel);
+        } else {
+            assert_eq!(outcome, FunctionCallOutcome::StoppedEarly { rip });
+            assert_ne!(rip, sentinel);
+        }
+    }
+
+    // The Win64 entry point refuses a 32-bit guest before touching it.
+    let pe = process(32);
+    let ip = pe.base() + u64::from(TEXT_RVA);
+    let mut e = FunctionExecutor::new(&pe).unwrap();
+    assert!(
+        e.execute_win64_function_with_registers(ip + SCALAR, vec![], ReturnKind::InRegister)
+            .is_err()
+    );
+}

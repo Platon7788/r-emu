@@ -649,7 +649,13 @@ fn owned_run_clears_fatal_and_syscall_records_without_snapshot_restore() {
         let mut hooks = ExecutionHooks::new(&p, &mut tracer, None);
         hooks.environment = executor.environment.as_mut();
         assert!(
-            ExecutionController::execute_guest(engine, base(true) + 0x1000, 0, &mut hooks).is_err()
+            ExecutionController::execute_guest_with_outcome(
+                engine,
+                base(true) + 0x1000,
+                0,
+                &mut hooks
+            )
+            .is_err()
         );
         let records = &hooks.environment.as_ref().unwrap().state().run_records;
         assert_eq!(records.fatal.is_some(), fatal);
@@ -658,12 +664,14 @@ fn owned_run_clears_fatal_and_syscall_records_without_snapshot_restore() {
             .memory
             .write_code(base(true) + 0x1000, &[0x90])
             .unwrap();
-        ExecutionController::execute_guest(
+        ExecutionController::execute_guest_with_outcome(
             engine,
             base(true) + 0x1000,
             base(true) + 0x1001,
             &mut hooks,
         )
+        .unwrap()
+        .require_return()
         .unwrap();
         let records = &hooks.environment.as_ref().unwrap().state().run_records;
         assert!(records.fatal.is_none());

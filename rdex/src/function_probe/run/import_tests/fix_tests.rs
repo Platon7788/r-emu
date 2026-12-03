@@ -282,7 +282,8 @@ fn nested_filter_error_keeps_the_outer_message_and_typed_cause() {
     let mut hooks = ExecutionHooks::new(&p, &mut tracer, None);
     hooks.environment = executor.environment.as_mut();
     let error =
-        ExecutionController::execute_guest(engine, base(true) + 0x1000, 0, &mut hooks).unwrap_err();
+        ExecutionController::execute_guest_with_outcome(engine, base(true) + 0x1000, 0, &mut hooks)
+            .unwrap_err();
     let typed = error.downcast_ref::<GuestCallFailed>().unwrap();
     assert_eq!(typed.no_model().name, "MissingModel");
     assert!(

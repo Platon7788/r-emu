@@ -19,12 +19,17 @@ fn run_one(code: &[u8]) -> Result<(), EmulatorError> {
     // Bare controller: no zero filling and no Windows exception dispatch.
     let mut hooks = ExecutionHooks::new(&pe, &mut tracer, None);
     let start = pe.base() + u64::from(TEXT_RVA);
-    ExecutionController::execute_with_hooks(
+    ExecutionController::execute_with_hooks_outcome(
         &mut executor.vm_context.engine,
         start,
         start + code.len() as u64,
         &mut hooks,
     )
+    .map(|outcome| {
+        outcome
+            .require_return()
+            .expect("a clean run reaches its end")
+    })
     .map_err(|err| err.downcast().expect("expected a typed interpreter cause"))
 }
 
@@ -260,7 +265,7 @@ mod frame_reporting {
             let mut hooks = ExecutionHooks::new(&pe, &mut tracer, None)
                 .with_environment(e.environment.as_mut().unwrap());
             assert!(
-                ExecutionController::execute_with_hooks(
+                ExecutionController::execute_with_hooks_outcome(
                     &mut e.vm_context.engine,
                     start,
                     end,

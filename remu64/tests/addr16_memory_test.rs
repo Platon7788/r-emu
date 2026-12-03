@@ -61,9 +61,15 @@ fn replay(xlat: bool) {
                 e.xmm_write(Register::XMM0, data);
                 e.xmm_write(Register::XMM1, 0);
                 let result = e.emu_start(PC, PC + code.len() as u64, 0, 2);
-                // MASKMOVDQU checks permission per selected byte. The preceding
-                // PCMPEQB must have completed before that first write faults.
-                let width = if matches!(op, 1..=3) { 4 } else { 1 };
+                // MASKMOVDQU proves its rights to all sixteen bytes before it
+                // writes one, so its fault reaches to the end of the operand,
+                // or to the 16-bit wrap, whichever comes first. The preceding
+                // PCMPEQB must have completed before that store faults.
+                let width = match op {
+                    1..=3 => 4,
+                    4 => (0x1_0000 - address).min(16) as usize,
+                    _ => 1,
+                };
                 assert!(
                     matches!(result,Err(EmulatorError::UnmappedMemory{address:a,kind:k,size:s}) if (a,k,s)==(address,kind,width)),
                     "{row}: {result:?}"

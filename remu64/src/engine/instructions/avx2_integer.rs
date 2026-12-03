@@ -1892,11 +1892,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///     masked-in element is written to memory; a masked-out element leaves
     ///     memory unchanged.
     ///
-    /// Fault safety: only masked-in elements touch memory, and each does so
-    /// with an element-sized access at `base + i*elem_bytes`. A masked-out
-    /// element is never read or written, so it never faults even if its address
-    /// is unmapped — matching the SDM's guarantee — and a masked store leaves
-    /// the surrounding bytes exactly as they were.
+    /// Fault safety: only masked-in elements touch memory, each at its own
+    /// offset wrapped to the address size before the segment base is added. A
+    /// masked-out element is never read, written or checked, so it never
+    /// faults even if its address is unmapped (the SDM's guarantee, and what
+    /// the host does in `masked_stores_at_a_guard_page`), and a masked store
+    /// leaves the surrounding bytes exactly as they were.
+    ///
+    /// A store is one store: if any selected element faults, none is written,
+    /// and the fault names the first refused byte of the first selected
+    /// element that has one. That oracle row set measured both on this host.
     fn execute_vmaskmov(
         &mut self,
         inst: &Instruction,
@@ -1919,18 +1924,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
             let mask_bytes = self.read_vec_bytes(mask_reg, is_ymm)?;
             let src_bytes = self.read_vec_bytes(src_reg, is_ymm)?;
-            let addr = self.calculate_memory_address(inst, 0)?;
+            let base = self.element_operand(inst, 0)?;
 
-            for i in 0..num_elem {
-                let off = i * elem_bytes;
-                if mask_bytes[off + elem_bytes - 1] & 0x80 != 0 {
-                    let mut v = [0u8; 8];
-                    v[..elem_bytes].copy_from_slice(&src_bytes[off..off + elem_bytes]);
-                    let value = u64::from_le_bytes(v);
-                    self.write_memory_sized(addr.wrapping_add(off as u64), value, elem_bytes)?;
-                }
-            }
-            Ok(())
+            // One store, not one per element: see `masked_store`.
+            let pieces: Vec<(u64, &[u8])> = (0..num_elem)
+                .map(|i| i * elem_bytes)
+                .filter(|&off| mask_bytes[off + elem_bytes - 1] & 0x80 != 0)
+                .map(|off| (base.at(off), &src_bytes[off..off + elem_bytes]))
+                .collect();
+            let checked: Vec<(u64, usize)> =
+                pieces.iter().map(|&(at, _)| (at, elem_bytes)).collect();
+            self.masked_store(&pieces, &checked)
         } else {
             let dst_reg = self.convert_register(inst.op_register(0))?;
             let mask_reg = self.convert_register(inst.op_register(1))?;
@@ -1938,14 +1942,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let num_elem = if is_ymm { 256 } else { 128 } / elem_bits as usize;
 
             let mask_bytes = self.read_vec_bytes(mask_reg, is_ymm)?;
-            let addr = self.calculate_memory_address(inst, 2)?;
+            let base = self.element_operand(inst, 2)?;
 
             let mut dst_bytes = [0u8; 32];
             for i in 0..num_elem {
                 let off = i * elem_bytes;
                 if mask_bytes[off + elem_bytes - 1] & 0x80 != 0 {
-                    let value =
-                        self.read_memory_sized(addr.wrapping_add(off as u64), elem_bytes)?;
+                    let value = self.read_memory_sized(base.at(off), elem_bytes)?;
                     let vb = value.to_le_bytes();
                     dst_bytes[off..off + elem_bytes].copy_from_slice(&vb[..elem_bytes]);
                 }

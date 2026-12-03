@@ -25,7 +25,7 @@ fn engine(code: &[u8]) -> Engine<OwnedMemory> {
 fn controller_unsupported_instruction_keeps_legacy_display_and_typed_cause() {
     let code = [0x0f, 0x77]; // EMMS: the engine has no MMX register file.
     let mut engine = engine(&code);
-    let error = ExecutionController::execute_with_hooks(
+    let error = ExecutionController::execute_with_hooks_outcome(
         &mut engine,
         CODE,
         CODE + code.len() as u64,
@@ -53,7 +53,7 @@ fn controller_unmapped_read_keeps_legacy_display_and_typed_cause() {
     let code = [0x48, 0x8b, 0x03]; // MOV RAX, qword ptr [RBX].
     let mut engine = engine(&code);
     engine.reg_write(Register::RBX, UNMAPPED);
-    let error = ExecutionController::execute_with_hooks(
+    let error = ExecutionController::execute_with_hooks_outcome(
         &mut engine,
         CODE,
         CODE + code.len() as u64,

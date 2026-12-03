@@ -1211,6 +1211,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// The store is non-temporal and weakly ordered, which for the reasons
     /// [`sse_move_128`](Self::sse_move_128) sets out changes nothing observable
     /// here.
+    ///
+    /// **A fault commits nothing, and the mask does not decide whether there
+    /// is one.** The SDM calls MASKMOVDQU's page faults implementation
+    /// specific, so the host decides: `masked_stores_at_a_guard_page` in
+    /// `tests/differential/veh.rs` runs it sixteen bytes across a guard page
+    /// under every kind of mask, the empty one included, and this host faults
+    /// at the guard's first byte every time and leaves the writable page
+    /// untouched. So write rights are proven for all sixteen bytes (each at
+    /// its own wrapped address) before a selected byte is written, and only
+    /// the selected bytes reach the write hook and memory.
+    ///
+    /// Checking the masked-off bytes is **the AMD-observed choice** of an
+    /// implementation-specific behaviour (AMD Ryzen 9 9950X3D, AuthenticAMD),
+    /// not an architectural rule: another implementation may skip them, and
+    /// the oracle compares those rows in full only on an AuthenticAMD host.
     pub(crate) fn execute_maskmovdqu(&mut self, inst: &Instruction) -> Result<()> {
         let base = self.implicit_di_pointer(inst)?;
         let data_reg = self.convert_register(inst.op_register(1))?;
@@ -1218,12 +1233,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let data = self.engine.cpu.try_read_xmm(data_reg)?.to_le_bytes();
         let mask = self.engine.cpu.try_read_xmm(mask_reg)?.to_le_bytes();
 
-        for (i, (byte, selector)) in data.iter().zip(mask.iter()).enumerate() {
-            if selector & 0x80 != 0 {
-                self.write_memory_8(base.wrapping_add(i as u64), *byte)?;
-            }
-        }
-        Ok(())
+        let checked: [(u64, usize); 16] = std::array::from_fn(|i| (base.at(i), 1));
+        let pieces: Vec<(u64, &[u8])> = (0..16)
+            .filter(|&i| mask[i] & 0x80 != 0)
+            .map(|i| (base.at(i), std::slice::from_ref(&data[i])))
+            .collect();
+        self.masked_store(&pieces, &checked)
     }
 
     pub(crate) fn execute_pushfq(&mut self, inst: &Instruction) -> Result<()> {

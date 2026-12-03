@@ -217,14 +217,18 @@ pub(super) fn fixed_refusal(
     } else if !matches!(insn, [0xfa | 0xfb]) {
         use remu64::{AccessKind, EmulatorError};
         let access = native.access.expect("missing native data address");
+        let maskstore = insn.starts_with(&[0x66, 0x0f, 0x74, 0xc9]);
         let width = if matches!(insn.last(), Some(0xa5 | 0xab | 0xad))
             || matches!(insn, [0x67, 0x8b | 0x89 | 0xff, ..])
         {
             4
+        } else if maskstore {
+            // MASKMOVDQU proves all sixteen bytes before writing one, so the
+            // fault size runs to the end of the operand or the 16-bit wrap.
+            (0x1_0000 - access.address).min(16) as usize
         } else {
             1
         };
-        let maskstore = insn.starts_with(&[0x66, 0x0f, 0x74, 0xc9]);
         if maskstore || insn == [0x67, 0xd7] {
             let byte = if maskstore {
                 state.gpr[7] & 0xffff

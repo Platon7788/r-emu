@@ -2688,3 +2688,308 @@ fn a_repaired_fetch_does_not_use_stale_bytes_when_read_is_revoked() {
     assert_eq!(engine.reg_read(Register::RIP), rip);
     assert_eq!(engine.budget_spent().unwrap().instructions, before);
 }
+
+// ---------------------------------------------------------------------------
+// Masked stores are one store each.
+//
+// VMASKMOV, VPMASKMOV and [V]MASKMOVDQU used to write element by element, so a
+// fault on element k left elements 0..k-1 in memory. The host commits none of
+// them: `masked_stores_at_a_guard_page` in `differential/veh.rs` measured it,
+// and also measured which bytes may fault. A VMASKMOV element the mask clears
+// never faults; MASKMOVDQU on this host checks all sixteen bytes whatever the
+// mask says. These tests hold the same rules on every backing and in both
+// modes, and add the one thing the host cannot be asked in-process: the wrap at
+// the top of a 32-bit address space.
+// ---------------------------------------------------------------------------
+
+/// A masked store's operand: its bytes, its width and its element size.
+struct MaskedForm {
+    name: &'static str,
+    code: &'static [u8],
+    width: usize,
+    elem: usize,
+}
+
+/// `vmaskmovps [rdi/edi], ymm1, ymm2` (mask ymm1, data ymm2).
+const VMASKMOVPS_Y: MaskedForm = MaskedForm {
+    name: "vmaskmovps ymm",
+    code: &[0xC4, 0xE2, 0x75, 0x2E, 0x17],
+    width: 32,
+    elem: 4,
+};
+/// `vpmaskmovq [rdi/edi], xmm1, xmm2` (mask xmm1, data xmm2).
+const VPMASKMOVQ_X: MaskedForm = MaskedForm {
+    name: "vpmaskmovq xmm",
+    code: &[0xC4, 0xE2, 0xF1, 0x8E, 0x17],
+    width: 16,
+    elem: 8,
+};
+/// `maskmovdqu xmm2, xmm1`: data xmm2, mask xmm1, destination `DS:[rdi/edi]`.
+const MASKMOVDQU: MaskedForm = MaskedForm {
+    name: "maskmovdqu",
+    code: &[0x66, 0x0F, 0xF7, 0xD1],
+    width: 16,
+    elem: 1,
+};
+/// `vmaskmovdqu xmm2, xmm1`, the VEX form of the same.
+const VMASKMOVDQU: MaskedForm = MaskedForm {
+    name: "vmaskmovdqu",
+    code: &[0xC5, 0xF9, 0xF7, 0xD1],
+    width: 16,
+    elem: 1,
+};
+const MASKED_FORMS: [MaskedForm; 4] = [VMASKMOVPS_Y, VPMASKMOVQ_X, MASKMOVDQU, VMASKMOVDQU];
+
+/// The data register's bytes: distinct, and none equal to the page fill.
+fn masked_data() -> [u8; 32] {
+    std::array::from_fn(|i| 0x40 + i as u8)
+}
+
+/// Load `mask` (one flag per element) into YMM1 and the data into YMM2.
+fn arm_masked<M: MemoryTrait>(e: &mut Engine<M>, form: &MaskedForm, at: u64, selected: &[bool]) {
+    let mut mask = [0u8; 32];
+    for (i, &on) in selected.iter().enumerate() {
+        let lane = &mut mask[i * form.elem..(i + 1) * form.elem];
+        lane.fill(if on { 0x80 } else { 0x7F });
+    }
+    let data = masked_data();
+    let split = |b: &[u8; 32]| {
+        [
+            u128::from_le_bytes(b[..16].try_into().unwrap()),
+            u128::from_le_bytes(b[16..].try_into().unwrap()),
+        ]
+    };
+    e.ymm_write(Register::YMM1, split(&mask));
+    e.ymm_write(Register::YMM2, split(&data));
+    e.reg_write(Register::RDI, at);
+}
+
+/// Every write hook call, in order.
+#[derive(Default)]
+struct MaskedWrites(Vec<(u64, Vec<u8>)>);
+impl<M: MemoryTrait> HookManager<M> for MaskedWrites {
+    fn on_mem_write(&mut self, _: &mut Engine<M>, at: u64, data: &[u8]) -> remu64::Result<()> {
+        self.0.push((at, data.to_vec()));
+        Ok(())
+    }
+}
+
+/// A masked store that runs off a writable page commits none of itself, on
+/// any backing, in either mode, whether the next page is absent or read-only.
+/// After the page is repaired the same instruction lands whole.
+#[test]
+fn masked_stores_do_not_commit_a_prefix_on_a_fault() {
+    fn check<M: MemoryTrait>(mut e: Engine<M>, form: &MaskedForm, near: usize, protected: bool) {
+        let what = format!("{} with {near} writable bytes", form.name);
+        let n = form.width / form.elem;
+        let site = READ_ONLY - near as u64;
+        arm_masked(&mut e, form, site, &vec![true; n]);
+        let mut writes = MaskedWrites::default();
+        let end = CODE + form.code.len() as u64;
+        let result = e.emu_start_with_hooks(CODE, end, 0, 1, &mut writes);
+
+        let mut below = [0; 32];
+        e.memory.read(READ_ONLY - 32, &mut below).unwrap();
+        assert_eq!(below, [0xA5; 32], "{what}: a prefix was committed");
+        let (address, size, kind) = match result {
+            Err(EmulatorError::PermissionDenied {
+                address,
+                size,
+                kind,
+            }) if protected => (address, size, kind),
+            Err(EmulatorError::UnmappedMemory {
+                address,
+                size,
+                kind,
+            }) if !protected => (address, size, kind),
+            other => panic!("{what}: wrong fault {other:?}"),
+        };
+        assert_eq!(
+            (address, size, kind),
+            (READ_ONLY, form.width - near, AccessKind::Write),
+            "{what}: the fault names the first refused byte and the rest of the store"
+        );
+        let data = masked_data();
+        let pieces: Vec<(u64, Vec<u8>)> = (0..n)
+            .map(|i| {
+                let off = i * form.elem;
+                (site + off as u64, data[off..off + form.elem].to_vec())
+            })
+            .collect();
+        assert_eq!(writes.0, pieces, "{what}: the hook sees each element once");
+
+        if protected {
+            e.memory
+                .protect(READ_ONLY, 0x1000, Permission::ALL)
+                .unwrap();
+        } else {
+            e.memory.map(READ_ONLY, 0x1000, Permission::ALL).unwrap();
+        }
+        writes.0.clear();
+        e.emu_start_with_hooks(CODE, end, 0, 1, &mut writes)
+            .unwrap_or_else(|error| panic!("{what}: reissue failed: {error}"));
+        let mut after = vec![0; form.width + 2];
+        e.memory.read(site - 1, &mut after).unwrap();
+        assert_eq!(after[0], 0xA5, "{what}: the byte below the store");
+        assert_eq!(&after[1..=form.width], &data[..form.width], "{what}");
+        assert_eq!(after[form.width + 1], 0, "{what}: the byte above the store");
+        assert_eq!(writes.0, pieces, "{what}: reissue hook calls");
+    }
+    for form in &MASKED_FORMS {
+        let nears: &[usize] = if form.elem == 1 {
+            &[1, 8, 15]
+        } else {
+            &[form.elem, form.width - form.elem, form.elem / 2 + form.elem]
+        };
+        for mode in [EngineMode::Mode32, EngineMode::Mode64] {
+            for &near in nears {
+                for protected in [false, true] {
+                    let base = || {
+                        let mut base = OwnedMemory::new();
+                        base.map(CODE, 0x1000, Permission::ALL).unwrap();
+                        base.write(CODE, form.code).unwrap();
+                        base.map(DATA, 0x1000, Permission::ALL).unwrap();
+                        base.write(READ_ONLY - 32, &[0xA5; 32]).unwrap();
+                        if protected {
+                            base.map(READ_ONLY, 0x1000, Permission::READ).unwrap();
+                        }
+                        base
+                    };
+                    check(Engine::new_memory(mode, base()), form, near, protected);
+                    check(
+                        Engine::new_memory(mode, CowMemory::new(base())),
+                        form,
+                        near,
+                        protected,
+                    );
+                    let mut metered = Engine::new_memory(mode, CowMemory::new(base()));
+                    metered.set_host_byte_limit(Some(4 * 4096)).unwrap();
+                    check(metered, form, near, protected);
+                }
+            }
+        }
+    }
+}
+
+/// A VMASKMOV element whose mask bit is clear is not checked: the selected
+/// elements land although the cleared one lies on a page that is not there.
+/// MASKMOVDQU is the opposite on this host, so the same shape faults there,
+/// even with an empty mask, and writes nothing.
+#[test]
+fn a_cleared_mask_bit_decides_a_fault_for_vmaskmov_but_not_for_maskmovdqu() {
+    for form in &MASKED_FORMS {
+        for mask_kind in ["in-page", "empty"] {
+            let n = form.width / form.elem;
+            let near = form.width / 2;
+            let site = LONE + 0x1000 - near as u64;
+            let mut e = engine();
+            e.memory
+                .map(LONE, 0x1000, Permission::READ | Permission::WRITE)
+                .unwrap();
+            e.memory.write(CODE, form.code).unwrap();
+            let selected: Vec<bool> = (0..n)
+                .map(|i| mask_kind == "in-page" && (i + 1) * form.elem <= near)
+                .collect();
+            arm_masked(&mut e, form, site, &selected);
+            let result = e.emu_start(CODE, CODE + form.code.len() as u64, 0, 1);
+            let mut page = [0u8; 32];
+            e.memory.read(LONE + 0x1000 - 32, &mut page).unwrap();
+            let what = format!("{} with an {mask_kind} mask", form.name);
+            if form.elem == 1 {
+                match result {
+                    Err(EmulatorError::UnmappedMemory {
+                        address,
+                        size,
+                        kind: AccessKind::Write,
+                    }) => assert_eq!(
+                        (address, size),
+                        (LONE + 0x1000, form.width - near),
+                        "{what}"
+                    ),
+                    other => panic!("{what}: MASKMOVDQU must fault here, got {other:?}"),
+                }
+                assert_eq!(page, [0; 32], "{what}: nothing is written");
+            } else {
+                result.unwrap_or_else(|error| panic!("{what}: a cleared element faulted: {error}"));
+                let data = masked_data();
+                let mut expected = [0u8; 32];
+                if mask_kind == "in-page" {
+                    expected[32 - near..].copy_from_slice(&data[..near]);
+                }
+                assert_eq!(page, expected, "{what}");
+            }
+        }
+    }
+}
+
+/// At the top of a 32-bit address space each element's offset wraps, as the
+/// gather forms' already did: the bytes past `0xFFFF_FFFF` land at the bottom
+/// of memory, not at `0x1_0000_0000`. And if the bottom page is missing, the
+/// fault is reported there and the elements below the wrap stay unwritten.
+#[test]
+fn masked_stores_and_loads_wrap_at_the_top_of_a_32_bit_address_space() {
+    const TOP: u64 = 0xFFFF_F000;
+    let data = masked_data();
+    for form in &MASKED_FORMS {
+        let n = form.width / form.elem;
+        let site = 0xFFFF_FFF8u64;
+        for bottom_mapped in [true, false] {
+            let what = format!("{} (bottom page mapped: {bottom_mapped})", form.name);
+            let mut e: Engine<OwnedMemory> = Engine::new(EngineMode::Mode32);
+            e.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+            e.memory.write(CODE, form.code).unwrap();
+            e.memory
+                .map(TOP, 0x1000, Permission::READ | Permission::WRITE)
+                .unwrap();
+            if bottom_mapped {
+                e.memory
+                    .map(0, 0x1000, Permission::READ | Permission::WRITE)
+                    .unwrap();
+            }
+            arm_masked(&mut e, form, site, &vec![true; n]);
+            let result = e.emu_start(CODE, CODE + form.code.len() as u64, 0, 1);
+            let mut top = [0u8; 8];
+            e.memory.read(site, &mut top).unwrap();
+            if bottom_mapped {
+                result.unwrap_or_else(|error| panic!("{what}: {error}"));
+                assert_eq!(top, data[..8], "{what}: below the wrap");
+                let mut bottom = vec![0u8; form.width - 8];
+                e.memory.read(0, &mut bottom).unwrap();
+                assert_eq!(bottom, data[8..form.width], "{what}: past the wrap");
+            } else {
+                match result {
+                    Err(EmulatorError::UnmappedMemory {
+                        address: 0,
+                        size,
+                        kind: AccessKind::Write,
+                    }) => assert_eq!(size, form.width - 8, "{what}"),
+                    other => panic!("{what}: expected a fault at address 0, got {other:?}"),
+                }
+                assert_eq!(top, [0; 8], "{what}: nothing below the wrap");
+            }
+        }
+    }
+
+    // The load direction of VMASKMOVPS: `vmaskmovps ymm0, ymm1, [edi]`.
+    let mut e: Engine<OwnedMemory> = Engine::new(EngineMode::Mode32);
+    e.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    e.memory
+        .write(CODE, &[0xC4, 0xE2, 0x75, 0x2C, 0x07])
+        .unwrap();
+    e.memory.map(TOP, 0x1000, Permission::READ).unwrap();
+    e.memory.map(0, 0x1000, Permission::READ).unwrap();
+    // `write_code` is the host's door and ignores the pages' missing WRITE.
+    e.memory.write_code(0xFFFF_FFF8, &data[..8]).unwrap();
+    e.memory.write_code(0, &data[8..]).unwrap();
+    arm_masked(&mut e, &VMASKMOVPS_Y, 0xFFFF_FFF8, &[true; 8]);
+    e.emu_start(CODE, CODE + 5, 0, 1).unwrap();
+    let [lo, hi] = e.ymm_read(Register::YMM0);
+    assert_eq!(
+        (lo.to_le_bytes(), hi.to_le_bytes()),
+        (
+            <[u8; 16]>::try_from(&data[..16]).unwrap(),
+            <[u8; 16]>::try_from(&data[16..]).unwrap()
+        ),
+        "the load wraps too"
+    );
+}
