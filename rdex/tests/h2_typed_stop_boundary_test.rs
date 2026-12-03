@@ -1,6 +1,6 @@
 //! H2 boundary falsifier only. This does not install or enforce a runtime budget.
 //! All guest bytes are interpreted by remu64; no native guest execution or unsafe.
-use rdex::ExecutionController;
+use rdex::{ExecutionController, FunctionCallOutcome};
 use remu64::memory::MemoryTrait as _;
 use remu64::{
     BudgetResource, EmulatorError, Engine, EngineMode, HookAction, HookManager, OwnedMemory,
@@ -78,12 +78,14 @@ fn raw_engine_retains_each_injected_typed_budget_payload() {
 #[test]
 fn controller_ordinary_until_return_remains_successful() {
     let mut engine = engine();
-    ExecutionController::execute_with_hooks(
+    ExecutionController::execute_with_hooks_outcome(
         &mut engine,
         CODE,
         CODE + BYTES.len() as u64,
         &mut remu64::hooks::NoHooks,
     )
+    .unwrap()
+    .require_return()
     .unwrap();
     assert_eq!(engine.reg_read(Register::RAX), 10);
     assert_eq!(engine.reg_read(Register::RIP), CODE + BYTES.len() as u64);
@@ -102,7 +104,11 @@ impl HookManager<OwnedMemory> for Stop {
     }
 }
 
+/// The deprecated entry point's contract, kept as it was: a hook's clean stop
+/// is `Ok(())`, indistinguishable from reaching the end. This is why it is
+/// deprecated; the next test is the typed answer.
 #[test]
+#[allow(deprecated)]
 fn controller_deliberate_hook_stop_remains_successful() {
     let mut engine = engine();
     ExecutionController::execute_with_hooks(
@@ -114,6 +120,34 @@ fn controller_deliberate_hook_stop_remains_successful() {
     .unwrap();
     assert_eq!(engine.reg_read(Register::RAX), 9);
     println!("HOOK_STOP=Ok RAX=9");
+}
+
+/// A hook's clean stop through the typed entry point is a stop, not a
+/// completed call: the outcome carries the RIP it stopped at and no value.
+#[test]
+fn controller_outcome_reports_a_hook_stop_as_stopped_early() {
+    let mut stopped = engine();
+    let outcome = ExecutionController::execute_with_hooks_outcome(
+        &mut stopped,
+        CODE,
+        CODE + BYTES.len() as u64,
+        &mut Stop,
+    )
+    .unwrap();
+    assert_eq!(outcome, FunctionCallOutcome::StoppedEarly { rip: CODE });
+    assert_eq!(
+        outcome.require_return().map_err(|stopped| stopped.rip),
+        Err(CODE),
+        "a stopped run must not read as a returned call"
+    );
+    assert_eq!(stopped.reg_read(Register::RAX), 9);
+
+    // With no end address there is no return to reach: a clean end is a stop.
+    let mut unbounded = engine();
+    let outcome =
+        ExecutionController::execute_with_hooks_outcome(&mut unbounded, CODE, 0, &mut Stop)
+            .unwrap();
+    assert!(matches!(outcome, FunctionCallOutcome::StoppedEarly { .. }));
 }
 
 #[test]
@@ -135,7 +169,7 @@ fn injected_budget_is_not_a_windows_exception() {
 fn controller_retains_typed_cause(resource: BudgetResource) {
     let mut engine = engine();
     let mut hooks = Inject { resource, calls: 0 };
-    let error = ExecutionController::execute_with_hooks(
+    let error = ExecutionController::execute_with_hooks_outcome(
         &mut engine,
         CODE,
         CODE + BYTES.len() as u64,
@@ -202,7 +236,7 @@ fn default_display_stays_byte_identical_for_all_four_resources() {
     for resource in RESOURCES {
         let mut engine = engine();
         let mut hooks = Inject { resource, calls: 0 };
-        let error = ExecutionController::execute_with_hooks(
+        let error = ExecutionController::execute_with_hooks_outcome(
             &mut engine,
             CODE,
             CODE + BYTES.len() as u64,

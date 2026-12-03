@@ -285,6 +285,52 @@ where
 /// proves it, and is the function's caller until the wiring lands.
 pub struct ExecutionController;
 
+/// Completion of a checked function invocation, not merely a clean run stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use = "check whether the function reached its return address before using its result"]
+pub enum FunctionCallOutcome<T> {
+    /// Execution reached the invocation's return sentinel. This does not
+    /// identify the opcode that reached the address.
+    ReachedReturnAddress(T),
+    /// A clean stop before reaching the return sentinel. Registers and guest
+    /// memory remain available for diagnosis, but are not a returned value.
+    StoppedEarly {
+        /// Guest instruction pointer observed at the end of the run.
+        rip: u64,
+    },
+}
+
+/// A checked guest call stopped without reaching its return address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FunctionStoppedEarly {
+    /// Guest instruction pointer observed at the end of the run.
+    pub rip: u64,
+}
+
+impl std::fmt::Display for FunctionStoppedEarly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "guest call stopped at {:#x} before reaching its return address",
+            self.rip
+        )
+    }
+}
+
+impl std::error::Error for FunctionStoppedEarly {}
+
+impl<T> FunctionCallOutcome<T> {
+    /// Require completion before using the return value.
+    pub fn require_return(self) -> std::result::Result<T, FunctionStoppedEarly> {
+        match self {
+            Self::ReachedReturnAddress(value) => Ok(value),
+            Self::StoppedEarly { rip } => Err(FunctionStoppedEarly { rip }),
+        }
+    }
+}
+
 /// Typed failure of a guest call through an import with no model.
 #[non_exhaustive]
 #[derive(Debug)]
@@ -326,6 +372,15 @@ impl ExecutionController {
     ///
     /// `end_address` is a *sentinel*, not a breakpoint range: callers push it
     /// as the return address so the callee's own `ret` ends the run.
+    ///
+    /// **A clean stop is `Ok(())` here**, exactly like reaching
+    /// `end_address`: a hook's `emu_stop`, the zero-page filler declining a
+    /// page, anything that ends the run without an error. That is why it is
+    /// deprecated. [`execute_with_hooks_outcome`](Self::execute_with_hooks_outcome)
+    /// runs the same thing and says which of the two happened.
+    #[deprecated(
+        note = "a clean stop before end_address reads as Ok(()); use ExecutionController::execute_with_hooks_outcome, which returns FunctionCallOutcome"
+    )]
     pub fn execute_with_hooks<M: MemoryTrait, H: HookManager<M>>(
         engine: &mut Engine<M>,
         start_address: u64,
@@ -335,6 +390,32 @@ impl ExecutionController {
         engine
             .emu_start_with_hooks(start_address, end_address, 0, 0, hooks)
             .map_err(Self::describe)
+    }
+
+    /// [`execute_with_hooks`](Self::execute_with_hooks), reporting whether the
+    /// run reached `end_address` or stopped cleanly before it.
+    ///
+    /// [`FunctionCallOutcome::ReachedReturnAddress`] only when the engine
+    /// stopped *at* `end_address`; any other clean stop is
+    /// [`FunctionCallOutcome::StoppedEarly`] with the guest RIP it left. With
+    /// an `end_address` of 0 the run has no sentinel, so a clean end is always
+    /// a stop. Errors are described exactly as `execute_with_hooks` describes
+    /// them.
+    pub fn execute_with_hooks_outcome<M: MemoryTrait, H: HookManager<M>>(
+        engine: &mut Engine<M>,
+        start_address: u64,
+        end_address: u64,
+        hooks: &mut H,
+    ) -> Result<FunctionCallOutcome<()>> {
+        let stop = engine
+            .emu_start_with_reason(start_address, end_address, 0, 0, hooks)
+            .map_err(Self::describe)?;
+        Ok(match stop {
+            remu64::RunStop::Until => FunctionCallOutcome::ReachedReturnAddress(()),
+            _ => FunctionCallOutcome::StoppedEarly {
+                rip: engine.reg_read(remu64::Register::RIP),
+            },
+        })
     }
 
     /// The message [`execute_with_hooks`](Self::execute_with_hooks) has
@@ -389,6 +470,14 @@ impl ExecutionController {
     /// has always been. During the run the environment is taken out of
     /// `hooks` and paired with the rest of them; it is put back before this
     /// returns, error or not.
+    ///
+    /// **A clean stop is `Ok(())` here**, the same answer as reaching
+    /// `end_address`, which is why it is deprecated:
+    /// [`execute_guest_with_outcome`](Self::execute_guest_with_outcome) is the
+    /// same run and tells the two apart.
+    #[deprecated(
+        note = "a clean stop before end_address reads as Ok(()); use ExecutionController::execute_guest_with_outcome, which returns FunctionCallOutcome"
+    )]
     pub fn execute_guest<P: ProcessTrait + ?Sized>(
         engine: &mut GuestEngine,
         start_address: u64,
@@ -396,6 +485,30 @@ impl ExecutionController {
         hooks: &mut ExecutionHooks<'_, '_, P>,
     ) -> Result<()> {
         Self::execute_guest_outcome(engine, start_address, end_address, hooks).map(|_| ())
+    }
+
+    /// [`execute_guest`](Self::execute_guest), reporting whether the run
+    /// reached `end_address`.
+    ///
+    /// [`FunctionCallOutcome::ReachedReturnAddress`] when it did;
+    /// [`FunctionCallOutcome::StoppedEarly`], with the guest RIP, when a hook
+    /// stopped it cleanly first (the zero-page filler's `Stop`, an
+    /// `emu_stop`). This is the answer [`FunctionExecutor`](crate::FunctionExecutor)
+    /// already acts on; errors are the ones `execute_guest` gives.
+    pub fn execute_guest_with_outcome<P: ProcessTrait + ?Sized>(
+        engine: &mut GuestEngine,
+        start_address: u64,
+        end_address: u64,
+        hooks: &mut ExecutionHooks<'_, '_, P>,
+    ) -> Result<FunctionCallOutcome<()>> {
+        Ok(
+            match Self::execute_guest_outcome(engine, start_address, end_address, hooks)? {
+                RunEnd::Reached => FunctionCallOutcome::ReachedReturnAddress(()),
+                RunEnd::Stopped => FunctionCallOutcome::StoppedEarly {
+                    rip: engine.reg_read(remu64::Register::RIP),
+                },
+            },
+        )
     }
 
     fn execute_guest_outcome<P: ProcessTrait + ?Sized>(

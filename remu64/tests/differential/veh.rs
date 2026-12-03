@@ -1038,6 +1038,271 @@ mod rep_state_at_a_fault {
         }
     }
 
+    /// A masked store whose selected elements run into a guard page, asked of
+    /// the host and then of remu64.
+    ///
+    /// The SDM describes VMASKMOV, VPMASKMOV and MASKMOVDQU element by element,
+    /// and remu64 used to store them that way: one write per selected element,
+    /// so a fault on element k left elements 0..k-1 in memory. These rows ask
+    /// the host what a fault leaves behind, at an element edge and in the
+    /// middle of an element, under masks that select the in-page elements, the
+    /// guard elements, both, or none, and with the guard both `PAGE_NOACCESS`
+    /// (remu64's unmapped) and `PAGE_READONLY`. Each row compares the faulting
+    /// data address the kernel reports and the whole writable page afterwards.
+    /// Every row is collected before anything is asserted, so a failure prints
+    /// the complete host table rather than its first disagreement.
+    #[test]
+    fn masked_stores_at_a_guard_page() {
+        use crate::state::{RDI_INDEX, RSP_INDEX};
+        use iced_x86::code_asm::{rdi, xmm1, xmm2, xmmword_ptr, ymm1, ymm2, ymmword_ptr};
+
+        if !crate::avx::host_has_avx() {
+            return;
+        }
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        assert!(
+            avx2 || std::env::var("REMU64_REQUIRE_AVX2").as_deref() != Ok("1"),
+            "REMU64_REQUIRE_AVX2=1 but this host reports no AVX2: the VPMASKMOV rows cannot run"
+        );
+
+        struct Form {
+            name: &'static str,
+            bytes: Vec<u8>,
+            width: usize,
+            elem: usize,
+            vex: bool,
+            needs_avx2: bool,
+        }
+        let form = |name, width, elem, vex, needs_avx2, bytes| Form {
+            name,
+            bytes,
+            width,
+            elem,
+            vex,
+            needs_avx2,
+        };
+        let forms = [
+            form(
+                "vmaskmovps x",
+                16,
+                4,
+                true,
+                false,
+                crate::asm(|a| a.vmaskmovps(xmmword_ptr(rdi), xmm1, xmm2)),
+            ),
+            form(
+                "vmaskmovps y",
+                32,
+                4,
+                true,
+                false,
+                crate::asm(|a| a.vmaskmovps(ymmword_ptr(rdi), ymm1, ymm2)),
+            ),
+            form(
+                "vmaskmovpd x",
+                16,
+                8,
+                true,
+                false,
+                crate::asm(|a| a.vmaskmovpd(xmmword_ptr(rdi), xmm1, xmm2)),
+            ),
+            form(
+                "vmaskmovpd y",
+                32,
+                8,
+                true,
+                false,
+                crate::asm(|a| a.vmaskmovpd(ymmword_ptr(rdi), ymm1, ymm2)),
+            ),
+            form(
+                "vpmaskmovd x",
+                16,
+                4,
+                true,
+                true,
+                crate::asm(|a| a.vpmaskmovd(xmmword_ptr(rdi), xmm1, xmm2)),
+            ),
+            form(
+                "vpmaskmovd y",
+                32,
+                4,
+                true,
+                true,
+                crate::asm(|a| a.vpmaskmovd(ymmword_ptr(rdi), ymm1, ymm2)),
+            ),
+            form(
+                "vpmaskmovq x",
+                16,
+                8,
+                true,
+                true,
+                crate::asm(|a| a.vpmaskmovq(xmmword_ptr(rdi), xmm1, xmm2)),
+            ),
+            form(
+                "vpmaskmovq y",
+                32,
+                8,
+                true,
+                true,
+                crate::asm(|a| a.vpmaskmovq(ymmword_ptr(rdi), ymm1, ymm2)),
+            ),
+            form(
+                "maskmovdqu",
+                16,
+                1,
+                false,
+                false,
+                crate::asm(|a| a.maskmovdqu(xmm2, xmm1)),
+            ),
+            form(
+                "vmaskmovdqu",
+                16,
+                1,
+                true,
+                false,
+                crate::asm(|a| a.vmaskmovdqu(xmm2, xmm1)),
+            ),
+        ];
+
+        let stack = vec![0u8; STACK_HI - STACK_LO];
+        let guards = [
+            ("noaccess", Guarded::new(), false),
+            ("readonly", Guarded::with_read_only_upper_guard(), true),
+        ];
+        let lo = |b: &[u8; 32]| u128::from_le_bytes(b[..16].try_into().unwrap());
+        let hi = |b: &[u8; 32]| u128::from_le_bytes(b[16..].try_into().unwrap());
+        let seed = seed_page();
+        let changed = |page: &[u8]| page.iter().zip(&seed).filter(|(a, b)| a != b).count();
+        let mut table = Vec::new();
+        let mut mismatches = Vec::new();
+        let mut host_faults = 0usize;
+        for form in forms.iter().filter(|f| avx2 || !f.needs_avx2) {
+            let mut oracle = NativeOracle::new();
+            oracle.compile(&form.bytes, form.vex).unwrap();
+            let n = form.width / form.elem;
+            // An element edge, then the middle of an element (or an odd byte).
+            let in_pages = if form.elem == 1 {
+                [8, 5]
+            } else {
+                [form.width / 2, form.width / 2 + form.elem / 2]
+            };
+            for in_page in in_pages {
+                let fits = move |i: usize| (i + 1) * form.elem <= in_page;
+                type Selects<'a> = Box<dyn Fn(usize) -> bool + 'a>;
+                let masks: [(&str, Selects<'_>); 6] = [
+                    ("all", Box::new(|_| true)),
+                    ("page", Box::new(fits)),
+                    ("guard", Box::new(move |i| !fits(i))),
+                    ("even", Box::new(|i| i % 2 == 0)),
+                    ("last", Box::new(move |i| i == n - 1)),
+                    ("none", Box::new(|_| false)),
+                ];
+                for (mask_name, selected) in &masks {
+                    let mut mask = [0u8; 32];
+                    let mut data = [0u8; 32];
+                    for i in 0..n {
+                        let fill = if selected(i) { 0x80 } else { 0x7F };
+                        mask[i * form.elem..(i + 1) * form.elem].fill(fill);
+                    }
+                    for (j, b) in data.iter_mut().enumerate().take(form.width) {
+                        *b = 0xC0 ^ (j as u8).wrapping_mul(29);
+                    }
+                    for (guard_name, region, read_only) in &guards {
+                        let at = region.end() - in_page as u64;
+                        region.install(&seed);
+                        let mut input = X86State::zeroed();
+                        input.gpr[RDI_INDEX] = at;
+                        input.gpr[RSP_INDEX] = oracle.stack_pointer();
+                        input.xmm[1] = lo(&mask);
+                        input.xmm[2] = lo(&data);
+                        if form.width == 32 {
+                            input.ymm_hi[1] = hi(&mask);
+                            input.ymm_hi[2] = hi(&data);
+                        }
+                        let _ = oracle.run(&input, &stack);
+                        let host_page = region.snapshot();
+                        let host_fault = oracle.last_fault().map(|f| {
+                            f.access
+                                .expect("a masked store fault carries a data access")
+                        });
+
+                        let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode64);
+                        let rw = Permission::READ | Permission::WRITE;
+                        engine
+                            .memory
+                            .map(CODE, PAGE as usize, Permission::ALL)
+                            .unwrap();
+                        engine.memory.map(region.mid(), PAGE as usize, rw).unwrap();
+                        if *read_only {
+                            let ro = Permission::READ;
+                            engine.memory.map(region.end(), PAGE as usize, ro).unwrap();
+                        }
+                        engine.memory.write(CODE, &form.bytes).unwrap();
+                        engine.memory.write(region.mid(), &seed).unwrap();
+                        engine.reg_write(Register::RDI, at);
+                        engine.ymm_write(Register::YMM1, [lo(&mask), hi(&mask)]);
+                        engine.ymm_write(Register::YMM2, [lo(&data), hi(&data)]);
+                        let result = engine.emu_start(CODE, CODE + form.bytes.len() as u64, 0, 1);
+                        let engine_fault = match &result {
+                            Ok(()) => Ok(None),
+                            Err(EmulatorError::UnmappedMemory {
+                                address,
+                                kind: AccessKind::Write,
+                                ..
+                            }) if !read_only => Ok(Some(*address)),
+                            Err(EmulatorError::PermissionDenied {
+                                address,
+                                kind: AccessKind::Write,
+                                ..
+                            }) if *read_only => Ok(Some(*address)),
+                            Err(other) => Err(other.to_string()),
+                        };
+                        let mut engine_page = vec![0u8; PAGE as usize];
+                        engine.memory.read(region.mid(), &mut engine_page).unwrap();
+
+                        let rel = |a: Option<u64>| match a {
+                            None => "none".to_string(),
+                            Some(a) => format!("end{:+}", a as i64 - region.end() as i64),
+                        };
+                        let remu_fault = match &engine_fault {
+                            Ok(a) => rel(*a),
+                            Err(e) => e.clone(),
+                        };
+                        let row = format!(
+                            "{:12} {guard_name:8} in_page={in_page:2} mask={mask_name:5} host: fault={:7} changed={:2} | remu64: fault={remu_fault:7} changed={:2}",
+                            form.name,
+                            rel(host_fault.map(|f| f.address)),
+                            changed(&host_page),
+                            changed(&engine_page),
+                        );
+                        host_faults += usize::from(host_fault.is_some());
+                        let host_answer = host_fault.map(|f| (f.kind, f.address));
+                        let agrees = engine_fault.is_ok_and(|a| host_answer == a.map(|a| (1, a)))
+                            && host_page == engine_page;
+                        if !agrees {
+                            mismatches.push(row.clone());
+                        }
+                        table.push(row);
+                    }
+                }
+            }
+        }
+        for row in &table {
+            println!("{row}");
+        }
+        assert!(
+            host_faults > 0,
+            "no row faulted on the host; the guard pages are not guarding"
+        );
+        assert!(
+            mismatches.is_empty(),
+            "{} of {} masked-store rows disagree with the host:\n{}",
+            mismatches.len(),
+            table.len(),
+            mismatches.join("\n")
+        );
+    }
+
     /// Which pointer the case aims at a guard page. `MovsSrc` and `Movs` are
     /// the same instruction: one faults on the load, the other on the store,
     /// and the pair is what says the two-pointer form leaves *both* pointers

@@ -1382,6 +1382,28 @@ pub(crate) fn address_size_bits(inst: &Instruction, mode: EngineMode) -> u32 {
     }
 }
 
+/// Where the elements of a multi-element memory operand live. An element
+/// `delta` bytes in has the offset `offset + delta` wrapped to `bits`, then
+/// the segment base added: the rule gather uses, and the one a masked store
+/// at the top of a 32-bit address space needs, because a 64-bit sum there
+/// names `0x1_0000_0000` and up where the guest named the bottom of memory.
+#[derive(Clone, Copy)]
+struct ElementBase {
+    offset: u64,
+    segment_base: u64,
+    bits: u32,
+}
+
+impl ElementBase {
+    fn at(self, delta: usize) -> u64 {
+        mask_to_width(
+            self.offset.wrapping_add(delta as u64),
+            (self.bits / 8) as usize,
+        )
+        .wrapping_add(self.segment_base)
+    }
+}
+
 struct ExecutionContext<'a, H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> {
     engine: &'a mut Engine<M, PS>,
     hooks: &'a mut H,
@@ -3970,10 +3992,105 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.mem_write_with_hooks(addr, &bytes)
     }
 
-    /// One byte, for `MASKMOVDQU`, whose whole point is that the bytes its mask
-    /// clears are not written at all.
-    fn write_memory_8(&mut self, addr: u64, value: u8) -> Result<()> {
-        self.mem_write_with_hooks(addr, &[value])
+    /// One masked store (`VMASKMOV`, `VPMASKMOV`, `[V]MASKMOVDQU`): all of
+    /// `pieces` land or none of them does.
+    ///
+    /// `pieces` are the elements the mask selects, each at its own linear
+    /// address, and are what the write hook sees, one call each, in element
+    /// order. `checked` is what the instruction needs write rights to before
+    /// it commits anything. For `VMASKMOV` that is the selected elements and
+    /// nothing else; for `MASKMOVDQU` it is all sixteen bytes, because that is
+    /// what this host's silicon checks (see the oracle row set
+    /// `masked_stores_at_a_guard_page` in `tests/differential/veh.rs`).
+    ///
+    /// The store used to be one write per element, so a fault on element k
+    /// left elements 0..k-1 in memory: the oracle measured the host committing
+    /// nothing in every such row. The rights are now proven first, through the
+    /// permission-only probe [`Self::check_store_rights`], and the fault offered
+    /// to the repair hooks names the first byte that failed. A repair gets one
+    /// retry of the probe, as a plain store gets one retry of its write. Only
+    /// then is each piece committed, through `guest_store`, so a precise worker
+    /// still journals every byte. A backing whose `permissions` answer
+    /// disagrees with its own `write` can still fail a later piece after an
+    /// earlier one landed; that is the backing breaking the contract
+    /// [`MemoryTrait::permission_span`] states, not a guest fault.
+    fn masked_store(&mut self, pieces: &[(u64, &[u8])], checked: &[(u64, usize)]) -> Result<()> {
+        for &(at, bytes) in pieces {
+            self.hooks.on_mem_write(self.engine, at, bytes)?;
+        }
+        if let Err(error) = self.check_store_rights(checked) {
+            self.repair_write_fault(error)?;
+            self.check_store_rights(checked)?;
+        }
+        for &(at, bytes) in pieces {
+            self.guest_store(at, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// A memory operand split into the three things a per-element address
+    /// needs: its offset (already wrapped to the address size), the segment
+    /// base, and the address size in bits. It goes through
+    /// [`Self::calculate_memory_address`] first, so every check that makes
+    /// runs before any element is touched.
+    fn element_operand(&mut self, inst: &Instruction, operand_idx: u32) -> Result<ElementBase> {
+        let linear = self.calculate_memory_address(inst, operand_idx)?;
+        let offset = self.effective_offset(inst)?;
+        Ok(ElementBase {
+            offset,
+            segment_base: linear.wrapping_sub(offset),
+            bits: address_size_bits(inst, self.engine.mode),
+        })
+    }
+
+    /// Prove write rights to every byte of `ranges` without writing any.
+    ///
+    /// Regions are whole pages, so one lookup per page a range touches is a
+    /// lookup per byte. The fault names the first byte refused, in range
+    /// order, and a size reaching the end of the furthest range from there
+    /// on: one repair that maps or unprotects `[address, address + size)` has
+    /// then fixed every later range too, not only the element that failed
+    /// first. Ranges before the failing one are left out, because they were
+    /// proven already and, past a 32-bit wrap, lie *above* the fault address.
+    fn check_store_rights(&self, ranges: &[(u64, usize)]) -> Result<()> {
+        for (index, &(start, len)) in ranges.iter().enumerate() {
+            let end = start.saturating_add(len as u64);
+            let mut at = start;
+            while at < end {
+                let unmapped = match self.engine.memory.permissions(at) {
+                    Ok(rights) if rights.contains(Permission::WRITE) => None,
+                    Ok(_) | Err(EmulatorError::PermissionDenied { .. }) => Some(false),
+                    Err(EmulatorError::UnmappedMemory { .. }) => Some(true),
+                    Err(other) => return Err(other),
+                };
+                if let Some(unmapped) = unmapped {
+                    let size = ranges[index..]
+                        .iter()
+                        .map(|&(s, l)| s.saturating_add(l as u64).saturating_sub(at))
+                        .max()
+                        .unwrap_or(1) as usize;
+                    let (address, kind) = (at, AccessKind::Write);
+                    return Err(if unmapped {
+                        EmulatorError::UnmappedMemory {
+                            address,
+                            size,
+                            kind,
+                        }
+                    } else {
+                        EmulatorError::PermissionDenied {
+                            address,
+                            size,
+                            kind,
+                        }
+                    });
+                }
+                at = match (at | (PS - 1)).checked_add(1) {
+                    Some(next) => next,
+                    None => break,
+                };
+            }
+        }
+        Ok(())
     }
 
     /// Compute the effective linear address for a memory operand.

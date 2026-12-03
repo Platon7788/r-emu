@@ -986,12 +986,13 @@ mod oracle {
         let environment = guest.executor.environment.as_mut().unwrap();
         let mut hooks =
             ExecutionHooks::new(&fx::BARE, &mut tracer, None).with_environment(environment);
-        ExecutionController::execute_with_hooks(
+        ExecutionController::execute_with_hooks_outcome(
             &mut guest.executor.vm_context.engine,
             function,
             sentinel,
             &mut hooks,
-        )?;
+        )?
+        .require_return()?;
         Ok(guest
             .executor
             .vm_context
@@ -4552,7 +4553,7 @@ mod oracle {
         let environment = guest.executor.environment.as_mut().unwrap();
         let mut hooks =
             ExecutionHooks::new(&fx::BARE, &mut tracer, None).with_environment(environment);
-        let error = ExecutionController::execute_with_hooks(
+        let error = ExecutionController::execute_with_hooks_outcome(
             &mut guest.executor.vm_context.engine,
             guarded.function,
             sentinel,

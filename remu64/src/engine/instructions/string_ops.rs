@@ -1,5 +1,7 @@
 use super::mask_to_width;
-use crate::engine::{EngineMode, ExecutionContext, Phase, RepEntryWriteback, RepReadFaultFlags};
+use crate::engine::{
+    ElementBase, EngineMode, ExecutionContext, Phase, RepEntryWriteback, RepReadFaultFlags,
+};
 use crate::error::{AccessKind, EmulatorError, Result};
 use crate::hooks::HookAction;
 use crate::memory::MemoryTrait;
@@ -90,12 +92,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// string destination this one names DS and can be overridden — and in
     /// 64-bit mode an FS or GS override is the only way a segment base is ever
     /// nonzero.
-    pub(crate) fn implicit_di_pointer(&mut self, inst: &Instruction) -> Result<u64> {
-        let mut addr = self.string_ptr(inst, Register::RDI);
-        if inst.has_segment_prefix() {
-            addr = addr.wrapping_add(self.get_segment_base(inst.segment_prefix())?);
-        }
-        Ok(addr)
+    ///
+    /// It hands back the parts rather than their sum, because the operand is
+    /// sixteen bytes long and each byte's offset wraps at the same width.
+    pub(crate) fn implicit_di_pointer(&mut self, inst: &Instruction) -> Result<ElementBase> {
+        let width = self.string_addr_width(inst);
+        let segment_base = if inst.has_segment_prefix() {
+            self.get_segment_base(inst.segment_prefix())?
+        } else {
+            0
+        };
+        Ok(ElementBase {
+            offset: self.string_ptr(inst, Register::RDI),
+            segment_base,
+            bits: (width * 8) as u32,
+        })
     }
 
     /// Repeat counter (CX/ECX/RCX) for this instruction's address size.

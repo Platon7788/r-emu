@@ -4690,7 +4690,7 @@ mod tests {
             let mut tracer = crate::tracer::InstructionTracer::new(false);
             let mut hooks = crate::ExecutionHooks::new(&process, &mut tracer, None)
                 .with_environment(executor.environment.as_mut().unwrap());
-            crate::ExecutionController::execute_with_hooks(
+            crate::ExecutionController::execute_with_hooks_outcome(
                 &mut executor.vm_context.engine,
                 start,
                 sentinel,

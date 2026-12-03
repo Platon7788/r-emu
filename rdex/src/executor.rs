@@ -46,49 +46,25 @@ impl std::fmt::Display for IncompleteEnvironmentInstall {
 
 impl std::error::Error for IncompleteEnvironmentInstall {}
 
-/// Completion of a checked function invocation, not merely a clean run stop.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-#[must_use = "check whether the function reached its return address before using its result"]
-pub enum FunctionCallOutcome<T> {
-    /// Execution reached the invocation's return sentinel. This does not
-    /// identify the opcode that reached the address.
-    ReachedReturnAddress(T),
-    /// A clean stop before reaching the return sentinel. Registers and guest
-    /// memory remain available for diagnosis, but are not a returned value.
-    StoppedEarly {
-        /// Guest instruction pointer observed at the end of the run.
-        rip: u64,
-    },
-}
+// Defined beside the run that produces them, so the controller's typed entry
+// points can return them without the controller depending on this module.
+pub use crate::execution_controller::{FunctionCallOutcome, FunctionStoppedEarly};
 
-/// A checked guest call stopped without reaching its return address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct FunctionStoppedEarly {
-    /// Guest instruction pointer observed at the end of the run.
-    pub rip: u64,
-}
-
-impl std::fmt::Display for FunctionStoppedEarly {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "guest call stopped at {:#x} before reaching its return address",
-            self.rip
-        )
+/// RAX and the low 64 bits of XMM0 as the engine holds them now.
+fn win64_registers_of(engine: &crate::syscall::GuestEngine) -> Win64ScalarRegisters {
+    Win64ScalarRegisters {
+        rax: engine.reg_read(Register::RAX),
+        xmm0_low64: engine.xmm_read(Register::XMM0) as u64,
     }
 }
 
-impl std::error::Error for FunctionStoppedEarly {}
-
-impl<T> FunctionCallOutcome<T> {
-    /// Require completion before using the return value.
-    pub fn require_return(self) -> std::result::Result<T, FunctionStoppedEarly> {
-        match self {
-            Self::ReachedReturnAddress(value) => Ok(value),
-            Self::StoppedEarly { rip } => Err(FunctionStoppedEarly { rip }),
+/// Keep whether a call completed and drop what it returned.
+fn completion_only<T>(outcome: FunctionCallOutcome<T>) -> FunctionCallOutcome<()> {
+    match outcome {
+        FunctionCallOutcome::ReachedReturnAddress(_) => {
+            FunctionCallOutcome::ReachedReturnAddress(())
         }
+        FunctionCallOutcome::StoppedEarly { rip } => FunctionCallOutcome::StoppedEarly { rip },
     }
 }
 
@@ -695,16 +671,40 @@ impl<'a> FunctionExecutor<'a> {
                     return_kind,
                     trace_win32_summary,
                 )
-                .map(|end| match end {
-                    FunctionCallOutcome::ReachedReturnAddress(_) => {
-                        FunctionCallOutcome::ReachedReturnAddress(())
-                    }
-                    FunctionCallOutcome::StoppedEarly { rip } => {
-                        FunctionCallOutcome::StoppedEarly { rip }
-                    }
-                });
+                .map(completion_only);
         }
 
+        self.execute_win64_frame(function_address, Win64Arguments::Fixed(args), return_kind)
+            .map(completion_only)
+    }
+
+    /// Call a fixed-argument Win64 function and hand back its return registers
+    /// **only if it returned**.
+    ///
+    /// The Win64 sibling of
+    /// [`execute_win32_function_with_outcome`](Self::execute_win32_function_with_outcome):
+    /// [`FunctionCallOutcome::ReachedReturnAddress`] carries the
+    /// [`Win64ScalarRegisters`] captured the moment the callee reached its
+    /// return address, and a clean stop is
+    /// [`FunctionCallOutcome::StoppedEarly`] with nothing a caller could
+    /// mistake for a return value. [`get_return_value`](Self::get_return_value)
+    /// and [`win64_scalar_registers`](Self::win64_scalar_registers) read
+    /// whatever the registers hold now, completed call or not; this is the
+    /// call whose type says which. Hidden-pointer and output-string addresses
+    /// are published as by
+    /// [`execute_function_with_return_outcome`](Self::execute_function_with_return_outcome).
+    /// Refuses an x86 process before changing the current frame.
+    pub fn execute_win64_function_with_registers(
+        &mut self,
+        function_address: u64,
+        args: Vec<ArgumentType>,
+        return_kind: ReturnKind,
+    ) -> Result<FunctionCallOutcome<Win64ScalarRegisters>> {
+        if self.vm_context.architecture() != ProcessArchitecture::X64 {
+            bail!(
+                "execute_win64_function_with_registers requires a Win64 process; use execute_win32_function_with_outcome for x86"
+            );
+        }
         self.execute_win64_frame(function_address, Win64Arguments::Fixed(args), return_kind)
     }
 
@@ -746,6 +746,8 @@ impl<'a> FunctionExecutor<'a> {
 
     /// Variadic Win64 call with an explicit completion outcome; like the
     /// fixed-argument typed call, publishes outputs only on return.
+    /// [`execute_win64_variadic_function_with_registers`](Self::execute_win64_variadic_function_with_registers)
+    /// also carries the return registers in the completed outcome.
     pub fn execute_win64_variadic_function_with_outcome(
         &mut self,
         function_address: u64,
@@ -753,6 +755,26 @@ impl<'a> FunctionExecutor<'a> {
         tail: Vec<ArgumentType>,
         return_kind: ReturnKind,
     ) -> Result<FunctionCallOutcome<()>> {
+        self.execute_win64_variadic_function_with_registers(
+            function_address,
+            named,
+            tail,
+            return_kind,
+        )
+        .map(completion_only)
+    }
+
+    /// The variadic form of
+    /// [`execute_win64_function_with_registers`](Self::execute_win64_function_with_registers):
+    /// the return registers arrive inside
+    /// [`FunctionCallOutcome::ReachedReturnAddress`] and nowhere else.
+    pub fn execute_win64_variadic_function_with_registers(
+        &mut self,
+        function_address: u64,
+        named: Vec<ArgumentType>,
+        tail: Vec<ArgumentType>,
+        return_kind: ReturnKind,
+    ) -> Result<FunctionCallOutcome<Win64ScalarRegisters>> {
         if self.vm_context.architecture() != ProcessArchitecture::X64 {
             bail!("execute_win64_variadic_function requires a Win64 process");
         }
@@ -768,7 +790,7 @@ impl<'a> FunctionExecutor<'a> {
         function_address: u64,
         args: Win64Arguments,
         return_kind: ReturnKind,
-    ) -> Result<FunctionCallOutcome<()>> {
+    ) -> Result<FunctionCallOutcome<Win64ScalarRegisters>> {
         self.check_environment_install()?;
         let return_address = self.vm_context.layout.return_sentinel();
 
@@ -807,6 +829,9 @@ impl<'a> FunctionExecutor<'a> {
                 rip: self.vm_context.engine.reg_read(Register::RIP),
             });
         }
+        // Captured before anything else can touch the engine, as the Win32
+        // frame captures EAX, EDX and ST(0).
+        let registers = win64_registers_of(&self.vm_context.engine);
 
         if hooks.tracer.is_enabled() {
             hooks
@@ -822,7 +847,7 @@ impl<'a> FunctionExecutor<'a> {
             (Some(address), ReturnKind::ViaHiddenPointer { size }) => Some((address, size)),
             _ => None,
         };
-        Ok(FunctionCallOutcome::ReachedReturnAddress(()))
+        Ok(FunctionCallOutcome::ReachedReturnAddress(registers))
     }
 
     /// Call `function_address` under one of the four 32-bit conventions, with
@@ -995,6 +1020,12 @@ impl<'a> FunctionExecutor<'a> {
     /// [`Win32CallOutcome`] there, which captures all three candidate
     /// registers because the executor cannot know which one the callee
     /// promised.
+    ///
+    /// It reads RAX as it is now, whether or not the last call returned: after
+    /// a clean stop it is whatever the guest left there. A caller that wants
+    /// the type to say whether the value is a return value calls
+    /// [`execute_win64_function_with_registers`](Self::execute_win64_function_with_registers),
+    /// whose completed outcome carries RAX and XMM0.
     pub fn get_return_value(&self) -> u64 {
         self.vm_context.engine.reg_read(Register::RAX)
     }
@@ -1004,15 +1035,14 @@ impl<'a> FunctionExecutor<'a> {
     /// view that matches the declared result. Like [`Self::get_return_value`],
     /// this is register inspection, **not** evidence that a callee returned:
     /// after a guest error these are diagnostic registers, not a return value.
+    /// [`execute_win64_function_with_registers`](Self::execute_win64_function_with_registers)
+    /// hands back the same snapshot, and only inside a completed outcome.
     /// An x86 guest uses a different ABI (see [`Win32CallOutcome`]).
     pub fn win64_scalar_registers(&self) -> Result<Win64ScalarRegisters> {
         if self.vm_context.architecture() != ProcessArchitecture::X64 {
             bail!("Win64 scalar registers require an x64 process");
         }
-        Ok(Win64ScalarRegisters {
-            rax: self.get_return_value(),
-            xmm0_low64: self.vm_context.engine.xmm_read(Register::XMM0) as u64,
-        })
+        Ok(win64_registers_of(&self.vm_context.engine))
     }
 
     /// Guest address of the block the last call returned its aggregate into, or
