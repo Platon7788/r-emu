@@ -382,7 +382,7 @@ impl fmt::Display for ShimRefusalReason {
 }
 #[derive(Clone)]
 #[cfg_attr(
-    not(feature = "oracle"),
+    not(feature = "emulate"),
     expect(dead_code, reason = "read by the probe (feature oracle)")
 )]
 pub(crate) struct ShimRefusal {
@@ -394,7 +394,7 @@ pub(crate) struct ShimRefusal {
 
 #[derive(Clone)]
 #[cfg_attr(
-    not(feature = "oracle"),
+    not(feature = "emulate"),
     expect(dead_code, reason = "read by the probe (feature oracle)")
 )]
 pub(crate) struct FatalInterrupt {
@@ -405,7 +405,7 @@ pub(crate) struct FatalInterrupt {
 
 #[derive(Clone)]
 #[cfg_attr(
-    not(feature = "oracle"),
+    not(feature = "emulate"),
     expect(dead_code, reason = "read by the probe (feature oracle)")
 )]
 pub(crate) struct UnboundSyscall {
@@ -471,17 +471,17 @@ impl RunRecords {
 #[derive(Clone)]
 pub(crate) struct AssistEntry {
     #[cfg_attr(
-        not(feature = "oracle"),
+        not(feature = "emulate"),
         expect(dead_code, reason = "read by the probe (feature oracle)")
     )]
     pub site: u64,
     #[cfg_attr(
-        not(feature = "oracle"),
+        not(feature = "emulate"),
         expect(dead_code, reason = "read by the probe (feature oracle)")
     )]
     pub exception_address: Option<u64>,
     #[cfg_attr(
-        not(feature = "oracle"),
+        not(feature = "emulate"),
         expect(dead_code, reason = "read by the probe (feature oracle)")
     )]
     pub modelled: bool,
@@ -497,7 +497,7 @@ pub(crate) struct AssistEntry {
 
 #[derive(Clone)]
 #[cfg_attr(
-    not(feature = "oracle"),
+    not(feature = "emulate"),
     expect(dead_code, reason = "read by the probe (feature oracle)")
 )]
 pub(crate) struct AssistStop {
@@ -546,7 +546,7 @@ impl TrampolineAssist {
         Ok(result)
     }
     #[cfg_attr(
-        not(feature = "oracle"),
+        not(feature = "emulate"),
         expect(dead_code, reason = "only the probe (feature oracle) builds an assist")
     )]
     pub fn new(is_x86: bool, poison_base: u64, unbound: BTreeMap<u64, u64>) -> Self {

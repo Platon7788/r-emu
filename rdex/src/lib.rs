@@ -190,6 +190,9 @@ pub mod crt_helpers;
 // without a `cfg`; the environment and the doors are behind the
 // off-by-default `oracle` feature (the coordinator's ruling at S0).
 pub mod function_probe;
+// VectRE's R34: the same run as a product door.
+#[cfg(feature = "emulate")]
+pub mod emulate;
 #[doc(hidden)]
 pub use loader_written::{classify_differences_for_oracle, loader_written_ranges_for_oracle};
 

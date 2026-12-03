@@ -145,7 +145,11 @@ serde = ["serde/derive"]
 # it (`--features rdex/oracle`), and the xtask guard
 # `every_feature_gated_item_is_built_by_the_gate` holds every `cfg` in rdex to
 # a gate configuration that builds it, and runs it where it is a test.
-oracle = []
+oracle = ["emulate"]
+# VectRE's R34: `rdex::emulate`, "run this function on these inputs and show
+# what happened". Off by default. It holds the environment and the run the
+# probe shares, so `oracle` turns it on, and the gate builds both that way.
+emulate = []
 
 [build-dependencies]
 # Task R39: `build.rs` hashes rdex's sources and its path dependencies' into

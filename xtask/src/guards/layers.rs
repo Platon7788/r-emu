@@ -135,6 +135,8 @@ pub(super) const RDEX_LAYERS: &[(&str, usize)] = &[
     // One function run on synthetic inputs (task R21, behind `oracle`): the
     // execution environment, R22's CRT helpers and the evidence tiers.
     ("function_probe", 3),
+    // The product door over the probe's run (VectRE's R34, behind `emulate`).
+    ("emulate", 3),
     // 4 facade: the published facts of a module, and the binary, which
     // reaches the library through `rdex::` and is not read here.
     ("facts", 4),

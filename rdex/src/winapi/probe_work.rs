@@ -1,13 +1,14 @@
 //! Shared guest/shim work counters. The scoped shim bridge never outlives invoke.
 use super::GuestEngine;
+use super::probe_trail::{Author, Trail, pieces, read_any};
 use crate::cancel::CancelProbe;
 use remu64::{EmulatorError, Result, memory::MemoryTrait};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Clone, Copy)]
-#[cfg_attr(not(feature = "oracle"), expect(dead_code, reason = "read by probe"))]
+#[cfg_attr(not(feature = "emulate"), expect(dead_code, reason = "read by probe"))]
 pub(crate) enum Stop {
     Cancelled,
     Bytes { count: u64, at: u64 },
@@ -64,9 +65,27 @@ pub(crate) struct Work {
     max_accesses: u64,
     cancel: Mutex<Option<CancelProbe>>,
     next_ask: Counter,
+    /// Set by `rdex::emulate` only.
+    pub trail: OnceLock<Mutex<Trail>>,
 }
 impl Work {
-    #[cfg_attr(not(feature = "oracle"), expect(dead_code, reason = "built by probe"))]
+    pub fn trail(&self) -> Option<MutexGuard<'_, Trail>> {
+        let trail = self.trail.get()?;
+        Some(trail.lock().unwrap_or_else(|poison| poison.into_inner()))
+    }
+    /// An API call ended: keep what it gave back while the bytes are there.
+    pub(super) fn settle(&self, engine: &GuestEngine) -> Result<()> {
+        let Some(mut trail) = self.trail() else {
+            return Ok(());
+        };
+        while let Some(&(start, end)) = trail.freed.front() {
+            self.access(1)?;
+            trail.take(&engine.memory, start, end);
+            trail.freed.pop_front();
+        }
+        Ok(())
+    }
+    #[cfg_attr(not(feature = "emulate"), expect(dead_code, reason = "built by probe"))]
     pub fn new(max_bytes: u64, max_accesses: u64, cancel: Option<CancelProbe>) -> Arc<Self> {
         Arc::new(Self {
             bytes: Counter::new(0),
@@ -79,6 +98,7 @@ impl Work {
             max_accesses,
             cancel: Mutex::new(cancel),
             next_ask: Counter::new(4096),
+            trail: OnceLock::new(),
         })
     }
     fn fail(&self, stop: Stop) -> EmulatorError {
@@ -191,9 +211,15 @@ pub(super) fn write(engine: &mut GuestEngine, address: u64, bytes: &[u8]) -> Res
     let mut done = 0;
     while done < bytes.len() {
         let n = work.chunk(bytes.len() - done, true)?;
-        engine
-            .memory
-            .write(address + done as u64, &bytes[done..done + n])?;
+        let (at, new) = (address + done as u64, &bytes[done..done + n]);
+        if let Some(mut trail) = work.trail() {
+            let mut old = new.to_vec();
+            read_any(&engine.memory, at, &mut old);
+            engine.memory.write(at, new)?;
+            trail.wrote(at, &old, new, Author::Api);
+        } else {
+            engine.memory.write(at, new)?;
+        }
         work.complete(n as u64);
         done += n;
     }
@@ -218,6 +244,38 @@ pub(super) fn map_page(
     // Committing pages is allocation work, not a guest/shim store. The
     // caller charges one access per page; its zero backing spends no bytes.
     engine.memory.map(page, 4096, permission)?;
+    Ok(())
+}
+
+/// The page is about to be unmapped by a free.
+pub(super) fn unmapping(engine: &GuestEngine, page: u64) {
+    if let Some(work) = active()
+        && let Some(mut trail) = work.trail()
+    {
+        trail.take(&engine.memory, page, page + 4096);
+        trail.unmapped(page);
+    }
+}
+
+/// The heap took the block back. Its bytes stay until the next allocation.
+pub(super) fn freed(start: u64, size: u64) {
+    if let Some(work) = active()
+        && let Some(mut trail) = work.trail()
+    {
+        trail.freed.extend(pieces(start, start + size));
+    }
+}
+
+/// The heap handed the block out cleared.
+pub(super) fn cleared(engine: &GuestEngine, start: u64, size: u64) -> Result<()> {
+    if let Some(work) = active()
+        && let Some(mut trail) = work.trail()
+    {
+        for (start, end) in pieces(start, start + size) {
+            work.access(1)?;
+            trail.forget(&engine.memory, start, end);
+        }
+    }
     Ok(())
 }
 

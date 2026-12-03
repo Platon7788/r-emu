@@ -889,7 +889,7 @@ impl AddressSpaceLayout {
     /// seventh band would change [`bands`](Self::bands)' public shape) but
     /// is placed by the same rule.
     #[cfg_attr(
-        not(feature = "oracle"),
+        not(feature = "emulate"),
         expect(dead_code, reason = "only the function probe places an arena")
     )]
     pub(crate) fn free_region_below_bands(

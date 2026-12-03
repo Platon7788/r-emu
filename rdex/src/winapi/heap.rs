@@ -258,6 +258,7 @@ impl HeapAllocator {
             // depend on the allocator's rounding.
             if super::probe_work::is_active() {
                 super::crt::fill(engine, plan.address, 0, plan.committed)?;
+                super::probe_work::cleared(engine, plan.address, plan.committed)?;
             } else {
                 engine
                     .memory
@@ -336,6 +337,7 @@ impl HeapAllocator {
                 }
             }
             if remainder >= MIN_SPLIT_REMAINDER {
+                super::probe_work::freed(address + want, remainder);
                 self.free.push((address + want, remainder));
             }
             self.live.insert(
@@ -393,6 +395,7 @@ impl HeapAllocator {
                 // The committed size, not the request: the tail the splitter
                 // decided was not worth carving off belongs to this block, and
                 // returning less than was taken would leak it.
+                super::probe_work::freed(address, block.committed);
                 self.free.push((address, block.committed));
                 true
             }

@@ -181,7 +181,7 @@ impl DiskImageOptions {
     /// Whether `_NT_SYMBOL_PATH` is searched (the field stays private: a
     /// `pub(crate)` field reads to `cargo semver-checks` as a public field
     /// hidden, task ARCH-AUDIT-2a1 step 0).
-    #[cfg(any(test, feature = "oracle"))]
+    #[cfg(any(test, feature = "emulate"))]
     pub(crate) fn uses_nt_symbol_path(&self) -> bool {
         self.use_nt_symbol_path
     }

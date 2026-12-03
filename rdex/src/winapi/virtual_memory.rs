@@ -227,6 +227,9 @@ pub struct VirtualRegions {
     /// these are the band an `AddressSpaceLayout` gives this allocator; the
     /// default pair is the 64-bit one.
     search_span: u64,
+    /// The bytes the guest may have committed at once;
+    /// [`MAX_GUEST_COMMIT`](crate::limits::MAX_GUEST_COMMIT) unless a run sets less.
+    pub(crate) max_commit: u64,
 }
 
 impl Default for VirtualRegions {
@@ -235,6 +238,7 @@ impl Default for VirtualRegions {
             reservations: BTreeMap::new(),
             search_base: DEFAULT_VIRTUAL_BASE,
             search_span: DEFAULT_SEARCH_SPAN,
+            max_commit: crate::limits::MAX_GUEST_COMMIT,
         }
     }
 }
@@ -257,14 +261,14 @@ impl VirtualRegions {
             reservations: BTreeMap::new(),
             search_base: band.base,
             search_span: band.size,
+            max_commit: crate::limits::MAX_GUEST_COMMIT,
         }
     }
 
-    /// Whether `bytes` more may be committed under
-    /// [`MAX_GUEST_COMMIT`](crate::limits::MAX_GUEST_COMMIT).
+    /// Whether `bytes` more may be committed under `max_commit`.
     fn may_commit(&self, bytes: u64) -> bool {
         let committed: usize = self.reservations.values().map(|r| r.committed.len()).sum();
-        (committed as u64 * PAGE).saturating_add(bytes) <= crate::limits::MAX_GUEST_COMMIT
+        (committed as u64 * PAGE).saturating_add(bytes) <= self.max_commit
     }
 
     /// Whether every page of `[base, end)` is committed, for a range that
@@ -615,6 +619,7 @@ fn release(call: &mut ApiCall<'_>, address: u64, size: u64) -> Result<u64> {
 
     for page in reservation.committed {
         super::probe_work::access(1)?;
+        super::probe_work::unmapping(engine, page);
         engine.memory.unmap(page, PAGE as usize)?;
     }
     Ok(1)
@@ -667,6 +672,7 @@ fn decommit(call: &mut ApiCall<'_>, address: u64, size: u64) -> Result<u64> {
             .committed
             .remove(&page);
         if was_committed {
+            super::probe_work::unmapping(engine, page);
             engine.memory.unmap(page, PAGE as usize)?;
         }
         page += PAGE;

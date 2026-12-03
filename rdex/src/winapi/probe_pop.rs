@@ -28,7 +28,7 @@ pub(crate) enum Refused {
 }
 #[derive(Debug, Clone)]
 #[cfg_attr(
-    not(feature = "oracle"),
+    not(feature = "emulate"),
     expect(dead_code, reason = "proof read by probe")
 )]
 pub(crate) struct FileProof {
@@ -38,7 +38,7 @@ pub(crate) struct FileProof {
 }
 #[derive(Debug, Clone)]
 #[cfg_attr(
-    not(feature = "oracle"),
+    not(feature = "emulate"),
     expect(dead_code, reason = "proof read by probe")
 )]
 pub(crate) struct ExportProof {
@@ -49,7 +49,7 @@ pub(crate) struct ExportProof {
 }
 #[derive(Debug, Clone)]
 #[cfg_attr(
-    not(feature = "oracle"),
+    not(feature = "emulate"),
     expect(dead_code, reason = "proof read by probe")
 )]
 pub(crate) enum Origin {
@@ -58,7 +58,7 @@ pub(crate) enum Origin {
 }
 #[derive(Debug, Clone)]
 #[cfg_attr(
-    not(feature = "oracle"),
+    not(feature = "emulate"),
     expect(dead_code, reason = "proof read by probe")
 )]
 pub(crate) struct Pop {
@@ -192,7 +192,7 @@ pub(crate) fn library_key(name: &str) -> String {
     name.strip_suffix(".dll").unwrap_or(&name).to_string()
 }
 impl Catalog {
-    #[cfg_attr(not(feature = "oracle"), expect(dead_code, reason = "built by probe"))]
+    #[cfg_attr(not(feature = "emulate"), expect(dead_code, reason = "built by probe"))]
     pub fn new(
         process: &dyn ProcessTrait,
         image_base: u64,
@@ -237,7 +237,7 @@ impl Catalog {
         })
     }
     #[cfg_attr(
-        not(feature = "oracle"),
+        not(feature = "emulate"),
         expect(dead_code, reason = "configured by probe")
     )]
     pub fn configure(&mut self, disk: Option<&DiskImageOptions>, cancel: Option<CancelProbe>) {

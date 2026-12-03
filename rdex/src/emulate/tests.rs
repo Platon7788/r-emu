@@ -1,0 +1,156 @@
+//! Small functions with a known answer; the decryptors are in
+//! `tests/emulate_pilot.rs`.
+
+use super::*;
+use crate::disk_image::{DiskImageOptions, test_hooks::PROBES};
+use crate::pe_process::PeProcess;
+
+use crate::parsed_image::pe_fixture::{self as fixture, Fixture, Library, Section, Wanted};
+
+/// `code`, or a call of `kernel32!api` followed by `ret`.
+fn process(wide: bool, code: &[u8], api: Option<&'static str>) -> PeProcess {
+    let mut pe = if wide { Fixture::x64() } else { Fixture::x86() };
+    let mut text = code.to_vec();
+    if let Some(api) = api {
+        let pointer = if wide { 8 } else { 4 };
+        let library = Library::new("kernel32.dll", &[Wanted::Name(api)]);
+        let blob = fixture::build_import_blob(0x2000, pointer, &[library]);
+        let slot = blob.slot_of(api);
+        let operand = if wide {
+            slot - (0x1000 + text.len() as u32 + 6)
+        } else {
+            fixture::PREFERRED_BASE_32 as u32 + slot
+        };
+        text.extend([0xff, 0x25]); // jmp [slot]
+        text.extend(operand.to_le_bytes());
+        pe = pe.imports(&blob);
+    }
+    PeProcess::from_bytes("emulate.dll", &pe.section(Section::text(text)).build()).unwrap()
+}
+
+fn call(process: &PeProcess) -> Call {
+    let abi = if process.image().is_64_bit() {
+        ProbeAbi::Win64
+    } else {
+        ProbeAbi::Stdcall
+    };
+    Call::new(process.image().base() + 0x1000, abi)
+}
+
+fn run(process: &PeProcess, call: &Call) -> Result<Emulated, ProbeRefusal> {
+    let options = EmulateOptions::new();
+    EmulationEnvironment::new(process, process.image(), &options)?.call(call, &options)
+}
+
+#[test]
+fn a_starting_register_goes_on_top_of_the_abi() {
+    for wide in [false, true] {
+        let process = process(wide, &[0x8D, 0x04, 0x0E, 0xC3], None); // lea eax, [rsi+rcx]; ret
+        let call = call(&process).register(6, 40).register(1, 2);
+        let answer = run(&process, &call).unwrap();
+        assert_eq!(answer.result.unwrap().rax, 42);
+        assert_eq!(answer.written, []);
+        for register in if wide { [4, 16] } else { [4, 8] } {
+            assert_eq!(
+                run(&process, &call.clone().register(register, 0)),
+                Err(ProbeRefusal::RegisterNotSettable { register })
+            );
+        }
+    }
+}
+
+#[test]
+fn st0_is_given_only_when_it_is_occupied() {
+    for wide in [false, true] {
+        let answer = |code: &[u8]| {
+            let process = process(wide, code, None);
+            run(&process, &call(&process)).unwrap()
+        };
+        let one = answer(&[0xD9, 0xE8, 0xC3]); // fld1; ret
+        assert_eq!(one.result.unwrap().st0, Some(F80::from_f64(1.0)));
+        // fld1; fstp st(0); ret 12: the value is still there, the slot is empty.
+        let empty = answer(&[0xD9, 0xE8, 0xDD, 0xD8, 0xC2, 12, 0]);
+        assert_eq!(empty.result.unwrap().st0, None);
+        assert_eq!(empty.sp_delta, Some(12));
+    }
+}
+
+#[test]
+fn an_unknown_api_is_named_with_its_arguments_and_no_file_is_looked_for() {
+    for wide in [false, true] {
+        let process = process(wide, &[], Some("NobodyModelsThis"));
+        let mut call = call(&process);
+        for value in 1..=6 {
+            call = call.arg(Arg::Int(value));
+        }
+        PROBES.with(|probes| probes.set(0));
+        let answer = run(&process, &call).unwrap();
+        assert_eq!(PROBES.with(|probes| probes.get()), 0);
+        assert!(
+            matches!(&answer.ending, ProbeEnding::StoppedAtUnmodelledImport { name, .. } if name == "NobodyModelsThis"),
+            "{:?}",
+            answer.ending
+        );
+        assert_eq!(answer.calls.len(), 1);
+        assert_eq!(answer.calls[0].args[..6], [1, 2, 3, 4, 5, 6]);
+        assert_eq!(answer.calls[0].answered, CallModel::Unmodelled);
+        // The control: the probe's own options can ask for the DLL's file.
+        let asked = DiskImageOptions::new().library_directory("no such directory");
+        let options = ProbeOptions::new().with_disk_images(asked);
+        ProbeEnvironment::new_with(&process, process.image(), &options).unwrap();
+        assert_eq!(PROBES.with(|probes| probes.get()) > 0, !wide);
+    }
+}
+
+#[test]
+fn a_limit_cuts_what_is_returned_and_says_so() {
+    // mov edi, buffer; mov ecx, 0x3000; mov al, 7; rep stosb; ret
+    let code = [0xB9, 0, 0x30, 0, 0, 0xB0, 7, 0xF3, 0xAA, 0xC3];
+    let process = process(true, &[&[0x48, 0x89, 0xCF][..], &code].concat(), None);
+    let mut call = call(&process).arg(Arg::out(0x3000));
+    call.limits.max_returned = 0x3000;
+    let answer = run(&process, &call).unwrap();
+    assert_eq!(answer.buffers, [vec![7; 0x3000]]);
+    assert_eq!(answer.written.len(), 1);
+    assert_eq!(answer.written[0].bytes.len(), 0x3000 - 64);
+    assert_eq!(answer.truncated.written, 64);
+    call.limits.max_returned = 0x2fff;
+    assert_eq!(
+        run(&process, &call),
+        Err(ProbeRefusal::LimitAboveCeiling {
+            limit: ProbeLimitName::BufferBytes,
+            value: 0x3000,
+            ceiling: 0x2fff
+        })
+    );
+}
+
+#[test]
+fn past_the_commit_limit_virtual_alloc_fails() {
+    for wide in [false, true] {
+        let process = process(wide, &[], Some("VirtualAlloc"));
+        let mut call = call(&process);
+        for value in [0, 0x2000, 0x3000, 4] {
+            call = call.arg(Arg::Int(value));
+        }
+        assert_ne!(run(&process, &call).unwrap().result.unwrap().rax, 0);
+        call.limits.max_commit = 0x1fff;
+        assert_eq!(run(&process, &call).unwrap().result.unwrap().rax, 0);
+    }
+}
+
+/// The guest picks every address the door does arithmetic on.
+#[test]
+fn addresses_at_the_end_of_the_address_space_end_the_run() {
+    // mov rcx, -4; mov [rcx], rcx
+    let store = [0x48, 0xC7, 0xC1, 0xFC, 0xFF, 0xFF, 0xFF, 0x48, 0x89, 0x09];
+    let stored = process(true, &store, None);
+    let answer = run(&stored, &call(&stored)).unwrap();
+    assert_ne!(answer.ending, ProbeEnding::Returned);
+    assert_eq!(answer.written, []);
+    // mov rsp, -8; jmp [slot]
+    let stack = [0x48, 0xC7, 0xC4, 0xF8, 0xFF, 0xFF, 0xFF];
+    let called = process(true, &stack, Some("NobodyModelsThis"));
+    let answer = run(&called, &call(&called)).unwrap();
+    assert_ne!(answer.ending, ProbeEnding::Returned);
+}

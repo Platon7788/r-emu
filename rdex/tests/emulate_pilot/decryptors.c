@@ -116,6 +116,32 @@ API d_virtual(u8 *out) {
     if (!VirtualProtect(p, 4096, PAGE_READONLY, &old)) return 0;
     return sum(p, E_VIRTUAL_LEN);
 }
+/* Freed before the function returns: the caller can only see it afterwards. */
+API d_heapfree(u8 *out) {
+    u8 *p = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, E_HEAPFREE_LEN + 1);
+    int i;
+    u32 h;
+    (void)out;
+    if (!p) return 0;
+    for (i = 0; i < E_HEAPFREE_LEN; i++) p[i] = e_heapfree[i] ^ 0x3C;
+    h = sum(p, E_HEAPFREE_LEN);
+    HeapFree(GetProcessHeap(), 0, p);
+    /* The next owner of the block. */
+    p = HeapAlloc(GetProcessHeap(), 0, E_HEAPFREE_LEN + 1);
+    if (p) p[0] = '!';
+    return h;
+}
+API d_pagesfree(u8 *out) {
+    u8 *p = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    int i;
+    u32 h;
+    (void)out;
+    if (!p) return 0;
+    for (i = 0; i < E_PAGESFREE_LEN; i++) p[i] = e_pagesfree[i] ^ 0x3D;
+    h = sum(p, E_PAGESFREE_LEN);
+    VirtualFree(p, 0, MEM_RELEASE);
+    return h;
+}
 API d_wide(u8 *out) {
     wchar_t *w = (wchar_t *)out;
     int i;
@@ -164,9 +190,10 @@ API d_byhash(u8 *out) {
     for (i = 0; i < E_BYHASH_LEN; i++) out[i] = e_byhash[i] ^ (u8)(k * 9);
     return sum(out, E_BYHASH_LEN);
 }
-/* Must stop at an API nobody models, by name. */
+/* Must stop at an API nobody models, by name, with the text decrypted. */
 API d_unknown(u8 *out) {
-    (void)out;
+    int i;
+    for (i = 0; i < E_UNKNOWN_LEN; i++) out[i] = e_unknown[i] ^ 0x61;
     return GetDriveTypeA("C:\\");
 }
 /* Must stop at the limit. */

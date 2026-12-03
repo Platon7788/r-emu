@@ -2969,6 +2969,23 @@ pub const PROBE_MAX_ACCESSES_CEILING: u64 = 1 << 30;
 /// cannot back a commit. Larger than any image's unpacking buffer seen here.
 pub const MAX_GUEST_COMMIT: u64 = 512 << 20;
 
+/// The defaults of one `rdex::emulate` run. The ceilings are the probe's, and
+/// [`MAX_GUEST_COMMIT`]. Instructions: 1,000,000, far above the pilot's longest
+/// decryptor (under 200,000).
+pub const EMULATE_MAX_STEPS: u64 = 1_000_000;
+/// Data accesses: 2^24, one per byte of [`EMULATE_MAX_BYTES_WRITTEN`].
+pub const EMULATE_MAX_ACCESSES: u64 = 1 << 24;
+/// Bytes written: 16 MiB, an unpacked image.
+pub const EMULATE_MAX_BYTES_WRITTEN: u64 = 16 << 20;
+/// Bytes committed through `VirtualAlloc`: 128 MiB.
+pub const EMULATE_MAX_COMMIT: u64 = 128 << 20;
+/// Written bytes returned to the caller: 16 MiB.
+pub const EMULATE_MAX_RETURNED: usize = 16 << 20;
+/// The highest `max_returned` a caller may set: 64 MiB. The buffer arguments
+/// are bounded by it too, and each is copied in one piece between two asks of
+/// the cancel probe.
+pub const EMULATE_MAX_RETURNED_CEILING: usize = 64 << 20;
+
 /// The default number of coalesced write ranges one report lists: 4,096;
 /// past it the report counts them (`writes_truncated`, `PE0340`), so the
 /// report's size stays linear in the cap.

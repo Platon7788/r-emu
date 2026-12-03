@@ -4,10 +4,11 @@
 //!
 //! The types here are compiled in every feature shape (the coordinator's
 //! ruling at S0: the facade names them without a `cfg`). The environment and
-//! the doors — `ProbeEnvironment::new`, `probe_function`,
-//! `probe_function_with` — are behind the `oracle` feature, off by default:
-//! an oracle for a consumer's summaries, not a reader. The gate builds and
-//! runs them (`--features rdex/oracle` in its `clippy` and `test` steps).
+//! the doors — `probe_function`, `probe_function_with` — are behind the
+//! `oracle` feature, off by default: an oracle for a consumer's summaries, not
+//! a reader. The environment and the run are behind `emulate`, which `oracle`
+//! turns on and `rdex::emulate` shares. The gate builds and runs them
+//! (`--features rdex/oracle` in its `clippy` and `test` steps).
 //!
 //! # What a report states
 //!
@@ -75,10 +76,10 @@ use crate::pe_imports::PeImport;
 use crate::piece_memory::AddressWidth;
 use crate::process_trait::ProcessTrait;
 
-#[cfg(feature = "oracle")]
+#[cfg(feature = "emulate")]
 mod bindings;
-#[cfg(feature = "oracle")]
-mod run;
+#[cfg(feature = "emulate")]
+pub(crate) mod run;
 #[cfg(feature = "oracle")]
 pub use run::{probe_function, probe_function_with};
 
@@ -88,22 +89,22 @@ mod tests;
 // --- the environment ------------------------------------------------------
 
 /// The guest environment probes run in: built once per process and image
-/// (`ProbeEnvironment::new`, feature `oracle`), restored before every probe.
+/// (`ProbeEnvironment::new`, feature `emulate`), restored before every probe.
 /// One per thread (not `Send`, see the module doc).
 #[non_exhaustive]
 pub struct ProbeEnvironment<'p> {
     /// The process the image is probed in.
     #[cfg_attr(
-        not(feature = "oracle"),
-        expect(dead_code, reason = "only the oracle feature builds an environment")
+        not(feature = "emulate"),
+        expect(dead_code, reason = "only the emulate feature builds an environment")
     )]
-    process: &'p dyn ProcessTrait,
+    pub(crate) process: &'p dyn ProcessTrait,
     /// Every IAT slot of the probed image, as bound.
-    slots: Vec<ProbeImportSlot>,
+    pub(crate) slots: Vec<ProbeImportSlot>,
     build_findings: Diagnostics,
-    /// The executor, the snapshot and the arena (feature `oracle`).
-    #[cfg(feature = "oracle")]
-    state: Box<run::EnvState<'p>>,
+    /// The executor, the snapshot and the arena (feature `emulate`).
+    #[cfg(feature = "emulate")]
+    pub(crate) state: Box<run::EnvState<'p>>,
 }
 
 impl ProbeEnvironment<'_> {
@@ -229,8 +230,8 @@ pub struct ProbeOptions {
 impl ProbeOptions {
     /// The caller's cancel probe.
     #[cfg_attr(
-        not(feature = "oracle"),
-        expect(dead_code, reason = "read by the oracle feature's door")
+        not(feature = "emulate"),
+        expect(dead_code, reason = "read by the emulate feature's doors")
     )]
     pub(crate) fn cancel(&self) -> Option<&CancelProbe> {
         self.cancel.as_ref()
@@ -823,6 +824,12 @@ pub enum WriteRegion {
         /// The slot the page belongs to.
         slot: u16,
     },
+    /// In a buffer argument of `rdex::emulate`.
+    #[non_exhaustive]
+    Buffer {
+        /// Its place among the buffer arguments.
+        index: u16,
+    },
     /// Anywhere else.
     Other,
 }
@@ -1038,6 +1045,12 @@ pub enum ProbeRefusal {
         /// The most allowed.
         max: usize,
     },
+    /// A starting register the guest has not, or the stack pointer.
+    #[non_exhaustive]
+    RegisterNotSettable {
+        /// The register's number.
+        register: u8,
+    },
     /// A limit above its ceiling.
     #[non_exhaustive]
     LimitAboveCeiling {
@@ -1075,6 +1088,12 @@ pub enum ProbeLimitName {
     MaxCallsRecorded,
     /// `ProbeSentinels::stack_words` (ceiling `PROBE_MAX_STACK_WORDS`).
     StackWords,
+    /// `EmulateLimits::max_commit`.
+    MaxCommit,
+    /// `EmulateLimits::max_returned`.
+    MaxReturned,
+    /// The buffer arguments' bytes (ceiling: the call's `max_returned`).
+    BufferBytes,
 }
 
 /// Why the environment is not ready.

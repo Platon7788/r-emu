@@ -6,15 +6,20 @@
 //! decryptors, and every x64 function is also run on the host CPU. So a wrong
 //! answer is the emulator's and not the fixture's.
 
-#![cfg(all(windows, target_arch = "x86_64", feature = "oracle"))]
+#![cfg(all(windows, target_arch = "x86_64", feature = "emulate"))]
 
-use rdex::PeProcess;
-use rdex::function_probe::{
-    ProbeAbi, ProbeArg, ProbeEnding, ProbeEnvironment, ProbeInput, ProbeLimits, probe_function,
+mod synth_dump;
+
+use rdex::emulate::{
+    Arg, Author, Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment,
 };
+use rdex::function_probe::{ProbeAbi, ProbeEnding, WriteRegion};
 use rdex::pe_exports::{PeExportTarget, read_pe_exports};
+use rdex::pe_image::PeImage;
+use rdex::{MinidumpLoader, PeProcess};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 fn fnv(bytes: &[u8]) -> u32 {
     bytes.iter().fold(2_166_136_261, |h, &b| {
@@ -125,6 +130,10 @@ fn corpus() -> Vec<(&'static str, Vec<u8>, &'static str, Vec<u8>)> {
     add("d_heap", "heap", t, map(t, &|_, b| !b));
     let t = b"into pages of its own";
     add("d_virtual", "virtual", t, map(t, &|_, b| b ^ 0x77));
+    let t = b"gone from the heap";
+    add("d_heapfree", "heapfree", t, map(t, &|_, b| b ^ 0x3C));
+    let t = b"gone with its pages";
+    add("d_pagesfree", "pagesfree", t, map(t, &|_, b| b ^ 0x3D));
     let t = b"wide text";
     let wide: Vec<u8> = t.iter().flat_map(|&b| [b, 0]).collect();
     add("d_wide", "wide", &wide, map(t, &|_, b| b ^ 0x42));
@@ -157,6 +166,8 @@ fn corpus() -> Vec<(&'static str, Vec<u8>, &'static str, Vec<u8>)> {
     add("d_float", "float", t, cipher);
     let t = b"an API found by its hash";
     add("d_byhash", "byhash", t, map(t, &|_, b| b ^ (7 * 9)));
+    let t = b"before the API nobody models";
+    add("d_unknown", "unknown", t, map(t, &|_, b| b ^ 0x61));
     all
 }
 
@@ -177,28 +188,103 @@ fn header() -> String {
     h
 }
 
-fn build(dir: &Path, target: &str, flags: &[&str], name: &str) -> PathBuf {
-    let tool = cc::windows_registry::find_tool(target, "cl.exe").expect("cl.exe");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/emulate_pilot/decryptors.c");
-    let mut command = tool.to_command();
-    let output = command
-        .current_dir(dir)
-        .args(["/nologo", "/LD", "/MT", "/W3", "/I."])
-        .args(flags)
-        .arg(source)
-        .args([format!("/Fe{name}.dll"), format!("/Fo{name}.obj")])
-        .output()
-        .expect("cl.exe runs");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    dir.join(format!("{name}.dll"))
+struct Build {
+    name: String,
+    x64: bool,
+    dll: PathBuf,
+    file: Vec<u8>,
 }
 
-/// The function's answer on the host CPU.
-fn native(dll: &Path, function: &str) -> u32 {
+impl Build {
+    fn new(dll: &Path) -> Build {
+        let name = dll.file_stem().unwrap().to_str().unwrap().to_string();
+        Build {
+            x64: name.contains("x64"),
+            name,
+            dll: dll.to_path_buf(),
+            file: std::fs::read(dll).unwrap(),
+        }
+    }
+
+    fn process(&self) -> PeProcess {
+        PeProcess::from_bytes("pilot.dll", &self.file).unwrap()
+    }
+
+    /// `function(out)`, with `out` of 256 zero bytes.
+    fn call(&self, image: &PeImage, function: &str) -> Call {
+        let exports = read_pe_exports(image).unwrap();
+        let export = exports.iter().find(|e| e.name.as_deref() == Some(function));
+        let Some(PeExportTarget::Address { rva }) = export.map(|e| &e.target) else {
+            panic!("{function} is not exported");
+        };
+        let abi = if self.x64 {
+            ProbeAbi::Win64
+        } else {
+            ProbeAbi::Cdecl
+        };
+        let mut limits = EmulateLimits::default();
+        limits.max_steps = 200_000;
+        Call::new(image.base() + u64::from(*rva), abi)
+            .arg(Arg::out(256))
+            .limits(limits)
+    }
+
+    fn run(&self, function: &str) -> Emulated {
+        let process = self.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        let call = self.call(process.image(), function);
+        env.call(&call, &options).unwrap()
+    }
+}
+
+/// Each source at `/Od` and `/O2`, for both widths.
+fn builds() -> &'static [Build] {
+    static BUILDS: OnceLock<Vec<Build>> = OnceLock::new();
+    BUILDS.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("emulate-pilot");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("data.h"), header()).unwrap();
+        let mut all = Vec::new();
+        for (source, crt) in [("decryptors", "/MT"), ("writes", "/MD")] {
+            for (width, target, arch) in [
+                ("x64", "x86_64-pc-windows-msvc", None),
+                ("x86", "i686-pc-windows-msvc", Some("/arch:IA32")),
+            ] {
+                for optimize in ["/Od", "/O2"] {
+                    let name = format!("{source}-{width}{}", optimize.replace('/', "-"));
+                    let tool = cc::windows_registry::find_tool(target, "cl.exe").expect("cl.exe");
+                    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join(format!("tests/emulate_pilot/{source}.c"));
+                    let output = tool
+                        .to_command()
+                        .current_dir(&dir)
+                        .args(["/nologo", "/LD", "/W3", "/I.", crt, optimize])
+                        .args(arch)
+                        .arg(file)
+                        .args([format!("/Fe{name}.dll"), format!("/Fo{name}.obj")])
+                        .output()
+                        .expect("cl.exe runs");
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    assert!(output.status.success(), "{text}");
+                    all.push(Build::new(&dir.join(format!("{name}.dll"))));
+                }
+            }
+        }
+        all
+    })
+}
+
+fn decryptors() -> impl Iterator<Item = &'static Build> {
+    builds().iter().filter(|b| b.name.starts_with("decryptors"))
+}
+
+fn writes() -> impl Iterator<Item = &'static Build> {
+    builds().iter().filter(|b| b.name.starts_with("writes"))
+}
+
+/// The function's answer on the host CPU, and what it left in `out`.
+fn native(dll: &Path, function: &str) -> (u32, [u8; 256]) {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut u8;
@@ -207,87 +293,273 @@ fn native(dll: &Path, function: &str) -> u32 {
     use std::os::windows::ffi::OsStrExt as _;
     let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
     let name = format!("{function}\0");
-    unsafe {
+    let mut out = [0u8; 256];
+    // SAFETY: the DLL is this test's own, built from the source beside it; every
+    // export takes one pointer to at least 256 writable bytes.
+    let answer = unsafe {
         let module = LoadLibraryW(wide.as_ptr());
         assert!(!module.is_null(), "{}", dll.display());
         let address = GetProcAddress(module, name.as_ptr());
         assert!(!address.is_null(), "{function}");
         let function: extern "C" fn(*mut u8) -> u32 = std::mem::transmute(address);
-        function([0u8; 256].as_mut_ptr())
-    }
+        function(out.as_mut_ptr())
+    };
+    (answer, out)
+}
+
+/// The text exactly where the function left it, or what is wrong.
+fn text_is(run: &Emulated, function: &str, text: &[u8]) -> Result<(), String> {
+    let written = |freed: bool, of: &dyn Fn(&WriteRegion) -> bool| {
+        run.written
+            .iter()
+            .any(|w| w.freed == freed && w.by == Author::Guest && of(&w.region) && w.bytes == text)
+    };
+    let found = match function {
+        "d_inplace" | "d_global" => {
+            written(false, &|region| matches!(region, WriteRegion::Image { .. }))
+        }
+        "d_heap" => written(false, &|region| *region == WriteRegion::Heap),
+        "d_heapfree" => written(true, &|region| *region == WriteRegion::Heap),
+        "d_virtual" => written(false, &|region| *region == WriteRegion::Other),
+        "d_pagesfree" => written(true, &|region| *region == WriteRegion::Other),
+        // The frame is one range; the text is somewhere in it.
+        "d_stack" => run.written.iter().any(|w| {
+            w.region == WriteRegion::OwnFrame && w.bytes.windows(text.len()).any(|w| w == text)
+        }),
+        _ => {
+            let (head, rest) = run.buffers[0].split_at(text.len());
+            head == text && rest.iter().all(|&b| b == 0)
+        }
+    };
+    found.then_some(()).ok_or_else(|| format!("{run:?}"))
 }
 
 #[test]
 fn each_decryptor_gives_the_text_that_was_encrypted() {
-    let dir = std::env::temp_dir().join(format!("emu-pilot-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("data.h"), header()).unwrap();
-    let x64 = "x86_64-pc-windows-msvc";
-    let x86 = "i686-pc-windows-msvc";
-    let mut table = Vec::new();
     let mut wrong = Vec::new();
-    for (name, target, flags) in [
-        ("x64-od", x64, &["/Od"][..]),
-        ("x64-o2", x64, &["/O2"]),
-        ("x86-od", x86, &["/Od", "/arch:IA32"]),
-        ("x86-o2", x86, &["/O2", "/arch:IA32"]),
-    ] {
-        let dll = build(&dir, target, flags, name);
-        let file = std::fs::read(&dll).unwrap();
-        let process = PeProcess::from_bytes("pilot.dll", &file).unwrap();
-        let image = process.image();
-        let exports = read_pe_exports(image).unwrap();
-        let mut env = ProbeEnvironment::new(&process, image).unwrap();
-        let mut functions: Vec<(&str, Option<u32>)> = corpus()
-            .iter()
-            .map(|(function, text, ..)| (*function, Some(fnv(text))))
-            .collect();
-        functions.extend([("d_unknown", None), ("d_forever", None)]);
-        for (function, expected) in functions {
-            if let Some(expected) = expected
-                && target == x64
-            {
-                assert_eq!(
-                    native(&dll, function),
-                    expected,
-                    "{name} {function}: the fixture"
-                );
-            }
-            let rva = exports
-                .iter()
-                .find(|e| e.name.as_deref() == Some(function))
-                .map(|e| match e.target {
-                    PeExportTarget::Address { rva } => rva,
-                    _ => panic!("{function} is forwarded"),
-                })
-                .unwrap_or_else(|| panic!("{function} is not exported"));
-            let abi = if target == x64 {
-                ProbeAbi::Win64
+    let mut right = 0;
+    for build in decryptors() {
+        let process = build.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        for (function, text, ..) in corpus() {
+            let unknown = function == "d_unknown";
+            let (answer, out) = if build.x64 {
+                native(&build.dll, function)
             } else {
-                ProbeAbi::Cdecl
+                (fnv(&text), [0; 256])
             };
-            let mut limits = ProbeLimits::default();
-            limits.max_steps = 200_000;
-            let input = ProbeInput::new(image.base() + u64::from(rva), abi)
-                .with_args(vec![ProbeArg::Sentinel])
-                .with_limits(limits);
-            let report = probe_function(&mut env, &input).unwrap();
-            let sum = report.regs_after.gpr[0] as u32;
-            let verdict = match (&report.ending, expected) {
-                (ProbeEnding::Returned, Some(expected)) if sum == expected => "right".to_string(),
-                (ProbeEnding::Returned, _) => format!("WRONG TEXT ({sum:#x})"),
-                (ending, _) => format!("{ending:?}"),
-            };
-            if verdict.starts_with("WRONG") {
-                wrong.push(format!("{name} {function}"));
+            if build.x64 && !unknown {
+                assert_eq!(answer, fnv(&text), "{} {function}: the fixture", build.name);
             }
-            table.push(format!(
-                "{name} {function:13} {:6} steps  {verdict}",
-                report.steps
-            ));
+            let call = build.call(process.image(), function);
+            let run = env.call(&call, &options).unwrap();
+            let verdict = text_is(&run, function, &text).and_then(|()| match &run.ending {
+                ProbeEnding::StoppedAtUnmodelledImport { name, .. }
+                    if unknown && name == "GetDriveTypeA" =>
+                {
+                    Ok(())
+                }
+                ProbeEnding::Returned if run.result.unwrap().rax as u32 == answer => Ok(()),
+                ending => Err(format!("{ending:?}")),
+            });
+            if build.x64 && run.buffers[0] != out {
+                wrong.push(format!("{} {function}: not the host's bytes", build.name));
+            }
+            match verdict {
+                Ok(()) => right += 1,
+                Err(why) => wrong.push(format!("{} {function}: {why:.600}", build.name)),
+            }
         }
+        let call = build.call(process.image(), "d_forever");
+        let run = env.call(&call, &options).unwrap();
+        assert!(
+            matches!(run.ending, ProbeEnding::StepLimit { steps: 200_000, .. }),
+            "{:?}",
+            run.ending
+        );
+        assert_eq!(run.result, None);
+        assert!(!run.written.is_empty());
     }
-    let _ = std::fs::remove_dir_all(&dir);
-    println!("{}", table.join("\n"));
-    assert!(wrong.is_empty(), "wrong text: {wrong:?}");
+    println!("{right} texts right");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(right, 4 * corpus().len());
+}
+
+/// A wiped text is gone; that it was there is not.
+#[test]
+fn every_write_is_listed_with_its_bytes_and_author() {
+    for build in writes() {
+        let run = build.run("w_authors");
+        assert_eq!(run.ending, ProbeEnding::Returned, "{}", build.name);
+        let of = |bytes: &[u8]| {
+            let found: Vec<_> = run.written.iter().filter(|w| w.bytes == bytes).collect();
+            assert_eq!(
+                found.len(),
+                1,
+                "{}: {bytes:?} in {:?}",
+                build.name,
+                run.written
+            );
+            found[0]
+        };
+        let guest = of(b"by the guest");
+        assert_eq!(guest.by, Author::Guest);
+        assert!(matches!(guest.region, WriteRegion::Buffer { index: 0, .. }));
+        let api = of(b"by memcpy\0with zeros\0\0");
+        assert_eq!((api.by, api.rewritten), (Author::Api, false));
+        assert_eq!(api.va, guest.va + 32);
+        let pages = of(b"in pages of its own");
+        assert_eq!(
+            (pages.by, pages.region),
+            (Author::Guest, WriteRegion::Other)
+        );
+        let wiped = run
+            .written
+            .iter()
+            .find(|w| w.va == guest.va + 128)
+            .expect("the wiped text's range");
+        assert_eq!(wiped.bytes, [0; 16]);
+        assert!(wiped.rewritten && !guest.rewritten);
+        // The red control: `GetSystemTimeAsFileTime` writes memory directly,
+        // past everything that notes writes.
+        let time = run
+            .written
+            .iter()
+            .find(|w| (guest.va + 192..guest.va + 200).contains(&w.va))
+            .expect("a handler that notes nothing is seen");
+        assert_eq!(time.by, Author::Api);
+        let at = (time.va - guest.va) as usize;
+        assert_eq!(time.bytes, run.buffers[0][at..at + time.bytes.len()]);
+        let calls: Vec<&str> = run.calls.iter().map(|call| call.name.as_str()).collect();
+        assert_eq!(
+            calls,
+            [
+                "memcpy",
+                "VirtualAlloc",
+                "VirtualProtect",
+                "GetSystemTimeAsFileTime"
+            ]
+        );
+        assert_eq!(run.calls[0].args[0], guest.va + 32);
+        assert_eq!(run.calls[0].args[2] as u32, 22);
+        assert_eq!(run.calls[3].args[0], guest.va + 192);
+    }
+}
+
+/// Every answer about `dll`'s functions, as text.
+fn answers(build: &Build) -> Vec<Emulated> {
+    let process = build.process();
+    let options = EmulateOptions::new();
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    let names: Vec<&str> = if build.name.starts_with("writes") {
+        vec!["w_authors"]
+    } else {
+        corpus()
+            .iter()
+            .map(|row| row.0)
+            .chain(["d_forever"])
+            .collect()
+    };
+    names
+        .into_iter()
+        .map(|function| {
+            let call = build.call(process.image(), function);
+            let first = env.call(&call, &options).unwrap();
+            assert_eq!(first, env.call(&call, &options).unwrap(), "{function}");
+            first
+        })
+        .collect()
+}
+
+const CHILD: &str = "RDEX_EMULATE_PILOT_CHILD";
+
+/// Twice in one environment, in a new one, and in another process.
+#[test]
+fn the_same_call_gives_the_same_answer() {
+    if let Some(dll) = std::env::var_os(CHILD) {
+        let answers = format!("{:?}", answers(&Build::new(Path::new(&dll))));
+        std::fs::write(Path::new(&dll).with_extension("answers"), answers).unwrap();
+        return;
+    }
+    for build in builds() {
+        let here = answers(build);
+        assert_eq!(here, answers(build), "{}", build.name);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "the_same_call_gives_the_same_answer"])
+            .env(CHILD, &build.dll)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let child = std::fs::read_to_string(build.dll.with_extension("answers")).unwrap();
+        assert!(
+            child == format!("{here:?}"),
+            "{}: another process",
+            build.name
+        );
+    }
+}
+
+/// The caller's own image: a file it changed, and a module of a dump.
+#[test]
+fn a_patched_file_and_a_dump_module_run_like_the_file() {
+    // `d_xorkey`: an optimizer cannot fold its zero-terminated loop.
+    let (function, text, _, cipher) = corpus().swap_remove(1);
+    for build in decryptors() {
+        let at = build.file.windows(cipher.len()).position(|w| w == cipher);
+        let at = at.expect("the cipher is in the file");
+        let mut patched = build.file.clone();
+        patched[at] ^= b'S' ^ b's';
+        let patched = Build {
+            file: patched,
+            name: String::new(),
+            dll: PathBuf::new(),
+            ..*build
+        };
+        let run = patched.run(function);
+        assert_eq!(run.buffers[0][..text.len()], [b"s", &text[1..]].concat());
+
+        let process = build.process();
+        let image = process.image();
+        let bytes = image.image().to_flat();
+        let teb_va = 0x10_0000u64;
+        let mut teb = vec![0; 0x3000];
+        let own = if build.x64 { 0x30 } else { 0x18 };
+        teb[own..own + 4].copy_from_slice(&(teb_va as u32).to_le_bytes());
+        let mut context = synth_dump::context_x64(0, 0);
+        if !build.x64 {
+            context = vec![0; 0x2cc];
+            context[..4].copy_from_slice(&0x1_0007u32.to_le_bytes());
+        }
+        let dump = synth_dump::Dump {
+            x86: !build.x64,
+            modules: vec![synth_dump::Module {
+                path: "C:\\sample\\pilot.dll".to_string(),
+                base: image.base(),
+                size_of_image: bytes.len() as u32,
+                time_date_stamp: 0,
+                rsds: None,
+            }],
+            memory: vec![(teb_va, teb), (image.base(), bytes)],
+            info: None,
+            threads: Some(vec![synth_dump::Thread {
+                id: 1,
+                teb: teb_va,
+                stack_start: 0,
+                stack_len: 0,
+                context,
+            }]),
+        };
+        let loader = MinidumpLoader::load(
+            dump.write(build.dll.parent().unwrap(), &format!("{}.dmp", build.name)),
+        )
+        .unwrap();
+        let memory = rdex::ProcessTrait::create_memory(&loader).unwrap();
+        let module = PeImage::from_mapped_memory(&*memory, image.base()).unwrap();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&loader, &module, &options).unwrap();
+        let run = env.call(&build.call(&module, function), &options).unwrap();
+        assert_eq!(run.ending, ProbeEnding::Returned);
+        assert_eq!(run.buffers[0][..text.len()], text);
+    }
 }

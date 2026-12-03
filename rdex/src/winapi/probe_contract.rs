@@ -14,7 +14,7 @@ pub(crate) struct Contract {
     pub tier: Tier,
 }
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(feature = "oracle"), expect(dead_code, reason = "read by probe"))]
+#[cfg_attr(not(feature = "emulate"), expect(dead_code, reason = "read by probe"))]
 pub(crate) enum ContractStop {
     Refused,
     FastFail,

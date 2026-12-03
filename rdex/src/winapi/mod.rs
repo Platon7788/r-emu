@@ -292,6 +292,7 @@ use exceptions::{Invoked, NoRest, REENTRANT_NAMES, Reentrant};
 pub(crate) mod probe_assist;
 pub(crate) mod probe_contract;
 pub(crate) mod probe_pop;
+pub(crate) mod probe_trail;
 pub(crate) mod probe_work;
 pub use fls::{FLS_OUT_OF_INDEXES, FlsSlots};
 pub use heap::{
@@ -2041,6 +2042,9 @@ impl WindowsEnvironment {
             resumed: false,
         };
         let value = handler(&mut call)?;
+        if let Some(work) = &call.state.run_records.work {
+            work.settle(call.engine)?;
+        }
         call.state.run_records.shim_refusal = None;
         Ok(if call.resumed {
             Invoked::Resumed

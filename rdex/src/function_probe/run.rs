@@ -3,6 +3,7 @@
 //! typed endings, work bounds and completed guest writes.
 
 use crate::winapi::probe_pop::{Catalog, Origin, Request};
+use crate::winapi::probe_trail::{Author, Trail, read_any};
 use crate::winapi::probe_work::{Stop as WorkStop, Work};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -121,6 +122,28 @@ const XMMS: [Register; 16] = [
 
 /// The number of the stack pointer among the GPRs: it takes no sentinel.
 const RSP_NUMBER: usize = 4;
+
+/// What `rdex::emulate` adds to one run, and what it takes from it.
+pub(crate) struct Door<'a> {
+    /// Memory mapped for this run: the address, the mapped size and what it
+    /// starts with.
+    pub buffers: Vec<(u64, u64, &'a [u8])>,
+    /// GPR values laid over the ABI's, by number.
+    pub registers: &'a [(u8, u64)],
+    pub max_commit: u64,
+    pub max_returned: usize,
+    pub out: Option<DoorRun>,
+}
+
+pub(crate) struct DoorRun {
+    pub work: Arc<Work>,
+    pub regions: Regions,
+    /// The first [`CALL_ARGS`] argument slots of each listed call.
+    pub args: Vec<Vec<u64>>,
+}
+
+/// An import's arity is not known, so a fixed number of slots is kept.
+const CALL_ARGS: usize = 8;
 
 /// Everything the environment holds beyond its public face.
 pub(crate) struct EnvState<'p> {
@@ -499,8 +522,19 @@ impl<'p> EnvState<'p> {
         );
     }
 
-    /// The engine (tests and measurements).
-    #[cfg(test)]
+    /// Where `size` bytes can be mapped for the next run.
+    pub(crate) fn place(&self, process: &dyn ProcessTrait, size: u64) -> Result<u64, ProbeRefusal> {
+        let context = &self.executor.vm_context;
+        let arena = self.arena_base..self.arena_base + ARENA_BYTES;
+        context
+            .layout
+            .free_region_below_bands(process, size, |address| {
+                arena.contains(&address) || context.engine.memory.is_mapped(address)
+            })
+            .map_err(|e| frame_failure("placing the argument buffers", e))
+    }
+
+    /// The engine: as the last run left it, until the next restore.
     pub(crate) fn engine(&mut self) -> &mut GuestEngine {
         &mut self.executor.vm_context.engine
     }
@@ -621,13 +655,14 @@ impl<'p> EnvState<'p> {
 
     /// One probe: restore, refuse, lay the frame and the sentinels, run, map
     /// the ending (§2.3).
-    fn probe(
+    pub(crate) fn probe(
         &mut self,
         process: &dyn ProcessTrait,
         slots: &[ProbeImportSlot],
         input: &ProbeInput<'_>,
         checkpoint: &Checkpoint<'_>,
         options: &ProbeOptions,
+        mut door: Option<&mut Door<'_>>,
     ) -> Result<ProbeReport, ProbeRefusal> {
         self.restore();
         self.refuse(input)?;
@@ -739,6 +774,19 @@ impl<'p> EnvState<'p> {
                 self.write_word(entry_sp + 8 + 8 * u64::from(h), value, 8)?;
             }
         }
+        if let Some(door) = &door {
+            let engine = &mut self.executor.vm_context.engine;
+            for (number, value) in door.registers {
+                engine.reg_write(GPRS[usize::from(*number)], at_width(*value, width));
+            }
+            for (va, size, bytes) in &door.buffers {
+                engine
+                    .memory
+                    .map(*va, *size as usize, Permission::READ | Permission::WRITE)
+                    .and_then(|()| engine.memory.write(*va, bytes))
+                    .map_err(|e| frame_failure("laying an argument buffer", e))?;
+            }
+        }
         let regs_entry = self.registers();
 
         let (helper_digest, prepared) = if let Some(helpers) = input.crt_helpers {
@@ -799,6 +847,10 @@ impl<'p> EnvState<'p> {
             input.limits.max_accesses,
             options.cancel().cloned(),
         );
+        if let Some(door) = &door {
+            let trail = Trail::new(engine.memory.clone(), regions.edges(), door.max_returned);
+            let _ = work.trail.set(Mutex::new(trail));
+        }
         let (outcome, record, assist, fatal, syscall) = {
             let mut hooks = ProbeHooks {
                 inner: ExecutionHooks::new(process, &mut self.tracer, None),
@@ -813,6 +865,8 @@ impl<'p> EnvState<'p> {
                 last_write: None,
                 writes_truncated: 0,
                 pending_write: None,
+                pending_bytes: (Vec::new(), Vec::new()),
+                args: Vec::new(),
                 hits: Vec::new(),
                 next_hit: 0,
                 calls_truncated: 0,
@@ -828,6 +882,9 @@ impl<'p> EnvState<'p> {
                 .as_mut()
                 .expect("installed at build");
             environment.state_mut().run_records.work = Some(work.clone());
+            if let Some(door) = &door {
+                environment.state_mut().virtual_memory.max_commit = door.max_commit;
+            }
             let mut assist = TrampolineAssist::new(
                 width == AddressWidth::Bits32,
                 self.poison_base,
@@ -887,6 +944,7 @@ impl<'p> EnvState<'p> {
                     accesses: work.accesses.get(),
                     last_hit_site: hooks.last_hit_site,
                     hits: hooks.hits,
+                    args: hooks.args,
                     calls_truncated: hooks.calls_truncated,
                 },
                 environment
@@ -899,6 +957,14 @@ impl<'p> EnvState<'p> {
                 environment.state_mut().run_records.unbound_syscall.take(),
             )
         };
+
+        if let Some(door) = &mut door {
+            door.out = Some(DoorRun {
+                work: work.clone(),
+                regions,
+                args: record.args,
+            });
+        }
 
         // Step 6: the registers the instant the run ended.
         let regs_after = self.registers();
@@ -1417,13 +1483,14 @@ struct RunRecord {
     bytes_written: u64,
     accesses: u64,
     hits: Vec<Hit>,
+    args: Vec<Vec<u64>>,
     calls_truncated: u64,
     last_hit_site: u64,
 }
 
 /// Where a write lies (§3 "Write regions").
 #[derive(Debug, Clone, Copy)]
-struct Regions {
+pub(crate) struct Regions {
     arena: (u64, u64),
     stack: (u64, u64),
     entry_sp: u64,
@@ -1434,6 +1501,16 @@ struct Regions {
 }
 
 impl Regions {
+    /// Every address a region starts or ends at.
+    fn edges(&self) -> BTreeSet<u64> {
+        [self.arena, self.stack, self.image, self.heap, self.teb]
+            .into_iter()
+            .chain(self.peb)
+            .flat_map(|(start, end)| [start, end])
+            .chain([self.entry_sp])
+            .collect()
+    }
+
     fn boundary_after(&self, address: u64, end: u64) -> u64 {
         let mut boundary = end;
         for (start, finish) in [self.arena, self.stack, self.image, self.heap, self.teb]
@@ -1456,7 +1533,7 @@ impl Regions {
         boundary
     }
 
-    fn classify(&self, address: u64) -> WriteRegion {
+    pub(crate) fn classify(&self, address: u64) -> WriteRegion {
         let inside = |(start, end): (u64, u64)| start <= address && address < end;
         if inside(self.arena) {
             return WriteRegion::Scratch {
@@ -1505,6 +1582,9 @@ struct ProbeHooks<'h, 'c, 'p> {
     writes_truncated: u64,
     /// Commit the pre-write notification only after it has succeeded.
     pending_write: Option<(u64, u64)>,
+    /// The pending write's old and new bytes, when the run keeps a trail.
+    pending_bytes: (Vec<u8>, Vec<u8>),
+    args: Vec<Vec<u64>>,
     hits: Vec<Hit>,
     next_hit: u64,
     calls_truncated: u64,
@@ -1628,6 +1708,10 @@ impl ProbeHooks<'_, '_, '_> {
     fn complete_write(&mut self) {
         if let Some((start, length)) = self.pending_write.take() {
             self.work.complete(length);
+            if let Some(mut trail) = self.work.trail() {
+                let (old, new) = &self.pending_bytes;
+                trail.wrote(start, old, new, Author::Guest);
+            }
             let end = start.saturating_add(length);
             let mut part = start;
             while part < end {
@@ -1701,6 +1785,16 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
                     iat_va,
                     step: self.steps,
                 });
+                if self.work.trail.get().is_some() {
+                    let abi = match self.width {
+                        AddressWidth::Bits32 => crate::syscall::CallAbi::Stdcall32,
+                        AddressWidth::Bits64 => crate::syscall::CallAbi::Fastcall,
+                    };
+                    let sp = engine.reg_read(Register::RSP);
+                    let args = (0..CALL_ARGS)
+                        .map_while(|n| crate::syscall::integer_argument(engine, abi, sp, n).ok());
+                    self.args.push(args.collect());
+                }
             } else {
                 self.calls_truncated += 1;
             }
@@ -1748,7 +1842,7 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
 
     fn on_mem_write(
         &mut self,
-        _engine: &mut GuestEngine,
+        engine: &mut GuestEngine,
         address: u64,
         data: &[u8],
     ) -> remu64::Result<()> {
@@ -1756,6 +1850,14 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         self.work.access(1)?;
         self.work.check_write(data.len() as u64)?;
         self.pending_write = Some((address, data.len() as u64));
+        if self.work.trail.get().is_some() {
+            let (old, new) = &mut self.pending_bytes;
+            old.clear();
+            old.extend_from_slice(data);
+            read_any(&engine.memory, address, old);
+            new.clear();
+            new.extend_from_slice(data);
+        }
         Ok(())
     }
 
@@ -1805,6 +1907,7 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
 }
 
 /// [`probe_function_with`] with no cancel.
+#[cfg(any(test, feature = "oracle"))]
 pub fn probe_function(
     env: &mut ProbeEnvironment<'_>,
     input: &ProbeInput<'_>,
@@ -1812,8 +1915,9 @@ pub fn probe_function(
     probe_function_with(env, input, &ProbeOptions::new())
 }
 
-struct ProbeCancelGuard<'a, 'p> {
-    state: &'a mut EnvState<'p>,
+/// Drops what belongs to one run, also when a hook or the cancel probe panics.
+pub(crate) struct ProbeCancelGuard<'a, 'p> {
+    pub state: &'a mut EnvState<'p>,
 }
 
 impl Drop for ProbeCancelGuard<'_, '_> {
@@ -1836,6 +1940,7 @@ impl Drop for ProbeCancelGuard<'_, '_> {
 /// partial report: the probe is asked at the door, every 64 steps, and every
 /// 4,096 data accesses during long instructions. A cancel seen by any ask
 /// refuses; one that turns true after the last ask does not.
+#[cfg(any(test, feature = "oracle"))]
 pub fn probe_function_with(
     env: &mut ProbeEnvironment<'_>,
     input: &ProbeInput<'_>,
@@ -1853,7 +1958,7 @@ pub fn probe_function_with(
     };
     guard
         .state
-        .probe(process, &env.slots, input, &checkpoint, options)
+        .probe(process, &env.slots, input, &checkpoint, options, None)
 }
 
 struct Hit {
