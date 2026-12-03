@@ -740,7 +740,17 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: 2c3bf89226ebe8e7 52
+engine-digest: 9bd4354f3e3abf04 52
+note: **Re-digested 2026-12-03 after a measurement that found nothing moved.**
+note: The engine changed (atomic masked stores 58ec2097, unmasked x87
+note: exceptions and C1 1ac1b926), none of it on the stock workloads' path.
+note: Nine pinned runs of `cargo xtask bench` against this record all
+note: passed (exit 0). First-pass medians: decode_share 0.6197 (-1.1%),
+note: straight_vs_hot 1.0583 (-0.2%), cold_vs_hot 1.7168 (-0.6%),
+note: modelled_share 1.2474 (-1.0%), all inside their 4% bands; hot_loop
+note: 27.27 ns. Two of the nine first passes were disturbed (run 3 hot
+note: 28.90, run 4 modelled_share 1.4101); the band rule applied to them would
+note: widen every band, so the numbers and bands were kept, not re-derived.
 note: **Re-taken on a different host on 2026-12-02. This replaces the Intel
 note: record; it does not extend it.** Every figure above this line and every
 note: `note:` below that names an Intel number describes the i7-11700 record of
