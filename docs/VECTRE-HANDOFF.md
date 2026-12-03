@@ -698,9 +698,9 @@ previous completed frame.
 
 - Architecture follows the dump: a 32-bit dump runs in `EngineMode::Mode32`
   (WOW64 dumps: `load_native_view_of_wow64` / `wow64_view()` if you need the 64-bit side).
-- `ExecutionController::execute_with_hooks(..)` is the entry when you need your
+- `ExecutionController::execute_with_hooks_outcome(..)` (formerly `execute_with_hooks`, now deprecated) is the entry when you need your
   own `HookManager` (trace, breakpoints, API interception). **Which entry
-  dispatches what:** `FunctionExecutor` (through `execute_guest`) owns the run and
+  dispatches what:** `FunctionExecutor` (through `execute_guest_with_outcome`) owns the run and
   dispatches everything below; on `execute_with_hooks` with rdex's `ExecutionHooks`
   inside yours, an `int3` or a `RaiseException` is dispatched from inside the hook
   (a handler that continues continues the run; one nothing handles is the run's
@@ -708,7 +708,7 @@ previous completed frame.
   `WindowsEnvironment::take_unhandled_exception`; an `__except` that would unwind
   is refused by name, because only a run rdex owns can restart the engine at the
   landing), while a hardware fault stays the engine's error as it always was.
-  Use `execute_guest` for the whole dispatch.
+  Use `execute_guest_with_outcome` for the whole dispatch.
 - **A fault is delivered to the guest's handlers first (wave 5, task 3).** With
   the environment installed, an `Err` the engine raises at a guest RIP — an access
   violation, `ud2`, `cli`, a divide by zero, `int3`, and `RaiseException` — becomes

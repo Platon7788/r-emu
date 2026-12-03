@@ -3479,7 +3479,7 @@ impl WindowsEnvironment {
             } => {
                 if self.state.exceptions.owned_runs == 0 {
                     return Err(EmulatorError::HookError(format!(
-                        "an exception handler unwound to {target_rip:#x} (rsp {target_rsp:#x}) in a run rdex does not own: the nested handler call stopped the engine to hand the landing up, and ExecutionController::execute_with_hooks has no loop to restart it at the landing — run through ExecutionController::execute_guest (what FunctionExecutor does) for a guest whose handlers unwind"
+                        "an exception handler unwound to {target_rip:#x} (rsp {target_rsp:#x}) in a run rdex does not own: the nested handler call stopped the engine to hand the landing up, and ExecutionController::execute_with_hooks has no loop to restart it at the landing — run through ExecutionController::execute_guest_with_outcome (what FunctionExecutor does) for a guest whose handlers unwind"
                     )));
                 }
                 // The landing is in the frames of the run this hook ran in:
