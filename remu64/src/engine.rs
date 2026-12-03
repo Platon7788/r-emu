@@ -1733,11 +1733,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// error is the handler's.
     #[cold]
     #[inline(never)]
-    fn restart_refused_access(&mut self, error: &EmulatorError, rip: u64, len: usize) {
-        let refused = match error {
+    fn restart_refused_access(
+        &mut self,
+        error: EmulatorError,
+        rip: u64,
+        len: usize,
+    ) -> EmulatorError {
+        let stopped = std::mem::take(&mut self.recovery.stopped_at_access);
+        let refused = match &error {
             EmulatorError::UnmappedMemory { kind, .. }
             | EmulatorError::PermissionDenied { kind, .. } => *kind != AccessKind::Fetch,
-            EmulatorError::EmulationStopped => self.recovery.stopped_at_access,
+            EmulatorError::EmulationStopped => stopped,
             _ => false,
         };
         if refused
@@ -1746,6 +1752,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         {
             self.engine.cpu.rip = rip;
         }
+        error
     }
 
     /// `rip + len`, the way the architecture does it: wrapping, and within the
@@ -1943,10 +1950,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                             }
                         }
                     }
-                    Err(e) => {
-                        self.restart_refused_access(&e, rip, inst.len());
-                        Err(e)
-                    }
+                    Err(e) => Err(self.restart_refused_access(e, rip, inst.len())),
                 }
             }
             HookAction::Skip => {
