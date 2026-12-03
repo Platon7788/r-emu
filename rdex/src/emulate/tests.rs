@@ -9,6 +9,15 @@ use crate::parsed_image::pe_fixture::{self as fixture, Fixture, Library, Section
 
 /// `code`, or a call of `kernel32!api` followed by `ret`.
 fn process(wide: bool, code: &[u8], api: Option<&'static str>) -> PeProcess {
+    process_with(wide, code, api, &[])
+}
+
+fn process_with(
+    wide: bool,
+    code: &[u8],
+    api: Option<&'static str>,
+    resources: &[fixture::Resource],
+) -> PeProcess {
     let mut pe = if wide { Fixture::x64() } else { Fixture::x86() };
     let mut text = code.to_vec();
     if let Some(api) = api {
@@ -24,6 +33,11 @@ fn process(wide: bool, code: &[u8], api: Option<&'static str>) -> PeProcess {
         text.extend([0xff, 0x25]); // jmp [slot]
         text.extend(operand.to_le_bytes());
         pe = pe.imports(&blob);
+    }
+    if !resources.is_empty() {
+        pe = pe
+            .resources(&fixture::build_resource_blob(0x10000, resources))
+            .size_of_image(0x20000);
     }
     PeProcess::from_bytes("emulate.dll", &pe.section(Section::text(text)).build()).unwrap()
 }
@@ -136,6 +150,31 @@ fn past_the_commit_limit_virtual_alloc_fails() {
         assert_ne!(run(&process, &call).unwrap().result.unwrap().rax, 0);
         call.limits.max_commit = 0x1fff;
         assert_eq!(run(&process, &call).unwrap().result.unwrap().rax, 0);
+    }
+}
+
+/// The walk of a module's resources is the run's work, so a limit and a cancel
+/// reach it: a guest can ask for it in a loop.
+#[test]
+fn a_resource_search_is_counted() {
+    for wide in [false, true] {
+        let resources: Vec<_> = (1..=500)
+            .map(|id| {
+                fixture::Resource::new(fixture::ResName::Id(10), fixture::ResName::Id(id), 0, b"x")
+            })
+            .collect();
+        let process = process_with(wide, &[], Some("FindResourceW"), &resources);
+        let mut call = call(&process);
+        for value in [0, 500, 10] {
+            call = call.arg(Arg::Int(value));
+        }
+        assert_ne!(run(&process, &call).unwrap().result.unwrap().rax, 0);
+        call.limits.max_accesses = 5_000;
+        let ending = run(&process, &call).unwrap().ending;
+        assert!(
+            matches!(ending, ProbeEnding::WorkLimit { .. }),
+            "{ending:?}"
+        );
     }
 }
 
