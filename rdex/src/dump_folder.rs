@@ -130,6 +130,13 @@ pub enum DumpFolderRefusal {
         /// The path.
         path: PathBuf,
     },
+    /// The folder holds a link, or a subfolder that cannot be listed. A link
+    /// may lead to another machine, so none is followed and nothing is read.
+    #[non_exhaustive]
+    LinkInside {
+        /// The link, or the subfolder.
+        path: PathBuf,
+    },
     /// The folder holds no `dump_manifest.json`.
     #[non_exhaustive]
     NoManifest {
@@ -299,6 +306,11 @@ impl std::fmt::Display for DumpFolderRefusal {
                 "{code}: {} is not a dumper folder, nor a manifest in one",
                 path.display()
             ),
+            DumpFolderRefusal::LinkInside { path } => write!(
+                f,
+                "{code}: {} is a link or a folder that cannot be listed; a dumper folder holds only its own files",
+                path.display()
+            ),
             DumpFolderRefusal::NoManifest {
                 folder,
                 staged_sibling,
@@ -458,6 +470,9 @@ impl DumpFolder {
         let mut diagnostics = Diagnostics::new();
         let result = (|| {
             let folder = folder_of(path)?;
+            if let Some(path) = link_inside(&folder) {
+                return Err(DumpFolderRefusal::LinkInside { path });
+            }
             let manifest_path = folder.join(MANIFEST);
             if !manifest_path.is_file() {
                 return Err(no_manifest(&folder));
@@ -703,6 +718,29 @@ fn folder_of(path: &Path) -> Result<PathBuf, DumpFolderRefusal> {
     }
 }
 
+/// The first link in `folder`, at any depth, found without following one; or
+/// the subfolder that cannot be listed, which nothing can be said about.
+fn link_inside(folder: &Path) -> Option<PathBuf> {
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return Some(directory);
+        };
+        for entry in entries {
+            let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|kind| (e, kind))) else {
+                return Some(directory);
+            };
+            if kind.is_symlink() {
+                return Some(entry.path());
+            }
+            if kind.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    None
+}
+
 /// `NoManifest`, naming a `.tmp` manifest and the published sibling.
 fn no_manifest(folder: &Path) -> DumpFolderRefusal {
     let temp_manifest = folder.join(format!("{MANIFEST}.tmp")).is_file();
@@ -723,8 +761,9 @@ fn staged_sibling(folder: &Path) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
+        .filter(|path| link_inside(path).is_none())
         .collect();
     candidates.sort();
     candidates.into_iter().find(|sibling| {
