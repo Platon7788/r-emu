@@ -2432,19 +2432,16 @@ handler). Privileged instructions fault as on silicon at CPL 3: `CLI`/`STI`
 (since today), `IN`/`OUT` (unless a hook answers), `HLT`/`LGDT`/… are
 `UnsupportedInstruction`. `POPF` at CPL 3 keeps IF/IOPL and clears RF, as the SDM says.
 
-**Mode32 release status at `8f36d6ef` (2026-11-28): do not promote this candidate.**
-On a clean x64 Windows build, 8 of 12 string groups passed: all eight ran in
-long mode, including the address-size overrides. In each true Mode32 group
-(single, REP, REPE, REPNE), the hardware test rejected a register state it
-could not represent. That input was not compared with hardware; this is
-neither a confirmed engine mismatch nor a reason to disable Mode32 in VectRE.
+**Mode32 release status (2026-12-03): cleared for use.** The "do not promote" of 2026-11-28 (`8f36d6ef`) is
+withdrawn. It asked for three things, and all three hold: the hardware test no longer refuses its inputs, the
+four true Mode32 string groups (single, REP, REPE, REPNE) agree with the processor, and the unchanged strict
+gate is green with them (`14c863dd`). They also agree at 20,000 draws a case.
 
-An optimized i686 client built offline from the packaged core matched an
-independent scalar model on 11,520 inputs across 36 forms. It detected both
-deliberately wrong expectations (count and memory). This verifies the package
-on a 32-bit host process; it does not replace the hardware comparison.
-Remu64 must resolve the native refusal, verify all four groups, and pass the
-unchanged strict gate before this candidate can be recommended for integration.
+Known weak spots in 32-bit code, as of the same date:
+- **x87 exceptions and stack faults.** Ordinary compiled code is computed correctly; code that overflows the
+  register stack or unmasks exceptions may not be. See the plan `x87-reliability`.
+- **MMX is refused**, by design.
+- A read-modify-write of an absent page is reported as a read; the processor reports a write.
 
 Errors worth matching on: `EmulatorError::{UnmappedMemory{address,size,kind},
 PermissionDenied{address,size,kind}, FaultsInUserMode(String), UnsupportedInstruction(String),
