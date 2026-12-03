@@ -1825,6 +1825,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 self.engine.cpu.rip = self.next_ip(rip, len);
                 let outcome = self.hooks.on_invalid(self.engine, rip, len)?;
                 if outcome == FaultOutcome::Handled {
+                    // The bytes are dealt with and RIP is the hook's answer, so
+                    // a refusal here must not rewind to them: resuming would
+                    // call the hook a second time and lose its redirect.
+                    self.engine.work.phase = Phase::Boundary(self.engine.cpu.rip);
                     self.engine.check_work_boundary()?;
                 }
                 return match outcome {

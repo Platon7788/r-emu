@@ -465,3 +465,40 @@ fn exhausted_child_on_the_continuation_page_restores_the_instruction_start() {
         );
     }
 }
+
+/// A hook that handled undecodable bytes owns RIP. Spending the last of the
+/// allowance in a nested run must not send the guest back to those bytes.
+#[test]
+fn exhaustion_inside_a_handled_invalid_keeps_the_hooks_rip() {
+    const TARGET: u64 = IP + 0x20;
+    struct Redirect {
+        calls: u32,
+    }
+    impl HookManager<OwnedMemory> for Redirect {
+        fn on_invalid(
+            &mut self,
+            e: &mut Engine<OwnedMemory>,
+            address: u64,
+            _: usize,
+        ) -> Result<remu64::FaultOutcome> {
+            assert_eq!(address, IP);
+            self.calls += 1;
+            e.emu_start(CHILD, CHILD + 1, 0, 0)?;
+            e.reg_write(Register::RIP, TARGET);
+            Ok(remu64::FaultOutcome::Handled)
+        }
+    }
+    // 06 is PUSH ES, which 64-bit mode does not decode.
+    let mut e = guest(&[0x06]);
+    e.memory.write_code(CHILD, &[0x90]).unwrap();
+    e.memory.write_code(TARGET, &[0x90]).unwrap();
+    e.set_instruction_budget(Some(1)).unwrap();
+    let mut hook = Redirect { calls: 0 };
+    exhausted(e.emu_start_with_hooks(IP, 0, 0, 0, &mut hook), 1);
+    assert_eq!((e.reg_read(Register::RIP), hook.calls), (TARGET, 1));
+
+    e.set_instruction_budget(Some(1)).unwrap();
+    e.emu_start_with_hooks(e.reg_read(Register::RIP), TARGET + 1, 0, 0, &mut hook)
+        .unwrap();
+    assert_eq!((e.reg_read(Register::RIP), hook.calls), (TARGET + 1, 1));
+}
