@@ -211,7 +211,7 @@ fn c_a_hole_past_its_region_is_clipped_and_an_overflowing_one_drops_the_file() {
 }
 
 /// (d): every unsafe path is refused (`PE0282`): `..`, absolute, a drive,
-/// `C:x`, UNC, a stream, a device, and a junction out of the folder.
+/// `C:x`, UNC, a stream, a device. A junction refuses the whole folder.
 #[test]
 fn d_every_unsafe_path_is_refused_junctions_included() {
     let root = dir("regions-d");
@@ -220,19 +220,6 @@ fn d_every_unsafe_path_is_refused_junctions_included() {
     std::fs::create_dir_all(&folder_dir).unwrap();
     write(&outside.join("x.bin"), &page(0x66));
     write(&root.join("x.bin"), &page(0x66));
-    let junction = folder_dir.join("out");
-    let backslashed = |p: &Path| p.to_string_lossy().replace('/', "\\");
-    let made = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(backslashed(&junction))
-        .arg(backslashed(&outside))
-        .output()
-        .expect("cmd runs");
-    assert!(
-        made.status.success(),
-        "{}",
-        String::from_utf8_lossy(&made.stderr)
-    );
     let names = [
         r"..\x.bin".to_string(),
         root.join("x.bin").to_string_lossy().into_owned(),
@@ -269,7 +256,55 @@ fn d_every_unsafe_path_is_refused_junctions_included() {
             "{name}"
         );
     }
-    let _ = std::fs::remove_dir(&junction);
+
+    // With a link in it, at any depth, the folder is refused before anything
+    // in it is read: the link may lead to another machine.
+    let deep = folder_dir.join("a").join("b");
+    std::fs::create_dir_all(&deep).unwrap();
+    for junction in [folder_dir.join("out"), deep.join("out")] {
+        link(&junction, &outside);
+        match DumpFolder::load(&folder_dir, &ReadOptions::new()) {
+            Err(DumpFolderRefusal::LinkInside { path, .. }) => assert_eq!(path, junction),
+            other => panic!("{junction:?}: {other:?}"),
+        }
+        std::fs::remove_dir(&junction).unwrap();
+    }
+    DumpFolder::load(&folder_dir, &ReadOptions::new()).expect("the links are gone");
+
+    // A folder without a manifest looks at its siblings, and not through links.
+    let empty = root.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let published = root.join("published");
+    let mut v2 = V2::new(32, false);
+    v2.generation = "g1".into();
+    v2.manifest["capture"]["generation_id"] = json!("g1");
+    v2.module("main.bin", 0x1000_0000, image(false, 0x1000_0000, true), 0);
+    v2.write(&published);
+    let sibling = root.join("empty_g1");
+    link(&sibling, &published);
+    match DumpFolder::load(&empty, &ReadOptions::new()) {
+        Err(DumpFolderRefusal::NoManifest { staged_sibling, .. }) => {
+            assert_eq!(staged_sibling, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_dir(&sibling).unwrap();
+}
+
+/// A junction at `at` to `target`.
+fn link(at: &Path, target: &Path) {
+    let backslashed = |p: &Path| p.to_string_lossy().replace('/', "\\");
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(backslashed(at))
+        .arg(backslashed(target))
+        .output()
+        .expect("cmd runs");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
 }
 
 /// (e): a v1 region with non-resident bytes at unknown positions is
