@@ -46,6 +46,9 @@ use super::ApiCall;
 use crate::minidump_memory::protection_to_permission;
 use crate::syscall::{STATUS_INVALID_PAGE_PROTECTION, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
+/// `STATUS_NOT_COMMITTED`: the range is not committed throughout.
+const STATUS_NOT_COMMITTED: u32 = 0xC000_002D;
+
 // The six `PAGE_*` protections this layer round-trips. Each maps onto exactly
 // one [`remu64::Permission`] combination and back, which is what makes
 // `VirtualProtect`'s "previous protection" out-parameter answerable; see the
@@ -172,7 +175,12 @@ pub fn virtual_protect(call: &mut ApiCall<'_>) -> Result<u64> {
 
     let old = match protect(call, address, size, new_protect)? {
         Ok((_, _, old)) => old,
-        Err(_) => return Ok(0),
+        Err(status) => {
+            if status == STATUS_NOT_COMMITTED {
+                call.set_last_error(super::virtual_memory::ERROR_INVALID_ADDRESS)?;
+            }
+            return Ok(0);
+        }
     };
 
     call.engine()
@@ -222,6 +230,19 @@ fn protect(
         None => return Ok(Err(STATUS_INVALID_PARAMETER)),
     };
     let rounded_size = end - base;
+
+    // Memory the guest allocated is all committed or the call is refused and
+    // changes nothing, as on the host. A range over an image or a dump may have
+    // holes the capture did not hold, so there only its size is bounded: an
+    // image's is 32 bits. Either way the walk below is charged for first.
+    let in_bounds = match call.split().1.virtual_memory.is_committed(base, end) {
+        Some(committed) => committed,
+        None => rounded_size <= 1 << 32,
+    };
+    if !in_bounds {
+        return Ok(Err(STATUS_NOT_COMMITTED));
+    }
+    super::probe_work::access(rounded_size / PAGE_SIZE)?;
 
     // The old protection is the first page's, which is what the kernel reports
     // for a multi-page range too.

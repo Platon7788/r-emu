@@ -2963,6 +2963,12 @@ pub const PROBE_MAX_ACCESSES: u64 = 1 << 20;
 /// The highest `max_accesses` a caller may set: 2^30.
 pub const PROBE_MAX_ACCESSES_CEILING: u64 = 1 << 30;
 
+/// The memory a guest may have committed through `VirtualAlloc` at once: 512
+/// MiB. Every committed page is this process's memory, and running out of that
+/// ends the process. Past the limit the call fails as the host's does when it
+/// cannot back a commit. Larger than any image's unpacking buffer seen here.
+pub const MAX_GUEST_COMMIT: u64 = 512 << 20;
+
 /// The default number of coalesced write ranges one report lists: 4,096;
 /// past it the report counts them (`writes_truncated`, `PE0340`), so the
 /// report's size stays linear in the cap.

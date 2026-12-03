@@ -1341,6 +1341,91 @@ fn virtual_protect_on_a_range_that_overflows_the_page_rounding_fails_rather_than
     );
 }
 
+/// The host refuses a range that is not committed throughout, with
+/// `ERROR_INVALID_ADDRESS`, and changes no page of it (measured 2026-12-03).
+/// A range far past the last mapped page used to be walked page by page with
+/// no limit and no cancellation: 2^50 steps on the host's thread.
+#[test]
+fn virtual_protect_refuses_a_range_that_is_not_committed_throughout() {
+    const RESERVE: u64 = 0x2000;
+    const COMMIT: u64 = 0x1000;
+    let mut executor = executor();
+    let read_write = u64::from(PAGE_READWRITE);
+    let base = call_api(
+        &mut executor,
+        "VirtualAlloc",
+        vec![int(0), int(0x1_0000), int(RESERVE), int(read_write)],
+    )
+    .unwrap();
+    let committed = call_api(
+        &mut executor,
+        "VirtualAlloc",
+        vec![int(base), int(0x1000), int(COMMIT), int(read_write)],
+    )
+    .unwrap();
+    assert_eq!(committed, base);
+    for size in [0x2000u64, 0x10_0000, 0x4000_0000_0000_0000] {
+        let changed = call_api(
+            &mut executor,
+            "VirtualProtect",
+            vec![
+                int(base),
+                int(size),
+                int(u64::from(PAGE_READONLY)),
+                int(DATA + 0x100),
+            ],
+        )
+        .unwrap();
+        assert_eq!(changed as u32, 0, "{size:#x} bytes");
+        let error = call_api(&mut executor, "GetLastError", vec![]).unwrap();
+        assert_eq!(error as u32, 487, "{size:#x} bytes");
+        assert!(
+            executor
+                .vm_context
+                .engine
+                .memory
+                .permissions(base)
+                .unwrap()
+                .contains(Permission::WRITE),
+            "{size:#x} bytes: the committed page was changed by a refused call"
+        );
+    }
+}
+
+/// Guest memory is this process's memory. Past the limit a commit fails the
+/// way the host fails one it cannot back: NULL and
+/// `ERROR_COMMITMENT_LIMIT` (measured with 1 TiB, 2026-12-03).
+#[test]
+fn virtual_alloc_refuses_to_commit_past_the_guest_memory_limit() {
+    const RESERVE: u64 = 0x2000;
+    const RESERVE_COMMIT: u64 = 0x3000;
+    const COMMIT: u64 = 0x1000;
+    let mut executor = executor();
+    let too_much = 513 << 20;
+    let mut alloc = |address, size, kind| {
+        call_api(
+            &mut executor,
+            "VirtualAlloc",
+            vec![
+                int(address),
+                int(size),
+                int(kind),
+                int(u64::from(PAGE_READWRITE)),
+            ],
+        )
+        .unwrap()
+    };
+    assert_eq!(alloc(0, too_much, RESERVE_COMMIT), 0);
+    // Reserving costs nothing, and committing into it meets the same limit.
+    let reserved = alloc(0, too_much, RESERVE);
+    assert_ne!(reserved, 0);
+    assert_eq!(alloc(reserved, too_much, COMMIT), 0);
+    assert_eq!(alloc(reserved, 0x1000, COMMIT), reserved);
+    let refused = alloc(reserved, too_much, COMMIT);
+    let error = call_api(&mut executor, "GetLastError", vec![]).unwrap();
+    assert_eq!((refused, error as u32), (0, 1455));
+}
+
 // ---------------------------------------------------------------------------
 // TLS index bookkeeping
 // ---------------------------------------------------------------------------

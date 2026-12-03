@@ -170,6 +170,10 @@ pub const ERROR_INVALID_PARAMETER: u32 = 87;
 /// [`MINIMUM_APPLICATION_ADDRESS`].
 pub const ERROR_INVALID_ADDRESS: u32 = 487;
 
+/// `ERROR_COMMITMENT_LIMIT`: what the host answers a commit it cannot back
+/// (measured with 1 TiB, 2026-12-03).
+pub const ERROR_COMMITMENT_LIMIT: u32 = 1455;
+
 // Defined in `address_space`, below this module (task ARCH-AUDIT-1).
 pub use crate::address_space::DEFAULT_VIRTUAL_BASE;
 
@@ -254,6 +258,20 @@ impl VirtualRegions {
             search_base: band.base,
             search_span: band.size,
         }
+    }
+
+    /// Whether `bytes` more may be committed under
+    /// [`MAX_GUEST_COMMIT`](crate::limits::MAX_GUEST_COMMIT).
+    fn may_commit(&self, bytes: u64) -> bool {
+        let committed: usize = self.reservations.values().map(|r| r.committed.len()).sum();
+        (committed as u64 * PAGE).saturating_add(bytes) <= crate::limits::MAX_GUEST_COMMIT
+    }
+
+    /// Whether every page of `[base, end)` is committed, for a range that
+    /// starts in a reservation; `None` for one that does not.
+    pub(super) fn is_committed(&self, base: u64, end: u64) -> Option<bool> {
+        let (_, reservation) = self.reservation_at(base)?;
+        Some(reservation.committed.range(base..end).count() as u64 == (end - base) / PAGE)
     }
 
     /// The reservation containing `address`, if any.
@@ -473,6 +491,9 @@ fn reserve(
     protect: u32,
     allocation_type: u32,
 ) -> Result<u64> {
+    if allocation_type & MEM_COMMIT != 0 && !call.split().1.virtual_memory.may_commit(size) {
+        return fail_with(call, ERROR_COMMITMENT_LIMIT, 0);
+    }
     let (engine, state) = call.split();
 
     let (base, reserved) = if address == 0 {
@@ -536,6 +557,10 @@ fn commit(call: &mut ApiCall<'_>, address: u64, end: u64, permission: Permission
         // Committing off the end of a reservation is `ERROR_INVALID_ADDRESS`,
         // not a partial success. Measured.
         return fail_with(call, ERROR_INVALID_ADDRESS, 0);
+    }
+    let held = reservation.committed.range(base..end).count() as u64 * PAGE;
+    if !state.virtual_memory.may_commit(end - base - held) {
+        return fail_with(call, ERROR_COMMITMENT_LIMIT, 0);
     }
 
     let mut page = base;
