@@ -982,7 +982,7 @@ pub(crate) fn search_for_identity(
             diagnostics,
         };
         if plan.not_asked {
-            diagnostics.push(Refusal::note(
+            diagnostics.push(Refusal::degraded(
                 identity.file_name.clone(),
                 format!(
                     "the file of {} at {:#x} was not looked for: no disk search was asked for (DiskImageOptions)",
