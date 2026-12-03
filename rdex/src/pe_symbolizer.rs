@@ -57,8 +57,10 @@
 
 use std::collections::HashMap;
 #[cfg(feature = "pdb-symbols")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+#[cfg(feature = "pdb-symbols")]
+use crate::disk_image::{openable_recorded_path, usable_file_name};
 use crate::function_map::{
     FunctionMap, FunctionMapOptions, IndexedHit, NameSource, import_spelling,
 };
@@ -786,6 +788,60 @@ fn open_matching_pdb(path: &Path, expected: &PdbInfo) -> Option<pdb::PDB<'static
         .then_some(pdb)
 }
 
+/// Where the PDB may be: the RSDS path as written; its file name beside the
+/// module (an RSDS record that carries a bare name — rustc's, so every `cargo
+/// test` binary's — resolves there; wave 6 task 6); the file name in the
+/// current directory.
+///
+/// Both paths were written by whoever made the file. One that could leave this
+/// machine (a network share, a device) is not a candidate.
+#[cfg(feature = "pdb-symbols")]
+fn pdb_candidates(rsds: &str, module_path: Option<&str>) -> Result<Vec<PathBuf>> {
+    let file_name = Path::new(rsds)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| usable_file_name(name))
+        .ok_or_else(|| anyhow!("Invalid PDB filename"))?;
+    let mut candidates = Vec::new();
+    candidates.extend(openable_recorded_path(rsds).map(PathBuf::from));
+    if let Some(Ok(module)) = module_path.map(openable_recorded_path)
+        && let Some(directory) = Path::new(&module).parent()
+    {
+        candidates.push(directory.join(file_name));
+    }
+    candidates.push(Path::new(".").join(file_name));
+    Ok(candidates)
+}
+
+#[cfg(all(test, windows, feature = "pdb-symbols"))]
+#[test]
+fn a_pdb_path_that_leaves_this_machine_is_not_a_candidate() {
+    let local = PathBuf::from(r".\x.pdb");
+    for hostile in [
+        r"\\attacker\share\x.pdb",
+        "//attacker/share/x.pdb",
+        "//?/C:/../UNC/attacker/share/x.pdb",
+        r"\\.\pipe\x.pdb",
+    ] {
+        let beside = hostile.replace("x.pdb", "x.dll");
+        assert_eq!(
+            pdb_candidates(hostile, Some(&beside)).unwrap(),
+            std::slice::from_ref(&local),
+            "{hostile}"
+        );
+    }
+    assert_eq!(
+        pdb_candidates(r"D:\build\x.pdb", Some(r"C:\app\x.dll")).unwrap(),
+        [
+            PathBuf::from(r"D:\build\x.pdb"),
+            PathBuf::from(r"C:\app\x.pdb"),
+            local.clone()
+        ]
+    );
+    assert_eq!(pdb_candidates("x.pdb", None).unwrap(), [local]);
+    assert!(pdb_candidates("x.pdb:stream", None).is_err());
+}
+
 #[cfg(feature = "pdb-symbols")]
 fn load_pdb_symbols(
     cache: &mut SymbolCache,
@@ -795,20 +851,7 @@ fn load_pdb_symbols(
     expected: &PdbInfo,
     base_address: u64,
 ) -> Result<()> {
-    // Where the PDB may be: the RSDS path as written; its file name beside
-    // the module (an RSDS record that carries a bare name — rustc's, so
-    // every `cargo test` binary's — resolves there; wave 6 task 6); the
-    // file name in the current directory.
-    let rsds = Path::new(&expected.filename);
-    let file_name = rsds
-        .file_name()
-        .ok_or_else(|| anyhow!("Invalid PDB filename"))?;
-    let mut candidates = vec![rsds.to_path_buf()];
-    if let Some(directory) = module_path.and_then(|p| Path::new(p).parent()) {
-        candidates.push(directory.join(file_name));
-    }
-    candidates.push(Path::new(".").join(file_name));
-    let Some(mut pdb) = candidates
+    let Some(mut pdb) = pdb_candidates(&expected.filename, module_path)?
         .into_iter()
         .find_map(|path| open_matching_pdb(&path, expected))
     else {

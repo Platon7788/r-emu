@@ -8,6 +8,20 @@ named run, not necessarily the checkout you are using.
 The [integration status](REMU64-INTEGRATION-STATUS.md) records recent validated
 changes and what still blocks release of the source crates.
 
+## Security, 2026-12-03: opening a dump no longer reads your disk or the network
+
+Before this change, opening a hostile minidump could make Windows contact a network share named in the
+dump and offer it the user's NTLM credentials. No guest code had to run. Update before opening untrusted
+dumps.
+
+- **breaking:** `DiskImageOptions::new()` and `default()` look nowhere. `DiskImageOptions::searching()` is
+  the old default (the recorded path, then `_NT_SYMBOL_PATH`). `recorded_path(true)`, `nt_symbol_path(true)`
+  and `store(dir)` switch on the parts one by one.
+- `DumpWithDiskImages` and `module_image_from_disk` still search: their names ask for it.
+- A snapshot view over `OriginSet::CURRENT` never looks for a module's file.
+- A recorded module path or PDB path that leads off this machine (a share, a device) is refused. A drive
+  letter mapped to a network share is still opened after opting in; the user mapped it.
+
 ## FACTS 30 status (2026-11-10): published; the held-out judgement of x86 discovery FAILED — read before relying on x86 starts
 
 FACTS 30 is published at the owner's decision, before its x86 discovery passed the held-out run (S4). The API is what the rows below say; the S4 result changes no signature, no type and no default, and the fix that follows is a change of decisions inside `FunctionMap`, not of the API.
