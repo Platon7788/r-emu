@@ -615,7 +615,8 @@ impl ProbeReport {
             AddressWidth::Bits32 => 4,
             AddressWidth::Bits64 => 8,
         };
-        self.sp_after_minus_entry.map(|delta| delta - width)
+        self.sp_after_minus_entry
+            .map(|delta| delta.wrapping_sub(width))
     }
 }
 

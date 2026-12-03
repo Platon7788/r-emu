@@ -1262,7 +1262,7 @@ impl<'p> EnvState<'p> {
                 .collect(),
         };
         let sp_after_minus_entry =
-            (ending == ProbeEnding::Returned).then(|| sp_after as i64 - entry_sp as i64);
+            (ending == ProbeEnding::Returned).then(|| sp_after.wrapping_sub(entry_sp) as i64);
         let run_id = input
             .run_id
             .clone()

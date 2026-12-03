@@ -30,6 +30,22 @@ fn input(process: &PeProcess) -> ProbeInput<'static> {
     )
 }
 
+/// The guest picks RSP, so the report's arithmetic on it must hold for every
+/// value: this function returns with RSP at 1 << 63.
+#[test]
+fn a_function_returning_with_an_extreme_stack_pointer_is_reported() {
+    let mut code = vec![0x48, 0x8b, 0x0c, 0x24]; // mov rcx, [rsp]
+    code.extend([0x48, 0xb8]); // mov rax, imm64
+    code.extend((1u64 << 63).to_le_bytes());
+    code.extend([0x48, 0x89, 0xc4]); // mov rsp, rax
+    code.extend([0xff, 0xe1]); // jmp rcx
+    let process = process(true, &code);
+    let mut env = ProbeEnvironment::new(&process, process.image()).unwrap();
+    let report = probe_function(&mut env, &input(&process)).unwrap();
+    assert_eq!(report.ending, ProbeEnding::Returned);
+    assert!(report.callee_pop().is_some());
+}
+
 #[test]
 fn t_r0_sentinel_literals_and_guarded_scratch_slots() {
     let defaults = ProbeSentinels::default();

@@ -2488,7 +2488,7 @@ mod tests {
     #[test]
     fn nt_symbol_path_contributes_its_local_directories_and_nothing_remote() {
         let directories = nt_symbol_path_directories(
-            r"srv*C:\symbols*https://msdl.microsoft.com/download/symbols; D:\local ;cache*E:\cache;symsrv*symsrv.dll*F:\store*http://x",
+            r"srv*C:\symbols*https://msdl.microsoft.com/download/symbols; D:\local ;cache*E:\cache;symsrv*symsrv.dll*F:\store*http://x;srv*\\server\symbols;//server/symbols;//?/C:/../UNC/server/symbols;relative",
         );
         assert_eq!(
             directories,

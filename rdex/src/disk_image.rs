@@ -699,7 +699,9 @@ pub(crate) fn usable_file_name(name: &str) -> bool {
 
 /// The local directories `_NT_SYMBOL_PATH` names: plain elements, the
 /// caches of `srv*`/`symsrv*` elements, and `cache*` elements — every
-/// `*`-separated part that is not a URL or a DLL name. Nothing is fetched.
+/// `*`-separated part that is not a URL or a DLL name. Nothing is fetched. A
+/// folder on a share is left out too: every lookup there would tell that server
+/// a file name taken from the dump.
 pub(crate) fn nt_symbol_path_directories(value: &str) -> Vec<PathBuf> {
     let mut directories = Vec::new();
     for element in value.split(';').map(str::trim).filter(|e| !e.is_empty()) {
@@ -716,6 +718,11 @@ pub(crate) fn nt_symbol_path_directories(value: &str) -> Vec<PathBuf> {
             directories.push(PathBuf::from(part));
         }
     }
+    directories.retain(|directory| {
+        directory
+            .to_str()
+            .is_some_and(|path| openable_recorded_path(path).is_ok())
+    });
     directories
 }
 
