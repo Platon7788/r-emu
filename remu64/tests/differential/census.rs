@@ -3878,7 +3878,7 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 178;
 /// **1,669, measured on 2026-12-03**: seven rows from the two x87 regressions
 /// in `tests/x87_test.rs` (unmasked arithmetic exceptions, C1 after a
 /// rounding store); `handwritten_unchecked` fell by the same seven.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1669;
+const HAND_WRITTEN_ROW_FLOOR: usize = 1674;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.
