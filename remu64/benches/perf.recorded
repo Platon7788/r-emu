@@ -740,7 +740,17 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: 9bd4354f3e3abf04 52
+engine-digest: 01c9badc35dfc5bb 52
+note: **Re-digested 2026-12-03 (second time) after a measurement that found
+note: nothing moved.** The engine changed (a refused data access leaves RIP on
+note: its instruction; CALL, PUSHF and LEAVE commit RSP after their access; a
+note: handled invalid keeps the hook's RIP). Nine pinned runs of `cargo xtask
+note: bench` against this record all passed. Medians: decode_share 0.6300
+note: (+0.6%), straight_vs_hot 1.0704 (+1.0%), cold_vs_hot 1.7448 (+1.0%),
+note: modelled_share 1.2619 (+0.1%); hot_loop 26.73 ns. The first form of that
+note: change was NOT free: it failed this record (hot_loop +7 to 9%) and was
+note: reworked in 93af0cfd. The loop it slowed has no memory access, so it was
+note: code layout; watch it when editing the error arm of `step_inner`.
 note: **Re-digested 2026-12-03 after a measurement that found nothing moved.**
 note: The engine changed (atomic masked stores 58ec2097, unmasked x87
 note: exceptions and C1 1ac1b926), none of it on the stock workloads' path.
