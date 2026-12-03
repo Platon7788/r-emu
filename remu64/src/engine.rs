@@ -1733,7 +1733,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// error is the handler's.
     #[cold]
     #[inline(never)]
-    fn restart_refused_access(
+    pub(super) fn restart_refused_access(
         &mut self,
         error: EmulatorError,
         rip: u64,
@@ -1950,7 +1950,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                             }
                         }
                     }
-                    Err(e) => Err(self.restart_refused_access(e, rip, inst.len())),
+                    Err(e) => Err(e),
                 }
             }
             HookAction::Skip => {

@@ -93,7 +93,10 @@ impl<'a, H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionCont
             }
             self.engine.host_worker = Worker::Ready;
         }
-        result
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.restart_refused_access(error, rip, inst.len())),
+        }
     }
     pub(super) fn commit_precise_element(&mut self) {
         if self.engine.host_worker == Worker::InFlight {
