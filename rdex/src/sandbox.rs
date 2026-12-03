@@ -922,6 +922,7 @@ impl<'a> Sandbox<'a> {
             ending: None,
             import_args: [0; 2],
             this_args: Vec::new(),
+            repeated: 0,
             stack_log: Vec::new(),
             visited: HashSet::new(),
             visit_order: Vec::new(),
@@ -976,6 +977,8 @@ struct Hooks<'s, 'a, 'c, 'p> {
     sandbox: &'s Sandbox<'a>,
     overrides: HashMap<u64, Vec<(u64, u64)>>,
     stride: Stride<'c, 'p>,
+    /// REP elements repeated so far.
+    repeated: u64,
     steps: u64,
     pages: usize,
     calls: Vec<usize>,
@@ -1289,6 +1292,25 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
             });
         }
         Ok(HookAction::Continue)
+    }
+
+    /// A REP is one instruction and up to 2^64 elements. A run may repeat as
+    /// many as its page budget holds bytes, and a cancel is seen between them.
+    fn on_rep_iteration(
+        &mut self,
+        _engine: &Engine<OwnedMemory>,
+        _address: u64,
+    ) -> remu64::Result<HookAction> {
+        self.repeated += 1;
+        let ending = if self.stride.tick() {
+            Ending::Cancelled
+        } else if self.repeated > MAX_CERTIFICATE_PAGES as u64 * PAGE {
+            Ending::Steps
+        } else {
+            return Ok(HookAction::Continue);
+        };
+        self.ending.get_or_insert(ending);
+        Ok(HookAction::Stop)
     }
 
     fn on_mem_read(

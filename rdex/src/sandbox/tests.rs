@@ -278,6 +278,21 @@ fn int_29h_ends_the_run_with_its_vector_and_code_and_code_2_is_listed() {
     assert_eq!(sandbox.listed_ending(&run), Some(ListedEnding::FastFail));
 }
 
+/// One REP instruction is as much work as its count says. A run is bounded by
+/// the elements it repeats as well as by its instructions.
+#[test]
+fn a_run_that_only_repeats_is_ended_before_its_instruction_budget() {
+    let mut code = vec![0x48, 0xBE]; // mov rsi, the image's first code page
+    code.extend((BASE64 + 0x1000).to_le_bytes());
+    code.extend([0xB9, 0x00, 0x10, 0, 0]); // mov ecx, 0x1000
+    code.extend([0xF3, 0xAC]); // rep lodsb
+    code.extend([0x48, 0x81, 0xEE, 0x00, 0x10, 0, 0]); // sub rsi, 0x1000
+    code.extend([0xEB, 0xF0]); // back to the mov ecx
+    let (run, _) = run64(&code);
+    assert_eq!(run.ending, Ending::Steps, "{run:?}");
+    assert!(run.steps < MAX_CERTIFICATE_STEPS, "{} steps", run.steps);
+}
+
 #[test]
 fn another_fast_fail_code_or_another_interrupt_is_not_listed() {
     let (run, sandbox) = run64(&[0xB9, 0x07, 0, 0, 0, 0xCD, 0x29]);

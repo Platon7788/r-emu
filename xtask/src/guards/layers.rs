@@ -16,7 +16,7 @@ const LAYER_NAMES: [&str; 5] = ["foundation", "readers", "facts", "execution", "
 /// both) and its layer, an index into [`LAYER_NAMES`]. `lib.rs` is the
 /// crate root and is not a module here; a name it re-exports is placed
 /// in the module it comes from.
-const RDEX_LAYERS: &[(&str, usize)] = &[
+pub(super) const RDEX_LAYERS: &[(&str, usize)] = &[
     // 0 foundation: vocabulary and plumbing that know no file format.
     ("limits", 0),
     ("diagnostics", 0),
