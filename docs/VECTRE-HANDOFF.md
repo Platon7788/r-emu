@@ -26,6 +26,20 @@ dumps.
 - A recorded module path or PDB path that leads off this machine (a share, a device) is refused. A drive
   letter mapped to a network share is still opened after opting in; the user mapped it.
 
+## Emulate call (R34), 2026-12-03: `rdex::emulate`
+
+Feature `emulate`, off by default. "Run this function on these inputs and show what happened"; the
+[embedding guide](EMBEDDING.md#run-one-function-and-see-what-it-did) has the contract and an example.
+
+- `EmulationEnvironment::new(&process, &image, &options)`, then `env.call(&Call::new(entry, abi)…, &options)`.
+- Your changes 1-4 are in: freed contents, results for every ending, starting registers, `st0: Option`.
+- A cancel is `Err(ProbeRefusal::Cancelled)`, never a partial answer.
+- The API layer's copies and fills are listed as written. Its other writes are listed where they changed a byte,
+  so a structure it fills may appear as several short ranges.
+- `lstrlenA`, `lstrlenW`, `GetModuleFileNameA` and `GetModuleFileNameW` are modelled now, in the probe too. The last
+  two always answer `C:\` and the module's file name.
+- The cancel latency is not measured yet; the test is `emulate_call_stops_within_100_ms`.
+
 ## FACTS 30 status (2026-11-10): published; the held-out judgement of x86 discovery FAILED — read before relying on x86 starts
 
 FACTS 30 is published at the owner's decision, before its x86 discovery passed the held-out run (S4). The API is what the rows below say; the S4 result changes no signature, no type and no default, and the fix that follows is a change of decisions inside `FunctionMap`, not of the API.

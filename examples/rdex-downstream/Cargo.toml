@@ -16,6 +16,7 @@ rdex = { path = "../../rdex", default-features = false }
 rdex-defaults = ["rdex/default"]
 
 probe-oracle = ["rdex/oracle"]
+emulate = ["rdex/emulate"]
 
 [[example]]
 name = "guest_cancel"

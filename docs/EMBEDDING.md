@@ -152,6 +152,7 @@ same rdex revision can resolve different transitive versions.
 | `rdex/parallel` | Rayon-backed processing where supported; not parallel execution of one guest CPU. |
 | `rdex/cli` | Makes the command-line target buildable when selected and enables its argument parser. Depending on the library does not install the CLI. |
 | `rdex/serde` | Serde derives on supported result types; not a serialization guarantee for every type. |
+| `rdex/emulate` | Opt-in `rdex::emulate`: run one function on chosen inputs and see what it did. |
 | `rdex/oracle` | Opt-in function-probe API, including its cancellation path; not required by ordinary function calls. |
 
 Do not confuse host and guest requirements. These consumer checks run on
@@ -307,6 +308,44 @@ assert_eq!(convert(&mut fresh)?, 2);
 # check(false)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+## Run one function and see what it did
+
+`rdex::emulate` (feature `emulate`) runs a function you do not trust on inputs you
+choose: a string decryptor, an API hash, an unpacker. It lays the arguments, runs
+under limits, and returns the registers, every buffer, the API calls and the bytes
+the run wrote, freed memory included.
+
+```rust
+# #[cfg(feature = "emulate")]
+# fn example() -> Result<(), rdex::function_probe::ProbeRefusal> {
+use rdex::emulate::{Arg, Call, EmulateOptions, EmulationEnvironment};
+use rdex::function_probe::{ProbeAbi, ProbeEnding};
+# let (image, _, function) = rdex_downstream_smoke::example_image(false);
+// `image` is a PeProcess here; a MinidumpLoader and its module's PeImage work too.
+let options = EmulateOptions::new(); // `.with_cancel(probe)` to be able to stop it
+let mut env = EmulationEnvironment::new(&image, image.image(), &options)?;
+let run = env.call(&Call::new(function, ProbeAbi::Win64).arg(Arg::out(3)), &options)?;
+assert_eq!(run.ending, ProbeEnding::Returned);
+assert_eq!(run.buffers[0], [7, 8, 9]);
+# Ok(())
+# }
+# #[cfg(feature = "emulate")]
+# example().unwrap();
+```
+
+- **Look at `ending` first.** `written`, `buffers` and `calls` are filled for every
+  ending; `result` and `sp_delta` only for `Returned`. A decryptor that then calls an
+  API rdex does not model ends `StoppedAtUnmodelledImport` with its text in `written`.
+- **`written` is memory as it was at the end**, or at the free (`freed`). `rewritten`
+  says that some of the range was written more than once, so an earlier text may be gone.
+- **Nothing reaches the host:** no file, registry, network or process. The door has no
+  option to read DLLs from disk and does not read `_NT_SYMBOL_PATH`. A `process` that
+  you set up to look for files still does.
+- **Pass every pointer argument** as `Arg::buffer` or `Arg::out`. One you leave out faults.
+- **Nothing is kept between two calls**, and the same call gives the same answer.
+- The environment is not `Send`: one per thread. A run may hold about three times the
+  memory the guest touched.
 
 ## Start a fresh call from a process snapshot
 
