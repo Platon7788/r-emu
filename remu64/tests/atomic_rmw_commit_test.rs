@@ -453,10 +453,14 @@ fn run(case: Case, mode: Mode, backing: Backing, require_write: bool) {
         "ROW family={} backing={backing:?} mode={mode:?} outcome={outcome:?} flags={flags:#x} entry={:#x} regs={regs:?} rip={rip:#x} memory_result={memory_result:?} memory={memory:02x?} writes={:?} faults={:?}",
         case.name, case.entry, h.writes, h.faults
     );
+    let expected_rip = if outcome.is_err() {
+        CODE
+    } else {
+        CODE + case.code.len() as u64
+    };
     assert_eq!(
-        rip,
-        CODE + case.code.len() as u64,
-        "ordinary-error postdecode policy unchanged"
+        rip, expected_rip,
+        "a refused access leaves RIP on the instruction"
     );
     let mut lower = [0; 16];
     e.memory.read(DATA - 16, &mut lower).unwrap();
@@ -1041,7 +1045,14 @@ mod wide_crossing_controls {
             assert_eq!(view.flags, entry_flags(compare), "precommit ZF publication");
             assert_eq!(view.rip, CODE + 3, "preserve postdecode RIP policy");
         }
-        assert_eq!(engine.reg_read(Register::RIP), CODE + 3);
+        assert_eq!(
+            engine.reg_read(Register::RIP),
+            if action == Action::Refuse {
+                CODE
+            } else {
+                CODE + 3
+            }
+        );
         assert_eq!(engine.memory.read_u32(ADDRESS - 4).unwrap(), LOW_CANARY);
         assert_eq!(hooks.completions, 1, "repair must not reread the operand");
         assert_eq!(hooks.unmapped, backing == Backing::UnmapAfterRead);

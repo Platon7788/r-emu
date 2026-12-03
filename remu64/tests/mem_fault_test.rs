@@ -851,13 +851,9 @@ fn a_fault_hook_answering_stop_ends_the_run_cleanly_and_discards_the_error() {
     // so `Stop` has to set it exactly as `emu_stop()` would.
     assert!(engine.stop_requested());
     // The faulting instruction did not complete: the read never produced a
-    // value, so EAX is untouched. RIP is past it because `step` advances RIP
-    // before executing — a fault ends an instruction wherever it got to.
+    // value, so EAX is untouched, and RIP is on it, ready to be resumed.
     assert_eq!(engine.reg_read(Register::RAX), 0);
-    assert_eq!(
-        engine.reg_read(Register::RIP),
-        CODE + MOV_EAX_MEM_RDI.len() as u64
-    );
+    assert_eq!(engine.reg_read(Register::RIP), CODE);
 }
 
 /// `Declined` still propagates the original error, untouched.
@@ -1023,12 +1019,9 @@ fn a_read_of_an_unreadable_page_whose_protection_hook_stops_ends_the_run_cleanly
         "the page is mapped, so the mapping hook must stay out of it"
     );
     assert!(engine.stop_requested());
-    // The load never produced a value.
+    // The load never produced a value, and RIP is still on it.
     assert_eq!(engine.reg_read(Register::RAX), 0);
-    assert_eq!(
-        engine.reg_read(Register::RIP),
-        CODE + MOV_EAX_MEM_RDI.len() as u64
-    );
+    assert_eq!(engine.reg_read(Register::RIP), CODE);
 }
 
 /// `Stop` from `on_mem_fault` on a **data write** — `mem_write_with_hooks`'

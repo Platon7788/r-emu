@@ -1402,8 +1402,8 @@ impl ExceptionState {
 ///
 /// `fault_site` is the address of the instruction the engine was executing
 /// — the last `on_code` address — and `rip` the engine's instruction
-/// pointer as the error left it (past the instruction for an execute-time
-/// fault, on it for a decode-time or fetch one). Every row is measured
+/// pointer as the error left it (on the instruction for a refused access, a
+/// decode-time or a fetch fault; possibly past it for the others). Every row is measured
 /// except `#OF` (`into`, 32-bit only, `STATUS_INTEGER_OVERFLOW`) and the
 /// `#UD` of `syscall` outside 64-bit mode (`STATUS_ILLEGAL_INSTRUCTION`),
 /// which are the SDM's until a 32-bit case measures them — neither host

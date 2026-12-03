@@ -450,8 +450,7 @@ fn ip_relative_readonly_store_reports_the_translated_address_and_writes_nothing(
         ),
         "{err:?}"
     );
-    // Unlike REP, scalar execute-time faults keep the pre-advanced RIP (handoff H2-R).
-    assert_eq!(e.reg_read(Register::RIP), pc + 7);
+    assert_eq!(e.reg_read(Register::RIP), pc);
     assert_eq!(e.reg_read(Register::RAX), 0x1234_5678_89ab_cdef);
     assert_eq!(e.memory.read_u32(0x2000).unwrap(), 0);
 }

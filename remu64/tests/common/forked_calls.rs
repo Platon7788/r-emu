@@ -63,9 +63,9 @@ fn probe(child: &mut Fork, fail: bool) {
         result.unwrap();
     }
     let expected = if fail { 3.0f64 } else { 6.0 }.to_bits();
-    // A non-REP load that returns a data fault leaves the public Engine RIP
-    // past the decoded instruction. Its typed error identifies the data address.
-    assert_eq!(child.cpu.rip, if fail { STOP + 4 } else { STOP });
+    // STOP is where a successful call ends and where the failing load is: a
+    // refused access leaves RIP on its instruction.
+    assert_eq!(child.cpu.rip, STOP);
     assert_eq!(
         child.ymm_read(Register::YMM0),
         [u128::from(expected), u128::MAX]

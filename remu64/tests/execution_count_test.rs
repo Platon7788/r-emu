@@ -590,7 +590,10 @@ fn embedding_count_does_not_mask_a_last_slot_fault_or_redispatch_a_repair() {
             );
             assert_eq!(e.reg_read(Register::RAX), 0);
         }
-        assert_eq!(e.reg_read(Register::RIP), FIRST_UNMAPPED);
+        assert_eq!(
+            e.reg_read(Register::RIP),
+            if repair { FIRST_UNMAPPED } else { ip }
+        );
         assert_eq!(
             spy.events,
             [

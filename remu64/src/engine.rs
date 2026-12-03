@@ -1717,6 +1717,37 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         EmulatorError::EmulationStopped
     }
 
+    /// [`Self::hook_requested_stop`] for a hook that refused a data access, so
+    /// the instruction that made it can be restarted.
+    fn stop_at_access(&mut self) -> EmulatorError {
+        self.recovery.stopped_at_access = true;
+        self.hook_requested_stop()
+    }
+
+    /// Put RIP back on an instruction whose data access was refused, as the
+    /// hardware reports a `#PF`.
+    ///
+    /// RIP moves only if the sequential advance is still in it: a hook's
+    /// redirect and the restart a REP already arranged both stand. An
+    /// instruction that has transferred to its handler is not refused; the
+    /// error is the handler's.
+    #[cold]
+    #[inline(never)]
+    fn restart_refused_access(&mut self, error: &EmulatorError, rip: u64, len: usize) {
+        let refused = match error {
+            EmulatorError::UnmappedMemory { kind, .. }
+            | EmulatorError::PermissionDenied { kind, .. } => *kind != AccessKind::Fetch,
+            EmulatorError::EmulationStopped => self.recovery.stopped_at_access,
+            _ => false,
+        };
+        if refused
+            && self.engine.work.phase == Phase::Scalar
+            && self.engine.cpu.rip == self.next_ip(rip, len)
+        {
+            self.engine.cpu.rip = rip;
+        }
+    }
+
     /// `rip + len`, the way the architecture does it: wrapping, and within the
     /// current mode's instruction-pointer width.
     ///
@@ -1912,7 +1943,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                             }
                         }
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        self.restart_refused_access(&e, rip, inst.len());
+                        Err(e)
+                    }
                 }
             }
             HookAction::Skip => {
@@ -1964,7 +1998,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     }),
                     // Declined, and the run is to end cleanly rather than
                     // report it.
-                    FaultOutcome::Stop => Err(self.hook_requested_stop()),
+                    FaultOutcome::Stop => Err(self.stop_at_access()),
                 }
             }
             Err(EmulatorError::PermissionDenied {
@@ -1985,7 +2019,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         size: fault_size,
                         kind: AccessKind::Read,
                     }),
-                    FaultOutcome::Stop => Err(self.hook_requested_stop()),
+                    FaultOutcome::Stop => Err(self.stop_at_access()),
                 }
             }
             Err(e) => Err(e),
@@ -2200,7 +2234,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         match action {
             FaultOutcome::Handled => Ok(()),
             FaultOutcome::Declined => Err(error.with_access_kind(kind)),
-            FaultOutcome::Stop => Err(self.hook_requested_stop()),
+            FaultOutcome::Stop => Err(self.stop_at_access()),
         }
     }
 

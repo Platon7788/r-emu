@@ -1354,6 +1354,221 @@ mod rep_state_at_a_fault {
         );
     }
 
+    /// A single data access refused in the middle of an ordinary instruction,
+    /// asked of the host and then of remu64.
+    ///
+    /// The host reports such a fault *on* the instruction with nothing
+    /// committed. Each row compares everything the captured `CONTEXT` carries
+    /// (RAX, RCX, RSI, RDI, RSP, the status flags), the faulting access and the
+    /// writable page, and reports where each engine left the instruction
+    /// pointer. Every row is collected before anything is asserted.
+    ///
+    /// A refused access *to the stack itself* is not here: the kernel writes
+    /// its exception record below RSP, so such a fault ends this process
+    /// instead of reaching the handler.
+    #[test]
+    fn scalar_accesses_at_a_guard_page() {
+        use crate::state::{RAX_INDEX, RCX_INDEX, RDI_INDEX, RSI_INDEX, RSP_INDEX};
+        use iced_x86::code_asm::*;
+
+        let forms: Vec<(&str, u64, Vec<u8>)> = vec![
+            ("mov r32,m", 4, crate::asm(|a| a.mov(eax, dword_ptr(rdi)))),
+            ("mov m,r32", 4, crate::asm(|a| a.mov(dword_ptr(rdi), eax))),
+            ("mov m,r64", 8, crate::asm(|a| a.mov(qword_ptr(rdi), rax))),
+            (
+                "mov m,imm",
+                4,
+                crate::asm(|a| a.mov(dword_ptr(rdi), 0x1234)),
+            ),
+            ("movzx", 2, crate::asm(|a| a.movzx(eax, word_ptr(rdi)))),
+            ("add r,m", 4, crate::asm(|a| a.add(eax, dword_ptr(rdi)))),
+            ("add m,r", 4, crate::asm(|a| a.add(dword_ptr(rdi), eax))),
+            ("adc m,r", 8, crate::asm(|a| a.adc(qword_ptr(rdi), rax))),
+            ("cmp m,r", 4, crate::asm(|a| a.cmp(dword_ptr(rdi), eax))),
+            ("inc m", 4, crate::asm(|a| a.inc(dword_ptr(rdi)))),
+            ("neg m", 4, crate::asm(|a| a.neg(dword_ptr(rdi)))),
+            ("not m", 4, crate::asm(|a| a.not(dword_ptr(rdi)))),
+            ("shl m,cl", 4, crate::asm(|a| a.shl(dword_ptr(rdi), cl))),
+            ("rcr m,cl", 4, crate::asm(|a| a.rcr(dword_ptr(rdi), cl))),
+            ("bts m,imm", 4, crate::asm(|a| a.bts(dword_ptr(rdi), 3))),
+            ("setc m", 1, crate::asm(|a| a.setc(byte_ptr(rdi)))),
+            ("xchg m,r", 8, crate::asm(|a| a.xchg(qword_ptr(rdi), rax))),
+            ("xadd m,r", 8, crate::asm(|a| a.xadd(qword_ptr(rdi), rax))),
+            ("cmpxchg", 4, crate::asm(|a| a.cmpxchg(dword_ptr(rdi), ecx))),
+            ("mul m", 4, crate::asm(|a| a.mul(dword_ptr(rdi)))),
+            ("div m", 4, crate::asm(|a| a.div(dword_ptr(rdi)))),
+            ("push m", 8, crate::asm(|a| a.push(qword_ptr(rdi)))),
+            ("pop m", 8, crate::asm(|a| a.pop(qword_ptr(rdi)))),
+            ("call m", 8, crate::asm(|a| a.call(qword_ptr(rdi)))),
+            ("jmp m", 8, crate::asm(|a| a.jmp(qword_ptr(rdi)))),
+            ("stosd", 4, crate::asm(|a| a.stosd())),
+            ("movsd", 4, crate::asm(|a| a.movsd())),
+            ("scasd", 4, crate::asm(|a| a.scasd())),
+            ("cmpsd", 4, crate::asm(|a| a.cmpsd())),
+        ];
+        let stack = vec![0u8; STACK_HI - STACK_LO];
+        let guards = [
+            ("noaccess", Guarded::new(), false),
+            ("readonly", Guarded::with_read_only_upper_guard(), true),
+        ];
+        let seed = seed_page();
+        let mut table = Vec::new();
+        let mut state_mismatches = Vec::new();
+        let mut rip_mismatches = Vec::new();
+        let mut rmw_reported_as_read = 0usize;
+        let mut host_faults = 0usize;
+        for (name, width, bytes) in &forms {
+            let mut oracle = NativeOracle::new();
+            oracle.compile(bytes, false).unwrap();
+            for (guard_name, region, read_only) in &guards {
+                // A readable target would be branched to, not refused.
+                if *read_only && matches!(*name, "call m" | "jmp m") {
+                    continue;
+                }
+                // Wholly in the guard, then cut by it when it can be.
+                for in_page in [0, width / 2]
+                    .into_iter()
+                    .take(if *width == 1 { 1 } else { 2 })
+                {
+                    region.install(&seed);
+                    let mut input = X86State::zeroed();
+                    input.gpr[RAX_INDEX] = 0xAABB_CCDD_1122_3344;
+                    input.gpr[RCX_INDEX] = 0x5566_7788_99AA_BB03;
+                    input.gpr[RSI_INDEX] = region.mid() + 0x40;
+                    input.gpr[RDI_INDEX] = region.end() - in_page;
+                    input.gpr[RSP_INDEX] = oracle.stack_pointer();
+                    input.rflags = RFLAGS_BASE | CF | AF | SF | OF;
+                    let _ = oracle.run(&input, &stack);
+                    let host_page = region.snapshot();
+                    let Some(host) = oracle.last_fault() else {
+                        // A read of the read-only guard succeeds.
+                        continue;
+                    };
+                    // The read-only guard satisfies the read, and then DIV
+                    // faults on the quotient: not a refused access.
+                    let Some(access) = host.access else {
+                        continue;
+                    };
+                    host_faults += 1;
+
+                    let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode64);
+                    let rw = Permission::READ | Permission::WRITE;
+                    let page = PAGE as usize;
+                    let stack_top = input.gpr[RSP_INDEX];
+                    engine.memory.map(CODE, page, Permission::ALL).unwrap();
+                    engine.memory.map(region.mid(), page, rw).unwrap();
+                    if *read_only {
+                        engine
+                            .memory
+                            .map(region.end(), page, Permission::READ)
+                            .unwrap();
+                    }
+                    engine
+                        .memory
+                        .map((stack_top & !(PAGE - 1)) - PAGE, 3 * page, rw)
+                        .unwrap();
+                    engine.memory.write(CODE, bytes).unwrap();
+                    engine.memory.write(region.mid(), &seed).unwrap();
+                    engine.reg_write(Register::RAX, input.gpr[RAX_INDEX]);
+                    engine.reg_write(Register::RCX, input.gpr[RCX_INDEX]);
+                    engine.reg_write(Register::RSI, input.gpr[RSI_INDEX]);
+                    engine.reg_write(Register::RDI, input.gpr[RDI_INDEX]);
+                    engine.reg_write(Register::RSP, stack_top);
+                    engine.reg_write(Register::RFLAGS, input.rflags);
+                    let result = engine.emu_start(CODE, CODE + bytes.len() as u64, 0, 1);
+                    let remu_access = match &result {
+                        Err(
+                            EmulatorError::UnmappedMemory { address, kind, .. }
+                            | EmulatorError::PermissionDenied { address, kind, .. },
+                        ) => Some((u64::from(*kind == AccessKind::Write), *address)),
+                        _ => None,
+                    };
+                    let mut engine_page = vec![0u8; page];
+                    engine.memory.read(region.mid(), &mut engine_page).unwrap();
+
+                    let mut wrong = Vec::new();
+                    let flags = engine.reg_read(Register::RFLAGS) & STATE_FLAGS;
+                    for (what, h, r) in [
+                        ("rax", host.rax, engine.reg_read(Register::RAX)),
+                        ("rcx", host.rcx, engine.reg_read(Register::RCX)),
+                        ("rsi", host.rsi, engine.reg_read(Register::RSI)),
+                        ("rdi", host.rdi, engine.reg_read(Register::RDI)),
+                        ("rsp", host.rsp.unwrap(), engine.reg_read(Register::RSP)),
+                        ("flags", u64::from(host.eflags) & STATE_FLAGS, flags),
+                    ] {
+                        if h != r {
+                            wrong.push(format!("{what} host {h:#x} remu64 {r:#x}"));
+                        }
+                    }
+                    if host_page != engine_page {
+                        wrong.push("page".into());
+                    }
+                    // Open difference, pinned below: a read-modify-write of an
+                    // absent page is a write to the hardware and the read it
+                    // begins with to remu64.
+                    if access.kind == 1 && remu_access == Some((0, access.address)) {
+                        rmw_reported_as_read += 1;
+                    } else if remu_access != Some((access.kind, access.address)) {
+                        wrong.push(format!(
+                            "access host {} {:#x} remu64 {result:?}",
+                            access.name(),
+                            access.address
+                        ));
+                    }
+                    assert_eq!(host.rip, host.address, "the host is on the instruction");
+                    let rip = engine.reg_read(Register::RIP).wrapping_sub(CODE);
+                    let row = format!(
+                        "{name:10} {guard_name:8} in_page={in_page} rip=+{rip} {}",
+                        if wrong.is_empty() {
+                            "state agrees".to_string()
+                        } else {
+                            wrong.join("; ")
+                        }
+                    );
+                    if !wrong.is_empty() {
+                        state_mismatches.push(row.clone());
+                    }
+                    if rip != 0 {
+                        rip_mismatches.push(row.clone());
+                    }
+                    table.push(row);
+                }
+            }
+        }
+        for row in &table {
+            println!("{row}");
+        }
+        println!(
+            "scalar faults: {} rows, {host_faults} host faults, {} differ beyond RIP, {} leave RIP off the instruction",
+            table.len(),
+            state_mismatches.len(),
+            rip_mismatches.len()
+        );
+        assert!(host_faults > 0, "the guard pages are not guarding");
+        assert!(
+            rip_mismatches.is_empty(),
+            "{} of {} rows leave RIP off the refused instruction:
+{}",
+            rip_mismatches.len(),
+            table.len(),
+            rip_mismatches.join(
+                "
+"
+            )
+        );
+        assert_eq!(
+            rmw_reported_as_read, 22,
+            "the read-modify-write rows whose access kind differs from the host's moved"
+        );
+        assert!(
+            state_mismatches.is_empty(),
+            "{} of {} rows disagree with the host beyond RIP:\n{}",
+            state_mismatches.len(),
+            table.len(),
+            state_mismatches.join("\n")
+        );
+    }
+
     /// Whether the host's CPUID vendor string is `AuthenticAMD`, read the way
     /// `alignment_rule.rs` reads it.
     fn host_is_authentic_amd() -> bool {

@@ -1608,3 +1608,181 @@ fn isa_surface_matches_the_expectation_file() {
     );
     panic!("{msg}");
 }
+
+// ---------------------------------------------------------------------------
+// A refused data access
+// ---------------------------------------------------------------------------
+
+/// What a layout makes of the operand page and of the stack page.
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    name: &'static str,
+    data: Option<Permission>,
+    stack: Option<Permission>,
+    /// How many bytes of the operand, and of the stack below RSP, are still on
+    /// a mapped page before an absent one begins. Zero: not cut.
+    cut: u64,
+}
+
+/// An instruction whose data access is refused has changed nothing: not a
+/// register, not a flag, not RIP, not a byte of memory. That is what makes
+/// resuming at RIP, after repairing the page, correct.
+///
+/// The host oracle (`scalar_accesses_at_a_guard_page`) proves this against the
+/// hardware for a hand-picked roster. This asks every claimed encoding, in both
+/// operand shapes, and includes refusals by the stack, which cannot be asked of
+/// the host at all.
+#[test]
+fn a_refused_data_access_changes_nothing() {
+    const STACK: u64 = 0x8_0000;
+    const PAGE: usize = 0x1000;
+    let rw = Permission::READ | Permission::WRITE;
+    let mut layouts = vec![
+        Layout {
+            name: "nothing mapped",
+            data: None,
+            stack: None,
+            cut: 0,
+        },
+        Layout {
+            name: "no data",
+            data: None,
+            stack: Some(rw),
+            cut: 0,
+        },
+        Layout {
+            name: "no stack",
+            data: Some(rw),
+            stack: None,
+            cut: 0,
+        },
+        Layout {
+            name: "read-only",
+            data: Some(Permission::READ),
+            stack: Some(Permission::READ),
+            cut: 0,
+        },
+    ];
+    layouts.extend([2, 6, 12, 28, 60, 100, 300].map(|cut| Layout {
+        name: "cut by a page edge",
+        data: Some(rw),
+        stack: Some(rw),
+        cut,
+    }));
+    let advertised = Advertised::measure();
+    let mut refused = 0usize;
+    let mut torn: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for sweep in [Sweep::Bits64, Sweep::Bits32] {
+        for code in Code::values().filter(|&c| is_claimed(c, sweep, &advertised)) {
+            for shape in [Shape::Reg, Shape::Mem] {
+                let Ok((bytes, mnemonic)) = encoded(code, sweep, shape) else {
+                    continue;
+                };
+                // A gather clears the part of its mask past its elements before
+                // the first load (SDM, MASK[MAXVL-1:..] := 0), so that part
+                // starts clear. Every other instruction starts full, which
+                // catches one that zeroes its destination too early.
+                let seed = if format!("{mnemonic:?}").contains("gather") {
+                    [u128::from(u64::MAX), 0]
+                } else {
+                    [u128::MAX; 2]
+                };
+                for &layout in &layouts {
+                    let mut engine: Engine<remu64::OwnedMemory<0x1000>, 0x1000> =
+                        Engine::new(sweep.engine_mode());
+                    let memory = &mut engine.memory;
+                    memory.map(CODE_BASE, PAGE, Permission::ALL).unwrap();
+                    if let Some(p) = layout.data {
+                        memory.map(SCRATCH_MID - PAGE as u64, 2 * PAGE, p).unwrap();
+                    }
+                    if let Some(p) = layout.stack {
+                        memory.map(STACK - PAGE as u64, 2 * PAGE, p).unwrap();
+                    }
+                    memory.write(CODE_BASE, &bytes).unwrap();
+                    for reg in 0..16 {
+                        engine.cpu.regs[reg] = if layout.cut == 0 {
+                            SCRATCH_MID
+                        } else {
+                            SCRATCH_MID + PAGE as u64 - layout.cut
+                        };
+                    }
+                    engine.cpu.regs[4] = if layout.cut == 0 {
+                        STACK
+                    } else {
+                        STACK - PAGE as u64 + layout.cut
+                    };
+                    for ymm in engine.cpu.ymm_regs.iter_mut().take(16) {
+                        // Every mask element exactly full, so masked forms access.
+                        *ymm = seed;
+                    }
+                    engine.cpu.segments.cs.selector = 0x33;
+                    engine.cpu.rip = CODE_BASE;
+                    let before = format!("{:?}", engine.cpu);
+                    let result = engine.emu_start(CODE_BASE, 0, 0, 1);
+                    let Err(
+                        EmulatorError::UnmappedMemory { kind, .. }
+                        | EmulatorError::PermissionDenied { kind, .. },
+                    ) = result
+                    else {
+                        continue;
+                    };
+                    if kind == remu64::AccessKind::Fetch {
+                        continue;
+                    }
+                    refused += 1;
+                    let after = format!("{:?}", engine.cpu);
+                    let mut what = Vec::new();
+                    if engine.cpu.rip != CODE_BASE {
+                        what.push("rip");
+                    }
+                    if after != before {
+                        let mut rewound = engine.cpu.clone();
+                        rewound.rip = CODE_BASE;
+                        if format!("{rewound:?}") != before {
+                            what.push("cpu");
+                        }
+                    }
+                    for (at, mapped) in [(SCRATCH_MID, layout.data), (STACK, layout.stack)] {
+                        if mapped.is_some() {
+                            let mut page = vec![0u8; 2 * PAGE];
+                            engine.memory.read(at - PAGE as u64, &mut page).unwrap();
+                            if page.iter().any(|&b| b != 0) {
+                                what.push("memory");
+                            }
+                        }
+                    }
+                    if !what.is_empty() {
+                        torn.entry(format!("{} {code:?} {}", sweep.tag(), what.join("+")))
+                            .or_default()
+                            .push(format!("{} {} ({kind:?})", layout.name, layout.cut));
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "refused data accesses: {refused}, encodings that changed state: {}",
+        torn.len()
+    );
+    for (row, layouts) in &torn {
+        println!("  {row}: {}", layouts.join(", "));
+    }
+    assert!(
+        refused > 5_000,
+        "only {refused} refusals; the layouts are not refusing"
+    );
+    // These push several words, and the ones that fit are stored before the one
+    // that does not. They lie below ESP, which has not moved, and a restart
+    // stores the same words again.
+    let stored_below_esp = [
+        "CODE32 Call_ptr1616 memory",
+        "CODE32 Call_ptr1632 memory",
+        "CODE32 Pushad memory",
+        "CODE32 Pushaw memory",
+    ];
+    assert_eq!(
+        torn.keys().map(String::as_str).collect::<Vec<_>>(),
+        stored_below_esp,
+        "the encodings that change state before a refused access moved"
+    );
+}

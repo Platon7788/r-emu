@@ -398,14 +398,15 @@ pub enum XcrOutcome {
 /// is precisely why the outcome has to say it. Such a hook still ends the run
 /// with the fault's `Err`, and the flag it set is simply visible afterwards.
 ///
-/// One caveat, and it is the same for `Stop` as for `Declined`: a fault raised
-/// **during** an instruction aborts that instruction. It does not run to
-/// completion, it may already have applied part of its effect, and RIP is left
-/// past it (`step` advances RIP before executing). That is the one place the
-/// "instructions are never torn in half" rule above does not hold — a failing
-/// access ends the instruction wherever it got to, and choosing `Stop` only
-/// changes what the *run* returns. Halting without tearing anything is what
-/// [`Engine::emu_stop`] from an ordinary hook is for.
+/// A refused **data access** aborts its instruction, the same for `Stop` as for
+/// `Declined`, and RIP is put back on that instruction, where the hardware
+/// reports a `#PF`. Repair the page and resume from RIP to run it. Inside the
+/// hook itself RIP still reads as the next instruction, and a hook that writes
+/// RIP keeps its redirect. An instruction that commits in steps restarts from
+/// what it has done: a REP from its updated count and pointers, a gather from
+/// its updated mask. Other faults raised during an instruction (`#DE`, a
+/// privileged instruction, an encoding remu64 does not execute) may still leave
+/// RIP past it; see [`on_invalid`](Self::on_invalid).
 ///
 /// ### Five more outcomes, which are not this contract
 ///

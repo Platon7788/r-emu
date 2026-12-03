@@ -1300,9 +1300,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let sp_width = self.engine.stack_width();
         let rsp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
         let new_rsp = mask_to_width(rsp.wrapping_sub(width as u64), sp_width);
-        self.write_stack_reg(Register::RSP, new_rsp, sp_width);
-
+        // Store first, as PUSH does: a refused store leaves RSP where it was.
         self.write_memory_sized(new_rsp, rflags_value, width)?;
+        self.write_stack_reg(Register::RSP, new_rsp, sp_width);
 
         Ok(())
     }

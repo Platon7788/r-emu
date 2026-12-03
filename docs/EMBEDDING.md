@@ -366,20 +366,22 @@ worker isolation policy. Inspect typed causes rather than error text:
 
 **Retrying a scalar memory access through the direct engine API.** The
 `address` in a data-read or data-write error is the failing **data byte**, not
-the instruction to retry. Keep the instruction-start PC separately (the
-`on_code` address for a multi-instruction run). Do not infer it by subtracting
-a guessed instruction length. In a 32-bit guest, failed scalar MOV loads and
-stores and a PUSH with an unreadable source left EIP *after* the instruction
-in Remu64; Unicorn 2.1.4 left EIP *on* it. The error kind, byte and width
-agreed in all 12 checks (three forms, two page failures, two inputs).
+the instruction to retry. The instruction to retry is at RIP: a refused data
+access leaves RIP on its instruction, as the processor does. Supply the missing
+data or correct the page's permissions, then resume from RIP.
 
-For those operations, supplying the missing guest data or correcting its
-permissions and starting at the saved PC produced matching registers and
-pages. Only retry when the page contents and access rights are known and no
-already-committed work would be repeated. This is not a generic rollback
-guarantee for other instructions, external hooks or Windows exception
-dispatch. In particular, a partially completed REP has its own restart
-contract: keep its updated count and pointers.
+Before 2026-12-03 RIP was left *after* the instruction, and resuming from it
+skipped the access. Code that saved the `on_code` address and restarts there
+keeps working. Code that subtracted an instruction length from RIP must stop.
+
+A refused access has changed no register, flag or memory byte. That is checked
+for every encoding the engine executes (`isa_surface.rs`) and against the host
+for a roster of scalar forms (`differential/veh.rs`). Two kinds of instruction
+commit in steps and restart from what they have done: a partially completed REP
+keeps its updated count and pointers, and a gather keeps its updated mask. In
+32-bit code PUSHA and a direct far CALL may have stored some of their words
+below ESP, which has not moved; a restart stores them again. The guarantee does
+not cover the side effects of external hooks.
 
 Run from the checkout root after provisioning dependencies. The quickstart
 executes the Rust example above on two in-memory guest images, in both profiles:

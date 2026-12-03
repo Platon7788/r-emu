@@ -574,7 +574,7 @@ parent's *current* registers and dirty pages, clone the configured
 the base before sharing it through `Arc`; perform later writes through
 `engine.memory` (the CoW layer), not the shared base. A completed store
 before a later guest error is still visible in that child, not in its parent
-or sibling. In this example the failing non-REP load leaves the child RIP past
+or sibling. In this example the failing non-REP load leaves the child RIP on
 the load, not at the data address reported in the error. Drop the child to
 discard the whole call. Do not use
 `reset_to_base()` to return to a fork point: it also drops changes inherited

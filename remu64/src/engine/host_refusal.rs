@@ -29,6 +29,8 @@ pub(super) struct Saved {
 pub(super) struct Recovery {
     saved: Option<Box<Saved>>,
     repaired: bool,
+    /// A hook answered this step's refused data access with `Stop`.
+    pub(super) stopped_at_access: bool,
 }
 impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// After an opaque callback may have observed a refused operation, this
@@ -115,6 +117,7 @@ impl<'a, H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionCont
     }
     pub(super) fn begin_step(&mut self) {
         self.recovery.repaired = false;
+        self.recovery.stopped_at_access = false;
     }
     pub(super) fn check_step(&mut self, result: Result<bool>) -> Result<bool> {
         if result.as_ref().is_err_and(is_host) && !self.recovery.repaired {

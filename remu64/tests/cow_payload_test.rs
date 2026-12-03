@@ -366,16 +366,10 @@ fn an_external_client_can_retry_a_declined_scalar_store() {
             assert_eq!(site.0, Some((pc, 2)));
             assert_eq!(e.memory.read_u32(0x2ffc).unwrap(), 0xa5a5a5a5);
             e.memory.map(0x3000, P, Permission::ALL).unwrap();
-            // The stop address was the next instruction. Using the saved RIP
-            // therefore returns success *without* issuing the store.
-            let next = e.reg_read(Register::RIP);
-            assert_eq!(next, pc + 2);
-            e.emu_start(next, pc + 2, 0, 1).unwrap();
-            assert_eq!(
-                e.memory.read_u32(dst).unwrap(),
-                if dst == 0x2ffe { 0xa5a5 } else { 0 }
-            );
-            let (fault_ip, _) = site.0.unwrap();
+            // RIP is on the store, so resuming from it issues the store. When
+            // it was past it, the same resume returned success without one.
+            let fault_ip = e.reg_read(Register::RIP);
+            assert_eq!(fault_ip, pc);
             // Allow the two-page transaction to detach any shared page.
             e.set_host_byte_limit(Some(4 * P as u64)).unwrap();
             e.emu_start(fault_ip, pc + 2, 0, 1).unwrap();

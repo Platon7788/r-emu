@@ -426,8 +426,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let return_addr = inst.next_ip();
         let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
         let new_sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
-        self.write_stack_reg(Register::RSP, new_sp, sp_width);
+        // Store first, as PUSH does: a refused store leaves RSP where it was.
         self.write_memory_sized(new_sp, return_addr, slot)?;
+        self.write_stack_reg(Register::RSP, new_sp, sp_width);
 
         // Update RIP to target
         self.engine.cpu.write_reg(Register::RIP, target);
@@ -684,14 +685,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let slot = enter_leave_width(inst);
         let sp_width = self.engine.stack_width();
 
-        // (E/R)SP <- (E/R)BP, at the stack-address size.
-        let rbp_value = mask_to_width(self.engine.cpu.read_reg(Register::RBP), sp_width);
-        self.write_stack_reg(Register::RSP, rbp_value, sp_width);
+        // (E/R)SP <- (E/R)BP, at the stack-address size. Committed only after
+        // the pop below succeeds: a refused load leaves RSP where it was.
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RBP), sp_width);
 
-        // Pop (E/R)BP from the address (E/R)SP now holds, `slot` bytes wide —
-        // this is the half the `66h` prefix governs, so a `leavew` writes BP
-        // and leaves the rest of RBP alone.
-        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        // Pop (E/R)BP from there, `slot` bytes wide — this is the half the
+        // `66h` prefix governs, so a `leavew` writes BP and leaves the rest of
+        // RBP alone.
         let old_rbp = self.read_memory_sized(sp, slot)?;
         self.write_stack_reg(Register::RBP, old_rbp, slot);
 

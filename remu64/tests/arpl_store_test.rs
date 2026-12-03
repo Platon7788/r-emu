@@ -83,8 +83,8 @@ fn conditional_word_store_matches_win32_access_and_flags() {
                                     !outcome,
                                     flags != hex(11),
                                     u64::from(value) != hex(12),
-                                    // Ordinary data faults follow the public postdecode RIP convention.
-                                    ip != PC + bytes.len() as u64,
+                                    // A refused access leaves RIP on the instruction.
+                                    ip != if fault { PC } else { PC + bytes.len() as u64 },
                                 ];
                                 for (counter, bit) in errors.iter_mut().zip(wrong) {
                                     *counter += usize::from(bit);
@@ -176,12 +176,13 @@ fn callbacks_see_entry_flags_before_the_conditional_word_store() {
             e.reg_read(Register::RFLAGS) & MASK,
             if repaired { 0x41 } else { 0 }
         );
-        // Ordinary data faults leave the decoded fall-through in RIP. Retry
-        // explicitly from the saved instruction address, not the fall-through.
-        assert_eq!(e.reg_read(Register::RIP), PC + 2);
+        // Declined or stopped, RIP is on the instruction, so resuming there
+        // after the repair runs the store.
+        let ip = e.reg_read(Register::RIP);
+        assert_eq!(ip, if repaired { PC + 2 } else { PC });
         if !repaired {
             e.memory.protect(DATA + 4096, 4096, RW).unwrap();
-            e.emu_start(PC, PC + 2, 0, 1).unwrap();
+            e.emu_start(ip, PC + 2, 0, 1).unwrap();
             assert_eq!(e.memory.read_u16(addr).unwrap(), 0xc023);
             assert_eq!(e.reg_read(Register::RFLAGS) & MASK, 0x40);
         }

@@ -361,10 +361,14 @@ fn run(case: Case, mode: Mode, backing: Backing) {
         "ROW family={} backing={backing:?} mode={mode:?} outcome={result:?} entry_flags={entry:#x} after_flags={flags:#x} rip={rip:#x} destination={destination:?} writes={:?} faults={:?}",
         case.name, hooks.writes, hooks.faults
     );
+    let expected_rip = if result.is_err() {
+        CODE
+    } else {
+        CODE + case.code.len() as u64
+    };
     assert_eq!(
-        rip,
-        CODE + case.code.len() as u64,
-        "retain ordinary-error postdecode RIP policy"
+        rip, expected_rip,
+        "a refused access leaves RIP on the instruction"
     );
     assert_eq!(hooks.writes.len(), 1);
     assert_eq!(
