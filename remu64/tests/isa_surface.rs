@@ -1699,13 +1699,11 @@ fn a_refused_data_access_changes_nothing() {
                         memory.map(STACK - PAGE as u64, 2 * PAGE, p).unwrap();
                     }
                     memory.write(CODE_BASE, &bytes).unwrap();
-                    for reg in 0..16 {
-                        engine.cpu.regs[reg] = if layout.cut == 0 {
-                            SCRATCH_MID
-                        } else {
-                            SCRATCH_MID + PAGE as u64 - layout.cut
-                        };
-                    }
+                    engine.cpu.regs = [if layout.cut == 0 {
+                        SCRATCH_MID
+                    } else {
+                        SCRATCH_MID + PAGE as u64 - layout.cut
+                    }; 16];
                     engine.cpu.regs[4] = if layout.cut == 0 {
                         STACK
                     } else {
