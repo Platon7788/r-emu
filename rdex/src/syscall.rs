@@ -153,7 +153,7 @@ pub fn integer_argument(
     match abi.integer_registers().get(index) {
         Some(&register) => engine.try_reg_read(register),
         None => {
-            let address = entry_rsp + abi.stack_offset(index);
+            let address = entry_rsp.wrapping_add(abi.stack_offset(index));
             match abi {
                 // A 32-bit slot is four bytes and is read as four: an 8-byte
                 // read here would return this argument glued to the next one,

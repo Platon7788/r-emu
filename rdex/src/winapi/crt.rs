@@ -781,6 +781,29 @@ pub fn wcslen(call: &mut ApiCall<'_>) -> Result<u64> {
     }
 }
 
+/// `lstrlen` catches its own access violation, so what cannot be read has
+/// length 0, the null pointer included.
+fn lstrlen(call: &mut ApiCall<'_>, width: Width) -> Result<u64> {
+    use remu64::EmulatorError::{PermissionDenied, UnmappedMemory};
+    let s = call.arg(0)?;
+    match scan_length(call.engine_ref(), width, s) {
+        Ok(Some(length)) => Ok(length),
+        Ok(None) => Err(runaway(call, s)),
+        Err(UnmappedMemory { .. } | PermissionDenied { .. }) => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
+/// `int lstrlenA(LPCSTR lpString)`.
+pub fn lstrlen_a(call: &mut ApiCall<'_>) -> Result<u64> {
+    lstrlen(call, Width::Byte)
+}
+
+/// `int lstrlenW(LPCWSTR lpString)`.
+pub fn lstrlen_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    lstrlen(call, Width::Wide)
+}
+
 /// The shape every comparison handler below has: read two pointers and an
 /// optional count, walk, and sign-extend the answer into RAX because the C
 /// return type is `int`.

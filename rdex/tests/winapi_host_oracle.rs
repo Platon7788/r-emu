@@ -341,6 +341,8 @@ mod oracle {
             pub fn HeapReAlloc(heap: Handle, flags: u32, block: *mut u8, bytes: usize) -> *mut u8;
             pub fn GetLastError() -> u32;
             pub fn SetLastError(code: u32);
+            pub fn lstrlenA(text: *const u8) -> i32;
+            pub fn lstrlenW(text: *const u16) -> i32;
             pub fn VirtualAlloc(address: *mut u8, bytes: usize, kind: u32, protect: u32)
             -> *mut u8;
             pub fn VirtualFree(address: *mut u8, bytes: usize, kind: u32) -> i32;
@@ -357,6 +359,7 @@ mod oracle {
             ) -> usize;
             pub fn GetModuleHandleW(name: *const u16) -> Handle;
             pub fn GetModuleFileNameW(module: Handle, buffer: *mut u16, len: u32) -> u32;
+            pub fn GetModuleFileNameA(module: Handle, buffer: *mut u8, len: u32) -> u32;
             pub fn GetProcAddress(module: Handle, name: *const u8) -> *mut u8;
             pub fn TlsAlloc() -> u32;
             pub fn TlsFree(index: u32) -> i32;
@@ -1838,6 +1841,88 @@ mod oracle {
             .state_mut()
             .modules = vec![host_module("kernel32.dll"), host_module("ntdll.dll")];
         executor
+    }
+
+    /// The lengths, the truncation and the last error are the host's. The path
+    /// is not: it is `C:\` and the module's file name, whatever the module list
+    /// says, so nothing of this machine reaches the guest.
+    #[test]
+    fn a_modules_file_name_is_cut_like_the_hosts_and_names_no_directory() {
+        const PATH: &str = r"C:\KERNEL32.DLL";
+        let mut executor = executor_with_host_modules();
+        let kernel32 = host_module_handle("kernel32.dll");
+        let full = host_module("kernel32.dll").name.len() as i64;
+        for wide in [false, true] {
+            let (name, unit) = if wide {
+                ("GetModuleFileNameW", 2)
+            } else {
+                ("GetModuleFileNameA", 1)
+            };
+            for (module, spare) in [
+                (kernel32, Some(40)),
+                (kernel32, Some(1)),
+                (kernel32, Some(0)),
+                (kernel32, Some(-3)),
+                (kernel32, None),
+                (0x1234_0000, Some(40)),
+            ] {
+                let mut host = [0xAAu8; 1200];
+                let size = spare.map_or(0, |spare| full + spare) as u32;
+                // SAFETY: the buffer holds `size` units of either width.
+                let (length, error) = unsafe {
+                    win32::SetLastError(LAST_ERROR_SENTINEL);
+                    let module = module as win32::Handle;
+                    let length = if wide {
+                        win32::GetModuleFileNameW(module, host.as_mut_ptr().cast(), size)
+                    } else {
+                        win32::GetModuleFileNameA(module, host.as_mut_ptr(), size)
+                    };
+                    (length, win32::GetLastError())
+                };
+                let what = format!("{name}, {spare:?} units to spare, module {module:#x}");
+                write_bytes(&mut executor, LEFT, &[0xAA; 0x100]);
+                guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+                let delta = PATH.len() as i64 - full;
+                let size = spare.map_or(0, |spare| PATH.len() as i64 + spare) as u64;
+                let args = vec![
+                    ArgumentType::Integer(module),
+                    ArgumentType::Pointer(LEFT),
+                    ArgumentType::Integer(size),
+                ];
+                let answer = call_api(&mut executor, name, args).unwrap();
+                let expected = match length {
+                    0 => 0,
+                    length => i64::from(length) + delta,
+                };
+                assert_eq!(answer as i64, expected, "{what}");
+                assert_eq!(guest_last_error(&mut executor), error, "{what}");
+                // Where the host's terminator lies from the end, and nothing past it.
+                let mut guest = [0u8; 0x100];
+                let memory = &executor.vm_context.engine.memory;
+                memory.read(LEFT, &mut guest).unwrap();
+                let written = |bytes: &[u8]| {
+                    let units = bytes.chunks(unit);
+                    units.take_while(|unit| unit[0] != 0xAA).count() as i64
+                };
+                let host_units = written(&host);
+                assert_eq!(
+                    written(&guest),
+                    if length == 0 {
+                        host_units
+                    } else {
+                        host_units + delta
+                    },
+                    "{what}"
+                );
+                for (at, expected) in PATH
+                    .bytes()
+                    .take((expected - 1).max(0) as usize)
+                    .enumerate()
+                {
+                    assert_eq!(guest[at * unit], expected, "{what}");
+                }
+            }
+        }
     }
 
     /// Names whose answer depends on the *loader's search path* rather than on
@@ -7644,6 +7729,72 @@ mod oracle {
                 call_api(&mut executor, "wcslen", vec![ArgumentType::Pointer(LEFT)]).unwrap();
             assert_eq!(guest, host_length as u64, "wcslen({text:04x?})");
         }
+    }
+
+    /// `lstrlen` catches its own access violation: a null pointer, and a string
+    /// that runs off readable memory, are 0.
+    #[test]
+    fn lstrlen_measures_like_the_host_and_answers_0_for_what_cannot_be_read() {
+        let mut executor = executor();
+        // Two pages, the second unreadable; the guest's page is followed by none.
+        // SAFETY: a fresh region of this test.
+        let host = unsafe {
+            let host = win32::VirtualAlloc(std::ptr::null_mut(), 0x2000, 0x3000, 4);
+            assert!(!host.is_null());
+            let mut old = 0;
+            assert_ne!(
+                win32::VirtualProtect(host.add(0x1000), 0x1000, 1, &mut old),
+                0
+            );
+            host
+        };
+        let guest = 0x7_0000_0000u64;
+        let memory = &mut executor.vm_context.engine.memory;
+        memory
+            .map(guest, 0x1000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        let mut compared = 0;
+        for wide in [false, true] {
+            let name = if wide { "lstrlenW" } else { "lstrlenA" };
+            for (at, text) in [
+                (Some(0x100), &b""[..]),
+                (Some(0x100), b"a"),
+                (Some(0x100), b"hello world!"),
+                (Some(0x100), b"\x80\xff\x00\x01"),
+                (Some(0xff0), b"sixteen bytes ok"),
+                (Some(0xff0), b"fourteen and\0\0\0\0"),
+                (Some(0x1000), b""),
+                (None, b""),
+            ] {
+                let mut page = vec![0u8; 0x1000];
+                let start = at.unwrap_or(0);
+                if start < page.len() {
+                    page[start..start + text.len()].copy_from_slice(text);
+                }
+                write_bytes(&mut executor, guest, &page);
+                // SAFETY: the committed page is this test's; the calls read only.
+                let (expected, error) = unsafe {
+                    std::ptr::copy_nonoverlapping(page.as_ptr(), host, page.len());
+                    let pointer = at.map_or(std::ptr::null(), |at| host.add(at).cast_const());
+                    win32::SetLastError(0);
+                    let length = if wide {
+                        win32::lstrlenW(pointer.cast())
+                    } else {
+                        win32::lstrlenA(pointer)
+                    };
+                    (length, win32::GetLastError())
+                };
+                assert_eq!(error, 0, "{name} leaves the last error alone");
+                let pointer = at.map_or(0, |at| guest + at as u64);
+                let length =
+                    call_api(&mut executor, name, vec![ArgumentType::Pointer(pointer)]).unwrap();
+                assert_eq!(length as i32, expected, "{name}({at:x?}, {text:?})");
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 16);
+        // SAFETY: the region above, released once.
+        unsafe { win32::VirtualFree(host, 0, 0x8000) };
     }
 
     // =======================================================================

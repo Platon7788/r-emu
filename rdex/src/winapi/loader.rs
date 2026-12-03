@@ -78,6 +78,9 @@ pub const ERROR_MOD_NOT_FOUND: u32 = 126;
 /// `ERROR_INVALID_PARAMETER`, for the argument-shape failures above.
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 
+/// `ERROR_INSUFFICIENT_BUFFER`, for a file name that was cut.
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
 /// `GET_MODULE_HANDLE_EX_FLAG_PIN`.
 pub const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0000_0001;
 
@@ -316,6 +319,67 @@ pub fn get_proc_address(call: &mut ApiCall<'_>) -> Result<u64> {
             name
         ))),
     }
+}
+
+/// `DWORD GetModuleFileNameA(HMODULE hModule, LPSTR lpFilename, DWORD nSize)`.
+pub fn get_module_file_name_a(call: &mut ApiCall<'_>) -> Result<u64> {
+    get_module_file_name(call, false)
+}
+
+/// `DWORD GetModuleFileNameW(HMODULE hModule, LPWSTR lpFilename, DWORD nSize)`.
+pub fn get_module_file_name_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    get_module_file_name(call, true)
+}
+
+/// The answer is always `C:\` and the module's file name: a directory of the
+/// machine rdex runs on must not reach the guest.
+fn get_module_file_name(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    let (handle, buffer, size) = (call.arg(0)?, call.arg(1)?, call.arg_u32(2)? as usize);
+    let base = if handle == 0 {
+        main_module(call)
+    } else {
+        handle
+    };
+    let modules = &call.state().modules;
+    let Some(module) = modules.iter().find(|module| module.base_address == base) else {
+        // The wide form leaves an empty string (measured).
+        if wide && size != 0 {
+            super::probe_work::write(call.engine(), buffer, &[0, 0])?;
+        }
+        call.set_last_error(ERROR_MOD_NOT_FOUND)?;
+        return Ok(0);
+    };
+    let file = module.name.rsplit(['\\', '/']).next().unwrap_or_default();
+    let path = format!("C:\\{file}");
+    let units: Vec<u16> = if wide {
+        path.encode_utf16().collect()
+    } else {
+        path.chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    c as u16
+                } else {
+                    u16::from(b'?')
+                }
+            })
+            .collect()
+    };
+    let kept = units.len().min(size.saturating_sub(1));
+    let width = if wide { 2 } else { 1 };
+    let bytes: Vec<u8> = units[..kept]
+        .iter()
+        .chain([&0])
+        .flat_map(|unit| unit.to_le_bytes().into_iter().take(width))
+        .collect();
+    if size != 0 {
+        super::probe_work::write(call.engine(), buffer, &bytes)?;
+    }
+    if kept < units.len() {
+        call.set_last_error(ERROR_INSUFFICIENT_BUFFER)?;
+        return Ok(size as u64);
+    }
+    call.set_last_error(0)?;
+    Ok(kept as u64)
 }
 
 /// The module list's first entry, which a minidump writes as the process image.

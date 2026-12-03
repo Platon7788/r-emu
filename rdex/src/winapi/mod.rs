@@ -2099,6 +2099,16 @@ impl WindowsEnvironment {
         )?;
         self.register("FreeLibrary", ShimAbi::stdcall(1), loader::free_library)?;
         self.register(
+            "GetModuleFileNameA",
+            ShimAbi::stdcall(3),
+            loader::get_module_file_name_a,
+        )?;
+        self.register(
+            "GetModuleFileNameW",
+            ShimAbi::stdcall(3),
+            loader::get_module_file_name_w,
+        )?;
+        self.register(
             "GetModuleHandleA",
             ShimAbi::stdcall(1),
             loader::get_module_handle_a,
@@ -2539,6 +2549,8 @@ impl WindowsEnvironment {
 
         self.register("strlen", ShimAbi::Cdecl, crt::strlen)?;
         self.register("wcslen", ShimAbi::Cdecl, crt::wcslen)?;
+        self.register("lstrlenA", ShimAbi::stdcall(1), crt::lstrlen_a)?;
+        self.register("lstrlenW", ShimAbi::stdcall(1), crt::lstrlen_w)?;
         self.register("strcmp", ShimAbi::Cdecl, crt::strcmp)?;
         self.register("strncmp", ShimAbi::Cdecl, crt::strncmp)?;
         self.register("wcsncmp", ShimAbi::Cdecl, crt::wcsncmp)?;
