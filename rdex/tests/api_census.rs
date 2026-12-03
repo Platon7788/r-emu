@@ -1535,6 +1535,9 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // Fifty-two since X86-PUBLISH-DOCS (adversarial review Low 4):
     // `RDEX_REQUIRE_X86_COUNTED_BYTES_HOST` (a `const` in
     // `x86_counted_bytes.rs`), the gate of its SysWOW64 inputs.
+    // Fifty-three since R-RICH (2026-12-02): `RDEX_REQUIRE_TOOLCHAIN_ORACLE`
+    // (a `const` in `rich_toolchain_host_oracle.rs`), the Rich passport held
+    // to the banners of every installed MSVC toolset and to clang-cl.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1551,8 +1554,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        52,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 52. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        53,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 53. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

@@ -1,0 +1,3 @@
+LIBRARY mydll
+EXPORTS
+  myfn

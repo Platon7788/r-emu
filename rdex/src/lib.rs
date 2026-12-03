@@ -309,7 +309,7 @@ pub use pe_image::{
     checksum, checksum_matches, checksum_matches_typed, checksum_typed, overlay, overlay_typed,
 };
 pub use pe_provenance::PeProvenanceError;
-pub use pe_rich::{RichEntry, RichHeader, read_rich_header, rich_hash};
+pub use pe_rich::{MsvcBuild, RichEntry, RichHeader, RichToolKind, read_rich_header, rich_hash};
 pub use pe_security::{SecurityFeatures, security_features, security_features_typed};
 // Wave 6 task 5: anomalies, strings and resources.
 pub use pe_anomalies::{
