@@ -25,6 +25,8 @@ dumps.
 - A snapshot view over `OriginSet::CURRENT` never looks for a module's file.
 - A recorded module path or PDB path that leads off this machine (a share, a device) is refused. A drive
   letter mapped to a network share is still opened after opting in; the user mapped it.
+- A dump folder that holds a link at any depth is refused whole (`DumpFolderRefusal::LinkInside`, `PE0280`)
+  before anything in it is read: the link may lead to another machine.
 
 ## Emulate call (R34), 2026-12-03: `rdex::emulate`
 
