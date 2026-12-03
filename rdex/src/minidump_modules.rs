@@ -147,7 +147,7 @@ impl<'l> DumpWithDiskImages<'l> {
     /// The view [`MinidumpLoader::memory_with_disk_images`] answers, for
     /// rdex's own callers (that door is deprecated by task ARCH-AUDIT-2a1).
     pub(crate) fn new(loader: &'l MinidumpLoader<'_>) -> Self {
-        Self::with_plan(loader, SearchPlan::of(&DiskImageOptions::default()))
+        Self::with_plan(loader, SearchPlan::of(&DiskImageOptions::searching()))
     }
 
     fn with_plan(loader: &'l MinidumpLoader<'_>, plan: SearchPlan) -> Self {
@@ -277,7 +277,7 @@ impl<'l> DumpWithDiskImages<'l> {
     /// [`disk_image`](Self::disk_image) or this asks first, and every later
     /// question answers from what that search kept. The search is
     /// [`MinidumpLoader::module_image_from_disk_with`] with
-    /// [`DiskImageOptions::default()`] — the recorded path, then
+    /// [`DiskImageOptions::searching()`] — the recorded path, then
     /// `_NT_SYMBOL_PATH`'s local stores. So this never answers
     /// [`DiskImageOutcome::NotSearchedYet`];
     /// [`disk_image_outcome_if_searched`](Self::disk_image_outcome_if_searched)
@@ -2614,6 +2614,13 @@ mod tests {
             (r"\\?\UNC\attacker\share\ntdll.dll", "UNC"),
             (r"\\.\PhysicalDrive0", "device"),
             (r"\\?\GLOBALROOT\Device\HarddiskVolume1\x.dll", "device"),
+            // Windows resolves `..` behind a device prefix past the drive:
+            // `//?/C:/../UNC/h/s` is `\\?\UNC\h\s`, a network share.
+            ("//?/C:/../UNC/attacker/share/x.dll", "device"),
+            ("//?/C:/a/../../UNC/attacker/share/x.dll", "device"),
+            ("//?/C:/.. /UNC/attacker/share/x.dll", "device"),
+            (r"\\?/C:\..\UNC\attacker\share\x.dll", "device"),
+            (r"\\?\C:\..\UNC\attacker\share\x.dll", "device"),
             (r"\??\C:\x.dll", "NT object-manager"),
             (r"ntdll.dll", "relative"),
             (r"..\..\x.dll", "relative"),

@@ -210,7 +210,7 @@ mod oracle {
     }
 
     fn files() -> DiskImageOptions {
-        DiskImageOptions::new().nt_symbol_path(false)
+        DiskImageOptions::searching().nt_symbol_path(false)
     }
 
     fn snapshot_of(

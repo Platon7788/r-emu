@@ -44,7 +44,7 @@ fn a_module_in_file_layout_is_listed_with_no_bytes() {
         "{named:?}"
     );
     let s = loaded
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     assert!(s.module_at(other).is_some(), "listed");
     assert!(!s.origin_at(other).origin.has_bytes(), "no bytes");
@@ -74,7 +74,7 @@ fn the_passport_dialect_declares_its_header_changes_and_keeps_its_tail() {
     let loaded = DumpFolder::load(&root, &ReadOptions::new()).unwrap();
     assert_eq!(loaded.passport().dialect, FolderDialect::V2Passport);
     let s = loaded
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     let l = layout(&captured);
     assert_eq!(

@@ -1495,7 +1495,7 @@ mod host {
         let tids: Vec<u32> = suspended.iter().map(|(tid, _)| *tid).collect();
         let thread_handles: Vec<Handle> = suspended.iter().map(|(_, h)| *h).collect();
 
-        let files = DiskImageOptions::new().nt_symbol_path(false);
+        let files = DiskImageOptions::searching().nt_symbol_path(false);
         // ---- C1, live ----
         let pieces_path = dir.join("live.pieces");
         let mut pieces_file = std::fs::File::create(&pieces_path).map_err(|e| e.to_string())?;
@@ -1977,7 +1977,7 @@ mod host {
         let loader3 = MinidumpLoader::load(&normal).map_err(|e| format!("{e:#}"))?;
         let c2 = loader2.snapshot(&files).map_err(|e| e.to_string())?;
         let c3 = loader3
-            .snapshot(&DiskImageOptions::default())
+            .snapshot(&DiskImageOptions::searching())
             .map_err(|e| e.to_string())?;
         // Review B M10: each dump is the leg's view (the x86 leg's writer is
         // 32-bit, so its dumps are X86 at Bits32).

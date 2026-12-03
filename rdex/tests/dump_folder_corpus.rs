@@ -432,7 +432,7 @@ fn the_manifests_totals_are_what_their_lists_hold() {
 }
 
 fn files() -> DiskImageOptions {
-    DiskImageOptions::new().nt_symbol_path(false)
+    DiskImageOptions::searching().nt_symbol_path(false)
 }
 
 fn snapshot(root: &Path, folder: &str) -> ProcessSnapshot {

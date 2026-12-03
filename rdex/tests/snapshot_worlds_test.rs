@@ -301,7 +301,7 @@ fn d_a_native_minidump_is_native_and_its_modules_worlds_are_their_headers() {
     let path = dump.write(&dir, "native.dmp");
     let loader = rdex::MinidumpLoader::load(&path).expect("the dump loads");
     let snapshot = loader
-        .snapshot(&rdex::DiskImageOptions::new().nt_symbol_path(false))
+        .snapshot(&rdex::DiskImageOptions::searching().nt_symbol_path(false))
         .expect("of_minidump");
     assert_eq!(snapshot.worlds(), ProcessWorlds::Native);
     assert_eq!(snapshot.address_width(), AddressWidth::Bits64);
@@ -353,7 +353,7 @@ fn c_a_two_world_snapshot_searches_each_module_where_its_worlds_loader_found_it(
     let (host_path, host_tds, host_size) = place("r64", r"C:\Windows\System32\ntdll.dll");
     let parts = SnapshotParts::new(ProcessArchitecture::X86, AddressWidth::Bits64)
         .worlds(ProcessWorlds::Wow64Both)
-        .files(rdex::DiskImageOptions::new().nt_symbol_path(false))
+        .files(rdex::DiskImageOptions::searching().nt_symbol_path(false))
         .module(
             ModulePart::new(0x77b0_0000, u64::from(guest_size), "ntdll.dll")
                 .recorded_path(guest_path.clone())

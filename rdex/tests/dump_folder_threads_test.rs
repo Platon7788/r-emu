@@ -24,7 +24,7 @@ const BASE: u64 = 0x1040_0000;
 fn snapshot(path: &Path) -> ProcessSnapshot {
     DumpFolder::load(path, &ReadOptions::new())
         .expect("the folder loads")
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .expect("the snapshot")
 }
 
@@ -119,7 +119,7 @@ fn b_a_claimed_unwritten_fp_group_is_disowned_and_a_minidump_says_none() {
     let path = dump.write(&dump_dir, "t.dmp");
     let minidump = rdex::MinidumpLoader::load(&path)
         .expect("the dump")
-        .snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .expect("of_minidump");
     assert_eq!(minidump.threads().len(), 1);
     assert_eq!(minidump.threads()[0].context_groups, None);
@@ -378,7 +378,7 @@ fn captured_only_minidump_call_source_retains_the_loaders_permission_evidence() 
         );
         let md = rdex::MinidumpLoader::load(&path).unwrap();
         let snap =
-            ProcessSnapshot::of_minidump(&md, &DiskImageOptions::new().nt_symbol_path(false))
+            ProcessSnapshot::of_minidump(&md, &DiskImageOptions::searching().nt_symbol_path(false))
                 .unwrap();
         let src = snap
             .call_source(35, TebWidth::Bits64, OriginSet::CURRENT)

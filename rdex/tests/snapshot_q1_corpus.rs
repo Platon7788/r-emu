@@ -59,7 +59,7 @@ fn q1_the_bytes_the_dump_doors_served_from_the_files_initial_values() {
                 continue;
             }
         };
-        let snapshot = match loader.snapshot(&DiskImageOptions::default()) {
+        let snapshot = match loader.snapshot(&DiskImageOptions::searching()) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 refused.push(format!("{}: {error}", path.display()));

@@ -405,7 +405,7 @@ mod pin {
                         path: Some(path.clone()),
                     };
                     let image = loader
-                        .module_image_from_disk_with(&info, &DiskImageOptions::default())
+                        .module_image_from_disk_with(&info, &DiskImageOptions::searching())
                         .ok()
                         .and_then(|(image, _)| image)?;
                     let served = served_by(&image);

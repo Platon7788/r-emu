@@ -2805,12 +2805,23 @@ impl SnapshotMemory {
         (end > addr).then(|| (image, rva, end, section_permissions(image, rva)))
     }
 
+    /// Where the byte at `addr` comes from. Looks for a module's file only
+    /// when this view could answer with its bytes.
+    fn resolve(&self, addr: u64) -> Resolved {
+        let search = if self.accept.reads_files() {
+            Search::Yes
+        } else {
+            Search::No
+        };
+        self.snapshot.resolve(addr, search)
+    }
+
     /// The region at `addr` the set accepts, cut at its span's end.
     fn region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         if addr >= self.below {
             return None;
         }
-        let resolved = self.snapshot.resolve(addr, Search::Yes);
+        let resolved = self.resolve(addr);
         let span = resolved.span;
         if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) {
             return None;
@@ -2897,7 +2908,7 @@ impl MemoryTrait for SnapshotMemory {
             if at >= self.below {
                 return Err(unmapped());
             }
-            let resolved = self.snapshot.resolve(at, Search::Yes);
+            let resolved = self.resolve(at);
             let span = resolved.span;
             if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) || span.end <= at {
                 return Err(unmapped());
@@ -2934,7 +2945,7 @@ impl MemoryTrait for SnapshotMemory {
         if addr >= self.below {
             return Stretch::Absent { end: u64::MAX };
         }
-        let span = self.snapshot.resolve(addr, Search::Yes).span;
+        let span = self.resolve(addr).span;
         let end = span.end.min(self.below);
         if span.origin.has_bytes() && self.accept.accepts(span.origin) {
             if span.origin == Origin::ZeroFill {
@@ -2962,7 +2973,9 @@ impl MemoryTrait for SnapshotMemory {
         let resolved = self.snapshot.resolve(addr, Search::No);
         let span = resolved.span;
         let limit = span.end.min(self.below);
-        if limit <= addr || matches!(span.origin, Origin::FileNotSearchedYet) {
+        if limit <= addr
+            || (matches!(span.origin, Origin::FileNotSearchedYet) && self.accept.reads_files())
+        {
             // A later ordinary lookup may search and find a backing file.
             return PermissionSpan::Unknown;
         }
@@ -3012,7 +3025,7 @@ impl MemoryTrait for SnapshotMemory {
 
         // Select origin and provider once. Ordinary read resolves again on
         // every call and may choose file bytes after a shared window failed.
-        let resolved = self.snapshot.resolve(addr, Search::Yes);
+        let resolved = self.resolve(addr);
         let span = resolved.span;
         let limit = span.end.min(self.below);
         let changed = |provider: &str| {
@@ -3023,7 +3036,7 @@ impl MemoryTrait for SnapshotMemory {
         let Some(wanted) = len_to(limit) else {
             return Err(changed("origin"));
         };
-        if matches!(span.origin, Origin::FileNotSearchedYet) {
+        if matches!(span.origin, Origin::FileNotSearchedYet) && self.accept.reads_files() {
             return Err(changed("disk-image"));
         }
         if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) {
@@ -3120,7 +3133,7 @@ impl MemoryTrait for SnapshotMemory {
         if addr >= self.below {
             return Err(unmapped());
         }
-        let resolved = self.snapshot.resolve(addr, Search::Yes);
+        let resolved = self.resolve(addr);
         let span = resolved.span;
         if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) {
             return Err(unmapped());
@@ -3194,6 +3207,44 @@ fn a_permission_span_does_not_search_a_cold_module_file() {
     assert_eq!(snapshot.origin_at_if_searched(base).origin, Origin::NoFile);
     assert!(matches!(view.permission_span(base),
         PermissionSpan::Unmapped { end } if end == base + size));
+}
+
+/// The path in a dump is its author's. Nothing on this machine's disk is
+/// asked about until the caller asks, and a view that accepts captured bytes
+/// only never has a reason to.
+#[cfg(test)]
+#[test]
+fn the_disk_is_not_touched_unless_the_caller_asks_for_file_bytes() {
+    use crate::disk_image::test_hooks::PROBES;
+    let base = 0x30_0000;
+    let probes_of = |options: DiskImageOptions, accept: OriginSet| {
+        let module = ModulePart::new(base, 0x2000, "ntdll.dll")
+            .recorded_path(r"C:\no such directory\ntdll.dll")
+            .identity(1, Some(0x2000), None);
+        let snapshot = ProcessSnapshot::from_parts(
+            SnapshotParts::new(ProcessArchitecture::X64, AddressWidth::Bits64)
+                .files(options)
+                .module(module),
+        )
+        .unwrap();
+        let view = snapshot.memory(accept);
+        PROBES.with(|probes| probes.set(0));
+        let mut byte = [0u8];
+        assert!(view.read(base, &mut byte).is_err());
+        assert!(view.find_region(base).is_none());
+        assert!(view.permissions(base).is_err());
+        assert!(matches!(view.stretch_at(base), Stretch::Absent { .. }));
+        assert!(matches!(
+            view.materialize_run(base, &mut byte),
+            Ok(MaterializedRun::Unmapped { .. })
+        ));
+        PROBES.with(|probes| probes.get())
+    };
+    let asked = || DiskImageOptions::new().recorded_path(true);
+    assert_eq!(probes_of(DiskImageOptions::default(), OriginSet::IMAGE), 0);
+    assert_eq!(probes_of(asked(), OriginSet::CURRENT), 0);
+    // The control: the same module, asked for, is looked for.
+    assert!(probes_of(asked(), OriginSet::IMAGE) > 0);
 }
 
 /// The snapshot over pieces the safe backing reads (task ARCH-AUDIT-2a1 fix
@@ -3336,7 +3387,7 @@ mod windowed_tests {
         let mut snapshot = ProcessSnapshot::from_parts(
             SnapshotParts::new(ProcessArchitecture::X64, AddressWidth::Bits64)
                 .memory(capture)
-                .files(DiskImageOptions::new().nt_symbol_path(false))
+                .files(DiskImageOptions::new().recorded_path(true))
                 .module(module),
         )
         .unwrap();

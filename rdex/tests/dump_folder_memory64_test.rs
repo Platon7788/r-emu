@@ -36,7 +36,7 @@ fn memory64_malformed_holes_explain_the_excluded_extent() {
             "the malformed {source} hole must explain why its bytes are absent"
         );
         let s = loaded
-            .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+            .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
             .unwrap();
         let memory = s.memory(OriginSet::CURRENT);
         for at in [0x400000, 0x401000, 0x403fff] {
@@ -86,7 +86,7 @@ fn memory64_absent_map_reports_degraded_read_floor_and_keeps_holes() {
             .any(|d| { d.severity == Severity::Degraded && d.message.contains("no memory map") })
     );
     let s = loaded
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     assert!(s.regions().is_none());
     let memory = s.memory(OriginSet::CURRENT);
@@ -137,7 +137,7 @@ fn memory64_bytes_without_a_valid_map_row_are_excluded() {
             "{shape}"
         );
         let s = loaded
-            .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+            .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
             .unwrap();
         let memory = s.memory(OriginSet::CURRENT);
         for at in [0x400000, 0x401000, 0x403fff] {
@@ -164,7 +164,7 @@ fn memory64_malformed_entry_extents_keep_declared_holes() {
         v.write(&folder);
         let s = DumpFolder::load(&folder, &ReadOptions::new())
             .unwrap()
-            .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+            .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
             .unwrap();
         let memory = s.memory(OriginSet::CURRENT);
         assert!(memory.read(0x401000, &mut [0; 1]).is_err(), "{source}");
@@ -315,7 +315,7 @@ fn memory64_row_rule(rule: &str) {
     v.write(&folder);
     let loaded = DumpFolder::load(&folder, &ReadOptions::new()).unwrap();
     let s = loaded
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     if rule == "text-protection" {
         assert!(
@@ -411,7 +411,7 @@ fn memory64_schema_context_width_legacy_and_region_precedence() {
     v.write(&folder);
     let s = DumpFolder::load(&folder, &ReadOptions::new())
         .unwrap()
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     assert!(matches!(
         s.key_with(
@@ -426,7 +426,7 @@ fn memory64_schema_context_width_legacy_and_region_precedence() {
     v.write(&folder);
     let s = DumpFolder::load(&folder, &ReadOptions::new())
         .unwrap()
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     let mut mz = [0; 2];
     s.memory(OriginSet::CURRENT)
@@ -454,7 +454,7 @@ fn memory64_skipped_override_and_uncaptured_modules_are_visible() {
             .any(|r| r.to_string().contains("skipped") && r.to_string().contains("container"))
     );
     let s = loaded
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     assert!(s.modules().iter().any(|m| m.base == 0x800000));
     assert!(
@@ -507,7 +507,7 @@ fn memory64_noaccess_pages_keep_the_documented_read_floor() {
     v.write(&folder);
     let s = DumpFolder::load(&folder, &ReadOptions::new())
         .unwrap()
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     let memory = s.memory(OriginSet::CURRENT);
     assert_eq!(
@@ -543,7 +543,7 @@ fn memory64_offsets_holes_worlds_and_computed_key() {
             .any(|r| r.to_string().contains("did not capture"))
     );
     let s = loaded
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     assert_eq!(s.address_width(), AddressWidth::Bits64);
     assert_eq!(s.worlds(), ProcessWorlds::Wow64Both);
@@ -698,7 +698,7 @@ fn a_partial_memory64_module_keeps_its_separate_capture_tail() {
     v.write(&folder);
     let s = DumpFolder::load(&folder, &ReadOptions::new())
         .unwrap()
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     let mut bytes = [0; 16];
     s.memory(OriginSet::CURRENT)
@@ -726,7 +726,7 @@ fn memory64_offsets_and_holes_are_part_of_the_key() {
         v.write(&folder);
         let s = DumpFolder::load(&folder, &ReadOptions::new())
             .unwrap()
-            .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+            .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
             .unwrap();
         keys.push(s.key(&ReadOptions::new()).unwrap().unwrap().digest);
         legacy.push(
@@ -780,7 +780,7 @@ fn fully_shadowed_memory64_files_are_not_key_members() {
         v.write(&folder);
         let s = DumpFolder::load(&folder, &ReadOptions::new())
             .unwrap()
-            .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+            .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
             .unwrap();
         let key = s.key(&ReadOptions::new()).unwrap().unwrap();
         assert_eq!(key.version, rdex::process_snapshot::SnapshotKeyVersion::V2);
@@ -805,7 +805,7 @@ fn native_wow64_context_selects_a_wide_view_even_with_only_low_ranges() {
     v.write(&folder);
     let s = DumpFolder::load(&folder, &ReadOptions::new())
         .unwrap()
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     assert_eq!(s.address_width(), AddressWidth::Bits64);
     assert_eq!(s.worlds(), ProcessWorlds::Wow64Both);

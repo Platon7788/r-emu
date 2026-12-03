@@ -24,7 +24,7 @@ const BASE: u64 = 0x1000_0000;
 fn snapshot(path: &Path) -> ProcessSnapshot {
     DumpFolder::load(path, &ReadOptions::new())
         .expect("the folder loads")
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .expect("the snapshot")
 }
 
@@ -246,7 +246,7 @@ fn e_a_v1_module_edited_without_evidence_is_answered_by_name() {
         // a relative one is refused by shape before the store is asked, so
         // the shape check is waived here to let the store's identity answer.
         .into_snapshot(
-            &DiskImageOptions::new()
+            &DiskImageOptions::searching()
                 .nt_symbol_path(false)
                 .any_recorded_path(true)
                 .store(&store),

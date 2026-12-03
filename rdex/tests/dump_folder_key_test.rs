@@ -100,7 +100,7 @@ fn v1_regions() -> Value {
 fn snapshot(path: &Path) -> ProcessSnapshot {
     DumpFolder::load(path, &ReadOptions::new())
         .expect("the folder loads")
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .expect("the snapshot")
 }
 

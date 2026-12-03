@@ -354,7 +354,7 @@ fn snapshot_base_lookup_does_not_allocate_per_module() {
     v.write(&folder);
     let snapshot = DumpFolder::load(&folder, &ReadOptions::new())
         .unwrap()
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     let source = snapshot
         .call_source(tid, TebWidth::Bits32, OriginSet::CURRENT)

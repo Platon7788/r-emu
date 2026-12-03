@@ -1475,7 +1475,7 @@ mod oracle {
         use rdex::process_snapshot::ProcessWorlds;
         use remu64::memory::MemoryTrait;
         let Some(fixture) = fixture() else { return };
-        let files = DiskImageOptions::new().nt_symbol_path(false);
+        let files = DiskImageOptions::searching().nt_symbol_path(false);
 
         let guest = loader32()
             .snapshot(&files)

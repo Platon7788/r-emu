@@ -398,7 +398,7 @@ fn every_32_bit_dump_module_keeps_half_of_every_x86_work_bound() {
     for folder in local.opens() {
         let snapshot = DumpFolder::load(&local.root.join(folder), &ReadOptions::new())
             .unwrap_or_else(|e| panic!("{folder}: {e}"))
-            .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+            .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
             .unwrap_or_else(|e| panic!("{folder}: {e}"));
         let memory = snapshot.memory_in(TebWidth::Bits32, OriginSet::IMAGE);
         let mut modules = 0;

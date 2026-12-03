@@ -680,7 +680,7 @@ mod oracle {
                 size: module.size(),
                 path: None,
             };
-            match loader.module_image_from_disk_with(&info, &rdex::DiskImageOptions::new()) {
+            match loader.module_image_from_disk_with(&info, &rdex::DiskImageOptions::searching()) {
                 Ok((Some(image), _)) => {
                     assert_eq!(image.base(), info.base_address, "{}", info.name);
                     assert_eq!(image.size_of_image(), info.size, "{}", info.name);

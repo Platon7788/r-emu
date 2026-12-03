@@ -74,7 +74,7 @@ fn open(root: &Path, file: &str) -> Opened {
         .map(|r| (r.code, r.severity, r.message.clone()))
         .collect();
     let snapshot = loaded
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .expect("the snapshot");
     Opened {
         mapped,

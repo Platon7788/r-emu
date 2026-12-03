@@ -29,7 +29,7 @@ fn loaded(path: &Path) -> DumpFolder {
 
 fn snapshot(path: &Path) -> ProcessSnapshot {
     loaded(path)
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .expect("the snapshot")
 }
 
@@ -148,7 +148,7 @@ fn b_a_short_files_tail_is_absent_and_a_missing_file_leaves_the_rest() {
         1
     );
     let s = l
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     assert_eq!(read(&s, short_base, 1), Some(vec![0x22]));
     assert_eq!(
@@ -199,7 +199,7 @@ fn c_a_hole_past_its_region_is_clipped_and_an_overflowing_one_drops_the_file() {
         1
     );
     let s = l
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     assert_eq!(read(&s, clipped, 1), Some(vec![0x44]));
     assert_eq!(
@@ -260,7 +260,7 @@ fn d_every_unsafe_path_is_refused_junctions_included() {
         findings(l.diagnostics(), "PE0282")
     );
     let s = l
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     for (i, name) in names.iter().enumerate() {
         assert_eq!(
@@ -286,7 +286,7 @@ fn e_a_v1_region_with_non_resident_bytes_is_dropped() {
     let l = loaded(&root);
     assert_eq!(counted(l.diagnostics(), "PE0282", "non-resident bytes"), 1);
     let s = l
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     assert_eq!(read(&s, region, 1), None);
 }
@@ -313,7 +313,7 @@ fn f_overlapping_v1_files_cut_the_later_and_overlapping_v2_rows_refuse() {
         1
     );
     let s = l
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     assert_eq!(
         read(&s, region + 0x1000, 1),
@@ -425,7 +425,7 @@ fn g2_a_capture_segment_outside_its_row_is_skipped() {
             findings(l.diagnostics(), "PE0284")
         );
         let s = l
-            .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+            .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
             .unwrap();
         for addr in [seg_base, row_base, seg_base + 0xBFF] {
             assert_eq!(read(&s, addr, 1), None, "{name}: {addr:#x} is served");
@@ -531,7 +531,7 @@ fn i_an_unknown_protection_is_r_and_v2s_raw_protect_wins() {
         "{notes:?}"
     );
     let s = l
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     let current = s.memory(OriginSet::CURRENT);
     assert_eq!(
@@ -570,7 +570,7 @@ fn j_module_bytes_under_an_uncommitted_row_are_dropped() {
         1
     );
     let s = l
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap();
     assert_eq!(read(&s, BASE, 2), Some(b"MZ".to_vec()));
     assert_eq!(read(&s, BASE + 0x1000, 1), None);

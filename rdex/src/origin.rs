@@ -246,6 +246,16 @@ impl OriginSet {
         }
     }
 
+    /// Whether any byte this set accepts can come from a module's file. A set
+    /// that accepts none has no reason to look for one.
+    pub(crate) fn reads_files(self) -> bool {
+        let files = OriginClass::FileInferred.bit()
+            | OriginClass::ZeroFill.bit()
+            | OriginClass::FileInitialWritable.bit()
+            | OriginClass::FileInitialLoaderWritten.bit();
+        self.classes & files != 0
+    }
+
     /// Whether a byte of `origin` is answered by a memory of this set.
     pub fn accepts(self, origin: Origin) -> bool {
         let class = match origin {

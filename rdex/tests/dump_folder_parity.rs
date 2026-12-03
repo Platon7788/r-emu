@@ -131,7 +131,7 @@ fn open(root: &Path, folder: &str) -> (DumpFolder, ProcessSnapshot) {
         .unwrap_or_else(|e| panic!("{folder}: {e}"));
     let again = DumpFolder::load(&root.join(folder), &ReadOptions::new()).unwrap();
     let snapshot = again
-        .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+        .into_snapshot(&DiskImageOptions::searching().nt_symbol_path(false))
         .unwrap_or_else(|e| panic!("{folder}: {e}"));
     (loaded, snapshot)
 }

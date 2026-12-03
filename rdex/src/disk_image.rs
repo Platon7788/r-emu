@@ -26,15 +26,16 @@ use crate::process_trait::ModuleInfo;
 // Images from disk (item 19)
 // ===========================================================================
 
-/// Where [`MinidumpLoader::module_image_from_disk_with`] looks beyond the
-/// path the dump recorded. Built with [`new`](Self::new) (or `default()`)
-/// and the builder methods; its fields are private (task R27 fix round 1:
-/// an options type in the facade is built, not spelled out).
+/// Where [`MinidumpLoader::module_image_from_disk_with`] looks for a module's
+/// file. Built with a constructor and the builder methods; its fields are
+/// private (task R27 fix round 1: an options type in the facade is built, not
+/// spelled out).
 ///
-/// `DiskImageOptions::default()` is [`DiskImageOptions::new()`]: the
-/// search [`DumpWithDiskImages`](crate::minidump_modules::DumpWithDiskImages) makes, `_NT_SYMBOL_PATH` included. (Until
-/// task R27 a derived `Default` left `_NT_SYMBOL_PATH` out, so the default
-/// options searched less than the view did.)
+/// **By default it looks nowhere.** The path to look at comes from the dump,
+/// which may come from an adversary, so reading this machine's disk is the
+/// caller's decision: [`searching`](Self::searching), or the builder methods
+/// one by one. (Until 2026-12-03 `new()` searched the recorded path and
+/// `_NT_SYMBOL_PATH`, and could not be told not to.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DiskImageOptions {
@@ -44,6 +45,8 @@ pub struct DiskImageOptions {
     /// Also search the local directories `_NT_SYMBOL_PATH` names, after
     /// `symbol_stores`.
     use_nt_symbol_path: bool,
+    /// Open the path the dump recorded, when its shape allows.
+    use_recorded_path: bool,
     /// Open the path the dump recorded whatever its shape — see
     /// [`any_recorded_path`](Self::any_recorded_path).
     allow_any_recorded_path: bool,
@@ -59,15 +62,32 @@ impl Default for DiskImageOptions {
 }
 
 impl DiskImageOptions {
-    /// The recorded path, then `_NT_SYMBOL_PATH`.
+    /// No disk access at all: nothing is searched until a builder method asks.
     pub fn new() -> Self {
         DiskImageOptions {
             symbol_stores: Vec::new(),
-            use_nt_symbol_path: true,
+            use_nt_symbol_path: false,
+            use_recorded_path: false,
             allow_any_recorded_path: false,
             dependency_directories: Vec::new(),
             api_sets: None,
         }
+    }
+
+    /// The recorded path, then `_NT_SYMBOL_PATH`: the search
+    /// [`DumpWithDiskImages`](crate::minidump_modules::DumpWithDiskImages)
+    /// makes.
+    pub fn searching() -> Self {
+        DiskImageOptions::new()
+            .recorded_path(true)
+            .nt_symbol_path(true)
+    }
+
+    /// Whether the path the dump recorded is opened, when it is
+    /// drive-absolute. Off in [`new`](Self::new).
+    pub fn recorded_path(mut self, use_it: bool) -> Self {
+        self.use_recorded_path = use_it;
+        self
     }
 
     /// An explicit directory for named PE dependencies used by function probes.
@@ -111,7 +131,8 @@ impl DiskImageOptions {
         Ok(None)
     }
 
-    /// Open the path the dump recorded **whatever its shape**. Off by
+    /// Open the path the dump recorded **whatever its shape** (and whether or
+    /// not [`recorded_path`](Self::recorded_path) is on). Off by
     /// default: the path comes from the dump, which may come from an
     /// adversary, and a UNC path (`\\host\share\x.dll`) makes the first
     /// `metadata` call open an SMB session — leaking the analyst's NTLM
@@ -145,7 +166,7 @@ impl DiskImageOptions {
     }
 
     /// Whether the local directories `_NT_SYMBOL_PATH` names are searched,
-    /// after the stores added with [`store`](Self::store). On in
+    /// after the stores added with [`store`](Self::store). Off in
     /// [`new`](Self::new).
     pub fn nt_symbol_path(mut self, use_it: bool) -> Self {
         self.use_nt_symbol_path = use_it;
@@ -613,12 +634,15 @@ impl ModuleIdentity {
 /// [`DiskImageOptions::any_recorded_path`].
 #[cfg(test)]
 pub(crate) fn recorded_path_refusal(path: &str) -> Option<&'static str> {
-    recorded_path_shape(path).map(RecordedPathShape::why)
+    openable_recorded_path(path)
+        .err()
+        .map(RecordedPathShape::why)
 }
 
-/// The shape of a recorded path that is not opened by default, or `None`
-/// for a drive-absolute one — [`recorded_path_refusal`]'s rule, typed.
-pub(crate) fn recorded_path_shape(path: &str) -> Option<RecordedPathShape> {
+/// What to open for a recorded path, or the shape that refuses it. The string
+/// returned is the string that was checked, so the check and the open cannot
+/// come to disagree.
+pub(crate) fn openable_recorded_path(path: &str) -> std::result::Result<String, RecordedPathShape> {
     fn drive_absolute(path: &str) -> bool {
         let bytes = path.as_bytes();
         bytes.len() >= 3
@@ -632,26 +656,30 @@ pub(crate) fn recorded_path_shape(path: &str) -> Option<RecordedPathShape> {
             .get(..4)
             .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
         {
-            return Some(RecordedPathShape::Unc);
+            return Err(RecordedPathShape::Unc);
         }
-        if drive_absolute(rest) {
-            return None;
+        // Behind a device prefix Windows resolves `..` past the drive
+        // (`//?/C:/../UNC/host/share` is a network share), unless the prefix is
+        // spelled with backslashes only. No real path here has such a component.
+        let dots = |part: &str| !part.is_empty() && part.trim_end_matches(['.', ' ']).is_empty();
+        if drive_absolute(rest) && !rest.split('\\').any(dots) {
+            return Ok(normalised);
         }
-        return Some(RecordedPathShape::Win32Device);
+        return Err(RecordedPathShape::Win32Device);
     }
     if normalised.starts_with(r"\\.\") {
-        return Some(RecordedPathShape::Device);
+        return Err(RecordedPathShape::Device);
     }
     if normalised.starts_with(r"\\") {
-        return Some(RecordedPathShape::Unc);
+        return Err(RecordedPathShape::Unc);
     }
     if normalised.starts_with(r"\??\") {
-        return Some(RecordedPathShape::NtObjectManager);
+        return Err(RecordedPathShape::NtObjectManager);
     }
     if drive_absolute(&normalised) {
-        return None;
+        return Ok(normalised);
     }
-    Some(RecordedPathShape::Relative)
+    Err(RecordedPathShape::Relative)
 }
 
 /// Whether a file name recorded in the dump can be used as a path component
@@ -848,6 +876,7 @@ pub(crate) fn read_capped(
 pub(crate) struct SearchPlan {
     pub(crate) stores: Vec<PathBuf>,
     pub(crate) skipped: Vec<PathBuf>,
+    pub(crate) use_recorded_path: bool,
     pub(crate) allow_any_recorded_path: bool,
     /// A 32-bit process's recorded `\Windows\System32\` path is looked for
     /// under `\Windows\SysWOW64\` first ([`wow64_redirected`]). Set by the
@@ -919,6 +948,7 @@ impl SearchPlan {
         SearchPlan {
             stores,
             skipped,
+            use_recorded_path: options.use_recorded_path || options.allow_any_recorded_path,
             allow_any_recorded_path: options.allow_any_recorded_path,
             wow64_redirect: false,
         }
@@ -941,7 +971,7 @@ impl MinidumpLoader<'_> {
     /// module this dump does not list, or a matching file the loader
     /// refuses to map there.
     pub fn module_image_from_disk(&self, module: &ModuleInfo) -> Result<Option<PeImage>> {
-        self.module_image_from_disk_with(module, &DiskImageOptions::new())
+        self.module_image_from_disk_with(module, &DiskImageOptions::searching())
             .map(|(image, _)| image)
     }
 
@@ -1024,8 +1054,13 @@ pub(crate) fn search_for_identity(
 
         let (stores, skipped) = (&plan.stores, &plan.skipped);
         let mut candidates = Vec::new();
-        match recorded_path_shape(&identity.path) {
-            Some(shape) if !plan.allow_any_recorded_path => {
+        let recorded = match openable_recorded_path(&identity.path) {
+            Err(_) if plan.allow_any_recorded_path => Ok(identity.path.clone()),
+            checked => checked,
+        };
+        match recorded {
+            _ if !plan.use_recorded_path => {}
+            Err(shape) => {
                 let refusal = DiskImageRefusal::RecordedPathRefused {
                     path: identity.path.clone(),
                     shape,
@@ -1038,13 +1073,13 @@ pub(crate) fn search_for_identity(
                 looked.push(format!("{:?}: refused, {}", identity.path, shape.why()));
                 first_refusal.get_or_insert(refusal);
             }
-            _ => {
+            Ok(path) => {
                 if plan.wow64_redirect
-                    && let Some(redirected) = wow64_redirected(&identity.path)
+                    && let Some(redirected) = wow64_redirected(&path)
                 {
                     candidates.push(redirected);
                 }
-                candidates.push(PathBuf::from(&identity.path));
+                candidates.push(PathBuf::from(path));
             }
         }
         if usable_file_name(&identity.file_name) {

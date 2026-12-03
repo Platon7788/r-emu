@@ -24,8 +24,8 @@ fn probes() -> u64 {
 /// the view's search, `_NT_SYMBOL_PATH` included, as `new` always was.
 #[test]
 fn the_default_options_are_the_views_search() {
-    assert_eq!(DiskImageOptions::default(), DiskImageOptions::new());
-    assert!(DiskImageOptions::default().uses_nt_symbol_path());
+    assert_eq!(DiskImageOptions::searching(), DiskImageOptions::searching());
+    assert!(DiskImageOptions::searching().uses_nt_symbol_path());
 }
 
 /// I3 (fix round 1): only "nothing is there" is no file. A probe that
@@ -245,7 +245,7 @@ mod host {
     /// No stores: the recorded path only, whatever this host's
     /// `_NT_SYMBOL_PATH` says.
     fn recorded_path_only() -> SearchPlan {
-        SearchPlan::resolve(&DiskImageOptions::default(), None)
+        SearchPlan::resolve(&DiskImageOptions::searching(), None)
     }
 
     const FOUND: u64 = 0x1_0000_0000;
@@ -358,7 +358,7 @@ mod host {
             stores,
             skipped: stores_past_cap,
             ..
-        } = SearchPlan::of(&DiskImageOptions::new());
+        } = SearchPlan::of(&DiskImageOptions::searching());
         let store_candidates = |name: &str| -> Vec<PathBuf> {
             ModuleIdentity {
                 path: String::new(),
@@ -509,7 +509,7 @@ mod host {
         for slot in &view.modules {
             let base = slot.info.base_address;
             let answer =
-                loader.module_image_from_disk_with(&slot.info, &DiskImageOptions::default());
+                loader.module_image_from_disk_with(&slot.info, &DiskImageOptions::searching());
             match view.disk_image_outcome(base).expect("listed") {
                 DiskImageOutcome::Found { .. } => {
                     assert!(matches!(answer, Ok((Some(_), _))), "{base:#x}")
@@ -531,7 +531,7 @@ mod host {
             path: None,
         };
         let error = loader
-            .module_image_from_disk_with(&stranger, &DiskImageOptions::new())
+            .module_image_from_disk_with(&stranger, &DiskImageOptions::searching())
             .expect_err("not a listed module");
         assert_eq!(
             error.downcast_ref::<DiskImageRefusal>(),
@@ -578,7 +578,7 @@ mod host {
             "srv*{}*https://msdl.microsoft.com/download/symbols",
             store.display()
         );
-        let plan = SearchPlan::resolve(&DiskImageOptions::default(), Some(&nt_symbol_path));
+        let plan = SearchPlan::resolve(&DiskImageOptions::searching(), Some(&nt_symbol_path));
         assert_eq!(
             plan.stores,
             std::slice::from_ref(&store),
@@ -612,7 +612,9 @@ mod host {
         assert_eq!(searches(&view), 2);
 
         // The loader's door with the same store as an option answers alike.
-        let options = DiskImageOptions::new().nt_symbol_path(false).store(&store);
+        let options = DiskImageOptions::searching()
+            .nt_symbol_path(false)
+            .store(&store);
         for slot in &view.modules {
             let (image, _) = loader
                 .module_image_from_disk_with(&slot.info, &options)
@@ -628,7 +630,7 @@ mod host {
         let without = DumpWithDiskImages::with_plan(
             &loader,
             SearchPlan::resolve(
-                &DiskImageOptions::default().nt_symbol_path(false),
+                &DiskImageOptions::searching().nt_symbol_path(false),
                 Some(&nt_symbol_path),
             ),
         );
@@ -680,7 +682,7 @@ mod host {
 
         let view = DumpWithDiskImages::with_plan(
             &loader,
-            SearchPlan::resolve(&DiskImageOptions::default().store(&store), None),
+            SearchPlan::resolve(&DiskImageOptions::searching().store(&store), None),
         );
         match view.disk_image_outcome(alone) {
             Some(DiskImageOutcome::Refused(DiskImageRefusal::Unprobeable { path, error })) => {
@@ -698,7 +700,7 @@ mod host {
         );
         let info = &view.slot_at(alone).expect("listed").info;
         let (image, diagnostics) = loader
-            .module_image_from_disk_with(info, &DiskImageOptions::new().nt_symbol_path(false))
+            .module_image_from_disk_with(info, &DiskImageOptions::searching().nt_symbol_path(false))
             .expect("an unprobeable path does not end the search");
         assert!(image.is_none());
         assert!(
