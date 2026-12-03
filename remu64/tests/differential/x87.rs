@@ -4165,6 +4165,12 @@ const SNAN_F64: i64 = 0x7FF0_0000_0000_0001;
 const CW_UNMASK_ZE: i32 = 0x037B;
 /// `FCW` with IM (bit 0) clear and the other five exceptions masked.
 const CW_UNMASK_IE: i32 = 0x037E;
+/// `FCW` with DM (bit 1) clear and the other five exceptions masked.
+const CW_UNMASK_DE: i32 = 0x037D;
+
+/// The smallest positive binary64 subnormal. Zero plus it is exact, so the
+/// masked twin of the denormal row has no PE to disagree about.
+const DENORMAL_F64: i64 = 0x0000_0000_0000_0001;
 
 /// Six drawn values, so `FNSAVE`'s register image holds nothing the host left
 /// behind; then the flags those loads may have raised are cleared **before**
@@ -4222,6 +4228,23 @@ fn ones_and_a_signalling_nan(a: &mut CodeAssembler) -> Result<(), IcedError> {
     a.mov(qword_ptr(rsp + X87_FIXED), rax)?;
     a.fld1()?;
     a.fld1()
+}
+
+fn zeros_and_a_denormal(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.mov(rax, DENORMAL_F64)?;
+    a.mov(qword_ptr(rsp + X87_FIXED), rax)?;
+    a.fldz()?;
+    a.fldz()
+}
+
+/// One over negative zero, with C1 set to 1 by `FXAM` reporting that sign, so
+/// the unmasked row shows what a suppressed instruction does to an incoming
+/// C1.
+fn one_over_negative_zero_with_c1_set(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.fld1()?;
+    a.fldz()?;
+    a.fchs()?;
+    a.fxam()
 }
 
 fn ones_and_an_integer_zero(a: &mut CodeAssembler) -> Result<(), IcedError> {
@@ -4295,6 +4318,24 @@ fn unmasked_arithmetic_exceptions_leave_the_stack_and_set_the_summary() {
             |a| a.fidiv(dword_ptr(rsp + X87_FIXED)),
         ),
         unmasked_case(
+            "unmasked ZE with C1 preset: fdivp st(1),st 1/-0; fnstsw ax; fnsave",
+            CW_UNMASK_ZE,
+            one_over_negative_zero_with_c1_set,
+            |a| a.fdivp(st1, st0),
+        ),
+        unmasked_case(
+            "unmasked DE: fadd m64fp denormal; fnstsw ax; fnsave",
+            CW_UNMASK_DE,
+            zeros_and_a_denormal,
+            |a| a.fadd(qword_ptr(rsp + X87_FIXED)),
+        ),
+        unmasked_case(
+            "masked DE: fadd m64fp denormal; fnstsw ax; fnsave",
+            CW_DEFAULT_PRECISION,
+            zeros_and_a_denormal,
+            |a| a.fadd(qword_ptr(rsp + X87_FIXED)),
+        ),
+        unmasked_case(
             "masked ZE: fidiv m32int 0; fnstsw ax; fnsave",
             CW_DEFAULT_PRECISION,
             ones_and_an_integer_zero,
@@ -4363,8 +4404,10 @@ fn c1_case_masked(
 ///
 /// Not here, deliberately: `FCMOVcc`, whose entry defines C1 only on stack
 /// underflow; every inexact arithmetic result, where C1 is the round-up
-/// indicator this engine does not compute; and `FCOMI`, which on this AMD host
-/// leaves the stale C1 in place and which the engine therefore leaves alone.
+/// indicator this engine does not compute; and `FCOMI`, whose entry says "Set
+/// to 0" but which the AMD reference host was measured leaving at 1 here, as
+/// the recorded-silicon FCOMI tests in `tests/x87_test.rs` also pin. That
+/// conflict is open, and the engine keeps the measured behaviour for now.
 #[test]
 fn c1_after_a_rounding_store() {
     let cases = vec![

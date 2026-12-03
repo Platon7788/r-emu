@@ -13,7 +13,10 @@ use iced_x86::{Code, Instruction};
 /// unmasked IE, ZE or DE in arithmetic, integer stores or FPREM leaves the
 /// destination and stack alone and is delivered as #MF at the next waiting
 /// instruction (`check_x87_wait`); the compare and FCMOV families still
-/// refuse their unmasked cases.
+/// refuse their unmasked cases. A third group still ignores the mask, setting
+/// IE and writing its masked result without ES/B: FLD m32fp/m64fp and FST of
+/// a signalling NaN, FICOM, FTST, FSQRT and FRNDINT. That is the same defect
+/// the arithmetic family had, not yet fixed for them.
 const FPU_SW_INVALID: u16 = 0x0001;
 const FPU_SW_DENORMAL: u16 = 0x0002;
 const FPU_SW_ZERO_DIVIDE: u16 = 0x0004;
@@ -366,15 +369,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// `None` means an **unmasked** exception was raised and the caller must
     /// neither write the destination nor pop. IE, ZE and DE are all
-    /// pre-computation exceptions (SDM Vol. 1 §8.5.1-§8.5.3): unmasked, "the
-    /// destination operand and the FPU register stack are not modified", the
-    /// flag is set with ES and B (§8.1.3.3, §8.6), and #MF is delivered at the
+    /// pre-computation exceptions (SDM Vol. 1 §8.5.1-§8.5.3): unmasked, the
+    /// destination and the register stack are left as they were (Vol. 2 FDIV:
+    /// "If an unmasked divide-by-zero exception (#Z) is generated, no result
+    /// is stored"), the flag is set with ES and B (§8.6), and #MF is delivered at the
     /// next waiting x87 instruction, which `check_x87_wait` already does for
     /// every one of them. This is the same suppress-and-defer outcome
     /// `store_st0_as_integer` and `execute_fprem` implement, rather than the
     /// refusal the FCOMI family gives: the architecture defines it fully, and
-    /// a client can inspect, clear and resume from it. C1 is left as it was;
-    /// the instruction produced no result whose rounding it could report.
+    /// a client can inspect, clear and resume from it. C1 is cleared either
+    /// way: the oracle measured a preset C1 = 1 cleared by a suppressed
+    /// unmasked ZE, matching the entry's "cleared otherwise".
     ///
     /// OE, UE and PE are post-computation exceptions and are not modelled on
     /// this path at all, masked or unmasked.
@@ -412,15 +417,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         let fpu = &mut self.engine.cpu.fpu;
         let raised = fpu.status_word & !status_before;
+        // C1 is the round-up indicator here (SDM Vol. 2, FADD/FSUB/FMUL/FDIV
+        // "FPU Flags Affected": "Set if result was rounded up; cleared
+        // otherwise"). The direction of an inexact result is not computed, so
+        // it is cleared: right for every exact result and for a suppressed
+        // one, and no longer a stale bit from whatever instruction set it last.
+        fpu.status_word &= !FPU_SW_C1;
         refresh_x87_summary(fpu);
         if raised & !fpu.control_word & 0x3f != 0 {
             return None;
         }
-        // C1 is the round-up indicator here (SDM Vol. 2, FADD/FSUB/FMUL/FDIV
-        // "FPU Flags Affected"). The direction of an inexact result is not
-        // computed, so it is cleared: right for every exact result, and no
-        // longer a stale bit from whatever instruction set it last.
-        fpu.status_word &= !FPU_SW_C1;
         Some(result)
     }
 

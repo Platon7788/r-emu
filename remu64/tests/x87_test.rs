@@ -1460,7 +1460,7 @@ fn unmasked_arithmetic_exception_suppresses_write_and_pop() {
         &'static [f64],
         u16,
     );
-    let rows: [Row; 5] = [
+    let rows: [Row; 6] = [
         // fld1; fldz; fdivp st(1),st
         (
             "fdivp 1/0",
@@ -1506,6 +1506,15 @@ fn unmasked_arithmetic_exception_suppresses_write_and_pop() {
             &[1.0],
             0xB881,
         ),
+        // fldz; fadd qword [rsi+32] (the smallest binary64 subnormal)
+        (
+            "fadd m64fp denormal",
+            0x037D,
+            &[0xD9, 0xEE],
+            &[0xDC, 0x46, 0x20],
+            &[0.0],
+            0xB882,
+        ),
     ];
     for (what, cw, pushes, op, stack, status) in rows {
         let mut e = engine_at(EngineMode::Mode64);
@@ -1515,6 +1524,7 @@ fn unmasked_arithmetic_exception_suppresses_write_and_pop() {
         e.memory
             .write(DATA + 24, &0x7FF0_0000_0000_0001u64.to_le_bytes())
             .unwrap();
+        e.memory.write(DATA + 32, &1u64.to_le_bytes()).unwrap();
         // fninit; fldcw [rsi]; pushes; op; fnstsw ax; fwait; mov byte [rsi+64],1
         let mut code = vec![0xDB, 0xE3, 0xD9, 0x2E];
         code.extend_from_slice(pushes);
@@ -1555,18 +1565,18 @@ fn c1_does_not_survive_the_next_instruction_that_defines_it() {
         ("fld m64fp", &[0xDD, 0x46, 0x08]),
         ("fild m16int", &[0xDF, 0x46, 0x10]),
         ("fld st(0)", &[0xD9, 0xC0]),
-        ("fld1; fxch st(1)", &[0xD9, 0xE8, 0xD9, 0xC9]),
+        ("fxch st(1)", &[0xD9, 0xC9]),
         ("fabs", &[0xD9, 0xE1]),
         ("fchs", &[0xD9, 0xE0]),
-        ("fld1; faddp", &[0xD9, 0xE8, 0xDE, 0xC1]),
+        ("faddp 1+1", &[0xDE, 0xC1]),
     ];
     for (what, op) in rows {
         let mut e = engine_at(EngineMode::Mode64);
         e.reg_write(Register::RSI, DATA);
         e.memory.write(DATA + 8, &1.5f64.to_le_bytes()).unwrap();
-        // fninit; fld1; fld qword [rsi+8]; fistp word [rsi+16]; fnstsw ax
+        // fninit; fld1; fld1; fld qword [rsi+8]; fistp word [rsi+16]; fnstsw ax
         let prefix = [
-            0xDB, 0xE3, 0xD9, 0xE8, 0xDD, 0x46, 0x08, 0xDF, 0x5E, 0x10, 0xDF, 0xE0,
+            0xDB, 0xE3, 0xD9, 0xE8, 0xD9, 0xE8, 0xDD, 0x46, 0x08, 0xDF, 0x5E, 0x10, 0xDF, 0xE0,
         ];
         e.memory.write(CODE, &prefix).unwrap();
         e.emu_start(CODE, CODE + prefix.len() as u64, 0, 0).unwrap();
