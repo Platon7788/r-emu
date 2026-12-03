@@ -64,7 +64,7 @@
 //! missing.
 
 mod host_files;
-#[cfg(feature = "oracle")]
+#[cfg(feature = "emulate")]
 mod pe_fixture;
 
 #[allow(dead_code)]
@@ -1421,6 +1421,125 @@ fn function_probe_doors() -> Vec<Door> {
         .collect()
 }
 
+/// `EmulationEnvironment::call` in a tight loop, inside one long `rep movsb` and
+/// inside `memcpy` calls the API layer answers, at both widths.
+#[cfg(feature = "emulate")]
+fn emulate_doors() -> Vec<Door> {
+    use pe_fixture::{Fixture, Library, Section, TEXT_RVA, Wanted, build_import_blob};
+    use rdex::emulate::{Arg, Call, EmulateOptions, EmulationEnvironment};
+    use rdex::function_probe::{ProbeAbi, ProbeEnding, ProbeRefusal};
+    use std::{cell::RefCell, rc::Rc};
+    let size: u32 = if cfg!(debug_assertions) {
+        1 << 14
+    } else {
+        1 << 24
+    };
+    let mut doors = Vec::new();
+    for wide in [false, true] {
+        let pointer = if wide { 8 } else { 4 };
+        let library = Library::new("vcruntime140.dll", &[Wanted::Name("memcpy")]);
+        let imports = build_import_blob(0x2000, pointer, &[library]);
+        let count = size.to_le_bytes();
+        // f(to, from): the pointers are kept in rbx and rbp.
+        let keep: &[u8] = if wide {
+            &[0x48, 0x89, 0xCB, 0x48, 0x89, 0xD5]
+        } else {
+            &[0x8B, 0x5C, 0x24, 4, 0x8B, 0x6C, 0x24, 8]
+        };
+        // mov edi, ebx; mov esi, ebp; mov ecx, count; rep movsb; jmp $
+        let copy: &[u8] = if wide {
+            &[0x48, 0x89, 0xDF, 0x48, 0x89, 0xEE, 0xB9]
+        } else {
+            &[0x89, 0xDF, 0x89, 0xEE, 0xB9]
+        };
+        let rep = [keep, copy, &count, &[0xF3, 0xA4, 0xEB, 0xFE]].concat();
+        // The arguments, `call [slot]`, and again.
+        let mut api = if wide {
+            let arguments = [0x48, 0x89, 0xD9, 0x48, 0x89, 0xEA, 0x41, 0xB8];
+            [keep, &[0x48, 0x83, 0xEC, 0x28], &arguments, &count].concat()
+        } else {
+            [keep, &[0x68], &count, &[0x55, 0x53]].concat()
+        };
+        let again = keep.len() + if wide { 4 } else { 0 };
+        let slot = imports.slot_of("memcpy");
+        let operand = if wide {
+            slot - (TEXT_RVA + api.len() as u32 + 6)
+        } else {
+            pe_fixture::PREFERRED_BASE_32 as u32 + slot
+        };
+        api.extend([0xFF, 0x15]);
+        api.extend(operand.to_le_bytes());
+        if !wide {
+            api.extend([0x83, 0xC4, 12]);
+        }
+        let back = again as i32 - (api.len() as i32 + 2);
+        api.extend([0xEB, back as u8]);
+        for (what, code, steps) in [
+            ("a tight loop", vec![0xEB, 0xFE], 2_000_000),
+            ("one rep movsb", rep, 200_000),
+            ("memcpy calls", api, 120),
+        ] {
+            let fixture = if wide { Fixture::x64() } else { Fixture::x86() };
+            let bytes = fixture
+                .section(Section::text(code))
+                .imports(&imports)
+                .build();
+            let process = Box::leak(Box::new(
+                rdex::PeProcess::from_bytes("emulate-cancel.dll", &bytes).unwrap(),
+            ));
+            let options = EmulateOptions::new();
+            let environment = EmulationEnvironment::new(process, process.image(), &options);
+            let environment = Rc::new(RefCell::new(environment.unwrap()));
+            let abi = if wide {
+                ProbeAbi::Win64
+            } else {
+                ProbeAbi::Cdecl
+            };
+            let entry = process.image().base() + u64::from(TEXT_RVA);
+            let mut call = Call::new(entry, abi)
+                .arg(Arg::out(size as usize))
+                .arg(Arg::buffer(vec![7; size as usize]));
+            call.limits.max_steps = if cfg!(debug_assertions) {
+                steps.min(50_000)
+            } else {
+                steps
+            };
+            call.limits.max_accesses = 1 << 30;
+            call.limits.max_bytes_written = 1 << 30;
+            let run =
+                move |options: EmulateOptions| match environment.borrow_mut().call(&call, &options)
+                {
+                    Ok(run) => Outcome::Done(Digest::later(run, |run| {
+                        assert!(
+                            matches!(run.ending, ProbeEnding::StepLimit { .. }),
+                            "{:?}",
+                            run.ending
+                        );
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        (run.steps, &run.buffers, run.written.len()).hash(&mut hasher);
+                        hasher.finish()
+                    })),
+                    Err(ProbeRefusal::Cancelled) => Outcome::Cancelled,
+                    Err(error) => Outcome::Refused(format!("{error:?}")),
+                };
+            let plain = run.clone();
+            let input = format!("{} {what}", if wide { "x64" } else { "x86" });
+            doors.push(Door::new(
+                "EmulationEnvironment::call",
+                &input,
+                move || plain(EmulateOptions::new()),
+                move |probe| {
+                    run(match probe {
+                        Some(probe) => EmulateOptions::new().with_cancel(probe),
+                        None => EmulateOptions::new(),
+                    })
+                },
+            ));
+        }
+    }
+    doors
+}
+
 /// Every image input, as a door built by `make`.
 fn over_kinds(kinds: &[Kind], make: impl Fn(&'static Input) -> Door) -> Vec<Door> {
     inputs()
@@ -2493,6 +2612,27 @@ fn function_probe_with_is_unchanged_and_never_partial() {
 fn function_probe_with_stops_within_100_ms() {
     let _serial = serial();
     for door in function_probe_doors() {
+        stops_within_the_bound(&door);
+    }
+}
+
+#[cfg(feature = "emulate")]
+#[test]
+fn emulate_call_is_unchanged_and_never_partial() {
+    for door in emulate_doors() {
+        unchanged_and_never_partial(&door);
+    }
+}
+
+#[cfg(feature = "emulate")]
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release cancellation measurement: cargo xtask host-lock -- cargo test --release -p rdex --features oracle --test cancel_latency emulate_call_stops_within_100_ms -- --nocapture --test-threads 1"
+)]
+fn emulate_call_stops_within_100_ms() {
+    let _serial = serial();
+    for door in emulate_doors() {
         stops_within_the_bound(&door);
     }
 }
