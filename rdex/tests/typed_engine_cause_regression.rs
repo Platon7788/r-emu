@@ -66,7 +66,8 @@ fn controller_unmapped_read_keeps_legacy_display_and_typed_cause() {
         "Attempted a 8-byte read of an unmapped page at 0x300000"
     );
     assert_eq!(engine.reg_read(Register::RAX), INITIAL_RAX);
-    assert_eq!(engine.reg_read(Register::RIP), CODE + code.len() as u64);
+    // A refused access leaves RIP on its instruction.
+    assert_eq!(engine.reg_read(Register::RIP), CODE);
     match error
         .downcast_ref::<EmulatorError>()
         .expect("the controller must retain the typed unmapped-memory cause")
