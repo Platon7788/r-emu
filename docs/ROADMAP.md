@@ -7,8 +7,8 @@ audit (ISA coverage, performance, API-vs-Unicorn, robustness/CI, rdex/TUI), 2026
 ## How to read this
 
 **This file is the ISA and performance *detail*. It is not the dispatch order and it is not the
-authority on what is left.** The authority now is [`DOREALIZATSIYA.md`](../DOREALIZATSIYA.md)
-(the operational entry and its journal) plus the wave-6 plan,
+authority on what is left.** The authority now is the open openspec changes (`openspec/changes/`)
+plus the wave-6 plan,
 [`docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`](superpowers/plans/2026-09-18-vectre-requests-wave-6.md),
 whose "Stop point 2026-09-23" names what resumes first; [`docs/plans/hardening.md`](plans/hardening.md)
 was the queue before it: H1–H9 closed (H7–H9 on 2026-09-18), and H10 (the 64-bit heap and trampolines at fixed addresses inside the DLL range), queued there on 2026-09-23 by wave 6 task BAND and closed on 2026-09-24 by task H10 (`af30b9a`, fix round 1 `c766e47`); [`docs/plans/production.md`](plans/production.md) is the completed

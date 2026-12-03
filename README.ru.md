@@ -735,8 +735,7 @@ Correctness-first, с test-gate для каждого завершённого �
   остановки — история; накопительные бюджеты ресурсов реализованы. Распаковка
   эмуляцией остаётся открытой.
 - [docs/plans/hardening.md](docs/plans/hardening.md) — H1–H4 и H7–H10 завершены;
-  H5 (TUI) открыт. [DOREALIZATSIYA.md](DOREALIZATSIYA.md) содержит исходный
-  операционный контракт и журнал.
+  H5 (TUI) открыт.
 - [docs/plans/production.md](docs/plans/production.md) — завершённые этапы production,
   измерения и оставшаяся работа над TUI P5.4;
   [docs/ROADMAP.md](docs/ROADMAP.md) — детали ISA и производительности;

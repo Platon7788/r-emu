@@ -784,8 +784,7 @@ establish a delivered API.
   stop point is historical; cumulative resource budgets are implemented. Unpacking by
   emulation remains open.
 - [docs/plans/hardening.md](docs/plans/hardening.md) — H1–H4 and H7–H10 are complete;
-  H5 (TUI) remains open. [DOREALIZATSIYA.md](DOREALIZATSIYA.md) carries the original
-  operational contract and journal.
+  H5 (TUI) remains open.
 - [docs/plans/production.md](docs/plans/production.md) — completed production phases,
   measurements and the remaining P5.4 TUI work;
   [docs/ROADMAP.md](docs/ROADMAP.md) — ISA and performance detail;
