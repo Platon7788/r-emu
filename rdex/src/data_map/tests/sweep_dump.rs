@@ -1040,7 +1040,9 @@ impl Scratch {
     fn map(&self, modules: &[Listed], memory: &[(u64, Vec<u8>)], base: u64) -> DataMap {
         let dump = self.0.join("sweep.dmp");
         std::fs::write(&dump, minidump(modules, memory)).expect("the dump is written");
-        let loader = crate::MinidumpLoader::load(&dump).expect("the hand-made dump loads");
+        let loader = crate::MinidumpLoader::load(&dump)
+            .map(|loader| loader.with_disk_images(crate::disk_image::DiskImageOptions::searching()))
+            .expect("the hand-made dump loads");
         let set = loader.module_set().expect("the dump's module set");
         let module = set
             .modules

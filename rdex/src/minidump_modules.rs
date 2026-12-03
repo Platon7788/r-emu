@@ -63,7 +63,10 @@ use crate::peb::{
 };
 use crate::process_trait::{ModuleHit, ModuleInfo};
 
-use crate::disk_image::{DiskImage, NOT_SEARCHED_YET, SearchPlan, SlotSearch};
+use crate::disk_image::{
+    DiskImage, DiskSearch, ModuleIdentity, NOT_SEARCHED_YET, SearchPlan, SlotSearch,
+    search_for_identity,
+};
 pub use crate::disk_image::{
     DiskImageOptions, DiskImageOutcome, DiskImageRefusal, IdentityCheck, RecordedPathShape,
 };
@@ -86,7 +89,84 @@ impl MinidumpLoader<'_> {
         note = "use MinidumpLoader::snapshot(..)?.memory(OriginSet::IMAGE_STATIC): the old view serves loader-written ranges other than the IAT as the file's and does not check layout (task ARCH-AUDIT-2a1)"
     )]
     pub fn memory_with_disk_images(&self) -> DumpWithDiskImages<'_> {
-        DumpWithDiskImages::new(self)
+        DumpWithDiskImages::with_plan(self, SearchPlan::of(&DiskImageOptions::searching()))
+    }
+}
+
+impl MinidumpLoader<'_> {
+    /// The module's image **as the file on disk has it**, mapped at the
+    /// module's own base — VectRE item 19, for the `.pdata`, exports and
+    /// code bytes a `MiniDumpNormal` dump does not carry.
+    ///
+    /// Looked for at the path the dump recorded, then in `_NT_SYMBOL_PATH`'s
+    /// local stores by the image key (see the module docs); accepted only
+    /// when its `TimeDateStamp`, `SizeOfImage` and (when both sides have
+    /// one) `RSDS` GUID and age are the dump's; mapped with
+    /// [`PeImage::load_at`] at `module.base_address`; tagged
+    /// [`ImageSource::Disk`]. `Ok(None)` when no file matches — a dump from
+    /// another machine whose `ntdll.dll` is a different build, say;
+    /// [`module_image_from_disk_with`](Self::module_image_from_disk_with)
+    /// says where it looked and why each file was passed over. `Err` for a
+    /// module this dump does not list, or a matching file the loader
+    /// refuses to map there.
+    pub fn module_image_from_disk(&self, module: &ModuleInfo) -> Result<Option<PeImage>> {
+        self.module_image_from_disk_with(module, &DiskImageOptions::searching())
+            .map(|(image, _)| image)
+    }
+
+    /// [`module_image_from_disk`](Self::module_image_from_disk) with the
+    /// search spelled out and its findings returned: a `PE0071` note per
+    /// file passed over for its identity, a `PE0070` when nothing matched.
+    /// An `Err` is a [`DiskImageRefusal`] (`error.downcast_ref`) — one of
+    /// those that end a search. [`DumpWithDiskImages`](crate::minidump_modules::DumpWithDiskImages) makes this search
+    /// with the default options and keeps its answer per module
+    /// ([`DumpWithDiskImages::disk_image_outcome`](crate::minidump_modules::DumpWithDiskImages::disk_image_outcome)).
+    pub fn module_image_from_disk_with(
+        &self,
+        module: &ModuleInfo,
+        options: &DiskImageOptions,
+    ) -> Result<(Option<PeImage>, Diagnostics)> {
+        let search = self.search_disk_image(module, &SearchPlan::of(options));
+        match search.image {
+            Ok(image) => Ok((image, search.diagnostics)),
+            Err(refusal) => Err(anyhow::Error::new(refusal)),
+        }
+    }
+
+    /// The one disk-image search, with every answer kept: the image, the
+    /// typed outcome, the diagnostics.
+    pub(crate) fn search_disk_image(&self, module: &ModuleInfo, plan: &SearchPlan) -> DiskSearch {
+        cancel::uncancelled(self.search_disk_image_under(module, plan, &Checkpoint::never()))
+    }
+
+    /// [`search_disk_image`](Self::search_disk_image) asking `checkpoint`
+    /// per chunk of each file read and around each load (task K3h-f: the
+    /// dump door's search read and mapped a 348 MB image twice without
+    /// asking, its first ask 365 to 520 ms in). `Err(Cancelled)` once it
+    /// says so: no answer is kept, and what was read or mapped is freed on
+    /// the reaper.
+    pub(crate) fn search_disk_image_under(
+        &self,
+        module: &ModuleInfo,
+        plan: &SearchPlan,
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<DiskSearch, cancel::Cancelled> {
+        let Some(record) = self
+            .get_modules()
+            .iter()
+            .find(|candidate| candidate.base_address() == module.base_address)
+        else {
+            let refusal = DiskImageRefusal::NotListed {
+                name: module.name.clone(),
+                base: module.base_address,
+            };
+            return Ok(DiskSearch {
+                outcome: DiskImageOutcome::Refused(refusal.clone()),
+                image: Err(refusal),
+                diagnostics: Diagnostics::new(),
+            });
+        };
+        search_for_identity(&ModuleIdentity::of(record), plan, checkpoint)
     }
 }
 
@@ -144,10 +224,11 @@ pub struct DumpWithDiskImages<'l> {
 }
 
 impl<'l> DumpWithDiskImages<'l> {
-    /// The view [`MinidumpLoader::memory_with_disk_images`] answers, for
-    /// rdex's own callers (that door is deprecated by task ARCH-AUDIT-2a1).
+    /// The view for rdex's own readers. It searches as the loader's
+    /// [`disk_images`](MinidumpLoader::disk_images) say, which by default is
+    /// nowhere: calling a reader does not ask for this machine's disk.
     pub(crate) fn new(loader: &'l MinidumpLoader<'_>) -> Self {
-        Self::with_plan(loader, SearchPlan::of(&DiskImageOptions::searching()))
+        Self::with_plan(loader, SearchPlan::of(loader.disk_images()))
     }
 
     fn with_plan(loader: &'l MinidumpLoader<'_>, plan: SearchPlan) -> Self {
@@ -615,9 +696,10 @@ impl MinidumpLoader<'_> {
     /// The call stack of `thread_id` — VectRE item 21. From the thread's
     /// context ([`get_thread_context`](Self::get_thread_context), which for
     /// the faulting thread of a crash dump is the context at the fault),
-    /// through [`memory_with_disk_images`](Self::memory_with_disk_images) so a
-    /// `MiniDumpNormal` dump's modules are unwound from their files, with the
-    /// dump's dynamic function tables, bounded by the thread's stack. Never
+    /// with the dump's dynamic function tables, bounded by the thread's stack.
+    /// A `MiniDumpNormal` dump does not hold its modules' unwind data: give the
+    /// loader [`with_disk_images`](Self::with_disk_images) to unwind them from
+    /// their files, or the walk ends where the captured bytes do. Never
     /// scans; the last frame names why the walk ended. See
     /// [`crate::call_stack()`].
     pub fn call_stack_of(&self, thread_id: u32, max_frames: usize) -> Result<Vec<Frame>> {

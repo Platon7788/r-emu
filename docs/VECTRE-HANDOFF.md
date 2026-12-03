@@ -17,7 +17,11 @@ dumps.
 - **breaking:** `DiskImageOptions::new()` and `default()` look nowhere. `DiskImageOptions::searching()` is
   the old default (the recorded path, then `_NT_SYMBOL_PATH`). `recorded_path(true)`, `nt_symbol_path(true)`
   and `store(dir)` switch on the parts one by one.
-- `DumpWithDiskImages` and `module_image_from_disk` still search: their names ask for it.
+- **breaking:** a `MinidumpLoader`'s readers (call stacks, `crash_summary`, `data_map_of_dump_module`,
+  `census_of_dump`) work from the captured bytes only. `MinidumpLoader::with_disk_images(options)` lets them
+  look for the modules' files. Without it a `MiniDumpNormal` dump's stacks end where the captured bytes do,
+  and a module's answer is `DiskImageOutcome::NotAsked`.
+- `memory_with_disk_images` and `module_image_from_disk` still search: calling them asks for it.
 - A snapshot view over `OriginSet::CURRENT` never looks for a module's file.
 - A recorded module path or PDB path that leads off this machine (a share, a device) is refused. A drive
   letter mapped to a network share is still opened after opting in; the user mapped it.

@@ -352,6 +352,27 @@ mod host {
         let loader = MinidumpLoader::load(&dump_path).expect("the synthetic dump loads");
         assert_eq!(loader.get_modules().len(), BASES.len());
 
+        // A loader nobody told to search: no reader of it touches the disk,
+        // and each module's answer is that nobody asked.
+        PROBES.with(|probes| probes.set(0));
+        for view in [
+            DumpWithDiskImages::new(&loader),
+            DumpWithDiskImages::layout_checked(&loader),
+        ] {
+            for base in BASES {
+                assert_eq!(
+                    view.disk_image_outcome(base),
+                    Some(&DiskImageOutcome::NotAsked),
+                    "{base:#x}"
+                );
+                assert!(view.read_u16(base).is_err(), "{base:#x}");
+            }
+        }
+        loader.thread_stacks_all(8);
+        loader.crash_summary();
+        assert_eq!(probes(), 0, "an unasked reader probed the disk");
+        let loader = loader.with_disk_images(DiskImageOptions::searching());
+
         // Where the view's search looks past the recorded path: the stores
         // `_NT_SYMBOL_PATH` names on this host, if any.
         let SearchPlan {

@@ -338,7 +338,9 @@ fn sweep_stale_fixture_dumps_in(dir: &std::path::Path) {
 
 impl DumpFile {
     fn load(&self) -> MinidumpLoader<'static> {
-        MinidumpLoader::load(&self.0).expect("the fixture dump loads")
+        MinidumpLoader::load(&self.0)
+            .map(|loader| loader.with_disk_images(crate::disk_image::DiskImageOptions::searching()))
+            .expect("the fixture dump loads")
     }
 }
 
@@ -1430,6 +1432,7 @@ fn both_doors_judge_allocation_bases_with_the_other_worlds_ldr_images() {
     // A 64-bit writer's dump of a WOW64 process: read as the x86-64 process
     // it describes, the presented world 64-bit and the other one 32-bit.
     let loader = MinidumpLoader::load_native_view_of_wow64(&file.0)
+        .map(|loader| loader.with_disk_images(crate::disk_image::DiskImageOptions::searching()))
         .expect("the fixture dump loads as its native view");
     let (_, hidden) = loader
         .hidden_modules_with_diagnostics()

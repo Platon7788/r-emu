@@ -796,7 +796,11 @@ mod oracle {
             modules.push((sample, code_rva));
         }
         let path = dump.write(&dir, "m.dmp");
-        let loader = rdex::MinidumpLoader::load(&path).expect("the synthetic dump loads");
+        let loader = rdex::MinidumpLoader::load(&path)
+            .map(|loader| {
+                loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+            })
+            .expect("the synthetic dump loads");
         let snapshot = loader.snapshot(&files()).expect("of_minidump");
         assert_eq!(
             snapshot.producer(),
@@ -1126,7 +1130,11 @@ mod oracle {
     fn d1_a_call_stack_does_not_unwind_with_a_file_set_aside_by_layout() {
         let dir = run_dir("d1-stack");
         let (dump, base, thread) = layout_fixture(&dir);
-        let loader = rdex::MinidumpLoader::load(&dump).unwrap();
+        let loader = rdex::MinidumpLoader::load(&dump)
+            .map(|loader| {
+                loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+            })
+            .unwrap();
         let frames = loader.call_stack_of(thread, 16).unwrap();
         let last = frames.last().expect("a first frame");
         let stop = format!("{:?}", last.stop);
@@ -1143,7 +1151,11 @@ mod oracle {
     fn d1_the_census_names_a_module_whose_file_is_set_aside_by_layout() {
         let dir = run_dir("d1-census");
         let (dump, base, _) = layout_fixture(&dir);
-        let loader = rdex::MinidumpLoader::load(&dump).unwrap();
+        let loader = rdex::MinidumpLoader::load(&dump)
+            .map(|loader| {
+                loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+            })
+            .unwrap();
         let heaps =
             rdex::dump_heap::walk_dump_heaps(&loader, &rdex::dump_heap::HeapWalkOptions::new())
                 .expect("no cancel");
@@ -1580,7 +1592,11 @@ mod oracle {
             ..Default::default()
         };
         let path = dump.write(&dir, "entry.dmp");
-        let loader = rdex::MinidumpLoader::load(&path).unwrap();
+        let loader = rdex::MinidumpLoader::load(&path)
+            .map(|loader| {
+                loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+            })
+            .unwrap();
         let snapshot = loader.snapshot(&files()).unwrap();
         let entry = |base: u64| snapshot.module_at(base).and_then(|m| m.entry_point);
         let mut wrong = Vec::new();
@@ -1635,7 +1651,11 @@ mod oracle {
             ..Default::default()
         };
         let path = dump.write(&dir, "m2-64.dmp");
-        let loader = rdex::MinidumpLoader::load(&path).unwrap();
+        let loader = rdex::MinidumpLoader::load(&path)
+            .map(|loader| {
+                loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+            })
+            .unwrap();
         let snapshot = loader.snapshot(&files()).unwrap();
         let mut wrong = Vec::new();
         if !noted(snapshot.diagnostics(), &["inner.dll", "overlap"]) {
@@ -1653,7 +1673,11 @@ mod oracle {
             ..Default::default()
         };
         let path = dump.write(&dir, "m2-32.dmp");
-        let loader = rdex::MinidumpLoader::load(&path).unwrap();
+        let loader = rdex::MinidumpLoader::load(&path)
+            .map(|loader| {
+                loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+            })
+            .unwrap();
         let snapshot = loader.snapshot(&files()).unwrap();
         if !noted(snapshot.diagnostics(), &["high.dll", "address width"]) {
             wrong.push(format!(
@@ -1769,7 +1793,11 @@ mod oracle {
             ..Default::default()
         };
         let path = dump.write(&dir, "wow64-system32.dmp");
-        let loader = rdex::MinidumpLoader::load(&path).unwrap();
+        let loader = rdex::MinidumpLoader::load(&path)
+            .map(|loader| {
+                loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+            })
+            .unwrap();
         let snapshot = loader.snapshot(&files()).unwrap();
         snapshot
             .resolve_files(&rdex::cancel::ReadOptions::new())

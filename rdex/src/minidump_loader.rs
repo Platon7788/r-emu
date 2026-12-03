@@ -15,6 +15,7 @@
 //! here. That absence belongs to [`ZeroPageFiller`](crate::ZeroPageFiller),
 //! which is opt-in precisely because inventing those bytes is a decision.
 
+use crate::disk_image::DiskImageOptions;
 use crate::minidump_memory::MinidumpMemory;
 use crate::minidump_streams::{
     MiscInfo, ProcessVmCounters, SystemMemoryInfo, parse_comment_stream_a, parse_comment_stream_w,
@@ -93,6 +94,8 @@ pub struct MinidumpLoader<'a> {
     /// Which of a WoW64 process's two views this dump carries, read once at
     /// load from the module list. See [`Wow64View`].
     wow64_view: Wow64View,
+    /// Where this loader's readers may look for the modules' files.
+    disk_images: DiskImageOptions,
 }
 
 /// Which view of a process a dump presents, when the process was WoW64.
@@ -479,6 +482,20 @@ impl<'a> MinidumpLoader<'a> {
         MinidumpLoader::from_handle(DumpHandle::Owned(dump), false)
     }
 
+    /// Let this loader's readers (call stacks, the crash summary, the data map,
+    /// the object census) look for the modules' files as `options` say. By
+    /// default they read the captured bytes only: the paths to look at are in
+    /// the dump, and reading this machine's disk is the caller's decision.
+    pub fn with_disk_images(mut self, options: DiskImageOptions) -> Self {
+        self.disk_images = options;
+        self
+    }
+
+    /// Where this loader's readers may look for the modules' files.
+    pub fn disk_images(&self) -> &DiskImageOptions {
+        &self.disk_images
+    }
+
     /// Build a loader over a mapping the caller owns and will outlive it with.
     ///
     /// Unlike [`load`](Self::load) this cannot check the dump's streams against
@@ -651,6 +668,7 @@ impl<'a> MinidumpLoader<'a> {
             memory_regions,
             architecture,
             wow64_view,
+            disk_images: DiskImageOptions::new(),
         })
     }
 

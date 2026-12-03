@@ -179,9 +179,13 @@ fn facts(path: &str, probe: Option<&str>, word_bytes: usize) -> Result<String, S
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let (loader, view) = match MinidumpLoader::load(path) {
+    let (loader, view) = match MinidumpLoader::load(path).map(|loader| {
+        loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+    }) {
         Ok(loader) => (loader, "native"),
-        Err(first) => match MinidumpLoader::load_native_view_of_wow64(path) {
+        Err(first) => match MinidumpLoader::load_native_view_of_wow64(path).map(|loader| {
+            loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+        }) {
             Ok(loader) => (loader, "native-of-wow64"),
             Err(_) => return Err(format!("refused by the loader: {first:#}")),
         },

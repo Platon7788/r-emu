@@ -208,7 +208,9 @@ fn door(tag: &str, file: &[u8], ranges: &[(u64, Vec<u8>)]) -> DataMap {
     );
     let dump_path = scratch.0.join("fixture.dmp");
     std::fs::write(&dump_path, bytes).expect("the fixture dump");
-    let loader = MinidumpLoader::load(&dump_path).expect("the fixture dump loads");
+    let loader = MinidumpLoader::load(&dump_path)
+        .map(|loader| loader.with_disk_images(crate::disk_image::DiskImageOptions::searching()))
+        .expect("the fixture dump loads");
     let set = loader.module_set().expect("the module set");
     let module = set
         .modules

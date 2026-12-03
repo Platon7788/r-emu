@@ -1226,7 +1226,11 @@ struct Dumped {
 
 fn dumped() -> Option<Arc<Dumped>> {
     let path = full_dump()?;
-    let loader = MinidumpLoader::load(path).expect("the dump this binary wrote loads");
+    let loader = MinidumpLoader::load(path)
+        .map(|loader| {
+            loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+        })
+        .expect("the dump this binary wrote loads");
     let memory = loader.create_memory().expect("the dump's memory");
     let modules = ProcessTrait::list_modules(&loader);
     let targets = inputs()

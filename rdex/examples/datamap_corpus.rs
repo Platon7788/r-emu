@@ -85,9 +85,13 @@ fn main() {
         }
         let started = Instant::now();
         let path = root.join(rel);
-        let (loader, view) = match MinidumpLoader::load(&path) {
+        let (loader, view) = match MinidumpLoader::load(&path).map(|loader| {
+            loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+        }) {
             Ok(l) => (l, "presented"),
-            Err(_) => match MinidumpLoader::load_native_view_of_wow64(&path) {
+            Err(_) => match MinidumpLoader::load_native_view_of_wow64(&path).map(|loader| {
+                loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+            }) {
                 Ok(l) => (l, "native-of-wow64"),
                 Err(e) => {
                     println!("dump\t{rel}\tnot-loaded\t{e}");

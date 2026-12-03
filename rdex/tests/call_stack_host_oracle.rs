@@ -542,7 +542,11 @@ mod oracle {
     }
 
     fn load(path: &PathBuf) -> MinidumpLoader<'static> {
-        MinidumpLoader::load(path).expect("the dump this test wrote must load")
+        MinidumpLoader::load(path)
+            .map(|loader| {
+                loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+            })
+            .expect("the dump this test wrote must load")
     }
 
     fn ntdll(loader: &MinidumpLoader<'_>) -> ModuleInfo {

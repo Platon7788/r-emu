@@ -1973,8 +1973,16 @@ mod host {
                 }
             }
         }
-        let loader2 = MinidumpLoader::load(&full).map_err(|e| format!("{e:#}"))?;
-        let loader3 = MinidumpLoader::load(&normal).map_err(|e| format!("{e:#}"))?;
+        let loader2 = MinidumpLoader::load(&full)
+            .map(|loader| {
+                loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+            })
+            .map_err(|e| format!("{e:#}"))?;
+        let loader3 = MinidumpLoader::load(&normal)
+            .map(|loader| {
+                loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+            })
+            .map_err(|e| format!("{e:#}"))?;
         let c2 = loader2.snapshot(&files).map_err(|e| e.to_string())?;
         let c3 = loader3
             .snapshot(&DiskImageOptions::searching())

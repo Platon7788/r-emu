@@ -152,7 +152,11 @@ fn evaluate(
     module: &str,
     label: &str,
 ) -> Result<Evaluated, String> {
-    let loader = MinidumpLoader::load(dump).map_err(|e| format!("{e:#}"))?;
+    let loader = MinidumpLoader::load(dump)
+        .map(|loader| {
+            loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+        })
+        .map_err(|e| format!("{e:#}"))?;
     let set = loader.module_set().map_err(|e| format!("{e:#}"))?;
     let wanted = module.to_ascii_lowercase();
     let set_module = set

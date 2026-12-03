@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
 use minidump::{CodeView, MinidumpModule, Module};
 use remu64::Permission;
 
@@ -18,15 +17,13 @@ use crate::diagnostics::{
     DISK_IMAGE_IDENTITY_MISMATCH, DISK_IMAGE_NOT_FOUND, Diagnostics, RECORDED_PATH_REFUSED, Refusal,
 };
 use crate::limits::{MAX_DISK_IMAGE_FILE_SIZE, MAX_SYMBOL_STORES};
-use crate::minidump_loader::MinidumpLoader;
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory};
 use crate::pe_image::{ImageSource, LoadOptions, PeImage};
-use crate::process_trait::ModuleInfo;
 // ===========================================================================
 // Images from disk (item 19)
 // ===========================================================================
 
-/// Where [`MinidumpLoader::module_image_from_disk_with`] looks for a module's
+/// Where [`MinidumpLoader::module_image_from_disk_with`](crate::minidump_loader::MinidumpLoader::module_image_from_disk_with) looks for a module's
 /// file. Built with a constructor and the builder methods; its fields are
 /// private (task R27 fix round 1: an options type in the facade is built, not
 /// spelled out).
@@ -173,6 +170,14 @@ impl DiskImageOptions {
         self
     }
 
+    /// Whether these options look nowhere.
+    fn looks_nowhere(&self) -> bool {
+        !self.use_recorded_path
+            && !self.allow_any_recorded_path
+            && !self.use_nt_symbol_path
+            && self.symbol_stores.is_empty()
+    }
+
     /// Whether `_NT_SYMBOL_PATH` is searched (the field stays private: a
     /// `pub(crate)` field reads to `cargo semver-checks` as a public field
     /// hidden, task ARCH-AUDIT-2a1 step 0).
@@ -246,7 +251,7 @@ impl RecordedPathShape {
 /// reason, the refusal that decided it (see [`DiskImageOutcome::Refused`]).
 ///
 /// `Display` is the sentence the search's `Err` or diagnostic carried
-/// before this type existed; [`MinidumpLoader::module_image_from_disk_with`]
+/// before this type existed; [`MinidumpLoader::module_image_from_disk_with`](crate::minidump_loader::MinidumpLoader::module_image_from_disk_with)
 /// returns the ones that end a search as its `Err`, so
 /// `error.downcast_ref::<DiskImageRefusal>()` reads them back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -414,6 +419,9 @@ impl std::error::Error for DiskImageRefusal {}
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum DiskImageOutcome {
+    /// No search was asked for ([`DiskImageOptions::new`] looks nowhere), so
+    /// nothing is known about the module's file.
+    NotAsked,
     /// The file at `path` is the module's image; the view serves from it.
     Found {
         /// The file, as the search named it: the recorded path, or a
@@ -440,7 +448,7 @@ pub enum DiskImageOutcome {
     /// path's shape, the file name, a path that could not be probed, a file
     /// that is not the module or not an image). Every place looked and why
     /// each was passed over is in the `PE0070` of
-    /// [`MinidumpLoader::module_image_from_disk_with`].
+    /// [`MinidumpLoader::module_image_from_disk_with`](crate::minidump_loader::MinidumpLoader::module_image_from_disk_with).
     Refused(DiskImageRefusal),
     /// No read, stretch or query of the view has searched for this module
     /// yet ([`DumpWithDiskImages::disk_image_outcome_if_searched`](crate::minidump_modules::DumpWithDiskImages::disk_image_outcome_if_searched)).
@@ -876,6 +884,8 @@ pub(crate) fn read_capped(
 pub(crate) struct SearchPlan {
     pub(crate) stores: Vec<PathBuf>,
     pub(crate) skipped: Vec<PathBuf>,
+    /// Nobody asked for a search: the answer is that, not "no such file".
+    pub(crate) not_asked: bool,
     pub(crate) use_recorded_path: bool,
     pub(crate) allow_any_recorded_path: bool,
     /// A 32-bit process's recorded `\Windows\System32\` path is looked for
@@ -948,92 +958,16 @@ impl SearchPlan {
         SearchPlan {
             stores,
             skipped,
+            not_asked: options.looks_nowhere(),
             use_recorded_path: options.use_recorded_path || options.allow_any_recorded_path,
             allow_any_recorded_path: options.allow_any_recorded_path,
             wow64_redirect: false,
         }
     }
 }
-impl MinidumpLoader<'_> {
-    /// The module's image **as the file on disk has it**, mapped at the
-    /// module's own base — VectRE item 19, for the `.pdata`, exports and
-    /// code bytes a `MiniDumpNormal` dump does not carry.
-    ///
-    /// Looked for at the path the dump recorded, then in `_NT_SYMBOL_PATH`'s
-    /// local stores by the image key (see the module docs); accepted only
-    /// when its `TimeDateStamp`, `SizeOfImage` and (when both sides have
-    /// one) `RSDS` GUID and age are the dump's; mapped with
-    /// [`PeImage::load_at`] at `module.base_address`; tagged
-    /// [`ImageSource::Disk`]. `Ok(None)` when no file matches — a dump from
-    /// another machine whose `ntdll.dll` is a different build, say;
-    /// [`module_image_from_disk_with`](Self::module_image_from_disk_with)
-    /// says where it looked and why each file was passed over. `Err` for a
-    /// module this dump does not list, or a matching file the loader
-    /// refuses to map there.
-    pub fn module_image_from_disk(&self, module: &ModuleInfo) -> Result<Option<PeImage>> {
-        self.module_image_from_disk_with(module, &DiskImageOptions::searching())
-            .map(|(image, _)| image)
-    }
-
-    /// [`module_image_from_disk`](Self::module_image_from_disk) with the
-    /// search spelled out and its findings returned: a `PE0071` note per
-    /// file passed over for its identity, a `PE0070` when nothing matched.
-    /// An `Err` is a [`DiskImageRefusal`] (`error.downcast_ref`) — one of
-    /// those that end a search. [`DumpWithDiskImages`](crate::minidump_modules::DumpWithDiskImages) makes this search
-    /// with the default options and keeps its answer per module
-    /// ([`DumpWithDiskImages::disk_image_outcome`](crate::minidump_modules::DumpWithDiskImages::disk_image_outcome)).
-    pub fn module_image_from_disk_with(
-        &self,
-        module: &ModuleInfo,
-        options: &DiskImageOptions,
-    ) -> Result<(Option<PeImage>, Diagnostics)> {
-        let search = self.search_disk_image(module, &SearchPlan::of(options));
-        match search.image {
-            Ok(image) => Ok((image, search.diagnostics)),
-            Err(refusal) => Err(anyhow::Error::new(refusal)),
-        }
-    }
-
-    /// The one disk-image search, with every answer kept: the image, the
-    /// typed outcome, the diagnostics.
-    pub(crate) fn search_disk_image(&self, module: &ModuleInfo, plan: &SearchPlan) -> DiskSearch {
-        cancel::uncancelled(self.search_disk_image_under(module, plan, &Checkpoint::never()))
-    }
-
-    /// [`search_disk_image`](Self::search_disk_image) asking `checkpoint`
-    /// per chunk of each file read and around each load (task K3h-f: the
-    /// dump door's search read and mapped a 348 MB image twice without
-    /// asking, its first ask 365 to 520 ms in). `Err(Cancelled)` once it
-    /// says so: no answer is kept, and what was read or mapped is freed on
-    /// the reaper.
-    pub(crate) fn search_disk_image_under(
-        &self,
-        module: &ModuleInfo,
-        plan: &SearchPlan,
-        checkpoint: &Checkpoint<'_>,
-    ) -> std::result::Result<DiskSearch, cancel::Cancelled> {
-        let Some(record) = self
-            .get_modules()
-            .iter()
-            .find(|candidate| candidate.base_address() == module.base_address)
-        else {
-            let refusal = DiskImageRefusal::NotListed {
-                name: module.name.clone(),
-                base: module.base_address,
-            };
-            return Ok(DiskSearch {
-                outcome: DiskImageOutcome::Refused(refusal.clone()),
-                image: Err(refusal),
-                diagnostics: Diagnostics::new(),
-            });
-        };
-        search_for_identity(&ModuleIdentity::of(record), plan, checkpoint)
-    }
-}
-
 /// The one disk-image search for a module whose identity is `identity`
 /// (the dump's record of it, or a producer's declaration, task
-/// ARCH-AUDIT-2a1): [`MinidumpLoader::search_disk_image_under`]'s search,
+/// ARCH-AUDIT-2a1): [`MinidumpLoader::search_disk_image_under`](crate::minidump_loader::MinidumpLoader::search_disk_image_under)'s search,
 /// for any producer.
 pub(crate) fn search_for_identity(
     identity: &ModuleIdentity,
@@ -1047,6 +981,21 @@ pub(crate) fn search_for_identity(
             image: Err(refusal),
             diagnostics,
         };
+        if plan.not_asked {
+            diagnostics.push(Refusal::note(
+                identity.file_name.clone(),
+                format!(
+                    "the file of {} at {:#x} was not looked for: no disk search was asked for (DiskImageOptions)",
+                    identity.path, identity.base
+                ),
+                DISK_IMAGE_NOT_FOUND,
+            ));
+            return Ok(DiskSearch {
+                image: Ok(None),
+                outcome: DiskImageOutcome::NotAsked,
+                diagnostics,
+            });
+        }
         let identity = identity.clone();
         let mut looked = Vec::new();
         let mut searched = Vec::new();
@@ -1246,7 +1195,7 @@ impl SlotSearch {
 }
 
 /// One disk-image search's answers:
-/// [`MinidumpLoader::module_image_from_disk_with`]'s result (a refusal that
+/// [`MinidumpLoader::module_image_from_disk_with`](crate::minidump_loader::MinidumpLoader::module_image_from_disk_with)'s result (a refusal that
 /// ended the search is its `Err`), the typed outcome, and the diagnostics.
 pub(crate) struct DiskSearch {
     pub(crate) image: std::result::Result<Option<PeImage>, DiskImageRefusal>,

@@ -70,7 +70,9 @@ fn fixture(altered: bool) -> (std::path::PathBuf, u64) {
 fn cookie_read(altered: bool) -> Result<(u64, u64), String> {
     let (path, base) = fixture(altered);
     let answer = {
-        let loader = MinidumpLoader::load(&path).unwrap();
+        let loader = MinidumpLoader::load(&path)
+            .map(|loader| loader.with_disk_images(crate::disk_image::DiskImageOptions::searching()))
+            .unwrap();
         let memory = DumpWithDiskImages::new(&loader);
         let never = Checkpoint::never();
         let source = LoaderSource::new(&loader, &memory, base, None, &never);

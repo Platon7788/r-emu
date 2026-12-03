@@ -52,7 +52,9 @@ fn q1_the_bytes_the_dump_doors_served_from_the_files_initial_values() {
             continue;
         };
         let path = root.join(path);
-        let loader = match MinidumpLoader::load(&path) {
+        let loader = match MinidumpLoader::load(&path).map(|loader| {
+            loader.with_disk_images(rdex::minidump_modules::DiskImageOptions::searching())
+        }) {
             Ok(loader) => loader,
             Err(error) => {
                 refused.push(format!("{}: {error:#}", path.display()));
