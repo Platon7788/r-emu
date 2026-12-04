@@ -48,6 +48,17 @@ Feature `emulate`, off by default. "Run this function on these inputs and show w
 - A cancel ends a run within 6 ms: the worst of 44 cancels in a loop, a `rep movsb` and `memcpy` calls at both
   widths, release build, 2026-12-04 (`emulate_call_stops_within_100_ms`).
 
+## Text and string APIs, 2026-12-04
+
+A run no longer stops on these:
+
+- `MultiByteToWideChar`, `WideCharToMultiByte`, `GetACP`, `GetOEMCP`, `GetCPInfo`. The emulated machine is English
+  Windows: `CP_ACP` is 1252 and `CP_OEMCP` is 437, whatever the host is set to. 437, 866, 1251, 1252 and UTF-8 are
+  modelled. Another code page ends the run with an error that names it.
+- `strcpy`, `strcat`, `strncpy`, `strncat`, `strnlen`, their `wcs` and `_s` forms, `lstrcpy`, `lstrcat`, `lstrcpyn`,
+  `toupper`, `tolower`.
+- `EncodePointer`, `DecodePointer`.
+
 ### Tracing, 2026-12-04
 
 - `Emulated::executed`: the address of every instruction that ran, and how often. Always filled.

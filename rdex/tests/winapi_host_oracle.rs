@@ -8131,6 +8131,24 @@ mod oracle {
         assert_eq!(after, held, "{what}: the target");
     }
 
+    /// The encoded value is the process's own; what a program can rely on is
+    /// that it is another one, null included, and that decoding brings it back.
+    #[test]
+    fn an_encoded_pointer_decodes_to_itself() {
+        let mut executor = executor();
+        for pointer in [0usize, 1, 0x1_4000_1000, 0x7fff_1234_5678, usize::MAX] {
+            let host = host_function("EncodePointer")(pointer, 0, 0, 0);
+            assert_ne!(host, pointer);
+            assert_eq!(host_function("DecodePointer")(host, 0, 0, 0), pointer);
+            let mut call = |name, value: u64| {
+                call_api(&mut executor, name, vec![ArgumentType::Integer(value)]).unwrap()
+            };
+            let guest = call("EncodePointer", pointer as u64);
+            assert_ne!(guest, pointer as u64);
+            assert_eq!(call("DecodePointer", guest), pointer as u64);
+        }
+    }
+
     #[test]
     fn strings_are_copied_and_joined_as_the_host_does() {
         let mut executor = text_executor();

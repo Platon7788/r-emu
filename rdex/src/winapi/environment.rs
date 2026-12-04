@@ -439,6 +439,38 @@ pub fn get_system_info(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(0)
 }
 
+/// What encoded pointers are mixed with. A process's own value is random, so no
+/// program can expect one.
+const POINTER_COOKIE: u32 = 0x5C3A_96E1;
+
+fn change_pointer(call: &mut ApiCall<'_>, encode: bool) -> Result<u64> {
+    let value = call.arg(0)?;
+    let turn = POINTER_COOKIE & 31;
+    if call.teb_layout().pointer_bytes() == 4 {
+        let value = value as u32;
+        return Ok(u64::from(if encode {
+            (value ^ POINTER_COOKIE).rotate_right(turn)
+        } else {
+            value.rotate_left(turn) ^ POINTER_COOKIE
+        }));
+    }
+    Ok(if encode {
+        (value ^ u64::from(POINTER_COOKIE)).rotate_right(turn)
+    } else {
+        value.rotate_left(turn) ^ u64::from(POINTER_COOKIE)
+    })
+}
+
+/// `PVOID EncodePointer(PVOID)`.
+pub(super) fn encode_pointer(call: &mut ApiCall<'_>) -> Result<u64> {
+    change_pointer(call, true)
+}
+
+/// `PVOID DecodePointer(PVOID)`.
+pub(super) fn decode_pointer(call: &mut ApiCall<'_>) -> Result<u64> {
+    change_pointer(call, false)
+}
+
 /// `void OutputDebugStringA(LPCSTR)` and `void OutputDebugStringW(LPCWSTR)`.
 ///
 /// Nothing, and that is the *answer* rather than a stub.

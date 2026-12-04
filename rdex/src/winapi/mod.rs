@@ -2554,6 +2554,10 @@ impl WindowsEnvironment {
         self.register("MultiByteToWideChar", ShimAbi::stdcall(6), convert)?;
         let convert = text::wide_char_to_multi_byte;
         self.register("WideCharToMultiByte", ShimAbi::stdcall(8), convert)?;
+        let encode = environment::encode_pointer;
+        self.register("EncodePointer", ShimAbi::stdcall(1), encode)?;
+        let decode = environment::decode_pointer;
+        self.register("DecodePointer", ShimAbi::stdcall(1), decode)?;
         self.register("GetACP", ShimAbi::stdcall(0), text::get_acp)?;
         self.register("GetOEMCP", ShimAbi::stdcall(0), text::get_oemcp)?;
         self.register("GetCPInfo", ShimAbi::stdcall(2), text::get_cp_info)?;
