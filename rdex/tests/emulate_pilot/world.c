@@ -1,4 +1,6 @@
 /* Calls that only a run with a simulated world answers. */
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <tlhelp32.h>
 #include <shellapi.h>
@@ -8,6 +10,7 @@
 #pragma comment(lib, "ntdll")
 #pragma comment(lib, "shell32")
 #pragma comment(lib, "user32")
+#pragma comment(lib, "ws2_32")
 
 #define EXPORT __declspec(dllexport) unsigned __cdecl
 
@@ -921,5 +924,144 @@ EXPORT s_member(unsigned char *out) {
     CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, sid, &size);
     n[0] = CheckTokenMembership(NULL, sid, &is) && is;
     n[1] = ((BOOL(WINAPI *)(void))GetProcAddress(GetModuleHandleW(L"shell32.dll"), "IsUserAnAdmin"))();
+    return 1;
+}
+
+/* The network. A port of 0x5000 is 80. */
+EXPORT s_addresses(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    BYTE address[16];
+    WCHAR wide[32];
+    struct in_addr a;
+    n[0] = htons(0x1234);
+    n[1] = ntohs(0x5000);
+    n[2] = htonl(0x12345678);
+    n[3] = ntohl(1);
+    n[4] = a.s_addr = inet_addr("1.2.3");
+    *(DWORD *)(out + 64) = *(DWORD *)inet_ntoa(a);
+    n[5] = inet_pton(AF_INET6, "::1", address);
+    n[6] = inet_ntop(AF_INET6, address, (char *)out + 80, 16) != NULL;
+    n[7] = InetPtonW(AF_INET, L"1.2.3", address);
+    n[8] = InetNtopW(AF_INET6, address, wide, 32) ? wide[2] : 0;
+    return 1;
+}
+
+static struct sockaddr_in web(ULONG address) {
+    struct sockaddr_in a = {AF_INET, 0x5000};
+    a.sin_addr.s_addr = address;
+    return a;
+}
+
+EXPORT s_itself(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    struct sockaddr_in a = {AF_INET};
+    SOCKET server, client, other;
+    int size = sizeof a;
+    WSADATA data;
+    n[0] = WSAStartup(0x202, &data);
+    server = socket(AF_INET, SOCK_STREAM, 0);
+    n[1] = bind(server, (struct sockaddr *)&a, size);
+    n[2] = listen(server, 1);
+    n[3] = getsockname(server, (struct sockaddr *)&a, &size);
+    a.sin_addr.s_addr = 0x0100007F;
+    client = socket(AF_INET, SOCK_STREAM, 0);
+    n[4] = connect(client, (struct sockaddr *)&a, size);
+    other = accept(server, NULL, NULL);
+    n[5] = send(client, "hello", 6, 0);
+    n[6] = recv(other, (char *)out + 64, 32, 0);
+    n[7] = closesocket(client);
+    n[8] = recv(other, (char *)out + 80, 32, 0);
+    return 1;
+}
+
+EXPORT s_server(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    struct hostent *host;
+    struct sockaddr_in a;
+    int size = sizeof a;
+    WSADATA data;
+    fd_set set;
+    SOCKET s;
+    n[0] = WSAStartup(0x202, &data);
+    n[1] = gethostbyname("elsewhere.com") != NULL;
+    host = gethostbyname("example.com");
+    a = web(*(ULONG *)host->h_addr_list[0]);
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    n[2] = connect(s, (struct sockaddr *)&a, size);
+    n[3] = send(s, "GET /", 5, 0);
+    n[4] = shutdown(s, SD_SEND);
+    n[5] = getpeername(s, (struct sockaddr *)&a, &size) == 0 && a.sin_port == 0x5000;
+    FD_ZERO(&set);
+    FD_SET(s, &set);
+    n[6] = select(0, &set, NULL, NULL, NULL);
+    n[7] = __WSAFDIsSet(s, &set);
+    n[8] = recv(s, (char *)out + 64, 32, 0);
+    n[9] = recv(s, (char *)out + 64, 32, 0);
+    a.sin_port = 1;
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    n[10] = connect(s, (struct sockaddr *)&a, size);
+    return 1;
+}
+
+EXPORT s_datagrams(unsigned char *out) {
+    DWORD *n = (DWORD *)out, value = 3;
+    struct sockaddr_in a = web(0x08080808);
+    int size = sizeof a;
+    WSADATA data;
+    u_long on = 1;
+    SOCKET s;
+    n[0] = WSAStartup(0x202, &data);
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    n[1] = ioctlsocket(s, FIONBIO, &on);
+    n[2] = setsockopt(s, SOL_SOCKET, SO_BROADCAST, (char *)&value, 4);
+    size = 4;
+    n[3] = getsockopt(s, SOL_SOCKET, SO_TYPE, (char *)&n[4], &size);
+    n[5] = sendto(s, "question", 8, 0, (struct sockaddr *)&a, sizeof a);
+    size = sizeof a;
+    n[6] = recvfrom(s, (char *)out + 64, 32, 0, (struct sockaddr *)&a, &size);
+    WSASetLastError(0);
+    n[7] = recvfrom(s, (char *)out + 64, 32, 0, (struct sockaddr *)&a, &size) == SOCKET_ERROR;
+    n[8] = WSAGetLastError();
+    n[9] = WSACleanup();
+    return 1;
+}
+
+EXPORT s_parts(unsigned char *out) {
+    DWORD *n = (DWORD *)out, flags = 0;
+    struct sockaddr_in a = web(0x08080808);
+    WSABUF parts[2] = {{3, "GET"}, {2, " /"}};
+    WSADATA data;
+    SOCKET s, t;
+    n[0] = WSAStartup(0x202, &data);
+    n[1] = gethostname((char *)out + 64, 16);
+    s = WSASocketA(AF_INET, SOCK_STREAM, 0, NULL, 0, 0);
+    t = WSASocketW(AF_INET, SOCK_STREAM, 0, NULL, 0, 0);
+    n[2] = WSAConnect(s, (struct sockaddr *)&a, sizeof a, NULL, NULL, NULL, NULL);
+    n[3] = WSASend(s, parts, 2, &n[4], 0, NULL, NULL);
+    parts[0].buf = (char *)out + 80;
+    parts[1].buf = (char *)out + 96;
+    n[5] = WSARecv(s, parts, 2, &n[6], &flags, NULL, NULL);
+    return 1;
+}
+
+EXPORT s_hosts(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    struct addrinfo *found;
+    ADDRINFOW *wide;
+    struct sockaddr_in a = web(0x0100007F);
+    WCHAR name[32];
+    WSADATA data;
+    n[0] = WSAStartup(0x202, &data);
+    n[1] = getaddrinfo("example.com", "http", NULL, &found);
+    n[2] = ((struct sockaddr_in *)found->ai_addr)->sin_port;
+    freeaddrinfo(found);
+    n[3] = GetAddrInfoW(L"elsewhere.com", L"80", NULL, &wide);
+    GetAddrInfoW(L"8.8.8.8", L"80", NULL, &wide);
+    n[4] = ((struct sockaddr_in *)wide->ai_addr)->sin_addr.s_addr;
+    FreeAddrInfoW(wide);
+    n[5] = getnameinfo((struct sockaddr *)&a, sizeof a, (char *)out + 64, 16, NULL, 0, NI_NUMERICHOST);
+    n[6] = GetNameInfoW((struct sockaddr *)&a, sizeof a, NULL, 0, name, 32, 0);
+    n[7] = name[0];
+    n[8] = (u_short)getservbyname("https", "tcp")->s_port;
     return 1;
 }

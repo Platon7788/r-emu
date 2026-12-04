@@ -25,6 +25,7 @@ macro_rules! pairs {
     };
 }
 
+mod addresses;
 mod disk;
 mod drives;
 mod environment;
@@ -32,6 +33,7 @@ pub(super) mod languages;
 #[cfg(feature = "emulate")]
 mod libraries;
 mod machine;
+pub(super) mod network;
 pub(super) mod processes;
 #[cfg_attr(
     not(feature = "emulate"),
@@ -53,6 +55,7 @@ use registry::Registry;
 use security::Security;
 
 use super::threads::{self, Threads};
+use network::Network;
 
 #[cfg(feature = "emulate")]
 use crate::pe_image::TlsDirectory;
@@ -62,6 +65,8 @@ use crate::pe_imports::PeImport;
 pub use disk::WorldFile;
 #[cfg(feature = "emulate")]
 pub(crate) use libraries::run;
+#[cfg(feature = "emulate")]
+pub use network::WorldConnection;
 #[cfg(feature = "emulate")]
 pub use processes::WorldProcess;
 #[cfg(feature = "emulate")]
@@ -123,8 +128,8 @@ pub(crate) const MODULES_SIZE: u64 = MODULES.len() as u64 * MODULE_SIZE;
 /// With one, a whole program can run from its entry point. Every call whose
 /// answer rests on it is marked `CallModel::World`. Its drive `C:` has the folders of a
 /// new machine and the files given to it; its registry has a few keys every
-/// machine has and the values given to it. No network is in it yet: a call that
-/// asks for it ends the run and is named.
+/// machine has and the values given to it. Its network is the program itself, and the
+/// servers given to it.
 /// `GetProcAddress` gives an address for every name, real or not.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -136,6 +141,9 @@ pub struct World {
     /// Libraries whose own code runs, by file name. Without them, only the
     /// functions rdex models can be called.
     pub libraries: BTreeMap<String, Vec<u8>>,
+    /// Servers it can reach, as `name:port`, and what each one sends. Without any, it
+    /// has no network.
+    pub servers: BTreeMap<String, Vec<u8>>,
 }
 
 /// Where a library given to a [`World`] was in memory.
@@ -165,6 +173,13 @@ impl World {
     /// file. Most programs need that one and `vcruntime140.dll`.
     pub fn with_library(mut self, name: impl Into<String>, file: impl Into<Vec<u8>>) -> Self {
         self.libraries.insert(name.into(), file.into());
+        self
+    }
+
+    /// Add a server to the network, such as `example.com:80`, and all it sends to
+    /// whoever connects.
+    pub fn with_server(mut self, place: impl Into<String>, sends: impl Into<Vec<u8>>) -> Self {
+        self.servers.insert(place.into(), sends.into());
         self
     }
 
@@ -210,6 +225,7 @@ pub(crate) struct WorldState {
     disk: Disk,
     registry: Registry,
     processes: Processes,
+    network: Network,
     security: Security,
     #[cfg(feature = "emulate")]
     libraries: Vec<WorldLibrary>,
@@ -244,6 +260,7 @@ impl WorldState {
         self.disk.closed(object);
         self.registry.closed(object);
         self.processes.closed(object);
+        self.network.closed(object);
         self.security.closed(object);
     }
 
@@ -260,6 +277,7 @@ impl WorldState {
             files: self.disk.named(),
             registry: self.registry.named(),
             processes: self.processes.named(),
+            connections: self.network.named(),
             libraries: self.libraries,
         }
     }
@@ -273,6 +291,7 @@ pub struct Left {
     pub files: Vec<WorldFile>,
     pub registry: Vec<WorldRegistry>,
     pub processes: Vec<WorldProcess>,
+    pub connections: Vec<WorldConnection>,
     pub libraries: Vec<WorldLibrary>,
 }
 
@@ -293,6 +312,8 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         languages::PAIRS,
         machine::ROWS,
         processes::ROWS,
+        network::ROWS,
+        network::PAIRS,
         threads::ROWS,
         machine::PAIRS,
         drives::ROWS,
@@ -376,6 +397,7 @@ pub(crate) fn install<'a>(
     let now = super::clock::EMULATED_EPOCH_FILETIME;
     let disk = Disk::new(&own.files, now).map_err(EmulatorError::InvalidArgument)?;
     let registry = Registry::new(&own.registry).map_err(EmulatorError::InvalidArgument)?;
+    let network = Network::new(&own.servers).map_err(EmulatorError::InvalidArgument)?;
     let program = program(state);
     let modules = MODULES.iter().zip(0..).map(|(name, n)| ModuleInfo {
         name: (*name).to_string(),
@@ -408,6 +430,7 @@ pub(crate) fn install<'a>(
         disk,
         registry,
         processes: Processes::default(),
+        network,
         security: Security::default(),
         libraries,
         exports,

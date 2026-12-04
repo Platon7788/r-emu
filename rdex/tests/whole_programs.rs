@@ -292,3 +292,8 @@ fn a_language_orders_and_writes_as_on_windows() {
 fn a_program_runs_as_somebody() {
     compare("security");
 }
+
+#[test]
+fn a_program_speaks_to_itself_over_the_network() {
+    compare("network");
+}

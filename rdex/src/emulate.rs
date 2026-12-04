@@ -56,7 +56,7 @@ use crate::process_trait::ProcessTrait;
 pub use crate::winapi::probe_trail::Author;
 use crate::winapi::probe_trail::{Writer, bytes_at};
 pub use crate::winapi::world::{
-    RegistryValue, World, WorldFile, WorldLibrary, WorldProcess, WorldRegistry,
+    RegistryValue, World, WorldConnection, WorldFile, WorldLibrary, WorldProcess, WorldRegistry,
 };
 
 #[cfg(test)]
@@ -260,6 +260,8 @@ pub struct Emulated {
     pub registry: Vec<WorldRegistry>,
     /// The programs it started, in order. Their code did not run.
     pub processes: Vec<WorldProcess>,
+    /// Who the program connected to or asked the address of, in order.
+    pub connections: Vec<WorldConnection>,
     /// The libraries the world gave it. Their own work, starting included, is in
     /// the lists of this result too; these addresses tell it apart.
     pub libraries: Vec<WorldLibrary>,
@@ -754,6 +756,7 @@ impl<'p> EmulationEnvironment<'p> {
             files: Vec::new(),
             registry: Vec::new(),
             processes: Vec::new(),
+            connections: Vec::new(),
             libraries: Vec::new(),
             result,
             sp_delta: report.callee_pop(),
@@ -787,6 +790,7 @@ impl<'p> EmulationEnvironment<'p> {
             emulated.files = left.files;
             emulated.registry = left.registry;
             emulated.processes = left.processes;
+            emulated.connections = left.connections;
             emulated.libraries = left.libraries;
         }
         let watched = Watched {

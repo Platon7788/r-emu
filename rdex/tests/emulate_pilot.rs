@@ -482,6 +482,8 @@ fn with_a_world(
         );
         let world = World::default()
             .with_file(r"C:\given.txt", "given")
+            .with_server("example.com:80", "page")
+            .with_server("8.8.8.8:80", "answer")
             .with_registry_text(r"HKEY_CURRENT_USER\Software\Given", "text", "a");
         let call = call.world(world);
         let run = env.call(&call, &options).unwrap();
@@ -1336,6 +1338,162 @@ fn a_worlds_user_is_an_administrator() {
     let apis = ["CheckTokenMembership", "IsUserAnAdmin"];
     for (_, run) in with_a_world("s_member", &apis, ProbeEnding::Returned) {
         assert_eq!(numbers(&run), [1, 1]);
+    }
+}
+
+#[test]
+fn addresses_are_text_and_numbers() {
+    let apis = [
+        "htons",
+        "ntohs",
+        "htonl",
+        "ntohl",
+        "inet_addr",
+        "inet_ntoa",
+        "inet_pton",
+        "inet_ntop",
+        "InetPtonW",
+        "InetNtopW",
+    ];
+    for run in plain("s_addresses", &apis) {
+        let wanted = [
+            0x3412,
+            80,
+            0x7856_3412,
+            0x0100_0000,
+            0x0300_0201,
+            1,
+            1,
+            0,
+            0x31,
+        ];
+        assert_eq!(numbers(&run), wanted);
+        assert_eq!([text_at(&run, 64), text_at(&run, 80)], ["1.2.", "::1"]);
+    }
+}
+
+/// Who a run spoke to, what it sent, and whether somebody answered.
+fn contacts(run: &Emulated) -> Vec<(&str, Option<u16>, &[u8], bool)> {
+    let all = run.connections.iter();
+    all.map(|c| (c.host.as_str(), c.port, &c.sent[..], c.answered))
+        .collect()
+}
+
+#[test]
+fn a_world_connects_a_program_with_itself() {
+    let apis = [
+        "WSAStartup",
+        "socket",
+        "bind",
+        "listen",
+        "getsockname",
+        "connect",
+        "accept",
+        "send",
+        "recv",
+        "closesocket",
+    ];
+    for (_, run) in with_a_world("s_itself", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 0, 0, 0, 6, 6, 0, 0]);
+        assert_eq!(text_at(&run, 64), "hello");
+        assert_eq!(contacts(&run), []);
+    }
+}
+
+#[test]
+fn a_world_has_the_servers_it_was_given() {
+    let apis = [
+        "WSAStartup",
+        "gethostbyname",
+        "socket",
+        "connect",
+        "send",
+        "shutdown",
+        "getpeername",
+        "select",
+        "recv",
+    ];
+    for (_, run) in with_a_world("s_server", &apis, ProbeEnding::Returned) {
+        let failed = u32::MAX;
+        assert_eq!(numbers(&run), [0, 0, 0, 5, 0, 1, 1, 1, 4, 0, failed]);
+        assert_eq!(text_at(&run, 64), "page");
+        let wanted = [
+            ("elsewhere.com", None, &b""[..], false),
+            ("example.com", None, b"", true),
+            ("example.com", Some(80), b"GET /", true),
+            ("example.com", Some(256), b"", false),
+        ];
+        assert_eq!(contacts(&run), wanted);
+    }
+}
+
+#[test]
+fn a_world_answers_datagrams() {
+    let apis = [
+        "WSAStartup",
+        "socket",
+        "ioctlsocket",
+        "setsockopt",
+        "getsockopt",
+        "sendto",
+        "recvfrom",
+        "WSACleanup",
+    ];
+    for (_, run) in with_a_world("s_datagrams", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 0, 0, 2, 8, 6, 1, 10035, 0]);
+        assert_eq!(text_at(&run, 64), "answer");
+        let called = |name: &str| run.calls.iter().any(|call| call.name == name);
+        assert!(called("WSASetLastError") && called("WSAGetLastError"));
+        let wanted = [("8.8.8.8", Some(80), &b"question"[..], true)];
+        assert_eq!(contacts(&run), wanted);
+    }
+}
+
+#[test]
+fn a_world_sends_and_receives_in_parts() {
+    let apis = [
+        "WSAStartup",
+        "gethostname",
+        "WSASocketA",
+        "WSASocketW",
+        "WSAConnect",
+        "WSASend",
+        "WSARecv",
+    ];
+    for (_, run) in with_a_world("s_parts", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 0, 0, 5, 0, 5]);
+        let texts = [64, 80, 96].map(|at| text_at(&run, at));
+        assert_eq!(texts, ["DESKTOP", "ans", "we"]);
+        assert_eq!(run.connections[0].sent, b"GET /");
+    }
+}
+
+#[test]
+fn a_world_knows_the_addresses_of_names() {
+    let apis = [
+        "WSAStartup",
+        "getaddrinfo",
+        "GetAddrInfoW",
+        "getnameinfo",
+        "GetNameInfoW",
+        "getservbyname",
+    ];
+    for (_, run) in with_a_world("s_hosts", &apis, ProbeEnding::Returned) {
+        let wanted = [
+            0,
+            0,
+            0x5000,
+            11001,
+            0x0808_0808,
+            0,
+            0,
+            u32::from(b'h'),
+            0xBB01,
+        ];
+        assert_eq!(numbers(&run), wanted);
+        assert_eq!(text_at(&run, 64), "127.0.0.1");
+        let called = |name: &str| run.calls.iter().any(|call| call.name == name);
+        assert!(called("freeaddrinfo") && called("FreeAddrInfoW"));
     }
 }
 

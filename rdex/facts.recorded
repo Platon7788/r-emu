@@ -983,3 +983,7 @@ baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 version 35 additive 2026-12-04 (the programs a run started)
 baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 + emulate::WorldProcess
+
+version 36 additive 2026-12-04 (who a run spoke to over the network)
+baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
++ emulate::WorldConnection
