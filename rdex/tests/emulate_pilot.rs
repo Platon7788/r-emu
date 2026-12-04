@@ -2634,6 +2634,58 @@ fn shlwapi_looks_at_the_disk() {
 }
 
 #[test]
+fn users_have_folders() {
+    let apis = [
+        "SHGetFolderPathA",
+        "SHGetFolderPathW",
+        "SHGetKnownFolderPath",
+        "SHGetSpecialFolderPathA",
+        "SHGetSpecialFolderPathW",
+    ];
+    for (_, run) in with_a_world("s_user_folders", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 1, 1, 1, 1]);
+    }
+}
+
+#[test]
+fn a_command_line_has_arguments() {
+    let apis = [
+        "CommandLineToArgvW",
+        "timeBeginPeriod",
+        "timeEndPeriod",
+        "timeGetTime",
+    ];
+    for run in plain("s_arguments", &apis) {
+        assert_eq!(numbers(&run), [2, u32::from(b't'), 0, 0, 1]);
+    }
+}
+
+#[test]
+fn texts_know_their_lengths() {
+    let apis = [
+        "SysAllocString",
+        "SysAllocStringLen",
+        "SysAllocStringByteLen",
+        "SysStringLen",
+        "SysStringByteLen",
+        "SysReAllocString",
+        "SysReAllocStringLen",
+        "SysFreeString",
+    ];
+    for run in plain("s_counted_texts", &apis) {
+        assert_eq!(numbers(&run), [7, 3, 7]);
+    }
+}
+
+#[test]
+fn values_have_kinds() {
+    let apis = ["VariantInit", "VariantCopy", "VariantClear"];
+    for run in plain("s_variants", &apis) {
+        assert_eq!(numbers(&run), [0, 55, 0, 0]);
+    }
+}
+
+#[test]
 fn winrt_strings_have_owners() {
     let apis = [
         "WindowsCreateString",

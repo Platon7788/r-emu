@@ -80,6 +80,11 @@ fn processor(_: &mut ApiCall<'_>) -> Result<u64> {
     Ok(0)
 }
 
+/// `MMRESULT timeBeginPeriod(UINT)`, and `timeEndPeriod`: it is always that exact.
+fn exactness(_: &mut ApiCall<'_>) -> Result<u64> {
+    Ok(0)
+}
+
 /// `BOOL SetDllDirectory(LPCTSTR)`, and others that change where libraries are looked for.
 fn library_folders(_: &mut ApiCall<'_>) -> Result<u64> {
     Ok(1)
@@ -157,6 +162,9 @@ fn handle_count(call: &mut ApiCall<'_>) -> Result<u64> {
 
 pub(super) const HANDLERS: &[Row] = &[
     ("MulDiv", ShimAbi::stdcall(3), mul_div),
+    ("timeGetTime", ShimAbi::stdcall(0), clock::get_tick_count),
+    ("timeBeginPeriod", ShimAbi::stdcall(1), exactness),
+    ("timeEndPeriod", ShimAbi::stdcall(1), exactness),
     ("FindStringOrdinal", ShimAbi::stdcall(6), find_ordinal),
     ("GetCurrentProcessorNumber", ShimAbi::stdcall(0), processor),
     ("SetDllDirectoryA", ShimAbi::stdcall(1), library_folders),

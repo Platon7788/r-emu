@@ -2669,3 +2669,62 @@ EXPORT s_path_exists(unsigned char *out) {
     n[1] += PathIsDirectoryW(L"C:/none");
     return 1;
 }
+
+/* Folders, command lines, counted texts and variants. */
+#include <shlobj.h>
+#include <oleauto.h>
+#include <mmsystem.h>
+#pragma comment(lib, "oleaut32")
+#pragma comment(lib, "winmm")
+
+EXPORT s_user_folders(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    char text[260];
+    WCHAR wide[260], *known;
+    n[0] = SHGetFolderPathA(NULL, CSIDL_APPDATA, NULL, 0, text);
+    n[1] = SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, wide);
+    SHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0, NULL, &known);
+    n[2] = known[20] == text[20];
+    n[3] = SHGetSpecialFolderPathA(NULL, text, CSIDL_WINDOWS, FALSE);
+    n[4] = SHGetSpecialFolderPathW(NULL, wide, CSIDL_WINDOWS, FALSE);
+    n[5] = text[3] == wide[3];
+    return 1;
+}
+
+EXPORT s_arguments(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    int count = 0;
+    WCHAR **all = CommandLineToArgvW(L"one \"two three\"", &count);
+    n[0] = count;
+    n[1] = all[1][4];
+    n[2] = timeBeginPeriod(1);
+    n[3] = timeEndPeriod(1);
+    n[4] = timeGetTime() <= timeGetTime();
+    return 1;
+}
+
+EXPORT s_counted_texts(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    BSTR one = SysAllocString(L"letters"), two = SysAllocStringLen(L"letters", 3), bytes = SysAllocStringByteLen("abc", 3);
+    n[0] = SysStringLen(one);
+    n[1] = SysStringByteLen(bytes);
+    SysReAllocString(&one, L"again");
+    SysReAllocStringLen(&two, L"again", 2);
+    n[2] = SysStringLen(one) + SysStringLen(two);
+    SysFreeString(one);
+    return 1;
+}
+
+EXPORT s_variants(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    VARIANT one, two;
+    VariantInit(&one);
+    VariantInit(&two);
+    one.vt = VT_I4;
+    one.lVal = 55;
+    n[0] = VariantCopy(&two, &one);
+    n[1] = two.lVal;
+    n[2] = VariantClear(&one);
+    n[3] = one.vt;
+    return 1;
+}

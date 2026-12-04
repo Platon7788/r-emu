@@ -317,6 +317,11 @@ fn paths_are_taken_apart() {
 }
 
 #[test]
+fn folders_and_arguments_are_told() {
+    compare("shells");
+}
+
+#[test]
 fn small_functions_answer() {
     compare("odds");
 }

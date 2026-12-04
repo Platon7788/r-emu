@@ -59,6 +59,7 @@ mod questions;
 mod registry;
 mod security;
 mod services;
+pub(super) mod shell;
 pub(super) mod sids;
 #[cfg(feature = "emulate")]
 mod system;
@@ -414,6 +415,8 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         atoms::PAIRS,
         modules::ROWS,
         modules::PAIRS,
+        shell::ROWS,
+        shell::PAIRS,
         network::ROWS,
         network::PAIRS,
         http::ROWS,

@@ -263,6 +263,7 @@ pub mod tls;
 pub mod trampoline;
 mod units;
 pub mod unwind;
+mod variants;
 pub mod virtual_memory;
 mod waits;
 mod winrt;
@@ -2210,6 +2211,8 @@ impl WindowsEnvironment {
             .chain(codes::HANDLERS)
             .chain(winrt::HANDLERS)
             .chain(guids::HANDLERS)
+            .chain(variants::HANDLERS)
+            .chain(world::shell::HANDLERS)
             .chain(paths::PAIRS)
             .chain(searches::PAIRS)
             .chain(searches::HANDLERS)

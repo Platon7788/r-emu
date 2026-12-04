@@ -85,7 +85,7 @@ static void begins(PROCESS_INFORMATION *info) {
     printf("taken %d\n", VirtualAllocEx(info->hProcess, (void *)base, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) != NULL);
     printf("unmap %lx", ((UNMAP)function("NtUnmapViewOfSection"))(info->hProcess, (void *)base));
     printf(" %lx\n", ((UNMAP)function("NtUnmapViewOfSection"))(info->hProcess, (void *)base));
-    room = VirtualAllocEx(info->hProcess, (void *)base, 0x20000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    room = VirtualAllocEx(info->hProcess, (void *)base, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     printf("room %d", (ULONG_PTR)room == base);
     printf(" %d\n", WriteProcessMemory(info->hProcess, room, "MZ", 2, NULL));
     context.ENTRY = base + 0x1234;

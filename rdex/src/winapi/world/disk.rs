@@ -137,7 +137,7 @@ const PROGRAM_SIZE: u64 = 278_528;
 /// Where temporary files go, as the environment says too.
 pub(super) const TEMP: &str = r"C:\Users\User\AppData\Local\Temp";
 #[cfg(feature = "emulate")]
-const FOLDERS: [&str; 9] = [
+const FOLDERS: [&str; 15] = [
     SYSTEM,
     r"C:\Windows\System32\wbem",
     r"C:\Windows\System32\WindowsPowerShell\v1.0",
@@ -147,6 +147,12 @@ const FOLDERS: [&str; 9] = [
     r"C:\Users\User\AppData\Roaming",
     r"C:\Users\User\Desktop",
     r"C:\Users\User\Documents",
+    r"C:\Users\User\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup",
+    r"C:\Users\User\AppData\Local\Microsoft\Windows\INetCache",
+    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup",
+    r"C:\Users\Public\Desktop",
+    r"C:\Program Files (x86)",
+    r"C:\Program Files\Common Files",
 ];
 
 #[derive(Clone)]
