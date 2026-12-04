@@ -489,6 +489,7 @@ fn with_a_world(
         let run = env.call(&call, &options).unwrap();
         assert_eq!(run, env.call(&call, &options).unwrap(), "{what}, again");
         assert_eq!(run.ending, ending, "{} {function}", build.name);
+        few_calls(function, &run);
         // Nothing of it is left for the next run.
         assert_eq!(
             format!("{:?}", env.call(&without, &options)),
@@ -504,6 +505,13 @@ fn with_a_world(
     }
     assert_eq!(runs.len(), 4);
     runs
+}
+
+/// `api_census` lets a test call ten APIs at most, and takes much longer to say so.
+fn few_calls(function: &str, run: &Emulated) {
+    let names = run.calls.iter().map(|call| call.name.to_uppercase());
+    let names = BTreeSet::from_iter(names);
+    assert!(names.len() <= 10, "{function} calls {names:?}");
 }
 
 /// The first numbers a function of `world.c` left.
@@ -1049,15 +1057,24 @@ fn a_world_has_a_machine() {
         "GlobalMemoryStatusEx",
         "SetErrorMode",
         "GetErrorMode",
-        "SetThreadStackGuarantee",
-        "SwitchToThread",
-        "SetThreadDescription",
         "IsWow64Process",
         "GetNativeSystemInfo",
         "GetLargePageMinimum",
     ];
     for (_, run) in with_a_world("s_machine", &apis, ProbeEnding::Returned) {
-        assert_eq!(numbers(&run), [1, 8, 0, 5, 1, 0, 0, 0, 1, 1, 9, 2 << 20]);
+        assert_eq!(numbers(&run), [1, 8, 0, 5, 1, 1, 9, 2 << 20]);
+    }
+}
+
+#[test]
+fn a_world_lets_a_thread_describe_itself() {
+    let apis = [
+        "SetThreadStackGuarantee",
+        "SwitchToThread",
+        "SetThreadDescription",
+    ];
+    for (_, run) in with_a_world("s_own_thread", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 0, 0, 0]);
     }
 }
 
@@ -1145,6 +1162,7 @@ fn plain(function: &str, all: &[&str]) -> Vec<Emulated> {
     let run = |build: &Build| {
         let run = build.run(function);
         assert_eq!(run.ending, ProbeEnding::Returned, "{}", build.name);
+        few_calls(function, &run);
         let called: BTreeSet<&str> = run.calls.iter().map(|call| call.name.as_str()).collect();
         assert_eq!(called, all.iter().copied().collect(), "{}", build.name);
         run
@@ -1322,19 +1340,29 @@ fn a_descriptor_has_an_owner_and_a_list() {
 
 #[test]
 fn a_worlds_user_is_an_administrator() {
+    let apis = ["OpenProcessToken", "GetTokenInformation", "OpenThreadToken"];
+    for (_, run) in with_a_world("s_token", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 0]);
+    }
+}
+
+#[test]
+fn a_worlds_user_has_privileges() {
     let apis = [
         "OpenProcessToken",
         "LookupPrivilegeValueA",
         "LookupPrivilegeValueW",
         "AdjustTokenPrivileges",
-        "GetTokenInformation",
         "LookupPrivilegeNameA",
         "LookupPrivilegeNameW",
-        "OpenThreadToken",
     ];
-    for (_, run) in with_a_world("s_token", &apis, ProbeEnding::Returned) {
-        assert_eq!(numbers(&run), [1, 20, 1, 1, 0, 1, 1, 1, 0, 0]);
+    for (_, run) in with_a_world("s_privileges", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [20, 1, 1, 0, 1, 0]);
     }
+}
+
+#[test]
+fn a_worlds_user_is_in_the_group_of_administrators() {
     let apis = ["CheckTokenMembership", "IsUserAnAdmin"];
     for (_, run) in with_a_world("s_member", &apis, ProbeEnding::Returned) {
         assert_eq!(numbers(&run), [1, 1]);

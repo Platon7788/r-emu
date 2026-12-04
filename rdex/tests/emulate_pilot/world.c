@@ -494,7 +494,6 @@ EXPORT s_random(unsigned char *out) {
 
 EXPORT s_machine(unsigned char *out) {
     DWORD *n = (DWORD *)out;
-    ULONG size = 100;
     BOOL narrow;
     MEMORYSTATUSEX memory = {sizeof memory};
     SYSTEM_INFO info;
@@ -502,15 +501,21 @@ EXPORT s_machine(unsigned char *out) {
     n[1] = (DWORD)(memory.ullTotalPhys >> 30);
     n[2] = SetErrorMode(5);
     n[3] = GetErrorMode();
-    n[4] = SetThreadStackGuarantee(&size);
-    n[5] = size;
-    n[6] = SwitchToThread();
-    n[7] = SetThreadDescription(GetCurrentThread(), L"main");
-    n[8] = IsWow64Process(GetCurrentProcess(), &narrow);
-    n[9] = narrow == (sizeof(void *) == 4);
+    n[4] = IsWow64Process(GetCurrentProcess(), &narrow);
+    n[5] = narrow == (sizeof(void *) == 4);
     GetNativeSystemInfo(&info);
-    n[10] = info.wProcessorArchitecture;
-    n[11] = (DWORD)GetLargePageMinimum();
+    n[6] = info.wProcessorArchitecture;
+    n[7] = (DWORD)GetLargePageMinimum();
+    return 1;
+}
+
+EXPORT s_own_thread(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    ULONG size = 100;
+    n[0] = SetThreadStackGuarantee(&size);
+    n[1] = size;
+    n[2] = SwitchToThread();
+    n[3] = SetThreadDescription(GetCurrentThread(), L"main");
     return 1;
 }
 
@@ -895,25 +900,31 @@ EXPORT s_descriptor(unsigned char *out) {
 
 EXPORT s_token(unsigned char *out) {
     DWORD *n = (DWORD *)out, size, elevation = 0;
-    TOKEN_PRIVILEGES wanted = {1};
     BYTE user[80];
-    char text[32];
     HANDLE token, thread;
-    LUID id;
     n[0] = OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &token);
-    n[1] = LookupPrivilegeValueA(NULL, SE_DEBUG_NAME, &id) ? id.LowPart : 0;
-    n[2] = LookupPrivilegeValueW(NULL, L"SeDebugPrivilege", &wanted.Privileges[0].Luid);
-    wanted.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-    n[3] = AdjustTokenPrivileges(token, FALSE, &wanted, 0, NULL, NULL);
-    n[4] = GetLastError();
-    n[5] = GetTokenInformation(token, TokenElevation, &elevation, 4, &size) && elevation;
-    n[6] = GetTokenInformation(token, TokenUser, user, sizeof user, &size) &&
+    n[1] = GetTokenInformation(token, TokenElevation, &elevation, 4, &size) && elevation;
+    n[2] = GetTokenInformation(token, TokenUser, user, sizeof user, &size) &&
            IsValidSid(((TOKEN_USER *)user)->User.Sid);
-    size = 32;
-    n[7] = LookupPrivilegeNameA(NULL, &id, text, &size);
+    n[3] = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread);
+    return 1;
+}
+
+EXPORT s_privileges(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 32;
+    TOKEN_PRIVILEGES wanted = {1};
+    char text[32];
+    HANDLE token;
+    LUID id;
+    OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &token);
+    n[0] = LookupPrivilegeValueA(NULL, SE_DEBUG_NAME, &id) ? id.LowPart : 0;
+    n[1] = LookupPrivilegeValueW(NULL, L"SeDebugPrivilege", &wanted.Privileges[0].Luid);
+    wanted.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    n[2] = AdjustTokenPrivileges(token, FALSE, &wanted, 0, NULL, NULL);
+    n[3] = GetLastError();
+    n[4] = LookupPrivilegeNameA(NULL, &id, text, &size);
     size = 5;
-    n[8] = LookupPrivilegeNameW(NULL, &id, (WCHAR *)text, &size);
-    n[9] = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread);
+    n[5] = LookupPrivilegeNameW(NULL, &id, (WCHAR *)text, &size);
     return 1;
 }
 
