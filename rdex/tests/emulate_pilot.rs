@@ -2157,6 +2157,10 @@ fn threads_are_asked_of_the_system_itself() {
                 .any(|call| call.name == "NtWaitForSingleObject")
         );
     }
+}
+
+#[test]
+fn processes_are_asked_of_the_system_itself() {
     let processes = [
         "RtlGetNtVersionNumbers",
         "NtOpenProcess",
@@ -2178,6 +2182,67 @@ fn handlers_are_given_to_the_system_itself() {
     ];
     for run in plain("s_itself_handlers", &apis) {
         assert_eq!(numbers(&run), [1, 0]);
+    }
+}
+
+#[test]
+fn winrt_strings_have_owners() {
+    let apis = [
+        "WindowsCreateString",
+        "WindowsDuplicateString",
+        "WindowsConcatString",
+        "WindowsGetStringLen",
+        "WindowsGetStringRawBuffer",
+        "WindowsDeleteString",
+        "WindowsIsStringEmpty",
+    ];
+    for run in plain("s_hstring", &apis) {
+        assert_eq!(numbers(&run), [1, 6, u32::from(b'c'), 0]);
+    }
+}
+
+#[test]
+fn winrt_strings_have_parts() {
+    let apis = [
+        "WindowsCreateStringReference",
+        "WindowsSubstring",
+        "WindowsSubstringWithSpecifiedLength",
+        "WindowsCompareStringOrdinal",
+        "WindowsStringHasEmbeddedNull",
+    ];
+    for run in plain("s_hstring_parts", &apis) {
+        assert_eq!(numbers(&run), [0, 1, 0]);
+    }
+}
+
+#[test]
+fn a_program_starts_com() {
+    let apis = [
+        "CoInitialize",
+        "CoInitializeEx",
+        "OleInitialize",
+        "RoInitialize",
+        "RoUninitialize",
+        "OleUninitialize",
+        "CoUninitialize",
+    ];
+    for (_, run) in with_a_world("s_com", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0x8001_0106, 0, 1]);
+    }
+}
+
+#[test]
+fn a_program_asks_for_its_surroundings() {
+    let apis = [
+        "GetCurrentActCtx",
+        "CreateActCtxA",
+        "CreateActCtxW",
+        "ActivateActCtx",
+        "DeactivateActCtx",
+        "GetProductInfo",
+    ];
+    for (_, run) in with_a_world("s_contexts", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1, 1, 48]);
     }
 }
 

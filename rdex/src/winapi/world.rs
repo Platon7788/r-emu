@@ -27,6 +27,7 @@ macro_rules! pairs {
 
 mod addresses;
 mod attributes;
+mod com;
 pub(super) mod crypto;
 mod disk;
 mod drives;
@@ -297,6 +298,7 @@ pub(crate) struct WorldState {
     #[cfg(feature = "emulate")]
     pub callbacks: BTreeMap<u64, Vec<u64>>,
     pub threads: Threads,
+    apartments: com::Apartments,
     /// Whether the libraries are told of it: `TerminateProcess` does not.
     ends_libraries: bool,
 }
@@ -402,6 +404,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         machine::ROWS,
         processes::ROWS,
         injection::ROWS,
+        com::ROWS,
         network::ROWS,
         network::PAIRS,
         http::ROWS,
@@ -548,6 +551,7 @@ pub(crate) fn install<'a>(
         stack_guarantee: 0,
         callbacks: Default::default(),
         threads: Threads::default(),
+        apartments: com::Apartments::default(),
         ends_libraries: false,
     };
     // A dump's own PEB has its own parameters.
@@ -655,6 +659,11 @@ pub(super) fn world_of<'a>(call: &'a mut ApiCall<'_>) -> &'a mut WorldState {
 /// on the machine's code page, which ends the run by name.
 fn text(call: &mut ApiCall<'_>, index: usize, wide: bool) -> Result<String> {
     let at = call.arg(index)?;
+    text_at(call, at, wide)
+}
+
+/// As [`text`], for the text at `at`.
+fn text_at(call: &mut ApiCall<'_>, at: u64, wide: bool) -> Result<String> {
     let text = if wide {
         call.read_wide_string(at)?
     } else {

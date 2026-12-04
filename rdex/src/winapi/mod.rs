@@ -259,6 +259,7 @@ pub mod trampoline;
 pub mod unwind;
 pub mod virtual_memory;
 mod waits;
+mod winrt;
 pub(crate) mod world;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2201,6 +2202,7 @@ impl WindowsEnvironment {
             .chain(own_memory::HANDLERS)
             .chain(native::HANDLERS)
             .chain(codes::HANDLERS)
+            .chain(winrt::HANDLERS)
             .chain(threads::itself::HANDLERS)
             .chain(object::HANDLERS)
             .chain(world::languages::HANDLERS)

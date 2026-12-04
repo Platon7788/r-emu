@@ -2034,3 +2034,70 @@ EXPORT s_itself_handlers(unsigned char *out) {
     n[1] = RtlRemoveVectoredExceptionHandler(added);
     return 1;
 }
+
+/* The strings of WinRT, and the start of COM. */
+#include <winstring.h>
+#include <roapi.h>
+#include <ole2.h>
+#pragma comment(lib, "runtimeobject")
+#pragma comment(lib, "ole32")
+
+EXPORT s_hstring(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HSTRING one, two, both;
+    WindowsCreateString(L"abc", 3, &one);
+    WindowsDuplicateString(one, &two);
+    n[0] = one == two;
+    WindowsConcatString(one, two, &both);
+    n[1] = WindowsGetStringLen(both);
+    n[2] = WindowsGetStringRawBuffer(both, NULL)[5];
+    WindowsDeleteString(one);
+    WindowsDeleteString(two);
+    n[3] = WindowsIsStringEmpty(both);
+    return 1;
+}
+
+EXPORT s_hstring_parts(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HSTRING_HEADER header;
+    HSTRING one, two, three;
+    INT32 order;
+    BOOL has;
+    WindowsCreateStringReference(L"abcd", 4, &header, &one);
+    WindowsSubstring(one, 2, &two);
+    WindowsSubstringWithSpecifiedLength(one, 2, 2, &three);
+    WindowsCompareStringOrdinal(two, three, &order);
+    n[0] = order;
+    WindowsCompareStringOrdinal(two, one, &order);
+    n[1] = order;
+    WindowsStringHasEmbeddedNull(one, &has);
+    n[2] = has;
+    return 1;
+}
+
+EXPORT s_com(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = CoInitialize(NULL);
+    n[1] = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    n[2] = OleInitialize(NULL);
+    n[3] = RoInitialize(RO_INIT_SINGLETHREADED);
+    RoUninitialize();
+    OleUninitialize();
+    CoUninitialize();
+    return 1;
+}
+
+EXPORT s_contexts(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    ACTCTXA a = {sizeof a, 0, "none.manifest"};
+    ACTCTXW w = {sizeof w, 0, L"none.manifest"};
+    HANDLE current;
+    ULONG_PTR cookie;
+    n[0] = GetCurrentActCtx(&current);
+    n[1] = CreateActCtxA(&a) == INVALID_HANDLE_VALUE;
+    n[2] = CreateActCtxW(&w) == INVALID_HANDLE_VALUE;
+    n[3] = ActivateActCtx(NULL, &cookie);
+    n[4] = DeactivateActCtx(0, cookie);
+    GetProductInfo(10, 0, 0, 0, &n[5]);
+    return 1;
+}
