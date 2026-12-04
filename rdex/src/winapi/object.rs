@@ -54,10 +54,10 @@
 //! | object | state | complete? |
 //! |---|---|---|
 //! | event | manual-reset flag, signalled flag | yes — nothing outside sets it |
-//! | mutex | recursion count | yes — there is one thread, so an owned mutex is owned by *this* thread |
+//! | mutex | owner and recursion count | yes — only the program's own threads take it |
 //! | semaphore | current count, maximum | yes — arithmetic, nothing else |
 //!
-//! Each of those is a closed system: no other thread, no kernel, no device can
+//! Each of those is a closed system: no other program, no kernel, no device can
 //! change it behind the guest's back, so every answer this module gives about
 //! one is the answer Windows would give. That is the entry condition, and it is
 //! why files are **not** here — see the refusals below.
@@ -143,10 +143,12 @@
 //! there to make true below [`FIRST_OBJECT_HANDLE`], where the arithmetic
 //! cannot.
 //!
-//! # Waiting, on a machine with one thread
+//! # Waiting, when there is one thread
 //!
-//! This is the decision the whole module turns on, and it is not a shim
-//! question. There is one instruction stream. While a guest is inside
+//! A program in a simulated world can have more, and then a wait lets them run. Any
+//! other has one, and what follows is about it.
+//!
+//! There is one instruction stream. While a guest is inside
 //! `WaitForSingleObject`, **nothing else in this machine can run**, so nothing
 //! can signal the object it is waiting on. Four cases, and only one of them has
 //! no answer:
@@ -428,7 +430,7 @@ pub const ERROR_TOO_MANY_POSTS: u32 = 298;
 pub enum ObjectKind {
     /// A manual- or auto-reset event.
     Event,
-    /// A mutex, whose owner can only ever be the one thread.
+    /// A mutex, which one thread can own.
     Mutex,
     /// A counted semaphore.
     Semaphore,
@@ -1396,7 +1398,7 @@ impl HandleTable {
         }
     }
 
-    /// How many times the one thread holds the mutex behind `handle`.
+    /// How many times its owner holds the mutex behind `handle`.
     pub fn mutex_recursion(&self, handle: u64) -> Option<u32> {
         match &self.object(handle)?.state {
             ObjectState::Mutex { recursion, .. } => Some(*recursion),
@@ -1861,9 +1863,7 @@ pub fn create_mutex_ex_w(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// `BOOL ReleaseMutex(HANDLE hMutex)` — one argument.
 ///
-/// A mutex nothing holds answers `FALSE` with `ERROR_NOT_OWNER`, which is the
-/// documented answer and is exact here: with one thread, "not held by the
-/// caller" and "not held" are the same condition.
+/// A mutex the thread does not hold answers `FALSE` with `ERROR_NOT_OWNER`.
 pub fn release_mutex(call: &mut ApiCall<'_>) -> Result<u64> {
     let handle = call.arg_handle(0)?;
     match call.state().objects.status(handle) {

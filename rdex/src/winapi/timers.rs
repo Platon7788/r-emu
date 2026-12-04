@@ -1,4 +1,4 @@
-//! Waitable timers. There is one thread, so a wait for one moves the clock to it.
+//! Waitable timers. When nothing else can run, a wait for one moves the clock to it.
 
 use remu64::Result;
 
