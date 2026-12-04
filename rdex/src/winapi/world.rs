@@ -28,6 +28,7 @@ macro_rules! pairs {
 mod disk;
 mod drives;
 mod environment;
+pub(super) mod languages;
 #[cfg(feature = "emulate")]
 mod libraries;
 mod machine;
@@ -283,6 +284,8 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         disk::by_handle::PAIRS,
         disk::mapped::ROWS,
         disk::mapped::PAIRS,
+        languages::ROWS,
+        languages::PAIRS,
         machine::ROWS,
         processes::ROWS,
         threads::ROWS,

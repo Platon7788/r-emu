@@ -25,7 +25,7 @@ fn mul_div(call: &mut ApiCall<'_>) -> Result<u64> {
 }
 
 /// One unit of a text with a length, or with an end when that is -1.
-fn unit(call: &mut ApiCall<'_>, text: u64, length: u32, at: u32) -> Result<Option<u16>> {
+pub(super) fn unit(call: &mut ApiCall<'_>, text: u64, length: u32, at: u32) -> Result<Option<u16>> {
     if at >= length {
         return Ok(None);
     }

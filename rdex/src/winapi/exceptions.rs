@@ -4711,7 +4711,9 @@ pub fn reentrant_placeholder(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// The names `invoke` routes to the environment rather than to the table,
 /// upper-cased as the table keys are.
-pub(super) const REENTRANT_NAMES: [&str; 6] = [
+pub(super) const REENTRANT_NAMES: [&str; 8] = [
+    "ENUMSYSTEMLOCALESEX",
+    "ENUMSYSTEMLOCALESW",
     "INITONCEEXECUTEONCE",
     "__C_SPECIFIC_HANDLER",
     "RTLUNWINDEX",

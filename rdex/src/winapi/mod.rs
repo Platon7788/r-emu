@@ -2085,6 +2085,8 @@ impl WindowsEnvironment {
                 "RTLUNWINDEX" => self.rtl_unwind_ex(engine, rest, &call),
                 "RTLUNWIND" => self.rtl_unwind(engine, rest, &call),
                 "INITONCEEXECUTEONCE" => self.execute_once(engine, rest, &call),
+                "ENUMSYSTEMLOCALESEX" => self.tell_languages(engine, rest, &call, true),
+                "ENUMSYSTEMLOCALESW" => self.tell_languages(engine, rest, &call, false),
                 "RAISEEXCEPTION" => self.raise_exception(engine, rest, &call),
                 "UNHANDLEDEXCEPTIONFILTER" => self.unhandled_exception_filter(engine, rest, &call),
                 other => Err(EmulatorError::HookError(format!(
@@ -2168,6 +2170,7 @@ impl WindowsEnvironment {
             .chain(timers::HANDLERS)
             .chain(heaps::HANDLERS)
             .chain(plain::HANDLERS)
+            .chain(world::languages::HANDLERS)
         {
             self.register(name, *abi, *handler)?;
         }

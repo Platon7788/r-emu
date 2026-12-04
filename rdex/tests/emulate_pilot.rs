@@ -1189,6 +1189,65 @@ fn some_answers_need_no_world() {
 }
 
 #[test]
+fn plain_letters_have_an_order() {
+    let apis = [
+        "CompareStringA",
+        "CompareStringEx",
+        "CompareStringW",
+        "lstrcmpA",
+        "lstrcmpW",
+        "lstrcmpiA",
+        "lstrcmpiW",
+    ];
+    for run in plain("s_order", &apis) {
+        let less = -1i32 as u32;
+        assert_eq!(numbers(&run), [3, 2, 3, less, less, 0, 1]);
+    }
+    for run in plain(
+        "s_languages",
+        &["EnumSystemLocalesEx", "EnumSystemLocalesW", "lstrcpynW"],
+    ) {
+        assert_eq!(numbers(&run), [1, 1]);
+    }
+}
+
+#[test]
+fn a_world_knows_its_language() {
+    let apis = [
+        "GetLocaleInfoA",
+        "GetLocaleInfoW",
+        "GetLocaleInfoEx",
+        "GetUserDefaultLocaleName",
+        "GetSystemDefaultLocaleName",
+        "LCIDToLocaleName",
+        "LocaleNameToLCID",
+        "IsValidLocale",
+        "IsValidLocaleName",
+    ];
+    for (_, run) in with_a_world("s_language_facts", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [14, 3, 2, 6, 0, 6, 0x409, 1, 0]);
+        assert_eq!(text_at(&run, 64), "United States");
+    }
+}
+
+#[test]
+fn a_world_writes_dates() {
+    let apis = [
+        "GetDateFormatA",
+        "GetDateFormatW",
+        "GetDateFormatEx",
+        "GetTimeFormatA",
+        "GetTimeFormatW",
+        "GetTimeFormatEx",
+    ];
+    for (_, run) in with_a_world("s_calendar", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [24, 8, 9, 8, 3, 0]);
+        assert_eq!(text_at(&run, 64), "Thursday, March 7, 2024");
+        assert_eq!(text_at(&run, 128), "3:05 PM");
+    }
+}
+
+#[test]
 fn a_world_schedules_one_thread() {
     let apis = [
         "SetThreadPriority",

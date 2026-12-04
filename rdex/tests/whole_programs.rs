@@ -282,3 +282,8 @@ fn rust_threads_work_as_on_windows() {
 fn a_program_starts_others() {
     compare("processes");
 }
+
+#[test]
+fn a_language_orders_and_writes_as_on_windows() {
+    compare("languages");
+}

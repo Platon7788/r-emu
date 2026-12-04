@@ -16,7 +16,7 @@ const TIME_ZONE_ID_UNKNOWN: u64 = 0;
 
 /// A `SYSTEMTIME`: year, month, day of the week, day, hour, minute, second,
 /// millisecond.
-type Date = [u16; 8];
+pub(super) type Date = [u16; 8];
 
 fn leap(year: u64) -> bool {
     year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
@@ -89,13 +89,28 @@ fn file_time(date: Date) -> Option<u64> {
     Some((days * MILLISECONDS_PER_DAY + time) * TICKS_PER_MILLISECOND)
 }
 
+/// The date and time now.
+pub(super) fn now(call: &mut ApiCall<'_>) -> Date {
+    date(system_time_as_file_time(call.engine())).unwrap_or_default()
+}
+
+/// `date` with its day of the week, if it is one. What has only a time has no day.
+pub(super) fn corrected(mut whole: Date, only_time: bool) -> Option<Date> {
+    if only_time {
+        whole[..4].copy_from_slice(&[2000, 1, 0, 1]);
+    } else {
+        whole[4..].fill(0);
+    }
+    date(file_time(whole)?)
+}
+
 fn read_file_time(call: &ApiCall<'_>, at: u64) -> Result<u64> {
     let mut bytes = [0; 8];
     probe_work::read(call.engine_ref(), at, &mut bytes)?;
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn read_date(call: &ApiCall<'_>, at: u64) -> Result<Date> {
+pub(super) fn read_date(call: &ApiCall<'_>, at: u64) -> Result<Date> {
     let mut bytes = [0; 16];
     probe_work::read(call.engine_ref(), at, &mut bytes)?;
     Ok(std::array::from_fn(|n| {

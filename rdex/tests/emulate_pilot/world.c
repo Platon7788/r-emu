@@ -750,3 +750,62 @@ EXPORT s_running(unsigned char *out) {
     n[5] = GetLastError();
     return 1;
 }
+
+/* What a language does to texts. */
+EXPORT s_order(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = CompareStringEx(L"en-US", 0, L"co-op", -1, L"coop", -1, NULL, NULL, 0);
+    n[1] = CompareStringA(0x409, NORM_IGNORECASE, "Letter", -1, "lETTER", -1);
+    n[2] = CompareStringW(0x7f, 0, L"B", 1, L"a", 1);
+    n[3] = lstrcmpA("a", "B");
+    n[4] = lstrcmpW(L"a", L"A");
+    n[5] = lstrcmpiA("cmd.EXE", "CMD.exe");
+    n[6] = lstrcmpiW(L"b", NULL);
+    return 1;
+}
+
+static BOOL CALLBACK language(LPWSTR name, DWORD flags, LPARAM out) {
+    lstrcpynW((WCHAR *)out, name, 10);
+    return TRUE;
+}
+
+static BOOL CALLBACK old_language(LPWSTR name) {
+    done = name[5] == '4';
+    return TRUE;
+}
+
+EXPORT s_languages(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    WCHAR *w = (WCHAR *)(out + 64);
+    n[0] = EnumSystemLocalesEx(language, LOCALE_ALL, (LPARAM)w, NULL) && w[4] == 'S';
+    n[1] = EnumSystemLocalesW(old_language, LCID_SUPPORTED) && done;
+    return 1;
+}
+
+EXPORT s_language_facts(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    WCHAR w[20];
+    n[0] = GetLocaleInfoA(0x409, LOCALE_SENGCOUNTRY, (char *)out + 64, 64);
+    n[1] = GetLocaleInfoW(0x409, LOCALE_SISO639LANGNAME, w, 20);
+    n[2] = GetLocaleInfoEx(L"en-US", LOCALE_SDECIMAL, w, 20);
+    n[3] = GetUserDefaultLocaleName(w, 20);
+    n[4] = GetSystemDefaultLocaleName(w, 5);
+    n[5] = LCIDToLocaleName(0x409, w, 20, 0);
+    n[6] = LocaleNameToLCID(w, 0);
+    n[7] = IsValidLocale(0x409, LCID_INSTALLED);
+    n[8] = IsValidLocaleName(L"nonsense");
+    return 1;
+}
+
+EXPORT s_calendar(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    SYSTEMTIME when = {2024, 3, 0, 7, 15, 5, 8, 4};
+    WCHAR w[64];
+    n[0] = GetDateFormatA(0x409, DATE_LONGDATE, &when, NULL, (char *)out + 64, 64);
+    n[1] = GetDateFormatW(0x409, 0, &when, L"yyyy-MM", w, 64);
+    n[2] = GetDateFormatEx(L"en-US", 0, &when, NULL, NULL, 0, NULL);
+    n[3] = GetTimeFormatA(0x409, TIME_NOSECONDS, &when, NULL, (char *)out + 128, 64);
+    n[4] = GetTimeFormatW(0x409, 0, &when, L"HH", w, 64);
+    n[5] = GetTimeFormatEx(L"en-US", 0, &when, NULL, w, 2);
+    return 1;
+}
