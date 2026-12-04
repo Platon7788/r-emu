@@ -74,6 +74,19 @@ fn a_starting_register_goes_on_top_of_the_abi() {
 }
 
 #[test]
+fn a_run_leaves_no_movable_memory_to_the_next() {
+    let process = process(true, &[], Some("GlobalAlloc"));
+    let options = EmulateOptions::new();
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    let call = call(&process).arg(Arg::Int(2)).arg(Arg::Int(16));
+    let first = env.call(&call, &options).unwrap();
+    assert!(!env.probe.state.win_state().movable.is_empty());
+    env.probe.state.restore();
+    assert!(env.probe.state.win_state().movable.is_empty());
+    assert_eq!(env.call(&call, &options), Ok(first));
+}
+
+#[test]
 fn st0_is_given_only_when_it_is_occupied() {
     for wide in [false, true] {
         let answer = |code: &[u8]| {

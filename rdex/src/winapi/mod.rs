@@ -236,7 +236,7 @@ pub mod last_error;
 pub mod loader;
 pub mod local_heap;
 pub mod memory;
-mod movable;
+pub(crate) mod movable;
 pub mod ntstatus;
 pub mod object;
 mod own_memory;

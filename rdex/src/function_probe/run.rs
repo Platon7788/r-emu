@@ -39,6 +39,7 @@ use crate::winapi::exceptions::{
 };
 use crate::winapi::fls::FlsSlots;
 use crate::winapi::heap::HeapAllocator;
+use crate::winapi::movable::Movable;
 use crate::winapi::object::HandleTable;
 use crate::winapi::probe_assist::{RunRecords, TrampolineAssist};
 #[cfg(test)]
@@ -233,6 +234,7 @@ pub(crate) struct Snapshot {
     memory: CowMemory<VmMemory>,
     cpu: CpuState,
     heap: HeapAllocator,
+    movable: BTreeMap<u64, Movable>,
     tls: TlsSlots,
     fls: FlsSlots,
     etw: EtwProviders,
@@ -261,21 +263,41 @@ impl Snapshot {
                 .begin_write_watch(base)
                 .expect("the executor watched this page");
         }
+        // By name, so that a new field cannot be forgotten.
+        let WinEnvState {
+            run_records,
+            trampolines,
+            heap,
+            movable,
+            tls,
+            fls,
+            etw,
+            teb: _,
+            teb_layout: _,
+            modules,
+            objects,
+            virtual_memory,
+            unwind_tables,
+            resource_languages: _,
+            dynamic_function_tables,
+            exceptions,
+        } = state;
         Snapshot {
             memory,
             cpu: engine.cpu.clone(),
-            heap: state.heap.clone(),
-            tls: state.tls.clone(),
-            fls: state.fls.clone(),
-            etw: state.etw.clone(),
-            objects: state.objects.clone(),
-            virtual_memory: state.virtual_memory.clone(),
-            trampolines: state.trampolines.clone(),
-            dynamic_function_tables: state.dynamic_function_tables.clone(),
-            exceptions: state.exceptions.clone(),
-            run_records: state.run_records.clone(),
-            modules: state.modules.len(),
-            unwind_bases: state.unwind_tables.keys().copied().collect(),
+            heap: heap.clone(),
+            movable: movable.clone(),
+            tls: tls.clone(),
+            fls: fls.clone(),
+            etw: etw.clone(),
+            objects: objects.clone(),
+            virtual_memory: virtual_memory.clone(),
+            trampolines: trampolines.clone(),
+            dynamic_function_tables: dynamic_function_tables.clone(),
+            exceptions: exceptions.clone(),
+            run_records: run_records.clone(),
+            modules: modules.len(),
+            unwind_bases: unwind_tables.keys().copied().collect(),
         }
     }
 
@@ -283,6 +305,7 @@ impl Snapshot {
         engine.memory = self.memory.clone();
         engine.cpu = self.cpu.clone();
         state.heap = self.heap.clone();
+        state.movable = self.movable.clone();
         state.tls = self.tls.clone();
         state.fls = self.fls.clone();
         state.etw = self.etw.clone();
