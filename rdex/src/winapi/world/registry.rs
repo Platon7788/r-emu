@@ -607,7 +607,7 @@ impl Target {
             && end + unit <= room
         {
             data.truncate(end);
-            data.extend(std::iter::repeat_n(0, unit));
+            data.extend(&[0; 2][..unit]);
         }
         probe_work::write(call.engine(), self.data, &data)?;
         Ok(())
@@ -674,7 +674,7 @@ fn get(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
             let zeros = 1 + usize::from(kind == REG_MULTI_SZ);
             if to.data != 0 && size <= room as usize {
                 let missing = zeros - ending(&data, unit, zeros);
-                data.extend(std::iter::repeat_n(0, missing * unit));
+                data.extend(&[0; 4][..missing * unit]);
                 size = data.len();
             } else {
                 // Not knowing how the text ends, it asks for room for all zeros.

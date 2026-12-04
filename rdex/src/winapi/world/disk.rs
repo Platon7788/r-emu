@@ -335,10 +335,10 @@ fn matches(pattern: &[u16], name: &[u16]) -> bool {
     let dot = u16::from(b'.');
     let last_dot = name.iter().rposition(|&unit| unit == dot);
     // Whether the rest of the pattern matches the name from each place on.
-    let mut rest = vec![false; name.len() + 2];
-    rest[name.len()] = true;
+    let ends = name.iter().map(|_| false).chain([true, false]);
+    let mut rest: Vec<bool> = ends.collect();
     for &p in pattern.iter().rev() {
-        let mut here = vec![false; name.len() + 2];
+        let mut here = rest.clone();
         for n in (0..=name.len()).rev() {
             let unit = name.get(n).copied();
             let skipped = unit.is_some() && rest[n + 1];
