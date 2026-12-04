@@ -93,6 +93,9 @@ mod certificate;
 mod handlers;
 mod host_checked;
 mod names;
+mod x87;
+
+pub use x87::{X87Effect, X87Function, X87Helper, X87Observed, X87Role};
 
 /// The role a CRT helper plays. The names each role is known by (MSVC,
 /// MinGW, libgcc, ntdll's exports) are documentation and the oracle's
@@ -237,6 +240,9 @@ pub struct CrtHelpers {
     pub helpers: Vec<CrtHelper>,
     /// Anchored bodies that were not confirmed, each with its refusal.
     pub candidates: Vec<CrtHelperCandidate>,
+    /// The x86 functions that take their operands in x87 registers, ordered
+    /// as [`helpers`](Self::helpers).
+    pub x87: Vec<X87Helper>,
     /// Why the answer is not the whole image's; empty when it is.
     pub partial: Vec<CrtHelpersPartialReason>,
     /// What was found along the way.
@@ -407,6 +413,9 @@ pub enum AnchorShape {
     ImportCall,
     /// A handler named by an `UNWIND_INFO`.
     HandlerRecord,
+    /// No call site: the body starts by using an operand its caller left in
+    /// the x87 register `ST0` (x86).
+    X87Operand,
     /// No call site: the body's own name (an export or a caller's symbol)
     /// proposed the role (task R22 S4: a named body a sandbox limit kept
     /// from a verdict is a candidate of this shape, not of an anchor's).
@@ -1025,6 +1034,18 @@ pub fn crt_helpers(
     };
     let mut starts: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
     starts.extend(map.candidates().iter().map(|c| c.start));
+    let mut x87_takers = Vec::new();
+    if !wide {
+        let mut stride = checkpoint.stride(crate::cancel::PER_WALK);
+        for &rva in &starts {
+            if stride.tick() {
+                return Err(Cancelled);
+            }
+            if x87::takes_st0(image, rva) {
+                x87_takers.push(rva);
+            }
+        }
+    }
     starts.extend(exports.keys().copied());
     // The caller's symbols are asked at every listed symbol whose name is a
     // role's, when the caller lists them; otherwise at every entry of the
@@ -1069,7 +1090,9 @@ pub fn crt_helpers(
             if stride.tick() {
                 return Err(Cancelled);
             }
-            if names::is_import_slot_name(name) || names::role_of_name(name, wide).is_none() {
+            let role = names::role_of_name(name, wide).is_some()
+                || (!wide && x87::role_of_name(name).is_some());
+            if names::is_import_slot_name(name) || !role {
                 continue;
             }
             let Some(rva) = va.checked_sub(base).and_then(|rva| u32::try_from(rva).ok()) else {
@@ -1086,9 +1109,36 @@ pub fn crt_helpers(
         }
     }
     starts.append(&mut scan.entries);
+    let x87_imports = if options.ignore_image_names || wide {
+        Vec::new()
+    } else {
+        imports
+            .iter()
+            .filter_map(|import| match &import.name {
+                ImportName::Named(name) if names::crt_library(&import.library) => {
+                    Some((import, name, x87::role_of_name(name)?))
+                }
+                _ => None,
+            })
+            .map(|(import, name, role)| X87Helper {
+                body: HelperBody::Imported {
+                    slot_rva: import.iat_rva,
+                    library: import.library.clone(),
+                    name: name.clone(),
+                },
+                role,
+                identity: answer::name_identity(CrtHelperNameSource::ImportDirectory, name),
+                effect: X87Effect::ByName {
+                    why: "its body is in another module".to_string(),
+                },
+            })
+            .collect()
+    };
     let inputs = answer::Inputs {
         starts,
         imports: named_imports,
+        x87_takers,
+        x87_imports,
         sites: scan.sites,
         handlers,
         scan_capped: scan.capped.then_some(scan.decoded),
@@ -1187,6 +1237,10 @@ impl answer::Env for ImageEnv<'_, '_, '_> {
             sizes,
             self.options.cancel.as_ref(),
         )
+    }
+
+    fn certify_x87(&mut self, rva: u32, role: X87Role) -> Result<(X87Effect, u64), Cancelled> {
+        x87::certify(self.parsed, rva, role, self.options.cancel.as_ref())
     }
 }
 

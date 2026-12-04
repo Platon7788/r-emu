@@ -41,6 +41,7 @@ fn spec(entry: u64) -> Spec<'static> {
         stack_limit: None,
         registers: &[],
         sp_bias: 0,
+        x87: None,
     }
 }
 
@@ -700,6 +701,7 @@ fn a_run_with_a_bias_starts_that_far_below() {
             &sandbox,
             &Spec {
                 sp_bias: bias,
+                x87: None,
                 ..spec(BASE32 + 0x1000)
             },
         );
@@ -714,6 +716,7 @@ fn a_run_with_a_bias_starts_that_far_below() {
     let refused = sandbox.run(
         &Spec {
             sp_bias: 0x10_0000,
+            x87: None,
             ..spec(BASE32 + 0x1000)
         },
         &Checkpoint::never(),

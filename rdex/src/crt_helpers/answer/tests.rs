@@ -216,6 +216,14 @@ impl Env for Fake {
             .cloned()
             .unwrap_or_else(refused))
     }
+
+    fn certify_x87(
+        &mut self,
+        _rva: u32,
+        _role: super::X87Role,
+    ) -> Result<(super::X87Effect, u64), Cancelled> {
+        unreachable!("no name here is an x87 helper's")
+    }
 }
 
 fn site(shape: AnchorShape, family: Family, target: u32, size: Option<u64>) -> Site {

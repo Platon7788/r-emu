@@ -933,3 +933,11 @@ baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 + pe_imports_rebuild::ShimRedirect
 + pe_imports_rebuild::rebuild_imports_from_memory_with_context_typed
 + peb::LDR_FLAG_SHIM_DLL
+
+version 31 additive 2026-12-04 (the C runtime's x87 helpers, behind a cast to an integer and pow, sin and their kin in x86 code; CrtHelpers::x87 lists them)
+baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
++ crt_helpers::X87Effect
++ crt_helpers::X87Function
++ crt_helpers::X87Helper
++ crt_helpers::X87Observed
++ crt_helpers::X87Role

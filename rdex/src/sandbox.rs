@@ -87,6 +87,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use object::pe;
+use remu64::cpu::FpuState;
 use remu64::memory::MemoryTrait;
 use remu64::{
     AccessKind, Engine, EngineMode, FaultOutcome, HookAction, HookManager, OwnedMemory, Permission,
@@ -397,6 +398,12 @@ pub(crate) struct Run {
     /// cookie check's own code ends, so a transfer inside it is not where
     /// it leaves).
     pub(crate) executed: Vec<u64>,
+    /// The x87 state at the end.
+    pub(crate) x87: FpuState,
+    /// The first [`IMAGE_WORDS_KEPT`] 32-bit words read from the image's
+    /// writable sections, by address, with their values. Kept only when
+    /// [`Spec::x87`] is stated.
+    pub(crate) image_words_read: Vec<(u64, u32)>,
 }
 
 /// One run's inputs.
@@ -421,7 +428,13 @@ pub(crate) struct Spec<'s> {
     /// How many bytes below the usual starting stack pointer the run
     /// starts (task R22 S0b: an aligned probe's two alignments of `esp`).
     pub(crate) sp_bias: u64,
+    /// The x87 state the run starts with; absent, the reset one. Stated, the
+    /// run also keeps [`Run::image_words_read`].
+    pub(crate) x87: Option<&'s FpuState>,
 }
+
+/// How many addresses [`Run::image_words_read`] keeps.
+const IMAGE_WORDS_KEPT: usize = 16;
 
 /// The image, ready to be paged into one run after another.
 pub(crate) struct Sandbox<'a> {
@@ -905,6 +918,9 @@ impl<'a> Sandbox<'a> {
             }
             engine.reg_write(register, value);
         }
+        if let Some(x87) = spec.x87 {
+            engine.cpu.fpu = x87.clone();
+        }
         let mut overrides: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
         for (va, word) in spec.overrides {
             overrides
@@ -933,6 +949,7 @@ impl<'a> Sandbox<'a> {
             pending_transfer: None,
             awaiting: HashMap::new(),
             resumed: Vec::new(),
+            image_words: spec.x87.is_some().then(Vec::new),
         };
         let result = engine.emu_start_with_hooks(
             spec.entry,
@@ -947,6 +964,12 @@ impl<'a> Sandbox<'a> {
             (None, Err(error)) => Ending::Fault(format!("the run stopped: {error}")),
         };
         let sp = engine.reg_read(Register::RSP);
+        let image_words_read = hooks
+            .image_words
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|va| Some((va, engine.memory.read_u32(va).ok()?)))
+            .collect();
         let mut registers = [0u64; 16];
         for (slot, register) in registers.iter_mut().zip(GPRS) {
             *slot = engine.reg_read(register);
@@ -968,6 +991,8 @@ impl<'a> Sandbox<'a> {
             transfers: hooks.transfers,
             resumed: hooks.resumed,
             executed: hooks.visit_order,
+            x87: engine.cpu.fpu.clone(),
+            image_words_read,
         })
     }
 }
@@ -1004,6 +1029,7 @@ struct Hooks<'s, 'a, 'c, 'p> {
     /// address, not yet reached.
     awaiting: HashMap<u64, u64>,
     resumed: Vec<u64>,
+    image_words: Option<Vec<u64>>,
 }
 
 impl Hooks<'_, '_, '_, '_> {
@@ -1138,6 +1164,26 @@ impl Hooks<'_, '_, '_, '_> {
         let image = self.sandbox.image;
         va.checked_sub(image.base())
             .is_some_and(|rva| rva < image.size_of_image())
+    }
+
+    /// Keep the address of a 32-bit read from a writable section.
+    fn log_image_word(&mut self, address: u64, size: usize) {
+        let image = self.sandbox.image;
+        let Some(words) = &mut self.image_words else {
+            return;
+        };
+        if size != 4 || words.len() >= IMAGE_WORDS_KEPT || words.contains(&address) {
+            return;
+        }
+        let writable = address.checked_sub(image.base()).is_some_and(|rva| {
+            image.sections().iter().any(|s| {
+                s.characteristics & pe::IMAGE_SCN_MEM_WRITE.0 != 0
+                    && (u64::from(s.rva)..u64::from(s.end_rva())).contains(&rva)
+            })
+        });
+        if writable {
+            words.push(address);
+        }
     }
 
     /// Log a data access of `size` bytes at `address` when it touches the
@@ -1320,6 +1366,7 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
         size: usize,
     ) -> remu64::Result<()> {
         self.log_stack(address, size, false);
+        self.log_image_word(address, size);
         Ok(())
     }
 

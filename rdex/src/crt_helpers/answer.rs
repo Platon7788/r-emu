@@ -37,11 +37,12 @@ use super::anchors::{Family, Site};
 use super::certificate::contract;
 use super::handlers::HandlerRecord;
 use super::names::{crt_library, role_of_name, role_of_reached};
+use super::x87;
 use super::{
     AnchorShape, CertificateOutcome, CertificateRefusal, CrtHelper, CrtHelperCandidate,
     CrtHelperKind, CrtHelperNameSource, CrtHelpers, CrtHelpersPartialReason, Effect, FailureReport,
     HelperBody, HelperExit, Identity, IdentitySource, MismatchPath, ObservedAbi, RunEnding,
-    RunLimit,
+    RunLimit, X87Effect, X87Helper, X87Role,
 };
 use crate::cancel::Cancelled;
 use crate::diagnostics::{
@@ -72,6 +73,8 @@ pub(super) trait Env {
         kind: &CrtHelperKind,
         sizes: &[u64],
     ) -> Result<CertificateOutcome, Cancelled>;
+    /// Run the body at `rva` as an x87 role; the instructions spent too.
+    fn certify_x87(&mut self, rva: u32, role: X87Role) -> Result<(X87Effect, u64), Cancelled>;
 }
 
 /// An import whose name is a role's.
@@ -93,6 +96,11 @@ pub(super) struct Inputs {
     /// The imports whose names are roles (empty when the image's names are
     /// ignored).
     pub(super) imports: Vec<NamedImport>,
+    /// The x86 functions that take an operand in `ST0`, tried as x87
+    /// helpers when no name decides.
+    pub(super) x87_takers: Vec<u32>,
+    /// The imports whose names are x87 roles.
+    pub(super) x87_imports: Vec<X87Helper>,
     /// The anchor sites.
     pub(super) sites: Vec<Site>,
     /// The GS handler records.
@@ -205,7 +213,7 @@ pub(super) fn stronger_effect(a: Effect, b: Effect) -> Effect {
     }
 }
 
-fn name_identity(source: CrtHelperNameSource, name: &str) -> Identity {
+pub(super) fn name_identity(source: CrtHelperNameSource, name: &str) -> Identity {
     Identity {
         tier: Tier::Proven,
         decided_by: IdentitySource::Name {
@@ -599,13 +607,11 @@ fn proposals(
     kept
 }
 
-/// The role a body's names give it at this width: the first name that is
-/// a role's.
-fn named_role(env: &dyn Env, rva: u32) -> Option<(CrtHelperNameSource, String, CrtHelperKind)> {
+/// A body's names. An import stub's names are the import's.
+fn body_names(env: &dyn Env, rva: u32) -> Vec<(CrtHelperNameSource, String)> {
     if env.is_import_stub(rva) {
-        return None;
+        return Vec::new();
     }
-    let wide = env.wide();
     // A caller's symbol on an import slot (`__imp_…`) names the pointer,
     // not a body (review I-2).
     env.names_at(rva)
@@ -613,7 +619,18 @@ fn named_role(env: &dyn Env, rva: u32) -> Option<(CrtHelperNameSource, String, C
         .filter(|(source, name)| {
             !(*source == CrtHelperNameSource::Symbols && super::names::is_import_slot_name(name))
         })
-        .find_map(|(source, name)| role_of_name(&name, wide).map(|kind| (source, name, kind)))
+        .collect()
+}
+
+/// The role a body's names give it at this width: the first name that is
+/// a role's.
+fn role_among(
+    names: &[(CrtHelperNameSource, String)],
+    wide: bool,
+) -> Option<(CrtHelperNameSource, String, CrtHelperKind)> {
+    names
+        .iter()
+        .find_map(|(source, name)| Some((*source, name.clone(), role_of_name(name, wide)?)))
 }
 
 /// The answer for one image.
@@ -647,11 +664,19 @@ pub(super) fn assemble(
         entry.add_thunks(&record.thunks);
         entry.handler = Some(record);
     }
+    let mut x87_named = Vec::new();
     let mut asked: BTreeSet<u32> = inputs.starts.iter().copied().collect();
     asked.extend(entries.keys().copied());
     for rva in asked {
-        if let Some(name) = named_role(&*env, rva) {
+        let names = body_names(&*env, rva);
+        if let Some(name) = role_among(&names, wide) {
             entries.entry(rva).or_default().name = Some(name);
+        } else if !wide
+            && let Some((source, name, role)) = names
+                .iter()
+                .find_map(|(source, name)| Some((*source, name, x87::role_of_name(name)?)))
+        {
+            x87_named.push((rva, name_identity(source, name), role));
         }
     }
     let mut budget = Budget {
@@ -716,7 +741,7 @@ pub(super) fn assemble(
         if entry.report.is_none() {
             entry.report = Some((checker, report));
         }
-        if fresh && let Some(name) = named_role(&*env, body) {
+        if fresh && let Some(name) = role_among(&body_names(&*env, body), wide) {
             entry.name = Some(name);
         }
     }
@@ -734,6 +759,59 @@ pub(super) fn assemble(
             &mut out,
         )?;
     }
+    for (rva, identity, role) in x87_named {
+        if budget.spent >= budget.limit {
+            budget.left += 1;
+            continue;
+        }
+        let (effect, steps) = env.certify_x87(rva, role)?;
+        budget.spent = budget.spent.saturating_add(steps);
+        out.x87.push(X87Helper {
+            body: HelperBody::InImage {
+                rva,
+                thunks: Vec::new(),
+            },
+            role,
+            identity,
+            effect,
+        });
+    }
+    for &rva in &inputs.x87_takers {
+        if out.x87.iter().any(|h| h.is_at(rva)) {
+            continue;
+        }
+        for role in x87::TRIED {
+            if budget.spent >= budget.limit {
+                budget.left += 1;
+                break;
+            }
+            let (effect, steps) = env.certify_x87(rva, role)?;
+            budget.spent = budget.spent.saturating_add(steps);
+            if matches!(effect, X87Effect::Observed(_)) {
+                out.x87.push(X87Helper {
+                    body: HelperBody::InImage {
+                        rva,
+                        thunks: Vec::new(),
+                    },
+                    role,
+                    identity: Identity {
+                        tier: Tier::Inferred,
+                        decided_by: IdentitySource::Anchor {
+                            shape: AnchorShape::X87Operand,
+                            sites: 0,
+                        },
+                    },
+                    effect,
+                });
+                break;
+            }
+        }
+    }
+    out.x87.sort_by_key(|h| match h.body {
+        HelperBody::InImage { rva, .. } => rva,
+        HelperBody::Imported { .. } => u32::MAX,
+    });
+    out.x87.extend(inputs.x87_imports);
     if budget.left > 0 {
         out.partial.push(CrtHelpersPartialReason::StepBudget {
             spent: budget.spent,

@@ -217,6 +217,7 @@ pub(super) fn certify_initterm(
         stack_limit: None,
         registers: &[],
         sp_bias: 0,
+        x87: None,
     };
     let one = match sandbox.run(&spec, checkpoint) {
         Ok(run) => run,
@@ -253,6 +254,7 @@ pub(super) fn certify_initterm(
         stack_limit: None,
         registers: &[],
         sp_bias: 0,
+        x87: None,
     };
     let two = match sandbox.run(&spec, checkpoint) {
         Ok(run) => run,
@@ -328,6 +330,7 @@ pub(super) fn certify_dyn_tls_init(
         stack_limit: None,
         registers: &[],
         sp_bias: 0,
+        x87: None,
     };
     let run = match sandbox.run(&spec, checkpoint) {
         Ok(run) => run,
@@ -395,6 +398,7 @@ pub(super) fn certify_atexit(
         stack_limit: None,
         registers: &[],
         sp_bias: 0,
+        x87: None,
     };
     let run = match sandbox.run(&spec, checkpoint) {
         Ok(run) => run,
@@ -474,6 +478,7 @@ pub(super) fn certify_vector_constructor(
         stack_limit: None,
         registers: &[],
         sp_bias: 0,
+        x87: None,
     };
     let run = match sandbox.run(&spec, checkpoint) {
         Ok(run) => run,

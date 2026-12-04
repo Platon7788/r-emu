@@ -303,6 +303,7 @@ impl Runner<'_, '_, '_> {
             stack_limit: Some(stack_limit),
             registers: &registers,
             sp_bias: plan.bias,
+            x87: None,
         };
         let run = self.sandbox.run(&spec, self.checkpoint).map_err(|e| {
             Stop::NotRun(
