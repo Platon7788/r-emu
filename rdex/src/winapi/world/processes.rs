@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use remu64::Result;
 use remu64::memory::MemoryTrait;
 
-use super::disk::{self, File, answer};
+use super::disk::{self, Found, answer};
 use super::tree::{Done, Failure};
 use super::{Row, encode, grow, program, text, world_of};
 use crate::winapi::object::CreateOutcome;
@@ -66,6 +66,10 @@ pub struct WorldProcess {
 }
 
 #[derive(Clone)]
+#[cfg_attr(
+    not(feature = "emulate"),
+    expect(dead_code, reason = "read by the run's result (feature emulate)")
+)]
 struct Process {
     path: String,
     command: String,
@@ -113,15 +117,15 @@ fn file_name(path: &str) -> &str {
 /// Where the program at `path` is.
 fn program_at(call: &mut ApiCall<'_>, path: &str) -> Done<String> {
     match disk::file_at(call, path)? {
-        File::Data(full, start) => {
+        Found::Data(full, start) => {
             let lower = full.to_ascii_lowercase();
             if start == *b"MZ" || lower.ends_with(".bat") || lower.ends_with(".cmd") {
                 return Ok(full);
             }
             Err(Failure::Code(BAD_EXE_FORMAT))
         }
-        File::Folder(_) => Err(Failure::Code(ACCESS_DENIED)),
-        File::Missing => Err(Failure::Code(FILE_NOT_FOUND)),
+        Found::Folder(_) => Err(Failure::Code(ACCESS_DENIED)),
+        Found::Missing => Err(Failure::Code(FILE_NOT_FOUND)),
     }
 }
 
@@ -189,7 +193,7 @@ fn keep(
     let folder = match folder {
         None => disk::current_folder(call),
         Some(folder) => match disk::file_at(call, &folder)? {
-            File::Folder(full) => full,
+            Found::Folder(full) => full,
             _ => return Err(Failure::Code(DIRECTORY)),
         },
     };
@@ -268,8 +272,8 @@ fn shell(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
             true => file,
             false => match search(call, &file) {
                 Err(Failure::Code(_)) => match disk::file_at(call, &file)? {
-                    File::Missing => return Err(Failure::Code(FILE_NOT_FOUND)),
-                    File::Folder(full) | File::Data(full, _) => full,
+                    Found::Missing => return Err(Failure::Code(FILE_NOT_FOUND)),
+                    Found::Folder(full) | Found::Data(full, _) => full,
                 },
                 found => found?,
             },
@@ -395,6 +399,7 @@ fn snapshot(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `BOOL Process32First(HANDLE, LPPROCESSENTRY32)`, and `Process32Next`.
 fn next(call: &mut ApiCall<'_>, first: bool, wide: bool) -> Result<u64> {
     let (handle, to) = (call.arg_handle(0)?, call.arg(1)?);
+    world_of(call);
     let Some(Object::List(list, at)) = object(call, handle) else {
         call.set_last_error(INVALID_HANDLE)?;
         return Ok(0);

@@ -1,8 +1,11 @@
 /* Calls that only a run with a simulated world answers. */
 #include <windows.h>
+#include <tlhelp32.h>
+#include <shellapi.h>
 #pragma comment(lib, "advapi32")
 #pragma comment(lib, "bcrypt")
 #pragma comment(lib, "ntdll")
+#pragma comment(lib, "shell32")
 #pragma comment(lib, "user32")
 
 #define EXPORT __declspec(dllexport) unsigned __cdecl
@@ -708,5 +711,42 @@ EXPORT s_exit_thread(unsigned char *out) {
     Policy policy = (Policy)GetProcAddress(base, "AppPolicyGetThreadInitializationType");
     int type = 9;
     if (policy((HANDLE)(LONG_PTR)-6, &type) == 0 && type == 0) ExitThread(3);
+    return 1;
+}
+
+/* Programs that are started. */
+EXPORT s_processes(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    char line[] = "cmd.exe /c one";
+    WCHAR wide[] = L"notepad two.txt";
+    STARTUPINFOA a = {sizeof a};
+    STARTUPINFOW w = {sizeof w};
+    PROCESS_INFORMATION info;
+    HANDLE process;
+    n[0] = CreateProcessA(NULL, line, NULL, NULL, FALSE, 0, NULL, NULL, &a, &info);
+    n[1] = WaitForSingleObject(info.hProcess, INFINITE);
+    n[2] = CreateProcessW(NULL, wide, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, L"C:\Windows", &w, &info);
+    process = OpenProcess(PROCESS_TERMINATE, FALSE, info.dwProcessId);
+    n[3] = WaitForSingleObject(process, 0);
+    n[4] = WinExec("none.exe", SW_HIDE);
+    n[5] = WinExec("cmd /c three", SW_HIDE);
+    n[6] = (DWORD)(ULONG_PTR)ShellExecuteA(NULL, "open", "https://example.com/a", NULL, NULL, 0);
+    n[7] = (DWORD)(ULONG_PTR)ShellExecuteW(NULL, L"runas", L"reg.exe", L"query a", NULL, 0);
+    return 1;
+}
+
+EXPORT s_running(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    PROCESSENTRY32 a = {sizeof a};
+    PROCESSENTRY32W w = {sizeof w};
+    HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    n[0] = Process32First(list, &a);
+    n[1] = Process32Next(list, &a);
+    n[2] = a.th32ProcessID;
+    lstrcpynA((char *)out + 64, a.szExeFile, 32);
+    n[3] = Process32FirstW(list, &w);
+    do n[4] += w.th32ProcessID == GetCurrentProcessId();
+    while (Process32NextW(list, &w));
+    n[5] = GetLastError();
     return 1;
 }

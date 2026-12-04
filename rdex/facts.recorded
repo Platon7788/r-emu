@@ -979,3 +979,7 @@ baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 version 34 additive 2026-12-04 (libraries whose own code runs)
 baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 + emulate::WorldLibrary
+
+version 35 additive 2026-12-04 (the programs a run started)
+baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
++ emulate::WorldProcess

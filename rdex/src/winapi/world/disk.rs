@@ -507,32 +507,36 @@ fn unknown(call: &ApiCall<'_>, path: &str) -> Failure {
 }
 
 /// What is at a path.
-pub(super) enum File {
+pub(super) enum Found {
     Data(String, [u8; 2]),
     Folder(String),
     Missing,
 }
 
 /// What is at `text`, with the full path and how a file starts.
-pub(super) fn file_at(call: &mut ApiCall<'_>, text: &str) -> Done<File> {
+pub(super) fn file_at(call: &mut ApiCall<'_>, text: &str) -> Done<Found> {
     let path = look(call, text)?;
     Ok(
         match path.node.map(|node| &disk_of(call).nodes[node].data) {
-            None => File::Missing,
-            Some(None) => File::Folder(path.full),
+            None => Found::Missing,
+            Some(None) => Found::Folder(path.full),
             Some(Some(data)) => {
                 let start = data.first_chunk().copied().unwrap_or_default();
                 let closed = path
                     .node
                     .is_some_and(|node| disk_of(call).nodes[node].closed);
-                File::Data(path.full, if closed { *b"MZ" } else { start })
+                Found::Data(path.full, if closed { *b"MZ" } else { start })
             }
         },
     )
 }
 
 pub(super) fn current_folder(call: &mut ApiCall<'_>) -> String {
-    disk_of(call).current.clone()
+    let mut path = disk_of(call).current.clone();
+    if path.len() == 2 {
+        path.push('\\');
+    }
+    path
 }
 
 /// A path the program gave.
@@ -1364,10 +1368,7 @@ fn find_close(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// `DWORD GetCurrentDirectory(DWORD, LPTSTR)`.
 fn current(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
-    let mut path = disk_of(call).current.clone();
-    if path.len() == 2 {
-        path.push('\\');
-    }
+    let path = current_folder(call);
     let (size, to) = (call.arg_u32(0)?, call.arg(1)?);
     give(call, &path, to, size, wide)
 }

@@ -1254,6 +1254,61 @@ fn a_world_has_a_thread_pool() {
 }
 
 #[test]
+fn a_world_keeps_the_programs_that_were_started() {
+    let apis = [
+        "CreateProcessA",
+        "CreateProcessW",
+        "OpenProcess",
+        "WinExec",
+        "ShellExecuteA",
+        "ShellExecuteW",
+    ];
+    for (_, run) in with_a_world("s_processes", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 0, 1, 258, 2, 33, 42, 42]);
+        let found = run.processes.iter().map(|process| {
+            let folder = process.folder.as_str();
+            (
+                process.path.as_str(),
+                process.command.as_str(),
+                folder,
+                process.suspended,
+            )
+        });
+        let cmd = r"C:\Windows\System32\cmd.exe";
+        assert_eq!(
+            Vec::from_iter(found),
+            [
+                (cmd, "cmd.exe /c one", r"C:\", false),
+                (
+                    r"C:\Windows\System32\notepad.exe",
+                    "notepad two.txt",
+                    r"C:\Windows",
+                    true
+                ),
+                (cmd, "cmd /c three", r"C:\", false),
+                ("https://example.com/a", "", r"C:\", false),
+                (r"C:\Windows\System32\reg.exe", "query a", r"C:\", false),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_world_has_other_programs_running() {
+    let apis = [
+        "CreateToolhelp32Snapshot",
+        "Process32First",
+        "Process32Next",
+        "Process32FirstW",
+        "Process32NextW",
+    ];
+    for (_, run) in with_a_world("s_running", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 4, 1, 1, 18]);
+        assert_eq!(text_at(&run, 64), "System");
+    }
+}
+
+#[test]
 fn threads_that_all_wait_end_the_run() {
     for build in builds().iter().filter(|b| b.name.starts_with("world")) {
         let process = build.process();
