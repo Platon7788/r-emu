@@ -35,7 +35,7 @@
 //! [`ProbeEnvironment`], it is not `Send`.
 
 pub use remu64::F80;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use crate::cancel::{CancelProbe, Checkpoint};
@@ -224,12 +224,38 @@ impl Call {
 /// handles that are pipes with nothing to read.
 ///
 /// With one, a whole program can run from its entry point. Every call whose
-/// answer rests on it is [`CallModel::World`]. No file, registry key or network
-/// address is in it yet: a call that asks for one ends the run and is named.
+/// answer rests on it is [`CallModel::World`]. Its drive `C:` has the folders of a
+/// new machine and the files given to it. No registry key or network address is
+/// in it yet: a call that asks for one ends the run and is named.
 /// `GetProcAddress` gives an address for every name, real or not.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct World {}
+pub struct World {
+    /// The files on it: full paths on `C:`, and what is in them.
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+impl World {
+    /// Add a file at `path`, such as `C:\Users\User\Desktop\a.txt`.
+    pub fn with_file(mut self, path: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.files.insert(path.into(), bytes.into());
+        self
+    }
+}
+
+/// A file or folder of a [`World`] that the program named.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldFile {
+    /// Its full path.
+    pub path: String,
+    /// It was there before the program first named it.
+    pub existed: bool,
+    /// It is there at the end.
+    pub exists: bool,
+    /// What is in it, if the program made or changed it.
+    pub written: Option<Vec<u8>>,
+}
 
 /// Whether the byte `size` bytes after the start of `first` is the one in `next`.
 fn continues(first: &WriteRegion, size: u64, next: &WriteRegion) -> bool {
@@ -264,6 +290,8 @@ pub struct Emulated {
     pub output: Vec<u8>,
     /// What it wrote to its standard error.
     pub errors: Vec<u8>,
+    /// The files and folders it named, found or not, by path.
+    pub files: Vec<WorldFile>,
     /// What a limit cut off.
     pub truncated: Truncated,
     /// Instructions executed, one for each API call included.
@@ -628,7 +656,7 @@ impl<'p> EmulationEnvironment<'p> {
         // Each buffer has pages of its own and an unmapped page on both sides.
         let mapped = |arg: &Arg| size(arg).max(1).next_multiple_of(PAGE);
         let mut buffers: Vec<(u64, u64, &[u8])> = Vec::new();
-        let mut world = None;
+        let mut base = None;
         if !contents.is_empty() || call.world.is_some() {
             guard.state.restore();
             let mut room = contents.iter().map(|arg| mapped(arg) + PAGE).sum::<u64>() + PAGE;
@@ -637,9 +665,9 @@ impl<'p> EmulationEnvironment<'p> {
             }
             let mut va = guard.state.place(process, room)?;
             if call.world.is_some() {
-                let base = va.next_multiple_of(MODULE_ALIGNMENT);
-                world = Some(base);
-                va = base + MODULES_SIZE;
+                let start = va.next_multiple_of(MODULE_ALIGNMENT);
+                base = Some(start);
+                va = start + MODULES_SIZE;
             }
             va += PAGE;
             for arg in &contents {
@@ -682,7 +710,7 @@ impl<'p> EmulationEnvironment<'p> {
             max_returned: limits.max_returned,
             watch: Some(Watch::new(pick, EMULATE_MAX_TRACE)),
             written: written_by,
-            world,
+            world: base.zip(call.world.as_ref().map(|world| &world.files)),
             out: None,
         };
         let report = guard.state.probe(
@@ -748,10 +776,21 @@ impl<'p> EmulationEnvironment<'p> {
             xmm0: report.regs_after.xmm[0],
             st0: (fpu.tag_of(0) != remu64::cpu::FPU_TAG_EMPTY).then(|| fpu.read_st(0)),
         });
-        let [output, errors] = run.world.map(|world| world.written).unwrap_or_default();
+        let (written_out, files) = run
+            .world
+            .map(|world| (world.written, world.disk.named()))
+            .unwrap_or_default();
+        let [output, errors] = written_out;
+        let files = files.into_iter().map(|named| WorldFile {
+            path: named.path,
+            existed: named.existed,
+            exists: named.exists,
+            written: named.written,
+        });
         let emulated = Emulated {
             output,
             errors,
+            files: files.collect(),
             result,
             sp_delta: report.callee_pop(),
             written,

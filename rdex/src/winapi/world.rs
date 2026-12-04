@@ -7,12 +7,22 @@
 
 use remu64::{EmulatorError, Result};
 
-use super::{ApiCall, ShimAbi, ShimRefusalReason, WinEnvState, probe_work, record::Record};
+use super::object::{HandleStatus, INVALID_HANDLE_VALUE};
+use super::{
+    ApiCall, CURRENT_PROCESS_HANDLE, ShimAbi, ShimRefusalReason, WinEnvState, probe_work,
+    record::Record,
+};
 use crate::syscall::GuestEngine;
 
+mod disk;
+
+use disk::Disk;
+
 const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const FILE_TYPE_DISK: u64 = 1;
 const FILE_TYPE_PIPE: u64 = 3;
 const STARTF_USESTDHANDLES: u32 = 0x100;
 const DESKTOP: &str = "WinSta0\\Default";
@@ -88,14 +98,20 @@ pub(crate) struct WorldState {
     standard: [u64; 3],
     /// What the program wrote to its output and to its error stream.
     pub written: [Vec<u8>; 2],
+    pub disk: Disk,
     /// The code it ended with.
     pub exit: Option<u32>,
 }
 
 type Handler = fn(&mut ApiCall<'_>) -> Result<u64>;
+type Row = (&'static str, ShimAbi, Handler);
 
 /// The APIs only a world answers.
-pub(super) const HANDLERS: [(&str, ShimAbi, Handler); 19] = [
+pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
+    HANDLERS.iter().chain(disk::ROWS).chain(disk::PAIRS)
+}
+
+const HANDLERS: &[Row] = &[
     ("ExitProcess", ShimAbi::stdcall(1), exit_process),
     ("TerminateProcess", ShimAbi::stdcall(2), terminate_process),
     ("GetCommandLineA", ShimAbi::stdcall(0), |call| {
@@ -146,7 +162,7 @@ pub(super) const HANDLERS: [(&str, ShimAbi, Handler); 19] = [
 
 /// Whether `name`, in upper case, is an API only a world answers.
 pub(super) fn answers(name: &str) -> bool {
-    HANDLERS.iter().any(|row| row.0.eq_ignore_ascii_case(name))
+    handlers().any(|row| row.0.eq_ignore_ascii_case(name))
 }
 
 /// Give a run its world: the system's modules at `base`, and the parameters a
@@ -156,11 +172,14 @@ pub(crate) fn install(
     engine: &mut GuestEngine,
     state: &mut WinEnvState,
     base: u64,
+    files: &std::collections::BTreeMap<String, Vec<u8>>,
     peb: Option<u64>,
 ) -> Result<()> {
     use crate::process_trait::ModuleInfo;
     use remu64::memory::MemoryTrait;
 
+    let now = super::clock::EMULATED_EPOCH_FILETIME;
+    let disk = Disk::new(files, now).map_err(EmulatorError::InvalidArgument)?;
     let program = program(state);
     let modules = MODULES.iter().zip(0..).map(|(name, n)| ModuleInfo {
         name: (*name).to_string(),
@@ -174,6 +193,7 @@ pub(crate) fn install(
         command_line: [None; 2],
         standard: STANDARD,
         written: Default::default(),
+        disk,
         exit: None,
     };
     // A dump's own PEB has its own parameters.
@@ -386,64 +406,117 @@ fn set_std_handle(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(1)
 }
 
-/// Which standard stream `handle` is. Any other handle ends the run by name:
-/// a world has no files yet.
-fn stream(call: &mut ApiCall<'_>, handle: u64) -> Result<usize> {
+/// Which standard stream `handle` is, or `None` when it is nothing to read or
+/// write. One from elsewhere ends the run by name.
+fn stream(call: &mut ApiCall<'_>, handle: u64) -> Result<Option<usize>> {
     world_of(call);
-    match STANDARD.iter().position(|&own| own == handle) {
-        Some(index) => Ok(index),
-        None => Err(call.refuse(
+    let index = STANDARD.iter().position(|&own| own == handle);
+    let none = [0, INVALID_HANDLE_VALUE].contains(&handle);
+    if index.is_none() && !none && call.state().objects.status(handle) == HandleStatus::Unknown {
+        return Err(call.refuse(
             ShimRefusalReason::UnknownObjectHandle,
-            format!("{handle:#x} is no standard handle"),
-        )),
+            format!("{handle:#x} is no handle of this world"),
+        ));
     }
+    Ok(index)
+}
+
+/// What a handle that can be read or written is.
+enum Target {
+    Stream(usize),
+    Disk(u32),
+}
+
+/// The one argument 0 is; `None`, and the last error, when it is none.
+fn target(call: &mut ApiCall<'_>) -> Result<Option<Target>> {
+    let handle = call.arg_handle(0)?;
+    if let Some(object) = disk::opened(call, handle) {
+        return Ok(Some(Target::Disk(object)));
+    }
+    let found = stream(call, handle)?.map(Target::Stream);
+    if found.is_none() {
+        call.set_last_error(ERROR_INVALID_HANDLE)?;
+    }
+    Ok(found)
+}
+
+/// `TRUE` and the count at `to`, or `FALSE` and the last error.
+fn moved(call: &mut ApiCall<'_>, to: u64, result: std::result::Result<u64, u32>) -> Result<u64> {
+    if to != 0 {
+        let count = result.unwrap_or(0) as u32;
+        probe_work::write(call.engine(), to, &count.to_le_bytes())?;
+    }
+    if let Err(code) = result {
+        call.set_last_error(code)?;
+    }
+    Ok(u64::from(result.is_ok()))
 }
 
 /// `DWORD GetFileType(HANDLE)`.
 fn get_file_type(call: &mut ApiCall<'_>) -> Result<u64> {
-    let handle = call.arg(0)?;
-    stream(call, handle)?;
-    Ok(FILE_TYPE_PIPE)
+    Ok(match target(call)? {
+        Some(Target::Stream(_)) => FILE_TYPE_PIPE,
+        Some(Target::Disk(_)) => FILE_TYPE_DISK,
+        None => 0,
+    })
 }
 
-/// `BOOL GetConsoleMode(HANDLE, LPDWORD)`: no standard handle is a console.
+/// `BOOL GetConsoleMode(HANDLE, LPDWORD)`: nothing is a console.
 fn get_console_mode(call: &mut ApiCall<'_>) -> Result<u64> {
-    let handle = call.arg(0)?;
-    stream(call, handle)?;
+    target(call)?;
     call.set_last_error(ERROR_INVALID_HANDLE)?;
     Ok(0)
 }
 
 /// `BOOL FlushFileBuffers(HANDLE)`.
 fn flush_file_buffers(call: &mut ApiCall<'_>) -> Result<u64> {
-    let handle = call.arg(0)?;
-    stream(call, handle)?;
-    Ok(1)
+    match target(call)? {
+        Some(Target::Disk(object)) if !disk::writable(call, object) => {
+            call.set_last_error(ERROR_ACCESS_DENIED)?;
+            Ok(0)
+        }
+        found => Ok(u64::from(found.is_some())),
+    }
 }
 
 /// `BOOL ReadFile(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED)`: the standard
 /// input's other end is closed and nothing is left in it.
 fn read_file(call: &mut ApiCall<'_>) -> Result<u64> {
-    let (handle, read) = (call.arg(0)?, call.arg(3)?);
-    if stream(call, handle)? != 0 {
-        return Err(call.fail("reading an output stream is not modelled"));
+    let (to, size) = (call.arg(1)?, call.arg_u32(2)?);
+    let (read, overlapped) = (call.arg(3)?, call.arg(4)?);
+    if overlapped != 0 {
+        return Err(call.fail("an overlapped read is not modelled"));
     }
-    if read != 0 {
-        probe_work::write(call.engine(), read, &[0; 4])?;
-    }
-    call.set_last_error(ERROR_BROKEN_PIPE)?;
-    Ok(0)
+    let result = match target(call)? {
+        Some(Target::Disk(object)) => disk::read(call, object, to, size.into())?,
+        Some(Target::Stream(0)) => Err(ERROR_BROKEN_PIPE),
+        Some(Target::Stream(_)) => {
+            return Err(call.fail("reading an output stream is not modelled"));
+        }
+        None => return Ok(0),
+    };
+    moved(call, read, result)
 }
 
 /// `BOOL WriteFile(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED)`. What is
 /// written counts against the run's written bytes.
 fn write_file(call: &mut ApiCall<'_>) -> Result<u64> {
-    let (handle, from, size) = (call.arg(0)?, call.arg(1)?, call.arg_u32(2)?);
+    let (from, size) = (call.arg(1)?, call.arg_u32(2)?);
     let (written, overlapped) = (call.arg(3)?, call.arg(4)?);
-    let index = stream(call, handle)?;
-    if index == 0 || overlapped != 0 {
-        return Err(call.fail("only a plain write to an output stream is modelled"));
+    if overlapped != 0 {
+        return Err(call.fail("an overlapped write is not modelled"));
     }
+    let index = match target(call)? {
+        Some(Target::Disk(object)) => {
+            let result = disk::write(call, object, from, size.into())?;
+            return moved(call, written, result);
+        }
+        Some(Target::Stream(0)) => {
+            return Err(call.fail("writing the standard input is not modelled"));
+        }
+        Some(Target::Stream(index)) => index,
+        None => return Ok(0),
+    };
     let mut bytes = vec![0; 4096];
     let mut done = 0;
     while done < u64::from(size) {
@@ -457,10 +530,7 @@ fn write_file(call: &mut ApiCall<'_>) -> Result<u64> {
         world_of(call).written[index - 1].extend_from_slice(bytes);
         done += chunk;
     }
-    if written != 0 {
-        probe_work::write(call.engine(), written, &size.to_le_bytes())?;
-    }
-    Ok(1)
+    moved(call, written, Ok(done))
 }
 
 /// `LONG AppPolicyGetProcessTerminationMethod(HANDLE, AppPolicyProcessTerminationMethod*)`:
@@ -485,13 +555,8 @@ fn exit_process(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// `BOOL TerminateProcess(HANDLE, UINT)`.
 fn terminate_process(call: &mut ApiCall<'_>) -> Result<u64> {
-    let (process, code) = (call.arg(0)?, call.arg_u32(1)?);
-    let own = if call.state().teb_layout.pointer_bytes() == 4 {
-        u64::from(u32::MAX)
-    } else {
-        u64::MAX
-    };
-    if process != own {
+    let (process, code) = (call.arg_handle(0)?, call.arg_u32(1)?);
+    if process != CURRENT_PROCESS_HANDLE {
         return Err(call.refuse(ShimRefusalReason::ForeignProcess, "another process"));
     }
     end(call, code)

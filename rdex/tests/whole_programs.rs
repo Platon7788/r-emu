@@ -4,7 +4,7 @@
 #![cfg(all(windows, target_arch = "x86_64", feature = "emulate"))]
 
 use rdex::PeProcess;
-use rdex::emulate::{Call, EmulateOptions, EmulationEnvironment, World};
+use rdex::emulate::{Call, EmulateLimits, EmulateOptions, EmulationEnvironment, World};
 use rdex::function_probe::{ProbeAbi, ProbeEnding};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -37,7 +37,12 @@ fn build(source: &str, width: &str) -> PathBuf {
 fn compare(source: &str) {
     for width in ["x64", "x86"] {
         let path = build(source, width);
+        // A folder of its own, empty, for what it does with files.
+        let folder = path.with_extension("run");
+        _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
         let host = std::process::Command::new(&path)
+            .current_dir(&folder)
             .stdin(Stdio::piped())
             .output()
             .unwrap();
@@ -50,9 +55,10 @@ fn compare(source: &str) {
             _ => ProbeAbi::Stdcall,
         };
         let entry = process.entry_point().unwrap();
-        let run = env
-            .call(&Call::new(entry, abi).world(World::default()), &options)
-            .unwrap();
+        let mut limits = EmulateLimits::default();
+        limits.max_steps = 10_000_000;
+        let call = Call::new(entry, abi).world(World::default()).limits(limits);
+        let run = env.call(&call, &options).unwrap();
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let stopped = format!("{source} {width}: {:?}", run.ending);
         assert_eq!(text(&run.output), text(&host.stdout), "{stopped}");
@@ -78,4 +84,9 @@ fn structures_are_written_at_the_programs_own_pointer_size() {
 #[test]
 fn standard_streams_are_the_pipes_windows_gives() {
     compare("streams");
+}
+
+#[test]
+fn files_behave_as_on_windows() {
+    compare("files");
 }

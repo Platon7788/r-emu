@@ -677,6 +677,21 @@ impl<'a> ApiCall<'a> {
         Ok(self.arg(index)? as u32)
     }
 
+    /// Argument `index`, a `HANDLE`.
+    pub fn arg_handle(&mut self, index: usize) -> Result<u64> {
+        let handle = self.arg(index)?;
+        Ok(self.handle(handle))
+    }
+
+    /// The `HANDLE` a guest stored as `value`. A 32-bit guest's is sign-extended,
+    /// as Windows does it, so the pseudo-handles have one value at both widths.
+    pub fn handle(&self, value: u64) -> u64 {
+        match self.abi {
+            CallAbi::Stdcall32 => value as u32 as i32 as u64,
+            CallAbi::Fastcall | CallAbi::Syscall => value,
+        }
+    }
+
     /// How many argument slots one `ULONGLONG` parameter occupies in this call.
     ///
     /// One at 64 bits, where it fits in a register or an 8-byte stack slot, and
@@ -2081,8 +2096,8 @@ impl WindowsEnvironment {
     ///
     /// The `__cdecl` rows carry no count on purpose; see [`shim_abi`].
     fn register_defaults(&mut self) -> Result<()> {
-        for (name, abi, handler) in world::HANDLERS {
-            self.register(name, abi, handler)?;
+        for (name, abi, handler) in world::handlers() {
+            self.register(name, *abi, *handler)?;
         }
         self.register(
             "GetProcessHeap",

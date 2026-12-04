@@ -740,6 +740,23 @@ impl HandleTable {
         FIRST_OBJECT_HANDLE + u64::from(self.next_index) * OBJECT_HANDLE_STRIDE
     }
 
+    /// A handle to a new object this table knows only the kind of, and the
+    /// object. `None` when no more handles can be given out.
+    pub(super) fn issue_foreign(&mut self, kind: &str) -> Option<(u64, u32)> {
+        self.room().ok()?;
+        let state = ObjectState::Foreign {
+            type_name: kind.to_string(),
+        };
+        let object = self.new_object(state, None);
+        self.issue(object).ok().map(|handle| (handle, object))
+    }
+
+    /// The object behind a live handle of such a kind.
+    pub(super) fn foreign_object(&self, handle: u64) -> Option<u32> {
+        self.foreign_type(handle)?;
+        self.object_of(handle)
+    }
+
     /// The index of a value this table's numbering has issued, live or
     /// closed: below the high-water mark `next_index`.
     fn issued_index(&self, handle: u64) -> Option<u32> {
@@ -1628,7 +1645,7 @@ pub fn reset_event(call: &mut ApiCall<'_>) -> Result<u64> {
 /// what the handle names, so the guest has made a type error Windows also
 /// rejects, and there is an answer for it.
 fn signal_event(call: &mut ApiCall<'_>, signal: bool) -> Result<u64> {
-    let handle = call.arg(0)?;
+    let handle = call.arg_handle(0)?;
     match call.state().objects.status(handle) {
         HandleStatus::Live(ObjectKind::Event) => {
             call.state_mut().objects.set_event(handle, signal);
@@ -1693,7 +1710,7 @@ pub fn create_mutex_ex_w(call: &mut ApiCall<'_>) -> Result<u64> {
 /// documented answer and is exact here: with one thread, "not held by the
 /// caller" and "not held" are the same condition.
 pub fn release_mutex(call: &mut ApiCall<'_>) -> Result<u64> {
-    let handle = call.arg(0)?;
+    let handle = call.arg_handle(0)?;
     match call.state().objects.status(handle) {
         HandleStatus::Live(ObjectKind::Mutex) => {
             match call.state_mut().objects.release_mutex(handle) {
@@ -1773,7 +1790,7 @@ fn create_semaphore_api(
 /// after a failure must find what it put there, not a count the call did not
 /// take.
 pub fn release_semaphore(call: &mut ApiCall<'_>) -> Result<u64> {
-    let handle = call.arg(0)?;
+    let handle = call.arg_handle(0)?;
     let release = i64::from(call.arg_u32(1)? as i32);
     let previous_out = call.arg(2)?;
 
@@ -1885,7 +1902,7 @@ fn describe(call: &ApiCall<'_>, handle: u64) -> String {
 /// `DWORD WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds)` — two
 /// arguments.
 pub fn wait_for_single_object(call: &mut ApiCall<'_>) -> Result<u64> {
-    let handle = call.arg(0)?;
+    let handle = call.arg_handle(0)?;
     let timeout = call.arg_u32(1)?;
     wait_one(call, handle, timeout)
 }
@@ -1898,7 +1915,7 @@ pub fn wait_for_single_object(call: &mut ApiCall<'_>) -> Result<u64> {
 /// enables is `WAIT_IO_COMPLETION`, which means an APC ran during the wait, and
 /// this environment has no APC queue for anything to have been queued on.
 pub fn wait_for_single_object_ex(call: &mut ApiCall<'_>) -> Result<u64> {
-    let handle = call.arg(0)?;
+    let handle = call.arg_handle(0)?;
     let timeout = call.arg_u32(1)?;
     let _alertable = call.arg_u32(2)?;
     wait_one(call, handle, timeout)
@@ -1975,7 +1992,8 @@ fn wait_many(
     let stride = call.teb_layout().pointer_bytes();
     let mut handles = Vec::with_capacity(count as usize);
     for index in 0..u64::from(count) {
-        handles.push(call.read_pointer(array + index * stride)?);
+        let handle = call.read_pointer(array + index * stride)?;
+        handles.push(call.handle(handle));
     }
 
     for &handle in &handles {
@@ -2056,7 +2074,7 @@ pub fn nt_close(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// The close both spellings share, including the pseudo-handle case.
 fn close(call: &mut ApiCall<'_>) -> Result<CloseOutcome> {
-    let handle = call.arg(0)?;
+    let handle = call.arg_handle(0)?;
     if HandleTable::is_pseudo_handle(handle) {
         // Windows documents that closing a pseudo-handle has no effect and
         // succeeds. There is nothing here to release either, so the answer is
@@ -2065,7 +2083,20 @@ fn close(call: &mut ApiCall<'_>) -> Result<CloseOutcome> {
     }
     match call.state().objects.status(handle) {
         HandleStatus::Unknown => Err(unknown_handle(call, handle)),
-        _ => Ok(call.state_mut().objects.close(handle)),
+        _ => {
+            let state = call.state_mut();
+            let object = state.objects.foreign_object(handle);
+            let outcome = state.objects.close(handle);
+            if let (Some(object), Some(world)) = (object, &mut state.run_records.world)
+                && matches!(
+                    state.objects.objects[object as usize],
+                    ObjectSlot::Free { .. }
+                )
+            {
+                world.disk.closed(object);
+            }
+            Ok(outcome)
+        }
     }
 }
 
@@ -2087,9 +2118,9 @@ fn close(call: &mut ApiCall<'_>) -> Result<CloseOutcome> {
 /// table can make exactly, and it is the option a guest is most likely to
 /// notice: the source handle really is gone afterwards.
 pub fn duplicate_handle(call: &mut ApiCall<'_>) -> Result<u64> {
-    let source_process = call.arg(0)?;
-    let source = call.arg(1)?;
-    let target_process = call.arg(2)?;
+    let source_process = call.arg_handle(0)?;
+    let source = call.arg_handle(1)?;
+    let target_process = call.arg_handle(2)?;
     let target_out = call.arg(3)?;
     let _access = call.arg_u32(4)?;
     let _inherit = call.arg_u32(5)?;
@@ -2158,7 +2189,7 @@ pub fn duplicate_handle(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `BOOL GetHandleInformation(HANDLE hObject, LPDWORD lpdwFlags)` — two
 /// arguments.
 pub fn get_handle_information(call: &mut ApiCall<'_>) -> Result<u64> {
-    let handle = call.arg(0)?;
+    let handle = call.arg_handle(0)?;
     let out = call.arg(1)?;
     let Some(flags) = handle_flags(call, handle)? else {
         // Measured: the out-parameter is left exactly as the guest had it on
@@ -2179,7 +2210,7 @@ pub fn get_handle_information(call: &mut ApiCall<'_>) -> Result<u64> {
 /// bit nothing reads: [`close_handle`] refuses a handle carrying it, which is
 /// what the flag is for.
 pub fn set_handle_information(call: &mut ApiCall<'_>) -> Result<u64> {
-    let handle = call.arg(0)?;
+    let handle = call.arg_handle(0)?;
     let mask = call.arg_u32(1)?;
     let flags = call.arg_u32(2)?;
     if HandleTable::is_pseudo_handle(handle) {

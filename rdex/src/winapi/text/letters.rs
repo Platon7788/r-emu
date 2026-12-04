@@ -23,6 +23,11 @@ fn look_up(table: &[(u16, u16, u16)], unit: u16) -> u16 {
     }
 }
 
+/// The upper-case form of a unit, as file names compare.
+pub(in crate::winapi) fn upper(unit: u16) -> u16 {
+    unit.wrapping_add(look_up(&UPPER, unit))
+}
+
 /// Read `size` units at `source`, change them and write them to `target`.
 fn each(
     call: &mut ApiCall<'_>,
