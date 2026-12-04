@@ -543,3 +543,29 @@ EXPORT s_timers(unsigned char *out) {
     n[4] = WaitForSingleObject(b, 50);
     return 1;
 }
+
+EXPORT s_mappings(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HANDLE file = CreateFileW(L"given.txt", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE a = CreateFileMappingW(file, NULL, PAGE_READWRITE, 0, 0, NULL);
+    HANDLE b = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 10, "name");
+    char *view = MapViewOfFile(a, FILE_MAP_WRITE, 0, 0, 0);
+    char *other = MapViewOfFileEx(b, FILE_MAP_WRITE, 0, 0, 0, NULL);
+    /* Nothing but the run's end puts it in the file. */
+    view[0] = 'G';
+    other[0] = 'x';
+    n[0] = FlushViewOfFile(other, 0);
+    n[1] = UnmapViewOfFile(other);
+    other = MapViewOfFile(OpenFileMappingW(FILE_MAP_READ, FALSE, L"name"), FILE_MAP_READ, 0, 0, 0);
+    n[2] = other[0];
+    n[3] = OpenFileMappingA(FILE_MAP_READ, FALSE, "none") == NULL;
+    return 1;
+}
+
+/* The program is told that both are the same bytes; they would have to be. */
+EXPORT s_two_views(unsigned char *out) {
+    HANDLE a = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 10, NULL);
+    MapViewOfFile(a, FILE_MAP_WRITE, 0, 0, 0);
+    MapViewOfFile(a, FILE_MAP_READ, 0, 0, 0);
+    return 1;
+}

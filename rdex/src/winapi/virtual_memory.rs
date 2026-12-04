@@ -134,6 +134,8 @@ pub const MEM_FREE: u32 = 0x0001_0000;
 /// `MEM_PRIVATE`, the `VirtualQuery` result type for non-file-backed memory —
 /// the only type this layer reports, because it has one kind of page.
 pub const MEM_PRIVATE: u32 = 0x0002_0000;
+/// `MEM_MAPPED`: a view of a file.
+pub const MEM_MAPPED: u32 = 0x0004_0000;
 
 /// The allocation-type bits this layer knows how to honour. Anything else is
 /// refused rather than dropped.
@@ -208,6 +210,8 @@ struct Reservation {
     /// engine's own permissions, so there is one copy of that fact rather than
     /// two that can disagree.
     committed: BTreeSet<u64>,
+    /// A view of a file, not memory of its own.
+    mapped: bool,
 }
 
 /// Every live reservation, keyed by base address.
@@ -350,6 +354,10 @@ struct PageFacts {
     kind: u32,
 }
 
+/// `PAGE_WRITECOPY` and `PAGE_READWRITE`.
+const COPIED: u32 = 8;
+const WRITTEN: u32 = 4;
+
 /// Classify one page: reserved, committed, or free.
 fn facts_at(regions: &VirtualRegions, engine: &GuestEngine, page: u64) -> PageFacts {
     if let Some((&base, reservation)) = regions.reservation_at(page) {
@@ -360,16 +368,23 @@ fn facts_at(regions: &VirtualRegions, engine: &GuestEngine, page: u64) -> PageFa
             // protection: measured, and the difference is how a guest tells a
             // reservation from a committed `PAGE_NOACCESS` page.
             protect: if committed {
-                engine
-                    .memory
-                    .permissions(page)
-                    .map_or(0, permission_to_protection)
+                engine.memory.permissions(page).map_or(0, |held| {
+                    match (reservation.protect, permission_to_protection(held)) {
+                        // A page that is copied when it is written.
+                        (COPIED, WRITTEN) if reservation.mapped => COPIED,
+                        (_, protect) => protect,
+                    }
+                })
             } else {
                 0
             },
             allocation_base: base,
             allocation_protect: reservation.protect,
-            kind: MEM_PRIVATE,
+            kind: if reservation.mapped {
+                MEM_MAPPED
+            } else {
+                MEM_PRIVATE
+            },
         };
     }
 
@@ -526,6 +541,7 @@ fn reserve(
             size: reserved,
             protect,
             committed: BTreeSet::new(),
+            mapped: false,
         },
     );
 
@@ -595,6 +611,14 @@ pub fn virtual_free(call: &mut ApiCall<'_>) -> Result<u64> {
     let size = call.arg(1)?;
     let free_type = call.arg_u32(2)?;
 
+    let regions = &call.state().virtual_memory;
+    if regions
+        .reservation_at(address)
+        .is_some_and(|(_, r)| r.mapped)
+    {
+        return fail_with(call, ERROR_INVALID_PARAMETER, 0);
+    }
+
     // Exactly one of the two, never both and never neither. `MEM_RELEASE |
     // MEM_DECOMMIT` is `ERROR_INVALID_PARAMETER` on the host, which is worth
     // reproducing: it is what a guest that computed its flags wrongly gets.
@@ -603,6 +627,44 @@ pub fn virtual_free(call: &mut ApiCall<'_>) -> Result<u64> {
         MEM_DECOMMIT => decommit(call, address, size),
         _ => fail_with(call, ERROR_INVALID_PARAMETER, 0),
     }
+}
+
+/// Make room for a view of `size` bytes, whole pages, anywhere or at `address`. 0 when
+/// there is none; the last error says why. It can be written until [`protect_view`].
+pub(super) fn map_view(
+    call: &mut ApiCall<'_>,
+    address: u64,
+    size: u64,
+    protect: u32,
+) -> Result<u64> {
+    let permission = Permission::READ | Permission::WRITE;
+    let Some(end) = address.checked_add(size) else {
+        return fail_with(call, ERROR_INVALID_PARAMETER, 0);
+    };
+    let kind = MEM_RESERVE | MEM_COMMIT;
+    let base = reserve(call, address, end, size, permission, protect, kind)?;
+    let regions = &mut call.state_mut().virtual_memory.reservations;
+    if let Some(view) = regions.get_mut(&base).filter(|_| base != 0) {
+        view.mapped = true;
+    }
+    Ok(base)
+}
+
+pub(super) fn protect_view(
+    call: &mut ApiCall<'_>,
+    base: u64,
+    size: u64,
+    protect: u32,
+) -> Result<()> {
+    let permission = page_permission(protect).unwrap_or(Permission::NONE);
+    call.engine()
+        .memory
+        .protect(base, size as usize, permission)
+}
+
+pub(super) fn unmap_view(call: &mut ApiCall<'_>, base: u64) -> Result<()> {
+    release(call, base, 0)?;
+    Ok(())
 }
 
 fn release(call: &mut ApiCall<'_>, address: u64, size: u64) -> Result<u64> {

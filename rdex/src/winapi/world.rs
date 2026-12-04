@@ -229,7 +229,13 @@ impl WorldState {
 
     /// Fill in what the run's result says of it.
     #[cfg(feature = "emulate")]
-    pub fn finish(self, run: &mut crate::emulate::Emulated) {
+    pub fn finish(
+        mut self,
+        run: &mut crate::emulate::Emulated,
+        memory: &remu64::memory::CowMemory<crate::process_trait::VmMemory>,
+    ) {
+        self.disk
+            .settle(|at, bytes| super::probe_trail::read_any(memory, at, bytes));
         [run.output, run.errors] = self.written;
         run.files = self.disk.named();
         run.registry = self.registry.named();
@@ -248,6 +254,8 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         disk::PAIRS,
         disk::by_handle::ROWS,
         disk::by_handle::PAIRS,
+        disk::mapped::ROWS,
+        disk::mapped::PAIRS,
         machine::ROWS,
         machine::PAIRS,
         drives::ROWS,

@@ -3,7 +3,6 @@
 
 use super::*;
 
-const BAD_LENGTH: u32 = 24;
 const INSUFFICIENT_BUFFER: u32 = 122;
 const MORE_DATA: u32 = 234;
 

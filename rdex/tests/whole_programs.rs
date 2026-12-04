@@ -246,3 +246,8 @@ fn a_rust_program_runs_as_on_windows() {
 fn files_and_timers_have_handles_as_on_windows() {
     compare("handles");
 }
+
+#[test]
+fn files_are_in_memory_as_on_windows() {
+    compare("mappings");
+}

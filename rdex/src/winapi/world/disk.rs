@@ -16,6 +16,9 @@ use crate::winapi::object::{INVALID_HANDLE_VALUE, close_own};
 use crate::winapi::record::Record;
 
 pub(super) mod by_handle;
+pub(super) mod mapped;
+
+use mapped::{Mapped, settle};
 
 const NOT_FOUND: u32 = 2;
 const PATH_NOT_FOUND: u32 = 3;
@@ -42,6 +45,8 @@ const DELETE: u32 = 4;
 const APPEND: u32 = 8;
 /// The right to set a file's times and attributes.
 const TIMES: u32 = 16;
+/// The right to map it as code.
+const EXECUTE: u32 = 32;
 /// Folders can be opened too.
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
@@ -151,6 +156,7 @@ pub(super) struct Disk {
     open: BTreeMap<u32, Open>,
     finds: BTreeMap<u32, Find>,
     seen: BTreeMap<Vec<u16>, Seen>,
+    mapped: Mapped,
 }
 
 /// Why a text is no path: the last error, or what is not modelled.
@@ -171,6 +177,7 @@ impl Disk {
             open: BTreeMap::new(),
             finds: BTreeMap::new(),
             seen: BTreeMap::new(),
+            mapped: Mapped::default(),
         };
         disk.create("C:", None, 0, now);
         let folders = FOLDERS.iter().map(|path| (*path, None));
@@ -318,6 +325,7 @@ impl Disk {
 
     /// The last handle to an object was closed.
     pub fn closed(&mut self, object: u32) {
+        self.mapped.closed(object);
         self.finds.remove(&object);
         if let Some(open) = self.open.remove(&object)
             && open.delete_on_close
@@ -519,6 +527,7 @@ fn open_path(
         (0x5000_0002, WRITE),
         (0x1001_0000, DELETE),
         (0x5000_0100, TIMES),
+        (0x3000_0020, EXECUTE),
     ] {
         if asked & bits != 0 {
             access |= means;
@@ -567,6 +576,9 @@ fn open_path(
     };
     disk.shared(node, access, share)?;
     if existed && (how == 2 || how == 5) {
+        if disk.mapped.holds(node) {
+            return Err(Failure::Code(mapped::IS_MAPPED));
+        }
         let node = &mut disk.nodes[node];
         node.data = Some(Vec::new());
         node.changed = true;
@@ -639,6 +651,7 @@ pub(super) fn read(
     if open.access & READ == 0 {
         return Ok(Err(ACCESS_DENIED));
     }
+    settle(call, open.node)?;
     let mut chunk = [0; BLOCK];
     let mut done = 0;
     while done < size {
@@ -671,6 +684,7 @@ pub(super) fn write(
     if open.access & WRITE == 0 {
         return Ok(Err(ACCESS_DENIED));
     }
+    mapped::unmapped(call, open.node)?;
     let time = now(call);
     let length = disk_of(call).nodes[open.node].size();
     let start = if open.access & APPEND != 0 {
@@ -784,6 +798,9 @@ fn set_length(call: &mut ApiCall<'_>, object: u32, length: u64) -> Done<()> {
         return Err(Failure::Code(ACCESS_DENIED));
     }
     let before = disk_of(call).nodes[open.node].size();
+    if length < before && disk_of(call).mapped.holds(open.node) {
+        return Err(Failure::Code(mapped::IS_MAPPED));
+    }
     grow(call, length.saturating_sub(before))?;
     let time = now(call);
     let node = &mut disk_of(call).nodes[open.node];
@@ -1066,6 +1083,9 @@ fn copy(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
                     return Err(Failure::Code(ACCESS_DENIED));
                 }
                 disk.shared(other, WRITE, 0)?;
+                if disk.mapped.holds(other) {
+                    return Err(Failure::Code(mapped::IS_MAPPED));
+                }
             }
             None => to.free(disk)?,
         }
@@ -1075,6 +1095,7 @@ fn copy(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         }
         let size = source.size();
         grow(call, size)?;
+        settle(call, node)?;
         let disk = disk_of(call);
         let Node {
             data,

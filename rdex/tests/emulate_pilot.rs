@@ -1092,6 +1092,39 @@ fn a_wait_moves_the_clock_to_a_timer() {
 }
 
 #[test]
+fn a_world_has_files_in_memory() {
+    let apis = [
+        "CreateFileW",
+        "CreateFileMappingW",
+        "CreateFileMappingA",
+        "MapViewOfFile",
+        "MapViewOfFileEx",
+        "FlushViewOfFile",
+        "UnmapViewOfFile",
+        "OpenFileMappingW",
+        "OpenFileMappingA",
+    ];
+    for (_, run) in with_a_world("s_mappings", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, u32::from(b'x'), 1]);
+        let given = file(&run, r"C:\given.txt");
+        assert_eq!(given.written.as_deref(), Some(&b"Given"[..]));
+    }
+}
+
+#[test]
+fn two_views_of_bytes_that_change_end_the_run() {
+    for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+        let process = build.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        let call = build.call(process.image(), "s_two_views");
+        let run = env.call(&call.world(World::default()), &options).unwrap();
+        let ending = format!("{:?}", run.ending);
+        assert!(ending.contains("two views"), "{}: {ending}", build.name);
+    }
+}
+
+#[test]
 fn a_world_lets_a_program_end() {
     for (function, api, code) in [
         ("s_exit", "ExitProcess", 7),

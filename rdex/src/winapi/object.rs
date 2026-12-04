@@ -754,6 +754,11 @@ impl HandleTable {
         self.issue(object).ok().map(|handle| (handle, object))
     }
 
+    /// One more handle of a live object; `None` when the table is full.
+    pub(super) fn issue_again(&mut self, object: u32) -> Option<u64> {
+        self.issue(object).ok()
+    }
+
     /// The object behind a live handle of such a kind.
     pub(super) fn foreign_object(&self, handle: u64) -> Option<u32> {
         self.foreign_type(handle)?;
