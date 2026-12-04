@@ -100,6 +100,14 @@ pub struct Trampolines {
     by_name: HashMap<String, usize>,
 }
 
+/// The name a function goes by: `ntdll` has each `Zw…` as `Nt…` too, at one address.
+fn known_as(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.strip_prefix("Zw") {
+        Some(rest) => format!("Nt{rest}").into(),
+        None => name.into(),
+    }
+}
+
 impl Trampolines {
     /// A table that has not been installed yet, with room for
     /// [`DEFAULT_TRAMPOLINE_SLOTS`] imports. No address is valid until
@@ -236,6 +244,7 @@ impl Trampolines {
             )));
         }
 
+        let name = &*known_as(name);
         let key = name.to_uppercase();
         if let Some(&index) = self.by_name.get(&key) {
             if let Some(abi) = abi {
@@ -282,7 +291,7 @@ impl Trampolines {
     /// The address `name` was given, if it has one.
     pub fn address_of(&self, name: &str) -> Option<u64> {
         self.by_name
-            .get(&name.to_uppercase())
+            .get(&known_as(name).to_uppercase())
             .map(|&index| self.address_of_slot(index))
     }
 

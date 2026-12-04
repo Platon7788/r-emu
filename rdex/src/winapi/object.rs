@@ -2148,7 +2148,7 @@ fn let_timer_ring(call: &mut ApiCall<'_>, handles: &[u64], until: u64) -> bool {
 }
 
 /// The body both single-object waits share.
-fn wait_one(call: &mut ApiCall<'_>, handle: u64, timeout: u32) -> Result<u64> {
+pub(super) fn wait_one(call: &mut ApiCall<'_>, handle: u64, timeout: u32) -> Result<u64> {
     wait_on(call, &[handle], false, timeout)
 }
 

@@ -405,6 +405,10 @@ pub(in crate::winapi) fn suspend(call: &mut ApiCall<'_>, handle: u64, more: bool
 /// `HANDLE OpenProcess(DWORD, BOOL, DWORD id)`. The program itself is the pseudo-handle.
 fn open_process(call: &mut ApiCall<'_>) -> Result<u64> {
     let id = call.arg_u32(2)?;
+    open(call, id)
+}
+
+pub(in crate::winapi) fn open(call: &mut ApiCall<'_>, id: u32) -> Result<u64> {
     world_of(call);
     if u64::from(id) == environment::get_current_process_id(call)? {
         return Ok(CURRENT_PROCESS_HANDLE);

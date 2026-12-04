@@ -392,6 +392,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         ports::ROWS,
         super::threads::pool::ROWS,
         super::threads::control::ROWS,
+        super::threads::itself::ROWS,
         questions::ROWS,
         pipes::PAIRS,
         jobs::PAIRS,

@@ -23,6 +23,7 @@ use crate::address_space::{AddressSpaceLayout, SYNTHETIC_TEB_SIZE};
 use crate::pe_image::TlsDirectory;
 
 pub(super) mod control;
+pub(super) mod itself;
 pub(super) mod pool;
 
 use pool::Later;
@@ -480,23 +481,34 @@ fn create_from(call: &mut ApiCall<'_>, first: usize) -> Result<u64> {
     let (size, function) = (call.arg(first)?, call.arg(first + 1)?);
     let (argument, flags) = (call.arg(first + 2)?, call.arg_u32(first + 3)?);
     let id_at = call.arg(first + 4)?;
+    let suspended = flags & CREATE_SUSPENDED != 0;
+    let (handle, id) = begin(call, size, (function, argument), suspended)?;
+    if handle != 0 && id_at != 0 {
+        probe_work::write(call.engine(), id_at, &id.to_le_bytes())?;
+    }
+    Ok(handle)
+}
+
+/// Start a thread at a function with an argument: its handle and its id, or 0.
+pub(super) fn begin(
+    call: &mut ApiCall<'_>,
+    size: u64,
+    (function, argument): (u64, u64),
+    suspended: bool,
+) -> Result<(u64, u32)> {
     let made = call.state_mut().objects.create_event(true, false, None);
     let CreateOutcome::Created(handle) = made else {
-        return finish_create(call, made);
+        return Ok((finish_create(call, made)?, 0));
     };
     let Some(n) = start(call, size, function, [argument, 0, 0], 0)? else {
         call.state_mut().objects.close(handle);
-        return Ok(0);
+        return Ok((0, 0));
     };
     call.state_mut().objects.make_thread(handle, n);
     let threads = call.state_mut().threads_mut().expect("it has some");
     let thread = &mut threads.all[n];
-    thread.suspended = u32::from(flags & CREATE_SUSPENDED != 0);
-    let id = thread.id as u32;
-    if id_at != 0 {
-        probe_work::write(call.engine(), id_at, &id.to_le_bytes())?;
-    }
-    Ok(handle)
+    thread.suspended = suspended.into();
+    Ok((handle, thread.id as u32))
 }
 
 /// `BOOL QueueUserWorkItem(LPTHREAD_START_ROUTINE, PVOID, ULONG)`. The thread pool has a
@@ -565,7 +577,7 @@ fn nothing(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(0)
 }
 
-fn exit(call: &mut ApiCall<'_>, code: usize) -> Result<u64> {
+pub(super) fn exit(call: &mut ApiCall<'_>, code: usize) -> Result<u64> {
     let code = call.arg_u32(code)?;
     if !call.state().exceptions.is_outermost() {
         return Err(call.fail("a thread that ends in a function that was called back"));
@@ -580,7 +592,7 @@ fn exit(call: &mut ApiCall<'_>, code: usize) -> Result<u64> {
 }
 
 /// `DWORD ResumeThread(HANDLE)` and `DWORD SuspendThread(HANDLE)`.
-fn suspend(call: &mut ApiCall<'_>, more: bool) -> Result<u64> {
+pub(super) fn suspend(call: &mut ApiCall<'_>, more: bool) -> Result<u64> {
     if let Some(woken) = call.woken() {
         return Ok(woken.unwrap_or_default());
     }
@@ -607,7 +619,7 @@ fn suspend(call: &mut ApiCall<'_>, more: bool) -> Result<u64> {
 }
 
 /// `BOOL SwitchToThread(void)`.
-fn switch(call: &mut ApiCall<'_>) -> Result<u64> {
+pub(super) fn switch(call: &mut ApiCall<'_>) -> Result<u64> {
     if call.woken().is_some() {
         return Ok(1);
     }

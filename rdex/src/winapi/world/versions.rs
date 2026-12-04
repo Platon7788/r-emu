@@ -193,9 +193,25 @@ fn verify(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(u64::from(holds))
 }
 
+/// `void RtlGetNtVersionNumbers(LPDWORD, LPDWORD, LPDWORD build)`: the build has a mark.
+fn numbers(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
+    for (n, value) in [10, 0, registry::BUILD | 0xf000_0000]
+        .into_iter()
+        .enumerate()
+    {
+        let to = call.arg(n)?;
+        if to != 0 {
+            call.write_u32(to, value)?;
+        }
+    }
+    Ok(0)
+}
+
 pub(super) const ROWS: &[Row] = &[
     ("GetVersion", ShimAbi::stdcall(0), get_version),
     ("RtlGetVersion", ShimAbi::stdcall(1), true_version),
+    ("RtlGetNtVersionNumbers", ShimAbi::stdcall(3), numbers),
     ("GetVersionExA", ShimAbi::stdcall(1), get_version_ex_a),
     ("GetVersionExW", ShimAbi::stdcall(1), get_version_ex_w),
     ("VerSetConditionMask", ShimAbi::stdcall(4), set_condition),

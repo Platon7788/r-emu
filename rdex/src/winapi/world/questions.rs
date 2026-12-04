@@ -207,7 +207,6 @@ fn object(call: &mut ApiCall<'_>) -> Result<u64> {
 
 pub(super) const ROWS: &[Row] = &[
     ("NtQueryInformationProcess", ShimAbi::stdcall(5), process),
-    ("ZwQueryInformationProcess", ShimAbi::stdcall(5), process),
     (
         "CheckRemoteDebuggerPresent",
         ShimAbi::stdcall(2),

@@ -363,6 +363,16 @@ fn queue(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(1)
 }
 
+/// `NTSTATUS NtQueueApcThread(HANDLE thread, PVOID, PVOID, PVOID, PVOID)`.
+fn queue_itself(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (thread, va, argument) = (call.arg_handle(0)?, call.arg(1)?, call.arg(2)?);
+    let Some(n) = thread_of(call, thread) else {
+        return Err(call.fail("only a call for another process's thread is modelled"));
+    };
+    runs(call, n, va, argument)?;
+    Ok(0)
+}
+
 /// Let `body` see the engine with the registers of the first thread of the process that
 /// `thread` belongs to; `None` if that is the program's own.
 pub(in crate::winapi) fn with_registers(
@@ -412,4 +422,5 @@ pub(in crate::winapi) fn with_registers(
 pub(super) const ROWS: &[Row] = &[
     ("NtUnmapViewOfSection", ShimAbi::stdcall(2), unmap),
     ("QueueUserAPC", ShimAbi::stdcall(3), queue),
+    ("NtQueueApcThread", ShimAbi::stdcall(5), queue_itself),
 ];

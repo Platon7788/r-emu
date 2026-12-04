@@ -1147,7 +1147,7 @@ impl ExceptionState {
 /// The first handle `AddVectoredExceptionHandler` hands out. Opaque on
 /// Windows too (a pointer into ntdll's list); a distinctive range here so a
 /// guest that passes one where an address is expected is caught by name.
-const FIRST_VECTORED_HANDLE: u64 = 0x0000_7FFE_2000_0010;
+const FIRST_VECTORED_HANDLE: u64 = 0x7FFD_2010;
 
 /// The vectored handlers: an ordered map keyed by a signed position, and a
 /// map from handle to position (task H2-C, design §3 GU-3).

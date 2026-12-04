@@ -4,7 +4,7 @@
 use remu64::Result;
 
 use super::world::Row;
-use super::{ApiCall, ShimAbi, clock, counted, crt, loader, probe_work};
+use super::{ApiCall, ShimAbi, clock, counted, crt, exceptions, loader, probe_work};
 
 const INVALID_PARAMETER: u64 = 0xc000_000d;
 const DLL_NOT_FOUND: u64 = 0xc000_0135;
@@ -130,6 +130,16 @@ pub(super) const HANDLERS: &[Row] = &[
     ("LdrLoadDll", ShimAbi::stdcall(4), load),
     ("LdrGetDllHandle", ShimAbi::stdcall(4), handle),
     ("LdrGetProcedureAddress", ShimAbi::stdcall(4), address),
+    (
+        "RtlAddVectoredExceptionHandler",
+        ShimAbi::stdcall(2),
+        exceptions::add_vectored_exception_handler,
+    ),
+    (
+        "RtlRemoveVectoredExceptionHandler",
+        ShimAbi::stdcall(1),
+        exceptions::remove_vectored_exception_handler,
+    ),
     ("NtDelayExecution", ShimAbi::stdcall(2), delay),
     ("NtQueryPerformanceCounter", ShimAbi::stdcall(2), counter),
     ("NtQuerySystemTime", ShimAbi::stdcall(1), time),

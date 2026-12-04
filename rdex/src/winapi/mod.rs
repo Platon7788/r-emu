@@ -2201,6 +2201,7 @@ impl WindowsEnvironment {
             .chain(own_memory::HANDLERS)
             .chain(native::HANDLERS)
             .chain(codes::HANDLERS)
+            .chain(threads::itself::HANDLERS)
             .chain(object::HANDLERS)
             .chain(world::languages::HANDLERS)
             .chain(world::sids::HANDLERS)

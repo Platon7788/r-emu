@@ -292,6 +292,11 @@ fn programs_change_other_processes() {
 }
 
 #[test]
+fn threads_are_asked_of_the_system_itself() {
+    compare("itself");
+}
+
+#[test]
 fn structures_are_written_at_the_programs_own_pointer_size() {
     compare("structures");
 }

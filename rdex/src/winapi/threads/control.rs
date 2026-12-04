@@ -101,7 +101,7 @@ fn with_registers<T>(
 }
 
 /// `BOOL GetThreadContext(HANDLE, LPCONTEXT)`. Sets it did not ask for are written too.
-fn get(call: &mut ApiCall<'_>) -> Result<u64> {
+pub(in crate::winapi) fn get(call: &mut ApiCall<'_>) -> Result<u64> {
     let (thread, at) = (call.arg_handle(0)?, call.arg(1)?);
     if injection::with_registers(call, thread, |call| show(call, at))?.is_some() {
         return Ok(1);
@@ -156,7 +156,8 @@ fn debug_registers(
 }
 
 /// `BOOL SetThreadContext(HANDLE, const CONTEXT *)`.
-fn set(call: &mut ApiCall<'_>) -> Result<u64> {
+pub(in crate::winapi) fn set(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
     let (thread, at) = (call.arg_handle(0)?, call.arg(1)?);
     let x86 = call.teb_layout().pointer_bytes() == 4;
     let memory = &call.engine_ref().memory;

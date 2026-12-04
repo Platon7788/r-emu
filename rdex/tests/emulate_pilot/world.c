@@ -1968,3 +1968,69 @@ EXPORT s_injects(unsigned char *out) {
     n[7] = QueueUserAPC((PAPCFUNC)(ULONG_PTR)((char *)image + 0x1000), info.hThread, 3);
     return 1;
 }
+
+/* Threads as ntdll has them. */
+NTSYSAPI LONG NTAPI NtCreateThreadEx(HANDLE *, ACCESS_MASK, void *, HANDLE, void *, void *, ULONG, SIZE_T, SIZE_T, SIZE_T, void *);
+NTSYSAPI LONG NTAPI RtlCreateUserThread(HANDLE, void *, BOOLEAN, ULONG, SIZE_T, SIZE_T, void *, void *, HANDLE *, void *);
+NTSYSAPI LONG NTAPI NtWaitForSingleObject(HANDLE, BOOLEAN, LARGE_INTEGER *);
+NTSYSAPI LONG NTAPI NtSuspendThread(HANDLE, ULONG *);
+NTSYSAPI LONG NTAPI NtResumeThread(HANDLE, ULONG *);
+NTSYSAPI LONG NTAPI NtGetContextThread(HANDLE, CONTEXT *);
+NTSYSAPI LONG NTAPI NtSetContextThread(HANDLE, CONTEXT *);
+NTSYSAPI LONG NTAPI NtQueueApcThread(HANDLE, void *, void *, void *, void *);
+NTSYSAPI LONG NTAPI NtOpenProcess(HANDLE *, ACCESS_MASK, void *, void *);
+NTSYSAPI LONG NTAPI NtYieldExecution(void);
+NTSYSAPI void NTAPI RtlExitUserThread(LONG);
+NTSYSAPI void NTAPI RtlGetNtVersionNumbers(DWORD *, DWORD *, DWORD *);
+NTSYSAPI void *NTAPI RtlAddVectoredExceptionHandler(ULONG, void *);
+NTSYSAPI ULONG NTAPI RtlRemoveVectoredExceptionHandler(void *);
+
+static DWORD WINAPI s_itself_body(void *argument) {
+    *(DWORD *)argument += 1;
+    RtlExitUserThread(0);
+    return 0;
+}
+
+EXPORT s_itself_threads(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HANDLE own = (HANDLE)(LONG_PTR)-1, thread = NULL;
+    CONTEXT context;
+    n[0] = NtCreateThreadEx(&thread, THREAD_ALL_ACCESS, NULL, own, (void *)s_itself_body, &n[7], 1, 0, 0, 0, NULL);
+    n[1] = NtSuspendThread(thread, &n[2]);
+    n[3] = NtResumeThread(thread, &n[4]);
+    NtResumeThread(thread, NULL);
+    NtWaitForSingleObject(thread, FALSE, NULL);
+    n[5] = RtlCreateUserThread(own, NULL, FALSE, 0, 0, 0, (void *)s_itself_body, &n[7], &thread, NULL);
+    NtWaitForSingleObject(thread, FALSE, NULL);
+    NtYieldExecution();
+    context.ContextFlags = CONTEXT_CONTROL;
+    n[6] = NtGetContextThread((HANDLE)(LONG_PTR)-2, &context);
+    context.ContextFlags = 0;
+    n[6] += NtSetContextThread((HANDLE)(LONG_PTR)-2, &context);
+    return 1;
+}
+
+EXPORT s_itself_processes(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    ULONG_PTR attributes[6] = {sizeof attributes};
+    struct { ULONG_PTR process, thread; } id = {3333332};
+    STARTUPINFOA start = {sizeof start};
+    PROCESS_INFORMATION info;
+    HANDLE opened;
+    RtlGetNtVersionNumbers(&n[0], &n[1], &n[2]);
+    n[2] >>= 28;
+    n[3] = NtOpenProcess(&opened, PROCESS_QUERY_INFORMATION, attributes, &id);
+    CreateProcessA(NULL, "notepad.exe", NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &start, &info);
+    id.process = info.dwProcessId;
+    n[4] = NtOpenProcess(&opened, PROCESS_QUERY_INFORMATION, attributes, &id);
+    n[5] = NtQueueApcThread(info.hThread, (void *)0x1234, (void *)1, NULL, NULL);
+    return 1;
+}
+
+EXPORT s_itself_handlers(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    void *added = RtlAddVectoredExceptionHandler(1, (void *)s_itself_body);
+    n[0] = RtlRemoveVectoredExceptionHandler(added);
+    n[1] = RtlRemoveVectoredExceptionHandler(added);
+    return 1;
+}

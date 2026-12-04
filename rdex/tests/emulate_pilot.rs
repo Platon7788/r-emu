@@ -2138,6 +2138,50 @@ fn what_is_done_to_another_process_is_told() {
 }
 
 #[test]
+fn threads_are_asked_of_the_system_itself() {
+    let threads = [
+        "NtCreateThreadEx",
+        "RtlCreateUserThread",
+        "NtSuspendThread",
+        "NtResumeThread",
+        "NtGetContextThread",
+        "NtSetContextThread",
+        "NtYieldExecution",
+        "RtlExitUserThread",
+    ];
+    for (_, run) in with_a_world("s_itself_threads", &threads, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 1, 0, 2, 0, 0, 2]);
+        assert!(
+            run.calls
+                .iter()
+                .any(|call| call.name == "NtWaitForSingleObject")
+        );
+    }
+    let processes = [
+        "RtlGetNtVersionNumbers",
+        "NtOpenProcess",
+        "CreateProcessA",
+        "NtQueueApcThread",
+    ];
+    for (_, run) in with_a_world("s_itself_processes", &processes, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [10, 0, 15, 0xC000_000B, 0, 0]);
+        let thread = &run.processes[0].threads[0];
+        assert_eq!((thread.va, thread.argument), (0x1234, 1));
+    }
+}
+
+#[test]
+fn handlers_are_given_to_the_system_itself() {
+    let apis = [
+        "RtlAddVectoredExceptionHandler",
+        "RtlRemoveVectoredExceptionHandler",
+    ];
+    for run in plain("s_itself_handlers", &apis) {
+        assert_eq!(numbers(&run), [1, 0]);
+    }
+}
+
+#[test]
 fn a_program_walks_its_heap() {
     for run in plain(
         "s_heap_walk",
@@ -2236,7 +2280,6 @@ fn a_world_has_no_services_of_others() {
 fn a_world_has_no_debugger() {
     let apis = [
         "NtQueryInformationProcess",
-        "ZwQueryInformationProcess",
         "CheckRemoteDebuggerPresent",
         "NtSetInformationThread",
     ];
