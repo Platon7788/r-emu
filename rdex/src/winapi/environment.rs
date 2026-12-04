@@ -77,16 +77,7 @@ pub const CURRENT_THREAD_HANDLE: u64 = u64::MAX - 1;
 
 /// `sizeof(SYSTEM_INFO)` on x64.
 ///
-/// **Still x64-only, deliberately and with a gate in front of it.** A 32-bit
-/// `SYSTEM_INFO` is `0x24` bytes, because its three pointer fields are half as
-/// wide, so [`write_system_info`] would run twelve bytes past a 32-bit guest's
-/// buffer. That is not reachable today and cannot become reachable by accident:
-/// a guest reaches this handler only through
-/// [`WindowsEnvironment::service_trampoline`](super::WindowsEnvironment), which
-/// reads an 8-byte return address and takes its arguments in the Win64
-/// registers, and is Stage 6.6's item. The out-parameter widths of the whole
-/// handler set belong to that step; Stage 6.3 is the TEB, which a 32-bit guest
-/// reads **inline** through `fs:` without calling anything.
+/// A 32-bit program's is `0x24` bytes.
 pub const SYSTEM_INFO_SIZE: u64 = 0x30;
 
 /// `PROCESSOR_ARCHITECTURE_AMD64`.
@@ -95,6 +86,9 @@ pub const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 /// `PROCESSOR_AMD_X8664`, the value `GetSystemInfo` puts in `dwProcessorType`
 /// on an x64 host. Measured.
 pub const PROCESSOR_AMD_X8664: u32 = 8664;
+
+/// What a 32-bit program gets there, on any processor.
+const PROCESSOR_INTEL_PENTIUM: u32 = 586;
 
 // Defined in `peb`, which sits below `winapi` and fills in `PEB.NumberOfProcessors`
 // (task ARCH-AUDIT-1).
@@ -126,7 +120,7 @@ pub fn being_debugged(engine: &GuestEngine, layout: &TebLayout, teb: u64) -> Res
     Ok(engine.memory.read_u8(peb + PEB_BEING_DEBUGGED_OFFSET)? != 0)
 }
 
-/// Fill a `SYSTEM_INFO` at `address`.
+/// Fill a 64-bit program's `SYSTEM_INFO` at `address`.
 ///
 /// `dwNumberOfProcessors` is [`NUMBER_OF_PROCESSORS`] and
 /// `dwActiveProcessorMask` is **1**, which is the one field here that
@@ -387,7 +381,7 @@ pub fn feature_present(id: u32) -> bool {
 // The handlers.
 // ---------------------------------------------------------------------------
 
-use super::ApiCall;
+use super::{ApiCall, probe_work, record::Record, virtual_memory};
 
 /// `HANDLE GetCurrentProcess(void)`.
 pub fn get_current_process(_call: &mut ApiCall<'_>) -> Result<u64> {
@@ -435,7 +429,23 @@ pub fn is_processor_feature_present(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `void GetSystemInfo(LPSYSTEM_INFO lpSystemInfo)`.
 pub fn get_system_info(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    write_system_info(call.engine(), address)?;
+    if call.teb_layout().pointer_bytes() == 8 {
+        write_system_info(call.engine(), address)?;
+        return Ok(0);
+    }
+    let mut record = Record::new(&call.teb_layout());
+    record.numbers(&[0, remu64::DEFAULT_PAGE_SIZE as u32]);
+    let highest = virtual_memory::highest_address(call);
+    record.pointers(&[MINIMUM_APPLICATION_ADDRESS, highest, 1]);
+    let model = u32::from(PROCESSOR_LEVEL) | u32::from(PROCESSOR_REVISION) << 16;
+    let granularity = ALLOCATION_GRANULARITY as u32;
+    record.numbers(&[
+        NUMBER_OF_PROCESSORS,
+        PROCESSOR_INTEL_PENTIUM,
+        granularity,
+        model,
+    ]);
+    probe_work::write(call.engine(), address, &record.bytes)?;
     Ok(0)
 }
 

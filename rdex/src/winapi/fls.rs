@@ -213,6 +213,16 @@ pub fn get_value(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(value)
 }
 
+/// `PVOID FlsGetValue2(DWORD dwFlsIndex)`: the value, and the last error stays.
+pub fn get_value2(call: &mut ApiCall<'_>) -> Result<u64> {
+    let index = call.arg_u32(0)?;
+    Ok(if FlsSlots::is_valid_index(index) {
+        call.state().fls.get(index)
+    } else {
+        0
+    })
+}
+
 /// `BOOL FlsSetValue(DWORD dwFlsIndex, PVOID lpFlsData)`.
 ///
 /// Leaves the last error alone on success — also measured, and deliberately

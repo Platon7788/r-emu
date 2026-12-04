@@ -344,6 +344,29 @@ mod oracle {
             pub fn lstrlenA(text: *const u8) -> i32;
             pub fn lstrlenW(text: *const u16) -> i32;
             pub fn GetCPInfo(page: u32, info: *mut u8) -> i32;
+            pub fn IsValidCodePage(page: u32) -> i32;
+            pub fn AreFileApisANSI() -> i32;
+            pub fn FlsGetValue2(index: u32) -> *mut u8;
+            pub fn GetStringTypeW(kind: u32, text: *const u8, size: i32, out: *mut u8) -> i32;
+            pub fn LCMapStringW(
+                language: u32,
+                flags: u32,
+                text: *const u8,
+                size: i32,
+                out: *mut u8,
+                room: i32,
+            ) -> i32;
+            pub fn LCMapStringEx(
+                language: *const u16,
+                flags: u32,
+                text: *const u8,
+                size: i32,
+                out: *mut u8,
+                room: i32,
+                version: *const u8,
+                reserved: *const u8,
+                sort: isize,
+            ) -> i32;
             pub fn MultiByteToWideChar(
                 page: u32,
                 flags: u32,
@@ -7958,6 +7981,127 @@ mod oracle {
             let memory = &executor.vm_context.engine.memory;
             memory.read(TEXT_OUT, &mut guest).unwrap();
             assert_eq!(guest, host, "GetCPInfo({page})");
+        }
+    }
+
+    /// One question about `text`'s characters on both sides: the answer, the last
+    /// error when it failed and the whole output buffer.
+    #[track_caller]
+    fn same_letters(
+        executor: &mut FunctionExecutor<'_>,
+        name: &str,
+        flags: u32,
+        text: &[u8],
+        size: i32,
+        room: i32,
+    ) {
+        let mut host = vec![0xAAu8; text.len() + 8];
+        write_bytes(executor, TEXT, text);
+        write_bytes(executor, TEXT_OUT, &host);
+        let out = host.as_mut_ptr();
+        // SAFETY: the buffers are this frame's and as long as they are said to be.
+        let (answer, error) = unsafe {
+            win32::SetLastError(0);
+            let none = std::ptr::null();
+            let text = text.as_ptr();
+            let answer = match name {
+                "GetStringTypeW" => win32::GetStringTypeW(flags, text, size, out),
+                "LCMapStringW" => win32::LCMapStringW(0x409, flags, text, size, out, room),
+                _ => win32::LCMapStringEx(
+                    std::ptr::null(),
+                    flags,
+                    text,
+                    size,
+                    out,
+                    room,
+                    none,
+                    none,
+                    0,
+                ),
+            };
+            (answer, win32::GetLastError())
+        };
+        let mut args = vec![
+            ArgumentType::Integer(flags.into()),
+            ArgumentType::Pointer(TEXT),
+            ArgumentType::Integer(size as u32 as u64),
+            ArgumentType::Pointer(TEXT_OUT),
+        ];
+        if name != "GetStringTypeW" {
+            let language = if name == "LCMapStringW" { 0x409 } else { 0 };
+            args.insert(0, ArgumentType::Integer(language));
+            args.push(ArgumentType::Integer(room as u32 as u64));
+        }
+        if name == "LCMapStringEx" {
+            args.extend([0; 3].map(ArgumentType::Integer));
+        }
+        let guest = call_api_wide(executor, name, args).unwrap() as i32;
+        let what = format!("{name}({flags:#x}, {size}, {room})");
+        assert_eq!(guest, answer, "{what}: the answer");
+        if answer == 0 {
+            assert_eq!(guest_last_error(executor), error, "{what}: the last error");
+        }
+        let mut out = vec![0; host.len()];
+        let memory = &executor.vm_context.engine.memory;
+        memory.read(TEXT_OUT, &mut out).unwrap();
+        let differ = out.iter().zip(&host).position(|(a, b)| a != b);
+        assert_eq!(differ, None, "{what}: the output differs at this byte");
+    }
+
+    #[test]
+    fn letters_are_the_hosts() {
+        let mut executor = text_executor();
+        let mut all: Vec<u16> = (0..=u16::MAX).collect();
+        // Beyond the first plane: Deseret, whose letters have two cases.
+        all.extend((0xdc00..0xe000).flat_map(|low| [0xd801, low]));
+        let size = all.len() as i32;
+        let all = units(&all);
+        let short = units(&[0x61, 0x42, 0xe9, 0]);
+        same_letters(&mut executor, "GetStringTypeW", 1, &all, size, 0);
+        for (flags, size) in [(1, -1), (1, 0), (0, 3), (3, 3)] {
+            same_letters(&mut executor, "GetStringTypeW", flags, &short, size, 0);
+        }
+        for name in ["LCMapStringW", "LCMapStringEx"] {
+            for flags in [0x100, 0x200] {
+                same_letters(&mut executor, name, flags, &all, size, size);
+                for (size, room) in [(-1, 4), (3, 3), (3, 2), (3, 0), (-1, 0), (0, 3), (3, -1)] {
+                    same_letters(&mut executor, name, flags, &short, size, room);
+                }
+            }
+            same_letters(&mut executor, name, 0, &short, 3, 3);
+        }
+    }
+
+    #[test]
+    fn a_code_page_is_valid_where_the_host_says_so() {
+        let mut executor = text_executor();
+        for page in [0, 1, 2, 3, 42, 437, 866, 1251, 1252, 65001] {
+            let args = vec![ArgumentType::Integer(page.into())];
+            let guest = call_api(&mut executor, "IsValidCodePage", args).unwrap();
+            // SAFETY: takes a number.
+            let host = unsafe { win32::IsValidCodePage(page) };
+            assert_eq!(guest as i32, host, "{page}");
+        }
+        let guest = call_api(&mut executor, "AreFileApisANSI", vec![]).unwrap();
+        // SAFETY: takes nothing.
+        assert_eq!(guest as i32, unsafe { win32::AreFileApisANSI() });
+    }
+
+    #[test]
+    fn fls_get_value_2_leaves_the_last_error_alone() {
+        let mut executor = text_executor();
+        let error = vec![ArgumentType::Integer(77)];
+        call_api(&mut executor, "SetLastError", error).unwrap();
+        for index in [0, 5000] {
+            let args = vec![ArgumentType::Integer(index)];
+            let guest = call_api(&mut executor, "FlsGetValue2", args).unwrap();
+            // SAFETY: an index without a value, and one no slot has.
+            let (host, error) = unsafe {
+                win32::SetLastError(77);
+                let value = win32::FlsGetValue2(5000) as u64;
+                (value, win32::GetLastError())
+            };
+            assert_eq!((guest, guest_last_error(&mut executor)), (host, error));
         }
     }
 

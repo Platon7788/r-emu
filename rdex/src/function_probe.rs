@@ -739,6 +739,8 @@ pub enum CallModel {
     },
     /// A reentrant shim the exception dispatcher ran.
     Dispatcher,
+    /// A shim whose answer rests on the simulated world of `rdex::emulate`.
+    World,
 }
 
 /// Where an x86 continued call's pop came from.
@@ -846,6 +848,12 @@ pub enum WriteRegion {
 pub enum ProbeEnding {
     /// The function returned to the probe's sentinel.
     Returned,
+    /// The program ended itself. Only with a world of `rdex::emulate`.
+    #[non_exhaustive]
+    Exited {
+        /// Its exit code.
+        code: u32,
+    },
     /// At an import with no model (`PE0336`).
     #[non_exhaustive]
     StoppedAtUnmodelledImport {

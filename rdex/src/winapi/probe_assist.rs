@@ -207,6 +207,8 @@ pub(crate) struct RunRecords {
     pub assist: Option<TrampolineAssist>,
     pub fatal: Option<FatalInterrupt>,
     pub unbound_syscall: Option<UnboundSyscall>,
+    /// The simulated world, during a run that asked for one.
+    pub world: Option<super::world::WorldState>,
     pub dispatch_site: Option<u64>,
     pub libraries: Arc<BTreeMap<u64, BTreeSet<String>>>,
 }
@@ -491,6 +493,8 @@ pub(crate) struct AssistEntry {
     pub after_unchecked: bool,
     pub dispatcher: bool,
     pub resumed: bool,
+    /// The answer rests on the simulated world.
+    pub world: bool,
     pub poisoned_gpr: u16,
     pub poisoned_xmm: u16,
 }
@@ -591,6 +595,7 @@ impl TrampolineAssist {
             modelled,
             dispatcher,
             resumed: false,
+            world: false,
             poisoned_gpr: 0,
             poisoned_xmm: 0,
         });

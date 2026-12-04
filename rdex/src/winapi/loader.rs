@@ -66,10 +66,9 @@
 //! stale stack slot if the shim leaves it alone, which is the same class of
 //! bug as answering with the wrong base.
 
-use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Result};
 
-use super::{ApiCall, ShimRefusalReason, WinEnvState};
+use super::{ApiCall, ShimRefusalReason, WinEnvState, world};
 
 /// `ERROR_MOD_NOT_FOUND`, what the host reports for every module lookup that
 /// finds nothing — including `FreeLibrary` of a handle it never issued.
@@ -218,7 +217,7 @@ fn get_module_handle_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     }
 
     let fail = |call: &mut ApiCall<'_>, code: u32| -> Result<u64> {
-        call.engine().memory.write_u64(out, 0)?;
+        call.write_pointer(out, 0)?;
         call.set_last_error(code)?;
         Ok(0)
     };
@@ -245,7 +244,7 @@ fn get_module_handle_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
 
     match base {
         Some(base) => {
-            call.engine().memory.write_u64(out, base)?;
+            call.write_pointer(out, base)?;
             Ok(1)
         }
         None => fail(call, ERROR_MOD_NOT_FOUND),
@@ -393,8 +392,18 @@ fn main_module(call: &mut ApiCall<'_>) -> u64 {
 /// Look up a module, failing the run if the dump does not have it.
 fn resolve_required(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
     match call.state().find_module(name) {
-        Some(module) => Ok(module.base_address),
+        Some(module) => {
+            let base = module.base_address;
+            world::note_module(call, base);
+            Ok(base)
+        }
         None => {
+            if let Some(base) = world::missing_module(call, name) {
+                if base == 0 {
+                    call.set_last_error(ERROR_MOD_NOT_FOUND)?;
+                }
+                return Ok(base);
+            }
             let detail = format!(
                 "the dump's module list has no `{}`. It holds: [{}]",
                 name,
@@ -416,6 +425,11 @@ fn resolve_optional(call: &mut ApiCall<'_>, name: &str) -> Result<Option<u64>> {
         .state()
         .find_module(name)
         .map(|module| module.base_address);
+    if let Some(base) = found {
+        world::note_module(call, base);
+    } else if let Some(base) = world::missing_module(call, name) {
+        return Ok(Some(base).filter(|&base| base != 0));
+    }
     if found.is_none() && crate::apiset::ApiSetMap::is_contract_name(name) {
         return Err(call.refuse(
             ShimRefusalReason::UnresolvedModuleName,

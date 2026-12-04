@@ -87,8 +87,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use remu64::memory::MemoryTrait;
 use remu64::{Permission, Result};
 
-use super::ApiCall;
 use super::memory::{page_permission, permission_to_protection};
+use super::{ApiCall, record::Record};
 use crate::syscall::GuestEngine;
 use crate::winapi::heap::DEFAULT_HEAP_BASE;
 
@@ -680,6 +680,23 @@ fn decommit(call: &mut ApiCall<'_>, address: u64, size: u64) -> Result<u64> {
     Ok(1)
 }
 
+/// The highest address a program can use. A 32-bit one has 2 GiB, or 4 when its
+/// file says it can handle them.
+pub(super) fn highest_address(call: &ApiCall<'_>) -> u64 {
+    if call.teb_layout().pointer_bytes() == 8 {
+        return MAXIMUM_APPLICATION_ADDRESS;
+    }
+    let memory = &call.engine_ref().memory;
+    let image = call.state().modules.first().map_or(0, |m| m.base_address);
+    let characteristics = memory
+        .read_u32(image + 0x3c)
+        .and_then(|header| memory.read_u16(image + u64::from(header) + 22));
+    match characteristics {
+        Ok(flags) if flags & 0x20 != 0 => 0xFFFE_FFFF,
+        _ => 0x7FFE_FFFF,
+    }
+}
+
 /// `SIZE_T VirtualQuery(LPCVOID lpAddress, PMEMORY_BASIC_INFORMATION lpBuffer,
 /// SIZE_T dwLength)`
 ///
@@ -690,10 +707,17 @@ pub fn virtual_query(call: &mut ApiCall<'_>) -> Result<u64> {
     let buffer = call.arg(1)?;
     let length = call.arg(2)?;
 
-    if length < MEMORY_BASIC_INFORMATION_SIZE {
+    let mut record = Record::new(&call.teb_layout());
+    let bytes = if record.width == 8 {
+        MEMORY_BASIC_INFORMATION_SIZE
+    } else {
+        0x1c
+    };
+    if length < bytes {
         return fail_with(call, ERROR_BAD_LENGTH, 0);
     }
-    if address > MAXIMUM_APPLICATION_ADDRESS {
+    let highest = highest_address(call);
+    if address > highest {
         return fail_with(call, ERROR_INVALID_PARAMETER, 0);
     }
     if buffer == 0 {
@@ -710,26 +734,20 @@ pub fn virtual_query(call: &mut ApiCall<'_>) -> Result<u64> {
     // not from the start of the run. See the module header.
     let ceiling = page.saturating_add(MAX_REGION_SCAN_BYTES);
     let mut end = page;
-    while end < ceiling
-        && end <= MAXIMUM_APPLICATION_ADDRESS
-        && facts_at(&state.virtual_memory, engine, end) == facts
-    {
+    while end < ceiling && end <= highest && facts_at(&state.virtual_memory, engine, end) == facts {
         super::probe_work::access(1)?;
         end += PAGE;
     }
 
-    let memory = &mut call.engine().memory;
-    memory.write_u64(buffer, page)?;
-    memory.write_u64(buffer + 0x08, facts.allocation_base)?;
-    memory.write_u32(buffer + 0x10, facts.allocation_protect)?;
-    memory.write_u32(buffer + 0x14, 0)?; // PartitionId and its padding
-    memory.write_u64(buffer + 0x18, end - page)?;
-    memory.write_u32(buffer + 0x20, facts.state)?;
-    memory.write_u32(buffer + 0x24, facts.protect)?;
-    memory.write_u32(buffer + 0x28, facts.kind)?;
-    memory.write_u32(buffer + 0x2c, 0)?;
+    record.pointers(&[page, facts.allocation_base]);
+    // `PartitionId` and the padding, which only the wide one has, are zero.
+    record.numbers(&[facts.allocation_protect]);
+    record.pointers(&[end - page]);
+    record.numbers(&[facts.state, facts.protect, facts.kind]);
+    record.pointers(&[]);
+    super::probe_work::write(call.engine(), buffer, &record.bytes)?;
 
-    Ok(MEMORY_BASIC_INFORMATION_SIZE)
+    Ok(bytes)
 }
 
 #[cfg(test)]

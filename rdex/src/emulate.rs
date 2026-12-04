@@ -55,11 +55,14 @@ use crate::pe_image::PeImage;
 use crate::process_trait::ProcessTrait;
 pub use crate::winapi::probe_trail::Author;
 use crate::winapi::probe_trail::{Writer, bytes_at};
+use crate::winapi::world::MODULES_SIZE;
 
 #[cfg(test)]
 mod tests;
 
 const PAGE: u64 = 0x1000;
+/// Where a module may start.
+const MODULE_ALIGNMENT: u64 = 0x1_0000;
 
 /// The door's options.
 #[non_exhaustive]
@@ -171,6 +174,8 @@ pub struct Call {
     pub registers: Vec<(u8, u64)>,
     /// The run's bounds.
     pub limits: EmulateLimits,
+    /// What the program finds around it; `None` ends the run where it asks.
+    pub world: Option<World>,
 }
 
 impl Call {
@@ -182,6 +187,7 @@ impl Call {
             args: Vec::new(),
             registers: Vec::new(),
             limits: EmulateLimits::default(),
+            world: None,
         }
     }
 
@@ -205,6 +211,34 @@ impl Call {
         self.limits = limits;
         self
     }
+
+    /// Give the run a simulated world.
+    pub fn world(mut self, world: World) -> Self {
+        self.world = Some(world);
+        self
+    }
+}
+
+/// A simulated machine around the program, the same in every run: a command
+/// line without arguments, an environment, the system's modules, and standard
+/// handles that are pipes with nothing to read.
+///
+/// With one, a whole program can run from its entry point. Every call whose
+/// answer rests on it is [`CallModel::World`]. No file, registry key or network
+/// address is in it yet: a call that asks for one ends the run and is named.
+/// `GetProcAddress` gives an address for every name, real or not.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct World {}
+
+/// Whether the byte `size` bytes after the start of `first` is the one in `next`.
+fn continues(first: &WriteRegion, size: u64, next: &WriteRegion) -> bool {
+    match (first, next) {
+        (WriteRegion::Image { rva: a, .. }, WriteRegion::Image { rva: b, .. }) => {
+            u64::from(*a) + size == u64::from(*b)
+        }
+        _ => first == next,
+    }
 }
 
 /// What one run did. Everything but `result` and `sp_delta` is filled whatever
@@ -226,6 +260,10 @@ pub struct Emulated {
     pub buffers: Vec<Vec<u8>>,
     /// The API calls, in order.
     pub calls: Vec<ApiCalled>,
+    /// What the program wrote to its standard output; needs a [`World`].
+    pub output: Vec<u8>,
+    /// What it wrote to its standard error.
+    pub errors: Vec<u8>,
     /// What a limit cut off.
     pub truncated: Truncated,
     /// Instructions executed, one for each API call included.
@@ -486,7 +524,8 @@ impl<'p> EmulationEnvironment<'p> {
                 for (n, (by, region)) in found.written.into_iter().enumerate() {
                     match answers.last_mut() {
                         Some((Place::Memory { size, .. }, at, last))
-                            if *last == by && at.as_ref() == Some(&region) =>
+                            if *last == by
+                                && at.as_ref().is_some_and(|at| continues(at, *size, &region)) =>
                         {
                             *size += 1;
                         }
@@ -589,10 +628,20 @@ impl<'p> EmulationEnvironment<'p> {
         // Each buffer has pages of its own and an unmapped page on both sides.
         let mapped = |arg: &Arg| size(arg).max(1).next_multiple_of(PAGE);
         let mut buffers: Vec<(u64, u64, &[u8])> = Vec::new();
-        if !contents.is_empty() {
+        let mut world = None;
+        if !contents.is_empty() || call.world.is_some() {
             guard.state.restore();
-            let room = contents.iter().map(|arg| mapped(arg) + PAGE).sum::<u64>() + PAGE;
-            let mut va = guard.state.place(process, room)? + PAGE;
+            let mut room = contents.iter().map(|arg| mapped(arg) + PAGE).sum::<u64>() + PAGE;
+            if call.world.is_some() {
+                room += MODULES_SIZE + MODULE_ALIGNMENT;
+            }
+            let mut va = guard.state.place(process, room)?;
+            if call.world.is_some() {
+                let base = va.next_multiple_of(MODULE_ALIGNMENT);
+                world = Some(base);
+                va = base + MODULES_SIZE;
+            }
+            va += PAGE;
             for arg in &contents {
                 let bytes = match arg {
                     Arg::Buffer(bytes) => &bytes[..],
@@ -633,6 +682,7 @@ impl<'p> EmulationEnvironment<'p> {
             max_returned: limits.max_returned,
             watch: Some(Watch::new(pick, EMULATE_MAX_TRACE)),
             written: written_by,
+            world,
             out: None,
         };
         let report = guard.state.probe(
@@ -698,7 +748,10 @@ impl<'p> EmulationEnvironment<'p> {
             xmm0: report.regs_after.xmm[0],
             st0: (fpu.tag_of(0) != remu64::cpu::FPU_TAG_EMPTY).then(|| fpu.read_st(0)),
         });
+        let [output, errors] = run.world.map(|world| world.written).unwrap_or_default();
         let emulated = Emulated {
+            output,
+            errors,
             result,
             sp_delta: report.callee_pop(),
             written,

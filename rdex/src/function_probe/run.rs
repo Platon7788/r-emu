@@ -46,6 +46,7 @@ use crate::winapi::probe_assist::{gpr_poison, xmm_poison};
 use crate::winapi::tls::TlsSlots;
 use crate::winapi::trampoline::Trampolines;
 use crate::winapi::virtual_memory::VirtualRegions;
+use crate::winapi::world::{self, WorldState};
 
 mod contracts;
 
@@ -137,6 +138,8 @@ pub(crate) struct Door<'a> {
     pub watch: Option<Watch>,
     /// The range whose last writers are wanted: its address and size.
     pub written: Option<(u64, usize)>,
+    /// Where the simulated world's module handles go, when the run has a world.
+    pub world: Option<u64>,
     pub out: Option<DoorRun>,
 }
 
@@ -146,6 +149,7 @@ pub(crate) struct DoorRun {
     /// The step of each listed call and its first [`CALL_ARGS`] argument slots.
     pub args: Vec<(u64, Vec<u64>)>,
     pub watch: Watch,
+    pub world: Option<WorldState>,
 }
 
 /// An import's arity is not known, so a fixed number of slots is kept.
@@ -237,13 +241,21 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    fn take(engine: &GuestEngine, state: &WinEnvState) -> Snapshot {
+    fn take(engine: &GuestEngine, state: &WinEnvState, peb: Option<(u64, u64)>) -> Snapshot {
+        // Freeze the installed environment as the backing of a fresh
+        // page-granular overlay. Cloning the installed overlay directly
+        // makes its first stack write copy the whole mapped stack region
+        // (256 MiB on x64), even though only one page changed.
+        let mut memory = CowMemory::new(Arc::new(engine.memory.clone()) as VmMemory);
+        // The overlay is a new one, and so is its record of what was stored in
+        // the PEB: without one, a guest could not read back its own store.
+        if let Some((base, _)) = peb {
+            memory
+                .begin_write_watch(base)
+                .expect("the executor watched this page");
+        }
         Snapshot {
-            // Freeze the installed environment as the backing of a fresh
-            // page-granular overlay. Cloning the installed overlay directly
-            // makes its first stack write copy the whole mapped stack region
-            // (256 MiB on x64), even though only one page changed.
-            memory: CowMemory::new(Arc::new(engine.memory.clone()) as VmMemory),
+            memory,
             cpu: engine.cpu.clone(),
             heap: state.heap.clone(),
             tls: state.tls.clone(),
@@ -422,10 +434,8 @@ impl<'p> ProbeEnvironment<'p> {
             .as_ref()
             .expect("the environment was installed above");
         let teb = environment.state().teb;
-        let snapshot = Snapshot::take(&executor.vm_context.engine, environment.state());
-        let peb = process
-            .synthetic_peb()
-            .map(|_| (layout.peb().base, layout.peb().end()));
+        let peb = process.synthetic_peb().map(|peb| (peb.base(), peb.end()));
+        let snapshot = Snapshot::take(&executor.vm_context.engine, environment.state(), peb);
 
         let pop_catalog = if width == AddressWidth::Bits32 {
             let mut catalog = Catalog::new(process, base, options.disk_images.clone())
@@ -562,7 +572,8 @@ impl<'p> EnvState<'p> {
     #[cfg(test)]
     pub(crate) fn retake_snapshot(&mut self) {
         let environment = self.executor.environment.as_ref().expect("installed");
-        self.snapshot = Snapshot::take(&self.executor.vm_context.engine, environment.state());
+        let engine = &self.executor.vm_context.engine;
+        self.snapshot = Snapshot::take(engine, environment.state(), self.peb);
     }
 
     fn is_executable(&self, va: u64) -> bool {
@@ -799,6 +810,14 @@ impl<'p> EnvState<'p> {
                     .map_err(|e| frame_failure("laying an argument buffer", e))?;
             }
         }
+        let environment = self.executor.environment.as_mut();
+        let state = environment.expect("installed at build").state_mut();
+        let modules = state.modules.len();
+        if let Some(base) = door.as_ref().and_then(|door| door.world) {
+            let peb = self.peb.map(|(start, _)| start);
+            world::install(&mut self.executor.vm_context.engine, state, base, peb)
+                .map_err(|e| frame_failure("laying out the simulated world", e))?;
+        }
         let regs_entry = self.registers();
 
         let (helper_digest, prepared) = if let Some(helpers) = input.crt_helpers {
@@ -931,6 +950,7 @@ impl<'p> EnvState<'p> {
                 return_address,
                 "the function probe",
             );
+            environment.state_mut().modules.truncate(modules);
             if result.is_ok() {
                 hooks.complete_write();
             }
@@ -983,6 +1003,11 @@ impl<'p> EnvState<'p> {
                 regions,
                 args: record.args,
                 watch: watch.expect("the door gives a watch"),
+                world: self
+                    .executor
+                    .environment
+                    .as_ref()
+                    .and_then(|e| e.state().run_records.world.clone()),
             });
         }
 
@@ -1036,6 +1061,8 @@ impl<'p> EnvState<'p> {
                         CallModel::Unmodelled
                     } else if entry.dispatcher {
                         CallModel::Dispatcher
+                    } else if entry.world {
+                        CallModel::World
                     } else {
                         CallModel::Shim
                     },
@@ -1126,6 +1153,8 @@ impl<'p> EnvState<'p> {
                     what: EnvironmentRefusal::PebField { field },
                 },
             }
+        } else if let Some(code) = records.world.as_ref().and_then(|world| world.exit) {
+            ProbeEnding::Exited { code }
         } else if let Some((index, stop)) = assist.contract_stop
             && !matches!(stop, crate::winapi::probe_contract::ContractStop::Refused)
         {

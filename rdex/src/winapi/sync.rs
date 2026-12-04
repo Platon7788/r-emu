@@ -38,6 +38,9 @@
 //! | `0x18` | `LockSemaphore`  | 8     |
 //! | `0x20` | `SpinCount`      | 8     |
 //!
+//! A 32-bit program's is 24 bytes: the same fields in the same order, the
+//! 8-byte ones 4 bytes wide.
+//!
 //! Every value below was **measured on a live Windows host** by
 //! `rdex/tests/winapi_host_oracle.rs`, not read out of a header, and in one
 //! place the measurement contradicted the plan that asked for this module:
@@ -102,13 +105,6 @@ pub const LOCK_COUNT_UNHELD: i32 = -1;
 /// thread, is the only way it is ever held.
 pub const LOCK_COUNT_HELD: i32 = -2;
 
-const OFFSET_DEBUG_INFO: u64 = 0x00;
-const OFFSET_LOCK_COUNT: u64 = 0x08;
-const OFFSET_RECURSION_COUNT: u64 = 0x0c;
-const OFFSET_OWNING_THREAD: u64 = 0x10;
-const OFFSET_LOCK_SEMAPHORE: u64 = 0x18;
-const OFFSET_SPIN_COUNT: u64 = 0x20;
-
 /// The bits of `SpinCount` that hold the count itself; the top eight are
 /// flags. Measured: `InitializeCriticalSectionEx(cs, 1234, 0x01000000)` stores
 /// `0x010004d2`, and `SetCriticalSectionSpinCount` returns `0x000004d2`.
@@ -121,6 +117,8 @@ const SPIN_COUNT_MASK: u64 = 0x00ff_ffff;
 #[derive(Debug, Clone, Copy)]
 pub struct CriticalSection {
     address: u64,
+    /// The guest's pointer size in bytes.
+    pointer: u64,
 }
 
 impl CriticalSection {
@@ -130,53 +128,55 @@ impl CriticalSection {
     /// every accessor goes back to guest memory each time it is asked. That
     /// is the whole design: see the type's own doc.
     pub fn at(address: u64) -> Self {
-        Self { address }
+        Self {
+            address,
+            pointer: 8,
+        }
+    }
+
+    /// The one a call is about, at the caller's width.
+    fn of(call: &ApiCall<'_>, address: u64) -> Self {
+        Self {
+            address,
+            pointer: pointer_bytes(call),
+        }
+    }
+
+    fn lock_count(&self) -> u64 {
+        self.address + self.pointer
+    }
+
+    fn recursion(&self) -> u64 {
+        self.address + self.pointer + 4
+    }
+
+    /// `OwningThread`, `LockSemaphore` and `SpinCount` are 0, 1 and 2.
+    fn word(&self, index: u64) -> u64 {
+        self.address + self.pointer + 8 + index * self.pointer
     }
 
     /// Write the whole structure as `Initialize…` leaves it.
     pub fn initialize(&self, engine: &mut GuestEngine, spin_count: u64) -> Result<()> {
+        write_word(engine, self.pointer, self.address, DEBUG_INFO_NOT_PRESENT)?;
         engine
             .memory
-            .write_u64(self.address + OFFSET_DEBUG_INFO, DEBUG_INFO_NOT_PRESENT)?;
-        engine
-            .memory
-            .write_u32(self.address + OFFSET_LOCK_COUNT, LOCK_COUNT_UNHELD as u32)?;
-        engine
-            .memory
-            .write_u32(self.address + OFFSET_RECURSION_COUNT, 0)?;
-        engine
-            .memory
-            .write_u64(self.address + OFFSET_OWNING_THREAD, 0)?;
-        engine
-            .memory
-            .write_u64(self.address + OFFSET_LOCK_SEMAPHORE, 0)?;
-        engine
-            .memory
-            .write_u64(self.address + OFFSET_SPIN_COUNT, spin_count)?;
+            .write_u32(self.lock_count(), LOCK_COUNT_UNHELD as u32)?;
+        engine.memory.write_u32(self.recursion(), 0)?;
+        write_word(engine, self.pointer, self.word(0), 0)?;
+        write_word(engine, self.pointer, self.word(1), 0)?;
+        write_word(engine, self.pointer, self.word(2), spin_count)?;
         Ok(())
     }
 
     /// Zero all six fields, which is what `DeleteCriticalSection` leaves
     /// behind — measured, and the reason a delete/re-initialise pair works.
     pub fn delete(&self, engine: &mut GuestEngine) -> Result<()> {
-        engine
-            .memory
-            .write_u64(self.address + OFFSET_DEBUG_INFO, 0)?;
-        engine
-            .memory
-            .write_u32(self.address + OFFSET_LOCK_COUNT, 0)?;
-        engine
-            .memory
-            .write_u32(self.address + OFFSET_RECURSION_COUNT, 0)?;
-        engine
-            .memory
-            .write_u64(self.address + OFFSET_OWNING_THREAD, 0)?;
-        engine
-            .memory
-            .write_u64(self.address + OFFSET_LOCK_SEMAPHORE, 0)?;
-        engine
-            .memory
-            .write_u64(self.address + OFFSET_SPIN_COUNT, 0)?;
+        write_word(engine, self.pointer, self.address, 0)?;
+        engine.memory.write_u32(self.lock_count(), 0)?;
+        engine.memory.write_u32(self.recursion(), 0)?;
+        write_word(engine, self.pointer, self.word(0), 0)?;
+        write_word(engine, self.pointer, self.word(1), 0)?;
+        write_word(engine, self.pointer, self.word(2), 0)?;
         Ok(())
     }
 
@@ -184,16 +184,14 @@ impl CriticalSection {
     /// leaving. Zero when the section is unheld, and the count a `Leave` must
     /// drive back to zero before the section is released.
     pub fn recursion_count(&self, engine: &GuestEngine) -> Result<i32> {
-        Ok(engine
-            .memory
-            .read_u32(self.address + OFFSET_RECURSION_COUNT)? as i32)
+        Ok(engine.memory.read_u32(self.recursion())? as i32)
     }
 
     /// `OwningThread`, or zero when unheld. A thread *id* on Windows despite
     /// the `HANDLE` type; this layer models one thread, so it is that
     /// thread's id or nothing.
     pub fn owning_thread(&self, engine: &GuestEngine) -> Result<u64> {
-        engine.memory.read_u64(self.address + OFFSET_OWNING_THREAD)
+        read_word(engine, self.pointer, self.word(0))
     }
 
     /// The raw `SpinCount` word, **flag bits and all**.
@@ -202,7 +200,7 @@ impl CriticalSection {
     /// [`set_spin_count`](Self::set_spin_count), which masks them and is what
     /// a caller wanting the number should compare against.
     pub fn spin_count(&self, engine: &GuestEngine) -> Result<u64> {
-        engine.memory.read_u64(self.address + OFFSET_SPIN_COUNT)
+        read_word(engine, self.pointer, self.word(2))
     }
 
     /// Store a new spin count keeping the flag bits, and hand back the
@@ -211,10 +209,8 @@ impl CriticalSection {
     pub fn set_spin_count(&self, engine: &mut GuestEngine, requested: u32) -> Result<u32> {
         let current = self.spin_count(engine)?;
         let flags = current & !SPIN_COUNT_MASK;
-        engine.memory.write_u64(
-            self.address + OFFSET_SPIN_COUNT,
-            flags | (u64::from(requested) & SPIN_COUNT_MASK),
-        )?;
+        let stored = flags | (u64::from(requested) & SPIN_COUNT_MASK);
+        write_word(engine, self.pointer, self.word(2), stored)?;
         Ok((current & SPIN_COUNT_MASK) as u32)
     }
 
@@ -243,23 +239,18 @@ impl CriticalSection {
             Some(owner) if owner != thread => return Ok(false),
             Some(_) => {
                 let depth = self.recursion_count(engine)?;
-                engine.memory.write_u32(
-                    self.address + OFFSET_RECURSION_COUNT,
-                    depth.wrapping_add(1) as u32,
-                )?;
+                engine
+                    .memory
+                    .write_u32(self.recursion(), depth.wrapping_add(1) as u32)?;
                 return Ok(true);
             }
             None => {}
         }
         engine
             .memory
-            .write_u32(self.address + OFFSET_LOCK_COUNT, LOCK_COUNT_HELD as u32)?;
-        engine
-            .memory
-            .write_u32(self.address + OFFSET_RECURSION_COUNT, 1)?;
-        engine
-            .memory
-            .write_u64(self.address + OFFSET_OWNING_THREAD, thread)?;
+            .write_u32(self.lock_count(), LOCK_COUNT_HELD as u32)?;
+        engine.memory.write_u32(self.recursion(), 1)?;
+        write_word(engine, self.pointer, self.word(0), thread)?;
         Ok(true)
     }
 
@@ -275,18 +266,28 @@ impl CriticalSection {
             Some(_) => {}
         }
         let depth = self.recursion_count(engine)? - 1;
-        engine
-            .memory
-            .write_u32(self.address + OFFSET_RECURSION_COUNT, depth as u32)?;
+        engine.memory.write_u32(self.recursion(), depth as u32)?;
         if depth == 0 {
             engine
                 .memory
-                .write_u32(self.address + OFFSET_LOCK_COUNT, LOCK_COUNT_UNHELD as u32)?;
-            engine
-                .memory
-                .write_u64(self.address + OFFSET_OWNING_THREAD, 0)?;
+                .write_u32(self.lock_count(), LOCK_COUNT_UNHELD as u32)?;
+            write_word(engine, self.pointer, self.word(0), 0)?;
         }
         Ok(true)
+    }
+}
+
+fn read_word(engine: &GuestEngine, pointer: u64, at: u64) -> Result<u64> {
+    match pointer {
+        4 => engine.memory.read_u32(at).map(u64::from),
+        _ => engine.memory.read_u64(at),
+    }
+}
+
+fn write_word(engine: &mut GuestEngine, pointer: u64, at: u64, value: u64) -> Result<()> {
+    match pointer {
+        4 => engine.memory.write_u32(at, value as u32),
+        _ => engine.memory.write_u64(at, value),
     }
 }
 
@@ -327,7 +328,10 @@ pub fn srw_shared_word(readers: u64) -> u64 {
 
 /// Read an `SRWLOCK` and decode it, naming the word if it decodes to nothing.
 pub fn read_srw(engine: &GuestEngine, address: u64) -> Result<SrwState> {
-    let word = engine.memory.read_u64(address)?;
+    decode_srw(address, engine.memory.read_u64(address)?)
+}
+
+fn decode_srw(address: u64, word: u64) -> Result<SrwState> {
     srw_state(word).ok_or_else(|| {
         EmulatorError::HookError(format!(
             "the SRWLOCK at {:#x} holds {:#x}, which is neither free (0), exclusive (1) nor \
@@ -345,6 +349,19 @@ pub fn read_srw(engine: &GuestEngine, address: u64) -> Result<SrwState> {
 
 use super::{ApiCall, environment};
 
+fn pointer_bytes(call: &ApiCall<'_>) -> u64 {
+    call.state().teb_layout.pointer_bytes()
+}
+
+/// The `SRWLOCK` at `address`, one pointer wide.
+fn lock_state(call: &ApiCall<'_>, address: u64) -> Result<SrwState> {
+    decode_srw(address, call.read_pointer(address)?)
+}
+
+fn write_lock(call: &mut ApiCall<'_>, address: u64, word: u64) -> Result<()> {
+    call.write_pointer(address, word)
+}
+
 /// The thread id this run reports, which is what `OwningThread` is written
 /// with. Out of the TEB — see [`environment`] for why not a counter.
 fn current_thread(call: &mut ApiCall<'_>) -> Result<u64> {
@@ -356,7 +373,7 @@ fn current_thread(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `void InitializeCriticalSection(LPCRITICAL_SECTION)`.
 pub fn initialize_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    CriticalSection::at(address).initialize(call.engine(), 0)?;
+    CriticalSection::of(call, address).initialize(call.engine(), 0)?;
     Ok(0)
 }
 
@@ -368,7 +385,8 @@ pub fn initialize_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
 pub fn initialize_critical_section_and_spin_count(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
     let spin = call.arg_u32(1)?;
-    CriticalSection::at(address).initialize(call.engine(), u64::from(spin) & SPIN_COUNT_MASK)?;
+    CriticalSection::of(call, address)
+        .initialize(call.engine(), u64::from(spin) & SPIN_COUNT_MASK)?;
     Ok(1)
 }
 
@@ -382,7 +400,7 @@ pub fn initialize_critical_section_ex(call: &mut ApiCall<'_>) -> Result<u64> {
     let spin = call.arg_u32(1)?;
     let flags = call.arg_u32(2)?;
     let stored = (u64::from(flags) & !SPIN_COUNT_MASK) | (u64::from(spin) & SPIN_COUNT_MASK);
-    CriticalSection::at(address).initialize(call.engine(), stored)?;
+    CriticalSection::of(call, address).initialize(call.engine(), stored)?;
     Ok(1)
 }
 
@@ -390,7 +408,7 @@ pub fn initialize_critical_section_ex(call: &mut ApiCall<'_>) -> Result<u64> {
 pub fn set_critical_section_spin_count(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
     let spin = call.arg_u32(1)?;
-    let previous = CriticalSection::at(address).set_spin_count(call.engine(), spin)?;
+    let previous = CriticalSection::of(call, address).set_spin_count(call.engine(), spin)?;
     Ok(u64::from(previous))
 }
 
@@ -403,7 +421,7 @@ pub fn set_critical_section_spin_count(call: &mut ApiCall<'_>) -> Result<u64> {
 pub fn enter_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
     let thread = current_thread(call)?;
-    let section = CriticalSection::at(address);
+    let section = CriticalSection::of(call, address);
     if section.try_acquire(call.engine(), thread)? {
         return Ok(0);
     }
@@ -425,7 +443,7 @@ pub fn enter_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
 pub fn leave_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
     let thread = current_thread(call)?;
-    let section = CriticalSection::at(address);
+    let section = CriticalSection::of(call, address);
     if section.release(call.engine(), thread)? {
         return Ok(0);
     }
@@ -443,13 +461,13 @@ pub fn leave_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
 pub fn try_enter_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
     let thread = current_thread(call)?;
-    Ok(CriticalSection::at(address).try_acquire(call.engine(), thread)? as u64)
+    Ok(CriticalSection::of(call, address).try_acquire(call.engine(), thread)? as u64)
 }
 
 /// `void DeleteCriticalSection(LPCRITICAL_SECTION)`.
 pub fn delete_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    CriticalSection::at(address).delete(call.engine())?;
+    CriticalSection::of(call, address).delete(call.engine())?;
     Ok(0)
 }
 
@@ -500,16 +518,16 @@ pub fn rtl_try_enter_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `void InitializeSRWLock(PSRWLOCK)`.
 pub fn initialize_srw_lock(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    call.engine().memory.write_u64(address, 0)?;
+    write_lock(call, address, 0)?;
     Ok(0)
 }
 
 /// `void AcquireSRWLockExclusive(PSRWLOCK)`.
 pub fn acquire_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    match read_srw(call.engine_ref(), address)? {
+    match lock_state(call, address)? {
         SrwState::Free => {
-            call.engine().memory.write_u64(address, 1)?;
+            write_lock(call, address, 1)?;
             Ok(0)
         }
         held => Err(call.fail(format!(
@@ -524,9 +542,9 @@ pub fn acquire_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `BOOLEAN TryAcquireSRWLockExclusive(PSRWLOCK)`.
 pub fn try_acquire_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    match read_srw(call.engine_ref(), address)? {
+    match lock_state(call, address)? {
         SrwState::Free => {
-            call.engine().memory.write_u64(address, 1)?;
+            write_lock(call, address, 1)?;
             Ok(1)
         }
         _ => Ok(0),
@@ -536,9 +554,9 @@ pub fn try_acquire_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `void ReleaseSRWLockExclusive(PSRWLOCK)`.
 pub fn release_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    match read_srw(call.engine_ref(), address)? {
+    match lock_state(call, address)? {
         SrwState::Exclusive => {
-            call.engine().memory.write_u64(address, 0)?;
+            write_lock(call, address, 0)?;
             Ok(0)
         }
         other => Err(call.fail(format!(
@@ -552,17 +570,13 @@ pub fn release_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `void AcquireSRWLockShared(PSRWLOCK)`.
 pub fn acquire_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    match read_srw(call.engine_ref(), address)? {
+    match lock_state(call, address)? {
         SrwState::Free => {
-            call.engine()
-                .memory
-                .write_u64(address, srw_shared_word(1))?;
+            write_lock(call, address, srw_shared_word(1))?;
             Ok(0)
         }
         SrwState::Shared(readers) => {
-            call.engine()
-                .memory
-                .write_u64(address, srw_shared_word(readers + 1))?;
+            write_lock(call, address, srw_shared_word(readers + 1))?;
             Ok(0)
         }
         SrwState::Exclusive => Err(call.fail(format!(
@@ -576,17 +590,13 @@ pub fn acquire_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `BOOLEAN TryAcquireSRWLockShared(PSRWLOCK)`.
 pub fn try_acquire_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    match read_srw(call.engine_ref(), address)? {
+    match lock_state(call, address)? {
         SrwState::Free => {
-            call.engine()
-                .memory
-                .write_u64(address, srw_shared_word(1))?;
+            write_lock(call, address, srw_shared_word(1))?;
             Ok(1)
         }
         SrwState::Shared(readers) => {
-            call.engine()
-                .memory
-                .write_u64(address, srw_shared_word(readers + 1))?;
+            write_lock(call, address, srw_shared_word(readers + 1))?;
             Ok(1)
         }
         SrwState::Exclusive => Ok(0),
@@ -596,14 +606,14 @@ pub fn try_acquire_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `void ReleaseSRWLockShared(PSRWLOCK)`.
 pub fn release_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    match read_srw(call.engine_ref(), address)? {
+    match lock_state(call, address)? {
         SrwState::Shared(readers) if readers > 0 => {
             let word = if readers == 1 {
                 0
             } else {
                 srw_shared_word(readers - 1)
             };
-            call.engine().memory.write_u64(address, word)?;
+            write_lock(call, address, word)?;
             Ok(0)
         }
         other => Err(call.fail(format!(
@@ -615,7 +625,7 @@ pub fn release_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// `void InitializeSListHead(PSLIST_HEADER)`.
 ///
-/// Sixteen zeroed bytes, which is exactly what the host's
+/// Sixteen zeroed bytes, and eight in a 32-bit program, which is exactly what the host's
 /// `InitializeSListHead` leaves behind — measured, byte for byte.
 ///
 /// **The rest of the SList family is deliberately absent**, and the reason is
@@ -630,8 +640,8 @@ pub fn release_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
 /// what 58 binaries actually call.
 pub fn initialize_slist_head(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    call.engine().memory.write_u64(address, 0)?;
-    call.engine().memory.write_u64(address + 8, 0)?;
+    let bytes = 2 * pointer_bytes(call) as usize;
+    call.engine().memory.write(address, &[0; 16][..bytes])?;
     Ok(0)
 }
 

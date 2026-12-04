@@ -221,7 +221,7 @@ fn population() -> &'static BTreeMap<String, String> {
 /// Same shape, and the same rule, as `NOT_A_HAND_WRITTEN_CHECK` in
 /// `remu64/tests/differential/census.rs`: a set that can be shortened quietly
 /// is a number that can be made flattering quietly, so the set is pinned by
-/// name in [`the_binaries_argued_out_of_the_count_are_exactly_these_two`] and a
+/// name in [`the_binaries_argued_out_of_the_count_are_exactly_these_three`] and a
 /// change to it needs the argument written beside it here.
 struct NotACheck {
     /// The test target's name — its file's stem under `rdex/tests/`.
@@ -232,7 +232,7 @@ struct NotACheck {
 
 /// The binaries argued out of the count.
 ///
-/// **Two**, and the asymmetry with `remu64` — which had to argue out four — is
+/// **Three**, and the asymmetry with `remu64` — which had to argue out four — is
 /// itself a finding worth recording. `remu64`'s exclusions are whole-population
 /// sweeps: `isa_surface` builds and executes every claimed encoding from
 /// iced's own metadata, so leaving it in makes the answer zero by construction.
@@ -262,6 +262,12 @@ const NOT_A_CHECK: &[NotACheck] = &[
                  which APIs those functions call is decided by the images, not by \
                  the file, and no call's result is compared with anything. Counted, \
                  it would mark whatever the corpus happens to call as checked.",
+    },
+    NotACheck {
+        binary: "whole_programs",
+        reason: "whole programs run from their entry point. What they print is compared \
+                 with Windows, but most of the APIs they call are the C runtime's start \
+                 and end, and no result of those is compared.",
     },
 ];
 
@@ -1208,12 +1214,12 @@ const PER_TEST_API_CEILING: usize = 10;
 /// crate over: a wave that wants to add or drop one writes the argument in
 /// [`NOT_A_CHECK`] and updates this list in the same change.
 #[test]
-fn the_binaries_argued_out_of_the_count_are_exactly_these_two() {
+fn the_binaries_argued_out_of_the_count_are_exactly_these_three() {
     let mut named: Vec<&str> = NOT_A_CHECK.iter().map(|n| n.binary).collect();
     named.sort_unstable();
     assert_eq!(
         named,
-        ["api_census", "probe_reach"],
+        ["api_census", "probe_reach", "whole_programs"],
         "the set of binaries argued out of `the_population_nothing_calls` changed. \
          Each one added makes the reported number smaller with no ratchet firing, \
          so the set is pinned here and a change to it needs the argument written \
@@ -1898,7 +1904,7 @@ fn the_population_nothing_calls() {
          somebody wrote about an API. Counting one as a check makes every API it \
          touches stop being 'called by nothing' without anybody deciding that. \
          Either argue it out in NOT_A_CHECK (and update \
-         `the_binaries_argued_out_of_the_count_are_exactly_these_two` in the same \
+         `the_binaries_argued_out_of_the_count_are_exactly_these_three` in the same \
          change), or raise this ceiling with the reason:\n{}",
         busiest.join("\n")
     );
@@ -1934,7 +1940,7 @@ fn the_population_nothing_calls() {
          rather than of a test somebody wrote about an API. Counting one as a \
          check makes every API it touches stop being 'called by nothing' without \
          anybody deciding that. Split it, argue it out in NOT_A_CHECK (and update \
-         `the_binaries_argued_out_of_the_count_are_exactly_these_two` in the same \
+         `the_binaries_argued_out_of_the_count_are_exactly_these_three` in the same \
          change), or raise this ceiling with the reason:\n{}",
         overloaded.join("\n")
     );

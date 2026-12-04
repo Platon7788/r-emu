@@ -55,7 +55,8 @@
 //! * **`TerminateProcess` (1,547) and `NtTerminateProcess` (713).** These do not
 //!   return, and "the guest asked to exit" is a *run outcome* rather than a
 //!   return value — it belongs to the executor's stop conditions, next to the
-//!   trap handling, not to a handler that has to answer in RAX.
+//!   trap handling, not to a handler that has to answer in RAX. **Such an
+//!   outcome exists since, for a run with a simulated world — see `world.rs`.**
 //! * **`MultiByteToWideChar` (1,271) and `WideCharToMultiByte` (1,083).** Their
 //!   answer depends on the code page, and `CP_ACP` is a property of the *host's*
 //!   locale, which no shim reads. **Implemented since: the emulated machine has
@@ -233,6 +234,7 @@ pub mod local_heap;
 pub mod memory;
 pub mod ntstatus;
 pub mod object;
+mod record;
 pub mod resources;
 pub mod shim_abi;
 mod strings;
@@ -244,6 +246,7 @@ pub mod tls;
 pub mod trampoline;
 pub mod unwind;
 pub mod virtual_memory;
+pub(crate) mod world;
 
 use std::collections::HashMap;
 
@@ -1431,7 +1434,7 @@ impl WindowsEnvironment {
             .state
             .trampolines
             .entries()
-            .filter(|(name, _)| self.is_implemented(name))
+            .filter(|(name, _)| self.has_handler(name))
             .filter_map(|(name, abi)| abi.map(|abi| (name, abi)))
             .collect();
         rows.sort_unstable_by(|left, right| left.0.cmp(right.0));
@@ -1460,7 +1463,14 @@ impl WindowsEnvironment {
     }
 
     /// Whether `name` has an implementation, as opposed to only a slot.
+    ///
+    /// The APIs that answer with a simulated world have one only during a run
+    /// that was given a world.
     pub fn is_implemented(&self, name: &str) -> bool {
+        self.has_handler(name) && (self.state.run_records.world.is_some() || !world::answers(name))
+    }
+
+    fn has_handler(&self, name: &str) -> bool {
         self.handlers.contains_key(&name.to_uppercase())
     }
 
@@ -1482,7 +1492,7 @@ impl WindowsEnvironment {
             .state
             .trampolines
             .names()
-            .filter(|name| self.is_implemented(name))
+            .filter(|name| self.has_handler(name))
             .collect();
         names.sort_unstable();
         names
@@ -2026,6 +2036,7 @@ impl WindowsEnvironment {
 
         let handler = handlers
             .get_mut(&key)
+            .filter(|_| state.run_records.world.is_some() || !world::answers(name))
             .ok_or_else(|| state.run_records.missing(name, entry_rsp, site))?;
 
         let mut call = ApiCall {
@@ -2067,6 +2078,9 @@ impl WindowsEnvironment {
     ///
     /// The `__cdecl` rows carry no count on purpose; see [`shim_abi`].
     fn register_defaults(&mut self) -> Result<()> {
+        for (name, abi, handler) in world::HANDLERS {
+            self.register(name, abi, handler)?;
+        }
         self.register(
             "GetProcessHeap",
             ShimAbi::stdcall(0),
@@ -2215,6 +2229,7 @@ impl WindowsEnvironment {
         self.register("FlsAlloc", ShimAbi::stdcall(1), fls::alloc)?;
         self.register("FlsFree", ShimAbi::stdcall(1), fls::free)?;
         self.register("FlsGetValue", ShimAbi::stdcall(1), fls::get_value)?;
+        self.register("FlsGetValue2", ShimAbi::stdcall(1), fls::get_value2)?;
         self.register("FlsSetValue", ShimAbi::stdcall(2), fls::set_value)?;
 
         self.register("GetLastError", ShimAbi::stdcall(0), last_error_api::get)?;
@@ -2558,6 +2573,31 @@ impl WindowsEnvironment {
         self.register("EncodePointer", ShimAbi::stdcall(1), encode)?;
         let decode = environment::decode_pointer;
         self.register("DecodePointer", ShimAbi::stdcall(1), decode)?;
+        self.register(
+            "IsValidCodePage",
+            ShimAbi::stdcall(1),
+            text::is_valid_code_page,
+        )?;
+        self.register(
+            "GetStringTypeW",
+            ShimAbi::stdcall(4),
+            text::letters::get_string_type_w,
+        )?;
+        self.register(
+            "LCMapStringW",
+            ShimAbi::stdcall(6),
+            text::letters::lc_map_string_w,
+        )?;
+        self.register(
+            "LCMapStringEx",
+            ShimAbi::stdcall(9),
+            text::letters::lc_map_string_ex,
+        )?;
+        self.register(
+            "AreFileApisANSI",
+            ShimAbi::stdcall(0),
+            text::are_file_apis_ansi,
+        )?;
         self.register("GetACP", ShimAbi::stdcall(0), text::get_acp)?;
         self.register("GetOEMCP", ShimAbi::stdcall(0), text::get_oemcp)?;
         self.register("GetCPInfo", ShimAbi::stdcall(2), text::get_cp_info)?;

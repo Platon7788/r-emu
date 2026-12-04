@@ -6,6 +6,8 @@
 //! machine is set to. A code page without a table, and a flag that composes or
 //! splits letters, ends the run by name: a wrong letter would go unseen.
 
+mod letter_tables;
+pub(super) mod letters;
 mod tables;
 
 use super::crt::MAX_SCAN_UNITS;
@@ -324,6 +326,21 @@ pub fn wide_char_to_multi_byte(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `UINT GetACP(void)`.
 pub fn get_acp(_call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(ANSI.into())
+}
+
+/// `BOOL IsValidCodePage(UINT)`. A name for the machine's own code page is none.
+pub fn is_valid_code_page(call: &mut ApiCall<'_>) -> Result<u64> {
+    let number = call.arg_u32(0)?;
+    if matches!(number, 0..=3 | 42) {
+        return Ok(0);
+    }
+    page(number).ok_or_else(|| no_table(call, number))?;
+    Ok(1)
+}
+
+/// `BOOL AreFileApisANSI(void)`: until `SetFileApisToOEM`.
+pub fn are_file_apis_ansi(_call: &mut ApiCall<'_>) -> Result<u64> {
+    Ok(1)
 }
 
 /// `UINT GetOEMCP(void)`.

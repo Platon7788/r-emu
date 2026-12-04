@@ -12,9 +12,9 @@ mod synth_dump;
 
 use rdex::emulate::{
     Arg, Author, Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment, OriginWriter,
-    Place, Reg, Trace,
+    Place, Reg, Trace, World,
 };
-use rdex::function_probe::{ProbeAbi, ProbeEnding, WriteRegion};
+use rdex::function_probe::{CallModel, ProbeAbi, ProbeEnding, WriteRegion};
 use rdex::pe_exports::{PeExportTarget, read_pe_exports};
 use rdex::pe_image::PeImage;
 use rdex::{MinidumpLoader, PeProcess};
@@ -248,7 +248,7 @@ fn builds() -> &'static [Build] {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("data.h"), header()).unwrap();
         let mut all = Vec::new();
-        for (source, crt) in [("decryptors", "/MT"), ("writes", "/MD")] {
+        for (source, crt) in [("decryptors", "/MT"), ("writes", "/MD"), ("world", "/MD")] {
             for (width, target, arch) in [
                 ("x64", "x86_64-pc-windows-msvc", None),
                 ("x86", "i686-pc-windows-msvc", Some("/arch:IA32")),
@@ -449,6 +449,130 @@ fn every_write_is_listed_with_its_bytes_and_author() {
     }
 }
 
+/// `function` of every build of `world.c`, run with a simulated world, and the
+/// APIs it called. Without a world the run ends at the first of `only_there`.
+fn with_a_world(
+    function: &str,
+    only_there: &[&str],
+    ending: ProbeEnding,
+) -> Vec<(&'static Build, Emulated)> {
+    let mut runs = Vec::new();
+    for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+        let process = build.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        let call = build.call(process.image(), function);
+        let alone = env.call(&call, &options).unwrap();
+        let what = format!("{} {function}: {:?}", build.name, alone.ending);
+        assert!(
+            matches!(&alone.ending, ProbeEnding::StoppedAtUnmodelledImport { name, .. } if name == only_there[0]),
+            "{what}"
+        );
+        let run = env.call(&call.world(World::default()), &options).unwrap();
+        assert_eq!(run.ending, ending, "{} {function}", build.name);
+        for name in only_there {
+            let mut called = run.calls.iter().filter(|call| call.name == *name);
+            let model = called.next().map(|call| call.answered.clone());
+            assert_eq!(model, Some(CallModel::World), "{} {name}", build.name);
+        }
+        runs.push((build, run));
+    }
+    assert_eq!(runs.len(), 4);
+    runs
+}
+
+#[test]
+fn a_world_has_an_environment() {
+    let apis = [
+        "GetEnvironmentVariableA",
+        "GetEnvironmentVariableW",
+        "GetEnvironmentStringsW",
+    ];
+    for (build, run) in with_a_world("s_environment", &apis, ProbeEnding::Returned) {
+        let free = run
+            .calls
+            .iter()
+            .find(|c| c.name == "FreeEnvironmentStringsW");
+        assert_eq!(free.and_then(|call| call.returned), Some(1));
+        if build.x64 {
+            assert_eq!(run.buffers[0], native(&build.dll, "s_environment").1);
+        }
+    }
+}
+
+#[test]
+fn a_world_says_how_the_program_was_started() {
+    let apis = [
+        "GetCommandLineA",
+        "GetCommandLineW",
+        "GetStartupInfoA",
+        "GetStartupInfoW",
+    ];
+    for (_, run) in with_a_world("s_start", &apis, ProbeEnding::Returned) {
+        let out = &run.buffers[0];
+        for at in [0, 64] {
+            assert!(out[at..].starts_with(b"\"C:\\pilot.dll\"\0"));
+        }
+        let numbers: Vec<u8> = out[128..144].to_vec();
+        assert_eq!(numbers, [1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn a_world_has_standard_streams() {
+    let apis = [
+        "GetStdHandle",
+        "GetFileType",
+        "GetConsoleMode",
+        "WriteFile",
+        "FlushFileBuffers",
+        "ReadFile",
+        "SetStdHandle",
+        "GetConsoleOutputCP",
+    ];
+    for (_, run) in with_a_world("s_streams", &apis, ProbeEnding::Returned) {
+        let numbers: Vec<u32> = run.buffers[0][..56]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|n| u32::from_le_bytes(*n))
+            .collect();
+        // `whole_programs` compares the same answers with Windows.
+        assert_eq!(numbers, [0x30303, 0, 6, 1, 6, 1, 0, 0, 109, 1, 6, 1, 6, 1]);
+        assert_eq!(run.output, b"output");
+        assert_eq!(run.errors, b"errors");
+    }
+}
+
+#[test]
+fn a_world_lets_a_program_end() {
+    for (function, api, code) in [
+        ("s_exit", "ExitProcess", 7),
+        ("s_terminate", "AppPolicyGetProcessTerminationMethod", 8),
+    ] {
+        for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+            let process = build.process();
+            let options = EmulateOptions::new();
+            let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+            let call = build
+                .call(process.image(), function)
+                .world(World::default());
+            let run = env.call(&call, &options).unwrap();
+            assert!(
+                matches!(run.ending, ProbeEnding::Exited { code: c, .. } if c == code),
+                "{} {function}: {:?}",
+                build.name,
+                run.ending
+            );
+            let answered = run.calls.iter().find(|call| call.name == api).unwrap();
+            assert_eq!(answered.answered, CallModel::World);
+            if code == 8 {
+                assert_eq!(run.calls.last().unwrap().name, "TerminateProcess");
+            }
+        }
+    }
+}
+
 /// Every answer about `dll`'s functions, as text.
 fn answers(build: &Build) -> Vec<Emulated> {
     let process = build.process();
@@ -637,6 +761,10 @@ fn a_letter_is_followed_back_to_its_byte_of_the_cipher() {
             let image = process.image().image().to_flat();
             let at = image.windows(cipher.len()).position(|w| w == cipher);
             let at = process.image().base() + at.unwrap() as u64;
+            // Nobody wrote the cipher: that is one answer, not one for each byte.
+            let place = Place::memory(at, cipher.len() as u64);
+            let origins = env.origin(&call, place, None, &options).unwrap();
+            assert_eq!(origins.iter().map(|o| o.place).collect::<Vec<_>>(), [place]);
             let n = 5;
             let from = made_from(&mut env, &call, out.va + n, at..at + cipher.len() as u64);
             assert_eq!(from, BTreeSet::from([at + n]), "{} {function}", build.name);
