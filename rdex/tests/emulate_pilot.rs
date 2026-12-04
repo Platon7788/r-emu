@@ -449,6 +449,15 @@ fn every_write_is_listed_with_its_bytes_and_author() {
     }
 }
 
+#[test]
+fn a_function_finds_its_threads_data() {
+    for build in writes() {
+        let run = build.run("w_thread");
+        assert_eq!(run.ending, ProbeEnding::Returned, "{}", build.name);
+        assert_eq!(run.result.unwrap().rax as u32, 6, "{}", build.name);
+    }
+}
+
 /// `function` of every build of `world.c`, run with a simulated world, and the
 /// APIs it called. Without a world the run ends at the first of `only_there`.
 fn with_a_world(

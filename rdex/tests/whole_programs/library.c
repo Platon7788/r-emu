@@ -31,8 +31,34 @@ __declspec(dllexport) int format(char *out, size_t size, double value) {
     return snprintf(out, size, "<%.3f>", value);
 }
 
+static __declspec(thread) int own = 3;
+
+__declspec(dllexport) int next_own(void) {
+    return ++own;
+}
+
+static void NTAPI callback_of_thread(void *module, DWORD reason, void *reserved) {
+    char text[] = "library's callback 0\r\n";
+    DWORD written;
+    text[19] = (char)('0' + reason);
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, 22, &written, NULL);
+}
+
+#ifdef _WIN64
+#pragma comment(linker, "/INCLUDE:own_callback")
+#pragma const_seg(".CRT$XLF")
+const PIMAGE_TLS_CALLBACK own_callback = callback_of_thread;
+#pragma const_seg()
+#else
+#pragma comment(linker, "/INCLUDE:_own_callback")
+#pragma data_seg(".CRT$XLF")
+PIMAGE_TLS_CALLBACK own_callback = callback_of_thread;
+#pragma data_seg()
+#endif
+
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved) {
     static char text[64];
+    own += 10;
     if (reason == DLL_PROCESS_ATTACH) {
         snprintf(text, sizeof text, "started, %s, %s", reserved ? "static" : "dynamic",
                  module == GetModuleHandleW(L"library.dll") ? "found" : "not found");

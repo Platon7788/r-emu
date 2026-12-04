@@ -244,6 +244,8 @@ pub mod sync;
 pub mod task_memory;
 pub mod teb;
 mod text;
+#[cfg(feature = "emulate")]
+pub(crate) mod thread_data;
 pub mod tls;
 pub mod trampoline;
 pub mod unwind;

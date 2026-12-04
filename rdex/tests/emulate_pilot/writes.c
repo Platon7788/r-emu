@@ -22,3 +22,9 @@ __declspec(dllexport) unsigned __cdecl w_authors(unsigned char *out) {
     GetSystemTimeAsFileTime((FILETIME *)(out + 192));
     return 1;
 }
+
+static __declspec(thread) unsigned own = 5;
+
+__declspec(dllexport) unsigned __cdecl w_thread(unsigned char *out) {
+    return out[0] = (unsigned char)++own;
+}

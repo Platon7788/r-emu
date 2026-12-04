@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <stdio.h>
 
+__declspec(dllimport) int next_own(void);
 __declspec(dllimport) extern int shared;
 __declspec(dllimport) const char *state(void);
 __declspec(dllimport) int __stdcall twice(int value);
@@ -15,6 +16,8 @@ static int triple(int value) {
 }
 
 int main(void) {
+    printf("%d", next_own());
+    printf(" %d\n", next_own());
     char text[32];
     int length;
     HMODULE library = GetModuleHandleW(L"LIBRARY");

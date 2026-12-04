@@ -43,6 +43,7 @@ use crate::winapi::object::HandleTable;
 use crate::winapi::probe_assist::{RunRecords, TrampolineAssist};
 #[cfg(test)]
 use crate::winapi::probe_assist::{gpr_poison, xmm_poison};
+use crate::winapi::thread_data;
 use crate::winapi::tls::TlsSlots;
 use crate::winapi::trampoline::Trampolines;
 use crate::winapi::virtual_memory::VirtualRegions;
@@ -174,6 +175,9 @@ pub(crate) struct EnvState<'p> {
     pub(crate) poison_base: u64,
     /// The synthetic PEB's range, when the process invented one.
     peb: Option<(u64, u64)>,
+    /// The image's thread-local data and entry point.
+    thread_data: Option<crate::pe_image::TlsDirectory>,
+    program_entry: Option<u64>,
     /// The TEB's range.
     teb: (u64, u64),
     pub(crate) snapshot: Snapshot,
@@ -484,6 +488,8 @@ impl<'p> ProbeEnvironment<'p> {
                 sentinel_base,
                 poison_base,
                 peb,
+                thread_data: image.tls_directory().ok().flatten(),
+                program_entry: image.entry_point(),
                 teb: (teb, teb + layout.teb().size),
                 snapshot,
                 unbound: bound.unbound,
@@ -817,14 +823,26 @@ impl<'p> EnvState<'p> {
         }
         let environment = self.executor.environment.as_mut();
         let state = environment.expect("installed at build").state_mut();
+        let program = self.image.0;
+        let own_data = self.thread_data.clone().map(|data| (program, data));
+        let mut thread_data = Vec::from_iter(own_data.filter(|_| door.is_some()));
         if let Some((base, own)) = door.as_ref().and_then(|door| door.world) {
             let peb = self.peb.map(|(start, _)| start);
             let imports = slots.iter();
             let imports =
                 imports.filter_map(|slot| Some((slot.iat_va, slot.imported_as.as_ref()?)));
             let engine = &mut self.executor.vm_context.engine;
-            world::install(engine, state, base, own, peb, imports)
+            world::install(engine, state, base, own, peb, imports, &mut thread_data)
                 .map_err(|e| frame_failure("laying out the simulated world", e))?;
+        }
+        let engine = &mut self.executor.vm_context.engine;
+        thread_data::install(engine, state, self.teb.0, program, &thread_data)
+            .map_err(|e| frame_failure("laying out thread-local data", e))?;
+        if let Some(world) = &mut state.run_records.world {
+            let starts = self.program_entry == Some(input.entry_va);
+            thread_data.retain(|(base, _)| starts || *base != program);
+            let callbacks = thread_data.into_iter();
+            world.callbacks = callbacks.map(|(at, data)| (at, data.callbacks)).collect();
         }
         let regs_entry = self.registers();
 
@@ -953,7 +971,14 @@ impl<'p> EnvState<'p> {
             environment.state_mut().run_records.assist = Some(assist);
             let engine = &mut self.executor.vm_context.engine;
             let entry = input.entry_va;
-            let result = world::run(environment, engine, &mut hooks, entry, return_address);
+            let result = world::run(
+                environment,
+                engine,
+                &mut hooks,
+                self.image.0,
+                entry,
+                return_address,
+            );
             if result.is_ok() {
                 hooks.complete_write();
             }

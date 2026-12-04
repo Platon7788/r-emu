@@ -46,6 +46,8 @@ use environment::Variables;
 use registry::Registry;
 
 #[cfg(feature = "emulate")]
+use crate::pe_image::TlsDirectory;
+#[cfg(feature = "emulate")]
 use crate::pe_imports::PeImport;
 #[cfg(feature = "emulate")]
 pub use disk::WorldFile;
@@ -203,6 +205,9 @@ pub(crate) struct WorldState {
     pub exit: Option<u32>,
     /// What it asked to call on Ctrl+C, which nobody presses.
     interrupts: Vec<u64>,
+    /// What to call when the program starts and ends, by the module it is in.
+    #[cfg(feature = "emulate")]
+    pub callbacks: BTreeMap<u64, Vec<u64>>,
     /// Whether the libraries are told of it: `TerminateProcess` does not.
     #[cfg(feature = "emulate")]
     ends_libraries: bool,
@@ -289,6 +294,7 @@ pub(crate) fn install<'a>(
     own: &World,
     peb: Option<u64>,
     imports: impl Iterator<Item = (u64, &'a PeImport)>,
+    thread_data: &mut Vec<(u64, TlsDirectory)>,
 ) -> Result<()> {
     use crate::process_trait::ModuleInfo;
     use remu64::memory::MemoryTrait;
@@ -311,8 +317,14 @@ pub(crate) fn install<'a>(
     state
         .modules
         .extend(modules.filter(|module| !given(&module.name)));
-    let (libraries, exports) =
-        libraries::install(engine, state, base + MODULES_SIZE, own, imports)?;
+    let (libraries, exports) = libraries::install(
+        engine,
+        state,
+        base + MODULES_SIZE,
+        own,
+        imports,
+        thread_data,
+    )?;
     let mut world = WorldState {
         modules: base,
         command_line: [None; 2],
@@ -325,6 +337,7 @@ pub(crate) fn install<'a>(
         exports,
         exit: None,
         interrupts: Vec::new(),
+        callbacks: Default::default(),
         ends_libraries: false,
     };
     // A dump's own PEB has its own parameters.

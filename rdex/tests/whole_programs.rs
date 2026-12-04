@@ -217,3 +217,8 @@ fn the_cxx_library_works_as_on_windows() {
 fn a_manifest_decides_the_version_a_program_hears() {
     compare("manifest");
 }
+
+#[test]
+fn a_thread_has_its_own_data() {
+    compare("thread_data");
+}
