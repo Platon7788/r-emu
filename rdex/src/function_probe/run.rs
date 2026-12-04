@@ -487,9 +487,11 @@ impl<'p> ProbeEnvironment<'p> {
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 
 /// The image's `RSDS` GUID and age, or the SHA-256 of its mapped bytes
-/// when it has none.
+/// when it has none or was patched.
 fn image_key(image: &PeImage, checkpoint: &Checkpoint<'_>) -> Result<Vec<u8>, ProbeRefusal> {
-    if let Ok(entries) = read_pe_debug_directory(image) {
+    if !image.is_patched()
+        && let Ok(entries) = read_pe_debug_directory(image)
+    {
         for entry in entries {
             if let DebugPayload::CodeView(info) = entry.payload {
                 let mut key = info.guid.to_vec();
@@ -697,7 +699,7 @@ impl<'p> EnvState<'p> {
         let mut slot = 0u8;
         for arg in &input.args {
             let consumed = match (arg, width) {
-                (ProbeArg::Int64Pair(_), AddressWidth::Bits32) => 2,
+                (ProbeArg::Int64Pair(_) | ProbeArg::Double(_), AddressWidth::Bits32) => 2,
                 _ => 1,
             };
             let sentinel = matches!(arg, ProbeArg::Sentinel)
@@ -726,6 +728,8 @@ impl<'p> EnvState<'p> {
                         ProbeArg::Int(value) | ProbeArg::Int64Pair(value) => {
                             ArgumentType::Integer(*value)
                         }
+                        ProbeArg::Float(bits) => ArgumentType::Float32(f32::from_bits(*bits)),
+                        ProbeArg::Double(bits) => ArgumentType::Float(f64::from_bits(*bits)),
                         _ => ArgumentType::Integer(sentinel.unwrap_or_default()),
                     })
                     .collect();
@@ -753,6 +757,8 @@ impl<'p> EnvState<'p> {
                     .map(|(arg, sentinel)| match arg {
                         ProbeArg::Int(value) => Win32Argument::Integer(*value as u32),
                         ProbeArg::Int64Pair(value) => Win32Argument::Integer64(*value),
+                        ProbeArg::Float(bits) => Win32Argument::Float(f32::from_bits(*bits)),
+                        ProbeArg::Double(bits) => Win32Argument::Double(f64::from_bits(*bits)),
                         _ => Win32Argument::Integer(sentinel.unwrap_or_default() as u32),
                     })
                     .collect();
@@ -1410,7 +1416,7 @@ fn argument_slots(input: &ProbeInput<'_>, width: AddressWidth) -> usize {
         .args
         .iter()
         .map(|arg| match (arg, width) {
-            (ProbeArg::Int64Pair(_), AddressWidth::Bits32) => 2,
+            (ProbeArg::Int64Pair(_) | ProbeArg::Double(_), AddressWidth::Bits32) => 2,
             _ => 1,
         })
         .sum()

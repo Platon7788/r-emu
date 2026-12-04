@@ -194,7 +194,7 @@ fn addresses_at_the_end_of_the_address_space_end_the_run() {
     assert_ne!(answer.ending, ProbeEnding::Returned);
 }
 
-fn guest(origin: &Origin) -> &StepRecord {
+fn guest(origin: &TracedOrigin) -> &StepRecord {
     match &origin.written {
         OriginWriter::Guest(record) => record,
         other => panic!("{other:?}"),
@@ -330,4 +330,68 @@ fn x87_registers_are_followed_by_their_place() {
     let inputs: Vec<_> = sum.inputs.iter().map(|i| i.register).collect();
     assert!(inputs.contains(&Reg::X87(6)), "{inputs:?}");
     assert!(inputs.contains(&Reg::X87(7)), "{inputs:?}");
+}
+
+#[test]
+fn floating_point_arguments_go_where_the_abi_puts_them() {
+    // movsd xmm0, [rsp+28h]; addsd xmm0, xmm1; cvtss2sd xmm2, xmm2; addsd xmm0, xmm2; ret
+    let code = [
+        0xF2, 0x0F, 0x10, 0x44, 0x24, 0x28, 0xF2, 0x0F, 0x58, 0xC1, 0xF3, 0x0F, 0x5A, 0xD2, 0xF2,
+        0x0F, 0x58, 0xC2, 0xC3,
+    ];
+    let wide = process(true, &code, None);
+    let call_wide = call(&wide)
+        .arg(Arg::Int(7))
+        .arg(Arg::double(1.5))
+        .arg(Arg::float(0.25))
+        .arg(Arg::Int(7))
+        .arg(Arg::double(8.0));
+    let result = run(&wide, &call_wide).unwrap().result.unwrap();
+    assert_eq!(f64::from_bits(result.xmm0 as u64), 9.75);
+    // fld qword [esp+4]; fadd dword [esp+12]; ret 12
+    let code = [0xDD, 0x44, 0x24, 4, 0xD8, 0x44, 0x24, 12, 0xC2, 12, 0];
+    let narrow = process(false, &code, None);
+    let call_narrow = call(&narrow).arg(Arg::double(1.5)).arg(Arg::float(0.25));
+    let result = run(&narrow, &call_narrow).unwrap().result.unwrap();
+    assert_eq!(result.st0, Some(F80::from_f64(1.75)));
+    // mov eax, ecx; ret 4: a float takes no register from the integer after it.
+    let fast = process(false, &[0x89, 0xC8, 0xC2, 4, 0], None);
+    let mut call_fast = call(&fast).arg(Arg::float(1.0)).arg(Arg::Int(5));
+    call_fast.abi = ProbeAbi::Fastcall;
+    assert_eq!(run(&fast, &call_fast).unwrap().result.unwrap().rax, 5);
+}
+
+#[test]
+fn a_damaged_and_patched_image_runs_as_far_as_it_is_there() {
+    for wide in [false, true] {
+        // mov eax, 1; ret; and at 0x1800 of the section: nop..., into the cut part.
+        let mut text = vec![0x90; 0x3000];
+        text[..6].copy_from_slice(&[0xB8, 1, 0, 0, 0, 0xC3]);
+        let pe = if wide { Fixture::x64() } else { Fixture::x86() };
+        let pe = pe.size_of_image(0x10000).section(Section::text(text));
+        let mut file = pe.build();
+        file.truncate(file.len() - 0x1400);
+        assert!(PeProcess::from_bytes("cut.dll", &file).is_err());
+
+        let (mut image, _) = PeImage::load_lenient(&file).unwrap();
+        let base = image.base();
+        image.patch(base + 0x1001, &[42]).unwrap();
+        assert!(image.patch(base + 0x3800, &[42]).is_err(), "never there");
+        assert!(image.patch(base - 1, &[42]).is_err());
+        assert!(image.patch(base + 0xffff, &[1, 2]).is_err());
+        let process = PeProcess::from_image("cut.dll", image).unwrap();
+        let mut call = call(&process);
+        assert_eq!(run(&process, &call).unwrap().result.unwrap().rax, 42);
+
+        // The last whole page was never there: the run stops on reaching it.
+        call.entry_va = base + 0x2800;
+        let answer = run(&process, &call).unwrap();
+        assert!(
+            !matches!(answer.ending, ProbeEnding::Returned),
+            "{:?}",
+            answer.ending
+        );
+        let last = answer.executed.last().unwrap().0;
+        assert!(last < base + 0x3000, "{last:#x}");
+    }
 }

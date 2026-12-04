@@ -27,12 +27,13 @@
 //! instead of guessed: a glob (`*`, whose set changes when the module
 //! changes, without this file changing), a name that is a `pub mod` of the
 //! module it is taken from (a glob in effect), a rename (`as`), any attribute
-//! except the exact oracle guard on the two R21 execution doors, a `pub fn` /
+//! except the exact oracle guard on the two R21 execution doors and the exact
+//! emulate guard on the items of `emulate`, a `pub fn` /
 //! `pub type` / `pub mod` (a second API instead of a re-export), a
 //! `self`/`super` path. The inventory describes the feature-complete set; the
 //! compiler checks each path in its feature shape. The inventory includes
-//! both oracle execution doors; the non-oracle compiled facade omits exactly
-//! those two, and the all-target clippy checks compile both shapes.
+//! what the guards name; a facade compiled without a feature omits exactly
+//! what its guard is on, and the all-target clippy checks compile both shapes.
 //!
 //! # What goes red
 //!
@@ -196,6 +197,7 @@ fn parse_facade(source: &str, submodules: Submodules) -> Result<Facade, String> 
     let mut version = None;
     let mut open: Option<(usize, String)> = None;
     let mut oracle_doors = false;
+    let (mut emulate, mut emulate_seen) = (false, false);
     for (index, raw) in source.lines().enumerate() {
         let line = index + 1;
         let text = raw.trim();
@@ -214,6 +216,18 @@ fn parse_facade(source: &str, submodules: Submodules) -> Result<Facade, String> 
                     }
                     oracle_doors = true;
                     continue;
+                }
+                if text == r#"#[cfg(feature = "emulate")]"# {
+                    if emulate_seen || oracle_doors {
+                        return Err(format!("line {line}: duplicate emulate guard"));
+                    }
+                    (emulate, emulate_seen) = (true, true);
+                    continue;
+                }
+                if emulate && !text.starts_with("pub use ") {
+                    return Err(format!(
+                        "line {line}: emulate guard must apply to the items of `emulate`"
+                    ));
                 }
                 if oracle_doors && !text.starts_with("pub use ") {
                     return Err(format!(
@@ -253,6 +267,12 @@ fn parse_facade(source: &str, submodules: Submodules) -> Result<Facade, String> 
             let (start, statement) = open.take().expect("a statement is open");
             let statement = statement.replace("{ ", "{").replace(" }", "}");
             let items = parse_use(&statement, start, submodules)?;
+            if items.iter().any(|p| p.starts_with("emulate::") != emulate) {
+                return Err(format!(
+                    "line {start}: the emulate guard goes on the items of `emulate`, all of them and no other"
+                ));
+            }
+            emulate = false;
             if oracle_doors {
                 let expected = BTreeSet::from([
                     "function_probe::probe_function",
@@ -294,6 +314,9 @@ fn parse_facade(source: &str, submodules: Submodules) -> Result<Facade, String> 
     }
     if oracle_doors {
         return Err("dangling oracle guard".into());
+    }
+    if emulate {
+        return Err("dangling emulate guard".into());
     }
     let version = version.ok_or("no `pub const FACTS_VERSION: u32 = N;` line")?;
     Ok(Facade { paths, version })
@@ -934,6 +957,38 @@ fn only_the_two_r21_execution_doors_may_have_an_oracle_guard() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn the_emulate_guard_is_on_the_items_of_emulate_and_nothing_else() {
+    let guard = "#[cfg(feature = \"emulate\")]
+";
+    let version = "pub const FACTS_VERSION: u32 = 32;
+";
+    let submodules = |_: &str| Ok(BTreeSet::new());
+    let parse = |rest: String| parse_facade(&format!("{version}{rest}"), &submodules);
+    let items = "pub use crate::emulate::{Arg, Call};
+";
+    assert_eq!(parse(format!("{guard}{items}")).unwrap().paths.len(), 2);
+    for refused in [
+        items.to_owned(),
+        format!(
+            "{guard}pub use crate::a::Alpha;
+"
+        ),
+        format!(
+            "{guard}{items}{guard}pub use crate::emulate::Place;
+"
+        ),
+        format!(
+            "#[cfg(feature = \"oracle\")]
+{guard}{items}"
+        ),
+        format!("{guard}{version}"),
+        guard.to_owned(),
+    ] {
+        assert!(parse(refused.clone()).is_err(), "{refused}");
+    }
 }
 
 #[test]

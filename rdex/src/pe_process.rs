@@ -341,6 +341,24 @@ impl PeProcess {
         Self::from_bytes_inner(name, file, Some(base), Some(layout))
     }
 
+    /// A process around an image that is already loaded, leniently or with
+    /// [patches](PeImage::patch).
+    ///
+    /// Whole pages the image never had ([`PeImage::truncated_ranges`]) are not
+    /// mapped, so code that reaches one stops there. A load config that cannot be
+    /// read leaves the security cookie as it is. When the image covers the
+    /// synthetic TEB or PEB, they are put elsewhere.
+    pub fn from_image(name: &str, mut image: PeImage) -> Result<Self> {
+        let security_cookie = Self::init_security_cookie(&mut image, name).unwrap_or_default();
+        let architecture = match image.machine() {
+            MACHINE_AMD64 => ProcessArchitecture::X64,
+            _ => ProcessArchitecture::X86,
+        };
+        let layout = AddressSpaceLayout::for_architecture(architecture)?
+            .with_synthetic_bands_clear_of(image.base(), image.size_of_image())?;
+        Self::around(name, image, security_cookie, Some(layout))
+    }
+
     fn from_bytes_inner(
         name: &str,
         file: &[u8],
@@ -352,7 +370,15 @@ impl PeProcess {
             None => PeImage::load(file)?,
         };
         let security_cookie = Self::init_security_cookie(&mut image, name)?;
+        Self::around(name, image, security_cookie, layout)
+    }
 
+    fn around(
+        name: &str,
+        image: PeImage,
+        security_cookie: Option<(u64, u64)>,
+        layout: Option<AddressSpaceLayout>,
+    ) -> Result<Self> {
         // Which guest this image is, decided **once**, here, from the image's
         // own `Machine`. Every other statement of it in this file reads this
         // one back through [`PeProcess::get_architecture`].
@@ -752,6 +778,14 @@ impl PeProcess {
         self.image
             .map_into(&mut memory)
             .with_context(|| format!("mapping `{}` at {:#x}", self.name, self.base()))?;
+        for range in self.image.missing_ranges() {
+            let page = remu64::DEFAULT_PAGE_SIZE;
+            let start = range.start.next_multiple_of(page);
+            let end = range.end / page * page;
+            if start < end {
+                memory.unmap(self.base() + start, (end - start) as usize)?;
+            }
+        }
 
         memory
             .map(

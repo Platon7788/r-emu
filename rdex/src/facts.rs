@@ -498,9 +498,10 @@
 //! new number without a change is red, and so is a removal, a `~` or a moved
 //! baseline in a block not marked `breaking:`. The parser accepts only what
 //! this file is made of — comments, `pub use` of named items, the one
-//! constant, and exactly one `#[cfg(feature = "oracle")]` on the two probe
-//! execution doors. The inventory counts both doors; without oracle the
-//! compiled facade omits exactly those two. Other conditional exports,
+//! constant, one `#[cfg(feature = "oracle")]` on the two probe execution
+//! doors, and one `#[cfg(feature = "emulate")]` on the items of
+//! `rdex::emulate`. The inventory counts them all; without its feature the
+//! compiled facade omits exactly those. Other conditional exports,
 //! globs, submodules, renames and function definitions are refused.
 //!
 //! What the files alone cannot show, a block edited in place rather than a
@@ -521,8 +522,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 31);`.
-pub const FACTS_VERSION: u32 = 31;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 32);`.
+pub const FACTS_VERSION: u32 = 32;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -871,6 +872,16 @@ pub use crate::winapi::{
     HandlerRegistration, HandlerRole, ProbeHandlerRun, ShimRefusalReason,
     UnsupportedInstructionKind,
 };
+// "Run this function" (R34, FACTS 32): the process a run starts from, the
+// ceilings of its limits, and everything `rdex::emulate` has.
+#[cfg(feature = "emulate")]
+pub use crate::emulate::{
+    ApiCalled, Arg, Author, Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment,
+    F80, OriginWriter, Place, Reg, RegisterValue, ReturnRegisters, StepRecord, Trace, Traced,
+    TracedOrigin, Truncated, Written,
+};
+pub use crate::limits::{EMULATE_MAX_ORIGIN, EMULATE_MAX_RETURNED_CEILING, MAX_GUEST_COMMIT};
+pub use crate::pe_process::PeProcess;
 // Execution is opt-in; the vocabulary above is available in every shape.
 #[cfg(feature = "oracle")]
 pub use crate::function_probe::{probe_function, probe_function_with};

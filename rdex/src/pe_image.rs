@@ -816,6 +816,8 @@ pub struct PeImage {
     /// [`ByteSource`] answers `Absent`, never `Zero` (fix round 2, I1).
     /// Empty for an image loaded from a file.
     absent: Vec<(u32, u32)>,
+    /// [`PeImage::patch`] changed bytes.
+    patched: bool,
     /// One bit per [`CODE_PAGE`]-byte page of the image, set when an
     /// executable section covers the page. Built once at load, read by
     /// [`PeImage::is_code_rva`] — wave 6, audit decision D4.
@@ -1713,6 +1715,7 @@ impl PeImage {
             },
             truncated,
             absent: Vec::new(),
+            patched: false,
             code_pages: Vec::new(),
             source: ImageSource::File,
             spans: Vec::new(),
@@ -2220,6 +2223,45 @@ impl PeImage {
     /// [`SparseImage::to_flat`] is that buffer, at that cost.
     pub fn image(&self) -> &SparseImage {
         &self.image
+    }
+
+    /// Overwrite the bytes at `va`, as a user's patch does.
+    ///
+    /// Everything that reads the image's bytes sees the new ones. What the load
+    /// worked out from the headers (sections, directories, the entry point, the
+    /// relocation sites) stays as it was. Refused whole when the range leaves the
+    /// image or touches bytes the image never had
+    /// ([`truncated_ranges`](Self::truncated_ranges)).
+    pub fn patch(&mut self, va: u64, bytes: &[u8]) -> Result<()> {
+        let rva = va
+            .checked_sub(self.base)
+            .ok_or_else(|| anyhow!("{va:#x} is below the image's base {:#x}", self.base))?;
+        let end = rva.saturating_add(bytes.len() as u64);
+        let missing = self
+            .missing_ranges()
+            .find(|range| rva < range.end && range.start < end);
+        if let Some(range) = missing {
+            bail!(
+                "the image holds nothing at RVA {:#x}..{:#x}",
+                range.start,
+                range.end
+            );
+        }
+        self.write_at_rva(rva, bytes)?;
+        self.patched |= !bytes.is_empty();
+        Ok(())
+    }
+
+    /// Whether [`patch`](Self::patch) changed this image.
+    #[cfg(feature = "emulate")]
+    pub(crate) fn is_patched(&self) -> bool {
+        self.patched
+    }
+
+    /// The RVAs whose bytes neither the file nor the memory read back held.
+    pub(crate) fn missing_ranges(&self) -> impl Iterator<Item = std::ops::Range<u64>> + '_ {
+        let ranges = self.truncated.iter().chain(&self.absent);
+        ranges.map(|&(rva, length)| u64::from(rva)..u64::from(rva) + u64::from(length))
     }
 
     /// Overwrite `bytes.len()` bytes of the mapped image at `rva`.

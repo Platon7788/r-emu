@@ -34,7 +34,7 @@
 //! the state it was built with: nothing is kept between two calls. Like
 //! [`ProbeEnvironment`], it is not `Send`.
 
-use remu64::F80;
+pub use remu64::F80;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -124,6 +124,10 @@ pub enum Arg {
     Buffer(Vec<u8>),
     /// This many zero bytes, and their address is passed.
     Out(usize),
+    /// The bits of a `float`; see [`Arg::float`].
+    Float(u32),
+    /// The bits of a `double`, which is two stack slots at x86; see [`Arg::double`].
+    Double(u64),
 }
 
 impl Arg {
@@ -135,6 +139,21 @@ impl Arg {
     /// [`Arg::Out`].
     pub fn out(size: usize) -> Self {
         Arg::Out(size)
+    }
+
+    /// [`Arg::Float`].
+    pub fn float(value: f32) -> Self {
+        Arg::Float(value.to_bits())
+    }
+
+    /// [`Arg::Double`].
+    pub fn double(value: f64) -> Self {
+        Arg::Double(value.to_bits())
+    }
+
+    /// Whether the argument is the address of memory made for it.
+    fn is_memory(&self) -> bool {
+        matches!(self, Arg::Buffer(_) | Arg::Out(_))
     }
 }
 
@@ -290,7 +309,7 @@ impl Place {
 /// Where a value came from.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Origin {
+pub struct TracedOrigin {
     /// What this answer is about: the register, or adjacent bytes that one
     /// instruction, or one element of a REP instruction, wrote last.
     pub place: Place,
@@ -441,7 +460,7 @@ impl<'p> EmulationEnvironment<'p> {
         place: Place,
         before: Option<u64>,
         options: &EmulateOptions,
-    ) -> Result<Vec<Origin>, ProbeRefusal> {
+    ) -> Result<Vec<TracedOrigin>, ProbeRefusal> {
         let mut call = call.clone();
         if let Some(before) = before {
             call.limits.max_steps = call.limits.max_steps.min(before.saturating_sub(1));
@@ -494,7 +513,7 @@ impl<'p> EmulationEnvironment<'p> {
         }
         Ok(answers
             .into_iter()
-            .map(|(place, region, by)| Origin {
+            .map(|(place, region, by)| TracedOrigin {
                 place,
                 region,
                 written: match by {
@@ -520,15 +539,11 @@ impl<'p> EmulationEnvironment<'p> {
             return Err(ProbeRefusal::Cancelled);
         }
         let limits = &call.limits;
-        let contents: Vec<&Arg> = call
-            .args
-            .iter()
-            .filter(|arg| !matches!(arg, Arg::Int(_)))
-            .collect();
+        let contents: Vec<&Arg> = call.args.iter().filter(|arg| arg.is_memory()).collect();
         let size = |arg: &Arg| match arg {
-            Arg::Int(_) => 0,
             Arg::Buffer(bytes) => bytes.len() as u64,
             Arg::Out(size) => *size as u64,
+            _ => 0,
         };
         let total = contents
             .iter()
@@ -591,7 +606,11 @@ impl<'p> EmulationEnvironment<'p> {
         let mut pointers = buffers.iter().map(|(va, ..)| *va);
         let args = call.args.iter().map(|arg| match arg {
             Arg::Int(value) => ProbeArg::Int(*value),
-            _ => ProbeArg::Int(pointers.next().expect("one address per buffer")),
+            Arg::Float(bits) => ProbeArg::Float(*bits),
+            Arg::Double(bits) => ProbeArg::Double(*bits),
+            Arg::Buffer(_) | Arg::Out(_) => {
+                ProbeArg::Int(pointers.next().expect("one address per buffer"))
+            }
         });
         let mut input = ProbeInput::new(call.entry_va, call.abi)
             .with_args(args.collect())

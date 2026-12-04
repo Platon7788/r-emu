@@ -373,6 +373,10 @@ pub enum ProbeArg {
     Int64Pair(u64),
     /// The sentinel value in this argument's position.
     Sentinel,
+    /// A `float`'s bits, in an XMM register or a stack slot.
+    Float(u32),
+    /// A `double`'s bits: in an XMM register or a stack slot, two slots at x86.
+    Double(u64),
 }
 
 /// The entry values of every non-argument register and stack slot.

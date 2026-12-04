@@ -941,3 +941,30 @@ baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 + crt_helpers::X87Helper
 + crt_helpers::X87Observed
 + crt_helpers::X87Role
+
+version 32 additive 2026-12-04 (run one function: everything rdex::emulate has, under the feature emulate, and the process it starts from)
+baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
++ emulate::ApiCalled
++ emulate::Arg
++ emulate::Author
++ emulate::Call
++ emulate::EmulateLimits
++ emulate::EmulateOptions
++ emulate::Emulated
++ emulate::EmulationEnvironment
++ emulate::F80
++ emulate::TracedOrigin
++ emulate::OriginWriter
++ emulate::Place
++ emulate::Reg
++ emulate::RegisterValue
++ emulate::ReturnRegisters
++ emulate::StepRecord
++ emulate::Trace
++ emulate::Traced
++ emulate::Truncated
++ emulate::Written
++ limits::EMULATE_MAX_ORIGIN
++ limits::EMULATE_MAX_RETURNED_CEILING
++ limits::MAX_GUEST_COMMIT
++ pe_process::PeProcess
