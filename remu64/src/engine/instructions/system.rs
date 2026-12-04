@@ -407,9 +407,13 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
                 //     the ZMM form; remu64 advertises no AVX-512, and
                 //     `evex.rs` refuses a 512-bit operand before dispatch, so
                 //     nothing here promises it.)
+                //
+                // EBX bit 6 is set: x87 instructions leave the saved data
+                // pointer alone unless they raise an exception. (After an
+                // unmasked one the engine still saves 0.)
                 (
                     0,          // Max sub-leaves
-                    0x229823AA, // Extended features EBX
+                    0x229823EA, // Extended features EBX
                     0x00000600, // Extended features ECX
                     0x00000000, // Extended features EDX
                 )
