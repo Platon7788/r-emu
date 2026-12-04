@@ -4,8 +4,8 @@ use remu64::Result;
 
 use super::processes::running;
 use super::{ApiCall, Row, ShimAbi, encode, probe_work, world_of};
-use crate::winapi::environment;
 use crate::winapi::record::Record;
+use crate::winapi::{environment, virtual_memory};
 
 const BAD_CLASS: u64 = 0xC000_0003;
 const BAD_LENGTH: u64 = 0xC000_0004;
@@ -105,10 +105,7 @@ fn system(call: &mut ApiCall<'_>) -> Result<u64> {
     match class {
         // `SystemBasicInformation`: 8 GB, one processor.
         0 => {
-            let highest = match record.width {
-                4 => 0x7FFE_FFFF,
-                _ => 0x7FFF_FFFE_FFFF,
-            };
+            let highest = virtual_memory::highest_address(call);
             let pages = (8u64 << 30) / 4096;
             record.numbers(&[0, 156_250, 4096, pages as u32, 1, pages as u32, 0x1_0000]);
             record.pointers(&[0x1_0000, highest, 1, 1]);
