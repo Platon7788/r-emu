@@ -97,6 +97,24 @@ fn free_space(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     Ok(1)
 }
 
+/// `BOOL GetDiskFreeSpace(LPCTSTR, LPDWORD sectors, LPDWORD bytes, LPDWORD free, LPDWORD
+/// all)`, in clusters of 8 sectors.
+fn free_clusters(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    let drive = call.arg(0)?;
+    if drive != 0 && !own_drive(call, wide)? {
+        return Err(call.fail("the free space of a folder is not modelled"));
+    }
+    world_of(call);
+    let all = DRIVE_SIZE / 4096;
+    for (index, value) in [(1, 8), (2, 512), (3, all / 2), (4, all)] {
+        let to = call.arg(index)?;
+        if to != 0 {
+            call.write_u32(to, value as u32)?;
+        }
+    }
+    Ok(1)
+}
+
 /// `DWORD GetLogicalDrives(void)`: `C:` only.
 fn drives(call: &mut ApiCall<'_>) -> Result<u64> {
     world_of(call);
@@ -111,6 +129,7 @@ pub(super) const PAIRS: &[Row] = pairs! {
     "GetDriveTypeA" "GetDriveTypeW" 1 drive_type;
     "GetVolumeInformationA" "GetVolumeInformationW" 8 volume;
     "GetDiskFreeSpaceExA" "GetDiskFreeSpaceExW" 4 free_space;
+    "GetDiskFreeSpaceA" "GetDiskFreeSpaceW" 5 free_clusters;
 };
 
 pub(super) const ROWS: &[Row] = &[("GetLogicalDrives", ShimAbi::stdcall(0), drives)];

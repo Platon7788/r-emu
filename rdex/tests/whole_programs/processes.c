@@ -25,6 +25,7 @@ static void finish(PROCESS_INFORMATION info) {
     DWORD waited, code = 99;
     if (!info.hProcess) return;
     waited = WaitForSingleObject(info.hProcess, INFINITE);
+    WaitForSingleObject(info.hThread, INFINITE);
     GetExitCodeProcess(info.hProcess, &code);
     printf("  waited %lu, code %lu", waited, code);
     GetExitCodeThread(info.hThread, &code);

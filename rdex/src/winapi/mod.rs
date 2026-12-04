@@ -223,6 +223,7 @@
 
 pub mod clock;
 pub mod context;
+mod counted;
 pub mod crt;
 mod dates;
 pub mod environment;
@@ -2187,6 +2188,7 @@ impl WindowsEnvironment {
             .chain(heaps::HANDLERS)
             .chain(movable::HANDLERS)
             .chain(plain::HANDLERS)
+            .chain(counted::HANDLERS)
             .chain(world::languages::HANDLERS)
             .chain(world::sids::HANDLERS)
             .chain(world::network::HANDLERS)

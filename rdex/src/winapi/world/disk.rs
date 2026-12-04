@@ -18,10 +18,12 @@ use crate::winapi::object::{INVALID_HANDLE_VALUE, close_own};
 use crate::winapi::record::Record;
 
 pub(super) mod by_handle;
+pub(super) mod locks;
 pub(super) mod mapped;
 pub(super) mod names;
 pub(super) mod settings;
 
+use locks::{LOCKED, Lock};
 use mapped::{Mapped, settle};
 
 const NOT_FOUND: u32 = 2;
@@ -227,6 +229,7 @@ pub(super) struct Disk {
     finds: BTreeMap<u32, Find>,
     seen: BTreeMap<Vec<u16>, Seen>,
     mapped: Mapped,
+    locks: Vec<Lock>,
 }
 
 /// Why a text is no path: the last error, or what is not modelled.
@@ -248,6 +251,7 @@ impl Disk {
             finds: BTreeMap::new(),
             seen: BTreeMap::new(),
             mapped: Mapped::default(),
+            locks: Vec::new(),
         };
         disk.create("C:", None, 0, now);
         let folders = FOLDERS.iter().map(|path| (*path, None));
@@ -772,6 +776,9 @@ pub(super) fn read(
     if open.access & READ == 0 {
         return Ok(Err(ACCESS_DENIED));
     }
+    if disk_of(call).locked(object, open.at, size, false) {
+        return Ok(Err(LOCKED));
+    }
     settle(call, open.node)?;
     let mut chunk = [0; BLOCK];
     let mut done = 0;
@@ -813,6 +820,9 @@ pub(super) fn write(
     } else {
         open.at
     };
+    if disk_of(call).locked(object, start, size, true) {
+        return Ok(Err(LOCKED));
+    }
     if size != 0 {
         grow(call, start.saturating_sub(length))?;
     }

@@ -605,7 +605,7 @@ impl WindowsEnvironment {
         by_name: bool,
     ) -> Result<Invoked> {
         let function = call.arg(engine, 0)?;
-        let name = if by_name { "en-US " } else { "00000409 " };
+        let name = if by_name { "en-US\0" } else { "00000409\0" };
         let name = place(engine, &mut self.state, name, true)?;
         let mut args = vec![name];
         if by_name {

@@ -1885,6 +1885,75 @@ fn a_world_has_pipes_with_names() {
 }
 
 #[test]
+fn a_world_has_one_processor() {
+    let apis = [
+        "GetLogicalProcessorInformation",
+        "GetLogicalProcessorInformationEx",
+        "SetProcessAffinityMask",
+        "SetThreadAffinityMask",
+        "K32GetProcessMemoryInfo",
+        "GetProcessMemoryInfo",
+        "GetCurrentThreadStackLimits",
+    ];
+    for (_, run) in with_a_world("s_processors", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 1, 1, 1, 1, 1, 1]);
+    }
+}
+
+#[test]
+fn a_thread_prefers_languages() {
+    let apis = [
+        "SetThreadPreferredUILanguages",
+        "GetThreadPreferredUILanguages",
+    ];
+    for (_, run) in with_a_world("s_ui_languages", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 2, 10]);
+        let wide = hex_at(&run, 64, 20);
+        assert_eq!(wide, "65006e002d0055005300000065006e0000000000");
+    }
+}
+
+#[test]
+fn a_program_locks_parts_of_files() {
+    let apis = [
+        "CreateFileA",
+        "LockFileEx",
+        "LockFile",
+        "WriteFile",
+        "UnlockFileEx",
+        "UnlockFile",
+        "DeviceIoControl",
+    ];
+    for (_, run) in with_a_world("s_locks", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 0, 0, 1, 1, 1, 0]);
+    }
+}
+
+#[test]
+fn a_world_counts_the_drive_in_clusters() {
+    let apis = ["GetDiskFreeSpaceA", "GetDiskFreeSpaceW"];
+    for (_, run) in with_a_world("s_clusters", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 8, 512, 1, 1]);
+    }
+}
+
+#[test]
+fn texts_can_carry_their_length() {
+    let apis = [
+        "RtlInitAnsiString",
+        "RtlAnsiStringToUnicodeString",
+        "RtlUnicodeStringToAnsiString",
+        "RtlFreeUnicodeString",
+        "RtlInitUnicodeString",
+        "RtlFreeAnsiString",
+    ];
+    for run in plain("s_counted", &apis) {
+        assert_eq!(numbers(&run), [0, 14, 0x8000_0005, 0, 0xA_0008, 0, 4, 1]);
+        assert_eq!(text_at(&run, 64), "counted");
+    }
+}
+
+#[test]
 fn a_world_schedules_one_thread() {
     let apis = [
         "SetThreadPriority",

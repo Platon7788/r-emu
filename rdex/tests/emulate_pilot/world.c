@@ -8,9 +8,12 @@
 #include <wincrypt.h>
 #include <bcrypt.h>
 #include <wininet.h>
+#define PSAPI_VERSION 1
+#include <psapi.h>
 #pragma comment(lib, "advapi32")
 #pragma comment(lib, "bcrypt")
 #pragma comment(lib, "ntdll")
+#pragma comment(lib, "psapi")
 #pragma comment(lib, "shell32")
 #pragma comment(lib, "urlmon")
 #pragma comment(lib, "user32")
@@ -739,7 +742,7 @@ EXPORT s_processes(unsigned char *out) {
     HANDLE process;
     n[0] = CreateProcessA(NULL, line, NULL, NULL, FALSE, 0, NULL, NULL, &a, &info);
     n[1] = WaitForSingleObject(info.hProcess, INFINITE);
-    n[2] = CreateProcessW(NULL, wide, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, L"C:\Windows", &w, &info);
+    n[2] = CreateProcessW(NULL, wide, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, L"C:\\Windows", &w, &info);
     process = OpenProcess(PROCESS_TERMINATE, FALSE, info.dwProcessId);
     n[3] = WaitForSingleObject(process, 0);
     n[4] = WinExec("none.exe", SW_HIDE);
@@ -1406,5 +1409,95 @@ EXPORT s_named_pipes(unsigned char *out) {
     n[4] = ConnectNamedPipe(server, NULL);
     n[5] = GetLastError();
     n[6] = DisconnectNamedPipe(server);
+    return 1;
+}
+
+/* Smaller facts. */
+WINBASEAPI BOOL WINAPI K32GetProcessMemoryInfo(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+
+EXPORT s_processors(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    DWORD size = 0;
+    ULONG_PTR low = 0, high = 0;
+    PROCESS_MEMORY_COUNTERS own;
+    n[0] = GetLogicalProcessorInformation(NULL, &size);
+    size = 0;
+    n[1] = GetLogicalProcessorInformationEx(RelationAll, NULL, &size);
+    n[2] = SetProcessAffinityMask(GetCurrentProcess(), 1);
+    n[3] = (DWORD)SetThreadAffinityMask(GetCurrentThread(), 1);
+    n[4] = K32GetProcessMemoryInfo(GetCurrentProcess(), &own, sizeof own);
+    n[5] = GetProcessMemoryInfo(GetCurrentProcess(), &own, sizeof own) && own.cb == sizeof own;
+    GetCurrentThreadStackLimits(&low, &high);
+    n[6] = low < (ULONG_PTR)&low && (ULONG_PTR)&low < high;
+#ifdef _WIN64
+    n[7] = __readgsqword(8) == high;
+#else
+    n[7] = __readfsdword(4) == high;
+#endif
+    return 1;
+}
+
+EXPORT s_ui_languages(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 16;
+    n[0] = SetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, L"en-US\0", &n[1]);
+    n[2] = GetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, &n[3], (WCHAR *)(out + 64), &size);
+    n[4] = size;
+    return 1;
+}
+
+EXPORT s_locks(unsigned char *out) {
+    DWORD *n = (DWORD *)out, count;
+    OVERLAPPED place = {0};
+    HANDLE file = CreateFileA("locked", GENERIC_READ | GENERIC_WRITE, 3, NULL, CREATE_ALWAYS, 0, NULL);
+    HANDLE other = CreateFileA("locked", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL);
+    n[0] = LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 5, 0, &place);
+    n[1] = LockFile(other, 0, 0, 5, 0);
+    n[2] = WriteFile(other, "x", 1, &count, NULL);
+    n[3] = UnlockFileEx(file, 0, 5, 0, &place);
+    n[4] = LockFile(other, 0, 0, 5, 0);
+    n[5] = UnlockFile(other, 0, 0, 5, 0);
+    n[6] = DeviceIoControl(file, 0x900A8, NULL, 0, NULL, 0, &count, NULL);
+    return 1;
+}
+
+EXPORT s_clusters(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = GetDiskFreeSpaceA(NULL, &n[1], &n[2], NULL, NULL);
+    n[3] = GetDiskFreeSpaceW(L"C:\\", NULL, NULL, &n[4], &n[5]);
+    n[4] = n[4] <= n[5];
+    n[5] = 0;
+    return 1;
+}
+
+typedef struct {
+    USHORT Length, MaximumLength;
+    void *Buffer;
+} COUNTED;
+void NTAPI RtlInitAnsiString(COUNTED *, const char *);
+void NTAPI RtlInitUnicodeString(COUNTED *, const WCHAR *);
+LONG NTAPI RtlAnsiStringToUnicodeString(COUNTED *, const COUNTED *, BOOLEAN);
+LONG NTAPI RtlUnicodeStringToAnsiString(COUNTED *, const COUNTED *, BOOLEAN);
+void NTAPI RtlFreeUnicodeString(COUNTED *);
+void NTAPI RtlFreeAnsiString(COUNTED *);
+
+EXPORT s_counted(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    COUNTED narrow, back, wide;
+    RtlInitAnsiString(&narrow, "counted");
+    n[0] = RtlAnsiStringToUnicodeString(&wide, &narrow, TRUE);
+    n[1] = wide.Length;
+    back.Length = 0;
+    back.MaximumLength = 7;
+    back.Buffer = (char *)out + 64;
+    n[2] = RtlUnicodeStringToAnsiString(&back, &wide, FALSE);
+    back.MaximumLength = 8;
+    n[3] = RtlUnicodeStringToAnsiString(&back, &wide, FALSE);
+    RtlFreeUnicodeString(&wide);
+    RtlInitUnicodeString(&wide, L"four");
+    n[4] = wide.Length | wide.MaximumLength << 16;
+    n[5] = RtlUnicodeStringToAnsiString(&back, &wide, TRUE);
+    n[6] = back.Length;
+    RtlFreeAnsiString(&back);
+    n[7] = back.Buffer == NULL;
     return 1;
 }

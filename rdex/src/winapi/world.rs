@@ -39,6 +39,7 @@ mod machine;
 pub(super) mod network;
 mod pipes;
 pub(super) mod processes;
+mod processors;
 #[cfg_attr(
     not(feature = "emulate"),
     expect(
@@ -50,6 +51,7 @@ mod registry;
 mod security;
 pub(super) mod sids;
 mod tree;
+mod ui_languages;
 mod versions;
 mod web;
 
@@ -64,6 +66,8 @@ use http::Http;
 use jobs::Jobs;
 use network::Network;
 use pipes::Pipes;
+#[cfg(feature = "emulate")]
+pub(crate) use processors::tell_stack;
 use tree::Failure;
 
 #[cfg(feature = "emulate")]
@@ -237,6 +241,7 @@ pub(crate) struct WorldState {
     processes: Processes,
     jobs: Jobs,
     pipes: Pipes,
+    ui_languages: ui_languages::Wanted,
     network: Network,
     http: Http,
     security: Security,
@@ -270,11 +275,12 @@ impl WorldState {
 
     /// The last handle to an object was closed.
     pub fn closed(&mut self, object: u32) {
+        let unlocked = self.disk.unlocked(object);
         self.disk.closed(object);
         self.registry.closed(object);
         self.processes.closed(object);
         self.jobs.closed(object);
-        if self.pipes.closed(object) {
+        if self.pipes.closed(object) || unlocked {
             self.threads.wake(pipes::WAITING, true);
         }
         self.network.closed(object);
@@ -328,6 +334,9 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         disk::mapped::PAIRS,
         disk::names::PAIRS,
         disk::settings::PAIRS,
+        disk::locks::ROWS,
+        processors::ROWS,
+        ui_languages::ROWS,
         jobs::ROWS,
         pipes::ROWS,
         pipes::PAIRS,
@@ -467,6 +476,7 @@ pub(crate) fn install<'a>(
         http: Http::default(),
         jobs: Jobs::default(),
         pipes: Pipes::default(),
+        ui_languages: ui_languages::Wanted::new(),
         security: Security::default(),
         libraries,
         exports,

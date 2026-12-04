@@ -822,7 +822,10 @@ impl<'p> EnvState<'p> {
             }
         }
         let environment = self.executor.environment.as_mut();
-        let state = environment.expect("installed at build").state_mut();
+        let environment = environment.expect("installed at build");
+        let stack = environment.layout().stack();
+        let stack = (stack.base, stack.end());
+        let state = environment.state_mut();
         let program = self.image.0;
         let own_data = self.thread_data.clone().map(|data| (program, data));
         let mut thread_data = Vec::from_iter(own_data.filter(|_| door.is_some()));
@@ -833,6 +836,7 @@ impl<'p> EnvState<'p> {
                 imports.filter_map(|slot| Some((slot.iat_va, slot.imported_as.as_ref()?)));
             let engine = &mut self.executor.vm_context.engine;
             world::install(engine, state, base, own, peb, imports, &mut thread_data)
+                .and_then(|()| world::tell_stack(engine, state, stack))
                 .map_err(|e| frame_failure("laying out the simulated world", e))?;
         }
         let engine = &mut self.executor.vm_context.engine;
