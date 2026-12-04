@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::anchors::{Family, Site};
 use super::certificate::contract;
+use super::frames::{FrameEffect, FrameHelper};
 use super::handlers::HandlerRecord;
 use super::names::{crt_library, role_of_name, role_of_reached};
 use super::x87;
@@ -75,6 +76,9 @@ pub(super) trait Env {
     ) -> Result<CertificateOutcome, Cancelled>;
     /// Run the body at `rva` as an x87 role; the instructions spent too.
     fn certify_x87(&mut self, rva: u32, role: X87Role) -> Result<(X87Effect, u64), Cancelled>;
+    /// What the body at `rva` does as a frame helper, and the instructions
+    /// spent.
+    fn observe_frame(&mut self, rva: u32) -> Result<(Option<FrameEffect>, u64), Cancelled>;
 }
 
 /// An import whose name is a role's.
@@ -99,6 +103,8 @@ pub(super) struct Inputs {
     /// The x86 functions that take an operand in `ST0`, tried as x87
     /// helpers when no name decides.
     pub(super) x87_takers: BTreeSet<u32>,
+    /// The x86 functions that may set up or take down their caller's frame.
+    pub(super) record_linkers: BTreeSet<u32>,
     /// The imports whose names are x87 roles.
     pub(super) x87_imports: Vec<X87Helper>,
     /// The anchor sites.
@@ -810,6 +816,16 @@ pub(super) fn assemble(
                 break;
             }
         }
+    }
+    for rva in inputs.record_linkers {
+        if budget.spent >= budget.limit {
+            budget.left += 1;
+            continue;
+        }
+        let (effect, steps) = env.observe_frame(rva)?;
+        budget.spent = budget.spent.saturating_add(steps);
+        out.frames
+            .extend(effect.map(|effect| FrameHelper { rva, effect }));
     }
     out.x87.sort_by_key(|h| match h.body {
         HelperBody::InImage { rva, .. } => rva,

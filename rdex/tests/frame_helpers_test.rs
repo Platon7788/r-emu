@@ -1,0 +1,173 @@
+//! The x86 functions that set up and take down their caller's exception
+//! frame, in programs of this host's compiler.
+#![cfg(windows)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use rdex::crt_helpers::{CrtHelperOptions, FrameEffect, FrameHandler, crt_helpers};
+use rdex::function_map::FunctionMap;
+use rdex::parsed_image::ParsedImage;
+use rdex::pe_cxx_eh::{UnwindAction, x86_cxx_frame};
+use rdex::pe_image::PeImage;
+
+/// The program, and its symbols by name.
+fn program(name: &str, options: &[&str], link: &[&str]) -> (PeImage, BTreeMap<String, u32>) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-helpers");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frame_helpers/frames.cpp");
+    let output = cc::windows_registry::find_tool("i686-pc-windows-msvc", "cl.exe")
+        .expect("cl.exe")
+        .to_command()
+        .current_dir(&dir)
+        .args(["/nologo", "/W3", "/EHsc", "/MT"])
+        .args(options)
+        .args([format!("/Fe{name}.exe"), format!("/Fo{name}.obj")])
+        .arg(source)
+        .args(["/link", &format!("/MAP:{name}.map"), "/INCREMENTAL:NO"])
+        .args(link)
+        .args(EXPORTED.map(|symbol| format!("/EXPORT:{symbol}")))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+    let map = std::fs::read_to_string(dir.join(format!("{name}.map"))).unwrap();
+    let symbols = map
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace().skip(1);
+            let name = words.next()?.to_string();
+            let va = u32::from_str_radix(words.next()?, 16).ok()?;
+            Some((name, va.checked_sub(0x40_0000)?))
+        })
+        .collect();
+    let file = std::fs::read(dir.join(format!("{name}.exe"))).unwrap();
+    (PeImage::load(&file).unwrap(), symbols)
+}
+
+const EXPORTED: [&str; 18] = [
+    "_SEH_prolog4",
+    "_SEH_prolog4_GS",
+    "_SEH_epilog4",
+    "_SEH_epilog4_GS",
+    "_EH_prolog3",
+    "_EH_prolog3_catch",
+    "_EH_prolog3_GS",
+    "_EH_prolog3_catch_GS",
+    "_EH_epilog3",
+    "_EH_epilog3_GS",
+    "_EH_epilog3_catch_GS",
+    "_EH_prolog",
+    "_EH_prolog3_align",
+    "_EH_prolog3_catch_align",
+    "_EH_prolog3_GS_align",
+    "_EH_prolog3_catch_GS_align",
+    "_EH_epilog3_align",
+    "_EH_epilog3_GS_align",
+];
+
+#[test]
+fn the_frame_helpers_of_a_static_program_are_found_without_names() {
+    // Protected modules often have their data, the stack cookie with it, in
+    // the section of the code.
+    check("small", &[]);
+    check("merged", &["/MERGE:.data=.text"]);
+}
+
+fn check(name: &str, link: &[&str]) {
+    let (image, symbols) = program(name, &["/O1"], link);
+    let parsed = ParsedImage::new(&image);
+    let map = FunctionMap::of_parsed(&parsed, None);
+    let options = CrtHelperOptions::new().ignore_image_names(true);
+    let all = crt_helpers(&parsed, &map, &options).unwrap();
+    let found: BTreeMap<u32, &FrameEffect> =
+        all.frames.iter().map(|h| (h.rva, &h.effect)).collect();
+    assert_eq!(found.len(), all.frames.len());
+
+    // ebx, esi and edi, above the stack pointer.
+    let registers = vec![(3, 12), (6, 8), (7, 4)];
+    let handler = symbols["__except_handler4"];
+    for name in EXPORTED {
+        let Some(effect) = found.get(&symbols[&format!("_{name}")]) else {
+            // The frames aligned beyond the stack's own alignment.
+            assert!(name.ends_with("_align"), "{name}");
+            continue;
+        };
+        match effect {
+            FrameEffect::Leave { restored, .. } => {
+                assert!(name.contains("epilog"), "{name}");
+                assert_eq!(*restored, registers, "{name}");
+            }
+            FrameEffect::Enter(entry) => {
+                let is = (
+                    entry.ebp,
+                    entry.esp,
+                    entry.locals,
+                    entry.scope_table,
+                    entry.record,
+                );
+                let wanted = match name {
+                    "_EH_prolog" => (-4, -16, None, None, -12),
+                    _ if name.starts_with("_SEH_prolog4") => (4, -28, Some(1), Some(0), -16),
+                    _ => (0, -28, Some(0), None, -12),
+                };
+                assert_eq!(is, wanted, "{name}");
+                if name.starts_with("_SEH_prolog4") {
+                    assert_eq!(entry.handler, FrameHandler::Function { rva: handler });
+                } else {
+                    assert_eq!(entry.handler, FrameHandler::Register(0), "{name}");
+                }
+                let none = name == "_EH_prolog";
+                assert_eq!(entry.saved, if none { vec![] } else { registers.clone() });
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    // Nothing else of the program is taken for one.
+    let others: Vec<_> = found
+        .keys()
+        .filter(|rva| {
+            !EXPORTED
+                .iter()
+                .any(|name| symbols[&format!("_{name}")] == **rva)
+        })
+        .collect();
+    assert!(others.is_empty(), "{others:x?}");
+}
+
+#[test]
+fn a_functions_exception_data_is_found_from_its_start() {
+    for options in [&["/O1"][..], &["/O2"], &["/Od"], &["/O2", "/GS-", "/Oy-"]] {
+        let name = format!("data{}", options.concat().replace('/', ""));
+        let (image, symbols) = program(&name, options, &[]);
+        let of = |function: &str| x86_cxx_frame(&image, symbols[function]).unwrap();
+
+        let frame = of("?catches@@YAHPBD@Z").unwrap();
+        assert_eq!(frame.handler_rva, symbols["__ehhandler$?catches@@YAHPBD@Z"]);
+        let [block] = &frame.try_blocks[..] else {
+            panic!("{frame:?}");
+        };
+        assert_eq!(block.handlers.len(), 3, "{block:?}");
+        for (i, handler) in block.handlers.iter().enumerate() {
+            let clause = symbols[&format!("__catch$?catches@@YAHPBD@Z${i}")];
+            assert_eq!(handler.handler_rva, clause);
+            assert_eq!(handler.is_catch_all(), i == 2);
+            let [go_on] = handler.continuations[..] else {
+                panic!("{options:?}: {block:x?}");
+            };
+            // In the function, after the clauses.
+            assert!(go_on > clause && go_on < clause + 0x100, "{go_on:#x}");
+        }
+        let go_on = |i: usize| block.handlers[i].continuations[0];
+        assert_ne!(go_on(0), go_on(1), "one of them returns");
+
+        let frame = of("?destroys@@YAHPBD@Z").unwrap();
+        let actions: Vec<_> = frame.unwind_map.iter().map(|e| e.action).collect();
+        let action_rva = symbols["__unwindfunclet$?destroys@@YAHPBD@Z$0"];
+        assert_eq!(actions, [UnwindAction::Funclet { action_rva }]);
+        assert!(frame.try_blocks.is_empty());
+
+        assert_eq!(of("_main"), None);
+        assert_eq!(of("?structured@@YAHPBD@Z"), None);
+    }
+}

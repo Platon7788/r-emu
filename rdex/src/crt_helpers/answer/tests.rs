@@ -224,6 +224,10 @@ impl Env for Fake {
     ) -> Result<(super::X87Effect, u64), Cancelled> {
         unreachable!("no name here is an x87 helper's")
     }
+
+    fn observe_frame(&mut self, _rva: u32) -> Result<(Option<super::FrameEffect>, u64), Cancelled> {
+        unreachable!("no function here is proposed as a frame helper")
+    }
 }
 
 fn site(shape: AnchorShape, family: Family, target: u32, size: Option<u64>) -> Site {

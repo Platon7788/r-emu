@@ -463,6 +463,9 @@
 //! * **Since version 31:** the C runtime's x87 helpers in [`CrtHelpers`]: each
 //!   [`X87Helper`] with its [`X87Role`] (an [`X87Function`] or a conversion)
 //!   and its [`X87Effect`] ([`X87Observed`] when its body was run).
+//! * **Since version 38:** the x86 functions that set up or take down their
+//!   caller's exception frame ([`FrameHelper`] in [`CrtHelpers`]), and the C++
+//!   exception data of an x86 function ([`x86_cxx_frame`]).
 //! * **What is not in it:** the test hooks `cancel::reaper_backlog`,
 //!   `cancel::stall_reaper` and `cancel::asked_by_a_wait` (`#[doc(hidden)]`, task R8 fix round 3: not
 //!   supported items, no facts version guards them), the two x86 discovery seams
@@ -523,7 +526,7 @@
 ///
 /// To hear about every such change at one line of your build:
 /// `const _: () = assert!(rdex::facts::FACTS_VERSION == 33);`.
-pub const FACTS_VERSION: u32 = 37;
+pub const FACTS_VERSION: u32 = 38;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -837,12 +840,17 @@ pub use crate::pe_imports_rebuild::{
 // ── The CRT helpers by role and behaviour (R22) ─────────────────────────────────────
 pub use crate::crt_helpers::{
     AnchorShape, CertificateRun, CrtHelper, CrtHelperCandidate, CrtHelperKind, CrtHelperNameSource,
-    CrtHelperOptions, CrtHelpers, CrtHelpersPartialReason, Effect, FailureReport, GprSet,
-    HelperAbi, HelperBody, HelperExit, Identity, IdentitySource, MismatchPath, ObservedAbi,
-    RunEnding, RunInputs, RunLimit, ShapeEvidence, SpEffect, StackTouch, X87Effect, X87Function,
-    X87Helper, X87Observed, X87Role, crt_helpers,
+    CrtHelperOptions, CrtHelpers, CrtHelpersPartialReason, Effect, FailureReport, FrameEffect,
+    FrameEntry, FrameHandler, FrameHelper, GprSet, HelperAbi, HelperBody, HelperExit, Identity,
+    IdentitySource, MismatchPath, ObservedAbi, RunEnding, RunInputs, RunLimit, ShapeEvidence,
+    SpEffect, StackTouch, X87Effect, X87Function, X87Helper, X87Observed, X87Role, crt_helpers,
 };
 pub use crate::limits::{MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEPS_PER_IMAGE};
+
+// ── The C++ exception data of an x86 function ───────────────────────────────────────
+pub use crate::pe_cxx_eh::{
+    CatchHandler, PeCxxEhError, TryBlock, UnwindAction, UnwindEntry, X86CxxFrame, x86_cxx_frame,
+};
 
 // One function on explicit synthetic inputs (R21).
 pub use crate::diagnostics::{

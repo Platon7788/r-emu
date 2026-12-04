@@ -991,3 +991,17 @@ baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 version 37 additive 2026-12-04 (the state a run left, for others to start from)
 baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 + emulate::SavedState
+
+version 38 additive 2026-12-04 (x86 exceptions: the functions that set up a frame, and a function's C++ exception data)
+baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
++ crt_helpers::FrameEffect
++ crt_helpers::FrameEntry
++ crt_helpers::FrameHandler
++ crt_helpers::FrameHelper
++ pe_cxx_eh::CatchHandler
++ pe_cxx_eh::PeCxxEhError
++ pe_cxx_eh::TryBlock
++ pe_cxx_eh::UnwindAction
++ pe_cxx_eh::UnwindEntry
++ pe_cxx_eh::X86CxxFrame
++ pe_cxx_eh::x86_cxx_frame

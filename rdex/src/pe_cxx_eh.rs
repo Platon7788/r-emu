@@ -169,6 +169,10 @@ pub use crate::limits::{
 };
 use crate::pe_exception::{HandlerKind, UnwindInfo};
 
+mod x86;
+
+pub use x86::{X86CxxFrame, x86_cxx_frame};
+
 /// `EH_MAGIC_NUMBER1`: the original `FuncInfo`.
 pub const EH_MAGIC_NUMBER1: u32 = 0x1993_0520;
 /// `EH_MAGIC_NUMBER2`: `dispESTypeList` is valid.
@@ -338,7 +342,8 @@ pub struct CatchHandler {
     pub frame_disp: Option<i32>,
     /// v4 continuation addresses, as RVAs: where normal flow resumes after
     /// the catch (0, 1 or 2 of them; function-relative ones are resolved
-    /// against the function begin). Empty for v3.
+    /// against the function begin). Empty for v3, but for what
+    /// [`x86_cxx_frame`] reads from the code of the clause.
     pub continuations: Vec<u32>,
 }
 

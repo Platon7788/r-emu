@@ -408,6 +408,15 @@ impl Runner<'_, '_, '_> {
         }
     }
 
+    fn is_writable(&self, va: u64) -> bool {
+        let image = self.sandbox.image();
+        let rva = va.wrapping_sub(image.base());
+        image.sections().iter().any(|s| {
+            s.characteristics & object::pe::IMAGE_SCN_MEM_WRITE.0 != 0
+                && (u64::from(s.rva)..u64::from(s.end_rva())).contains(&rva)
+        })
+    }
+
     fn certify(&mut self) -> Result<X87Observed, Stop> {
         let mut out = X87Observed {
             clobbered: GprSet::EMPTY,
@@ -437,7 +446,10 @@ impl Runner<'_, '_, '_> {
                     // small number in the file.
                     let known = switches.len();
                     for &(va, value) in &run.image_words_read {
-                        if value < SSE2_AND_MORE && !switches.iter().any(|(at, _)| *at == va) {
+                        if value < SSE2_AND_MORE
+                            && self.is_writable(va)
+                            && !switches.iter().any(|(at, _)| *at == va)
+                        {
                             switches.push((va, Word::Value(SSE2_AND_MORE.into())));
                         }
                     }

@@ -91,11 +91,13 @@ mod anchors;
 mod answer;
 mod bodies;
 mod certificate;
+mod frames;
 mod handlers;
 mod host_checked;
 mod names;
 mod x87;
 
+pub use frames::{FrameEffect, FrameEntry, FrameHandler, FrameHelper};
 pub use x87::{X87Effect, X87Function, X87Helper, X87Observed, X87Role};
 
 /// The role a CRT helper plays. The names each role is known by (MSVC,
@@ -244,6 +246,9 @@ pub struct CrtHelpers {
     /// The x86 functions that take their operands in x87 registers, ordered
     /// as [`helpers`](Self::helpers).
     pub x87: Vec<X87Helper>,
+    /// The x86 functions that set up or take down their caller's exception
+    /// frame, ascending.
+    pub frames: Vec<FrameHelper>,
     /// Why the answer is not the whole image's; empty when it is.
     pub partial: Vec<CrtHelpersPartialReason>,
     /// What was found along the way.
@@ -1036,6 +1041,7 @@ pub fn crt_helpers(
     let mut starts: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
     starts.extend(map.candidates().iter().map(|c| c.start));
     let mut x87_takers = std::collections::BTreeSet::new();
+    let mut record_linkers = std::collections::BTreeSet::new();
     if !wide {
         // The function map may hold few of a dumped or packed module's
         // functions, so every direct call's target is looked at too.
@@ -1046,6 +1052,9 @@ pub fn crt_helpers(
             }
             if x87::takes_st0(image, rva) {
                 x87_takers.insert(rva);
+            }
+            if frames::links_a_record(image, rva) {
+                record_linkers.insert(rva);
             }
         }
         let code = CodeRanges::executable(image);
@@ -1065,8 +1074,13 @@ pub fn crt_helpers(
                         break 'scan;
                     }
                     scan.decoded += x87::LOOK_BYTES;
-                    if code.contains(target) && x87::takes_st0(image, target) {
-                        x87_takers.insert(target);
+                    if code.contains(target) {
+                        if x87::takes_st0(image, target) {
+                            x87_takers.insert(target);
+                        }
+                        if frames::links_a_record(image, target) {
+                            record_linkers.insert(target);
+                        }
                     }
                 }
             }
@@ -1154,6 +1168,7 @@ pub fn crt_helpers(
         starts,
         imports: named_imports,
         x87_takers,
+        record_linkers,
         x87_imports,
         sites: scan.sites,
         handlers,
@@ -1271,6 +1286,10 @@ impl answer::Env for ImageEnv<'_, '_, '_> {
 
     fn certify_x87(&mut self, rva: u32, role: X87Role) -> Result<(X87Effect, u64), Cancelled> {
         x87::certify(self.parsed, rva, role, self.options.cancel.as_ref())
+    }
+
+    fn observe_frame(&mut self, rva: u32) -> Result<(Option<FrameEffect>, u64), Cancelled> {
+        frames::observe(self.parsed, rva, self.options.cancel.as_ref())
     }
 }
 

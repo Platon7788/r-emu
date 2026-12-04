@@ -400,10 +400,14 @@ pub(crate) struct Run {
     pub(crate) executed: Vec<u64>,
     /// The x87 state at the end.
     pub(crate) x87: FpuState,
-    /// The first [`IMAGE_WORDS_KEPT`] 32-bit words read from the image's
-    /// writable sections, by address, with their values. Kept only when
+    /// The first [`IMAGE_WORDS_KEPT`] 32-bit words read from the image, by
+    /// address, with their values. Kept only when
     /// [`Spec::x87`] is stated.
     pub(crate) image_words_read: Vec<(u64, u32)>,
+    /// The stack from the stack pointer on, up to [`STACK_WORDS_KEPT`] words,
+    /// and the x86 thread's exception list. Kept as the words above.
+    pub(crate) stack_words: Vec<u32>,
+    pub(crate) exception_list: u32,
 }
 
 /// One run's inputs.
@@ -433,8 +437,11 @@ pub(crate) struct Spec<'s> {
     pub(crate) x87: Option<&'s FpuState>,
 }
 
+/// How many words [`Run::stack_words`] keeps.
+const STACK_WORDS_KEPT: u64 = 256;
+
 /// How many addresses [`Run::image_words_read`] keeps.
-const IMAGE_WORDS_KEPT: usize = 16;
+const IMAGE_WORDS_KEPT: usize = 64;
 
 /// The image, ready to be paged into one run after another.
 pub(crate) struct Sandbox<'a> {
@@ -964,6 +971,16 @@ impl<'a> Sandbox<'a> {
             (None, Err(error)) => Ending::Fault(format!("the run stopped: {error}")),
         };
         let sp = engine.reg_read(Register::RSP);
+        let word = |at: u64| engine.memory.read_u32(at).ok();
+        let kept = if spec.x87.is_some() {
+            STACK_WORDS_KEPT
+        } else {
+            0
+        };
+        let stack_words = (0..kept)
+            .map_while(|i| word(sp.checked_add(4 * i)?))
+            .collect();
+        let exception_list = word(self.teb).unwrap_or(0);
         let image_words_read = hooks
             .image_words
             .unwrap_or_default()
@@ -993,6 +1010,8 @@ impl<'a> Sandbox<'a> {
             executed: hooks.visit_order,
             x87: engine.cpu.fpu.clone(),
             image_words_read,
+            stack_words,
+            exception_list,
         })
     }
 }
@@ -1166,22 +1185,16 @@ impl Hooks<'_, '_, '_, '_> {
             .is_some_and(|rva| rva < image.size_of_image())
     }
 
-    /// Keep the address of a 32-bit read from a writable section.
+    /// Keep the address of a 32-bit read from the image.
     fn log_image_word(&mut self, address: u64, size: usize) {
-        let image = self.sandbox.image;
+        let in_image = self.in_image(address);
         let Some(words) = &mut self.image_words else {
             return;
         };
         if size != 4 || words.len() >= IMAGE_WORDS_KEPT || words.contains(&address) {
             return;
         }
-        let writable = address.checked_sub(image.base()).is_some_and(|rva| {
-            image.sections().iter().any(|s| {
-                s.characteristics & pe::IMAGE_SCN_MEM_WRITE.0 != 0
-                    && (u64::from(s.rva)..u64::from(s.end_rva())).contains(&rva)
-            })
-        });
-        if writable {
+        if in_image {
             words.push(address);
         }
     }

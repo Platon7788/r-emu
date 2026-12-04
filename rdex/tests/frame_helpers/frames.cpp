@@ -1,0 +1,56 @@
+/* C++ and structured exceptions, for the frames the compiler builds. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+struct Name {
+    char *text;
+    Name(const char *t) : text(_strdup(t)) {}
+    ~Name() { free(text); }
+};
+
+__declspec(noinline) int number(const char *text) {
+    if (!*text) throw "empty";
+    if (*text == '-') throw atoi(text);
+    return atoi(text);
+}
+
+__declspec(noinline) int destroys(const char *text) {
+    Name name(text);
+    return number(name.text);
+}
+
+__declspec(noinline) int catches(const char *text) {
+    int result = 1;
+    try {
+        result = destroys(text);
+    } catch (int &n) {
+        result = -n;
+    } catch (const char *) {
+        return 1000;
+    } catch (...) {
+        result = 2000;
+    }
+    return result + 1;
+}
+
+__declspec(noinline) int guarded(const char *text) {
+    char copy[40];
+    Name name(text);
+    strcpy_s(copy, text);
+    return number(copy);
+}
+
+__declspec(noinline) int structured(const char *text) {
+    __try {
+        return *(volatile int *)text;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+int main(int argc, char **argv) {
+    printf("%d %d %d\n", catches(argv[argc - 1]), guarded(argv[0]), structured(argv[argc]));
+    return 0;
+}
