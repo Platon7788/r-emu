@@ -15,7 +15,16 @@ static int triple(int value) {
     return value * 3;
 }
 
+static DWORD WINAPI in_thread(void *argument) {
+    return next_own();
+}
+
 int main(void) {
+    DWORD code;
+    HANDLE thread = CreateThread(NULL, 0, in_thread, NULL, 0, NULL);
+    WaitForSingleObject(thread, INFINITE);
+    GetExitCodeThread(thread, &code);
+    printf("thread %lu\n", code);
     printf("%d", next_own());
     printf(" %d\n", next_own());
     char text[32];

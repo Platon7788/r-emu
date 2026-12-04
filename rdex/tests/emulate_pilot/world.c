@@ -637,3 +637,76 @@ EXPORT s_language(unsigned char *out) {
     n[6] = GetSystemDefaultUILanguage();
     return 1;
 }
+
+static DWORD WINAPI leaves(void *event) {
+    if (event) SetEvent(event);
+    if (event) FreeLibraryAndExitThread(NULL, 5);
+    ExitThread(4);
+}
+
+EXPORT s_threads(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE a = CreateThread(NULL, 0, leaves, event, 0, n);
+    HANDLE b = CreateThread(NULL, 0, leaves, NULL, CREATE_SUSPENDED, n + 1);
+    n[2] = SuspendThread(b);
+    n[3] = WaitForSingleObject(b, 10);
+    n[4] = ResumeThread(b);
+    n[5] = ResumeThread(b);
+    n[6] = WaitForSingleObject(event, INFINITE);
+    n[7] = WaitForSingleObject(a, INFINITE) + WaitForSingleObject(b, INFINITE);
+    GetExitCodeThread(a, n + 8);
+    GetExitCodeThread(b, n + 9);
+    n[0] = n[1] - n[0];
+    n[1] = 1;
+    return 1;
+}
+
+static volatile LONG done;
+
+static VOID CALLBACK pool_work(PTP_CALLBACK_INSTANCE instance, void *step, PTP_WORK work) {
+    FreeLibraryWhenCallbackReturns(instance, NULL);
+    done += (LONG)(LONG_PTR)step;
+}
+
+static VOID CALLBACK pool_callback(PTP_CALLBACK_INSTANCE instance, void *step) {
+    done += (LONG)(LONG_PTR)step;
+}
+
+static DWORD WINAPI pool_item(void *step) {
+    done += (LONG)(LONG_PTR)step;
+    return 0;
+}
+
+EXPORT s_pool(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    PTP_WORK work = CreateThreadpoolWork(pool_work, (void *)1, NULL);
+    SubmitThreadpoolWork(work);
+    SubmitThreadpoolWork(work);
+    WaitForThreadpoolWorkCallbacks(work, FALSE);
+    CloseThreadpoolWork(work);
+    n[0] = done;
+    n[1] = TrySubmitThreadpoolCallback(pool_callback, (void *)10, NULL);
+    n[2] = QueueUserWorkItem(pool_item, (void *)100, 0);
+    while (done < 112) SwitchToThread();
+    n[3] = done;
+    return 1;
+}
+
+static DWORD WINAPI forever(void *event) {
+    return WaitForSingleObject(event, INFINITE);
+}
+
+EXPORT s_deadlock(unsigned char *out) {
+    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    return WaitForSingleObject(CreateThread(NULL, 0, forever, event, 0, NULL), INFINITE);
+}
+
+EXPORT s_exit_thread(unsigned char *out) {
+    typedef LONG(WINAPI * Policy)(HANDLE, int *);
+    HMODULE base = GetModuleHandleW(L"kernelbase.dll");
+    Policy policy = (Policy)GetProcAddress(base, "AppPolicyGetThreadInitializationType");
+    int type = 9;
+    if (policy((HANDLE)(LONG_PTR)-6, &type) == 0 && type == 0) ExitThread(3);
+    return 1;
+}

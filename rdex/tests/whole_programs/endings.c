@@ -11,7 +11,9 @@ static void say(const char *text) {
 static DWORD first, second, third;
 
 static void NTAPI told(void *module, DWORD reason, void *rest) {
-    if (reason == DLL_PROCESS_DETACH) say(FlsGetValue(first) ? "thread-local, kept\r\n" : "thread-local\r\n");
+    if (reason == DLL_THREAD_ATTACH) say("a thread starts\r\n");
+    if (reason == DLL_THREAD_DETACH) say("a thread ends\r\n");
+    if (reason != DLL_THREAD_ATTACH) say(FlsGetValue(first) ? "thread-local, kept\r\n" : "thread-local\r\n");
 }
 
 #pragma section(".CRT$XLB", read)
@@ -33,6 +35,12 @@ static void at_exit(void) {
     say("at exit\r\n");
 }
 
+static DWORD WINAPI thread(void *argument) {
+    FlsSetValue(first, "one of a thread\r\n");
+    FlsSetValue(second, "two of a thread\r\n");
+    return 0;
+}
+
 int main(void) {
     first = FlsAlloc(ended);
     second = FlsAlloc(ended);
@@ -42,5 +50,6 @@ int main(void) {
     FlsSetValue(second, "two\r\n");
     FlsSetValue(third, "three\r\n");
     atexit(at_exit);
+    WaitForSingleObject(CreateThread(NULL, 0, thread, NULL, 0, NULL), INFINITE);
     return 0;
 }

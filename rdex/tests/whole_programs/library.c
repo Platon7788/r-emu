@@ -59,7 +59,9 @@ PIMAGE_TLS_CALLBACK own_callback = callback_of_thread;
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved) {
     static char text[64];
     own += 10;
-    if (reason == DLL_PROCESS_ATTACH) {
+    if (reason == DLL_THREAD_ATTACH || reason == DLL_THREAD_DETACH) {
+        callback_of_thread(module, reason + 2, reserved);
+    } else if (reason == DLL_PROCESS_ATTACH) {
         snprintf(text, sizeof text, "started, %s, %s", reserved ? "static" : "dynamic",
                  module == GetModuleHandleW(L"library.dll") ? "found" : "not found");
         started = text;

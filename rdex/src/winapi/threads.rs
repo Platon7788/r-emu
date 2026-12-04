@@ -12,7 +12,7 @@ use remu64::{CpuState, EmulatorError, Register, Result, RunStop};
 use super::exceptions::{GuestHooks, RunEnd, RunError};
 use super::fls::FLS_MAXIMUM_AVAILABLE;
 use super::object::{CreateOutcome, finish_create};
-use super::world::Row;
+use super::world::{Row, world_of};
 use super::{Answer, ApiCall, CURRENT_THREAD_HANDLE, GuestEngine, ShimAbi, WinEnvState};
 use super::{WindowsEnvironment, clock, probe_work, teb, thread_data, virtual_memory};
 use crate::address_space::{AddressSpaceLayout, SYNTHETIC_TEB_SIZE};
@@ -274,8 +274,7 @@ fn start(
     args: [u64; 3],
     work: u64,
 ) -> Result<Option<usize>> {
-    let threads = call.state().threads().expect("a world's");
-    let Some(data) = threads.data.clone() else {
+    let Some(data) = world_of(call).threads.data.clone() else {
         return Err(call.fail("a new thread in a captured process is not modelled"));
     };
     let layout = call.teb_layout();
@@ -414,6 +413,7 @@ fn create_work(call: &mut ApiCall<'_>) -> Result<u64> {
     let Some(work) = state.heap.allocate(engine, 3 * width, true)? else {
         return Ok(0);
     };
+    world_of(call);
     call.write_pointer(work, function)?;
     call.write_pointer(work + width, argument)?;
     Ok(work)
@@ -437,6 +437,9 @@ fn submit_work(call: &mut ApiCall<'_>) -> Result<u64> {
 fn wait_for_work(call: &mut ApiCall<'_>) -> Result<u64> {
     let at = call.arg(0)? + 2 * call.teb_layout().pointer_bytes();
     let open = call.read_pointer(at)?;
+    if call.woken().is_none() {
+        world_of(call);
+    }
     if open == 0 {
         return Ok(0);
     }
@@ -445,7 +448,8 @@ fn wait_for_work(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// `void CloseThreadpoolWork(PTP_WORK)`: what it still has to do is done. And `void
 /// FreeLibraryWhenCallbackReturns(PTP_CALLBACK_INSTANCE, HMODULE)`: no library goes.
-fn nothing(_: &mut ApiCall<'_>) -> Result<u64> {
+fn nothing(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
     Ok(0)
 }
 
@@ -454,7 +458,7 @@ fn exit(call: &mut ApiCall<'_>, code: usize) -> Result<u64> {
     if !call.state().exceptions.is_outermost() {
         return Err(call.fail("a thread that ends in a function that was called back"));
     }
-    let threads = call.state_mut().threads_mut().expect("a world's");
+    let threads = &mut world_of(call).threads;
     if !threads.open {
         return Err(call.fail("a thread that ends before the program starts"));
     }
@@ -468,6 +472,7 @@ fn suspend(call: &mut ApiCall<'_>, more: bool) -> Result<u64> {
     if let Some(woken) = call.woken() {
         return Ok(woken.unwrap_or_default());
     }
+    world_of(call);
     let handle = call.arg_handle(0)?;
     let Some(thread) = call.thread(handle) else {
         call.set_last_error(ERROR_INVALID_HANDLE)?;
@@ -488,14 +493,17 @@ fn suspend(call: &mut ApiCall<'_>, more: bool) -> Result<u64> {
 
 /// `BOOL SwitchToThread(void)`.
 fn switch(call: &mut ApiCall<'_>) -> Result<u64> {
+    if call.woken().is_some() {
+        return Ok(1);
+    }
+    world_of(call);
     Ok(call.pause(0)?.into())
 }
 
 /// `BOOL DisableThreadLibraryCalls(HMODULE)`.
 fn be_quiet(call: &mut ApiCall<'_>) -> Result<u64> {
     let module = call.arg(0)?;
-    let threads = call.state_mut().threads_mut().expect("a world's");
-    threads.quiet.push(module);
+    world_of(call).threads.quiet.push(module);
     Ok(1)
 }
 

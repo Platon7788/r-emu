@@ -1223,10 +1223,59 @@ fn a_world_speaks_english() {
 }
 
 #[test]
+fn a_world_has_threads() {
+    let apis = [
+        "CreateThread",
+        "ExitThread",
+        "FreeLibraryAndExitThread",
+        "SuspendThread",
+        "ResumeThread",
+    ];
+    for (_, run) in with_a_world("s_threads", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [4, 1, 1, 258, 2, 1, 0, 0, 5, 4]);
+    }
+}
+
+#[test]
+fn a_world_has_a_thread_pool() {
+    let apis = [
+        "CreateThreadpoolWork",
+        "SubmitThreadpoolWork",
+        "WaitForThreadpoolWorkCallbacks",
+        "CloseThreadpoolWork",
+        "FreeLibraryWhenCallbackReturns",
+        "TrySubmitThreadpoolCallback",
+        "QueueUserWorkItem",
+        "SwitchToThread",
+    ];
+    for (_, run) in with_a_world("s_pool", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [2, 1, 1, 112]);
+    }
+}
+
+#[test]
+fn threads_that_all_wait_end_the_run() {
+    for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+        let process = build.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        let call = build.call(process.image(), "s_deadlock");
+        let run = env.call(&call.world(World::default()), &options).unwrap();
+        let ending = format!("{:?}", run.ending);
+        assert!(
+            ending.contains("no thread can go on"),
+            "{}: {ending}",
+            build.name
+        );
+    }
+}
+
+#[test]
 fn a_world_lets_a_program_end() {
     for (function, api, code) in [
         ("s_exit", "ExitProcess", 7),
         ("s_terminate", "AppPolicyGetProcessTerminationMethod", 8),
+        ("s_exit_thread", "AppPolicyGetThreadInitializationType", 3),
     ] {
         for build in builds().iter().filter(|b| b.name.starts_with("world")) {
             let process = build.process();
