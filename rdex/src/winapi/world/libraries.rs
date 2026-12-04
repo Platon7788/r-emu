@@ -1,6 +1,6 @@
 //! Libraries given to a simulated world: their own code runs beside the program's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Register, Result};
@@ -98,8 +98,8 @@ fn find(libraries: &[Library], library: &str, symbol: &str, hops: u8) -> Option<
 }
 
 /// The order to start libraries in: each after those it imports from.
-fn order(libraries: &[Library], at: usize, done: &mut Vec<usize>, seen: &mut [bool]) {
-    if std::mem::replace(&mut seen[at], true) {
+fn order(libraries: &[Library], at: usize, done: &mut Vec<usize>, seen: &mut BTreeSet<usize>) {
+    if !seen.insert(at) {
         return;
     }
     for import in &libraries[at].imports {
@@ -163,7 +163,7 @@ pub(super) fn install<'a>(
             path: None,
         });
     }
-    let (mut sorted, mut seen) = (Vec::new(), vec![false; libraries.len()]);
+    let (mut sorted, mut seen) = (Vec::new(), BTreeSet::new());
     for at in 0..libraries.len() {
         order(&libraries, at, &mut sorted, &mut seen);
     }
