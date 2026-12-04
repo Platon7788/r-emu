@@ -312,6 +312,11 @@ fn letters_and_numbers_are_written() {
 }
 
 #[test]
+fn paths_are_taken_apart() {
+    compare("paths");
+}
+
+#[test]
 fn small_functions_answer() {
     compare("odds");
 }

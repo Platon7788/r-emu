@@ -2413,6 +2413,227 @@ fn a_program_takes_a_snapshot_of_its_modules() {
 }
 
 #[test]
+fn shlwapi_path_places() {
+    let apis = [
+        "PathFindFileNameA",
+        "PathFindFileNameW",
+        "PathFindExtensionA",
+        "PathFindExtensionW",
+        "PathGetArgsA",
+        "PathGetArgsW",
+        "PathFindNextComponentA",
+        "PathFindNextComponentW",
+    ];
+    for run in plain("s_path_places", &apis) {
+        assert_eq!(numbers(&run), [7, 10, 14, 3]);
+    }
+}
+
+#[test]
+fn shlwapi_path_kinds() {
+    let apis = [
+        "PathIsRelativeA",
+        "PathIsRelativeW",
+        "PathIsUNCA",
+        "PathIsUNCW",
+        "PathIsRootA",
+        "PathIsRootW",
+        "PathIsFileSpecA",
+        "PathIsFileSpecW",
+        "PathIsURLA",
+        "PathIsURLW",
+    ];
+    for run in plain("s_path_kinds", &apis) {
+        assert_eq!(numbers(&run), [0, 0, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn shlwapi_path_drives() {
+    let apis = [
+        "PathGetDriveNumberA",
+        "PathGetDriveNumberW",
+        "PathBuildRootA",
+        "PathBuildRootW",
+        "PathMatchSpecA",
+        "PathMatchSpecW",
+    ];
+    for run in plain("s_path_drives", &apis) {
+        assert_eq!(numbers(&run), [2, 1, 1]);
+    }
+}
+
+#[test]
+fn shlwapi_path_cuts() {
+    let apis = [
+        "PathRemoveFileSpecA",
+        "PathRemoveFileSpecW",
+        "PathStripToRootA",
+        "PathStripToRootW",
+        "PathAddBackslashA",
+        "PathAddBackslashW",
+        "PathRemoveBackslashA",
+        "PathRemoveBackslashW",
+        "PathCanonicalizeA",
+        "PathCanonicalizeW",
+    ];
+    for run in plain("s_path_cuts", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 3, 2, 1]);
+    }
+}
+
+#[test]
+fn shlwapi_path_extensions() {
+    let apis = [
+        "PathRenameExtensionA",
+        "PathRenameExtensionW",
+        "PathAddExtensionA",
+        "PathAddExtensionW",
+        "PathRemoveExtensionA",
+        "PathRemoveExtensionW",
+        "PathStripPathA",
+        "PathStripPathW",
+    ];
+    for run in plain("s_path_extensions", &apis) {
+        assert_eq!(numbers(&run), [1, 0, 0, u32::from(b't')]);
+    }
+}
+
+#[test]
+fn shlwapi_path_joins() {
+    let apis = [
+        "PathCombineA",
+        "PathCombineW",
+        "PathAppendA",
+        "PathAppendW",
+        "PathQuoteSpacesA",
+        "PathQuoteSpacesW",
+        "PathUnquoteSpacesA",
+        "PathUnquoteSpacesW",
+    ];
+    for run in plain("s_path_joins", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 0, 0]);
+    }
+}
+
+#[test]
+fn shlwapi_path_pairs() {
+    let apis = [
+        "PathIsPrefixA",
+        "PathIsPrefixW",
+        "PathIsSameRootA",
+        "PathIsSameRootW",
+        "PathCommonPrefixA",
+        "PathCommonPrefixW",
+    ];
+    for run in plain("s_path_pairs", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 6]);
+    }
+}
+
+#[test]
+fn shlwapi_searches() {
+    let apis = [
+        "StrStrA",
+        "StrStrW",
+        "StrStrIA",
+        "StrStrIW",
+        "StrRStrIA",
+        "StrRStrIW",
+        "StrChrA",
+        "StrChrW",
+    ];
+    for run in plain("s_searches", &apis) {
+        assert_eq!(numbers(&run), [7, 7, 13, 10]);
+    }
+}
+
+#[test]
+fn shlwapi_letters_found() {
+    let apis = [
+        "StrChrIA",
+        "StrChrIW",
+        "StrRChrA",
+        "StrRChrW",
+        "StrSpnA",
+        "StrSpnW",
+        "StrCSpnA",
+        "StrCSpnW",
+        "StrCSpnIA",
+        "StrCSpnIW",
+    ];
+    for run in plain("s_letters_found", &apis) {
+        assert_eq!(numbers(&run), [7, 13, 2, 10, 7]);
+    }
+}
+
+#[test]
+fn shlwapi_compared() {
+    let apis = [
+        "StrCmpNA",
+        "StrCmpNW",
+        "StrCmpNIA",
+        "StrCmpNIW",
+        "StrToIntA",
+        "StrToIntW",
+        "StrToIntExA",
+        "StrToIntExW",
+    ];
+    for run in plain("s_compared", &apis) {
+        assert_eq!(numbers(&run), [0, 0, 55, 1]);
+    }
+}
+
+#[test]
+fn shlwapi_changed() {
+    let apis = [
+        "StrTrimA", "StrTrimW", "StrNCatA", "StrNCatW", "StrDupA", "StrDupW",
+    ];
+    for run in plain("s_changed", &apis) {
+        assert_eq!(numbers(&run), [1, 1, u32::from(b'C')]);
+    }
+}
+
+#[test]
+fn shlwapi_wide_texts() {
+    let apis = ["StrCpyW", "StrCatW", "StrCmpW", "StrCmpIW", "StrCpyNW"];
+    for run in plain("s_wide_texts", &apis) {
+        assert_eq!(numbers(&run), [0, 0, u32::from(b'b'), 0]);
+    }
+}
+
+#[test]
+fn shlwapi_prints_in_a_room() {
+    let apis = [
+        "wnsprintfA",
+        "wnsprintfW",
+        "wvnsprintfA",
+        "wvnsprintfW",
+        "SHStrDupA",
+        "SHStrDupW",
+    ];
+    for run in plain("s_room_printed", &apis) {
+        assert_eq!(
+            numbers(&run),
+            [4, u32::MAX, 4, u32::from(b'a'), u32::from(b'b')]
+        );
+    }
+}
+
+#[test]
+fn shlwapi_looks_at_the_disk() {
+    let apis = [
+        "PathFileExistsA",
+        "PathFileExistsW",
+        "PathIsDirectoryA",
+        "PathIsDirectoryW",
+    ];
+    for (_, run) in with_a_world("s_path_exists", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 16]);
+    }
+}
+
+#[test]
 fn winrt_strings_have_owners() {
     let apis = [
         "WindowsCreateString",

@@ -2348,3 +2348,324 @@ EXPORT s_module_snapshot(unsigned char *out) {
     n[4] = Module32NextW(all, &wide);
     return 1;
 }
+
+/* What shlwapi does with paths and texts, in both widths: 77 if they differ. */
+#include <shlwapi.h>
+#pragma comment(lib, "shlwapi")
+
+EXPORT s_path_places(unsigned char *out) {
+    DWORD *n = (DWORD *)out, one, other;
+    int number = 0;
+    static const char pa[] = "C:\\one\\two.txt";
+    static const WCHAR pw[] = L"C:\\one\\two.txt";
+    char ta[260];
+    WCHAR tw[260];
+    int i;
+    for (i = 0; i < 15; i++) ta[i] = pa[i], tw[i] = pw[i];
+    one = (DWORD)(PathFindFileNameA(pa) - pa);
+    other = (DWORD)(PathFindFileNameW(pw) - pw);
+    n[0] = one == other ? one : 77;
+    one = (DWORD)(PathFindExtensionA(pa) - pa);
+    other = (DWORD)(PathFindExtensionW(pw) - pw);
+    n[1] = one == other ? one : 77;
+    one = (DWORD)(PathGetArgsA(pa) - pa);
+    other = (DWORD)(PathGetArgsW(pw) - pw);
+    n[2] = one == other ? one : 77;
+    one = (DWORD)(PathFindNextComponentA(pa) - pa);
+    other = (DWORD)(PathFindNextComponentW(pw) - pw);
+    n[3] = one == other ? one : 77;
+    (void)number;
+    return 1;
+}
+
+EXPORT s_path_kinds(unsigned char *out) {
+    DWORD *n = (DWORD *)out, one, other;
+    int number = 0;
+    static const char pa[] = "C:\\one\\two.txt";
+    static const WCHAR pw[] = L"C:\\one\\two.txt";
+    char ta[260];
+    WCHAR tw[260];
+    int i;
+    for (i = 0; i < 15; i++) ta[i] = pa[i], tw[i] = pw[i];
+    one = (DWORD)(PathIsRelativeA(pa));
+    other = (DWORD)(PathIsRelativeW(pw));
+    n[0] = one == other ? one : 77;
+    one = (DWORD)(PathIsUNCA(pa));
+    other = (DWORD)(PathIsUNCW(pw));
+    n[1] = one == other ? one : 77;
+    one = (DWORD)(PathIsRootA(pa));
+    other = (DWORD)(PathIsRootW(pw));
+    n[2] = one == other ? one : 77;
+    one = (DWORD)(PathIsFileSpecA(pa));
+    other = (DWORD)(PathIsFileSpecW(pw));
+    n[3] = one == other ? one : 77;
+    one = (DWORD)(PathIsURLA(pa));
+    other = (DWORD)(PathIsURLW(pw));
+    n[4] = one == other ? one : 77;
+    (void)number;
+    return 1;
+}
+
+EXPORT s_path_drives(unsigned char *out) {
+    DWORD *n = (DWORD *)out, one, other;
+    int number = 0;
+    static const char pa[] = "C:\\one\\two.txt";
+    static const WCHAR pw[] = L"C:\\one\\two.txt";
+    char ta[260];
+    WCHAR tw[260];
+    int i;
+    for (i = 0; i < 15; i++) ta[i] = pa[i], tw[i] = pw[i];
+    one = (DWORD)(PathGetDriveNumberA(pa));
+    other = (DWORD)(PathGetDriveNumberW(pw));
+    n[0] = one == other ? one : 77;
+    one = (DWORD)(PathBuildRootA(ta, 2) == ta);
+    other = (DWORD)(PathBuildRootW(tw, 2) == tw);
+    n[1] = one == other ? one : 77;
+    one = (DWORD)(PathMatchSpecA(pa, "*.txt"));
+    other = (DWORD)(PathMatchSpecW(pw, L"*.txt"));
+    n[2] = one == other ? one : 77;
+    (void)number;
+    return 1;
+}
+
+EXPORT s_path_cuts(unsigned char *out) {
+    DWORD *n = (DWORD *)out, one, other;
+    int number = 0;
+    static const char pa[] = "C:\\one\\two.txt";
+    static const WCHAR pw[] = L"C:\\one\\two.txt";
+    char ta[260];
+    WCHAR tw[260];
+    int i;
+    for (i = 0; i < 15; i++) ta[i] = pa[i], tw[i] = pw[i];
+    one = (DWORD)(PathRemoveFileSpecA(ta));
+    other = (DWORD)(PathRemoveFileSpecW(tw));
+    n[0] = one == other ? one : 77;
+    one = (DWORD)(PathStripToRootA(ta));
+    other = (DWORD)(PathStripToRootW(tw));
+    n[1] = one == other ? one : 77;
+    one = (DWORD)(PathAddBackslashA(ta) - ta);
+    other = (DWORD)(PathAddBackslashW(tw) - tw);
+    n[2] = one == other ? one : 77;
+    one = (DWORD)(PathRemoveBackslashA(ta) - ta);
+    other = (DWORD)(PathRemoveBackslashW(tw) - tw);
+    n[3] = one == other ? one : 77;
+    one = (DWORD)(PathCanonicalizeA(ta, pa));
+    other = (DWORD)(PathCanonicalizeW(tw, pw));
+    n[4] = one == other ? one : 77;
+    (void)number;
+    return 1;
+}
+
+EXPORT s_path_extensions(unsigned char *out) {
+    DWORD *n = (DWORD *)out, one, other;
+    int number = 0;
+    static const char pa[] = "C:\\one\\two.txt";
+    static const WCHAR pw[] = L"C:\\one\\two.txt";
+    char ta[260];
+    WCHAR tw[260];
+    int i;
+    for (i = 0; i < 15; i++) ta[i] = pa[i], tw[i] = pw[i];
+    one = (DWORD)(PathRenameExtensionA(ta, ".x"));
+    other = (DWORD)(PathRenameExtensionW(tw, L".x"));
+    n[0] = one == other ? one : 77;
+    one = (DWORD)(PathAddExtensionA(ta, ".y"));
+    other = (DWORD)(PathAddExtensionW(tw, L".y"));
+    n[1] = one == other ? one : 77;
+    one = (DWORD)((PathRemoveExtensionA(ta), ta[10]));
+    other = (DWORD)((PathRemoveExtensionW(tw), tw[10]));
+    n[2] = one == other ? one : 77;
+    one = (DWORD)((PathStripPathA(ta), ta[0]));
+    other = (DWORD)((PathStripPathW(tw), tw[0]));
+    n[3] = one == other ? one : 77;
+    (void)number;
+    return 1;
+}
+
+EXPORT s_path_joins(unsigned char *out) {
+    DWORD *n = (DWORD *)out, one, other;
+    int number = 0;
+    static const char pa[] = "C:\\one\\two.txt";
+    static const WCHAR pw[] = L"C:\\one\\two.txt";
+    char ta[260];
+    WCHAR tw[260];
+    int i;
+    for (i = 0; i < 15; i++) ta[i] = pa[i], tw[i] = pw[i];
+    one = (DWORD)(PathCombineA(ta, pa, "x") == ta);
+    other = (DWORD)(PathCombineW(tw, pw, L"x") == tw);
+    n[0] = one == other ? one : 77;
+    one = (DWORD)(PathAppendA(ta, "y"));
+    other = (DWORD)(PathAppendW(tw, L"y"));
+    n[1] = one == other ? one : 77;
+    one = (DWORD)(PathQuoteSpacesA(ta));
+    other = (DWORD)(PathQuoteSpacesW(tw));
+    n[2] = one == other ? one : 77;
+    one = (DWORD)(PathUnquoteSpacesA(ta));
+    other = (DWORD)(PathUnquoteSpacesW(tw));
+    n[3] = one == other ? one : 77;
+    (void)number;
+    return 1;
+}
+
+EXPORT s_path_pairs(unsigned char *out) {
+    DWORD *n = (DWORD *)out, one, other;
+    int number = 0;
+    static const char pa[] = "C:\\one\\two.txt";
+    static const WCHAR pw[] = L"C:\\one\\two.txt";
+    char ta[260];
+    WCHAR tw[260];
+    int i;
+    for (i = 0; i < 15; i++) ta[i] = pa[i], tw[i] = pw[i];
+    one = (DWORD)(PathIsPrefixA("C:\\one", pa));
+    other = (DWORD)(PathIsPrefixW(L"C:\\one", pw));
+    n[0] = one == other ? one : 77;
+    one = (DWORD)(PathIsSameRootA(pa, "C:\\x"));
+    other = (DWORD)(PathIsSameRootW(pw, L"C:\\x"));
+    n[1] = one == other ? one : 77;
+    one = (DWORD)(PathCommonPrefixA(pa, "C:\\one\\x", NULL));
+    other = (DWORD)(PathCommonPrefixW(pw, L"C:\\one\\x", NULL));
+    n[2] = one == other ? one : 77;
+    (void)number;
+    return 1;
+}
+
+EXPORT s_searches(unsigned char *out) {
+    DWORD *n = (DWORD *)out, one, other;
+    int number = 0;
+    static const char pa[] = "C:\\one\\two.txt";
+    static const WCHAR pw[] = L"C:\\one\\two.txt";
+    char ta[260];
+    WCHAR tw[260];
+    int i;
+    for (i = 0; i < 15; i++) ta[i] = pa[i], tw[i] = pw[i];
+    one = (DWORD)(StrStrA(pa, "two") - pa);
+    other = (DWORD)(StrStrW(pw, L"two") - pw);
+    n[0] = one == other ? one : 77;
+    one = (DWORD)(StrStrIA(pa, "TWO") - pa);
+    other = (DWORD)(StrStrIW(pw, L"TWO") - pw);
+    n[1] = one == other ? one : 77;
+    one = (DWORD)(StrRStrIA(pa, NULL, "T") - pa);
+    other = (DWORD)(StrRStrIW(pw, NULL, L"T") - pw);
+    n[2] = one == other ? one : 77;
+    one = (DWORD)(StrChrA(pa, '.') - pa);
+    other = (DWORD)(StrChrW(pw, '.') - pw);
+    n[3] = one == other ? one : 77;
+    (void)number;
+    return 1;
+}
+
+EXPORT s_letters_found(unsigned char *out) {
+    DWORD *n = (DWORD *)out, one, other;
+    int number = 0;
+    static const char pa[] = "C:\\one\\two.txt";
+    static const WCHAR pw[] = L"C:\\one\\two.txt";
+    char ta[260];
+    WCHAR tw[260];
+    int i;
+    for (i = 0; i < 15; i++) ta[i] = pa[i], tw[i] = pw[i];
+    one = (DWORD)(StrChrIA(pa, 'T') - pa);
+    other = (DWORD)(StrChrIW(pw, 'T') - pw);
+    n[0] = one == other ? one : 77;
+    one = (DWORD)(StrRChrA(pa, NULL, 't') - pa);
+    other = (DWORD)(StrRChrW(pw, NULL, 't') - pw);
+    n[1] = one == other ? one : 77;
+    one = (DWORD)(StrSpnA(pa, "C:"));
+    other = (DWORD)(StrSpnW(pw, L"C:"));
+    n[2] = one == other ? one : 77;
+    one = (DWORD)(StrCSpnA(pa, "."));
+    other = (DWORD)(StrCSpnW(pw, L"."));
+    n[3] = one == other ? one : 77;
+    one = (DWORD)(StrCSpnIA(pa, "T"));
+    other = (DWORD)(StrCSpnIW(pw, L"T"));
+    n[4] = one == other ? one : 77;
+    (void)number;
+    return 1;
+}
+
+EXPORT s_compared(unsigned char *out) {
+    DWORD *n = (DWORD *)out, one, other;
+    int number = 0;
+    static const char pa[] = "C:\\one\\two.txt";
+    static const WCHAR pw[] = L"C:\\one\\two.txt";
+    char ta[260];
+    WCHAR tw[260];
+    int i;
+    for (i = 0; i < 15; i++) ta[i] = pa[i], tw[i] = pw[i];
+    one = (DWORD)(StrCmpNA(pa, "C:x", 2));
+    other = (DWORD)(StrCmpNW(pw, L"C:x", 2));
+    n[0] = one == other ? one : 77;
+    one = (DWORD)(StrCmpNIA(pa, "c:x", 2));
+    other = (DWORD)(StrCmpNIW(pw, L"c:x", 2));
+    n[1] = one == other ? one : 77;
+    one = (DWORD)(StrToIntA("55"));
+    other = (DWORD)(StrToIntW(L"55"));
+    n[2] = one == other ? one : 77;
+    one = (DWORD)(StrToIntExA("0x10", 1, (int *)&number));
+    other = (DWORD)(StrToIntExW(L"0x10", 1, (int *)&number));
+    n[3] = one == other ? one : 77;
+    (void)number;
+    return 1;
+}
+
+EXPORT s_changed(unsigned char *out) {
+    DWORD *n = (DWORD *)out, one, other;
+    int number = 0;
+    static const char pa[] = "C:\\one\\two.txt";
+    static const WCHAR pw[] = L"C:\\one\\two.txt";
+    char ta[260];
+    WCHAR tw[260];
+    int i;
+    for (i = 0; i < 15; i++) ta[i] = pa[i], tw[i] = pw[i];
+    one = (DWORD)(StrTrimA(ta, "Ct"));
+    other = (DWORD)(StrTrimW(tw, L"Ct"));
+    n[0] = one == other ? one : 77;
+    one = (DWORD)(StrNCatA(ta, "abc", 2) == ta);
+    other = (DWORD)(StrNCatW(tw, L"abc", 2) == tw);
+    n[1] = one == other ? one : 77;
+    one = (DWORD)(StrDupA(pa)[0]);
+    other = (DWORD)(StrDupW(pw)[0]);
+    n[2] = one == other ? one : 77;
+    (void)number;
+    return 1;
+}
+
+EXPORT s_wide_texts(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    WCHAR text[50];
+    StrCpyW(text, L"one");
+    StrCatW(text, L"two");
+    n[0] = StrCmpW(text, L"onetwo");
+    n[1] = StrCmpIW(text, L"ONETWO");
+    StrCpyNW(text, L"abcdef", 3);
+    n[2] = text[1];
+    n[3] = text[2];
+    return 1;
+}
+
+static int room(char *to, WCHAR *wide, int number) {
+    va_list arguments;
+    arguments = (va_list)&number;
+    return wvnsprintfA(to, 50, "%d", arguments) + wvnsprintfW(wide, 50, L"%d", arguments);
+}
+
+EXPORT s_room_printed(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    char text[50];
+    WCHAR wide[50], *made;
+    n[0] = wnsprintfA(text, 50, "%s", "five");
+    n[1] = wnsprintfW(wide, 3, L"%d", 12345);
+    n[2] = room(text, wide, 77);
+    SHStrDupA("a", &made);
+    n[3] = made[0];
+    SHStrDupW(L"b", &made);
+    n[4] = made[0];
+    return 1;
+}
+
+EXPORT s_path_exists(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = PathFileExistsA("C:/Windows");
+    n[0] += PathFileExistsW(L"C:/none");
+    n[1] = PathIsDirectoryA("C:/Windows");
+    n[1] += PathIsDirectoryW(L"C:/none");
+    return 1;
+}

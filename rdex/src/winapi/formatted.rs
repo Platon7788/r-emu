@@ -10,7 +10,7 @@ use super::{ApiCall, ShimAbi, probe_work, units};
 const MOST: usize = 1024;
 
 /// Where the next argument is.
-enum From {
+pub(super) enum From {
     /// An argument of the function itself.
     Own(usize),
     /// In memory.
@@ -96,7 +96,7 @@ fn take(format: &mut &[u16], unit: &str) -> bool {
     rest.is_some()
 }
 
-fn written(
+pub(super) fn written(
     call: &mut ApiCall<'_>,
     mut format: &[u16],
     mut from: From,

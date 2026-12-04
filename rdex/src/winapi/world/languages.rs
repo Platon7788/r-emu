@@ -20,7 +20,7 @@ const INVALID_PARAMETER: u32 = 87;
 const INSUFFICIENT_BUFFER: u32 = 122;
 const INVALID_FLAGS: u32 = 1004;
 
-const IGNORE_CASE: u32 = 0x11;
+pub(in crate::winapi) const IGNORE_CASE: u32 = 0x11;
 const IGNORE_SYMBOLS: u32 = 4;
 const DIGITS_AS_NUMBERS: u32 = 8;
 const SYMBOL_SORT: u32 = 0x1000;
@@ -109,10 +109,20 @@ fn compared(
 ) -> Result<std::cmp::Ordering> {
     let one = read(call, texts[0].0, texts[0].1, wide)?;
     let other = read(call, texts[1].0, texts[1].1, wide)?;
+    in_order(call, &one, &other, flags)
+}
+
+/// The order of two texts as a person reads them.
+pub(in crate::winapi) fn in_order(
+    call: &ApiCall<'_>,
+    one: &[u16],
+    other: &[u16],
+    flags: u32,
+) -> Result<std::cmp::Ordering> {
     if one == other {
         return Ok(std::cmp::Ordering::Equal);
     }
-    match (order(&one, flags), order(&other, flags)) {
+    match (order(one, flags), order(other, flags)) {
         (Some(one), Some(other)) => Ok(one.cmp(&other)),
         _ => Err(call.fail("the order of letters beyond ASCII is not modelled")),
     }

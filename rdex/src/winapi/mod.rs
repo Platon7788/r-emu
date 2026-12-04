@@ -245,9 +245,11 @@ mod native;
 pub mod ntstatus;
 pub mod object;
 mod own_memory;
+mod paths;
 mod plain;
 mod record;
 pub mod resources;
+mod searches;
 pub mod shim_abi;
 mod strings;
 pub mod sync;
@@ -2208,6 +2210,9 @@ impl WindowsEnvironment {
             .chain(codes::HANDLERS)
             .chain(winrt::HANDLERS)
             .chain(guids::HANDLERS)
+            .chain(paths::PAIRS)
+            .chain(searches::PAIRS)
+            .chain(searches::HANDLERS)
             .chain(units::PAIRS)
             .chain(formatted::HANDLERS)
             .chain(back_trace::HANDLERS)

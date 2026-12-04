@@ -1014,6 +1014,19 @@ fn get_attributes(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     })
 }
 
+/// `BOOL PathFileExists(LPCTSTR)`.
+fn exists(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    Ok((get_attributes(call, wide)? != 0xFFFF_FFFF).into())
+}
+
+/// `BOOL PathIsDirectory(LPCTSTR)`: the attribute it has.
+fn is_folder(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    Ok(match get_attributes(call, wide)? {
+        0xFFFF_FFFF => 0,
+        attributes => attributes & 0x10,
+    })
+}
+
 /// `BOOL GetFileAttributesEx(LPCTSTR, GET_FILEEX_INFO_LEVELS, LPVOID)`.
 fn get_attributes_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     answer(call, 0, |call| {
@@ -1455,6 +1468,8 @@ fn full_path(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
 pub(super) const PAIRS: &[Row] = pairs! {
     "CreateFileA" "CreateFileW" 7 open;
     "GetFileAttributesA" "GetFileAttributesW" 1 get_attributes;
+    "PathFileExistsA" "PathFileExistsW" 1 exists;
+    "PathIsDirectoryA" "PathIsDirectoryW" 1 is_folder;
     "GetFileAttributesExA" "GetFileAttributesExW" 3 get_attributes_ex;
     "SetFileAttributesA" "SetFileAttributesW" 2 set_attributes;
     "GetTempFileNameA" "GetTempFileNameW" 4 temp_name;
