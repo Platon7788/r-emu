@@ -18,6 +18,7 @@ use crate::winapi::object::{INVALID_HANDLE_VALUE, close_own};
 use crate::winapi::record::Record;
 
 pub(super) mod by_handle;
+pub(super) mod links;
 pub(super) mod locks;
 pub(super) mod mapped;
 pub(super) mod names;
@@ -230,6 +231,8 @@ pub(super) struct Disk {
     seen: BTreeMap<Vec<u16>, Seen>,
     mapped: Mapped,
     locks: Vec<Lock>,
+    /// The path each open file was opened by.
+    by: BTreeMap<u32, Vec<u16>>,
 }
 
 /// Why a text is no path: the last error, or what is not modelled.
@@ -252,6 +255,7 @@ impl Disk {
             seen: BTreeMap::new(),
             mapped: Mapped::default(),
             locks: Vec::new(),
+            by: BTreeMap::new(),
         };
         disk.create("C:", None, 0, now);
         let folders = FOLDERS.iter().map(|path| (*path, None));
@@ -412,10 +416,16 @@ impl Disk {
     pub fn closed(&mut self, object: u32) {
         self.mapped.closed(object);
         self.finds.remove(&object);
+        let by = self.by.remove(&object).unwrap_or_default();
         if let Some(open) = self.open.remove(&object)
             && open.delete_on_close
         {
-            self.paths.retain(|_, node| *node != open.node);
+            // A file with more names keeps the others.
+            if self.paths.get(&by) == Some(&open.node) {
+                self.paths.remove(&by);
+            } else {
+                self.paths.retain(|_, node| *node != open.node);
+            }
         }
     }
 
@@ -719,7 +729,9 @@ fn open_path(
         at: 0,
         delete_on_close: flags & 0x0400_0000 != 0,
     };
-    disk_of(call).open.insert(object, open);
+    let disk = disk_of(call);
+    disk.open.insert(object, open);
+    disk.by.insert(object, path.key);
     call.set_last_error(if existed && (how == 2 || how == 4) {
         ALREADY_EXISTS
     } else {
@@ -1015,9 +1027,9 @@ fn get_information(call: &mut ApiCall<'_>) -> Result<u64> {
         let mut record = Record::new(&call.teb_layout());
         let disk = disk_of(call);
         let node = disk.open[&object].node;
-        // The drive's serial number; then one link, and the file's own number.
+        // The drive's serial number; then the links, and the file's own number.
         facts(&disk.nodes[node], &mut record, &[SERIAL]);
-        record.numbers(&[1, 0, node as u32 + 1]);
+        record.numbers(&[disk.links(node), 0, node as u32 + 1]);
         probe_work::write(call.engine(), to, &record.bytes)?;
         Ok(1)
     })
@@ -1035,7 +1047,7 @@ fn information_by_name(call: &mut ApiCall<'_>) -> Result<u64> {
         let path = path(call, 0, true)?;
         let disk = disk_of(call);
         let node = path.node(disk)?;
-        let number = node as u64 + 1;
+        let (number, links) = (node as u64 + 1, disk.links(node));
         let node = &disk.nodes[node];
         let mut values = vec![number];
         values.extend(node.times);
@@ -1049,7 +1061,7 @@ fn information_by_name(call: &mut ApiCall<'_>) -> Result<u64> {
         let more = [
             shown(node.attributes),
             0,
-            1,
+            links,
             FILE_DEVICE_DISK,
             DEVICE_FLAGS,
             0,

@@ -26,6 +26,7 @@ macro_rules! pairs {
 }
 
 mod addresses;
+mod attributes;
 pub(super) mod crypto;
 mod disk;
 mod drives;
@@ -50,6 +51,7 @@ mod processors;
 )]
 mod registry;
 mod security;
+mod services;
 pub(super) mod sids;
 mod tree;
 mod ui_languages;
@@ -260,6 +262,7 @@ pub(crate) struct WorldState {
     /// What `SetErrorMode` and `SetThreadStackGuarantee` were given.
     error_mode: u32,
     priority: u32,
+    priority_class: u32,
     stack_guarantee: u32,
     /// What to call when the program starts and ends, by the module it is in.
     #[cfg(feature = "emulate")]
@@ -341,6 +344,11 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         ui_languages::ROWS,
         jobs::ROWS,
         pipes::ROWS,
+        attributes::ROWS,
+        services::ROWS,
+        services::PAIRS,
+        disk::links::ROWS,
+        disk::links::PAIRS,
         ports::ROWS,
         super::threads::pool::ROWS,
         pipes::PAIRS,
@@ -409,10 +417,8 @@ const HANDLERS: &[Row] = &[
     ("NtWriteFile", ShimAbi::stdcall(9), |call| {
         nt_transfer(call, true)
     }),
-    ("GetConsoleOutputCP", ShimAbi::stdcall(0), |call| {
-        world_of(call);
-        Ok(437)
-    }),
+    ("GetConsoleCP", ShimAbi::stdcall(0), console_page),
+    ("GetConsoleOutputCP", ShimAbi::stdcall(0), console_page),
     (
         "AppPolicyGetProcessTerminationMethod",
         ShimAbi::stdcall(2),
@@ -490,6 +496,7 @@ pub(crate) fn install<'a>(
         random: 0,
         error_mode: 0,
         priority: 0,
+        priority_class: 0x20,
         stack_guarantee: 0,
         callbacks: Default::default(),
         threads: Threads::default(),
@@ -773,6 +780,12 @@ fn get_file_type(call: &mut ApiCall<'_>) -> Result<u64> {
         Some(Target::Disk(_)) => FILE_TYPE_DISK,
         None => 0,
     })
+}
+
+/// `UINT GetConsoleCP(void)` and `UINT GetConsoleOutputCP(void)`.
+fn console_page(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
+    Ok(437)
 }
 
 /// `BOOL GetConsoleMode(HANDLE, LPDWORD)` and the like: nothing is a console.

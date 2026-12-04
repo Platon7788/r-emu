@@ -81,6 +81,25 @@ fn get_version_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     Ok(1)
 }
 
+/// `NTSTATUS RtlGetVersion(PRTL_OSVERSIONINFOW)`: the true one, whatever the manifest says.
+fn true_version(call: &mut ApiCall<'_>) -> Result<u64> {
+    let to = call.arg(0)?;
+    world_of(call);
+    let more = call.read_u32(to)? == 284;
+    let mut info = [0; 280];
+    for (n, value) in [10, 0, registry::BUILD, VER_PLATFORM_WIN32_NT]
+        .into_iter()
+        .enumerate()
+    {
+        info[4 * n..][..4].copy_from_slice(&value.to_le_bytes());
+    }
+    let suite = VER_SUITE_SINGLEUSERTS | VER_NT_WORKSTATION << 16;
+    info[276..].copy_from_slice(&suite.to_le_bytes());
+    let written = if more { 280 } else { 272 };
+    probe_work::write(call.engine(), to + 4, &info[..written])?;
+    Ok(0)
+}
+
 fn get_version_ex_a(call: &mut ApiCall<'_>) -> Result<u64> {
     get_version_ex(call, false)
 }
@@ -176,6 +195,7 @@ fn verify(call: &mut ApiCall<'_>) -> Result<u64> {
 
 pub(super) const ROWS: &[Row] = &[
     ("GetVersion", ShimAbi::stdcall(0), get_version),
+    ("RtlGetVersion", ShimAbi::stdcall(1), true_version),
     ("GetVersionExA", ShimAbi::stdcall(1), get_version_ex_a),
     ("GetVersionExW", ShimAbi::stdcall(1), get_version_ex_w),
     ("VerSetConditionMask", ShimAbi::stdcall(4), set_condition),

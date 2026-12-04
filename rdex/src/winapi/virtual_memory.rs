@@ -784,9 +784,14 @@ pub(super) fn highest_address(call: &ApiCall<'_>) -> u64 {
 /// Returns `sizeof(MEMORY_BASIC_INFORMATION)` on success and 0 on failure —
 /// never the caller's length, and never a partial write.
 pub fn virtual_query(call: &mut ApiCall<'_>) -> Result<u64> {
-    let address = call.arg(0)?;
-    let buffer = call.arg(1)?;
-    let length = call.arg(2)?;
+    query(call, 0)
+}
+
+/// [`virtual_query`], whose first argument is argument `first`.
+pub(super) fn query(call: &mut ApiCall<'_>, first: usize) -> Result<u64> {
+    let address = call.arg(first)?;
+    let buffer = call.arg(first + 1)?;
+    let length = call.arg(first + 2)?;
 
     let mut record = Record::new(&call.teb_layout());
     let bytes = if record.width == 8 {

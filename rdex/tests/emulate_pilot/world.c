@@ -1588,3 +1588,122 @@ EXPORT s_ports(unsigned char *out) {
     n[6] = (DWORD)entries[1].lpCompletionKey;
     return 1;
 }
+
+/* More of what programs ask. */
+static __declspec(noinline) int patched(void) {
+    return 0x11223344;
+}
+
+EXPORT s_own_memory(unsigned char *out) {
+    DWORD *n = (DWORD *)out, value = 0;
+    unsigned char *code = (unsigned char *)patched;
+    MEMORY_BASIC_INFORMATION info;
+    SIZE_T count = 0;
+    int i;
+    n[0] = ReadProcessMemory(GetCurrentProcess(), &count, &value, 4, &count) && count == 4;
+    n[1] = ReadProcessMemory(GetCurrentProcess(), (void *)16, &value, 4, &count);
+    value = 5;
+    for (i = 0; i < 32; i++)
+        if (*(DWORD *)(code + i) == 0x11223344) break;
+    n[2] = WriteProcessMemory(GetCurrentProcess(), code + i, &value, 4, NULL);
+    n[3] = patched();
+    n[4] = VirtualQueryEx(GetCurrentProcess(), code, &info, sizeof info) == sizeof info;
+    n[5] = info.State;
+    return 1;
+}
+
+EXPORT s_heap_walk(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    PROCESS_HEAP_ENTRY entry;
+    HANDLE heap = HeapCreate(0, 0, 0);
+    HeapAlloc(heap, 0, 40);
+    HeapAlloc(heap, 0, 2);
+    entry.lpData = NULL;
+    while (HeapWalk(heap, &entry)) {
+        n[0]++;
+        n[1] += entry.cbData;
+    }
+    n[2] = HeapDestroy(heap);
+    return 1;
+}
+
+EXPORT s_names_a(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = CreateSemaphoreA(NULL, 0, 1, "one") != NULL;
+    n[1] = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, "one") != NULL;
+    n[2] = CreateEventA(NULL, TRUE, FALSE, "two") != NULL;
+    n[3] = OpenEventA(EVENT_ALL_ACCESS, FALSE, "two") != NULL;
+    n[4] = OpenEventA(EVENT_ALL_ACCESS, FALSE, "one") != NULL;
+    return 1;
+}
+
+LONG NTAPI RtlGetVersion(OSVERSIONINFOW *);
+LONG NTAPI RtlGetLastNtStatus(void);
+
+EXPORT s_machine_names(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 32;
+    OSVERSIONINFOW version = {sizeof version};
+    WCHAR wide[100];
+    n[0] = GetComputerNameExA(ComputerNameDnsHostname, (char *)out + 64, &size);
+    n[1] = size;
+    size = 100;
+    n[2] = GetComputerNameExW(ComputerNameDnsDomain, wide, &size) && !size;
+    size = 100;
+    n[3] = QueryFullProcessImageNameW(GetCurrentProcess(), 0, wide, &size);
+    size = 40;
+    n[4] = QueryFullProcessImageNameA(GetCurrentProcess(), 0, (char *)out + 96, &size);
+    RtlGetVersion(&version);
+    n[5] = version.dwMajorVersion;
+    n[6] = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    n[7] = GetPriorityClass(GetCurrentProcess());
+    return 1;
+}
+
+EXPORT s_console_pages(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    SetLastError(0);
+    n[0] = GetConsoleCP() == GetConsoleOutputCP();
+    n[1] = RtlGetLastNtStatus();
+    n[2] = IsDBCSLeadByte(0x81);
+    n[3] = IsDBCSLeadByteEx(936, 0x81);
+    return 1;
+}
+
+EXPORT s_links(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    BY_HANDLE_FILE_INFORMATION info;
+    HANDLE file = CreateFileA("one", GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    n[0] = CreateHardLinkA("two", "one", NULL);
+    n[1] = CreateHardLinkW(L"three", L"two", NULL);
+    file = CreateFile2(L"three", GENERIC_READ, 7, OPEN_EXISTING, NULL);
+    n[2] = GetFileInformationByHandle(file, &info);
+    n[3] = info.nNumberOfLinks;
+    return 1;
+}
+
+EXPORT s_attribute_list(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HANDLE handle = NULL;
+    SIZE_T size = 256;
+    char list[256];
+    LPPROC_THREAD_ATTRIBUTE_LIST all = (LPPROC_THREAD_ATTRIBUTE_LIST)list;
+    n[0] = InitializeProcThreadAttributeList(all, 1, 0, &size);
+    n[1] = UpdateProcThreadAttribute(all, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, &handle, sizeof handle, NULL, NULL);
+    DeleteProcThreadAttributeList(all);
+    return 1;
+}
+
+EXPORT s_services(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    SC_HANDLE manager = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
+    HANDLE log = RegisterEventSourceA(NULL, "a program");
+    n[0] = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT) != NULL;
+    n[1] = OpenServiceA(manager, "VBoxService", SERVICE_QUERY_STATUS) != NULL;
+    n[2] = OpenServiceW(manager, L"VBoxService", SERVICE_QUERY_STATUS) != NULL;
+    n[3] = CloseServiceHandle(manager);
+    n[4] = RegisterEventSourceW(NULL, L"a program") != NULL;
+    n[5] = ReportEventA(log, 0, 0, 0, NULL, 0, 0, NULL, NULL);
+    n[6] = ReportEventW(log, 0, 0, 0, NULL, 0, 0, NULL, NULL);
+    n[7] = DeregisterEventSource(log);
+    return 1;
+}

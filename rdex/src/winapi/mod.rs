@@ -239,6 +239,7 @@ pub mod memory;
 mod movable;
 pub mod ntstatus;
 pub mod object;
+mod own_memory;
 mod plain;
 mod record;
 pub mod resources;
@@ -2190,6 +2191,8 @@ impl WindowsEnvironment {
             .chain(movable::HANDLERS)
             .chain(plain::HANDLERS)
             .chain(counted::HANDLERS)
+            .chain(own_memory::HANDLERS)
+            .chain(object::HANDLERS)
             .chain(world::languages::HANDLERS)
             .chain(world::sids::HANDLERS)
             .chain(world::network::HANDLERS)

@@ -74,7 +74,8 @@ fn get_information_ex(call: &mut ApiCall<'_>) -> Result<u64> {
                 let folder = u64::from(node.data.is_none());
                 let room = node.size().next_multiple_of(4096);
                 let dying = u64::from(disk.open[&object].delete_on_close);
-                add(&[room, node.size(), 1 | dying << 32 | folder << 40]);
+                let links = u64::from(disk.links(number));
+                add(&[room, node.size(), links | dying << 32 | folder << 40]);
             }
             ATTRIBUTE_TAG => add(&[shown(node.attributes).into()]),
             ID => add(&[SERIAL.into(), number as u64 + 1, 0]),

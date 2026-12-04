@@ -6,10 +6,12 @@ use remu64::Result;
 use super::{ApiCall, Row, ShimAbi, give, place, probe_work, world_of};
 use crate::winapi::clock::EMULATED_EPOCH_FILETIME;
 use crate::winapi::environment::{get_current_process_id, get_system_info};
+use crate::winapi::last_error;
 use crate::winapi::record::Record;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_MORE_DATA: u32 = 234;
 /// A thread's stack.
 const STACK: u32 = 1 << 20;
 
@@ -104,6 +106,50 @@ fn name(call: &mut ApiCall<'_>, name: &str, counts_end: bool, wide: bool) -> Res
 /// `BOOL GetComputerName(LPTSTR, LPDWORD)`.
 fn computer_name(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     name(call, "DESKTOP", false, wide)
+}
+
+/// `BOOL GetComputerNameEx(COMPUTER_NAME_FORMAT, LPTSTR, LPDWORD)`. It is in no domain.
+fn computer_name_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    let (kind, to, size_at) = (call.arg_u32(0)?, call.arg(1)?, call.arg(2)?);
+    world_of(call);
+    let name = match kind {
+        2 | 6 => "",
+        0..8 => "DESKTOP",
+        _ => {
+            call.set_last_error(ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        }
+    };
+    let room = call.read_u32(size_at)?;
+    let length = give(call, name, to, room, wide)?;
+    call.write_u32(size_at, length as u32)?;
+    if length > name.len() as u64 {
+        call.set_last_error(ERROR_MORE_DATA)?;
+        return Ok(0);
+    }
+    Ok(1)
+}
+
+/// `BOOL QueryFullProcessImageName(HANDLE, DWORD, LPTSTR, PDWORD)`.
+fn image_name(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    let (process, flags) = (call.arg_handle(0)?, call.arg_u32(1)?);
+    let (to, size_at) = (call.arg(2)?, call.arg(3)?);
+    if process != super::CURRENT_PROCESS_HANDLE || flags != 0 {
+        return Err(call.fail("another process, or a device's path, is not modelled"));
+    }
+    world_of(call);
+    let modules = &call.state().modules;
+    let own = modules.first().map_or("", |module| &module.name);
+    let file = own.rsplit(['\\', '/']).next().unwrap_or_default();
+    let path = format!("C:\\{file}");
+    let room = call.read_u32(size_at)?;
+    let length = give(call, &path, to, room, wide)?;
+    if length > path.encode_utf16().count() as u64 {
+        call.set_last_error(ERROR_INSUFFICIENT_BUFFER)?;
+        return Ok(0);
+    }
+    call.write_u32(size_at, length as u32)?;
+    Ok(1)
 }
 
 /// `BOOL GetUserName(LPTSTR, LPDWORD)`.
@@ -206,10 +252,47 @@ fn priority(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(world_of(call).priority.into())
 }
 
-/// `DWORD GetPriorityClass(HANDLE)`: a normal one.
+/// `DWORD GetPriorityClass(HANDLE)`.
 fn priority_class(call: &mut ApiCall<'_>) -> Result<u64> {
+    Ok(world_of(call).priority_class.into())
+}
+
+/// `BOOL SetPriorityClass(HANDLE, DWORD)`.
+fn set_priority_class(call: &mut ApiCall<'_>) -> Result<u64> {
+    let class = call.arg_u32(1)?;
     world_of(call);
-    Ok(0x20)
+    // From idle to real-time.
+    if !matches!(class, 0x20 | 0x40 | 0x80 | 0x100 | 0x4000 | 0x8000) {
+        call.set_last_error(ERROR_INVALID_PARAMETER)?;
+        return Ok(0);
+    }
+    world_of(call).priority_class = class;
+    Ok(1)
+}
+
+/// `NTSTATUS RtlGetLastNtStatus(void)`: what the last error stands for.
+fn last_status(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
+    let (layout, teb) = (call.teb_layout(), call.teb());
+    let code = last_error::get(call.engine_ref(), &layout, teb)?;
+    match super::disk::status_of(code) {
+        _ if code == 0 => Ok(0),
+        0xC000_000D if code != ERROR_INVALID_PARAMETER => Err(call.fail(format!(
+            "the status behind the error {code} is not modelled"
+        ))),
+        status => Ok(status.into()),
+    }
+}
+
+/// `BOOL IsDBCSLeadByte(BYTE)`, and `IsDBCSLeadByteEx(UINT page, BYTE)`. The machine's own
+/// page has none.
+fn leads(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (page, byte) = (call.arg_u32(0)?, call.arg_u32(1)? as u8);
+    Ok(u64::from(match page {
+        932 => matches!(byte, 0x81..=0x9F | 0xE0..=0xFC),
+        936 | 949 | 950 => matches!(byte, 0x81..=0xFE),
+        _ => false,
+    }))
 }
 
 /// `EXECUTION_STATE SetThreadExecutionState(EXECUTION_STATE)`: as it was.
@@ -347,6 +430,8 @@ fn format_message(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
 pub(super) const PAIRS: &[Row] = pairs! {
     "MessageBoxA" "MessageBoxW" 4 message_box;
     "GetComputerNameA" "GetComputerNameW" 2 computer_name;
+    "GetComputerNameExA" "GetComputerNameExW" 3 computer_name_ex;
+    "QueryFullProcessImageNameA" "QueryFullProcessImageNameW" 4 image_name;
     "GetUserNameA" "GetUserNameW" 2 user_name;
     "FormatMessageA" "FormatMessageW" 7 format_message;
 };
@@ -366,6 +451,10 @@ pub(super) const ROWS: &[Row] = &[
     ("SetThreadPriority", ShimAbi::stdcall(2), set_priority),
     ("GetThreadPriority", ShimAbi::stdcall(1), priority),
     ("GetPriorityClass", ShimAbi::stdcall(1), priority_class),
+    ("SetPriorityClass", ShimAbi::stdcall(2), set_priority_class),
+    ("RtlGetLastNtStatus", ShimAbi::stdcall(0), last_status),
+    ("IsDBCSLeadByte", ShimAbi::stdcall(1), nothing),
+    ("IsDBCSLeadByteEx", ShimAbi::stdcall(2), leads),
     (
         "SetThreadExecutionState",
         ShimAbi::stdcall(1),

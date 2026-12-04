@@ -1784,7 +1784,11 @@ fn open_named(call: &mut ApiCall<'_>, kind: ObjectKind) -> Result<u64> {
         return Ok(0);
     }
     let name = call.read_wide_string(name_pointer)?;
-    match call.state_mut().objects.open_named(kind, &name) {
+    open_known(call, kind, &name)
+}
+
+fn open_known(call: &mut ApiCall<'_>, kind: ObjectKind, name: &str) -> Result<u64> {
+    match call.state_mut().objects.open_named(kind, name) {
         Ok(Some(handle)) => Ok(handle),
         Ok(None) => {
             call.set_last_error(ERROR_FILE_NOT_FOUND)?;
@@ -1794,6 +1798,39 @@ fn open_named(call: &mut ApiCall<'_>, kind: ObjectKind) -> Result<u64> {
         Err(refusal) => refuse_issue(call, refusal),
     }
 }
+
+/// `HANDLE CreateSemaphoreA(LPSECURITY_ATTRIBUTES, LONG, LONG, LPCSTR)`.
+fn create_semaphore_a(call: &mut ApiCall<'_>) -> Result<u64> {
+    let initial = i64::from(call.arg_u32(1)? as i32);
+    let maximum = i64::from(call.arg_u32(2)? as i32);
+    let name = call.arg(3)?;
+    let name = optional_ansi_name(call, name)?;
+    create_semaphore_named(call, initial, maximum, name)
+}
+
+/// The narrow names of `OpenEvent` and its like.
+fn open_named_a(call: &mut ApiCall<'_>, kind: ObjectKind) -> Result<u64> {
+    let name = call.arg(2)?;
+    let Some(name) = optional_ansi_name(call, name)? else {
+        call.set_last_error(ERROR_INVALID_PARAMETER)?;
+        return Ok(0);
+    };
+    open_known(call, kind, &name)
+}
+
+pub(super) const HANDLERS: &[super::world::Row] = &[
+    (
+        "CreateSemaphoreA",
+        super::ShimAbi::stdcall(4),
+        create_semaphore_a,
+    ),
+    ("OpenSemaphoreA", super::ShimAbi::stdcall(3), |call| {
+        open_named_a(call, ObjectKind::Semaphore)
+    }),
+    ("OpenEventA", super::ShimAbi::stdcall(3), |call| {
+        open_named_a(call, ObjectKind::Event)
+    }),
+];
 
 /// `BOOL SetEvent(HANDLE hEvent)` — one argument.
 pub fn set_event(call: &mut ApiCall<'_>) -> Result<u64> {
@@ -1935,11 +1972,20 @@ fn create_semaphore_api(
     maximum: i64,
     name_pointer: u64,
 ) -> Result<u64> {
+    let name = optional_wide_name(call, name_pointer)?;
+    create_semaphore_named(call, initial, maximum, name)
+}
+
+fn create_semaphore_named(
+    call: &mut ApiCall<'_>,
+    initial: i64,
+    maximum: i64,
+    name: Option<String>,
+) -> Result<u64> {
     if maximum <= 0 || initial < 0 || initial > maximum {
         call.set_last_error(ERROR_INVALID_PARAMETER)?;
         return Ok(0);
     }
-    let name = optional_wide_name(call, name_pointer)?;
     let outcome = call
         .state_mut()
         .objects

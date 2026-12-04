@@ -2,10 +2,14 @@
 
 use remu64::Result;
 
+use super::record::Record;
 use super::world::Row;
 use super::{ApiCall, ShimAbi, probe_work};
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const NO_MORE_ITEMS: u32 = 259;
+/// `PROCESS_HEAP_ENTRY_BUSY`.
+const BUSY: u32 = 4;
 const NO_SERIALIZE: u32 = 1;
 
 /// `HeapCompatibilityInformation`, and `HeapEnableTerminationOnCorruption`.
@@ -68,7 +72,27 @@ fn query_information(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(1)
 }
 
+/// `BOOL HeapWalk(HANDLE, LPPROCESS_HEAP_ENTRY)`: the blocks in use.
+fn walk(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (heap, entry) = (call.arg(0)?, call.arg(1)?);
+    let before = call.read_pointer(entry)?;
+    probe_work::access(call.state().heap.count() as u64)?;
+    let Some((at, size)) = call.state().heap.after(heap, before) else {
+        call.set_last_error(NO_MORE_ITEMS)?;
+        return Ok(0);
+    };
+    let mut record = Record::new(&call.teb_layout());
+    record.pointers(&[at]);
+    record.numbers(&[size as u32, BUSY << 16]);
+    record.pointers(&[0]);
+    record.numbers(&[0; 3]);
+    record.pointers(&[]);
+    probe_work::write(call.engine(), entry, &record.bytes)?;
+    Ok(1)
+}
+
 pub(super) const HANDLERS: &[Row] = &[
+    ("HeapWalk", ShimAbi::stdcall(2), walk),
     ("HeapCreate", ShimAbi::stdcall(3), create),
     ("HeapDestroy", ShimAbi::stdcall(1), destroy),
     ("HeapValidate", ShimAbi::stdcall(3), validate),

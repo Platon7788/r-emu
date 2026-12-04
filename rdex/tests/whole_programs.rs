@@ -399,6 +399,11 @@ fn a_program_uses_the_thread_pool_as_on_windows() {
 }
 
 #[test]
+fn a_program_asks_for_more_as_on_windows() {
+    compare("more");
+}
+
+#[test]
 fn a_program_speaks_to_itself_over_pipes() {
     compare("pipes");
 }

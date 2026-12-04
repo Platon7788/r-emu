@@ -2006,6 +2006,113 @@ fn a_program_posts_to_itself() {
 }
 
 #[test]
+fn a_program_reads_and_patches_itself() {
+    let apis = [
+        "GetCurrentProcess",
+        "ReadProcessMemory",
+        "WriteProcessMemory",
+        "VirtualQueryEx",
+    ];
+    for run in plain("s_own_memory", &apis) {
+        assert_eq!(numbers(&run), [1, 0, 1, 5, 1, 0x1000]);
+    }
+}
+
+#[test]
+fn a_program_walks_its_heap() {
+    for run in plain(
+        "s_heap_walk",
+        &["HeapCreate", "HeapAlloc", "HeapWalk", "HeapDestroy"],
+    ) {
+        assert_eq!(numbers(&run), [2, 42, 1]);
+    }
+}
+
+#[test]
+fn objects_have_narrow_names_too() {
+    let apis = [
+        "CreateSemaphoreA",
+        "OpenSemaphoreA",
+        "CreateEventA",
+        "OpenEventA",
+    ];
+    for run in plain("s_names_a", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1]);
+    }
+}
+
+#[test]
+fn a_worlds_machine_and_program_have_names() {
+    let apis = [
+        "GetComputerNameExA",
+        "GetComputerNameExW",
+        "QueryFullProcessImageNameW",
+        "QueryFullProcessImageNameA",
+        "RtlGetVersion",
+        "SetPriorityClass",
+        "GetPriorityClass",
+    ];
+    for (_, run) in with_a_world("s_machine_names", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 7, 1, 1, 1, 10, 1, 0x80]);
+        assert_eq!(text_at(&run, 64), "DESKTOP");
+        assert!(text_at(&run, 96).starts_with("C:\\"));
+    }
+}
+
+#[test]
+fn a_world_has_code_pages() {
+    let apis = ["GetConsoleCP", "RtlGetLastNtStatus", "IsDBCSLeadByte"];
+    for (_, run) in with_a_world("s_console_pages", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 0, 0, 1]);
+    }
+}
+
+#[test]
+fn a_worlds_file_has_more_names() {
+    let apis = [
+        "CreateFileA",
+        "CreateHardLinkA",
+        "CreateHardLinkW",
+        "CreateFile2",
+        "GetFileInformationByHandle",
+    ];
+    for (_, run) in with_a_world("s_links", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 3]);
+    }
+}
+
+#[test]
+fn a_program_lists_attributes_for_another() {
+    let apis = [
+        "InitializeProcThreadAttributeList",
+        "UpdateProcThreadAttribute",
+        "DeleteProcThreadAttributeList",
+    ];
+    for (_, run) in with_a_world("s_attribute_list", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1]);
+    }
+}
+
+#[test]
+fn a_world_has_no_services_of_others() {
+    let apis = [
+        "OpenSCManagerA",
+        "RegisterEventSourceA",
+        "OpenSCManagerW",
+        "OpenServiceA",
+        "OpenServiceW",
+        "CloseServiceHandle",
+        "RegisterEventSourceW",
+        "ReportEventA",
+        "ReportEventW",
+        "DeregisterEventSource",
+    ];
+    for (_, run) in with_a_world("s_services", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 0, 0, 1, 1, 1, 1, 1]);
+    }
+}
+
+#[test]
 fn a_world_schedules_one_thread() {
     let apis = [
         "SetThreadPriority",

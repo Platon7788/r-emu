@@ -233,6 +233,19 @@ impl HeapAllocator {
         }
     }
 
+    /// The block in the heap `handle` that comes after `address`, and its size.
+    pub(super) fn after(&self, handle: u64, address: u64) -> Option<(u64, u64)> {
+        let blocks = self.live.keys().copied();
+        let blocks = blocks.filter(|at| !self.made.contains_key(at) && self.has(handle, *at));
+        let next = blocks.filter(|at| *at > address).min()?;
+        Some((next, self.block_size(next)?))
+    }
+
+    /// How many blocks are in use.
+    pub(super) fn count(&self) -> usize {
+        self.live.len()
+    }
+
     /// Whether `address` is the start of a block the guest currently owns.
     pub fn is_live(&self, address: u64) -> bool {
         self.live.contains_key(&address)
