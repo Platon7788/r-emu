@@ -297,6 +297,11 @@ fn threads_are_asked_of_the_system_itself() {
 }
 
 #[test]
+fn functions_know_their_callers() {
+    compare("trace");
+}
+
+#[test]
 fn programs_start_com() {
     compare("manners");
 }

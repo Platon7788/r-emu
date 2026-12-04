@@ -2101,3 +2101,12 @@ EXPORT s_contexts(unsigned char *out) {
     GetProductInfo(10, 0, 0, 0, &n[5]);
     return 1;
 }
+
+EXPORT s_trace(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    void *at = NULL;
+    n[0] = CaptureStackBackTrace(0, 1, &at, &n[1]);
+    n[2] = n[1] == (DWORD)(ULONG_PTR)at;
+    n[1] = (char *)at > (char *)s_trace && (char *)at < (char *)s_trace + 200;
+    return 1;
+}

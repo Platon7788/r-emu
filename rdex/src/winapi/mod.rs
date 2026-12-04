@@ -221,6 +221,7 @@
 //! `_CxxThrowException` stays refused: C++ EH's `FuncInfo` tables are a
 //! different language handler.
 
+mod back_trace;
 pub mod clock;
 mod codes;
 pub mod context;
@@ -2203,6 +2204,7 @@ impl WindowsEnvironment {
             .chain(native::HANDLERS)
             .chain(codes::HANDLERS)
             .chain(winrt::HANDLERS)
+            .chain(back_trace::HANDLERS)
             .chain(threads::itself::HANDLERS)
             .chain(object::HANDLERS)
             .chain(world::languages::HANDLERS)

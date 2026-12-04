@@ -2186,6 +2186,13 @@ fn handlers_are_given_to_the_system_itself() {
 }
 
 #[test]
+fn a_function_knows_its_caller() {
+    for run in plain("s_trace", &["RtlCaptureStackBackTrace"]) {
+        assert_eq!(numbers(&run), [1, 1, 1]);
+    }
+}
+
+#[test]
 fn winrt_strings_have_owners() {
     let apis = [
         "WindowsCreateString",
