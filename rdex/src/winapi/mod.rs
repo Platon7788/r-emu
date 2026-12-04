@@ -1955,6 +1955,7 @@ impl WindowsEnvironment {
                 return Err(self.state.run_records.missing(&name, entry_sp, site));
             }
             if unbound.is_some() || !modelled {
+                self.state.run_records.paused = self.state.exceptions.is_outermost();
                 let exception_address = dispatcher
                     .then_some(self.state.run_records.dispatch_site)
                     .flatten();

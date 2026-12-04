@@ -151,6 +151,11 @@ pub(crate) struct Door<'a> {
     pub writes: &'a [(u64, Vec<u8>)],
     /// Stop at code the run wrote.
     pub until_written: bool,
+    /// Stop at this instruction.
+    pub until: Option<u64>,
+    /// What the function returned that the run stopped at, and how many arguments it
+    /// takes from the stack.
+    pub answer: Option<(u64, u8)>,
     /// Where the world's libraries are: their code is not the program's own.
     pub libraries: (u64, u64),
     pub out: Option<DoorRun>,
@@ -220,6 +225,8 @@ pub(crate) struct Point {
     pub libraries: (u64, u64),
     /// What it wrote, when it looked for code it wrote and found none yet.
     written: WrittenBytes,
+    /// It called a function nothing answers; `rip` is where that returns to.
+    pub waits: bool,
     last_instruction: Option<iced_x86::Instruction>,
 }
 
@@ -1005,6 +1012,17 @@ impl<'p> EnvState<'p> {
                     .map_err(|e| frame_failure("laying an argument buffer", e))?;
             }
         }
+        if let Some((value, arguments)) = door.as_ref().and_then(|door| door.answer) {
+            // Its return address, and its arguments if it takes them away.
+            let words = match width {
+                AddressWidth::Bits32 => 4 * (1 + u64::from(arguments)),
+                _ => 8,
+            };
+            let engine = &mut self.executor.vm_context.engine;
+            let sp = engine.reg_read(Register::RSP).wrapping_add(words);
+            engine.reg_write(Register::RSP, at_width(sp, width));
+            engine.reg_write(Register::RAX, at_width(value, width));
+        }
         let environment = self.executor.environment.as_mut();
         let environment = environment.expect("installed at build");
         let stack = environment.layout().stack();
@@ -1128,6 +1146,7 @@ impl<'p> EnvState<'p> {
                 last_instruction: resumed.and_then(|point| point.last_instruction),
                 width,
                 trampoline_band: (layout.trampolines().base, layout.trampolines().end()),
+                until: door.as_ref().and_then(|door| door.until),
                 earlier: resumed.map(|point| &point.written),
                 foreign_code: door
                     .as_ref()
@@ -1377,6 +1396,7 @@ impl<'p> EnvState<'p> {
                     steps: record.steps,
                 },
                 ProbeStop::WrittenCode { at } => ProbeEnding::WrittenCode { at },
+                ProbeStop::Address { at } => ProbeEnding::ReachedAddress { at },
                 ProbeStop::WorkLimit { bound, count, at } => {
                     ProbeEnding::WorkLimit { bound, count, at }
                 }
@@ -1517,13 +1537,26 @@ impl<'p> EnvState<'p> {
         let returned = ending == ProbeEnding::Returned;
         let stopped = matches!(
             ending,
-            ProbeEnding::StepLimit { .. } | ProbeEnding::WrittenCode { .. }
+            ProbeEnding::StepLimit { .. }
+                | ProbeEnding::WrittenCode { .. }
+                | ProbeEnding::ReachedAddress { .. }
         );
-        let paused = stopped && records.paused;
+        let waits = matches!(
+            ending,
+            ProbeEnding::StoppedAtUnmodelledImport { .. }
+                | ProbeEnding::StoppedAtUnboundSlot { .. }
+        );
+        let back = match width {
+            AddressWidth::Bits32 => engine.memory.read_u32(sp_after).map(u64::from),
+            _ => engine.memory.read_u64(sp_after),
+        };
+        let rip = if waits { back.ok() } else { Some(rip) };
+        let rip = rip.filter(|_| (stopped || waits) && records.paused);
+        let paused = rip.is_some();
         if let Some(door) = door.filter(|_| returned || paused) {
             let buffers = door.buffers.iter().map(|(va, size, _)| (*va, *size));
             let mut written = WrittenBytes::default();
-            if door.until_written && matches!(ending, ProbeEnding::StepLimit { .. }) {
+            if door.until_written && !matches!(ending, ProbeEnding::WrittenCode { .. }) {
                 written = resumed.map_or(written, |point| point.written.clone());
                 if let Some(trail) = work.trail() {
                     trail.add_written(&mut written);
@@ -1531,8 +1564,9 @@ impl<'p> EnvState<'p> {
             }
             self.ended = Some(Ended {
                 before: before.filter(|_| returned),
-                point: paused.then(|| Point {
+                point: rip.map(|rip| Point {
                     rip,
+                    waits,
                     entry_sp,
                     buffers: buffers.collect(),
                     libraries: door.libraries,
@@ -1775,6 +1809,9 @@ enum ProbeStop {
     WrittenCode {
         at: u64,
     },
+    Address {
+        at: u64,
+    },
     WorkLimit {
         bound: WorkBound,
         count: u64,
@@ -1907,6 +1944,7 @@ struct ProbeHooks<'h, 'c, 'p> {
     trampoline_band: (u64, u64),
     /// What may be written and run, when the run stops at anything else that was.
     foreign_code: Option<(u64, u64)>,
+    until: Option<u64>,
     /// What the run wrote before it stopped and went on.
     earlier: Option<&'h WrittenBytes>,
     bound_iat: &'h BTreeSet<u64>,
@@ -2095,6 +2133,9 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         self.work.access(0)?;
         if self.steps >= self.limits.max_steps {
             return Ok(self.stop_with(engine, ProbeStop::StepLimit));
+        }
+        if self.until == Some(address) && self.steps != 0 {
+            return Ok(self.stop_with(engine, ProbeStop::Address { at: address }));
         }
         if self.is_written(address, size) {
             return Ok(self.stop_with(engine, ProbeStop::WrittenCode { at: address }));

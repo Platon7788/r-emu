@@ -14,7 +14,7 @@ use rdex::emulate::{
     Arg, Author, Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment, OriginWriter,
     Place, Reg, Trace, World, WorldFile,
 };
-use rdex::function_probe::{CallModel, ProbeAbi, ProbeEnding, WriteRegion};
+use rdex::function_probe::{CallModel, ProbeAbi, ProbeEnding, ProbeRefusal, WriteRegion};
 use rdex::pe_exports::{PeExportTarget, read_pe_exports};
 use rdex::pe_image::PeImage;
 use rdex::{MinidumpLoader, PeProcess};
@@ -2181,6 +2181,54 @@ fn a_function_finds_what_another_prepared() {
         let gone = env.call(&later, &options).unwrap();
         assert_eq!(gone.buffers.last().unwrap()[4], b'i', "{}", build.name);
         assert_eq!(gone.buffers.last().unwrap()[0], 0);
+    }
+}
+
+#[test]
+fn the_user_answers_for_an_unknown_function() {
+    for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+        let process = build.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        let call = build.call(process.image(), "s_unknown");
+        let mut next = call.clone();
+        for (name, value) in [("GetSysColor", 40), ("GetSystemMetrics", 1000)] {
+            let run = env.call(&next, &options).unwrap();
+            let ProbeEnding::StoppedAtUnmodelledImport {
+                name: own,
+                call_site,
+                ..
+            } = &run.ending
+            else {
+                panic!("{}: {:?}", build.name, run.ending);
+            };
+            assert_eq!(own, name, "{}", build.name);
+            let state = env.save().unwrap();
+            let unanswered = env.call(&call.clone().resume(state), &options);
+            assert!(matches!(
+                unanswered,
+                Err(ProbeRefusal::StateNotUsable { .. })
+            ));
+            // The same place again, this time by its address.
+            let run = env.call(&next.clone().until(*call_site), &options).unwrap();
+            let at = *call_site;
+            assert!(matches!(run.ending, ProbeEnding::ReachedAddress { at: own, .. } if own == at));
+            let before = call.clone().resume(env.save().unwrap()).until(at);
+            let run = env.call(&before, &options).unwrap();
+            assert!(matches!(
+                run.ending,
+                ProbeEnding::StoppedAtUnmodelledImport { .. }
+            ));
+            next = call.clone().resume(state).answer(value, 1);
+        }
+        let run = env.call(&next, &options).unwrap();
+        assert_eq!(run.ending, ProbeEnding::Returned, "{}", build.name);
+        assert_eq!(numbers(&run), [41, 1041], "{}", build.name);
+        let late = call.clone().after(env.save().unwrap()).answer(0, 0);
+        for call in [late, call.answer(0, 0)] {
+            let refused = env.call(&call, &options);
+            assert!(matches!(refused, Err(ProbeRefusal::StateNotUsable { .. })));
+        }
     }
 }
 

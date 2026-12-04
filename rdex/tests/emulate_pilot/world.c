@@ -1830,3 +1830,11 @@ EXPORT s_system_memory(unsigned char *out) {
     n[6] = NtFreeVirtualMemory(own, &base, &size, MEM_RELEASE);
     return 1;
 }
+
+/* Functions nothing answers: the user does. */
+EXPORT s_unknown(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = GetSysColor(COLOR_WINDOW) + 1;
+    n[1] = GetSystemMetrics(SM_CXSCREEN) + n[0];
+    return 1;
+}

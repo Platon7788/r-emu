@@ -193,6 +193,11 @@ pub struct Call {
     pub resumes: bool,
     /// Stop before the first instruction that the run wrote.
     pub until_written: bool,
+    /// Stop before the instruction there.
+    pub until: Option<u64>,
+    /// What the unknown function returned that the run stopped at, and how many
+    /// arguments it takes from the stack.
+    pub answer: Option<(u64, u8)>,
 }
 
 /// A state of the process, kept in the [`EmulationEnvironment`] that
@@ -214,6 +219,8 @@ impl Call {
             start: None,
             resumes: false,
             until_written: false,
+            until: None,
+            answer: None,
         }
     }
 
@@ -263,6 +270,24 @@ impl Call {
     /// [`write`](Self::write) change the data it goes on with.
     pub fn resume(mut self, state: SavedState) -> Self {
         (self.start, self.resumes, self.world) = (Some(state), true, None);
+        self
+    }
+
+    /// Stop before the instruction at `va` ([`ProbeEnding::ReachedAddress`]). Not if it
+    /// is the first one, so a run that [goes on](Self::resume) from there can stop at
+    /// it again.
+    pub fn until(mut self, va: u64) -> Self {
+        self.until = Some(va);
+        self
+    }
+
+    /// Go on after a function that nothing answers
+    /// ([`ProbeEnding::StoppedAtUnmodelledImport`]) as if it had returned `value`; for
+    /// [`resume`](Self::resume). `arguments` is how many it takes from the stack: for
+    /// 32-bit code, where most of Windows' functions do, the number of its arguments.
+    /// What it would have written can be given with [`write`](Self::write).
+    pub fn answer(mut self, value: u64, arguments: u8) -> Self {
+        self.answer = Some((value, arguments));
         self
     }
 
@@ -527,8 +552,9 @@ impl<'p> EmulationEnvironment<'p> {
     /// Keep the state the last run left, for other calls to start from. It holds the
     /// pages the run wrote until it is [forgotten](Self::forget).
     ///
-    /// `None` if the run neither returned nor stopped at its step limit or at code it
-    /// wrote, or stopped in a function that the API layer called.
+    /// `None` if the run neither returned nor stopped at its step limit, where it was
+    /// asked to, or at a function nothing answers; or if it stopped in a function that
+    /// the API layer called.
     pub fn save(&mut self) -> Option<SavedState> {
         let saved = self.probe.state.save()?;
         let id = NEXT_STATE.fetch_add(1, Ordering::Relaxed);
@@ -544,7 +570,9 @@ impl<'p> EmulationEnvironment<'p> {
     /// The state `call` starts from.
     fn start(&self, call: &Call) -> Result<Option<Rc<Saved>>, ProbeRefusal> {
         let Some(state) = call.start else {
-            return Ok(None);
+            let reason = "no function waits for an answer";
+            let waits = call.answer.map(|_| ProbeRefusal::StateNotUsable { reason });
+            return waits.map_or(Ok(None), Err);
         };
         let saved = self.saved.get(&state.0);
         let buffers = call.args.iter().filter(|arg| arg.is_memory()).count();
@@ -555,6 +583,15 @@ impl<'p> EmulationEnvironment<'p> {
                 None if call.resumes => "its run returned",
                 Some(point) if call.resumes && point.buffers.len() != buffers => {
                     "another call made it"
+                }
+                Some(point) if call.resumes && point.waits && call.answer.is_none() => {
+                    "the function it stopped at has no answer"
+                }
+                point
+                    if call.answer.is_some()
+                        && !(call.resumes && point.as_ref().is_some_and(|point| point.waits)) =>
+                {
+                    "no function waits for an answer"
                 }
                 _ if !call.resumes && !saved.in_first_thread() => "another thread was running",
                 _ => return Ok(Some(Rc::clone(saved))),
@@ -799,6 +836,8 @@ impl<'p> EmulationEnvironment<'p> {
             from: from.map(|from| (from, call.resumes)),
             writes: &call.writes,
             until_written: call.until_written,
+            until: call.until,
+            answer: call.answer,
             libraries,
             out: None,
         };

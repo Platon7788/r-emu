@@ -51,6 +51,7 @@ fn a_repaired_store_is_counted_once_after_success() {
         width: AddressWidth::Bits64,
         foreign_code: None,
         earlier: None,
+        until: None,
         trampoline_band: (0, 0),
         bound_iat: &bound_iat,
     };
