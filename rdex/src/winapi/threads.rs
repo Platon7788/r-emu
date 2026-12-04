@@ -136,6 +136,38 @@ impl WinEnvState {
         own.unwrap_or_else(|| (run.stack().base, run.stack().end()))
     }
 
+    /// Every thread's value in an FLS slot, which are gone from it.
+    pub(super) fn take_slot(&mut self, index: u32) -> Vec<u64> {
+        let own = self.fls.get(index);
+        self.fls.set(index, 0);
+        let mut values = vec![own];
+        if let Some(threads) = self.threads_mut() {
+            let current = threads.current;
+            let all = threads.all.iter_mut().enumerate();
+            let others = all.filter_map(|(n, thread)| {
+                let value = thread.slots.remove(&index).unwrap_or_default();
+                (n != current).then_some((n, value))
+            });
+            let others = Vec::from_iter(others);
+            let before = others.iter().filter(|(n, _)| *n < current).count();
+            values = others.into_iter().map(|(_, value)| value).collect();
+            values.insert(before, own);
+        }
+        values.retain(|value| *value != 0);
+        values
+    }
+
+    /// The thread blocks of every thread.
+    pub(super) fn blocks(&self) -> Vec<u64> {
+        let threads = self.threads().into_iter().flat_map(|threads| &threads.all);
+        let alive = threads.filter(|thread| thread.exit.is_none());
+        let mut blocks = Vec::from_iter(alive.map(|thread| thread.teb));
+        if blocks.is_empty() {
+            blocks.push(self.teb);
+        }
+        blocks
+    }
+
     /// Whether the call that was just made waits.
     pub(super) fn waits(&self) -> bool {
         let current = self.threads().and_then(|t| t.all.get(t.current));

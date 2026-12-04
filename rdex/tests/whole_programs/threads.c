@@ -85,9 +85,18 @@ static DWORD WINAPI spins(void *argument) {
 }
 
 static DWORD WINAPI sleeps(void *argument) {
-    Sleep(30);
+    Sleep(2);
     flag = 1;
     return 5;
+}
+
+static DWORD WINAPI holds(void *argument) {
+    static int value = 12;
+    TlsSetValue(slot, &value);
+    FlsSetValue(fls, &value);
+    SetEvent(turn[0]);
+    WaitForSingleObject(turn[1], INFINITE);
+    return TlsGetValue(slot) == NULL;
 }
 
 static DWORD WINAPI values(void *argument) {
@@ -217,6 +226,17 @@ int main(void) {
     TlsSetValue(slot, &id);
     finish("values", CreateThread(NULL, 0, values, NULL, 0, NULL));
     printf("kept %d\n", TlsGetValue(slot) == &id);
+
+    threads[0] = CreateThread(NULL, 0, holds, NULL, 0, NULL);
+    WaitForSingleObject(turn[0], INFINITE);
+    i = 13;
+    FlsSetValue(fls, &i);
+    printf("free %d", FlsFree(fls));
+    printf(" %d", TlsFree(slot));
+    printf(" %d", TlsAlloc() == slot);
+    printf(" %d\n", TlsGetValue(slot) == NULL);
+    SetEvent(turn[1]);
+    finish("holds", threads[0]);
 
     for (i = 0; i < 3; i++) threads[i] = CreateThread(NULL, 0, waits_on_word, NULL, 0, NULL);
     Sleep(20);

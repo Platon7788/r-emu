@@ -4539,8 +4539,8 @@ impl WindowsEnvironment {
         }
     }
 
-    /// Call the destructor of the slot this `FlsFree` frees, as Windows does when
-    /// the slot has a value.
+    /// Call the destructor of the slot this `FlsFree` frees for every thread's value
+    /// in it.
     pub(super) fn end_fls_value(
         &mut self,
         engine: &mut GuestEngine,
@@ -4548,22 +4548,20 @@ impl WindowsEnvironment {
         call: &Reentrant,
     ) -> Result<()> {
         let index = call.arg(engine, 0)? as u32;
-        let slots = &self.state.fls;
-        let (Some(callback), value @ 1..) = (slots.callback(index), slots.get(index)) else {
+        let Some(callback) = self.state.fls.callback(index) else {
             return Ok(());
         };
         let what = format!("the destructor {callback:#x} of FLS index {index}");
-        self.state.fls.set(index, 0);
-        let before = engine.cpu.clone();
-        match self.call_guest_inner(engine, rest, callback, &[value], &what, None)? {
-            CallOutcome::Returned(_) => {
-                engine.cpu = before;
-                Ok(())
-            }
-            CallOutcome::Landed(_) => {
-                Err(call.fail(format!("{what} left FlsFree by an exception")))
+        for value in self.state.take_slot(index) {
+            let before = engine.cpu.clone();
+            match self.call_guest_inner(engine, rest, callback, &[value], &what, None)? {
+                CallOutcome::Returned(_) => engine.cpu = before,
+                CallOutcome::Landed(_) => {
+                    return Err(call.fail(format!("{what} left FlsFree by an exception")));
+                }
             }
         }
+        Ok(())
     }
 }
 

@@ -3295,7 +3295,15 @@ mod tls_api {
     /// `BOOL TlsFree(DWORD dwTlsIndex)`.
     pub fn free(call: &mut ApiCall<'_>) -> Result<u64> {
         let index = call.arg_u32(0)?;
-        Ok(call.state_mut().tls.free(index) as u64)
+        if !call.state_mut().tls.free(index) {
+            return Ok(0);
+        }
+        // Who gets it next finds it empty.
+        let layout = call.teb_layout();
+        for teb in call.state().blocks() {
+            tls::set(call.engine(), &layout, teb, index, 0)?;
+        }
+        Ok(1)
     }
 
     /// `LPVOID TlsGetValue(DWORD dwTlsIndex)`.
