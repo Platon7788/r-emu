@@ -221,12 +221,34 @@ static void find(const WCHAR *pattern) {
     putchar('\n');
 }
 
+// A path, and a part of one, can only be so long.
+static void lengths(void) {
+    static const WCHAR *before[] = {L"C:\\", L"\\\\?\\C:\\"};
+    static const int sizes[] = {255, 256, 259, 260, 300};
+    WCHAR name[400];
+    int i, j, k;
+    for (i = 0; i < 2; i++) {
+        for (j = 0; j < 5; j++) {
+            wcscpy(name, before[i]);
+            for (k = (int)wcslen(name); (int)wcslen(before[i]) + sizes[j] > k; k++)
+                name[k] = 'a';
+            name[k] = 0;
+            SetLastError(0);
+            printf("%d %d: ", i, sizes[j]);
+            result("long", GetFileAttributesW(name) != INVALID_FILE_ATTRIBUTES);
+            name[k - 8] = '\\';
+            result("parts", GetFileAttributesW(name) != INVALID_FILE_ATTRIBUTES);
+        }
+    }
+}
+
 int main(void) {
     CreateDirectoryW(L"dir", NULL);
     dispositions();
     sharing();
     positions();
     names();
+    lengths();
     removing();
     make(L"dir\\one.txt", "1");
     make(L"dir\\Two.TXT", "22");

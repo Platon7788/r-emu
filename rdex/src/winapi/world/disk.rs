@@ -41,6 +41,12 @@ const DELETE: u32 = 4;
 const APPEND: u32 = 8;
 
 const SEPARATOR: u16 = b'\\' as u16;
+/// A path that starts so is taken as it is.
+const VERBATIM: &str = r"\\?\";
+const LONGEST_PATH: usize = 259;
+const LONGEST_NAME: usize = 255;
+/// What keeping a name costs a run, beside its letters.
+const NAME_COST: u64 = 256;
 const BLOCK: usize = 4096;
 
 /// The drive's serial number.
@@ -217,7 +223,7 @@ impl Disk {
     /// The full path `text` means, and whether `text` ends in a separator.
     fn full(&self, text: &str) -> std::result::Result<(String, bool), NoPath> {
         let text = text.replace('/', "\\");
-        let verbatim = text.strip_prefix(r"\\?\");
+        let verbatim = text.strip_prefix(VERBATIM);
         let text = verbatim.unwrap_or(&text);
         if text.is_empty() {
             return Err(NoPath::Code(PATH_NOT_FOUND));
@@ -458,6 +464,17 @@ fn look(call: &mut ApiCall<'_>, text: &str) -> Done<Path> {
         }
     };
     let key = key(&full);
+    let verbatim = text.starts_with(VERBATIM);
+    if key.len() > LONGEST_PATH && !verbatim {
+        return Err(Failure::Code(PATH_NOT_FOUND));
+    }
+    if last_part(&full).encode_utf16().count() > LONGEST_NAME {
+        return Err(Failure::Code(INVALID_NAME));
+    }
+    if !disk.seen.contains_key(&key) {
+        grow(call, key.len() as u64 + NAME_COST)?;
+    }
+    let disk = disk_of(call);
     let node = disk.at(&key);
     disk.seen.entry(key.clone()).or_insert_with(|| Seen {
         path: full.clone(),
@@ -1097,6 +1114,7 @@ fn search_for(call: &mut ApiCall<'_>, to: u64, wide: bool) -> Result<u64> {
         match last {
             "" if asked.is_empty() => return Err(Failure::Code(PATH_NOT_FOUND)),
             "" => return Err(Failure::Code(INVALID_PARAMETER)),
+            last if last.len() > 3 * LONGEST_NAME => return Err(Failure::Code(INVALID_NAME)),
             "." | ".." => return Err(call.fail("a search for this folder itself").into()),
             _ => {}
         }

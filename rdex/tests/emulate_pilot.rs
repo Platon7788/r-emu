@@ -12,7 +12,7 @@ mod synth_dump;
 
 use rdex::emulate::{
     Arg, Author, Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment, OriginWriter,
-    Place, Reg, Trace, World,
+    Place, Reg, Trace, World, WorldFile,
 };
 use rdex::function_probe::{CallModel, ProbeAbi, ProbeEnding, WriteRegion};
 use rdex::pe_exports::{PeExportTarget, read_pe_exports};
@@ -471,7 +471,8 @@ fn with_a_world(
             matches!(&alone.ending, ProbeEnding::StoppedAtUnmodelledImport { name, .. } if name == only_there[0]),
             "{what}"
         );
-        let run = env.call(&call.world(World::default()), &options).unwrap();
+        let world = World::default().with_file(r"C:\given.txt", "given");
+        let run = env.call(&call.world(world), &options).unwrap();
         assert_eq!(run.ending, ending, "{} {function}", build.name);
         // Nothing of it is left for the next run.
         assert_eq!(
@@ -488,6 +489,23 @@ fn with_a_world(
     }
     assert_eq!(runs.len(), 4);
     runs
+}
+
+/// The first numbers a function of `world.c` left.
+fn numbers<const N: usize>(run: &Emulated) -> [u32; N] {
+    let numbers = run.buffers[0].as_chunks::<4>().0;
+    std::array::from_fn(|n| u32::from_le_bytes(numbers[n]))
+}
+
+/// The text a function of `world.c` left at `at`.
+fn text_at(run: &Emulated, at: usize) -> &str {
+    let bytes = run.buffers[0][at..].split(|byte| *byte == 0).next();
+    std::str::from_utf8(bytes.unwrap()).unwrap()
+}
+
+/// A file as the run's result names it.
+fn file<'a>(run: &'a Emulated, path: &str) -> &'a WorldFile {
+    run.files.iter().find(|file| file.path == path).unwrap()
 }
 
 #[test]
@@ -540,16 +558,237 @@ fn a_world_has_standard_streams() {
         "GetConsoleOutputCP",
     ];
     for (_, run) in with_a_world("s_streams", &apis, ProbeEnding::Returned) {
-        let numbers: Vec<u32> = run.buffers[0][..56]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|n| u32::from_le_bytes(*n))
-            .collect();
         // `whole_programs` compares the same answers with Windows.
-        assert_eq!(numbers, [0x30303, 0, 6, 1, 6, 1, 0, 0, 109, 1, 6, 1, 6, 1]);
+        assert_eq!(
+            numbers::<14>(&run),
+            [0x30303, 0, 6, 1, 6, 1, 0, 0, 109, 1, 6, 1, 6, 1]
+        );
         assert_eq!(run.output, b"output");
         assert_eq!(run.errors, b"errors");
+    }
+}
+
+#[test]
+fn a_world_keeps_what_a_program_writes_to_a_file() {
+    let apis = [
+        "CreateFileW",
+        "WriteFile",
+        "SetFilePointer",
+        "SetEndOfFile",
+        "GetFileSize",
+        "SetFilePointerEx",
+        "ReadFile",
+        "GetFileSizeEx",
+    ];
+    for (_, run) in with_a_world("s_position", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [10, 6, 6, 1, 1, 5, 6, 1]);
+        assert_eq!(text_at(&run, 64), "12345");
+        let [new] = &run.files[..] else {
+            panic!("{:?}", run.files);
+        };
+        assert_eq!(new.path, r"C:\new.txt");
+        assert!(!new.existed && new.exists);
+        assert_eq!(new.written.as_deref(), Some(&b"012345"[..]));
+    }
+}
+
+#[test]
+fn a_world_says_what_a_file_is() {
+    let apis = [
+        "CreateFileA",
+        "GetFileInformationByHandle",
+        "GetFileAttributesA",
+        "SetFileAttributesA",
+        "GetFileAttributesW",
+        "SetFileAttributesW",
+        "GetFileAttributesExA",
+        "GetFileAttributesExW",
+    ];
+    for (_, run) in with_a_world("s_attributes", &apis, ProbeEnding::Returned) {
+        let expected = [0x20_0105, 0x20, 1, 1, 1, 0x5_0002, 0x10];
+        assert_eq!(numbers(&run), expected);
+        // It was only read.
+        let given = file(&run, r"C:\GIVEN.txt");
+        assert!(given.existed && given.exists && given.written.is_none());
+    }
+}
+
+#[test]
+fn a_world_copies_moves_and_deletes_files() {
+    let apis = [
+        "CopyFileA",
+        "CopyFileW",
+        "MoveFileA",
+        "MoveFileW",
+        "MoveFileExA",
+        "MoveFileExW",
+        "DeleteFileA",
+        "DeleteFileW",
+    ];
+    for (_, run) in with_a_world("s_names", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 0, 1, 0, 1, 1, 0, 1]);
+        let given = file(&run, r"C:\given.txt");
+        assert!(given.existed && !given.exists);
+        let last = file(&run, r"C:\c.txt");
+        assert!(!last.existed && !last.exists && last.written.is_none());
+    }
+}
+
+#[test]
+fn a_world_has_folders() {
+    let apis = [
+        "CreateDirectoryA",
+        "CreateDirectoryW",
+        "RemoveDirectoryA",
+        "SetCurrentDirectoryA",
+        "GetCurrentDirectoryA",
+        "RemoveDirectoryW",
+        "SetCurrentDirectoryW",
+        "GetCurrentDirectoryW",
+    ];
+    for (_, run) in with_a_world("s_folders", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 0, 1, 6, 1, 1, 3]);
+        assert_eq!(text_at(&run, 64), r"C:\one");
+    }
+}
+
+#[test]
+fn a_world_can_be_searched() {
+    let apis = [
+        "FindFirstFileA",
+        "FindNextFileA",
+        "FindNextFileW",
+        "FindClose",
+        "FindFirstFileW",
+        "FindFirstFileExA",
+        "FindFirstFileExW",
+    ];
+    for (_, run) in with_a_world("s_search", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 5, 0, 1, 1]);
+        // given.txt, Program Files, ProgramData; given.txt; Windows.
+        assert_eq!(text_at(&run, 64), "gPPgW");
+    }
+}
+
+#[test]
+fn a_world_names_paths() {
+    let apis = [
+        "GetFullPathNameA",
+        "GetFullPathNameW",
+        "GetTempFileNameA",
+        "GetTempFileNameW",
+        "GetTempPathA",
+        "GetTempPathW",
+        "GetTempPath2A",
+        "GetTempPath2W",
+    ];
+    for (_, run) in with_a_world("s_paths", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [8, 67, 7, 1, 0xAB, 1, 1, 1]);
+        assert_eq!(text_at(&run, 64), r"C:\y.txt");
+        assert_eq!(text_at(&run, 96), r"C:\preAB.tmp");
+        assert!(file(&run, r"C:\p1.tmp").exists);
+    }
+}
+
+#[test]
+fn a_world_has_one_drive() {
+    let apis = [
+        "GetLogicalDrives",
+        "GetDriveTypeA",
+        "GetDriveTypeW",
+        "GetVolumeInformationA",
+        "GetVolumeInformationW",
+        "GetDiskFreeSpaceExA",
+        "GetDiskFreeSpaceExW",
+    ];
+    for (_, run) in with_a_world("s_drives", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [4, 0x301, 1, 1, 255, 1, 1, 1, 1]);
+        assert_eq!(text_at(&run, 64), "NTFS");
+    }
+}
+
+#[test]
+fn a_world_has_system_folders_and_takes_variables() {
+    let apis = [
+        "GetSystemDirectoryA",
+        "GetSystemDirectoryW",
+        "GetWindowsDirectoryA",
+        "GetWindowsDirectoryW",
+        "SetEnvironmentVariableA",
+        "SetEnvironmentVariableW",
+        "ExpandEnvironmentStringsA",
+        "ExpandEnvironmentStringsW",
+    ];
+    for (_, run) in with_a_world("s_system", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [19, 20, 10, 10, 1, 1, 3, 2]);
+        assert_eq!(text_at(&run, 64), r"C:\Windows\System32");
+        assert_eq!(text_at(&run, 96), r"C:\Windows");
+        assert_eq!(text_at(&run, 112), "12");
+    }
+}
+
+#[test]
+fn a_worlds_local_time_is_utc() {
+    let apis = [
+        "GetLocalTime",
+        "FileTimeToLocalFileTime",
+        "LocalFileTimeToFileTime",
+        "SystemTimeToTzSpecificLocalTime",
+        "TzSpecificLocalTimeToSystemTime",
+        "GetTimeZoneInformation",
+    ];
+    for (_, run) in with_a_world("s_local_time", &apis, ProbeEnding::Returned) {
+        let names = u32::from_be_bytes([0, 0, b'C', b'o']);
+        assert_eq!(numbers(&run), [0x7E4_0101, 1, 0, 1, 1, 1, 0, names]);
+    }
+}
+
+/// `whole_programs` has every day's end and every refusal.
+#[test]
+fn dates_are_the_hosts() {
+    for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+        let run = build.run("s_dates");
+        assert_eq!(run.ending, ProbeEnding::Returned, "{}", build.name);
+        let called: BTreeSet<&str> = run.calls.iter().map(|call| call.name.as_str()).collect();
+        let all = [
+            "CompareFileTime",
+            "FileTimeToSystemTime",
+            "GetSystemTime",
+            "SystemTimeToFileTime",
+        ];
+        assert!(called.into_iter().eq(all), "{}", build.name);
+        if build.x64 {
+            assert_eq!(run.buffers[0], native(&build.dll, "s_dates").1);
+        }
+    }
+}
+
+#[test]
+fn a_file_with_no_place_in_a_world_is_refused() {
+    let build = builds().iter().find(|b| b.name.starts_with("world"));
+    let build = build.unwrap();
+    let process = build.process();
+    let options = EmulateOptions::new();
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    for path in [
+        "a.txt",
+        r"D:\a.txt",
+        r"C:\a\..\b",
+        r"C:\a*b",
+        r"C:\Windows",
+        r"C:\",
+        r"C:\a.txt\b",
+        "",
+    ] {
+        let world = World::default()
+            .with_file(r"C:\a.txt", "")
+            .with_file(path, "x");
+        let call = build.call(process.image(), "s_position").world(world);
+        let refused = env.call(&call, &options).unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("no place"),
+            "{path}: {refused:?}"
+        );
     }
 }
 

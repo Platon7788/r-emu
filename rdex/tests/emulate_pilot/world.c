@@ -75,3 +75,162 @@ EXPORT s_terminate(unsigned char *out) {
         TerminateProcess(GetCurrentProcess(), 8);
     return 1;
 }
+
+/* Files. `C:\given.txt` is there and holds "given". The answers are compared
+   with Windows in `whole_programs`; here every function is called by name. */
+EXPORT s_position(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    LARGE_INTEGER by, at;
+    HANDLE f = CreateFileW(L"C:\\new.txt", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    WriteFile(f, "0123456789", 10, n, NULL);
+    n[1] = SetFilePointer(f, -4, NULL, FILE_END);
+    SetEndOfFile(f);
+    n[2] = GetFileSize(f, NULL);
+    by.QuadPart = -5;
+    n[3] = SetFilePointerEx(f, by, &at, FILE_CURRENT);
+    n[4] = (DWORD)at.QuadPart;
+    ReadFile(f, out + 64, 16, n + 5, NULL);
+    GetFileSizeEx(f, &at);
+    n[6] = (DWORD)at.QuadPart;
+    n[7] = CloseHandle(f);
+    return 1;
+}
+
+EXPORT s_attributes(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    BY_HANDLE_FILE_INFORMATION info;
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    HANDLE f = CreateFileA("c:/GIVEN.txt", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    GetFileInformationByHandle(f, &info);
+    n[0] = info.nFileSizeLow | info.nNumberOfLinks << 8 | info.dwFileAttributes << 16;
+    n[1] = GetFileAttributesA("given.txt");
+    n[2] = SetFileAttributesA("given.txt", FILE_ATTRIBUTE_READONLY);
+    n[3] = GetFileAttributesW(L"given.txt");
+    n[4] = SetFileAttributesW(L"given.txt", FILE_ATTRIBUTE_HIDDEN);
+    GetFileAttributesExA("given.txt", GetFileExInfoStandard, &data);
+    n[5] = data.dwFileAttributes | data.nFileSizeLow << 16;
+    GetFileAttributesExW(L"Windows", GetFileExInfoStandard, &data);
+    n[6] = data.dwFileAttributes;
+    return 1;
+}
+
+EXPORT s_names(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = CopyFileA("given.txt", "a.txt", TRUE);
+    n[1] = CopyFileW(L"given.txt", L"a.txt", TRUE);
+    n[2] = MoveFileA("a.txt", "b.txt");
+    n[3] = MoveFileW(L"b.txt", L"given.txt");
+    n[4] = MoveFileExA("b.txt", "given.txt", MOVEFILE_REPLACE_EXISTING);
+    n[5] = MoveFileExW(L"given.txt", L"c.txt", 0);
+    n[6] = DeleteFileA("given.txt");
+    n[7] = DeleteFileW(L"c.txt");
+    return 1;
+}
+
+EXPORT s_folders(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = CreateDirectoryA("one", NULL);
+    n[1] = CreateDirectoryW(L"one\\two", NULL);
+    n[2] = RemoveDirectoryA("one");
+    n[3] = SetCurrentDirectoryA("one");
+    n[4] = GetCurrentDirectoryA(32, (char *)out + 64);
+    n[5] = RemoveDirectoryW(L"two");
+    n[6] = SetCurrentDirectoryW(L"..");
+    n[7] = GetCurrentDirectoryW(16, (WCHAR *)(out + 96));
+    return 1;
+}
+
+EXPORT s_search(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    WIN32_FIND_DATAA a;
+    WIN32_FIND_DATAW w;
+    HANDLE f = FindFirstFileA("C:\\*", &a);
+    out[64] = a.cFileName[0];
+    n[0] = FindNextFileA(f, &a);
+    out[65] = a.cFileName[0];
+    n[1] = FindNextFileW(f, &w);
+    out[66] = (unsigned char)w.cFileName[0];
+    n[2] = FindClose(f);
+    f = FindFirstFileW(L"C:\\*.txt", &w);
+    out[67] = (unsigned char)w.cFileName[0];
+    n[3] = w.nFileSizeLow;
+    n[4] = FindNextFileW(f, &w);
+    n[5] = FindFirstFileExA("C:\\w*", FindExInfoBasic, &a, FindExSearchNameMatch, NULL, 0) != f;
+    out[68] = a.cFileName[0];
+    n[6] = FindFirstFileExW(L"C:\\x*", FindExInfoStandard, &w, FindExSearchNameMatch, NULL, 0) ==
+           INVALID_HANDLE_VALUE;
+    return 1;
+}
+
+EXPORT s_paths(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    char a[MAX_PATH], *last;
+    WCHAR w[MAX_PATH], *wide_last;
+    n[0] = GetFullPathNameA("x\\..\\y.txt", MAX_PATH, (char *)out + 64, &last);
+    n[1] = (DWORD)(last - (char *)out);
+    n[2] = GetFullPathNameW(L"/a/b/", MAX_PATH, w, &wide_last);
+    n[3] = wide_last == NULL;
+    n[4] = GetTempFileNameA("C:\\", "pre", 0xAB, (char *)out + 96);
+    n[5] = GetTempFileNameW(L"C:\\", L"p", 0, w);
+    n[6] = GetTempPathA(MAX_PATH, a) == GetTempPathW(MAX_PATH, w);
+    n[7] = GetTempPath2A(MAX_PATH, a) == GetTempPath2W(3, w) - 1;
+    return 1;
+}
+
+EXPORT s_drives(unsigned char *out) {
+    DWORD *n = (DWORD *)out, serial, again;
+    ULARGE_INTEGER available, total, space;
+    n[0] = GetLogicalDrives();
+    n[1] = GetDriveTypeA("C:\\") << 8 | GetDriveTypeW(L"D:\\");
+    n[2] = GetVolumeInformationA("C:\\", NULL, 0, &serial, NULL, NULL, (char *)out + 64, 8);
+    n[3] = GetVolumeInformationW(NULL, NULL, 0, &again, n + 4, NULL, NULL, 0);
+    n[5] = serial == again;
+    n[6] = GetDiskFreeSpaceExA("C:\\", &available, &total, &space);
+    n[7] = GetDiskFreeSpaceExW(NULL, NULL, NULL, &available);
+    n[8] = available.QuadPart == space.QuadPart && space.QuadPart < total.QuadPart;
+    return 1;
+}
+
+EXPORT s_system(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    WCHAR w[MAX_PATH];
+    n[0] = GetSystemDirectoryA((char *)out + 64, 32);
+    n[1] = GetSystemDirectoryW(w, 3);
+    n[2] = GetWindowsDirectoryA((char *)out + 96, 32);
+    n[3] = GetWindowsDirectoryW(w, MAX_PATH);
+    n[4] = SetEnvironmentVariableA("own", "1");
+    n[5] = SetEnvironmentVariableW(L"Own2", L"2");
+    n[6] = ExpandEnvironmentStringsA("%OWN%%own2%", (char *)out + 112, 8);
+    n[7] = ExpandEnvironmentStringsW(L"%own%", w, 8);
+    return 1;
+}
+
+EXPORT s_local_time(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    TIME_ZONE_INFORMATION zone;
+    SYSTEMTIME date, local;
+    FILETIME time = {0x12345678, 0x01D00000}, other;
+    GetLocalTime(&date);
+    n[0] = date.wYear << 16 | date.wMonth << 8 | date.wDay;
+    n[1] = FileTimeToLocalFileTime(&time, &other);
+    n[2] = CompareFileTime(&time, &other);
+    n[3] = LocalFileTimeToFileTime(&time, &other);
+    n[4] = SystemTimeToTzSpecificLocalTime(NULL, &date, &local) && local.wHour == date.wHour;
+    n[5] = TzSpecificLocalTimeToSystemTime(NULL, &date, &local) && local.wHour == date.wHour;
+    n[6] = GetTimeZoneInformation(&zone);
+    n[7] = zone.Bias << 16 | zone.StandardName[0] << 8 | zone.DaylightName[1];
+    return 1;
+}
+
+/* The same on every machine, and without a world too. */
+EXPORT s_dates(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    SYSTEMTIME *date = (SYSTEMTIME *)(out + 64), now;
+    FILETIME time = {0x12345678, 0x01D00000}, *back = (FILETIME *)(out + 96);
+    n[0] = FileTimeToSystemTime(&time, date);
+    n[1] = SystemTimeToFileTime(date, back);
+    n[2] = CompareFileTime(&time, back);
+    GetSystemTime(&now);
+    n[3] = now.wYear >= 2020 && now.wDay <= 31;
+    return 1;
+}
