@@ -1446,6 +1446,7 @@ fn a_world_has_the_servers_it_was_given() {
     for (_, run) in with_a_world("s_server", &apis, ProbeEnding::Returned) {
         let failed = u32::MAX;
         assert_eq!(numbers(&run), [0, 0, 0, 5, 0, 1, 1, 1, 4, 0, failed]);
+        assert!(run.calls.iter().any(|call| call.name == "__WSAFDIsSet"));
         assert_eq!(text_at(&run, 64), "page");
         let wanted = [
             ("elsewhere.com", None, &b""[..], false),
