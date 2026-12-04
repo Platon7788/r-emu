@@ -905,6 +905,13 @@ pub enum ProbeEnding {
         /// Instructions executed.
         steps: u64,
     },
+    /// Before an instruction that the run itself wrote. Only for a call of
+    /// `rdex::emulate` that asks for it.
+    #[non_exhaustive]
+    WrittenCode {
+        /// The instruction.
+        at: u64,
+    },
     /// A work bound (`PE0344`): no verdict on the function.
     #[non_exhaustive]
     WorkLimit {

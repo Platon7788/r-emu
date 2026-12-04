@@ -2185,12 +2185,7 @@ fn a_world_transfers_at_a_place_of_a_file() {
     ];
     for (build, run) in with_a_world("s_transfers", &apis, ProbeEnding::Returned) {
         let bc = u32::from_le_bytes(*b"bc  ");
-        assert_eq!(
-            numbers(&run),
-            [1, 3, bc, 1, 2, 0, 1, 0],
-            "{}",
-            build.name
-        );
+        assert_eq!(numbers(&run), [1, 3, bc, 1, 2, 0, 1, 0], "{}", build.name);
     }
 }
 

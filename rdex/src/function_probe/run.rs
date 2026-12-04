@@ -3,7 +3,7 @@
 //! typed endings, work bounds and completed guest writes.
 
 use crate::winapi::probe_pop::{Catalog, Origin, Request};
-use crate::winapi::probe_trail::{Trail, Writer, Writers, read_any};
+use crate::winapi::probe_trail::{Trail, Writer, Writers, WrittenBytes, read_any};
 use crate::winapi::probe_work::{Stop as WorkStop, Work};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -148,6 +148,10 @@ pub(crate) struct Door<'a> {
     pub from: Option<(std::rc::Rc<Saved>, bool)>,
     /// Bytes to write first.
     pub writes: &'a [(u64, Vec<u8>)],
+    /// Stop at code the run wrote.
+    pub until_written: bool,
+    /// Where the world's libraries are: their code is not the program's own.
+    pub libraries: (u64, u64),
     pub out: Option<DoorRun>,
 }
 
@@ -212,6 +216,9 @@ pub(crate) struct Point {
     entry_sp: u64,
     /// The addresses and mapped sizes of its buffer arguments.
     pub buffers: Vec<(u64, u64)>,
+    pub libraries: (u64, u64),
+    /// What it wrote, when it looked for code it wrote and found none yet.
+    written: WrittenBytes,
     last_instruction: Option<iced_x86::Instruction>,
 }
 
@@ -1079,6 +1086,11 @@ impl<'p> EnvState<'p> {
                 last_instruction: resumed.and_then(|point| point.last_instruction),
                 width,
                 trampoline_band: (layout.trampolines().base, layout.trampolines().end()),
+                earlier: resumed.map(|point| &point.written),
+                foreign_code: door
+                    .as_ref()
+                    .filter(|door| door.until_written)
+                    .map(|door| door.libraries),
                 bound_iat: &self.bound_iat,
             };
             let environment = self
@@ -1322,6 +1334,7 @@ impl<'p> EnvState<'p> {
                 ProbeStop::StepLimit => ProbeEnding::StepLimit {
                     steps: record.steps,
                 },
+                ProbeStop::WrittenCode { at } => ProbeEnding::WrittenCode { at },
                 ProbeStop::WorkLimit { bound, count, at } => {
                     ProbeEnding::WorkLimit { bound, count, at }
                 }
@@ -1460,15 +1473,28 @@ impl<'p> EnvState<'p> {
         };
 
         let returned = ending == ProbeEnding::Returned;
-        let paused = matches!(ending, ProbeEnding::StepLimit { .. }) && records.paused;
+        let stopped = matches!(
+            ending,
+            ProbeEnding::StepLimit { .. } | ProbeEnding::WrittenCode { .. }
+        );
+        let paused = stopped && records.paused;
         if let Some(door) = door.filter(|_| returned || paused) {
             let buffers = door.buffers.iter().map(|(va, size, _)| (*va, *size));
+            let mut written = WrittenBytes::default();
+            if door.until_written && matches!(ending, ProbeEnding::StepLimit { .. }) {
+                written = resumed.map_or(written, |point| point.written.clone());
+                if let Some(trail) = work.trail() {
+                    trail.add_written(&mut written);
+                }
+            }
             self.ended = Some(Ended {
                 before: before.filter(|_| returned),
                 point: paused.then(|| Point {
                     rip,
                     entry_sp,
                     buffers: buffers.collect(),
+                    libraries: door.libraries,
+                    written,
                     last_instruction,
                 }),
             });
@@ -1704,6 +1730,9 @@ fn ending_of_unhandled(unhandled: &UnhandledException, engine: &GuestEngine) -> 
 enum ProbeStop {
     Cancelled,
     StepLimit,
+    WrittenCode {
+        at: u64,
+    },
     WorkLimit {
         bound: WorkBound,
         count: u64,
@@ -1834,6 +1863,10 @@ struct ProbeHooks<'h, 'c, 'p> {
     last_instruction: Option<iced_x86::Instruction>,
     width: AddressWidth,
     trampoline_band: (u64, u64),
+    /// What may be written and run, when the run stops at anything else that was.
+    foreign_code: Option<(u64, u64)>,
+    /// What the run wrote before it stopped and went on.
+    earlier: Option<&'h WrittenBytes>,
     bound_iat: &'h BTreeSet<u64>,
 }
 
@@ -1842,6 +1875,21 @@ impl ProbeHooks<'_, '_, '_> {
         self.stop.get_or_insert(stop);
         engine.emu_stop();
         HookAction::Stop
+    }
+
+    /// Whether the run wrote the instruction there, and is to stop at that.
+    fn is_written(&self, address: u64, size: usize) -> bool {
+        let Some((start, end)) = self.foreign_code else {
+            return false;
+        };
+        let (band, after) = self.trampoline_band;
+        !(start..end).contains(&address)
+            && !(band..after).contains(&address)
+            && (self.earlier.is_some_and(|bytes| bytes.any(address, size))
+                || self
+                    .work
+                    .trail()
+                    .is_some_and(|trail| trail.is_written(address, size)))
     }
 
     fn instruction_site(&self) -> u64 {
@@ -2005,6 +2053,9 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         self.work.access(0)?;
         if self.steps >= self.limits.max_steps {
             return Ok(self.stop_with(engine, ProbeStop::StepLimit));
+        }
+        if self.is_written(address, size) {
+            return Ok(self.stop_with(engine, ProbeStop::WrittenCode { at: address }));
         }
         self.steps += 1;
         self.work.step.set(self.steps);

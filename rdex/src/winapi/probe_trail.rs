@@ -103,6 +103,22 @@ struct Page {
     marks: [u8; PAGE],
 }
 
+/// Bytes a run wrote: a bit for each, by page.
+#[derive(Clone, Default)]
+pub(crate) struct WrittenBytes(BTreeMap<u64, [u64; PAGE / 64]>);
+
+impl WrittenBytes {
+    /// Whether any of `size` bytes at `address` is one of them.
+    pub fn any(&self, address: u64, size: usize) -> bool {
+        (0..size as u64).any(|n| {
+            let va = address.wrapping_add(n);
+            let at = va as usize & (PAGE - 1);
+            let page = self.0.get(&(va & !(PAGE as u64 - 1)));
+            page.is_some_and(|page| page[at / 64] >> (at % 64) & 1 != 0)
+        })
+    }
+}
+
 pub(crate) struct Trail {
     before: CowMemory<VmMemory>,
     pages: BTreeMap<u64, Box<Page>>,
@@ -225,6 +241,25 @@ impl Trail {
             }
             done += length;
         }
+    }
+
+    /// Add the bytes that were seen written to `to`.
+    pub fn add_written(&self, to: &mut WrittenBytes) {
+        for (va, page) in &self.pages {
+            let written = |at: &usize| page.marks[*at] != 0;
+            for at in (0..PAGE).filter(written) {
+                to.0.entry(*va).or_insert([0; PAGE / 64])[at / 64] |= 1 << (at % 64);
+            }
+        }
+    }
+
+    /// Whether any of `size` bytes at `address` was seen written.
+    pub fn is_written(&self, address: u64, size: usize) -> bool {
+        (0..size as u64).any(|n| {
+            let va = address.wrapping_add(n);
+            let page = self.pages.get(&(va & !(PAGE as u64 - 1)));
+            page.is_some_and(|page| page.marks[va as usize & (PAGE - 1)] != 0)
+        })
     }
 
     /// `[start, end)` of one page is given back: keep what the run wrote there.

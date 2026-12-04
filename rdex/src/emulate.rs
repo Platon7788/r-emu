@@ -188,6 +188,8 @@ pub struct Call {
     pub start: Option<SavedState>,
     /// Go on with the run that left `start`, and do not call anything.
     pub resumes: bool,
+    /// Stop before the first instruction that the run wrote.
+    pub until_written: bool,
 }
 
 /// A state of the process, kept in the [`EmulationEnvironment`] that
@@ -208,6 +210,7 @@ impl Call {
             writes: Vec::new(),
             start: None,
             resumes: false,
+            until_written: false,
         }
     }
 
@@ -257,6 +260,16 @@ impl Call {
     /// [`write`](Self::write) change the data it goes on with.
     pub fn resume(mut self, state: SavedState) -> Self {
         (self.start, self.resumes, self.world) = (Some(state), true, None);
+        self
+    }
+
+    /// Stop before the first instruction that this run wrote: a packed program's
+    /// own code, as a rule, or the next layer around it
+    /// ([`ProbeEnding::WrittenCode`]). A run that [goes on](Self::resume) from there
+    /// stops at what it writes after that; one that goes on from its step limit has
+    /// not forgotten what it wrote.
+    pub fn until_written_code(mut self) -> Self {
+        self.until_written = true;
         self
     }
 }
@@ -511,8 +524,8 @@ impl<'p> EmulationEnvironment<'p> {
     /// Keep the state the last run left, for other calls to start from. It holds the
     /// pages the run wrote until it is [forgotten](Self::forget).
     ///
-    /// `None` if the run neither returned nor stopped at its step limit, or stopped
-    /// in a function that the API layer called.
+    /// `None` if the run neither returned nor stopped at its step limit or at code it
+    /// wrote, or stopped in a function that the API layer called.
     pub fn save(&mut self) -> Option<SavedState> {
         let saved = self.probe.state.save()?;
         let id = NEXT_STATE.fetch_add(1, Ordering::Relaxed);
@@ -745,6 +758,10 @@ impl<'p> EmulationEnvironment<'p> {
             }
         }
 
+        let libraries = match resumed.and_then(|from| from.point.as_ref()) {
+            Some(point) => point.libraries,
+            None => base.map_or((0, 0), |base| (base, base + modules)),
+        };
         let mut pointers = buffers.iter().map(|(va, ..)| *va);
         let args = call.args.iter().map(|arg| match arg {
             Arg::Int(value) => ProbeArg::Int(*value),
@@ -778,6 +795,8 @@ impl<'p> EmulationEnvironment<'p> {
             world: base.zip(call.world.as_ref()),
             from: from.map(|from| (from, call.resumes)),
             writes: &call.writes,
+            until_written: call.until_written,
+            libraries,
             out: None,
         };
         let report = guard.state.probe(
