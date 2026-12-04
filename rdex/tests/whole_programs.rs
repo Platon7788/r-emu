@@ -302,6 +302,11 @@ fn functions_know_their_callers() {
 }
 
 #[test]
+fn descriptors_are_written_as_text() {
+    compare("rights");
+}
+
+#[test]
 fn programs_start_com() {
     compare("manners");
 }

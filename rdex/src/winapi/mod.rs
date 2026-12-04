@@ -2209,6 +2209,7 @@ impl WindowsEnvironment {
             .chain(object::HANDLERS)
             .chain(world::languages::HANDLERS)
             .chain(world::sids::HANDLERS)
+            .chain(world::descriptors::HANDLERS)
             .chain(world::network::HANDLERS)
             .chain(world::crypto::HANDLERS)
         {

@@ -13,11 +13,10 @@ const INSUFFICIENT_BUFFER: u32 = 122;
 const UNKNOWN_REVISION: u32 = 1305;
 const INVALID_ACL: u32 = 1336;
 const INVALID_SID: u32 = 1337;
+const INVALID_DESCRIPTOR: u32 = 1338;
 const ALLOTTED_SPACE_EXCEEDED: u32 = 1344;
 
 const MOST_PARTS: u8 = 15;
-/// `SE_DACL_PRESENT`.
-const PRESENT: u16 = 4;
 const SELF_RELATIVE: u16 = 0x8000;
 
 /// A `SID`: who grants, and the parts after that.
@@ -38,22 +37,42 @@ const WELL_KNOWN: &[(u32, u64, &[&[u32]])] = &[
     (51, 5, &[&[64, 10], &[64, 21], &[64, 14], &[15], &[1000]]),
     (56, 5, &[&[32, 557], &[32, 558], &[32, 559]]),
     (65, 16, &[&[0], &[4096], &[8192], &[12288], &[16384]]),
+    (71, 3, &[&[4]]),
+    (84, 15, &[&[2, 1]]),
 ];
 
 /// The names a text has for some of them.
-const SHORT: [(&str, u32); 14] = [
+const SHORT: [(&str, u32); 32] = [
+    ("AC", 84),
     ("AN", 13),
+    ("AO", 30),
     ("AU", 17),
     ("BA", 26),
     ("BG", 28),
+    ("BO", 33),
     ("BU", 27),
+    ("CG", 4),
     ("CO", 3),
+    ("ED", 15),
     ("HI", 68),
     ("IU", 11),
     ("LS", 23),
     ("LW", 66),
     ("ME", 67),
+    ("NO", 37),
     ("NS", 24),
+    ("NU", 9),
+    ("OW", 71),
+    ("PO", 32),
+    ("PS", 16),
+    ("PU", 29),
+    ("RC", 18),
+    ("RD", 36),
+    ("RE", 34),
+    ("RU", 35),
+    ("SI", 69),
+    ("SO", 31),
+    ("SU", 12),
     ("SY", 22),
     ("WD", 1),
 ];
@@ -107,7 +126,7 @@ fn written((grants, parts): &Sid) -> String {
 }
 
 /// The identifier a text means. A number that is too large is the largest.
-fn parsed(text: &str) -> Option<Sid> {
+pub(super) fn parsed(text: &str) -> Option<Sid> {
     let short = SHORT.iter().find(|(name, _)| text == *name);
     if let Some((_, number)) = short {
         return well_known(*number);
@@ -126,7 +145,7 @@ fn parsed(text: &str) -> Option<Sid> {
 }
 
 /// Give a program memory of its own with `bytes` in it.
-fn keep(call: &mut ApiCall<'_>, bytes: &[u8], to: u64) -> Result<u64> {
+pub(super) fn keep(call: &mut ApiCall<'_>, bytes: &[u8], to: u64) -> Result<u64> {
     let (engine, state) = call.split();
     let at = allocate(engine, state, bytes.len() as u64)?;
     probe_work::write(call.engine(), at, bytes)?;
@@ -399,17 +418,64 @@ fn make_descriptor(call: &mut ApiCall<'_>) -> Result<u64> {
 type Pointer = (u64, u16, usize);
 const OWNER: Pointer = (0, 1, 1);
 const GROUP: Pointer = (1, 2, 1);
-/// Who may do what. The argument before says whether there is a list.
+/// What is watched, and who may do what. The argument before says whether there is a
+/// list, and so does the bit below.
+const WATCHED: Pointer = (2, 0x20, 2);
 const LIST: Pointer = (3, 8, 2);
 
 /// The bits of a descriptor, and where its pointer `index` is.
 fn descriptor(call: &ApiCall<'_>, at: u64, index: u64) -> Result<(u16, u64)> {
     let bits = probe_work::read_u16(call.engine_ref(), at + 2)?;
     if bits & SELF_RELATIVE != 0 {
-        return Err(call.fail("a descriptor in one piece is not modelled"));
+        return Ok((bits, at + 4 + 4 * index));
     }
     let width = call.teb_layout().pointer_bytes();
     Ok((bits, at + width + index * width))
+}
+
+/// What the pointer at `from` of the descriptor at `at` points to, or 0.
+fn pointed(call: &ApiCall<'_>, at: u64, bits: u16, from: u64) -> Result<u64> {
+    if bits & SELF_RELATIVE == 0 {
+        return call.read_pointer(from);
+    }
+    Ok(match call.read_u32(from)? {
+        0 => 0,
+        offset => at + u64::from(offset),
+    })
+}
+
+/// `BOOL GetSecurityDescriptorControl(PSECURITY_DESCRIPTOR, PWORD, LPDWORD revision)`.
+fn control(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (at, to, revision_to) = (call.arg(0)?, call.arg(1)?, call.arg(2)?);
+    let bits = probe_work::read_u16(call.engine_ref(), at + 2)?;
+    let revision = probe_work::read_u8(call.engine_ref(), at)?;
+    probe_work::write(call.engine(), to, &bits.to_le_bytes())?;
+    call.write_u32(revision_to, revision.into())?;
+    Ok(1)
+}
+
+/// `DWORD GetSecurityDescriptorLength(PSECURITY_DESCRIPTOR)`.
+fn descriptor_length(call: &mut ApiCall<'_>) -> Result<u64> {
+    let at = call.arg(0)?;
+    let (bits, first) = descriptor(call, at, 0)?;
+    let mut size = match bits & SELF_RELATIVE {
+        0 => first - at + 4 * call.teb_layout().pointer_bytes(),
+        _ => 20,
+    };
+    for (index, default, count) in [OWNER, GROUP, WATCHED, LIST] {
+        let (_, from) = descriptor(call, at, index)?;
+        let part = pointed(call, at, bits, from)?;
+        if part == 0 || count == 2 && bits & (default / 2) == 0 {
+            continue;
+        }
+        let engine = call.engine_ref();
+        let own = match count {
+            2 => u64::from(probe_work::read_u16(engine, part + 2)?),
+            _ => 8 + 4 * u64::from(probe_work::read_u8(engine, part + 1)?),
+        };
+        size += own.next_multiple_of(4);
+    }
+    Ok(size)
 }
 
 /// `BOOL SetSecurityDescriptorOwner(PSECURITY_DESCRIPTOR, PSID, BOOL defaulted)`, and
@@ -419,9 +485,14 @@ fn set(call: &mut ApiCall<'_>, (index, default, first): Pointer) -> Result<u64> 
     let present = first == 1 || call.arg_u32(1)? != 0;
     let defaulted = present && call.arg_u32(first + 1)? != 0;
     let (mut bits, to) = descriptor(call, at, index)?;
+    if bits & SELF_RELATIVE != 0 {
+        call.set_last_error(INVALID_DESCRIPTOR)?;
+        return Ok(0);
+    }
     bits = bits & !default | if defaulted { default } else { 0 };
     if first == 2 {
-        bits = bits & !PRESENT | if present { PRESENT } else { 0 };
+        let there = default / 2;
+        bits = bits & !there | if present { there } else { 0 };
     }
     probe_work::write(call.engine(), at + 2, &bits.to_le_bytes())?;
     call.write_pointer(to, if present { value } else { 0 })?;
@@ -433,13 +504,13 @@ fn set(call: &mut ApiCall<'_>, (index, default, first): Pointer) -> Result<u64> 
 fn get(call: &mut ApiCall<'_>, (index, default, first): Pointer) -> Result<u64> {
     let (at, to, defaulted) = (call.arg(0)?, call.arg(first)?, call.arg(first + 1)?);
     let (bits, from) = descriptor(call, at, index)?;
-    let present = first == 1 || bits & PRESENT != 0;
+    let present = first == 1 || bits & (default / 2) != 0;
     if first == 2 {
         let out = call.arg(1)?;
         call.write_u32(out, present.into())?;
     }
     if present {
-        let value = call.read_pointer(from)?;
+        let value = pointed(call, at, bits, from)?;
         call.write_pointer(to, value)?;
         call.write_u32(defaulted, (bits & default != 0).into())?;
     }
@@ -483,6 +554,10 @@ pub(in crate::winapi) const HANDLERS: &[Row] = &[
     ("SetSecurityDescriptorOwner", ShimAbi::stdcall(3), |call| set(call, OWNER)),
     ("SetSecurityDescriptorGroup", ShimAbi::stdcall(3), |call| set(call, GROUP)),
     ("SetSecurityDescriptorDacl", ShimAbi::stdcall(4), |call| set(call, LIST)),
+    ("SetSecurityDescriptorSacl", ShimAbi::stdcall(4), |call| set(call, WATCHED)),
+    ("GetSecurityDescriptorSacl", ShimAbi::stdcall(4), |call| get(call, WATCHED)),
+    ("GetSecurityDescriptorControl", ShimAbi::stdcall(3), control),
+    ("GetSecurityDescriptorLength", ShimAbi::stdcall(1), descriptor_length),
     ("GetSecurityDescriptorOwner", ShimAbi::stdcall(3), |call| get(call, OWNER)),
     ("GetSecurityDescriptorGroup", ShimAbi::stdcall(3), |call| get(call, GROUP)),
     ("GetSecurityDescriptorDacl", ShimAbi::stdcall(4), |call| get(call, LIST)),

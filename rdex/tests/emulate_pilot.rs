@@ -2193,6 +2193,22 @@ fn a_function_knows_its_caller() {
 }
 
 #[test]
+fn rights_are_written_as_text() {
+    let apis = [
+        "ConvertStringSecurityDescriptorToSecurityDescriptorA",
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+        "GetSecurityDescriptorLength",
+        "GetSecurityDescriptorControl",
+        "GetSecurityDescriptorSacl",
+        "InitializeSecurityDescriptor",
+        "SetSecurityDescriptorSacl",
+    ];
+    for run in plain("s_rights", &apis) {
+        assert_eq!(numbers(&run), [48, 0x8004, 1, 1, 1]);
+    }
+}
+
+#[test]
 fn winrt_strings_have_owners() {
     let apis = [
         "WindowsCreateString",

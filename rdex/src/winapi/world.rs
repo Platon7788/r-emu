@@ -29,6 +29,7 @@ mod addresses;
 mod attributes;
 mod com;
 pub(super) mod crypto;
+pub(super) mod descriptors;
 mod disk;
 mod drives;
 mod environment;

@@ -2110,3 +2110,25 @@ EXPORT s_trace(unsigned char *out) {
     n[1] = (char *)at > (char *)s_trace && (char *)at < (char *)s_trace + 200;
     return 1;
 }
+
+/* Who may do what, written as text. */
+#include <sddl.h>
+
+EXPORT s_rights(unsigned char *out) {
+    static SECURITY_DESCRIPTOR own;
+    DWORD *n = (DWORD *)out;
+    void *one, *two;
+    ACL *acl;
+    BOOL has, other;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GA;;;WD)", 1, &one, NULL);
+    ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;;NW;;;LW)", 1, &two, NULL);
+    n[0] = GetSecurityDescriptorLength(one);
+    GetSecurityDescriptorControl(one, &control, &n[2]);
+    n[1] = control;
+    GetSecurityDescriptorSacl(two, &has, &acl, &other);
+    n[3] = acl->AceCount;
+    InitializeSecurityDescriptor(&own, 1);
+    n[4] = SetSecurityDescriptorSacl(&own, TRUE, acl, FALSE);
+    return 1;
+}
