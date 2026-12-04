@@ -89,7 +89,12 @@ fn name(call: &mut ApiCall<'_>, name: &str, counts_end: bool, wide: bool) -> Res
         };
         call.set_last_error(code)?;
     }
-    let count = length + u32::from(counts_end || !fits);
+    let count = match (counts_end, fits, wide) {
+        (false, true, _) => length,
+        // It asks for what any letters could take.
+        (true, false, false) => 2 * (length + 1),
+        _ => length + 1,
+    };
     probe_work::write(call.engine(), size_at, &count.to_le_bytes())?;
     Ok(fits.into())
 }

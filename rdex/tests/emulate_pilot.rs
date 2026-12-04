@@ -973,6 +973,125 @@ fn a_world_says_what_a_named_file_is() {
 }
 
 #[test]
+fn a_worlds_files_have_facts_by_handle() {
+    let apis = [
+        "CreateFileW",
+        "SetFileInformationByHandle",
+        "GetFileInformationByHandleEx",
+        "SetFileTime",
+        "GetFileTime",
+        "GetFinalPathNameByHandleW",
+        "GetFinalPathNameByHandleA",
+        "WriteFile",
+    ];
+    for (_, run) in with_a_world("s_handles", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 3, 1, 1, 6, 16, 10, 1]);
+        assert_eq!(run.buffers[0][64..72], *b"\\\0\\\0?\0\\\0");
+        assert_eq!(text_at(&run, 104), r"\given.txt");
+    }
+}
+
+#[test]
+fn a_world_answers_system_calls_about_files() {
+    let apis = ["CreateFileW", "NtOpenFile", "NtReadFile", "NtWriteFile"];
+    for (_, run) in with_a_world("s_system_calls", &apis, ProbeEnding::Returned) {
+        let expected = [0, 0, 5, 0xC000_0011, 0, 4, 0xC000_0034, 0, 0xC000_0103];
+        assert_eq!(numbers(&run), expected);
+        assert_eq!(text_at(&run, 64), "given");
+    }
+}
+
+#[test]
+fn a_world_has_no_console() {
+    let apis = [
+        "GetStdHandle",
+        "SetConsoleMode",
+        "WriteConsoleA",
+        "WriteConsoleW",
+        "ReadConsoleA",
+        "ReadConsoleW",
+    ];
+    for (_, run) in with_a_world("s_console", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 0, 0, 0, 6]);
+    }
+}
+
+#[test]
+fn a_worlds_random_numbers_are_the_same_in_every_run() {
+    let apis = ["BCryptGenRandom", "SystemFunction036", "ProcessPrng"];
+    let runs = with_a_world("s_random", &apis, ProbeEnding::Returned);
+    for (_, run) in &runs {
+        assert_eq!(numbers(run), [0, 1, 1]);
+        assert_eq!(run.buffers[0], runs[0].1.buffers[0]);
+        let numbers: BTreeSet<&[u8]> = run.buffers[0][64..88].chunks(8).collect();
+        assert_eq!(numbers.len(), 3);
+        // Not past the end.
+        assert_eq!(run.buffers[0][93..96], [0; 3]);
+    }
+}
+
+#[test]
+fn a_world_has_a_machine() {
+    let apis = [
+        "GlobalMemoryStatusEx",
+        "SetErrorMode",
+        "GetErrorMode",
+        "SetThreadStackGuarantee",
+        "SwitchToThread",
+        "SetThreadDescription",
+        "IsWow64Process",
+    ];
+    for (_, run) in with_a_world("s_machine", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 8, 0, 5, 1, 0, 0, 0, 1, 1]);
+    }
+}
+
+#[test]
+fn a_world_has_names_and_presses_buttons() {
+    let apis = [
+        "GetComputerNameA",
+        "GetComputerNameW",
+        "GetUserNameA",
+        "GetUserNameW",
+        "MessageBoxA",
+        "MessageBoxW",
+    ];
+    for (_, run) in with_a_world("s_people", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 7, 0, 8, 1, 5, 0, 5, 6, 1]);
+        assert_eq!(text_at(&run, 64), "DESKTOP");
+        assert_eq!(text_at(&run, 80), "User");
+    }
+}
+
+#[test]
+fn a_world_has_the_texts_of_errors() {
+    let apis = ["FormatMessageA", "FormatMessageW"];
+    for (_, run) in with_a_world("s_messages", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [19, 0, 122, 44, u32::from(b's'), 1]);
+        assert_eq!(text_at(&run, 64), "Access is denied.\r\n");
+    }
+}
+
+/// `whole_programs` has more than one at a time.
+#[test]
+fn a_wait_moves_the_clock_to_a_timer() {
+    for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+        let run = build.run("s_timers");
+        assert_eq!(run.ending, ProbeEnding::Returned, "{}", build.name);
+        assert_eq!(numbers(&run), [1, 0, 258, 1, 258]);
+        let called: BTreeSet<&str> = run.calls.iter().map(|call| call.name.as_str()).collect();
+        let all = [
+            "CancelWaitableTimer",
+            "CreateWaitableTimerExW",
+            "CreateWaitableTimerW",
+            "SetWaitableTimer",
+            "WaitForSingleObject",
+        ];
+        assert!(called.into_iter().eq(all), "{}", build.name);
+    }
+}
+
+#[test]
 fn a_world_lets_a_program_end() {
     for (function, api, code) in [
         ("s_exit", "ExitProcess", 7),

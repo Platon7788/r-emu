@@ -1,6 +1,9 @@
 /* Calls that only a run with a simulated world answers. */
 #include <windows.h>
 #pragma comment(lib, "advapi32")
+#pragma comment(lib, "bcrypt")
+#pragma comment(lib, "ntdll")
+#pragma comment(lib, "user32")
 
 #define EXPORT __declspec(dllexport) unsigned __cdecl
 
@@ -388,5 +391,155 @@ EXPORT s_by_name(unsigned char *out) {
     n[2] = info[14];
     n[3] = function(L"none", 3, info, sizeof info);
     n[4] = GetLastError();
+    return 1;
+}
+
+EXPORT s_handles(unsigned char *out) {
+    DWORD *n = (DWORD *)out, info[10], written;
+    LARGE_INTEGER length;
+    FILETIME time = {5, 6}, read = {0, 0};
+    HANDLE file = CreateFileW(L"given.txt", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    length.QuadPart = 3;
+    n[0] = SetFileInformationByHandle(file, FileEndOfFileInfo, &length, sizeof length);
+    n[1] = GetFileInformationByHandleEx(file, FileStandardInfo, info, 24);
+    n[2] = info[2];
+    n[3] = SetFileTime(file, NULL, &time, NULL);
+    n[4] = GetFileTime(file, NULL, &read, NULL);
+    n[5] = read.dwHighDateTime;
+    n[6] = GetFinalPathNameByHandleW(file, (WCHAR *)(out + 64), 20, 0);
+    n[7] = GetFinalPathNameByHandleA(file, (char *)out + 104, 20, VOLUME_NAME_NONE);
+    written = 0;
+    n[8] = WriteFile(file, "abcd", 4, &written, NULL);
+    return 1;
+}
+
+typedef struct {
+    ULONG length;
+    HANDLE root;
+    void *name;
+    ULONG attributes;
+    void *security, *quality;
+} Object;
+typedef struct {
+    USHORT length, room;
+    WCHAR *text;
+} Text;
+typedef struct {
+    void *status;
+    ULONG_PTR count;
+} Block;
+#define CALL __declspec(dllimport) LONG NTAPI
+CALL NtOpenFile(HANDLE *, ULONG, Object *, Block *, ULONG, ULONG);
+CALL NtReadFile(HANDLE, HANDLE, void *, void *, Block *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+CALL NtWriteFile(HANDLE, HANDLE, void *, void *, Block *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+
+EXPORT s_system_calls(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HANDLE file = NULL, root;
+    Text name = {18, 18, L"given.txt"}, none = {8, 8, L"none"}, whole = {34, 34, L"\\??\\C:\\given.txt"};
+    Object object = {sizeof object, NULL, &name};
+    Block block = {0};
+    root = CreateFileW(L"C:\\", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    object.root = root;
+    n[0] = NtOpenFile(&file, GENERIC_READ | GENERIC_WRITE, &object, &block, 7, 0);
+    n[1] = NtReadFile(file, NULL, NULL, NULL, &block, out + 64, 20, NULL, NULL);
+    n[2] = (DWORD)block.count;
+    n[3] = NtReadFile(file, NULL, NULL, NULL, &block, out + 64, 20, NULL, NULL);
+    n[4] = NtWriteFile(file, NULL, NULL, NULL, &block, "more", 4, NULL, NULL);
+    n[5] = (DWORD)block.count;
+    object.name = &none;
+    n[6] = NtOpenFile(&file, GENERIC_READ, &object, &block, 7, 0);
+    object.root = NULL;
+    object.name = &whole;
+    whole.length = whole.room = 32;
+    n[7] = NtOpenFile(&file, GENERIC_READ, &object, &block, 7, 0);
+    /* It must be a folder. */
+    n[8] = NtOpenFile(&file, GENERIC_READ, &object, &block, 7, 1);
+    return 1;
+}
+
+EXPORT s_console(unsigned char *out) {
+    DWORD *n = (DWORD *)out, count;
+    HANDLE to = GetStdHandle(STD_OUTPUT_HANDLE), from = GetStdHandle(STD_INPUT_HANDLE);
+    n[0] = SetConsoleMode(to, 1);
+    n[1] = WriteConsoleA(to, "a", 1, &count, NULL);
+    n[2] = WriteConsoleW(to, L"a", 1, &count, NULL);
+    n[3] = ReadConsoleA(from, out + 64, 1, &count, NULL);
+    n[4] = ReadConsoleW(from, out + 64, 1, &count, NULL);
+    n[5] = GetLastError();
+    return 1;
+}
+
+BOOLEAN NTAPI SystemFunction036(void *, ULONG);
+LONG WINAPI BCryptGenRandom(void *, unsigned char *, ULONG, ULONG);
+
+EXPORT s_random(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = BCryptGenRandom(NULL, out + 64, 16, 2);
+    n[1] = SystemFunction036(out + 80, 13);
+    /* No library to link with has it. */
+    n[2] = ((BOOL(WINAPI *)(void *, SIZE_T))GetProcAddress(
+        LoadLibraryA("bcryptprimitives.dll"), "ProcessPrng"))(out + 96, 8);
+    return 1;
+}
+
+EXPORT s_machine(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    ULONG size = 100;
+    BOOL narrow;
+    MEMORYSTATUSEX memory = {sizeof memory};
+    n[0] = GlobalMemoryStatusEx(&memory);
+    n[1] = (DWORD)(memory.ullTotalPhys >> 30);
+    n[2] = SetErrorMode(5);
+    n[3] = GetErrorMode();
+    n[4] = SetThreadStackGuarantee(&size);
+    n[5] = size;
+    n[6] = SwitchToThread();
+    n[7] = SetThreadDescription(GetCurrentThread(), L"main");
+    n[8] = IsWow64Process(GetCurrentProcess(), &narrow);
+    n[9] = narrow == (sizeof(void *) == 4);
+    return 1;
+}
+
+EXPORT s_people(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 16;
+    n[0] = GetComputerNameA((char *)out + 64, &size);
+    n[1] = size;
+    n[2] = GetComputerNameW((WCHAR *)(out + 80), &size);
+    n[3] = size;
+    n[4] = GetUserNameA((char *)out + 80, &size);
+    n[5] = size;
+    size = 4;
+    n[6] = GetUserNameW((WCHAR *)(out + 80), &size);
+    n[7] = size;
+    n[8] = MessageBoxA(NULL, "text", "title", MB_YESNO);
+    n[9] = MessageBoxW(NULL, L"text", L"title", MB_OK);
+    return 1;
+}
+
+EXPORT s_messages(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    WCHAR *text;
+    n[0] = FormatMessageA(0x1200, NULL, 5, 0, (char *)out + 64, 40, NULL);
+    n[1] = FormatMessageA(0x1200, NULL, 5, 0, (char *)out + 64, 19, NULL);
+    n[2] = GetLastError();
+    n[3] = FormatMessageW(0x1300, NULL, 2, 0, (WCHAR *)&text, 0, NULL);
+    n[4] = text[4];
+    n[5] = LocalFree(text) == NULL;
+    return 1;
+}
+
+EXPORT s_timers(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    LARGE_INTEGER due;
+    HANDLE a = CreateWaitableTimerW(NULL, FALSE, NULL);
+    HANDLE b = CreateWaitableTimerExW(NULL, NULL, 1, TIMER_ALL_ACCESS);
+    due.QuadPart = -100000;
+    n[0] = SetWaitableTimer(a, &due, 0, NULL, NULL, FALSE);
+    n[1] = WaitForSingleObject(a, 5000);
+    n[2] = WaitForSingleObject(a, 1);
+    SetWaitableTimer(b, &due, 0, NULL, NULL, FALSE);
+    n[3] = CancelWaitableTimer(b);
+    n[4] = WaitForSingleObject(b, 50);
     return 1;
 }
