@@ -258,7 +258,7 @@ fn view(call: &mut ApiCall<'_>, address: u64) -> Result<u64> {
             protect <<= RUN;
         }
         let pages = section.size.next_multiple_of(BLOCK as u64);
-        if offset % 0x1_0000 != 0 || address % 0x1_0000 != 0 {
+        if !(offset | address).is_multiple_of(0x1_0000) {
             return Err(Failure::Code(MAPPED_ALIGNMENT));
         }
         if offset >= section.size || asked > pages - offset {
