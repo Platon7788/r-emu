@@ -2158,6 +2158,14 @@ mod oracle {
     // The TEB: last error and TLS
     // =======================================================================
 
+    /// Held by each test that allocates host TLS indices: one frees an index
+    /// twice, and the second free would take an index a sibling just got.
+    fn host_tls() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Find the byte offset inside this thread's TEB at which `value` appears
     /// as a `u32`, requiring exactly one match so the answer is not a
     /// coincidence.
@@ -2247,6 +2255,7 @@ mod oracle {
     /// thing a shim gets wrong.
     #[test]
     fn the_tls_slots_are_where_and_how_far_apart_the_host_puts_them() {
+        let _tls = host_tls();
         // SAFETY: every index is allocated to this thread here and freed below.
         unsafe {
             let first = win32::TlsAlloc();
@@ -2293,6 +2302,7 @@ mod oracle {
     /// array begins, and that boundary is the number of inline slots.
     #[test]
     fn the_number_of_inline_tls_slots_is_the_one_the_host_has() {
+        let _tls = host_tls();
         // Enough indices to be sure of crossing the boundary even if this
         // process already holds some.
         const CLAIMED: usize = 96;
@@ -2368,6 +2378,7 @@ mod oracle {
     /// first free succeeds, a second fails, and an out-of-range free fails.
     #[test]
     fn the_tls_lifecycle_matches_the_hosts_verdict_for_verdict() {
+        let _tls = host_tls();
         // SAFETY: the index is this thread's for the whole sequence.
         let host = unsafe {
             let index = win32::TlsAlloc();
