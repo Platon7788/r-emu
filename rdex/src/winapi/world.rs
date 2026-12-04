@@ -38,6 +38,7 @@ mod libraries;
 mod machine;
 pub(super) mod network;
 mod pipes;
+mod ports;
 pub(super) mod processes;
 mod processors;
 #[cfg_attr(
@@ -241,6 +242,7 @@ pub(crate) struct WorldState {
     processes: Processes,
     jobs: Jobs,
     pipes: Pipes,
+    ports: ports::Ports,
     ui_languages: ui_languages::Wanted,
     network: Network,
     http: Http,
@@ -280,7 +282,7 @@ impl WorldState {
         self.registry.closed(object);
         self.processes.closed(object);
         self.jobs.closed(object);
-        if self.pipes.closed(object) || unlocked {
+        if self.pipes.closed(object) | self.ports.closed(object) | unlocked {
             self.threads.wake(pipes::WAITING, true);
         }
         self.network.closed(object);
@@ -339,6 +341,8 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         ui_languages::ROWS,
         jobs::ROWS,
         pipes::ROWS,
+        ports::ROWS,
+        super::threads::pool::ROWS,
         pipes::PAIRS,
         jobs::PAIRS,
         languages::ROWS,
@@ -476,6 +480,7 @@ pub(crate) fn install<'a>(
         http: Http::default(),
         jobs: Jobs::default(),
         pipes: Pipes::default(),
+        ports: ports::Ports::default(),
         ui_languages: ui_languages::Wanted::new(),
         security: Security::default(),
         libraries,

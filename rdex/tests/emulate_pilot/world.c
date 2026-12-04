@@ -1528,3 +1528,63 @@ EXPORT s_breaks(unsigned char *out) {
     RemoveVectoredExceptionHandler(handler);
     return 1;
 }
+
+/* The thread pool. */
+static volatile LONG ticks;
+
+static VOID CALLBACK tick(PTP_CALLBACK_INSTANCE instance, PVOID argument, PTP_TIMER timer) {
+    ticks++;
+}
+
+static VOID CALLBACK tock(PVOID argument, BOOLEAN fired) {
+    *(DWORD *)argument = 10 + fired;
+}
+
+EXPORT s_pool_timer(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    FILETIME now = {(DWORD)-1, (DWORD)-1};
+    PTP_TIMER timer = CreateThreadpoolTimer(tick, NULL, NULL);
+    ticks = 0;
+    n[0] = IsThreadpoolTimerSet(timer);
+    SetThreadpoolTimer(timer, &now, 5, 0);
+    Sleep(12);
+    n[1] = IsThreadpoolTimerSet(timer);
+    SetThreadpoolTimer(timer, NULL, 0, 0);
+    WaitForThreadpoolTimerCallbacks(timer, TRUE);
+    CloseThreadpoolTimer(timer);
+    n[2] = ticks;
+    Sleep(20);
+    n[3] = ticks;
+    return 1;
+}
+
+EXPORT s_pool_queue(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HANDLE timer, wait, event = CreateEventA(NULL, FALSE, TRUE, NULL);
+    n[0] = CreateTimerQueueTimer(&timer, NULL, tock, &n[1], 1, 0, 0);
+    n[2] = RegisterWaitForSingleObject(&wait, event, tock, &n[3], INFINITE, WT_EXECUTEONLYONCE);
+    Sleep(5);
+    n[4] = DeleteTimerQueueTimer(NULL, timer, NULL);
+    n[5] = UnregisterWaitEx(wait, INVALID_HANDLE_VALUE);
+    n[6] = RegisterWaitForSingleObject(&wait, event, tock, &n[7], INFINITE, 0);
+    n[8] = UnregisterWait(wait);
+    SetEvent(event);
+    Sleep(5);
+    return 1;
+}
+
+EXPORT s_ports(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    OVERLAPPED_ENTRY entries[2];
+    OVERLAPPED *at;
+    ULONG_PTR key;
+    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    n[0] = PostQueuedCompletionStatus(port, 1, 2, NULL);
+    PostQueuedCompletionStatus(port, 3, 4, NULL);
+    PostQueuedCompletionStatus(port, 5, 6, NULL);
+    n[1] = GetQueuedCompletionStatus(port, &n[2], &key, &at, 0);
+    n[3] = GetQueuedCompletionStatusEx(port, entries, 2, &n[4], 0, FALSE);
+    n[5] = entries[1].dwNumberOfBytesTransferred;
+    n[6] = (DWORD)entries[1].lpCompletionKey;
+    return 1;
+}

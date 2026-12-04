@@ -18,6 +18,10 @@ use super::{WindowsEnvironment, clock, probe_work, teb, thread_data, virtual_mem
 use crate::address_space::{AddressSpaceLayout, SYNTHETIC_TEB_SIZE};
 use crate::pe_image::TlsDirectory;
 
+pub(super) mod pool;
+
+use pool::Later;
+
 /// The instructions of one turn, and the time they take.
 const TURN: usize = 100_000;
 const TURN_TICKS: u64 = clock::TICKS_PER_MILLISECOND;
@@ -75,7 +79,11 @@ struct Thread {
     start: Option<(u64, [u64; 3])>,
     /// The thread pool's work it does.
     work: u64,
+    /// What it does for the pool at some time.
+    later: Option<Later>,
     suspended: u32,
+    /// The modules know of it.
+    told: bool,
     wait: Option<Wait>,
     woken: Option<Woken>,
     call: Option<Answer>,
@@ -329,7 +337,9 @@ fn start(
             slots: HashMap::new(),
             start: None,
             work: 0,
+            later: None,
             suspended: 0,
+            told: true,
             wait: None,
             woken: None,
             call: None,
@@ -385,7 +395,9 @@ fn start(
         slots: HashMap::new(),
         start: Some((function, args)),
         work,
+        later: None,
         suspended: 0,
+        told: false,
         wait: None,
         woken: None,
         call: None,
@@ -685,16 +697,27 @@ impl WindowsEnvironment {
             engine.cpu = thread.cpu.clone();
             engine.cpu.tsc = now;
             let slots = std::mem::take(&mut thread.slots);
-            let (start, call) = (thread.start.take(), thread.call.take());
+            let (mut start, call) = (thread.start.take(), thread.call.take());
+            let later = thread.later.clone().filter(|_| start.is_some());
+            let is_new = !std::mem::replace(&mut thread.told, true);
+            if let Some(later) = &later {
+                start = Some((later.start.0, later.arguments(thread.woken.take())));
+            }
             self.state.teb = thread.teb;
             self.state.objects.set_thread(next);
             self.state.fls.put_values(slots);
             if let Some((function, args)) = start {
+                if let Some(later) = later {
+                    self.count_work(engine, later.entry, 1)
+                        .map_err(RunError::Engine)?;
+                }
                 self.prepare(engine, until, function, args)
                     .map_err(RunError::Engine)?;
-                match self.tell_all(engine, rest, until, DLL_THREAD_ATTACH)? {
-                    RunEnd::Reached => {}
-                    stopped => return Ok(Turn::Ended(stopped)),
+                if is_new {
+                    match self.tell_all(engine, rest, until, DLL_THREAD_ATTACH)? {
+                        RunEnd::Reached => {}
+                        stopped => return Ok(Turn::Ended(stopped)),
+                    }
                 }
             }
             if let Some(call) = call {
@@ -749,6 +772,25 @@ impl WindowsEnvironment {
             world.end_with(code);
             return Ok(Turn::Ended(RunEnd::Stopped));
         }
+        let threads = &mut world.threads;
+        let thread = &mut threads.all[threads.current];
+        if let Some(later) = &thread.later
+            && let Some(ticks) = later.again
+        {
+            threads.waits += 1;
+            thread.start = Some(later.start);
+            thread.wait = Some(Wait {
+                on: later.on.clone(),
+                until: pool::until(engine.cpu.tsc, Some(ticks)),
+                order: threads.waits,
+                keeps: None,
+            });
+            let entry = later.entry;
+            self.count_work(engine, entry, -1)
+                .map_err(RunError::Engine)?;
+            self.leave(engine);
+            return self.enter_next(engine, rest, until);
+        }
         let mut end = self.end_slots(engine, rest, until)?;
         if end == RunEnd::Reached {
             end = self.tell_all(engine, rest, until, DLL_THREAD_DETACH)?;
@@ -769,12 +811,18 @@ impl WindowsEnvironment {
             }
         }
         if work != 0 {
-            let layout = self.state.teb_layout;
-            let at = work + 2 * layout.pointer_bytes();
-            let open = teb::read_pointer(engine, &layout, at).map_err(RunError::Engine)?;
-            teb::write_pointer(engine, &layout, at, open - 1).map_err(RunError::Engine)?;
+            self.count_work(engine, work, -1)
+                .map_err(RunError::Engine)?;
         }
         self.enter_next(engine, rest, until)
+    }
+
+    /// Keep how often the pool's `work` runs.
+    fn count_work(&self, engine: &mut GuestEngine, work: u64, change: i64) -> Result<()> {
+        let layout = self.state.teb_layout;
+        let at = work + 2 * layout.pointer_bytes();
+        let open = teb::read_pointer(engine, &layout, at)?;
+        teb::write_pointer(engine, &layout, at, open.wrapping_add_signed(change))
     }
 
     fn deadlock(&self) -> EmulatorError {

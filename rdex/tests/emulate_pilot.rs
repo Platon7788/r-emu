@@ -1965,6 +1965,47 @@ fn texts_can_carry_their_length() {
 }
 
 #[test]
+fn the_pool_has_timers() {
+    let apis = [
+        "CreateThreadpoolTimer",
+        "IsThreadpoolTimerSet",
+        "SetThreadpoolTimer",
+        "WaitForThreadpoolTimerCallbacks",
+        "CloseThreadpoolTimer",
+    ];
+    for (_, run) in with_a_world("s_pool_timer", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 1, 3, 3]);
+    }
+}
+
+#[test]
+fn the_pool_waits_for_a_program() {
+    let apis = [
+        "CreateTimerQueueTimer",
+        "RegisterWaitForSingleObject",
+        "DeleteTimerQueueTimer",
+        "UnregisterWaitEx",
+        "UnregisterWait",
+    ];
+    for (_, run) in with_a_world("s_pool_queue", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 11, 1, 10, 1, 1, 1, 0, 1]);
+    }
+}
+
+#[test]
+fn a_program_posts_to_itself() {
+    let apis = [
+        "CreateIoCompletionPort",
+        "PostQueuedCompletionStatus",
+        "GetQueuedCompletionStatus",
+        "GetQueuedCompletionStatusEx",
+    ];
+    for (_, run) in with_a_world("s_ports", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1, 2, 5, 6]);
+    }
+}
+
+#[test]
 fn a_world_schedules_one_thread() {
     let apis = [
         "SetThreadPriority",
