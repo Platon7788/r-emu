@@ -740,7 +740,15 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: 5c310e50df4f0841 52
+engine-digest: 2a48da5cb84dec30 52
+note: **Re-digested 2026-12-04 (third time) after a measurement that found
+note: nothing moved.** The engine reports a refused read of an in-place change
+note: as a write; the code is in the cold error path. Nine pinned runs of
+note: `cargo xtask bench` against this record all passed (exit 0). The first
+note: passes of runs 1 (a compiler was running) and 9 were outside a band, and
+note: their re-runs inside. First-pass medians: decode_share 0.6318 (+0.9%),
+note: straight_vs_hot 1.0596 (-0.0%), cold_vs_hot 1.7292 (+0.1%),
+note: modelled_share 1.2794 (+1.5%); hot_loop 26.52 ns.
 note: **Re-digested 2026-12-04 after a second measurement that found nothing moved.**
 note: The FXSAVE image code became a function of `FpuState`; nothing on the stock
 note: workloads' path changed. Nine pinned runs of `cargo xtask bench`: the first
