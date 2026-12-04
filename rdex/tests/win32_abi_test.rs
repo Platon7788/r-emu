@@ -200,8 +200,7 @@ fn a_32_bit_trampoline_pops_a_one_argument_stdcall_shim() {
 /// one among them. Pinning the list exactly is what turned that into a red
 /// build rather than a silently unexercised arity: the wave that added the
 /// object table had to come here and say so.
-#[test]
-fn the_pop_matches_the_registered_count_for_every_arity() {
+fn check_pops(of: std::ops::Range<u8>) {
     let mut survey = executor();
     let arities: Vec<(String, u8)> = survey
         .windows_environment()
@@ -234,7 +233,7 @@ fn the_pop_matches_the_registered_count_for_every_arity() {
     // handler is irrelevant to it, so running all 130 would repeat the same
     // eight measurements sixteen times over. The loop is over the counts that
     // were just measured, not over a range this file chose.
-    for arity in seen.iter().copied() {
+    for arity in seen.into_iter().filter(|arity| of.contains(arity)) {
         let (name, argc) = arities
             .iter()
             .find(|(_, candidate)| *candidate == arity)
@@ -254,6 +253,16 @@ fn the_pop_matches_the_registered_count_for_every_arity() {
             outcome.eax
         );
     }
+}
+
+#[test]
+fn the_pop_matches_the_registered_count_for_every_arity_below_six() {
+    check_pops(0..6);
+}
+
+#[test]
+fn the_pop_matches_the_registered_count_for_every_arity_from_six() {
+    check_pops(6..u8::MAX);
 }
 
 /// The mutation, injected through the public API rather than by editing the

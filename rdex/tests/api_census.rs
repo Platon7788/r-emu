@@ -1160,7 +1160,7 @@ const UNNAMED_CEILING: usize = 19;
 /// on any total: a sweep maximises exactly that quantity and a hand-written
 /// test minimises it. Both halves of the gap are measured. The largest
 /// legitimate value on this tree is **1** — `win32_abi_test.rs`, whose
-/// `the_pop_matches_the_registered_count_for_every_arity` picks one name per
+/// `check_pops` picks one name per
 /// registered argument count out of `registered_abis()`, and there are six
 /// distinct stdcall arities (0 to 5), so that pattern's structural maximum is
 /// six. **8** is where the ceiling sits: above the structural maximum of the
