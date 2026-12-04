@@ -474,19 +474,31 @@ fn answers(build: &Build) -> Vec<Emulated> {
 
 const CHILD: &str = "RDEX_EMULATE_PILOT_CHILD";
 
-/// Twice in one environment, in a new one, and in another process.
 #[test]
-fn the_same_call_gives_the_same_answer() {
+fn a_decryptor_called_again_gives_the_same_answer() {
+    same_answers(
+        "a_decryptor_called_again_gives_the_same_answer",
+        decryptors(),
+    );
+}
+
+#[test]
+fn a_writer_called_again_gives_the_same_answer() {
+    same_answers("a_writer_called_again_gives_the_same_answer", writes());
+}
+
+/// Twice in one environment, in a new one, and in another process, which runs `test`.
+fn same_answers(test: &str, builds: impl Iterator<Item = &'static Build>) {
     if let Some(dll) = std::env::var_os(CHILD) {
         let answers = format!("{:?}", answers(&Build::new(Path::new(&dll))));
         std::fs::write(Path::new(&dll).with_extension("answers"), answers).unwrap();
         return;
     }
-    for build in builds() {
+    for build in builds {
         let here = answers(build);
         assert_eq!(here, answers(build), "{}", build.name);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "the_same_call_gives_the_same_answer"])
+            .args(["--exact", test])
             .env(CHILD, &build.dll)
             .status()
             .unwrap();

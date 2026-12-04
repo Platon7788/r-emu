@@ -1518,8 +1518,14 @@ pub enum LaneCross {
 pub struct Case {
     pub name: String,
     pub insn: Vec<u8>,
-    /// See [`Case::reads_fip`].
-    reads_fip: bool,
+    /// The hardware is asked until it gives the same answer twice.
+    ///
+    /// Set for every x87 case. One may report the x87 instruction pointer,
+    /// which a task switch can erase: an AMD host restores it as zero unless an
+    /// exception is pending (measured on a loaded 9950X3D: 20 of 3,000 runs of
+    /// two such cases, and none of 300 on an idle one). What the instruction
+    /// itself answers repeats.
+    repeated: bool,
     /// Flags the SDM defines for this instruction. Bits left out are
     /// architecturally undefined: hardware produces *some* value for them, but
     /// no emulator is wrong for producing a different one, so comparing them
@@ -1738,7 +1744,7 @@ impl Case {
             ieee_inputs: false,
             memory_operands: false,
             implicit_pointer: None,
-            reads_fip: false,
+            repeated: false,
             wide: false,
             mode32: false,
             bcd: None,
@@ -2154,6 +2160,7 @@ impl Case {
             kind: LaneKind::Float,
             ieee_inputs: true,
             memory_operands: true,
+            repeated: true,
             lanes,
             ..Self::new(name, insn)
         }
@@ -2173,16 +2180,6 @@ impl Case {
             mode32: true,
             ..Self::x87(name, lanes, insn)
         }
-    }
-
-    /// The case reports the x87 instruction pointer, which a task switch can
-    /// erase: an AMD host restores it as zero unless an exception is pending
-    /// (measured on a loaded 9950X3D: 13 of 1,500 runs of two such cases, and
-    /// none of 300 on an idle one). So the hardware is asked until it gives
-    /// the same answer twice. The answer of the instruction itself repeats.
-    pub fn reads_fip(mut self) -> Self {
-        self.reads_fip = true;
-        self
     }
 
     /// Declare that this case reads a vector operand out of the scratch page,
@@ -4725,7 +4722,7 @@ impl Harness {
             }
 
             let (mut native, mut native_stack) = self.oracle.run(&input, &stack);
-            if case.reads_fip {
+            if case.repeated {
                 for _ in 0..8 {
                     let (again, again_stack) = self.oracle.run(&input, &stack);
                     let same = again.gpr == native.gpr && again_stack == native_stack;

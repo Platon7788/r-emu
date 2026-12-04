@@ -2380,8 +2380,7 @@ fn store_environment_reports_the_state_and_the_instruction_pointer() {
         // SUB is what makes R14 comparable, and it writes the flags; they are
         // its flags rather than anything x87 computed, so there is nothing to
         // compare.
-        .defined(0)
-        .reads_fip(),
+        .defined(0),
         // Which instructions update FIP at all. The engine keeps a list
         // (`updates_fpu_instruction_pointer` in `engine.rs`) and every entry on
         // it is a claim about the hardware, so the two additions that came with
@@ -2423,7 +2422,6 @@ fn fip_case(name: &'static str, op: fn(&mut CodeAssembler) -> Result<(), IcedErr
         }),
     )
     .defined(0)
-    .reads_fip()
 }
 
 // ---------------------------------------------------------------------------

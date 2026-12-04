@@ -54,9 +54,13 @@ pub(super) enum Profile {
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
-        for attempt in 0..128 {
+        // Never a name this process used before: Windows refuses to create a
+        // directory while a removed one of that name is still going away.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        for _ in 0..128 {
+            let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path =
-                std::env::temp_dir().join(format!("fixed_whp-{}-{attempt}", std::process::id()));
+                std::env::temp_dir().join(format!("fixed_whp-{}-{number}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Self(path),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
