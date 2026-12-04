@@ -569,3 +569,69 @@ EXPORT s_two_views(unsigned char *out) {
     MapViewOfFile(a, FILE_MAP_READ, 0, 0, 0);
     return 1;
 }
+
+EXPORT s_heaps(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    FILETIME time = {0, 0};
+    HANDLE heap = HeapCreate(0, 0, 0);
+    char *block = HeapAlloc(heap, 0, 10);
+    n[0] = HeapValidate(heap, 0, block);
+    n[1] = HeapValidate(heap, 0, block + 1);
+    n[2] = HeapSetInformation(NULL, HeapEnableTerminationOnCorruption, NULL, 0);
+    n[3] = HeapQueryInformation(heap, HeapCompatibilityInformation, n + 4, 4, NULL);
+    n[5] = HeapDestroy(heap);
+    GetSystemTimePreciseAsFileTime(&time);
+    n[6] = time.dwHighDateTime != 0;
+    return 1;
+}
+
+EXPORT s_another_heap(unsigned char *out) {
+    return HeapFree(GetProcessHeap(), 0, HeapAlloc(HeapCreate(0, 0, 0), 0, 10));
+}
+
+EXPORT s_plain(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HANDLE process = (HANDLE)-1, thread = (HANDLE)-2;
+    SYSTEM_INFO info;
+    n[0] = MulDiv(-7, 3, 2);
+    n[1] = CompareStringOrdinal(L"a", -1, L"B", 1, TRUE);
+    n[2] = GetExitCodeProcess(process, n + 3);
+    n[4] = GetExitCodeThread(thread, n + 5);
+    n[6] = GetProcessId(process) != 0 && GetThreadId(thread) != 0;
+    n[7] = FlushInstructionCache(process, NULL, 0);
+    GetNativeSystemInfo(&info);
+    n[8] = info.wProcessorArchitecture;
+    n[9] = SetHandleCount(20);
+    n[10] = (DWORD)GetLargePageMinimum();
+    return 1;
+}
+
+EXPORT s_priority(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HANDLE process = (HANDLE)-1, thread = (HANDLE)-2;
+    DWORD_PTR own, all;
+    FILETIME times[4];
+    n[0] = SetThreadPriority(thread, -2);
+    n[1] = GetThreadPriority(thread);
+    n[2] = SetThreadPriority(thread, 3);
+    n[3] = GetPriorityClass(process);
+    n[4] = SetThreadExecutionState(ES_CONTINUOUS);
+    n[5] = ProcessIdToSessionId(GetCurrentProcessId(), n + 6);
+    n[7] = GetProcessAffinityMask(process, &own, &all);
+    n[8] = (DWORD)(own + all);
+    n[9] = GetProcessTimes(process, times, times + 1, times + 2, times + 3);
+    n[10] = DisableThreadLibraryCalls(NULL);
+    return 1;
+}
+
+EXPORT s_language(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = GetThreadLocale();
+    n[1] = GetUserDefaultLCID();
+    n[2] = GetSystemDefaultLCID();
+    n[3] = GetUserDefaultLangID();
+    n[4] = GetSystemDefaultLangID();
+    n[5] = GetUserDefaultUILanguage();
+    n[6] = GetSystemDefaultUILanguage();
+    return 1;
+}

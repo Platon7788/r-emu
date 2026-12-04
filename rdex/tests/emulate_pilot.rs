@@ -1124,6 +1124,93 @@ fn two_views_of_bytes_that_change_end_the_run() {
     }
 }
 
+/// What `function` does without a world, when it calls `all` and nothing else.
+fn plain(function: &str, all: &[&str]) -> Vec<Emulated> {
+    let worlds = builds().iter().filter(|b| b.name.starts_with("world"));
+    let run = |build: &Build| {
+        let run = build.run(function);
+        assert_eq!(run.ending, ProbeEnding::Returned, "{}", build.name);
+        let called: BTreeSet<&str> = run.calls.iter().map(|call| call.name.as_str()).collect();
+        assert_eq!(called, all.iter().copied().collect(), "{}", build.name);
+        run
+    };
+    worlds.map(run).collect()
+}
+
+#[test]
+fn a_program_can_have_heaps_of_its_own() {
+    let apis = [
+        "GetSystemTimePreciseAsFileTime",
+        "HeapAlloc",
+        "HeapCreate",
+        "HeapDestroy",
+        "HeapQueryInformation",
+        "HeapSetInformation",
+        "HeapValidate",
+    ];
+    for run in plain("s_heaps", &apis) {
+        assert_eq!(numbers(&run), [1, 0, 1, 1, 2, 1, 1]);
+    }
+    for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+        let ending = format!("{:?}", build.run("s_another_heap").ending);
+        assert!(ending.contains("NotALiveBlock"), "{}: {ending}", build.name);
+    }
+}
+
+#[test]
+fn some_answers_need_no_world() {
+    let apis = [
+        "CompareStringOrdinal",
+        "FlushInstructionCache",
+        "GetExitCodeProcess",
+        "GetExitCodeThread",
+        "GetLargePageMinimum",
+        "GetNativeSystemInfo",
+        "GetProcessId",
+        "GetThreadId",
+        "MulDiv",
+        "SetHandleCount",
+    ];
+    for run in plain("s_plain", &apis) {
+        let expected = [-11i32 as u32, 1, 1, 259, 1, 259, 1, 1, 9, 20, 2 << 20];
+        assert_eq!(numbers(&run), expected);
+    }
+}
+
+#[test]
+fn a_world_schedules_one_thread() {
+    let apis = [
+        "SetThreadPriority",
+        "GetThreadPriority",
+        "GetPriorityClass",
+        "SetThreadExecutionState",
+        "ProcessIdToSessionId",
+        "GetProcessAffinityMask",
+        "GetProcessTimes",
+        "DisableThreadLibraryCalls",
+    ];
+    for (_, run) in with_a_world("s_priority", &apis, ProbeEnding::Returned) {
+        let expected = [1, -2i32 as u32, 0, 0x20, 1 << 31, 1, 1, 1, 2, 1, 1];
+        assert_eq!(numbers(&run), expected);
+    }
+}
+
+#[test]
+fn a_world_speaks_english() {
+    let apis = [
+        "GetThreadLocale",
+        "GetUserDefaultLCID",
+        "GetSystemDefaultLCID",
+        "GetUserDefaultLangID",
+        "GetSystemDefaultLangID",
+        "GetUserDefaultUILanguage",
+        "GetSystemDefaultUILanguage",
+    ];
+    for (_, run) in with_a_world("s_language", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0x409; 7]);
+    }
+}
+
 #[test]
 fn a_world_lets_a_program_end() {
     for (function, api, code) in [

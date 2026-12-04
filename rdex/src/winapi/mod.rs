@@ -230,12 +230,14 @@ pub mod etw;
 pub mod exceptions;
 pub mod fls;
 pub mod heap;
+mod heaps;
 pub mod last_error;
 pub mod loader;
 pub mod local_heap;
 pub mod memory;
 pub mod ntstatus;
 pub mod object;
+mod plain;
 mod record;
 pub mod resources;
 pub mod shim_abi;
@@ -2125,6 +2127,8 @@ impl WindowsEnvironment {
             .iter()
             .chain(waits::HANDLERS)
             .chain(timers::HANDLERS)
+            .chain(heaps::HANDLERS)
+            .chain(plain::HANDLERS)
         {
             self.register(name, *abi, *handler)?;
         }
@@ -3118,7 +3122,9 @@ mod heap_api {
 
         let zero = flags & HEAP_ZERO_MEMORY != 0;
         let (engine, state) = call.split();
-        Ok(state.heap.allocate(engine, size, zero)?.unwrap_or(0))
+        let block = state.heap.allocate(engine, size, zero)?;
+        state.heap.give(handle, block);
+        Ok(block.unwrap_or(0))
     }
 
     /// `BOOLEAN RtlFreeHeap(HANDLE HeapHandle, ULONG Flags, PVOID BaseAddress)`,
@@ -3139,7 +3145,8 @@ mod heap_api {
             return Ok(1);
         }
 
-        if call.state_mut().heap.free(address) {
+        let heap = &mut call.state_mut().heap;
+        if heap.has(handle, address) && heap.free(address) {
             Ok(1)
         } else {
             Err(call.refuse(
@@ -3182,7 +3189,8 @@ mod heap_api {
         if address == 0 {
             return Ok(0);
         }
-        if !call.state().heap.is_live(address) {
+        let heap = &call.state().heap;
+        if !heap.is_live(address) || !heap.has(handle, address) {
             return Err(call.refuse(
                 ShimRefusalReason::NotALiveBlock,
                 format!(
@@ -3197,10 +3205,10 @@ mod heap_api {
         let zero = flags & HEAP_ZERO_MEMORY != 0;
         let in_place_only = flags & HEAP_REALLOC_IN_PLACE_ONLY != 0;
         let (engine, state) = call.split();
-        Ok(state
-            .heap
-            .reallocate(engine, address, size, zero, in_place_only)?
-            .unwrap_or(0))
+        let heap = &mut state.heap;
+        let block = heap.reallocate(engine, address, size, zero, in_place_only)?;
+        heap.give(handle, block);
+        Ok(block.unwrap_or(0))
     }
 
     /// `SIZE_T HeapSize(HANDLE hHeap, DWORD dwFlags, LPCVOID lpMem)`.

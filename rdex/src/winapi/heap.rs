@@ -21,7 +21,7 @@
 //! tail or a zero page rather than a plausible header. That is the accepted
 //! cost, and it fails visibly rather than quietly.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Permission, Result};
@@ -79,6 +79,8 @@ pub struct HeapAllocator {
     /// Returned blocks available for reuse, as `(address, size)`, where the
     /// size is the *committed* one — the bytes the block really occupies.
     free: Vec<(u64, u64)>,
+    /// The heaps the program made, by handle, and the blocks of each.
+    made: BTreeMap<u64, BTreeSet<u64>>,
 }
 
 /// What a live block records.
@@ -139,6 +141,7 @@ impl HeapAllocator {
             installed: false,
             live: HashMap::new(),
             free: Vec::new(),
+            made: BTreeMap::new(),
         }
     }
 
@@ -193,7 +196,41 @@ impl HeapAllocator {
     /// usual way a guest ends up with one is a `GetProcessHeap` whose result was
     /// never checked, and servicing it would hide that.
     pub fn owns_handle(&self, handle: u64) -> bool {
-        self.installed && handle == self.base
+        self.installed && (handle == self.base || self.made.contains_key(&handle))
+    }
+
+    /// Make a heap: its handle, if there is room for one.
+    pub(super) fn create(&mut self, engine: &mut GuestEngine) -> Result<Option<u64>> {
+        let handle = self.allocate(engine, HEAP_GRANULARITY, true)?;
+        self.made
+            .extend(handle.map(|handle| (handle, BTreeSet::new())));
+        Ok(handle)
+    }
+
+    /// Free a heap the program made, and all that is in it.
+    pub(super) fn destroy(&mut self, handle: u64) -> bool {
+        let Some(blocks) = self.made.remove(&handle) else {
+            return false;
+        };
+        for block in blocks {
+            self.free(block);
+        }
+        self.free(handle)
+    }
+
+    /// Note that a block is in the heap `handle`.
+    pub(super) fn give(&mut self, handle: u64, block: Option<u64>) {
+        if let Some(blocks) = self.made.get_mut(&handle) {
+            blocks.extend(block);
+        }
+    }
+
+    /// Whether a block may be in the heap `handle`.
+    pub(super) fn has(&self, handle: u64, block: u64) -> bool {
+        match self.made.get(&handle) {
+            Some(blocks) => blocks.contains(&block),
+            None => !self.made.values().any(|blocks| blocks.contains(&block)),
+        }
     }
 
     /// Whether `address` is the start of a block the guest currently owns.
@@ -390,6 +427,9 @@ impl HeapAllocator {
     /// handed out, or freed it twice — a real bug in the code under analysis,
     /// and the caller should surface it rather than shrug.
     pub fn free(&mut self, address: u64) -> bool {
+        for blocks in self.made.values_mut() {
+            blocks.remove(&address);
+        }
         match self.live.remove(&address) {
             Some(block) => {
                 // The committed size, not the request: the tail the splitter

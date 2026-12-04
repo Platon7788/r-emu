@@ -256,3 +256,8 @@ fn files_are_in_memory_as_on_windows() {
 fn a_program_ends_as_on_windows() {
     compare("endings");
 }
+
+#[test]
+fn small_answers_are_those_of_windows() {
+    compare("small");
+}

@@ -211,6 +211,7 @@ pub(crate) struct WorldState {
     random: u64,
     /// What `SetErrorMode` and `SetThreadStackGuarantee` were given.
     error_mode: u32,
+    priority: u32,
     stack_guarantee: u32,
     /// What to call when the program starts and ends, by the module it is in.
     #[cfg(feature = "emulate")]
@@ -369,6 +370,7 @@ pub(crate) fn install<'a>(
         interrupts: Vec::new(),
         random: 0,
         error_mode: 0,
+        priority: 0,
         stack_guarantee: 0,
         callbacks: Default::default(),
         ends_libraries: false,

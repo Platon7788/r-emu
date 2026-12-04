@@ -4,6 +4,8 @@
 use remu64::Result;
 
 use super::{ApiCall, Row, ShimAbi, give, place, probe_work, world_of};
+use crate::winapi::clock::EMULATED_EPOCH_FILETIME;
+use crate::winapi::environment::get_current_process_id;
 use crate::winapi::record::Record;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -189,6 +191,85 @@ fn is_wow64(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(1)
 }
 
+/// `BOOL SetThreadPriority(HANDLE, int)`.
+fn set_priority(call: &mut ApiCall<'_>) -> Result<u64> {
+    let priority = call.arg_u32(1)?;
+    if !matches!(priority as i32, -15 | -2..=2 | 15) {
+        call.set_last_error(ERROR_INVALID_PARAMETER)?;
+        return Ok(0);
+    }
+    world_of(call).priority = priority;
+    Ok(1)
+}
+
+/// `int GetThreadPriority(HANDLE)`.
+fn priority(call: &mut ApiCall<'_>) -> Result<u64> {
+    Ok(world_of(call).priority.into())
+}
+
+/// `DWORD GetPriorityClass(HANDLE)`: a normal one.
+fn priority_class(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
+    Ok(0x20)
+}
+
+/// `EXECUTION_STATE SetThreadExecutionState(EXECUTION_STATE)`: as it was.
+fn execution_state(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
+    Ok(0x8000_0000)
+}
+
+/// `BOOL ProcessIdToSessionId(DWORD, DWORD *)`.
+fn session(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (asked, to) = (call.arg_u32(0)?, call.arg(1)?);
+    world_of(call);
+    if u64::from(asked) != get_current_process_id(call)? {
+        return Err(call.fail("another process is not modelled"));
+    }
+    probe_work::write(call.engine(), to, &1u32.to_le_bytes())?;
+    Ok(1)
+}
+
+/// `BOOL GetProcessAffinityMask(HANDLE, PDWORD_PTR, PDWORD_PTR)`: one processor.
+fn affinity(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (own, all) = (call.arg(1)?, call.arg(2)?);
+    world_of(call);
+    call.write_pointer(own, 1)?;
+    call.write_pointer(all, 1)?;
+    Ok(1)
+}
+
+/// `BOOL GetProcessTimes(HANDLE, LPFILETIME made, … ended, … kernel, … user)`.
+fn process_times(call: &mut ApiCall<'_>) -> Result<u64> {
+    let process = call.arg_handle(0)?;
+    if process != super::CURRENT_PROCESS_HANDLE {
+        return Err(call.fail("another process is not modelled"));
+    }
+    world_of(call);
+    // The clock starts with the program.
+    let used = call.engine().cpu.tsc;
+    for (n, time) in [EMULATED_EPOCH_FILETIME, 0, 0, used]
+        .into_iter()
+        .enumerate()
+    {
+        let to = call.arg(n + 1)?;
+        probe_work::write(call.engine(), to, &time.to_le_bytes())?;
+    }
+    Ok(1)
+}
+
+/// The language of the machine and the program: English (United States).
+fn language(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
+    Ok(0x409)
+}
+
+/// `BOOL DisableThreadLibraryCalls(HMODULE)`: there is no other thread to tell of.
+fn one(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
+    Ok(1)
+}
+
 /// What Windows in English says an error is.
 const MESSAGES: &[(u32, &str)] = &[
     (0, "The operation completed successfully."),
@@ -270,6 +351,25 @@ pub(super) const ROWS: &[Row] = &[
         stack_guarantee,
     ),
     ("SwitchToThread", ShimAbi::stdcall(0), nothing),
+    ("SetThreadPriority", ShimAbi::stdcall(2), set_priority),
+    ("GetThreadPriority", ShimAbi::stdcall(1), priority),
+    ("GetPriorityClass", ShimAbi::stdcall(1), priority_class),
+    (
+        "SetThreadExecutionState",
+        ShimAbi::stdcall(1),
+        execution_state,
+    ),
+    ("ProcessIdToSessionId", ShimAbi::stdcall(2), session),
+    ("GetProcessAffinityMask", ShimAbi::stdcall(3), affinity),
+    ("GetProcessTimes", ShimAbi::stdcall(5), process_times),
+    ("GetThreadLocale", ShimAbi::stdcall(0), language),
+    ("GetUserDefaultLCID", ShimAbi::stdcall(0), language),
+    ("GetSystemDefaultLCID", ShimAbi::stdcall(0), language),
+    ("GetUserDefaultLangID", ShimAbi::stdcall(0), language),
+    ("GetSystemDefaultLangID", ShimAbi::stdcall(0), language),
+    ("GetUserDefaultUILanguage", ShimAbi::stdcall(0), language),
+    ("GetSystemDefaultUILanguage", ShimAbi::stdcall(0), language),
+    ("DisableThreadLibraryCalls", ShimAbi::stdcall(1), one),
     ("SetThreadDescription", ShimAbi::stdcall(2), nothing),
     ("IsWow64Process", ShimAbi::stdcall(2), is_wow64),
 ];
