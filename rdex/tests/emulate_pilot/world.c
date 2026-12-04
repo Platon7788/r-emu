@@ -1915,3 +1915,27 @@ EXPORT s_exit_process(unsigned char *out) {
     RtlExitUserProcess(6);
     return 1;
 }
+
+/* Bytes written as text, and packed ones. */
+#include <wincrypt.h>
+#pragma comment(lib, "crypt32")
+NTSYSAPI LONG NTAPI RtlDecompressBuffer(USHORT, void *, ULONG, const void *, ULONG, ULONG *);
+
+EXPORT s_codes(unsigned char *out) {
+    static const BYTE packed[] = {0x05, 0xb0, 0x08, 'a', 'b', 'c', 0x0c, 0x20, 0, 0};
+    DWORD *n = (DWORD *)out, size = 4;
+    char text[20];
+    WCHAR wide[20];
+    CryptStringToBinaryA("YWJjZA==", 0, CRYPT_STRING_BASE64, out, &size, NULL, NULL);
+    size = 4;
+    CryptStringToBinaryW(L"61 62 63 64", 0, CRYPT_STRING_HEX, out + 4, &size, NULL, NULL);
+    size = 20;
+    CryptBinaryToStringA(out, 4, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, text, &size);
+    n[2] = size == 8 && !lstrcmpA(text, "YWJjZA==");
+    size = 20;
+    CryptBinaryToStringW(out, 4, CRYPT_STRING_HEXRAW | CRYPT_STRING_NOCRLF, wide, &size);
+    n[3] = size == 8 && wide[7] == '4';
+    n[4] = RtlDecompressBuffer(COMPRESSION_FORMAT_LZNT1, text, 20, packed, sizeof packed, &size);
+    n[5] = size == 18 && text[17] == 'c';
+    return 1;
+}

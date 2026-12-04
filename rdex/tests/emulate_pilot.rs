@@ -2072,6 +2072,22 @@ fn programs_go_round_the_usual_functions() {
 }
 
 #[test]
+fn hidden_data_is_decoded() {
+    let apis = [
+        "CryptStringToBinaryA",
+        "CryptStringToBinaryW",
+        "CryptBinaryToStringA",
+        "CryptBinaryToStringW",
+        "RtlDecompressBuffer",
+        "lstrcmpA",
+    ];
+    for run in plain("s_codes", &apis) {
+        let text = u32::from_le_bytes(*b"abcd");
+        assert_eq!(numbers(&run), [text, text, 1, 1, 0, 1]);
+    }
+}
+
+#[test]
 fn a_program_walks_its_heap() {
     for run in plain(
         "s_heap_walk",

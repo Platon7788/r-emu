@@ -222,6 +222,7 @@
 //! different language handler.
 
 pub mod clock;
+mod codes;
 pub mod context;
 mod counted;
 pub mod crt;
@@ -2199,6 +2200,7 @@ impl WindowsEnvironment {
             .chain(counted::HANDLERS)
             .chain(own_memory::HANDLERS)
             .chain(native::HANDLERS)
+            .chain(codes::HANDLERS)
             .chain(object::HANDLERS)
             .chain(world::languages::HANDLERS)
             .chain(world::sids::HANDLERS)

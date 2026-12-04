@@ -278,6 +278,11 @@ fn programs_go_round_the_usual_functions() {
 }
 
 #[test]
+fn hidden_data_is_decoded() {
+    compare("codes");
+}
+
+#[test]
 fn structures_are_written_at_the_programs_own_pointer_size() {
     compare("structures");
 }
