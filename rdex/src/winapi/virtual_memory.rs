@@ -270,6 +270,13 @@ impl VirtualRegions {
     }
 
     /// Whether `bytes` more may be committed under `max_commit`.
+    /// The reservation `address` is in: where it starts and its size; nothing for a
+    /// view of a file.
+    pub(super) fn reserved(&self, address: u64) -> Option<(u64, u64)> {
+        let (base, reservation) = self.reservation_at(address)?;
+        (!reservation.mapped).then_some((*base, reservation.size))
+    }
+
     fn may_commit(&self, bytes: u64) -> bool {
         let committed: usize = self.reservations.values().map(|r| r.committed.len()).sum();
         (committed as u64 * PAGE).saturating_add(bytes) <= self.max_commit
@@ -452,7 +459,17 @@ pub fn virtual_alloc(call: &mut ApiCall<'_>) -> Result<u64> {
     let size = call.arg(1)?;
     let allocation_type = call.arg_u32(2)?;
     let protect = call.arg_u32(3)?;
+    allocate(call, address, size, allocation_type, protect)
+}
 
+/// [`virtual_alloc`] with these arguments.
+pub(super) fn allocate(
+    call: &mut ApiCall<'_>,
+    address: u64,
+    size: u64,
+    allocation_type: u32,
+    protect: u32,
+) -> Result<u64> {
     if size == 0 {
         return fail_with(call, ERROR_INVALID_PARAMETER, 0);
     }
@@ -610,7 +627,11 @@ pub fn virtual_free(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
     let size = call.arg(1)?;
     let free_type = call.arg_u32(2)?;
+    free(call, address, size, free_type)
+}
 
+/// [`virtual_free`] with these arguments.
+pub(super) fn free(call: &mut ApiCall<'_>, address: u64, size: u64, free_type: u32) -> Result<u64> {
     let regions = &call.state().virtual_memory;
     if regions
         .reservation_at(address)
@@ -793,17 +814,10 @@ pub(super) fn query(call: &mut ApiCall<'_>, first: usize) -> Result<u64> {
     let buffer = call.arg(first + 1)?;
     let length = call.arg(first + 2)?;
 
-    let mut record = Record::new(&call.teb_layout());
-    let bytes = if record.width == 8 {
-        MEMORY_BASIC_INFORMATION_SIZE
-    } else {
-        0x1c
-    };
-    if length < bytes {
+    if length < facts_size(call) {
         return fail_with(call, ERROR_BAD_LENGTH, 0);
     }
-    let highest = highest_address(call);
-    if address > highest {
+    if address > highest_address(call) {
         return fail_with(call, ERROR_INVALID_PARAMETER, 0);
     }
     if buffer == 0 {
@@ -811,7 +825,23 @@ pub(super) fn query(call: &mut ApiCall<'_>, first: usize) -> Result<u64> {
         // to match; refusing is the failing direction.
         return fail_with(call, ERROR_INVALID_PARAMETER, 0);
     }
+    let bytes = facts_of(call, address)?;
+    super::probe_work::write(call.engine(), buffer, &bytes)?;
+    Ok(bytes.len() as u64)
+}
 
+/// How long a `MEMORY_BASIC_INFORMATION` is.
+pub(super) fn facts_size(call: &ApiCall<'_>) -> u64 {
+    match call.teb_layout().pointer_bytes() {
+        8 => MEMORY_BASIC_INFORMATION_SIZE,
+        _ => 0x1c,
+    }
+}
+
+/// The `MEMORY_BASIC_INFORMATION` of `address`, which the program can use.
+pub(super) fn facts_of(call: &mut ApiCall<'_>, address: u64) -> Result<Vec<u8>> {
+    let mut record = Record::new(&call.teb_layout());
+    let highest = highest_address(call);
     let page = address & !(PAGE - 1);
     let (engine, state) = call.split();
     let facts = facts_at(&state.virtual_memory, engine, page);
@@ -831,9 +861,7 @@ pub(super) fn query(call: &mut ApiCall<'_>, first: usize) -> Result<u64> {
     record.pointers(&[end - page]);
     record.numbers(&[facts.state, facts.protect, facts.kind]);
     record.pointers(&[]);
-    super::probe_work::write(call.engine(), buffer, &record.bytes)?;
-
-    Ok(bytes)
+    Ok(record.bytes)
 }
 
 #[cfg(test)]

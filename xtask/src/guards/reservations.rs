@@ -1081,6 +1081,18 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         1,
         "Trampolines::reserve for one import, bounded by the installed table's slot capacity; not a guest-sized buffer",
     ),
+    (
+        "winapi/world/libraries.rs",
+        "symbol, None",
+        1,
+        "Trampolines::reserve for one export, bounded by the installed table's slot capacity; not a guest-sized buffer",
+    ),
+    (
+        "winapi/world/system.rs",
+        "name, None",
+        1,
+        "Trampolines::reserve for one function called, bounded by the installed table's slot capacity; not a guest-sized buffer",
+    ),
     ("zero_fill.rs", "ranges.len()", 1, "ranges already held"),
     // --- task FUZZ fix round 1: the code after a mid-file test module
     // (review I1) and the `resize` / `repeat` forms (review M3) ---

@@ -212,7 +212,7 @@ pub(super) fn install<'a>(
         let own = own.filter_map(|symbol| Some((symbol.clone(), at(symbol)?)));
         (library.image.base(), own.collect())
     });
-    let system = System::new(state, &libraries);
+    let system = System::new(engine, state, &libraries);
     Ok((sorted.collect(), exports.collect(), system))
 }
 

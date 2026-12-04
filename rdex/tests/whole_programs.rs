@@ -166,7 +166,7 @@ fn compare_all(source: &str, runtime: &str, library: bool, pages: &'static [(&st
                 world = world.with_library(name, file);
             }
         }
-        if source == "by_hash" {
+        if ["by_hash", "direct"].contains(&source) {
             for name in ["ntdll.dll", "kernel32.dll", "KernelBase.dll"] {
                 world = world.with_system_library(name, of_windows(width, name));
             }
@@ -265,6 +265,11 @@ fn a_program_prints_and_ends_as_it_does_on_windows() {
 #[test]
 fn functions_are_found_by_hash() {
     compare("by_hash");
+}
+
+#[test]
+fn programs_make_system_calls_themselves() {
+    compare("direct");
 }
 
 #[test]

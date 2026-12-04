@@ -2989,6 +2989,10 @@ pub const EMULATE_MAX_RETURNED_CEILING: usize = 64 << 20;
 pub const EMULATE_MAX_TRACE: usize = 64 << 20;
 /// Bytes whose origin one call asks for: 4,096. Each may have a record.
 pub const EMULATE_MAX_ORIGIN: u64 = 4096;
+/// The largest section alignment of an image that `EmulationEnvironment::program_file`
+/// writes: 1 MiB. The file says it, and up to that much is added to it twice.
+#[cfg(feature = "emulate")]
+pub(crate) const MAX_PROGRAM_FILE_ALIGNMENT: usize = 1 << 20;
 
 /// The default number of coalesced write ranges one report lists: 4,096;
 /// past it the report counts them (`writes_truncated`, `PE0340`), so the

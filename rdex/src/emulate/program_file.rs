@@ -3,6 +3,7 @@
 use super::{EmulateOptions, EmulationEnvironment, SavedState};
 use crate::cancel::{Checkpoint, PER_READ};
 use crate::function_probe::ProbeRefusal;
+use crate::limits::MAX_PROGRAM_FILE_ALIGNMENT;
 use crate::pe_imports::{ImportName, PeImport, ThunkWidth};
 use crate::pe_imports_rebuild::ImportDirectoryBuilder;
 use crate::winapi::probe_trail::{bytes_at, read_any};
@@ -31,8 +32,6 @@ struct Headers {
 const FILE_RELOCS_STRIPPED: u16 = 1;
 const DLL_HIGH_ENTROPY_VA: u16 = 0x20;
 const DLL_DYNAMIC_BASE: u16 = 0x40;
-/// The file says how its sections are aligned, and that much may be added to it.
-const MAX_ALIGNMENT: usize = 1 << 20;
 const SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 impl Headers {
@@ -150,7 +149,7 @@ fn write(
     headers.sections = pe + 24 + usize::from(headers.u16(pe + 20)?);
     let sections = headers.sections()?;
     let alignment = headers.u32(pe + 56)? as usize;
-    if !(1..=MAX_ALIGNMENT).contains(&alignment) {
+    if !(1..=MAX_PROGRAM_FILE_ALIGNMENT).contains(&alignment) {
         return None;
     }
     let grow = |image: &mut Vec<u8>| {

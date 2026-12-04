@@ -19,11 +19,16 @@ pub(crate) struct System {
     /// The first address of these libraries, and the one after the last.
     range: (u64, u64),
     functions: Arc<BTreeMap<u64, (Arc<str>, String)>>,
+    /// The system calls of `ntdll.dll`, by number.
+    services: Arc<BTreeMap<u32, String>>,
 }
 
+/// How `ntdll.dll` makes a system call: `mov r10, rcx`, `mov eax, number`.
+const SERVICE: [u8; 4] = [0x4c, 0x8b, 0xd1, 0xb8];
+
 impl System {
-    pub(super) fn new(state: &WinEnvState, libraries: &[Library]) -> Self {
-        let mut functions = BTreeMap::new();
+    pub(super) fn new(engine: &GuestEngine, state: &WinEnvState, libraries: &[Library]) -> Self {
+        let (mut functions, mut services) = (BTreeMap::new(), BTreeMap::new());
         let mut range = (u64::MAX, 0);
         let answered = |name: &str| {
             let at = state.trampolines.address_of(name);
@@ -39,6 +44,14 @@ impl System {
                     continue;
                 };
                 let at = base + u64::from(*rva);
+                let mut code = [0; 8];
+                if symbol.starts_with("Nt")
+                    && engine.memory.read(at, &mut code).is_ok()
+                    && let Some([a, b, c, d]) = code.strip_prefix(&SERVICE)
+                {
+                    let number = u32::from_le_bytes([*a, *b, *c, *d]);
+                    services.insert(number, symbol.clone());
+                }
                 // One address can have many names: the best is one rdex answers, and
                 // the worst a number, which comes first.
                 let known = functions.get(&at);
@@ -48,8 +61,11 @@ impl System {
                 }
             }
         }
-        let functions = Arc::new(functions);
-        Self { range, functions }
+        Self {
+            range,
+            functions: Arc::new(functions),
+            services: Arc::new(services),
+        }
     }
 
     /// Every function: its library, its name and its address.
@@ -81,11 +97,39 @@ impl WindowsEnvironment {
             Some(_) => format!("{library}{name}"),
             None => name,
         };
-        let state = &mut self.state;
-        let answer = state.trampolines.reserve(&name, None)?;
-        state.run_records.bind_library(answer, &library);
+        let answer = self.go_to(engine, &name, &library)?;
+        self.state.run_records.redirected = Some(answer);
+        Ok(true)
+    }
+
+    /// Go to what answers this function.
+    fn go_to(&mut self, engine: &mut GuestEngine, name: &str, library: &str) -> Result<u64> {
+        let answer = self.state.trampolines.reserve(name, None)?;
+        self.state.run_records.bind_library(answer, library);
         engine.try_reg_write(Register::RIP, answer)?;
-        state.run_records.redirected = Some(answer);
+        Ok(answer)
+    }
+
+    /// The program made system call `number` itself, and returns right after it:
+    /// the function of `ntdll.dll` that makes it answers.
+    pub(in crate::winapi) fn enters_service(
+        &mut self,
+        engine: &mut GuestEngine,
+        number: u64,
+    ) -> Result<bool> {
+        const RET: u8 = 0xc3;
+        let world = self.state.run_records.world.as_ref();
+        let services = world.map(|world| Arc::clone(&world.system.services));
+        let number = u32::try_from(number).ok();
+        let name = number.and_then(|number| services.as_ref()?.get(&number));
+        let next = engine.try_reg_read(Register::RIP)?;
+        let Some(name) = name.filter(|_| engine.memory.read_u8(next).is_ok_and(|b| b == RET))
+        else {
+            return Ok(false);
+        };
+        let first = engine.try_reg_read(Register::R10)?;
+        engine.try_reg_write(Register::RCX, first)?;
+        self.go_to(engine, name, "ntdll.dll")?;
         Ok(true)
     }
 }
@@ -141,7 +185,7 @@ pub(super) fn tell_loader(
         }
     }));
 
-    let pointer = u64::from(layout.pointer_bytes());
+    let pointer = layout.pointer_bytes();
     let heads = allocate(engine, state, 0x60)?;
     // Where the three lists start.
     let list = |n: u64| heads + if wide { 0x10 } else { 0x0c } + 2 * n * pointer;

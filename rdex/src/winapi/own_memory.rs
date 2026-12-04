@@ -3,8 +3,9 @@
 use remu64::memory::MemoryTrait;
 use remu64::{Permission, Result};
 
+use super::memory::page_permission;
 use super::world::Row;
-use super::{ApiCall, CURRENT_PROCESS_HANDLE, ShimAbi, probe_work, virtual_memory};
+use super::{ApiCall, CURRENT_PROCESS_HANDLE, ShimAbi, last_error_api, probe_work, virtual_memory};
 
 const PARTIAL_COPY: u32 = 299;
 const NO_ACCESS: u32 = 998;
@@ -83,7 +84,107 @@ fn query(call: &mut ApiCall<'_>) -> Result<u64> {
     virtual_memory::query(call, 1)
 }
 
+const INFO_LENGTH_MISMATCH: u64 = 0xc000_0004;
+const INVALID_PARAMETER: u64 = 0xc000_000d;
+const NO_MEMORY: u64 = 0xc000_0017;
+const CONFLICTING_ADDRESSES: u64 = 0xc000_0018;
+const UNABLE_TO_FREE: u64 = 0xc000_001a;
+const INVALID_PAGE_PROTECTION: u64 = 0xc000_0045;
+const FREE_NOT_AT_BASE: u64 = 0xc000_009f;
+const MEMORY_NOT_ALLOCATED: u64 = 0xc000_00a0;
+const INVALID_PARAMETER_4: u64 = 0xc000_00f2;
+const COMMITMENT_LIMIT: u64 = 0xc000_012d;
+
+/// `NTSTATUS NtAllocateVirtualMemory(HANDLE, PVOID *, ULONG_PTR zeros, PSIZE_T, ULONG,
+/// ULONG)`. The last error stays as it was.
+fn nt_allocate(call: &mut ApiCall<'_>) -> Result<u64> {
+    check(call)?;
+    let (base_at, size_at) = (call.arg(1)?, call.arg(3)?);
+    let (kind, protect) = (call.arg_u32(4)?, call.arg_u32(5)?);
+    if call.arg(2)? != 0 {
+        return Err(call.fail("a limit of the address is not modelled"));
+    }
+    let (base, size) = (call.read_pointer(base_at)?, call.read_pointer(size_at)?);
+    if size == 0 || kind == 0 {
+        return Ok(INVALID_PARAMETER);
+    }
+    if page_permission(protect).is_none() {
+        return Ok(INVALID_PAGE_PROTECTION);
+    }
+    let before = last_error_api::get(call)? as u32;
+    let given = virtual_memory::allocate(call, base, size, kind, protect)?;
+    let error = last_error_api::get(call)? as u32;
+    call.set_last_error(before)?;
+    if given == 0 {
+        return Ok(match error {
+            8 => NO_MEMORY,
+            1455 => COMMITMENT_LIMIT,
+            _ => CONFLICTING_ADDRESSES,
+        });
+    }
+    let end = if base == 0 { given + size } else { base + size };
+    call.write_pointer(base_at, given)?;
+    call.write_pointer(size_at, end.next_multiple_of(PAGE) - given)?;
+    Ok(0)
+}
+
+/// `NTSTATUS NtFreeVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG)`.
+fn nt_free(call: &mut ApiCall<'_>) -> Result<u64> {
+    check(call)?;
+    let (base_at, size_at, kind) = (call.arg(1)?, call.arg(2)?, call.arg_u32(3)?);
+    let (asked, size) = (call.read_pointer(base_at)?, call.read_pointer(size_at)?);
+    let whole = match kind {
+        virtual_memory::MEM_RELEASE => true,
+        virtual_memory::MEM_DECOMMIT => false,
+        _ => return Ok(INVALID_PARAMETER_4),
+    };
+    let Some((start, length)) = call.state().virtual_memory.reserved(asked) else {
+        return Ok(MEMORY_NOT_ALLOCATED);
+    };
+    let base = asked - asked % PAGE;
+    let end = match size {
+        0 if base != start => return Ok(FREE_NOT_AT_BASE),
+        0 => start + length,
+        _ => asked.saturating_add(size).next_multiple_of(PAGE),
+    };
+    if end > start + length {
+        return Ok(UNABLE_TO_FREE);
+    }
+    if whole && (base, end) != (start, start + length) {
+        return Err(call.fail("a part of an allocation cannot be released"));
+    }
+    let size = if whole { 0 } else { end - base };
+    virtual_memory::free(call, base, size, kind)?;
+    call.write_pointer(base_at, base)?;
+    call.write_pointer(size_at, end - base)?;
+    Ok(0)
+}
+
+/// `NTSTATUS NtQueryVirtualMemory(HANDLE, PVOID, int kind, PVOID, SIZE_T, PSIZE_T)`.
+fn nt_query(call: &mut ApiCall<'_>) -> Result<u64> {
+    check(call)?;
+    let (address, to, length_at) = (call.arg(1)?, call.arg(3)?, call.arg(5)?);
+    if call.arg_u32(2)? != 0 {
+        return Err(call.fail("only the basic facts of memory are modelled"));
+    }
+    if call.arg(4)? < virtual_memory::facts_size(call) {
+        return Ok(INFO_LENGTH_MISMATCH);
+    }
+    if address > virtual_memory::highest_address(call) {
+        return Ok(INVALID_PARAMETER);
+    }
+    let facts = virtual_memory::facts_of(call, address)?;
+    probe_work::write(call.engine(), to, &facts)?;
+    if length_at != 0 {
+        call.write_pointer(length_at, facts.len() as u64)?;
+    }
+    Ok(0)
+}
+
 pub(super) const HANDLERS: &[Row] = &[
+    ("NtAllocateVirtualMemory", ShimAbi::stdcall(6), nt_allocate),
+    ("NtFreeVirtualMemory", ShimAbi::stdcall(4), nt_free),
+    ("NtQueryVirtualMemory", ShimAbi::stdcall(6), nt_query),
     ("ReadProcessMemory", ShimAbi::stdcall(5), read),
     ("WriteProcessMemory", ShimAbi::stdcall(5), write),
     ("VirtualQueryEx", ShimAbi::stdcall(4), query),

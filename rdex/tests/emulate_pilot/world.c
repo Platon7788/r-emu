@@ -1807,3 +1807,26 @@ EXPORT s_transfers(unsigned char *out) {
     n[7] = CancelSynchronousIo((HANDLE)-2);
     return 1;
 }
+
+/* Memory asked of the system itself. */
+LONG NTAPI NtAllocateVirtualMemory(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
+LONG NTAPI NtQueryVirtualMemory(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
+LONG NTAPI NtFreeVirtualMemory(HANDLE, void **, SIZE_T *, ULONG);
+
+EXPORT s_system_memory(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    MEMORY_BASIC_INFORMATION info;
+    HANDLE own = (HANDLE)(LONG_PTR)-1;
+    void *base = NULL;
+    SIZE_T size = 5000;
+    n[0] = NtAllocateVirtualMemory(own, &base, 0, &size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    n[1] = (DWORD)size;
+    *(DWORD *)base = 7;
+    n[2] = NtQueryVirtualMemory(own, base, 0, &info, sizeof info, NULL);
+    n[3] = (DWORD)info.RegionSize + info.Protect;
+    n[4] = *(DWORD *)base;
+    size = 0;
+    n[5] = NtFreeVirtualMemory(own, &base, &size, MEM_RELEASE);
+    n[6] = NtFreeVirtualMemory(own, &base, &size, MEM_RELEASE);
+    return 1;
+}

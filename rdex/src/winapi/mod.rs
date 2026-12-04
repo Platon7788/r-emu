@@ -1690,6 +1690,10 @@ impl WindowsEnvironment {
 
         if interrupt == SYSCALL_INTERRUPT {
             let number = engine.try_reg_read(Register::RAX)?;
+            #[cfg(feature = "emulate")]
+            if !self.syscalls.contains_key(&number) && self.enters_service(engine, number)? {
+                return Ok(());
+            }
             let status = self.dispatch_syscall_at(engine, number, site)?;
             engine.try_reg_write(Register::RAX, status)?;
         }

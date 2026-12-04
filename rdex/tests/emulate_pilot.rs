@@ -2019,6 +2019,19 @@ fn a_program_reads_and_patches_itself() {
 }
 
 #[test]
+fn the_system_gives_memory() {
+    let apis = [
+        "NtAllocateVirtualMemory",
+        "NtQueryVirtualMemory",
+        "NtFreeVirtualMemory",
+    ];
+    for run in plain("s_system_memory", &apis) {
+        let missing = 0xc000_00a0;
+        assert_eq!(numbers(&run), [0, 8192, 0, 8196, 7, 0, missing]);
+    }
+}
+
+#[test]
 fn a_program_walks_its_heap() {
     for run in plain(
         "s_heap_walk",
