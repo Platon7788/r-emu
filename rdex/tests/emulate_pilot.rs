@@ -472,7 +472,9 @@ fn with_a_world(
             "{what}"
         );
         let world = World::default().with_file(r"C:\given.txt", "given");
-        let run = env.call(&call.world(world), &options).unwrap();
+        let call = call.world(world);
+        let run = env.call(&call, &options).unwrap();
+        assert_eq!(run, env.call(&call, &options).unwrap(), "{what}, again");
         assert_eq!(run.ending, ending, "{} {function}", build.name);
         // Nothing of it is left for the next run.
         assert_eq!(
@@ -740,6 +742,34 @@ fn a_worlds_local_time_is_utc() {
     for (_, run) in with_a_world("s_local_time", &apis, ProbeEnding::Returned) {
         let names = u32::from_be_bytes([0, 0, b'C', b'o']);
         assert_eq!(numbers(&run), [0x7E4_0101, 1, 0, 1, 1, 1, 0, names]);
+    }
+}
+
+#[test]
+fn a_worlds_file_goes_with_its_last_handle() {
+    let apis = ["CreateFileW", "GetFileAttributesW"];
+    for (_, run) in with_a_world("s_last_handle", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 0, 1]);
+    }
+}
+
+/// The zeros between a file's end and a far position are this machine's memory.
+#[test]
+fn a_file_cannot_grow_past_what_a_run_may_write() {
+    for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+        for function in ["s_far", "s_far_end"] {
+            let process = build.process();
+            let options = EmulateOptions::new();
+            let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+            let call = build.call(process.image(), function);
+            let run = env.call(&call.world(World::default()), &options).unwrap();
+            assert!(
+                matches!(run.ending, ProbeEnding::WorkLimit { .. }),
+                "{} {function}: {:?}",
+                build.name,
+                run.ending
+            );
+        }
     }
 }
 

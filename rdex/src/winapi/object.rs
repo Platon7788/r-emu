@@ -271,7 +271,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use remu64::Result;
 use remu64::memory::MemoryTrait as _;
 
-use super::{ApiCall, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, clock};
+use super::{ApiCall, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, WinEnvState, clock};
 
 /// The first handle this table hands out.
 ///
@@ -2072,6 +2072,18 @@ pub fn nt_close(call: &mut ApiCall<'_>) -> Result<u64> {
     }
 }
 
+/// Close a handle; a simulated world's file or search goes with its last one.
+pub(super) fn close_own(state: &mut WinEnvState, handle: u64) -> CloseOutcome {
+    let object = state.objects.foreign_object(handle);
+    let outcome = state.objects.close(handle);
+    if let (Some(object), Some(world)) = (object, &mut state.run_records.world)
+        && let ObjectSlot::Free { .. } = state.objects.objects[object as usize]
+    {
+        world.disk.closed(object);
+    }
+    outcome
+}
+
 /// The close both spellings share, including the pseudo-handle case.
 fn close(call: &mut ApiCall<'_>) -> Result<CloseOutcome> {
     let handle = call.arg_handle(0)?;
@@ -2083,20 +2095,7 @@ fn close(call: &mut ApiCall<'_>) -> Result<CloseOutcome> {
     }
     match call.state().objects.status(handle) {
         HandleStatus::Unknown => Err(unknown_handle(call, handle)),
-        _ => {
-            let state = call.state_mut();
-            let object = state.objects.foreign_object(handle);
-            let outcome = state.objects.close(handle);
-            if let (Some(object), Some(world)) = (object, &mut state.run_records.world)
-                && matches!(
-                    state.objects.objects[object as usize],
-                    ObjectSlot::Free { .. }
-                )
-            {
-                world.disk.closed(object);
-            }
-            Ok(outcome)
-        }
+        _ => Ok(close_own(call.state_mut(), handle)),
     }
 }
 
@@ -2181,7 +2180,7 @@ pub fn duplicate_handle(call: &mut ApiCall<'_>) -> Result<u64> {
             Err(refusal) => return refuse_issue(call, refusal),
         }
     } else if close_source {
-        call.state_mut().objects.close(source);
+        close_own(call.state_mut(), source);
     }
     Ok(1)
 }

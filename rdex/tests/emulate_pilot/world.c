@@ -234,3 +234,36 @@ EXPORT s_dates(unsigned char *out) {
     n[3] = now.wYear >= 2020 && now.wDay <= 31;
     return 1;
 }
+
+/* A position far behind the end, and what was never there. */
+static HANDLE far_away(void) {
+    LARGE_INTEGER by;
+    HANDLE f = CreateFileW(L"C:/far", GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    by.QuadPart = 1ll << 40;
+    SetFilePointerEx(f, by, NULL, FILE_BEGIN);
+    return f;
+}
+
+EXPORT s_far(unsigned char *out) {
+    return WriteFile(far_away(), "x", 1, (DWORD *)out, NULL);
+}
+
+EXPORT s_far_end(unsigned char *out) {
+    return SetEndOfFile(far_away());
+}
+
+/* A duplicate that closes its source, and a file that goes with its last handle. */
+EXPORT s_last_handle(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HANDLE self = GetCurrentProcess(), copy;
+    HANDLE f = CreateFileW(L"C:/once", GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                           FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    n[0] = DuplicateHandle(self, f, self, &copy, 0, FALSE,
+                           DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+    n[1] = GetFileAttributesW(L"C:/once") != INVALID_FILE_ATTRIBUTES;
+    n[2] = DuplicateHandle(self, copy, self, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+    n[3] = GetFileAttributesW(L"C:/once") != INVALID_FILE_ATTRIBUTES;
+    f = CreateFileW(L"C:/once", GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    n[4] = f != INVALID_HANDLE_VALUE;
+    return 1;
+}

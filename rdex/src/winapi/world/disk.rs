@@ -12,7 +12,7 @@ use remu64::{EmulatorError, Result};
 
 use super::{ApiCall, Row, ShimAbi, encode, give, grow, probe_work, text, world_of};
 use crate::winapi::clock;
-use crate::winapi::object::INVALID_HANDLE_VALUE;
+use crate::winapi::object::{INVALID_HANDLE_VALUE, close_own};
 use crate::winapi::record::Record;
 use crate::winapi::text::letters::upper;
 
@@ -1134,8 +1134,7 @@ fn search_for(call: &mut ApiCall<'_>, to: u64, wide: bool) -> Result<u64> {
         disk_of(call).finds.insert(object, find);
         match next(call, object, to, wide) {
             Err(Failure::Code(_)) => {
-                call.state_mut().objects.close(handle);
-                disk_of(call).closed(object);
+                close_own(call.state_mut(), handle);
                 Err(Failure::Code(NOT_FOUND))
             }
             found => found.map(|_| handle),
@@ -1164,9 +1163,8 @@ fn find_next(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
 /// `BOOL FindClose(HANDLE)`.
 fn find_close(call: &mut ApiCall<'_>) -> Result<u64> {
     answer(call, 0, |call| {
-        let (handle, object) = search(call)?;
-        call.state_mut().objects.close(handle);
-        disk_of(call).closed(object);
+        let (handle, _) = search(call)?;
+        close_own(call.state_mut(), handle);
         Ok(1)
     })
 }
