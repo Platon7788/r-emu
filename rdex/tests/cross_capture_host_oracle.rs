@@ -1397,6 +1397,12 @@ mod host {
         let _capture_guard = CAPTURE_LOCK
             .lock()
             .map_err(|_| "the cross-capture fixture lock was poisoned".to_string())?;
+        // Nor during those of another run of this test, in another worktree:
+        // both populate the one desktop heap.
+        let (_machine_guard, _) = crate::dump_fixture::writer_mutex::take(
+            r"Global\remu64-cross-capture",
+            crate::dump_fixture::writer_mutex::TIMEOUT,
+        )?;
 
         let dll = fixture(if leg.x86 {
             Target::MSVC_X86
