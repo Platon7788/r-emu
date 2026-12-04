@@ -12,6 +12,7 @@ use crate::pe_image::{PeImage, TlsDirectory};
 use crate::pe_imports::{ImportName, PeImport, ThunkWidth, read_pe_imports};
 use crate::process_trait::ModuleInfo;
 use crate::winapi::exceptions::{GuestHooks, RunEnd, RunError};
+use crate::winapi::fls::FLS_MAXIMUM_AVAILABLE;
 use crate::winapi::{GuestEngine, WinEnvState, WindowsEnvironment};
 
 const DLL_PROCESS_ATTACH: u64 = 1;
@@ -187,7 +188,7 @@ pub(super) fn install<'a>(
 }
 
 /// Run the code at `entry` between the libraries' start functions and, if it ends
-/// with `ExitProcess`, their end functions. `program` is the program's first address.
+/// with `ExitProcess`, the destructors of its slots and their end functions. `program` is the program's first address.
 pub(crate) fn run(
     environment: &mut WindowsEnvironment,
     engine: &mut GuestEngine,
@@ -226,6 +227,22 @@ pub(crate) fn run(
     let Some(code) = world.and_then(|world| world.exit.take_if(|_| world.ends_libraries)) else {
         return result;
     };
+    for index in 0..FLS_MAXIMUM_AVAILABLE {
+        let slots = &environment.state().fls;
+        let (Some(callback), value @ 1..) = (slots.callback(index), slots.get(index)) else {
+            continue;
+        };
+        let end = (
+            callback,
+            value,
+            format!("the destructor of slot {index}"),
+            false,
+        );
+        match tell(environment, engine, hooks, until, &end, 0)? {
+            RunEnd::Reached => environment.state_mut().fls.set(index, 0),
+            stopped => return Ok(stopped),
+        }
+    }
     // The program's own are last both times.
     let own = starts.pop();
     for end in starts.iter().rev().chain(&own).flatten() {
@@ -239,7 +256,7 @@ pub(crate) fn run(
     result
 }
 
-/// Call a module's function: its address, the module's, what it is, and whether its
+/// Call a module's function: its address, the module's or a value, what it is, and whether its
 /// answer 0 stops the program from starting.
 fn tell(
     environment: &mut WindowsEnvironment,
