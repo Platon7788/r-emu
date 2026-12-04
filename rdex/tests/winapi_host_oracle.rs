@@ -8092,17 +8092,26 @@ mod oracle {
         let mut executor = text_executor();
         let error = vec![ArgumentType::Integer(77)];
         call_api(&mut executor, "SetLastError", error).unwrap();
-        for index in [0, 5000] {
+        // SAFETY: a slot of this test's own, freed below.
+        let slot = unsafe { win32::FlsAlloc(std::ptr::null_mut()) };
+        unsafe { win32::FlsSetValue(slot, 0x1234 as *mut u8) };
+        let args = vec![ArgumentType::Pointer(0)];
+        let own = call_api(&mut executor, "FlsAlloc", args).unwrap();
+        let args = vec![ArgumentType::Integer(own), ArgumentType::Integer(0x1234)];
+        call_api(&mut executor, "FlsSetValue", args).unwrap();
+        for (index, host_index) in [(own, slot), (5000, 5000)] {
             let args = vec![ArgumentType::Integer(index)];
             let guest = call_api(&mut executor, "FlsGetValue2", args).unwrap();
-            // SAFETY: an index without a value, and one no slot has.
+            // SAFETY: the slot above, and an index no slot has.
             let (host, error) = unsafe {
                 win32::SetLastError(77);
-                let value = win32::FlsGetValue2(5000) as u64;
+                let value = win32::FlsGetValue2(host_index) as u64;
                 (value, win32::GetLastError())
             };
             assert_eq!((guest, guest_last_error(&mut executor)), (host, error));
         }
+        // SAFETY: allocated above.
+        unsafe { win32::FlsFree(slot) };
     }
 
     /// Every lead, and continuation bytes on both sides of each limit, broken

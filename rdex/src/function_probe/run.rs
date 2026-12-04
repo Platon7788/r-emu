@@ -237,6 +237,8 @@ pub(crate) struct Snapshot {
     dynamic_function_tables: Vec<DynamicFunctionTable>,
     exceptions: ExceptionState,
     run_records: RunRecords,
+    /// How many modules the process has; a run's world adds its own.
+    modules: usize,
     pub(crate) unwind_bases: BTreeSet<u64>,
 }
 
@@ -267,6 +269,7 @@ impl Snapshot {
             dynamic_function_tables: state.dynamic_function_tables.clone(),
             exceptions: state.exceptions.clone(),
             run_records: state.run_records.clone(),
+            modules: state.modules.len(),
             unwind_bases: state.unwind_tables.keys().copied().collect(),
         }
     }
@@ -284,6 +287,7 @@ impl Snapshot {
         state.dynamic_function_tables = self.dynamic_function_tables.clone();
         state.exceptions = self.exceptions.clone();
         state.run_records = self.run_records.clone();
+        state.modules.truncate(self.modules);
         state
             .unwind_tables
             .retain(|base, _| self.unwind_bases.contains(base));
@@ -812,7 +816,6 @@ impl<'p> EnvState<'p> {
         }
         let environment = self.executor.environment.as_mut();
         let state = environment.expect("installed at build").state_mut();
-        let modules = state.modules.len();
         if let Some(base) = door.as_ref().and_then(|door| door.world) {
             let peb = self.peb.map(|(start, _)| start);
             world::install(&mut self.executor.vm_context.engine, state, base, peb)
@@ -950,7 +953,6 @@ impl<'p> EnvState<'p> {
                 return_address,
                 "the function probe",
             );
-            environment.state_mut().modules.truncate(modules);
             if result.is_ok() {
                 hooks.complete_write();
             }

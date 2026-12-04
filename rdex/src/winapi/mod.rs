@@ -1488,7 +1488,8 @@ impl WindowsEnvironment {
     /// comma-joined, so the command line can be pasted from a test run.
     ///
     /// [`declare`](Self::declare)d names are excluded: a slot with no handler
-    /// is the opposite of coverage.
+    /// is the opposite of coverage. The APIs only a simulated world answers are
+    /// included; [`is_implemented`](Self::is_implemented) tells them apart.
     pub fn implemented_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self
             .state

@@ -2164,7 +2164,9 @@ fn a_failure_registering_the_defaults_leaves_the_environment_uninstalled() {
 fn the_registered_shim_set_is_printed_for_the_coverage_command_line() {
     let mut executor = executor();
     let environment = executor.windows_environment().unwrap();
-    let names = environment.implemented_names();
+    let mut names = environment.implemented_names();
+    // A run without a simulated world stops at the others.
+    names.retain(|name| environment.is_implemented(name));
 
     assert!(
         names.len() >= 60,

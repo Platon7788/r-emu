@@ -22,8 +22,8 @@ impl Record {
     }
 
     pub fn pointers(&mut self, values: &[u64]) {
-        let start = self.bytes.len().next_multiple_of(self.width);
-        self.bytes.resize(start, 0);
+        let gap = self.bytes.len().next_multiple_of(self.width) - self.bytes.len();
+        self.bytes.extend_from_slice(&[0; 8][..gap]);
         for value in values {
             self.bytes
                 .extend_from_slice(&value.to_le_bytes()[..self.width]);

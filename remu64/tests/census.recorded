@@ -105,7 +105,7 @@ stream_types: 22
 
 [api-census]
 measured: 2026-12-04
-api_population: 222
+api_population: 247
 api_called_unnamed: 0
 api_never_called: 18
-api_called_pct: 91.9
+api_called_pct: 92.7

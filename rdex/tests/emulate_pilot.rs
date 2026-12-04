@@ -462,7 +462,10 @@ fn with_a_world(
         let options = EmulateOptions::new();
         let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
         let call = build.call(process.image(), function);
-        let alone = env.call(&call, &options).unwrap();
+        let without = call.clone();
+        let alone = env.call(&call, &options);
+        let before = format!("{alone:?}");
+        let alone = alone.unwrap();
         let what = format!("{} {function}: {:?}", build.name, alone.ending);
         assert!(
             matches!(&alone.ending, ProbeEnding::StoppedAtUnmodelledImport { name, .. } if name == only_there[0]),
@@ -470,6 +473,12 @@ fn with_a_world(
         );
         let run = env.call(&call.world(World::default()), &options).unwrap();
         assert_eq!(run.ending, ending, "{} {function}", build.name);
+        // Nothing of it is left for the next run.
+        assert_eq!(
+            format!("{:?}", env.call(&without, &options)),
+            before,
+            "{what}"
+        );
         for name in only_there {
             let mut called = run.calls.iter().filter(|call| call.name == *name);
             let model = called.next().map(|call| call.answered.clone());

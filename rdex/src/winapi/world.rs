@@ -199,9 +199,10 @@ pub(crate) fn install(
         record.numbers(&[0, 0, 0, 0, 0, 0, 0, STARTF_USESTDHANDLES, 0]);
         text(engine, state, &mut record, &program)?;
         text(engine, state, &mut record, DESKTOP)?;
-        record.bytes.resize(size as usize, 0);
+        let mut bytes = [0; 0x440];
+        bytes[..record.bytes.len()].copy_from_slice(&record.bytes);
         let at = allocate(engine, state, u64::from(size))?;
-        engine.memory.write(at, &record.bytes)?;
+        engine.memory.write(at, &bytes[..size as usize])?;
         let layout = state.teb_layout;
         let field = if record.width == 4 { 0x10 } else { 0x20 };
         super::teb::write_pointer(engine, &layout, peb + field, at)?;
