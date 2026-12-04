@@ -110,6 +110,9 @@ as you like and always from the same one. One initialiser and thousands of calls
 state belongs to its `EmulationEnvironment`; `env.forget(state)` drops it. `call.resume(state)` goes on with a run that
 stopped at its step limit.
 
+What it costs (release build, 2026-12-05, x64, short functions): 0.2 to 0.4 ms a call; with the C runtime and Windows' own
+libraries in the world 0.6 to 0.8 ms a call, and 32 ms once to load them.
+
 ## Answer for an unknown function, stop at an address, 2026-12-04
 
 - A run that stopped at a function rdex does not know (`ProbeEnding::StoppedAtUnmodelledImport`) can go on:
