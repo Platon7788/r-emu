@@ -86,6 +86,10 @@ pub enum FrameHandler {
 
 /// How many instructions [`links_a_record`] reads.
 const LOOK: usize = 40;
+/// How many bytes it reads at once, how often, and how many an instruction can have.
+const WINDOW: usize = 64;
+const WINDOWS: usize = 5;
+const LONGEST: usize = 15;
 
 /// Whether the function at `rva` writes the thread's exception list
 /// (`fs:[0]`) on a path without a conditional branch that returns after at
@@ -95,14 +99,32 @@ pub(super) fn links_a_record(image: &PeImage, rva: u32) -> bool {
     let memory = crate::work_meter::image(image);
     let mut at = u64::from(rva);
     let (mut links, mut calls) = (false, 0);
+    let (mut start, mut window, mut windows) = (at, None, 0);
     for _ in 0..LOOK {
-        let Some(code) = usize::try_from(at)
-            .ok()
-            .and_then(|at| memory.get(at..at.checked_add(15)?))
-        else {
+        let held = |window: &[u8]| {
+            let from = usize::try_from(at.checked_sub(start)?).ok()?;
+            let code = window.get(from..)?;
+            (code.len() >= LONGEST).then_some(from)
+        };
+        let from = match window.as_deref().and_then(held) {
+            Some(from) => from,
+            None if windows == WINDOWS => return false,
+            None => {
+                windows += 1;
+                let read = |size| {
+                    let at = usize::try_from(at).ok()?;
+                    memory.get(at..at.checked_add(size)?)
+                };
+                window = read(WINDOW).or_else(|| read(LONGEST));
+                start = at;
+                0
+            }
+        };
+        let Some(code) = window.as_deref() else {
             return false;
         };
-        let mut decoder = iced_x86::Decoder::with_ip(32, &code, at, iced_x86::DecoderOptions::NONE);
+        let code = &code[from..];
+        let mut decoder = iced_x86::Decoder::with_ip(32, code, at, iced_x86::DecoderOptions::NONE);
         let instruction = crate::work_meter::decode(&mut decoder);
         at = instruction.next_ip();
         match instruction.mnemonic() {

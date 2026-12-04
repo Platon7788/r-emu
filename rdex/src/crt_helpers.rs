@@ -1057,6 +1057,8 @@ pub fn crt_helpers(
                 record_linkers.insert(rva);
             }
         }
+        // Each is looked at once, however many calls there are.
+        let mut seen: std::collections::BTreeSet<u32> = starts.iter().copied().collect();
         let code = CodeRanges::executable(image);
         // Only the bytes the image holds: a section may declare gigabytes of zeros.
         let held = code.0.iter().flat_map(|&(from, to)| {
@@ -1074,7 +1076,7 @@ pub fn crt_helpers(
                         break 'scan;
                     }
                     scan.decoded += x87::LOOK_BYTES;
-                    if code.contains(target) {
+                    if code.contains(target) && seen.insert(target) {
                         if x87::takes_st0(image, target) {
                             x87_takers.insert(target);
                         }
