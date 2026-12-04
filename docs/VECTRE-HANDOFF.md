@@ -40,7 +40,8 @@ Feature `emulate`, off by default. "Run this function on these inputs and show w
   so a structure it fills may appear as several short ranges.
 - `lstrlenA`, `lstrlenW`, `GetModuleFileNameA` and `GetModuleFileNameW` are modelled now, in the probe too. The last
   two always answer `C:\` and the module's file name.
-- The cancel latency is not measured yet; the test is `emulate_call_stops_within_100_ms`.
+- A cancel ends a run within 6 ms: the worst of 44 cancels in a loop, a `rep movsb` and `memcpy` calls at both
+  widths, release build, 2026-12-04 (`emulate_call_stops_within_100_ms`).
 
 ## FACTS 30 status (2026-11-10): published; the held-out judgement of x86 discovery FAILED — read before relying on x86 starts
 
