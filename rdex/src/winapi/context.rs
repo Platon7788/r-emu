@@ -27,8 +27,8 @@
 //! 0x0f8  Rip
 //! 0x100  FltSave                  the 512-byte FXSAVE image:
 //!          0x100 ControlWord  0x102 StatusWord  0x104 TagWord (abridged)
-//!          0x106 ErrorOpcode  0x108 ErrorOffset (FIP, 64-bit)
-//!          0x110 DataOffset (FDP, 64-bit)  0x118 MxCsr  0x11c MxCsr_Mask
+//!          0x106 ErrorOpcode  0x108 ErrorOffset (FIP, 32-bit)  0x10c ErrorSelector
+//!          0x110 DataOffset (FDP, 32-bit)  0x118 MxCsr  0x11c MxCsr_Mask
 //!          0x120 FloatRegisters[8]  0x1a0 XmmRegisters[16]  0x2a0 Reserved4[96]
 //! 0x300  VectorRegister[26], VectorControl, DebugControl, LastBranch…  untouched
 //! 0x4d0  end
@@ -55,7 +55,8 @@
 //! [`apply`] loads what `ContextFlags` says: the control set (`Rsp`, `Rip`,
 //! `EFlags`), the integer set (the other fourteen GPRs), the floating-point
 //! set (`MxCsr` and the sixteen XMMs). The x87 half of `FltSave` is
-//! [`apply_x87`]'s, for a thread that continues in a record from guest memory;
+//! [`apply_x87`]'s, for a thread that continues in a record from guest memory
+//! (a handler's continue and `RtlRestoreContext`, both measured);
 //! an unwind leaves the x87 state as it is. The segment set is not loadable in
 //! user mode — the host ignores it there — and the debug set is not
 //! modelled. Measured in `tests/unwind_host_oracle.rs` with a full record
@@ -121,7 +122,7 @@ pub fn apply_x87(engine: &mut GuestEngine, address: u64, flags: u32, x86: bool) 
     })?;
     let mut image = [0u8; 512];
     engine.memory.read(at, &mut image[..0xa0])?;
-    engine.cpu.fpu.load_fxsave(&image, !x86);
+    engine.cpu.fpu.load_fxsave(&image, false);
     Ok(())
 }
 
@@ -309,7 +310,8 @@ pub fn write_full(
     let mxcsr = registers.mxcsr;
     let xmm = registers.xmm;
     let mut flt_save = [0u8; 512];
-    engine.cpu.fpu.store_fxsave(&mut flt_save, true);
+    // The kernel's image has 32 bits of FIP and a selector (measured).
+    engine.cpu.fpu.store_fxsave(&mut flt_save, false);
     let mxcsr_at = (CONTEXT_FLT_SAVE_MXCSR - CONTEXT_FLT_SAVE) as usize;
     let mask_at = (CONTEXT_FLT_SAVE_MXCSR_MASK - CONTEXT_FLT_SAVE) as usize;
     flt_save[mxcsr_at..mxcsr_at + 4].copy_from_slice(&mxcsr.to_le_bytes());

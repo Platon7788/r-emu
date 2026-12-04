@@ -1897,6 +1897,8 @@ mod shim_oracle {
     /// Scratch slots the restore stub reads and writes.
     const SCRATCH_FLAGS_OVERRIDE: u64 = 0x50;
     const SCRATCH_ARRIVED: u64 = 0x60;
+    /// An x87 control word no thread starts with.
+    const RESTORED_FCW: u64 = 0xb7f;
     /// `stub(rcx = record, rdx = unused, r8 = unused, r9 = scratch)`:
     /// capture into `record` through the frame's call slot, copy it to
     /// `record + 0x1000`,
@@ -1939,6 +1941,7 @@ mod shim_oracle {
             a.mov(rax, ptr(rsp + SLOT_SCRATCH))?;
             a.mov(eax, ptr(rax + SCRATCH_FLAGS_OVERRIDE as i32))?;
             a.mov(ptr(rdx + CONTEXT_FLAGS as i32), eax)?;
+            a.mov(word_ptr(rdx + CONTEXT_FCW as i32), RESTORED_FCW as i32)?;
             // Garbage where the restore must write.
             a.mov(rax, GARBAGE)?;
             a.mov(rbx, GARBAGE)?;
@@ -1959,6 +1962,10 @@ mod shim_oracle {
             a.pushfq()?;
             a.pop(rax)?;
             a.mov(ptr(r10 + SCRATCH_ARRIVED as i32 + 40), rax)?;
+            a.fnstcw(word_ptr(r10 + SCRATCH_ARRIVED as i32 + 48))?;
+            // Back to the control word this thread came with.
+            a.mov(rax, ptr(rsp + SLOT_CTX))?;
+            a.fldcw(word_ptr(rax + CONTEXT_FCW as i32))?;
             epilogue(a)?;
             Ok(vec![])
         });
@@ -1974,6 +1981,7 @@ mod shim_oracle {
         stack_pointer: u64,
         xmm6_low: u64,
         flags: u64,
+        x87_control: u64,
     }
 
     fn arrived(bytes: &[u8]) -> Arrived {
@@ -1984,6 +1992,7 @@ mod shim_oracle {
             stack_pointer: u64_at(bytes, 24),
             xmm6_low: u64_at(bytes, 32),
             flags: u64_at(bytes, 40),
+            x87_control: u64_at(bytes, 48),
         }
     }
 
@@ -2022,7 +2031,7 @@ mod shim_oracle {
         let stub_fn: win32::Stub = unsafe { std::mem::transmute(stub) };
         // SAFETY: as above.
         unsafe { stub_fn(record, 0, 0, scratch) };
-        let mut theirs = arrived(&arena.host_read(scratch + SCRATCH_ARRIVED, 48));
+        let mut theirs = arrived(&arena.host_read(scratch + SCRATCH_ARRIVED, 56));
         let host_rsp = arena.host_u64(scratch + SCRATCH_RSP_AT_CALL);
         assert_eq!(
             theirs.stack_pointer, host_rsp,
@@ -2047,7 +2056,7 @@ mod shim_oracle {
             .unwrap_or_else(|error| {
                 panic!("the restore stub failed under the emulator (flags {flags:#x}): {error}")
             });
-        let mut ours = arrived(&guest.read(scratch + SCRATCH_ARRIVED, 48));
+        let mut ours = arrived(&guest.read(scratch + SCRATCH_ARRIVED, 56));
         let guest_rsp = guest.u64(scratch + SCRATCH_RSP_AT_CALL);
         assert_eq!(
             ours.stack_pointer, guest_rsp,
@@ -2072,6 +2081,10 @@ mod shim_oracle {
         assert_eq!(theirs.r15, RESTORED_R15, "the host loads R15");
         assert_eq!(theirs.xmm6_low, RESTORED_XMM6, "the host loads Xmm6");
         assert_eq!(theirs.flags, KNOWN_FLAGS, "the host loads EFlags");
+        assert_eq!(
+            theirs.x87_control, RESTORED_FCW,
+            "the host loads the x87 state"
+        );
         assert_eq!(
             ours, theirs,
             "where the RtlRestoreContext shim landed (left) is not where the host landed (right)"
