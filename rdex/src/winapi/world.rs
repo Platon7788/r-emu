@@ -37,6 +37,7 @@ pub(super) mod languages;
 mod libraries;
 mod machine;
 pub(super) mod network;
+mod pipes;
 pub(super) mod processes;
 #[cfg_attr(
     not(feature = "emulate"),
@@ -62,6 +63,8 @@ use super::threads::{self, Threads};
 use http::Http;
 use jobs::Jobs;
 use network::Network;
+use pipes::Pipes;
+use tree::Failure;
 
 #[cfg(feature = "emulate")]
 use crate::pe_image::TlsDirectory;
@@ -233,6 +236,7 @@ pub(crate) struct WorldState {
     registry: Registry,
     processes: Processes,
     jobs: Jobs,
+    pipes: Pipes,
     network: Network,
     http: Http,
     security: Security,
@@ -270,6 +274,9 @@ impl WorldState {
         self.registry.closed(object);
         self.processes.closed(object);
         self.jobs.closed(object);
+        if self.pipes.closed(object) {
+            self.threads.wake(pipes::WAITING, true);
+        }
         self.network.closed(object);
         self.http.closed(object);
         self.security.closed(object);
@@ -322,6 +329,8 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         disk::names::PAIRS,
         disk::settings::PAIRS,
         jobs::ROWS,
+        pipes::ROWS,
+        pipes::PAIRS,
         jobs::PAIRS,
         languages::ROWS,
         languages::PAIRS,
@@ -457,6 +466,7 @@ pub(crate) fn install<'a>(
         network,
         http: Http::default(),
         jobs: Jobs::default(),
+        pipes: Pipes::default(),
         security: Security::default(),
         libraries,
         exports,
@@ -710,6 +720,7 @@ fn stream(call: &mut ApiCall<'_>, handle: u64) -> Result<Option<usize>> {
 enum Target {
     Stream(usize),
     Disk(u32),
+    Pipe(u32),
 }
 
 /// The one argument 0 is; `None`, and the last error, when it is none.
@@ -717,6 +728,9 @@ fn target(call: &mut ApiCall<'_>) -> Result<Option<Target>> {
     let handle = call.arg_handle(0)?;
     if let Some(object) = disk::opened(call, handle) {
         return Ok(Some(Target::Disk(object)));
+    }
+    if let Some(object) = pipes::end(call, handle) {
+        return Ok(Some(Target::Pipe(object)));
     }
     let found = stream(call, handle)?.map(Target::Stream);
     if found.is_none() {
@@ -740,7 +754,7 @@ fn moved(call: &mut ApiCall<'_>, to: u64, result: std::result::Result<u64, u32>)
 /// `DWORD GetFileType(HANDLE)`.
 fn get_file_type(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(match target(call)? {
-        Some(Target::Stream(_)) => FILE_TYPE_PIPE,
+        Some(Target::Stream(_) | Target::Pipe(_)) => FILE_TYPE_PIPE,
         Some(Target::Disk(_)) => FILE_TYPE_DISK,
         None => 0,
     })
@@ -772,10 +786,14 @@ fn read_file(call: &mut ApiCall<'_>) -> Result<u64> {
     if overlapped != 0 {
         return Err(call.fail("an overlapped read is not modelled"));
     }
-    match take(call, to, size)? {
-        Some(result) => moved(call, read, result),
-        None => Ok(0),
+    let Some(result) = take(call, to, size)? else {
+        return Ok(0);
+    };
+    let answer = moved(call, read, result)?;
+    if result == Err(pipes::MORE_DATA) && read != 0 {
+        call.write_u32(read, size)?;
     }
+    Ok(answer)
 }
 
 /// Read from what argument 0 is: how much, or the last error; `None` when it is
@@ -787,6 +805,11 @@ fn take(
 ) -> Result<Option<std::result::Result<u64, u32>>> {
     Ok(Some(match target(call)? {
         Some(Target::Disk(object)) => disk::read(call, object, to, size.into())?,
+        Some(Target::Pipe(object)) => match pipes::read(call, object, to, size) {
+            Ok(result) => result.unwrap_or(Ok(0)),
+            Err(Failure::Code(code)) => Err(code),
+            Err(Failure::Stop(error)) => return Err(error),
+        },
         Some(Target::Stream(0)) => Err(ERROR_BROKEN_PIPE),
         Some(Target::Stream(_)) => {
             return Err(call.fail("reading an output stream is not modelled"));
@@ -818,6 +841,13 @@ fn put(
     let index = match target(call)? {
         Some(Target::Disk(object)) => {
             return Ok(Some(disk::write(call, object, from, size.into())?));
+        }
+        Some(Target::Pipe(object)) => {
+            return match pipes::write(call, object, from, size) {
+                Ok(count) => Ok(Some(Ok(count))),
+                Err(Failure::Code(code)) => Ok(Some(Err(code))),
+                Err(Failure::Stop(error)) => Err(error),
+            };
         }
         Some(Target::Stream(0)) => {
             return Err(call.fail("writing the standard input is not modelled"));
@@ -857,6 +887,9 @@ fn nt_transfer(call: &mut ApiCall<'_>, write: bool) -> Result<u64> {
     let status = match result {
         Some(Ok(0)) if !write && size != 0 => STATUS_END_OF_FILE,
         Some(Ok(_)) => 0,
+        Some(Err(pipes::MORE_DATA)) => {
+            return Err(call.fail("a message longer than the read is not modelled"));
+        }
         Some(Err(code)) => disk::status_of(code),
         None => disk::status_of(ERROR_INVALID_HANDLE),
     };

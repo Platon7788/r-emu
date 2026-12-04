@@ -1381,3 +1381,30 @@ EXPORT s_sections(unsigned char *out) {
     n[4] = GetPrivateProfileSectionNamesW((WCHAR *)(out + 112), 8, L"C:\\own.ini");
     return 1;
 }
+
+/* Pipes. */
+EXPORT s_pipes(unsigned char *out) {
+    DWORD *n = (DWORD *)out, count;
+    HANDLE in, end;
+    n[0] = CreatePipe(&in, &end, NULL, 0);
+    n[1] = WriteFile(end, "through a pipe", 14, &count, NULL);
+    n[2] = PeekNamedPipe(in, NULL, 0, NULL, &n[3], NULL);
+    n[4] = ReadFile(in, out + 64, 32, &n[5], NULL);
+    n[6] = CloseHandle(end);
+    n[7] = ReadFile(in, out + 64, 32, &n[8], NULL);
+    return 1;
+}
+
+EXPORT s_named_pipes(unsigned char *out) {
+    DWORD *n = (DWORD *)out, mode = PIPE_READMODE_MESSAGE;
+    HANDLE server = CreateNamedPipeA("\\\\.\\pipe\\own", PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE, 1, 64, 64, 0, NULL), client;
+    n[0] = CreateNamedPipeW(L"\\\\.\\pipe\\own", PIPE_ACCESS_DUPLEX, 0, 1, 64, 64, 0, NULL) == INVALID_HANDLE_VALUE;
+    n[1] = WaitNamedPipeA("\\\\.\\pipe\\own", 1);
+    n[2] = WaitNamedPipeW(L"\\\\.\\pipe\\other", 1);
+    client = CreateFileA("\\\\.\\pipe\\own", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    n[3] = SetNamedPipeHandleState(client, &mode, NULL, NULL);
+    n[4] = ConnectNamedPipe(server, NULL);
+    n[5] = GetLastError();
+    n[6] = DisconnectNamedPipe(server);
+    return 1;
+}

@@ -384,6 +384,11 @@ fn a_program_keeps_settings_as_on_windows() {
 }
 
 #[test]
+fn a_program_speaks_to_itself_over_pipes() {
+    compare("pipes");
+}
+
+#[test]
 fn a_program_asks_web_servers_as_on_windows() {
     const PAGES: &[(&str, &str)] = &[
         (

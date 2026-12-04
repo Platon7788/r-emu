@@ -12,7 +12,7 @@ use remu64::Result;
 use super::tree::{
     Done, Failure, Paths, folder_of, inside, issue, key, last_part, next_in, plainly,
 };
-use super::{ApiCall, Row, ShimAbi, encode, give, grow, probe_work, text, world_of};
+use super::{ApiCall, Row, ShimAbi, encode, give, grow, pipes, probe_work, text, world_of};
 use crate::winapi::clock;
 use crate::winapi::object::{INVALID_HANDLE_VALUE, close_own};
 use crate::winapi::record::Record;
@@ -620,7 +620,11 @@ fn open(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
             let error = call.fail("asynchronous and unbuffered handles are not modelled");
             return Err(error.into());
         }
-        let path = path(call, 0, wide)?;
+        let text = text(call, 0, wide)?;
+        if let Some(name) = pipes::name_of(&text) {
+            return pipes::open(call, name, asked);
+        }
+        let path = look(call, &text)?;
         open_path(call, path, asked, share, how, flags)
     })
 }

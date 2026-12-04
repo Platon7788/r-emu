@@ -54,7 +54,7 @@ const FIRST_PORT: u16 = 49700;
 /// How long Windows tries to reach a machine that does not answer.
 const PATIENCE: u32 = 21_000;
 /// Who waits for the network waits here.
-const ACTIVITY: u64 = u64::MAX - 0xFFF;
+pub(super) const ACTIVITY: u64 = u64::MAX - 0xFFF;
 
 /// Somebody a run spoke to, or asked for the address of.
 #[cfg(feature = "emulate")]
@@ -397,12 +397,19 @@ fn socket<'a>(call: &'a mut ApiCall<'_>, id: u32) -> &'a mut Socket {
 }
 
 /// Let who waits for the network look again.
-fn stir(call: &mut ApiCall<'_>) {
+pub(super) fn stir(call: &mut ApiCall<'_>) {
     call.wake(ACTIVITY, true);
 }
 
+/// The call that may have waited is answered.
+pub(super) fn waited(call: &mut ApiCall<'_>) {
+    call.woken();
+    let key = call.entry_rsp;
+    world_of(call).network.until.remove(&key);
+}
+
 /// Wait until something happens. `false`: the time is over.
-fn wait(call: &mut ApiCall<'_>, timeout: u32, what: &str) -> Done<bool> {
+pub(super) fn wait(call: &mut ApiCall<'_>, timeout: u32, what: &str) -> Done<bool> {
     let key = call.entry_rsp;
     if timeout != 0 && call.has_company() {
         let until = deadline(call, timeout);

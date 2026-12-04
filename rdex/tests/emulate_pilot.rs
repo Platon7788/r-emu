@@ -1859,6 +1859,32 @@ fn a_world_lists_settings() {
 }
 
 #[test]
+fn a_world_has_pipes() {
+    let apis = ["CreatePipe", "WriteFile", "PeekNamedPipe", "ReadFile"];
+    for (_, run) in with_a_world("s_pipes", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 14, 1, 14, 1, 0, 0]);
+        assert_eq!(text_at(&run, 64), "through a pipe");
+    }
+}
+
+#[test]
+fn a_world_has_pipes_with_names() {
+    let apis = [
+        "CreateNamedPipeA",
+        "CreateNamedPipeW",
+        "WaitNamedPipeA",
+        "WaitNamedPipeW",
+        "CreateFileA",
+        "SetNamedPipeHandleState",
+        "ConnectNamedPipe",
+        "DisconnectNamedPipe",
+    ];
+    for (_, run) in with_a_world("s_named_pipes", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 0, 1, 0, 535, 1]);
+    }
+}
+
+#[test]
 fn a_world_schedules_one_thread() {
     let apis = [
         "SetThreadPriority",

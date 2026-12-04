@@ -110,6 +110,19 @@ pub(crate) struct Threads {
 }
 
 impl Threads {
+    /// Wake who waits at `address`: the first, or all.
+    pub fn wake(&mut self, address: u64, every: bool) {
+        let mut waiting = Vec::from_iter(self.all.iter_mut().filter(|thread| {
+            let wait = thread.wait.as_ref();
+            wait.is_some_and(|wait| matches!(wait.on, For::Wake(at) if at == address))
+        }));
+        waiting.sort_by_key(|thread| thread.wait.as_ref().map(|wait| wait.order));
+        let count = if every { waiting.len() } else { 1 };
+        for thread in waiting.into_iter().take(count) {
+            thread.end_wait(Some(0));
+        }
+    }
+
     fn others(&self) -> bool {
         let mut all = self.all.iter().enumerate();
         all.any(|(n, thread)| n != self.current && thread.exit.is_none())
@@ -262,17 +275,8 @@ impl ApiCall<'_> {
 
     /// Wake who waits at `address`: the first, or all.
     pub(super) fn wake(&mut self, address: u64, every: bool) {
-        let Some(threads) = self.state.threads_mut() else {
-            return;
-        };
-        let mut waiting = Vec::from_iter(threads.all.iter_mut().filter(|thread| {
-            let wait = thread.wait.as_ref();
-            wait.is_some_and(|wait| matches!(wait.on, For::Wake(at) if at == address))
-        }));
-        waiting.sort_by_key(|thread| thread.wait.as_ref().map(|wait| wait.order));
-        let count = if every { waiting.len() } else { 1 };
-        for thread in waiting.into_iter().take(count) {
-            thread.end_wait(Some(0));
+        if let Some(threads) = self.state.threads_mut() {
+            threads.wake(address, every);
         }
     }
 
