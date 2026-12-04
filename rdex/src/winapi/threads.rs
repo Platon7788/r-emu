@@ -18,6 +18,7 @@ use super::{WindowsEnvironment, clock, probe_work, teb, thread_data, virtual_mem
 use crate::address_space::{AddressSpaceLayout, SYNTHETIC_TEB_SIZE};
 use crate::pe_image::TlsDirectory;
 
+pub(super) mod control;
 pub(super) mod pool;
 
 use pool::Later;

@@ -2113,6 +2113,41 @@ fn a_world_has_no_services_of_others() {
 }
 
 #[test]
+fn a_world_has_no_debugger() {
+    let apis = [
+        "NtQueryInformationProcess",
+        "ZwQueryInformationProcess",
+        "CheckRemoteDebuggerPresent",
+        "NtSetInformationThread",
+    ];
+    for (_, run) in with_a_world("s_debuggers", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 0, 1, 1, 0, 0]);
+    }
+}
+
+#[test]
+fn a_world_answers_for_its_system() {
+    let apis = ["NtQuerySystemInformation", "NtQueryObject"];
+    for (_, run) in with_a_world("s_system_facts", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 1, 0xC000_0004, 1, 0, 14]);
+    }
+}
+
+#[test]
+fn a_thread_controls_another() {
+    let apis = [
+        "CreateThread",
+        "OpenThread",
+        "GetThreadContext",
+        "SetThreadContext",
+        "TerminateThread",
+    ];
+    for (_, run) in with_a_world("s_thread_control", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 0, 7]);
+    }
+}
+
+#[test]
 fn a_world_schedules_one_thread() {
     let apis = [
         "SetThreadPriority",

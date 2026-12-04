@@ -816,6 +816,26 @@ impl HandleTable {
         self.threads.get(&self.object_of(handle)?).copied()
     }
 
+    /// What Windows calls the type of the object behind `handle`.
+    pub(super) fn type_of(&self, handle: u64) -> Option<String> {
+        if self.thread(handle).is_some() || handle == CURRENT_THREAD_HANDLE {
+            return Some("Thread".into());
+        }
+        if handle == CURRENT_PROCESS_HANDLE {
+            return Some("Process".into());
+        }
+        let HandleStatus::Live(kind) = self.status(handle) else {
+            return None;
+        };
+        let name = match kind {
+            ObjectKind::Event => "Event",
+            ObjectKind::Mutex => "Mutant",
+            ObjectKind::Semaphore => "Semaphore",
+            ObjectKind::Foreign => self.foreign_type(handle)?,
+        };
+        Some(name.into())
+    }
+
     pub(super) fn set_thread(&mut self, number: usize) {
         self.thread = number;
     }

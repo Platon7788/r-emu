@@ -1707,3 +1707,61 @@ EXPORT s_services(unsigned char *out) {
     n[7] = DeregisterEventSource(log);
     return 1;
 }
+
+/* Looking for a debugger, and one thread's power over another. */
+LONG NTAPI NtQueryInformationProcess(HANDLE, ULONG, PVOID, ULONG, PULONG);
+LONG NTAPI ZwQueryInformationProcess(HANDLE, ULONG, PVOID, ULONG, PULONG);
+LONG NTAPI NtSetInformationThread(HANDLE, ULONG, PVOID, ULONG);
+LONG NTAPI NtQuerySystemInformation(ULONG, PVOID, ULONG, PULONG);
+LONG NTAPI NtQueryObject(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+EXPORT s_debuggers(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    ULONG_PTR port = 7;
+    ULONG flags = 7;
+    BOOL present = 7;
+    n[0] = NtQueryInformationProcess(GetCurrentProcess(), 7, &port, sizeof port, NULL);
+    n[1] = (DWORD)port;
+    n[2] = ZwQueryInformationProcess(GetCurrentProcess(), 31, &flags, 4, NULL);
+    n[3] = flags;
+    n[4] = CheckRemoteDebuggerPresent(GetCurrentProcess(), &present);
+    n[5] = present;
+    n[6] = NtSetInformationThread(GetCurrentThread(), 17, NULL, 0);
+    return 1;
+}
+
+EXPORT s_system_facts(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    unsigned char kernel[2] = {5, 5};
+    static char text[300];
+    ULONG length = 0;
+    n[0] = NtQuerySystemInformation(35, kernel, 2, &length);
+    n[1] = kernel[0] * 10 + kernel[1];
+    n[2] = NtQuerySystemInformation(5, text, 4, &length);
+    n[3] = length > 100;
+    n[4] = NtQueryObject(GetCurrentProcess(), 2, text, sizeof text, &length);
+    n[5] = ((USHORT *)text)[0];
+    return 1;
+}
+
+static DWORD WINAPI counts(LPVOID counter) {
+    for (;;) ++*(volatile LONG *)counter;
+}
+
+EXPORT s_thread_control(unsigned char *out) {
+    DWORD *n = (DWORD *)out, id, code = 0;
+    volatile LONG counter = 0;
+    static CONTEXT context;
+    HANDLE thread = CreateThread(NULL, 0, counts, (LPVOID)&counter, 0, &id);
+    HANDLE same = OpenThread(THREAD_ALL_ACCESS, FALSE, id);
+    while (!counter) Sleep(1);
+    SuspendThread(same);
+    context.ContextFlags = CONTEXT_FULL;
+    n[0] = GetThreadContext(same, &context);
+    n[1] = SetThreadContext(same, &context);
+    n[2] = TerminateThread(same, 7);
+    n[3] = WaitForSingleObject(thread, INFINITE);
+    GetExitCodeThread(thread, &code);
+    n[4] = code;
+    return 1;
+}

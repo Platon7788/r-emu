@@ -372,12 +372,8 @@ fn open_process(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(0)
 }
 
-/// `HANDLE CreateToolhelp32Snapshot(DWORD what, DWORD process)`.
-fn snapshot(call: &mut ApiCall<'_>) -> Result<u64> {
-    let what = call.arg_u32(0)?;
-    if what & 0xFFFF != SNAP_PROCESS {
-        return Err(call.fail(format!("a list of {what:#x} is not modelled")));
-    }
+/// The id, the parent's id and the name of every process that runs.
+pub(super) fn running(call: &mut ApiCall<'_>) -> Result<Vec<(u32, u32, String)>> {
     let id = environment::get_current_process_id(call)? as u32;
     let program = program(call.state());
     let known = RUNNING.iter();
@@ -391,6 +387,16 @@ fn snapshot(call: &mut ApiCall<'_>) -> Result<u64> {
             (process_id(number), id, file_name(&process.path).to_string())
         }),
     );
+    Ok(list)
+}
+
+/// `HANDLE CreateToolhelp32Snapshot(DWORD what, DWORD process)`.
+fn snapshot(call: &mut ApiCall<'_>) -> Result<u64> {
+    let what = call.arg_u32(0)?;
+    if what & 0xFFFF != SNAP_PROCESS {
+        return Err(call.fail(format!("a list of {what:#x} is not modelled")));
+    }
+    let list = running(call)?;
     let made = call.state_mut().objects.issue_foreign("Snapshot");
     let Some((handle, object)) = made else {
         return Err(call.fail("there is no room for its handle"));

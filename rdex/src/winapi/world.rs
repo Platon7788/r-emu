@@ -42,6 +42,7 @@ mod pipes;
 mod ports;
 pub(super) mod processes;
 mod processors;
+mod questions;
 #[cfg_attr(
     not(feature = "emulate"),
     expect(
@@ -351,6 +352,8 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         disk::links::PAIRS,
         ports::ROWS,
         super::threads::pool::ROWS,
+        super::threads::control::ROWS,
+        questions::ROWS,
         pipes::PAIRS,
         jobs::PAIRS,
         languages::ROWS,

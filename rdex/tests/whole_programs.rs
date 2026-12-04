@@ -404,6 +404,11 @@ fn a_program_asks_for_more_as_on_windows() {
 }
 
 #[test]
+fn a_program_finds_no_debugger() {
+    compare("debuggers");
+}
+
+#[test]
 fn a_program_speaks_to_itself_over_pipes() {
     compare("pipes");
 }
