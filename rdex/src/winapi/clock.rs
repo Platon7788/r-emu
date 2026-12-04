@@ -193,7 +193,10 @@ pub fn sleep(engine: &mut GuestEngine, milliseconds: u32) {
 /// `void Sleep(DWORD dwMilliseconds)`.
 pub fn sleep_api(call: &mut ApiCall<'_>) -> Result<u64> {
     let milliseconds = call.arg_u32(0)?;
-    sleep(call.engine(), milliseconds);
+    let ticks = u64::from(milliseconds) * TICKS_PER_MILLISECOND;
+    if !call.pause(ticks)? {
+        sleep(call.engine(), milliseconds);
+    }
     Ok(0)
 }
 
@@ -206,10 +209,7 @@ pub fn sleep_api(call: &mut ApiCall<'_>) -> Result<u64> {
 /// something unimplemented: it is the only answer the modelled state can
 /// produce.
 pub fn sleep_ex(call: &mut ApiCall<'_>) -> Result<u64> {
-    let milliseconds = call.arg_u32(0)?;
-    let _alertable = call.arg_u32(1)?;
-    sleep(call.engine(), milliseconds);
-    Ok(0)
+    sleep_api(call)
 }
 
 #[cfg(test)]

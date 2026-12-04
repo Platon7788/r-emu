@@ -347,6 +347,7 @@ fn decode_srw(address: u64, word: u64) -> Result<SrwState> {
 // The handlers.
 // ---------------------------------------------------------------------------
 
+use super::threads::{For, Woken};
 use super::{ApiCall, environment};
 
 fn pointer_bytes(call: &ApiCall<'_>) -> u64 {
@@ -368,6 +369,64 @@ fn current_thread(call: &mut ApiCall<'_>) -> Result<u64> {
     let teb = call.teb();
     let layout = call.teb_layout();
     environment::current_thread_id(call.engine_ref(), &layout, teb)
+}
+
+/// A lock at an address, and how it is taken.
+#[derive(Clone, Copy)]
+pub(super) enum Lock {
+    Section(u64),
+    Exclusive(u64),
+    Shared(u64),
+}
+
+impl Lock {
+    /// Take it, if it is free or the thread may have it too.
+    pub fn take(self, call: &mut ApiCall<'_>) -> Result<bool> {
+        let (at, word) = match self {
+            Lock::Section(at) => {
+                let thread = current_thread(call)?;
+                return CriticalSection::of(call, at).try_acquire(call.engine(), thread);
+            }
+            Lock::Exclusive(at) => match lock_state(call, at)? {
+                SrwState::Free => (at, 1),
+                _ => return Ok(false),
+            },
+            Lock::Shared(at) => match lock_state(call, at)? {
+                SrwState::Free => (at, srw_shared_word(1)),
+                SrwState::Shared(readers) => (at, srw_shared_word(readers + 1)),
+                SrwState::Exclusive => return Ok(false),
+            },
+        };
+        write_lock(call, at, word)?;
+        Ok(true)
+    }
+
+    pub fn release(self, call: &mut ApiCall<'_>) -> Result<()> {
+        match self {
+            Lock::Section(at) => {
+                let thread = current_thread(call)?;
+                CriticalSection::of(call, at).release(call.engine(), thread)?;
+            }
+            Lock::Exclusive(at) => write_lock(call, at, 0)?,
+            Lock::Shared(at) => match lock_state(call, at)? {
+                SrwState::Shared(readers @ 2..) => {
+                    write_lock(call, at, srw_shared_word(readers - 1))?
+                }
+                _ => write_lock(call, at, 0)?,
+            },
+        }
+        Ok(())
+    }
+
+    /// Wait until its owner releases it, and then go on with the call.
+    pub fn wait(self, call: &mut ApiCall<'_>, keeps: Option<Woken>) -> Result<u64> {
+        let at = match self {
+            Lock::Section(at) => CriticalSection::of(call, at).word(0),
+            Lock::Exclusive(at) | Lock::Shared(at) => at,
+        };
+        let word = call.read_pointer(at)?;
+        call.wait(For::Change(at, word), u64::MAX, keeps)
+    }
 }
 
 /// `void InitializeCriticalSection(LPCRITICAL_SECTION)`.
@@ -414,22 +473,23 @@ pub fn set_critical_section_spin_count(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// `void EnterCriticalSection(LPCRITICAL_SECTION)`.
 ///
-/// A section another thread holds cannot be waited for — there is no other
-/// thread to release it — so rather than block forever or take it anyway, this
-/// ends the run naming the owner. Taking it anyway is the dangerous direction:
+/// A section held by a thread that is not here cannot be waited for, so rather
+/// than block forever or take it anyway, this ends the run naming the owner. Taking it anyway is the dangerous direction:
 /// the guest would walk into a region the dump says is occupied.
 pub fn enter_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    let thread = current_thread(call)?;
-    let section = CriticalSection::of(call, address);
-    if section.try_acquire(call.engine(), thread)? {
+    if Lock::Section(address).take(call)? {
         return Ok(0);
     }
-    let owner = section.owning_thread(call.engine_ref())?;
+    let thread = current_thread(call)?;
+    let owner = CriticalSection::of(call, address).owning_thread(call.engine_ref())?;
+    if call.has_company() && call.is_thread(owner) {
+        return Lock::Section(address).wait(call, None);
+    }
     Err(call.fail(format!(
         "the critical section at {:#x} is held by thread {:#x} and this run is thread {:#x}. On \
-         Windows this call would block until that thread released it; this environment has one \
-         thread, so it never would. The structure came out of the dump held.",
+         Windows this call would block until that thread released it; this environment does not \
+         run it, so it never would. The structure came out of the dump held.",
         address, owner, thread
     )))
 }
@@ -525,30 +585,25 @@ pub fn initialize_srw_lock(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `void AcquireSRWLockExclusive(PSRWLOCK)`.
 pub fn acquire_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    match lock_state(call, address)? {
-        SrwState::Free => {
-            write_lock(call, address, 1)?;
-            Ok(0)
-        }
-        held => Err(call.fail(format!(
-            "the SRW lock at {:#x} is already held ({:?}) and this environment has one thread, \
-             so nothing will ever release it. On Windows this call blocks; here it would be a \
-             deadlock reported as a hang",
-            address, held
-        ))),
+    if Lock::Exclusive(address).take(call)? {
+        return Ok(0);
     }
+    if call.has_company() {
+        return Lock::Exclusive(address).wait(call, None);
+    }
+    let held = lock_state(call, address)?;
+    Err(call.fail(format!(
+        "the SRW lock at {:#x} is already held ({:?}) and this environment has one thread, so \
+         nothing will ever release it. On Windows this call blocks; here it would be a deadlock \
+         reported as a hang",
+        address, held
+    )))
 }
 
 /// `BOOLEAN TryAcquireSRWLockExclusive(PSRWLOCK)`.
 pub fn try_acquire_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    match lock_state(call, address)? {
-        SrwState::Free => {
-            write_lock(call, address, 1)?;
-            Ok(1)
-        }
-        _ => Ok(0),
-    }
+    Ok(Lock::Exclusive(address).take(call)?.into())
 }
 
 /// `void ReleaseSRWLockExclusive(PSRWLOCK)`.
@@ -570,37 +625,23 @@ pub fn release_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `void AcquireSRWLockShared(PSRWLOCK)`.
 pub fn acquire_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    match lock_state(call, address)? {
-        SrwState::Free => {
-            write_lock(call, address, srw_shared_word(1))?;
-            Ok(0)
-        }
-        SrwState::Shared(readers) => {
-            write_lock(call, address, srw_shared_word(readers + 1))?;
-            Ok(0)
-        }
-        SrwState::Exclusive => Err(call.fail(format!(
-            "the SRW lock at {:#x} is held exclusively and this environment has one thread, so \
-             nothing will ever release it. On Windows this call blocks",
-            address
-        ))),
+    if Lock::Shared(address).take(call)? {
+        return Ok(0);
     }
+    if call.has_company() {
+        return Lock::Shared(address).wait(call, None);
+    }
+    Err(call.fail(format!(
+        "the SRW lock at {:#x} is held exclusively and this environment has one thread, so \
+         nothing will ever release it. On Windows this call blocks",
+        address
+    )))
 }
 
 /// `BOOLEAN TryAcquireSRWLockShared(PSRWLOCK)`.
 pub fn try_acquire_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
-    match lock_state(call, address)? {
-        SrwState::Free => {
-            write_lock(call, address, srw_shared_word(1))?;
-            Ok(1)
-        }
-        SrwState::Shared(readers) => {
-            write_lock(call, address, srw_shared_word(readers + 1))?;
-            Ok(1)
-        }
-        SrwState::Exclusive => Ok(0),
-    }
+    Ok(Lock::Shared(address).take(call)?.into())
 }
 
 /// `void ReleaseSRWLockShared(PSRWLOCK)`.

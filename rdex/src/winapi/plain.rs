@@ -68,9 +68,16 @@ fn own(call: &mut ApiCall<'_>, thread: bool) -> Result<()> {
 }
 
 fn exit_code(call: &mut ApiCall<'_>, thread: bool) -> Result<u64> {
-    own(call, thread)?;
+    let handle = call.arg_handle(0)?;
+    let code = match call.thread_facts(handle).filter(|_| thread) {
+        Some((_, code)) => code,
+        None => {
+            own(call, thread)?;
+            STILL_ACTIVE
+        }
+    };
     let to = call.arg(1)?;
-    probe_work::write(call.engine(), to, &STILL_ACTIVE.to_le_bytes())?;
+    probe_work::write(call.engine(), to, &code.to_le_bytes())?;
     Ok(1)
 }
 
@@ -92,6 +99,10 @@ fn process_id(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// `DWORD GetThreadId(HANDLE)`.
 fn thread_id(call: &mut ApiCall<'_>) -> Result<u64> {
+    let handle = call.arg_handle(0)?;
+    if let Some((id, _)) = call.thread_facts(handle) {
+        return Ok(id);
+    }
     own(call, true)?;
     environment::get_current_thread_id(call)
 }

@@ -170,8 +170,7 @@ fn stack_guarantee(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(fits.into())
 }
 
-/// `BOOL SwitchToThread(void)`: there is no other thread. And `HRESULT
-/// SetThreadDescription(HANDLE, PCWSTR)`, which nothing reads.
+/// `HRESULT SetThreadDescription(HANDLE, PCWSTR)`, which nothing reads.
 fn nothing(call: &mut ApiCall<'_>) -> Result<u64> {
     world_of(call);
     Ok(0)
@@ -262,12 +261,6 @@ fn process_times(call: &mut ApiCall<'_>) -> Result<u64> {
 fn language(call: &mut ApiCall<'_>) -> Result<u64> {
     world_of(call);
     Ok(0x409)
-}
-
-/// `BOOL DisableThreadLibraryCalls(HMODULE)`: there is no other thread to tell of.
-fn one(call: &mut ApiCall<'_>) -> Result<u64> {
-    world_of(call);
-    Ok(1)
 }
 
 /// `void GetNativeSystemInfo(LPSYSTEM_INFO)`: a 32-bit program is on a 64-bit Windows.
@@ -370,7 +363,6 @@ pub(super) const ROWS: &[Row] = &[
         ShimAbi::stdcall(1),
         stack_guarantee,
     ),
-    ("SwitchToThread", ShimAbi::stdcall(0), nothing),
     ("SetThreadPriority", ShimAbi::stdcall(2), set_priority),
     ("GetThreadPriority", ShimAbi::stdcall(1), priority),
     ("GetPriorityClass", ShimAbi::stdcall(1), priority_class),
@@ -389,7 +381,6 @@ pub(super) const ROWS: &[Row] = &[
     ("GetSystemDefaultLangID", ShimAbi::stdcall(0), language),
     ("GetUserDefaultUILanguage", ShimAbi::stdcall(0), language),
     ("GetSystemDefaultUILanguage", ShimAbi::stdcall(0), language),
-    ("DisableThreadLibraryCalls", ShimAbi::stdcall(1), one),
     (
         "GetNativeSystemInfo",
         ShimAbi::stdcall(1),

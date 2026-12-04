@@ -246,8 +246,8 @@ pub mod sync;
 pub mod task_memory;
 pub mod teb;
 mod text;
-#[cfg(feature = "emulate")]
 pub(crate) mod thread_data;
+mod threads;
 mod timers;
 pub mod tls;
 pub mod trampoline;
@@ -393,6 +393,17 @@ struct Trap {
     entry_rsp: u64,
     site: u64,
     callee_pop: u64,
+}
+
+/// What is needed to answer a call of an import, now or after a wait.
+#[derive(Debug, Clone)]
+struct Answer {
+    name: String,
+    abi: CallAbi,
+    trap: Trap,
+    return_address: u64,
+    /// Its place among the run's recorded calls.
+    index: Option<u64>,
 }
 
 // The longest string an API will read out of guest memory before deciding the
@@ -1730,15 +1741,14 @@ impl WindowsEnvironment {
         // 32-bit return address read beside a 64-bit stack adjustment is a
         // combination that runs to completion and returns to the wrong place,
         // and separate branches are how the two get to disagree.
-        let (pointer_bytes, call_abi, return_register, callee_pops) =
-            match self.layout.architecture() {
-                ProcessArchitecture::X86 => (4u64, CallAbi::Stdcall32, Register::EAX, true),
-                // ARM64 cannot reach here: `AddressSpaceLayout::for_architecture`
-                // refuses it, so no environment can hold such a layout.
-                ProcessArchitecture::X64 | ProcessArchitecture::Arm64 => {
-                    (8u64, CallAbi::Fastcall, Register::RAX, false)
-                }
-            };
+        let (pointer_bytes, call_abi, callee_pops) = match self.layout.architecture() {
+            ProcessArchitecture::X86 => (4u64, CallAbi::Stdcall32, true),
+            // ARM64 cannot reach here: `AddressSpaceLayout::for_architecture`
+            // refuses it, so no environment can hold such a layout.
+            ProcessArchitecture::X64 | ProcessArchitecture::Arm64 => {
+                (8u64, CallAbi::Fastcall, false)
+            }
+        };
 
         let entry_sp = engine.try_reg_read(Register::RSP)?;
         let return_address = match pointer_bytes {
@@ -1815,6 +1825,7 @@ impl WindowsEnvironment {
                     let alignment = alignment.ok().flatten();
                     let stopped = match contract {
                         Ok(contract) => {
+                            let stack = self.state.stack(&self.layout);
                             // An explicit substitute for an unimplemented import is a host service too.
                             engine.charge_call()?;
                             self.state
@@ -1822,14 +1833,7 @@ impl WindowsEnvironment {
                                 .assist
                                 .as_mut()
                                 .expect("installed")
-                                .contract(
-                                    engine,
-                                    index,
-                                    &contract,
-                                    entry_sp,
-                                    (self.layout.stack().base, self.layout.stack().end()),
-                                    alignment,
-                                )?
+                                .contract(engine, index, &contract, entry_sp, stack, alignment)?
                         }
                         Err(()) => Some(probe_contract::ContractStop::Refused),
                     };
@@ -1957,8 +1961,35 @@ impl WindowsEnvironment {
         } else {
             None
         };
-        let value = match self.invoke(engine, &name, call_abi, trap, rest)? {
+        let call = Answer {
+            name,
+            abi: call_abi,
+            trap,
+            return_address,
+            index,
+        };
+        self.answer(engine, call, rest)
+    }
+
+    /// Run the function that was called, and return to its caller.
+    fn answer(
+        &mut self,
+        engine: &mut GuestEngine,
+        call: Answer,
+        rest: &mut GuestHooks<'_>,
+    ) -> Result<()> {
+        let Trap {
+            entry_rsp,
+            site,
+            callee_pop,
+        } = call.trap;
+        let index = call.index;
+        let value = match self.invoke(engine, &call.name, call.abi, call.trap, rest)? {
             Invoked::Returned(value) => value,
+            Invoked::Waits => {
+                self.state.keep_call(call);
+                return Ok(());
+            }
             // The handler loaded a context and the run continues there —
             // or stopped the engine with a landing for the loop of the run
             // it belongs to: RAX, RSP and RIP are the record's, and the
@@ -1981,6 +2012,10 @@ impl WindowsEnvironment {
         if let Some(work) = &self.state.run_records.work {
             work.access(0)?;
         }
+        let (pointer_bytes, return_register) = match call.abi {
+            CallAbi::Stdcall32 => (4, Register::EAX),
+            CallAbi::Fastcall | CallAbi::Syscall => (8, Register::RAX),
+        };
         engine.try_reg_write(return_register, value)?;
         let wide = pointer_bytes == 4 && self.state.trampolines.returns_edx_eax_at(site)?;
         if wide {
@@ -1994,8 +2029,8 @@ impl WindowsEnvironment {
                 .expect("installed")
                 .returned(engine, index, value, wide)?;
         }
-        engine.try_reg_write(Register::RSP, entry_sp + pointer_bytes + callee_pop)?;
-        engine.try_reg_write(Register::RIP, return_address)?;
+        engine.try_reg_write(Register::RSP, entry_rsp + pointer_bytes + callee_pop)?;
+        engine.try_reg_write(Register::RIP, call.return_address)?;
         Ok(())
     }
 
@@ -2097,6 +2132,10 @@ impl WindowsEnvironment {
             work.settle(call.engine)?;
         }
         call.state.run_records.shim_refusal = None;
+        if call.state.waits() {
+            return Ok(Invoked::Waits);
+        }
+        call.state.settle(call.engine);
         Ok(if call.resumed {
             Invoked::Resumed
         } else {
@@ -3071,7 +3110,7 @@ impl WindowsEnvironment {
             // of the four context-loading shims is a service, and binding
             // one to a number would be a mistake this names rather than
             // continues past.
-            Invoked::Resumed => Err(EmulatorError::HookError(format!(
+            Invoked::Waits | Invoked::Resumed => Err(EmulatorError::HookError(format!(
                 "syscall {number:#x} is bound to `{name}`, which loaded a context instead of returning a status; a context-loading API cannot be a system service"
             ))),
         }

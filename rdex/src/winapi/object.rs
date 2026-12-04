@@ -271,6 +271,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use remu64::Result;
 use remu64::memory::MemoryTrait as _;
 
+use super::threads::For;
 use super::{ApiCall, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, WinEnvState, clock};
 
 /// The first handle this table hands out.
@@ -335,6 +336,9 @@ pub const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 
 /// `WAIT_OBJECT_0`.
 pub const WAIT_OBJECT_0: u32 = 0;
+
+/// What a wait for a mutex answers when the thread that owned it ended.
+const WAIT_ABANDONED_0: u64 = 0x80;
 
 /// `WAIT_TIMEOUT`, i.e. `STATUS_TIMEOUT`.
 pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
@@ -457,9 +461,13 @@ enum ObjectState {
         signalled: bool,
     },
     Mutex {
-        /// How many times the one thread has taken it. Zero is unowned, and
+        /// How many times its owner has taken it. Zero is unowned, and
         /// therefore signalled.
         recursion: u32,
+        /// The number of the thread that took it last.
+        owner: usize,
+        /// That thread ended without releasing it.
+        abandoned: bool,
     },
     Semaphore {
         count: i64,
@@ -485,19 +493,19 @@ impl ObjectState {
 
     /// Whether a wait on this object would be satisfied right now.
     ///
-    /// A mutex is always satisfiable, and that is the single-thread fact rather
-    /// than a shortcut: an unowned mutex is signalled to everyone, and an owned
-    /// one is owned by *this* thread — there is no other — so waiting on it is
-    /// the recursive acquisition Windows also grants immediately.
+    /// A mutex is signalled to everyone when nobody owns it, and otherwise to its
+    /// owner, which takes it once more.
     ///
     /// A foreign object answers `false` here and is never asked: both wait
     /// paths refuse it by type before they get this far, because "not
     /// signalled" would be an invented state. The arm exists so the match is
     /// exhaustive, not so it is reached.
-    fn signalled(&self) -> bool {
+    fn signalled(&self, thread: usize) -> bool {
         match self {
             ObjectState::Event { signalled, .. } => *signalled,
-            ObjectState::Mutex { .. } => true,
+            ObjectState::Mutex {
+                recursion, owner, ..
+            } => *recursion == 0 || *owner == thread,
             ObjectState::Semaphore { count, .. } => *count > 0,
             ObjectState::Foreign { .. } => false,
         }
@@ -505,7 +513,7 @@ impl ObjectState {
 
     /// Take the object, which is the half of a successful wait that changes
     /// something.
-    fn acquire(&mut self) {
+    fn acquire(&mut self, thread: usize) {
         match self {
             ObjectState::Event {
                 manual_reset,
@@ -515,7 +523,12 @@ impl ObjectState {
                     *signalled = false;
                 }
             }
-            ObjectState::Mutex { recursion } => *recursion += 1,
+            ObjectState::Mutex {
+                recursion, owner, ..
+            } => {
+                *recursion += 1;
+                *owner = thread;
+            }
             ObjectState::Semaphore { count, .. } => *count -= 1,
             ObjectState::Foreign { .. } => {}
         }
@@ -690,6 +703,10 @@ pub struct HandleTable {
     object_names: BTreeMap<u32, (ObjectKind, String)>,
     /// The events that are timers, and when each is due by the emulated clock.
     timers: BTreeMap<u32, Option<u64>>,
+    /// The objects that are threads, which are events too, and the threads' numbers.
+    threads: BTreeMap<u32, usize>,
+    /// The number of the current thread.
+    thread: usize,
     /// Every handle value [`adopt`](Self::adopt) has taken from a dump, kept
     /// for the life of the table. A seeded handle sits below
     /// [`FIRST_OBJECT_HANDLE`], where the arithmetic that tells a closed
@@ -729,6 +746,8 @@ impl HandleTable {
             names: BTreeMap::new(),
             object_names: BTreeMap::new(),
             timers: BTreeMap::new(),
+            threads: BTreeMap::new(),
+            thread: 0,
             adopted: BTreeSet::new(),
         }
     }
@@ -782,6 +801,90 @@ impl HandleTable {
             self.set_event(handle, false);
         }
         true
+    }
+
+    /// Make the event behind `handle` a thread, which signals it when it ends.
+    pub(super) fn make_thread(&mut self, handle: u64, number: usize) {
+        let id = self.object_of(handle);
+        self.threads.extend(id.map(|id| (id, number)));
+    }
+
+    /// The number of the thread behind `handle`.
+    pub(super) fn thread(&self, handle: u64) -> Option<usize> {
+        self.threads.get(&self.object_of(handle)?).copied()
+    }
+
+    pub(super) fn set_thread(&mut self, number: usize) {
+        self.thread = number;
+    }
+
+    /// Signal a thread that ends. Its mutexes are abandoned.
+    pub(super) fn end_thread(&mut self, number: usize) {
+        let ended = self.threads.iter().filter(|(_, own)| **own == number);
+        for id in Vec::from_iter(ended.map(|(id, _)| *id)) {
+            if let ObjectState::Event { signalled, .. } = &mut self.live_object_mut(id).state {
+                *signalled = true;
+            }
+        }
+        for slot in &mut self.objects {
+            if let ObjectSlot::Live(KernelObject {
+                state:
+                    ObjectState::Mutex {
+                        recursion: recursion @ 1..,
+                        owner,
+                        abandoned,
+                    },
+                ..
+            }) = slot
+                && *owner == number
+            {
+                (*recursion, *abandoned) = (0, true);
+            }
+        }
+    }
+
+    /// Take what thread `number` waits for, and say what its wait answers; `None` when it
+    /// has to wait more.
+    pub(super) fn take(
+        &mut self,
+        handles: &[u64],
+        every: bool,
+        number: usize,
+        now: u64,
+    ) -> Option<u64> {
+        while self.ring(handles, now).is_some() {}
+        let is_free = |handle: &u64| {
+            let object = self.object(*handle);
+            object.is_some_and(|object| object.state.signalled(number))
+        };
+        let first = match every {
+            true => handles.iter().all(is_free).then_some(0)?,
+            false => handles.iter().position(is_free)?,
+        };
+        let taken = if every {
+            handles
+        } else {
+            &handles[first..=first]
+        };
+        let mut answer = u64::from(WAIT_OBJECT_0) + first as u64;
+        for handle in taken {
+            let state = &mut self.object_mut(*handle)?.state;
+            state.acquire(number);
+            if let ObjectState::Mutex { abandoned, .. } = state
+                && std::mem::take(abandoned)
+            {
+                answer = WAIT_ABANDONED_0 + first as u64;
+            }
+        }
+        Some(answer)
+    }
+
+    /// When the next timer among `handles` is due.
+    pub(super) fn next_due(&self, handles: &[u64]) -> Option<u64> {
+        let due = handles
+            .iter()
+            .filter_map(|handle| *self.timers.get(&self.object_of(*handle)?)?);
+        due.min()
     }
 
     /// Signal the first timer among `handles` that is due by `until`, and say when
@@ -926,7 +1029,11 @@ impl HandleTable {
                 manual_reset: true,
                 signalled: false,
             },
-            "Mutant" => ObjectState::Mutex { recursion: 0 },
+            "Mutant" => ObjectState::Mutex {
+                recursion: 0,
+                owner: 0,
+                abandoned: false,
+            },
             "Semaphore" => ObjectState::Semaphore {
                 count: 0,
                 maximum: i64::from(i32::MAX),
@@ -1075,6 +1182,7 @@ impl HandleTable {
     /// the last handle to a named object closes.
     fn free(&mut self, id: u32) {
         self.timers.remove(&id);
+        self.threads.remove(&id);
         if let Some(key) = self.object_names.remove(&id)
             && self.names.get(&key) == Some(&id)
         {
@@ -1142,14 +1250,13 @@ impl HandleTable {
 
     /// `CreateMutexW`/`CreateMutexA`/`CreateMutexExW`.
     ///
-    /// `initial_owner` is a recursion count of one rather than a separate owner
-    /// field, because there is one thread: "owned" and "owned by me" are the
-    /// same statement here, and a field holding a thread id would be a second
-    /// place for that to be recorded wrong.
+    /// With `initial_owner`, the current thread has taken it once.
     pub fn create_mutex(&mut self, initial_owner: bool, name: Option<&str>) -> CreateOutcome {
         self.create(
             ObjectState::Mutex {
                 recursion: u32::from(initial_owner),
+                owner: self.thread,
+                abandoned: false,
             },
             name,
         )
@@ -1242,12 +1349,14 @@ impl HandleTable {
         }
     }
 
-    /// `ReleaseMutex`. `Err(())` is `ERROR_NOT_OWNER`: the count is already
-    /// zero, so this thread does not hold it.
+    /// `ReleaseMutex`. `Err(())` is `ERROR_NOT_OWNER`: this thread does not hold it.
     pub fn release_mutex(&mut self, handle: u64) -> Option<std::result::Result<(), ()>> {
+        let thread = self.thread;
         match &mut self.object_mut(handle)?.state {
-            ObjectState::Mutex { recursion } => {
-                if *recursion == 0 {
+            ObjectState::Mutex {
+                recursion, owner, ..
+            } => {
+                if *recursion == 0 || *owner != thread {
                     Some(Err(()))
                 } else {
                     *recursion -= 1;
@@ -1290,7 +1399,7 @@ impl HandleTable {
     /// How many times the one thread holds the mutex behind `handle`.
     pub fn mutex_recursion(&self, handle: u64) -> Option<u32> {
         match &self.object(handle)?.state {
-            ObjectState::Mutex { recursion } => Some(*recursion),
+            ObjectState::Mutex { recursion, .. } => Some(*recursion),
             _ => None,
         }
     }
@@ -1298,13 +1407,14 @@ impl HandleTable {
     /// Whether a wait on `handle` would be satisfied right now, without taking
     /// the object.
     pub fn is_signalled(&self, handle: u64) -> Option<bool> {
-        Some(self.object(handle)?.state.signalled())
+        Some(self.object(handle)?.state.signalled(self.thread))
     }
 
     /// Take the object `handle` names, which is the state change a satisfied
     /// wait makes. `None` when the handle is not live.
     pub fn acquire(&mut self, handle: u64) -> Option<()> {
-        self.object_mut(handle)?.state.acquire();
+        let thread = self.thread;
+        self.object_mut(handle)?.state.acquire(thread);
         Some(())
     }
 
@@ -1873,30 +1983,6 @@ pub fn release_semaphore(call: &mut ApiCall<'_>) -> Result<u64> {
     }
 }
 
-/// Wait on one handle, doing the state change if it is satisfied.
-///
-/// Returns `Ok(true)` when the object was taken. The four cases in the module
-/// docs are split between here and [`unsatisfied_wait`]: this is cases 1, and
-/// the caller decides 2 to 4.
-fn try_acquire(call: &mut ApiCall<'_>, handle: u64) -> Result<bool> {
-    if HandleTable::is_pseudo_handle(handle) {
-        // The current process and the current thread have not exited, so
-        // neither is signalled. Exact, not convenient.
-        return Ok(false);
-    }
-    match call.state().objects.status(handle) {
-        HandleStatus::Live(ObjectKind::Foreign) => return Err(foreign_wait(call, handle)),
-        HandleStatus::Live(_) => {}
-        HandleStatus::Closed => return Ok(false),
-        HandleStatus::Unknown => return Err(unknown_handle(call, handle)),
-    }
-    if call.state().objects.is_signalled(handle) == Some(true) {
-        call.state_mut().objects.acquire(handle);
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 /// What a wait that was not satisfied answers: cases 2, 3 and 4 of the module
 /// docs, in one place so the two `WaitFor*` families cannot diverge.
 ///
@@ -1967,7 +2053,7 @@ pub fn wait_for_single_object_ex(call: &mut ApiCall<'_>) -> Result<u64> {
 }
 
 /// When a wait that starts now ends, by the emulated clock.
-fn deadline(call: &mut ApiCall<'_>, timeout: u32) -> u64 {
+pub(super) fn deadline(call: &mut ApiCall<'_>, timeout: u32) -> u64 {
     if timeout == INFINITE {
         return u64::MAX;
     }
@@ -1986,27 +2072,55 @@ fn let_timer_ring(call: &mut ApiCall<'_>, handles: &[u64], until: u64) -> bool {
 }
 
 /// The body both single-object waits share.
+fn wait_one(call: &mut ApiCall<'_>, handle: u64, timeout: u32) -> Result<u64> {
+    wait_on(call, &[handle], false, timeout)
+}
+
+/// Wait for one of `handles`, or all.
 ///
 /// A **closed** handle is `WAIT_FAILED` with `ERROR_INVALID_HANDLE`, not a
 /// timeout: the guest is waiting on something it already released, and Windows
-/// tells it so.
-fn wait_one(call: &mut ApiCall<'_>, handle: u64, timeout: u32) -> Result<u64> {
-    if !HandleTable::is_pseudo_handle(handle)
-        && call.state().objects.status(handle) == HandleStatus::Closed
-    {
-        call.set_last_error(ERROR_INVALID_HANDLE)?;
-        return Ok(u64::from(WAIT_FAILED));
+/// tells it so. The current process and thread have not ended, so neither is ever
+/// signalled.
+fn wait_on(call: &mut ApiCall<'_>, handles: &[u64], every: bool, timeout: u32) -> Result<u64> {
+    if let Some(woken) = call.woken() {
+        return Ok(woken.unwrap_or(u64::from(WAIT_TIMEOUT)));
+    }
+    for &handle in handles {
+        if HandleTable::is_pseudo_handle(handle) {
+            continue;
+        }
+        match call.state().objects.status(handle) {
+            HandleStatus::Live(ObjectKind::Foreign) => return Err(foreign_wait(call, handle)),
+            HandleStatus::Live(_) => {}
+            HandleStatus::Closed => {
+                call.set_last_error(ERROR_INVALID_HANDLE)?;
+                return Ok(u64::from(WAIT_FAILED));
+            }
+            HandleStatus::Unknown => return Err(unknown_handle(call, handle)),
+        }
     }
     let until = deadline(call, timeout);
     loop {
-        if try_acquire(call, handle)? {
-            return Ok(u64::from(WAIT_OBJECT_0));
+        let (engine, state) = call.split();
+        let thread = state.objects.thread;
+        let taken = state.objects.take(handles, every, thread, engine.cpu.tsc);
+        if let Some(answer) = taken {
+            return Ok(answer);
         }
-        if !let_timer_ring(call, &[handle], until) {
+        if timeout != 0 && call.has_company() {
+            let on = For::Objects(handles.to_vec(), every);
+            return call.wait(on, until, None);
+        }
+        if !let_timer_ring(call, handles, until) {
             break;
         }
     }
-    let what = describe(call, handle);
+    let what = match handles {
+        [handle] => describe(call, *handle),
+        _ if every => format!("all {} of the objects waited on", handles.len()),
+        _ => format!("any of the {} objects waited on", handles.len()),
+    };
     unsatisfied_wait(call, timeout, &what)
 }
 
@@ -2066,54 +2180,7 @@ fn wait_many(
         handles.push(call.handle(handle));
     }
 
-    for &handle in &handles {
-        if !HandleTable::is_pseudo_handle(handle) {
-            match call.state().objects.status(handle) {
-                HandleStatus::Live(ObjectKind::Foreign) => {
-                    return Err(foreign_wait(call, handle));
-                }
-                HandleStatus::Live(_) => {}
-                HandleStatus::Closed => {
-                    call.set_last_error(ERROR_INVALID_HANDLE)?;
-                    return Ok(u64::from(WAIT_FAILED));
-                }
-                HandleStatus::Unknown => return Err(unknown_handle(call, handle)),
-            }
-        }
-    }
-
-    let until = deadline(call, timeout);
-    loop {
-        if wait_all {
-            let all = handles.iter().all(|&handle| {
-                !HandleTable::is_pseudo_handle(handle)
-                    && call.state().objects.is_signalled(handle) == Some(true)
-            });
-            if all {
-                for &handle in &handles {
-                    call.state_mut().objects.acquire(handle);
-                }
-                return Ok(u64::from(WAIT_OBJECT_0));
-            }
-        } else {
-            for (index, &handle) in handles.iter().enumerate() {
-                if try_acquire(call, handle)? {
-                    return Ok(u64::from(WAIT_OBJECT_0) + index as u64);
-                }
-            }
-        }
-
-        if !let_timer_ring(call, &handles, until) {
-            break;
-        }
-    }
-
-    let what = if wait_all {
-        format!("all {} of the objects waited on", count)
-    } else {
-        format!("any of the {} objects waited on", count)
-    };
-    unsatisfied_wait(call, timeout, &what)
+    wait_on(call, &handles, wait_all, timeout)
 }
 
 /// `BOOL CloseHandle(HANDLE hObject)` — one argument.

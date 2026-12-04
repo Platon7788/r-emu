@@ -42,17 +42,15 @@ fn copy(
 }
 
 /// Give the thread at `teb` its copies for `modules`: their first addresses and
-/// directories. The program, at `program`, is in a captured process that has them.
+/// directories. The program, at `program`, may be in a captured process that has them,
+/// and then the answer is `false`.
 pub(crate) fn install(
     engine: &mut GuestEngine,
     state: &mut WinEnvState,
     teb: u64,
     program: u64,
     modules: &[(u64, TlsDirectory)],
-) -> Result<()> {
-    if modules.is_empty() {
-        return Ok(());
-    }
+) -> Result<bool> {
     let layout = state.teb_layout;
     let width = layout.pointer_bytes();
     // `ThreadLocalStoragePointer` is before the pointer to the PEB.
@@ -65,7 +63,10 @@ pub(crate) fn install(
                 "a library with thread-local data cannot join a captured process".into(),
             ));
         }
-        return Ok(());
+        return Ok(false);
+    }
+    if modules.is_empty() {
+        return Ok(true);
     }
     let array = state
         .heap
@@ -85,5 +86,6 @@ pub(crate) fn install(
     }
     engine
         .memory
-        .write_code(pointer, &array.to_le_bytes()[..width as usize])
+        .write_code(pointer, &array.to_le_bytes()[..width as usize])?;
+    Ok(true)
 }

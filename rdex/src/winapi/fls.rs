@@ -158,6 +158,16 @@ impl FlsSlots {
     pub fn set(&mut self, index: u32, value: u64) {
         self.values.insert(index, value);
     }
+
+    /// The current thread's values, which are gone from here.
+    pub(super) fn take_values(&mut self) -> HashMap<u32, u64> {
+        std::mem::take(&mut self.values)
+    }
+
+    /// Those of the thread that is the current one now.
+    pub(super) fn put_values(&mut self, values: HashMap<u32, u64>) {
+        self.values = values;
+    }
 }
 
 // ---------------------------------------------------------------------------

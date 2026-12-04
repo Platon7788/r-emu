@@ -1,12 +1,14 @@
 //! Condition variables, waits on an address, and what is done once.
 //!
-//! There is one thread, so nothing ends such a wait: it takes its whole time, and
+//! When there is one thread, nothing ends such a wait: it takes its whole time, and
 //! one without end stops the run.
 
 use remu64::Result;
 
 use super::exceptions::{CallOutcome, GuestHooks, Invoked, Reentrant, reentrant_placeholder};
-use super::object::unsatisfied_wait;
+use super::object::{deadline, unsatisfied_wait};
+use super::sync::Lock;
+use super::threads::For;
 use super::world::Row;
 use super::{ApiCall, GuestEngine, ShimAbi, WindowsEnvironment, probe_work, teb};
 
@@ -23,6 +25,9 @@ const BEGUN_ASYNC: u64 = 3;
 const CHECK_ONLY: u32 = 1;
 const ASYNC: u32 = 2;
 const INIT_FAILED: u32 = 4;
+
+/// The lock a condition variable is used with is shared.
+const SHARED: u32 = 1;
 
 fn refuse(call: &mut ApiCall<'_>, error: u32) -> Result<u64> {
     call.set_last_error(error)?;
@@ -41,15 +46,35 @@ fn initialize(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(0)
 }
 
-/// Nobody waits, so there is nobody to wake.
-fn wake(_: &mut ApiCall<'_>) -> Result<u64> {
+fn wake(call: &mut ApiCall<'_>, every: bool) -> Result<u64> {
+    let at = call.arg(0)?;
+    call.wake(at, every);
     Ok(0)
 }
 
 /// `BOOL SleepConditionVariableSRW(PCONDITION_VARIABLE, PSRWLOCK, DWORD, ULONG)`, and
 /// `SleepConditionVariableCS` with a section. The lock is the caller's again after it.
-fn sleep_on_condition(call: &mut ApiCall<'_>) -> Result<u64> {
-    let (condition, timeout) = (call.arg(0)?, call.arg_u32(2)?);
+fn sleep_on_condition(call: &mut ApiCall<'_>, section: bool) -> Result<u64> {
+    let (condition, at, timeout) = (call.arg(0)?, call.arg(1)?, call.arg_u32(2)?);
+    let lock = match section {
+        true => Lock::Section(at),
+        false if call.arg_u32(3)? & SHARED != 0 => Lock::Shared(at),
+        false => Lock::Exclusive(at),
+    };
+    if let Some(woken) = call.woken() {
+        if !lock.take(call)? {
+            return lock.wait(call, Some(woken));
+        }
+        return match woken {
+            Some(_) => Ok(1),
+            None => refuse(call, ERROR_TIMEOUT),
+        };
+    }
+    if timeout != 0 && call.has_company() {
+        lock.release(call)?;
+        let until = deadline(call, timeout);
+        return call.wait(For::Wake(condition), until, None);
+    }
     let what = format!("the condition variable {condition:#x}");
     wait(call, timeout, &what)
 }
@@ -64,8 +89,15 @@ fn wait_on_address(call: &mut ApiCall<'_>) -> Result<u64> {
     let (mut own, mut other) = ([0; 8], [0; 8]);
     probe_work::read(call.engine(), at, &mut own[..size as usize])?;
     probe_work::read(call.engine(), compared, &mut other[..size as usize])?;
-    if own != other {
-        return Ok(1);
+    match call.woken() {
+        Some(Some(_)) => return Ok(1),
+        Some(None) => return refuse(call, ERROR_TIMEOUT),
+        None if own != other => return Ok(1),
+        None => {}
+    }
+    if timeout != 0 && call.has_company() {
+        let until = deadline(call, timeout);
+        return call.wait(For::Wake(at), until, None);
     }
     wait(call, timeout, &format!("the address {at:#x}"))
 }
@@ -85,6 +117,9 @@ fn begin(call: &mut ApiCall<'_>) -> Result<u64> {
             return refuse(call, ERROR_GEN_FAILURE);
         }
         if word & STATE == BEGUN && next == BEGUN {
+            if call.has_company() {
+                return call.wait(For::Change(once, word), u64::MAX, None);
+            }
             return Err(call.fail(format!(
                 "the initialisation at {once:#x} has begun and nothing can complete it meanwhile"
             )));
@@ -167,21 +202,25 @@ pub(super) const HANDLERS: &[Row] = &[
         ShimAbi::stdcall(1),
         initialize,
     ),
-    ("WakeConditionVariable", ShimAbi::stdcall(1), wake),
-    ("WakeAllConditionVariable", ShimAbi::stdcall(1), wake),
-    (
-        "SleepConditionVariableSRW",
-        ShimAbi::stdcall(4),
-        sleep_on_condition,
-    ),
-    (
-        "SleepConditionVariableCS",
-        ShimAbi::stdcall(3),
-        sleep_on_condition,
-    ),
+    ("WakeConditionVariable", ShimAbi::stdcall(1), |call| {
+        wake(call, false)
+    }),
+    ("WakeAllConditionVariable", ShimAbi::stdcall(1), |call| {
+        wake(call, true)
+    }),
+    ("SleepConditionVariableSRW", ShimAbi::stdcall(4), |call| {
+        sleep_on_condition(call, false)
+    }),
+    ("SleepConditionVariableCS", ShimAbi::stdcall(3), |call| {
+        sleep_on_condition(call, true)
+    }),
     ("WaitOnAddress", ShimAbi::stdcall(4), wait_on_address),
-    ("WakeByAddressSingle", ShimAbi::stdcall(1), wake),
-    ("WakeByAddressAll", ShimAbi::stdcall(1), wake),
+    ("WakeByAddressSingle", ShimAbi::stdcall(1), |call| {
+        wake(call, false)
+    }),
+    ("WakeByAddressAll", ShimAbi::stdcall(1), |call| {
+        wake(call, true)
+    }),
     ("InitOnceInitialize", ShimAbi::stdcall(1), initialize),
     ("InitOnceBeginInitialize", ShimAbi::stdcall(4), begin),
     ("InitOnceComplete", ShimAbi::stdcall(3), complete),

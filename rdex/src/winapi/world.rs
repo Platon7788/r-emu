@@ -46,6 +46,8 @@ use disk::Disk;
 use environment::Variables;
 use registry::Registry;
 
+use super::threads::{self, Threads};
+
 #[cfg(feature = "emulate")]
 use crate::pe_image::TlsDirectory;
 #[cfg(feature = "emulate")]
@@ -216,12 +218,17 @@ pub(crate) struct WorldState {
     /// What to call when the program starts and ends, by the module it is in.
     #[cfg(feature = "emulate")]
     pub callbacks: BTreeMap<u64, Vec<u64>>,
+    pub threads: Threads,
     /// Whether the libraries are told of it: `TerminateProcess` does not.
-    #[cfg(feature = "emulate")]
     ends_libraries: bool,
 }
 
 impl WorldState {
+    /// The program ends by itself, and not by a call.
+    pub fn end_with(&mut self, code: u32) {
+        (self.exit, self.ends_libraries) = (Some(code), true);
+    }
+
     /// The last handle to an object was closed.
     pub fn closed(&mut self, object: u32) {
         self.disk.closed(object);
@@ -258,6 +265,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         disk::mapped::ROWS,
         disk::mapped::PAIRS,
         machine::ROWS,
+        threads::ROWS,
         machine::PAIRS,
         drives::ROWS,
         drives::PAIRS,
@@ -311,7 +319,12 @@ const HANDLERS: &[Row] = &[
     (
         "AppPolicyGetProcessTerminationMethod",
         ShimAbi::stdcall(2),
-        termination_method,
+        policy,
+    ),
+    (
+        "AppPolicyGetThreadInitializationType",
+        ShimAbi::stdcall(2),
+        policy,
     ),
 ];
 
@@ -373,6 +386,7 @@ pub(crate) fn install<'a>(
         priority: 0,
         stack_guarantee: 0,
         callbacks: Default::default(),
+        threads: Threads::default(),
         ends_libraries: false,
     };
     // A dump's own PEB has its own parameters.
@@ -775,7 +789,7 @@ fn nt_transfer(call: &mut ApiCall<'_>, write: bool) -> Result<u64> {
 
 /// `LONG AppPolicyGetProcessTerminationMethod(HANDLE, AppPolicyProcessTerminationMethod*)`:
 /// a desktop program ends with `ExitProcess`.
-fn termination_method(call: &mut ApiCall<'_>) -> Result<u64> {
+fn policy(call: &mut ApiCall<'_>) -> Result<u64> {
     let policy = call.arg(1)?;
     world_of(call);
     probe_work::write(call.engine(), policy, &[0; 4])?;
@@ -807,8 +821,7 @@ fn end(call: &mut ApiCall<'_>, code: u32) -> Result<u64> {
 /// `void ExitProcess(UINT)`.
 fn exit_process(call: &mut ApiCall<'_>) -> Result<u64> {
     let code = call.arg_u32(0)?;
-    #[cfg(feature = "emulate")]
-    (world_of(call).ends_libraries = true);
+    world_of(call).ends_libraries = true;
     end(call, code)
 }
 

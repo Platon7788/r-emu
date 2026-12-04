@@ -261,3 +261,18 @@ fn a_program_ends_as_on_windows() {
 fn small_answers_are_those_of_windows() {
     compare("small");
 }
+
+#[test]
+fn threads_wait_for_each_other_as_on_windows() {
+    compare("threads");
+}
+
+#[test]
+fn cxx_threads_work_as_on_windows() {
+    compare("cxx_threads");
+}
+
+#[test]
+fn rust_threads_work_as_on_windows() {
+    compare("rust_threads");
+}

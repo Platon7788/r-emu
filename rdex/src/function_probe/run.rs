@@ -836,9 +836,10 @@ impl<'p> EnvState<'p> {
                 .map_err(|e| frame_failure("laying out the simulated world", e))?;
         }
         let engine = &mut self.executor.vm_context.engine;
-        thread_data::install(engine, state, self.teb.0, program, &thread_data)
+        let new_data = thread_data::install(engine, state, self.teb.0, program, &thread_data)
             .map_err(|e| frame_failure("laying out thread-local data", e))?;
         if let Some(world) = &mut state.run_records.world {
+            world.threads.data = new_data.then(|| thread_data.clone());
             let starts = self.program_entry == Some(input.entry_va);
             thread_data.retain(|(base, _)| starts || *base != program);
             let callbacks = thread_data.into_iter();

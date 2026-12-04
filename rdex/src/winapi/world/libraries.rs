@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use remu64::memory::MemoryTrait;
-use remu64::{EmulatorError, Register, Result};
+use remu64::{EmulatorError, Result};
 
 use super::{MODULE_SIZE, MODULES_SIZE, World, WorldLibrary};
 use crate::limits::PROBE_MAX_FORWARD_HOPS;
@@ -12,10 +12,9 @@ use crate::pe_image::{PeImage, TlsDirectory};
 use crate::pe_imports::{ImportName, PeImport, ThunkWidth, read_pe_imports};
 use crate::process_trait::ModuleInfo;
 use crate::winapi::exceptions::{GuestHooks, RunEnd, RunError};
-use crate::winapi::fls::FLS_MAXIMUM_AVAILABLE;
+use crate::winapi::threads::DLL_PROCESS_ATTACH;
 use crate::winapi::{GuestEngine, WinEnvState, WindowsEnvironment};
 
-const DLL_PROCESS_ATTACH: u64 = 1;
 const DLL_PROCESS_DETACH: u64 = 0;
 
 /// The file name of a library, in lower case. The C runtime's API sets are all
@@ -197,8 +196,23 @@ pub(crate) fn run(
     entry: u64,
     until: u64,
 ) -> std::result::Result<RunEnd, RunError> {
+    let teb = environment.state().teb;
+    let result = run_between(environment, engine, hooks, program, entry, until);
+    // It may have ended in another thread.
+    environment.state_mut().teb = teb;
+    result
+}
+
+fn run_between(
+    environment: &mut WindowsEnvironment,
+    engine: &mut GuestEngine,
+    hooks: &mut GuestHooks<'_>,
+    program: u64,
+    entry: u64,
+    until: u64,
+) -> std::result::Result<RunEnd, RunError> {
     let mut starts = Vec::new();
-    if let Some(world) = &environment.state().run_records.world {
+    if let Some(world) = &mut environment.state_mut().run_records.world {
         let callbacks = |base| world.callbacks.get(&base).into_iter().flatten();
         for library in &world.libraries {
             let name = format!("a thread-local callback of {}", library.name);
@@ -215,38 +229,33 @@ pub(crate) fn run(
         starts.push(Vec::from_iter(
             callbacks(program).map(|at| (*at, program, name.into(), false)),
         ));
+        world.threads.starts = starts.clone();
     }
     for start in starts.iter().flatten() {
-        match tell(environment, engine, hooks, until, start, DLL_PROCESS_ATTACH)? {
+        match environment.tell(engine, hooks, until, start, DLL_PROCESS_ATTACH)? {
             RunEnd::Reached => {}
             stopped => return Ok(stopped),
         }
     }
+    if let Some(threads) = environment.state_mut().threads_mut() {
+        threads.open = true;
+    }
     let result = environment.run_guest(engine, hooks, entry, until, "the function probe");
+    if let Some(threads) = environment.state_mut().threads_mut() {
+        threads.open = false;
+    }
     let world = environment.state_mut().run_records.world.as_mut();
     let Some(code) = world.and_then(|world| world.exit.take_if(|_| world.ends_libraries)) else {
         return result;
     };
-    for index in 0..FLS_MAXIMUM_AVAILABLE {
-        let slots = &environment.state().fls;
-        let (Some(callback), value @ 1..) = (slots.callback(index), slots.get(index)) else {
-            continue;
-        };
-        let end = (
-            callback,
-            value,
-            format!("the destructor of slot {index}"),
-            false,
-        );
-        match tell(environment, engine, hooks, until, &end, 0)? {
-            RunEnd::Reached => environment.state_mut().fls.set(index, 0),
-            stopped => return Ok(stopped),
-        }
+    match environment.end_slots(engine, hooks, until)? {
+        RunEnd::Reached => {}
+        stopped => return Ok(stopped),
     }
     // The program's own are last both times.
     let own = starts.pop();
     for end in starts.iter().rev().chain(&own).flatten() {
-        match tell(environment, engine, hooks, until, end, DLL_PROCESS_DETACH)? {
+        match environment.tell(engine, hooks, until, end, DLL_PROCESS_DETACH)? {
             RunEnd::Reached => {}
             stopped => return Ok(stopped),
         }
@@ -254,42 +263,4 @@ pub(crate) fn run(
     let world = environment.state_mut().run_records.world.as_mut();
     world.expect("it had one").exit = Some(code);
     result
-}
-
-/// Call a module's function: its address, the module's or a value, what it is, and whether its
-/// answer 0 stops the program from starting.
-fn tell(
-    environment: &mut WindowsEnvironment,
-    engine: &mut GuestEngine,
-    hooks: &mut GuestHooks<'_>,
-    until: u64,
-    (entry, base, what, answers): &(u64, u64, String, bool),
-    reason: u64,
-) -> std::result::Result<RunEnd, RunError> {
-    let width = environment.state().teb_layout.pointer_bytes() as usize;
-    let before = engine.cpu.clone();
-    let args = [until, *base, reason, 1];
-    let sp = (engine.reg_read(Register::RSP) - 0x100) / 16 * 16 - 8;
-    for (value, n) in args.into_iter().zip(0..) {
-        let at = sp + n * width as u64;
-        let written = engine.memory.write(at, &value.to_le_bytes()[..width]);
-        written.map_err(RunError::Engine)?;
-    }
-    engine.reg_write(Register::RSP, sp);
-    engine.reg_write(Register::RIP, *entry);
-    if width == 8 {
-        let registers = [Register::RCX, Register::RDX, Register::R8];
-        for (value, register) in args[1..].iter().zip(registers) {
-            engine.reg_write(register, *value);
-        }
-    }
-    let end = environment.run_guest(engine, hooks, *entry, until, what)?;
-    if end == RunEnd::Reached {
-        if *answers && reason == DLL_PROCESS_ATTACH && engine.reg_read(Register::EAX) == 0 {
-            let error = format!("the program did not start: {what} returned 0");
-            return Err(RunError::Engine(EmulatorError::HookError(error)));
-        }
-        engine.cpu = before;
-    }
-    Ok(end)
 }

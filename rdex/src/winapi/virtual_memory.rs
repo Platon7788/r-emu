@@ -88,7 +88,7 @@ use remu64::memory::MemoryTrait;
 use remu64::{Permission, Result};
 
 use super::memory::{page_permission, permission_to_protection};
-use super::{ApiCall, record::Record};
+use super::{ApiCall, WinEnvState, record::Record};
 use crate::syscall::GuestEngine;
 use crate::winapi::heap::DEFAULT_HEAP_BASE;
 
@@ -650,6 +650,13 @@ pub(super) fn map_view(
     Ok(base)
 }
 
+/// Memory of the program's own, as `VirtualAlloc` gives it; 0 when there is no room.
+pub(super) fn map_private(call: &mut ApiCall<'_>, size: u64) -> Result<u64> {
+    let permission = Permission::READ | Permission::WRITE;
+    let kind = MEM_RESERVE | MEM_COMMIT;
+    reserve(call, 0, size, size, permission, 4, kind)
+}
+
 pub(super) fn protect_view(
     call: &mut ApiCall<'_>,
     base: u64,
@@ -673,10 +680,22 @@ fn release(call: &mut ApiCall<'_>, address: u64, size: u64) -> Result<u64> {
     }
 
     let (engine, state) = call.split();
+    if unmap(engine, state, address)? {
+        return Ok(1);
+    }
+    // Including a null address and an address in the middle of a live
+    // reservation: both are `ERROR_INVALID_ADDRESS` on the host.
+    fail_with(call, ERROR_INVALID_ADDRESS, 0)
+}
+
+/// Give back the whole reservation at `address`, if there is one.
+pub(super) fn unmap(
+    engine: &mut GuestEngine,
+    state: &mut WinEnvState,
+    address: u64,
+) -> Result<bool> {
     let Some(reservation) = state.virtual_memory.reservations.remove(&address) else {
-        // Including a null address and an address in the middle of a live
-        // reservation: both are `ERROR_INVALID_ADDRESS` on the host.
-        return fail_with(call, ERROR_INVALID_ADDRESS, 0);
+        return Ok(false);
     };
 
     for page in reservation.committed {
@@ -684,7 +703,7 @@ fn release(call: &mut ApiCall<'_>, address: u64, size: u64) -> Result<u64> {
         super::probe_work::unmapping(engine, page);
         engine.memory.unmap(page, PAGE as usize)?;
     }
-    Ok(1)
+    Ok(true)
 }
 
 fn decommit(call: &mut ApiCall<'_>, address: u64, size: u64) -> Result<u64> {

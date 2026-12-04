@@ -250,6 +250,7 @@ use super::context::{
     EXCEPTION_CONTEXT32_FLAGS, GuestContext,
 };
 use super::teb;
+use super::threads::Turn;
 use super::unwind::{
     Found, MAX_UNWIND_FRAMES, MISSING_ON_32_BIT, caller_rip_and_rsp_at, find_function_entry,
 };
@@ -1076,6 +1077,11 @@ impl ExceptionState {
     /// consumed the one it planted. `false` between runs is the invariant.
     pub fn has_pending_landing(&self) -> bool {
         self.landing.is_some()
+    }
+
+    /// Whether the run itself runs, and nothing it called back.
+    pub(super) fn is_outermost(&self) -> bool {
+        self.owned_runs == 1 && self.depth == 0 && self.dispatch_nesting == 0
     }
 
     /// How many guest calls are in flight: zero between runs.
@@ -2183,16 +2189,10 @@ impl WindowsEnvironment {
         let base = read("StackBase", layout.stack_base(teb))?;
         let limit = read("StackLimit", layout.stack_limit(teb))?;
         let teb_range = (base != 0 && limit != 0 && limit < base).then_some((limit, base));
-        let band = self.layout.stack();
-        let top = band.base.checked_add(band.size).ok_or_else(|| {
-            EmulatorError::HookError(format!(
-                "the layout's stack band at {:#x} of {:#x} bytes runs past the end of the address space",
-                band.base, band.size
-            ))
-        })?;
+        let band = self.state.stack(&self.layout);
         Ok(StackBounds {
             teb: teb_range,
-            band: (band.base, top),
+            band,
         })
     }
 
@@ -3449,15 +3449,28 @@ impl WindowsEnvironment {
     ) -> std::result::Result<RunEnd, RunError> {
         let mut start = start;
         loop {
+            let count = self.turn_length();
             let (result, last_instruction) = {
                 let mut run = GuestRun {
                     environment: self,
                     rest,
                     last_instruction: None,
                 };
-                let result = engine.emu_start_with_reason(start, until, 0, 0, &mut run);
+                let result = engine.emu_start_with_reason(start, until, 0, count, &mut run);
                 (result, run.last_instruction)
             };
+            if let Ok(stop) = result
+                && !self.state.exceptions.has_pending_landing()
+            {
+                match self.next_turn(engine, rest, until, stop)? {
+                    Turn::Own => {}
+                    Turn::At(rip) => {
+                        start = rip;
+                        continue;
+                    }
+                    Turn::Ended(end) => return Ok(end),
+                }
+            }
             let rip = engine.try_reg_read(Register::RIP)?;
             let (record, context, context_flags, engine_error) = match result {
                 // A hook can stop without setting the engine's stop flag,
@@ -4578,6 +4591,8 @@ fn read_jump_buffer(engine: &GuestEngine, at: u64, registers: &mut ThreadContext
 pub(super) enum Invoked {
     /// The shim's return value; the trampoline returns to the caller.
     Returned(u64),
+    /// The call waits for another thread, which is next.
+    Waits,
     /// The engine already holds the state to continue from, or has been
     /// stopped with a landing for the loop of the run it belongs to (one
     /// depth up when a shim computed it, this depth when a hook did).
