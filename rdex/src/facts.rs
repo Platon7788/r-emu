@@ -878,7 +878,7 @@ pub use crate::winapi::{
 pub use crate::emulate::{
     ApiCalled, Arg, Author, Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment,
     F80, OriginWriter, Place, Reg, RegisterValue, ReturnRegisters, StepRecord, Trace, Traced,
-    TracedOrigin, Truncated, World, Written,
+    TracedOrigin, Truncated, World, WorldFile, Written,
 };
 pub use crate::limits::{EMULATE_MAX_ORIGIN, EMULATE_MAX_RETURNED_CEILING, MAX_GUEST_COMMIT};
 pub use crate::pe_process::PeProcess;
