@@ -3,7 +3,7 @@
 //! `FRSTOR` loads the state under test and `FNSAVE` reads it back. Neither
 //! waits, so an unmasked exception is seen as status and never delivered.
 //!
-//! `REMU64_X87_DRAWS` (default 400) states are drawn per encoding.
+//! `REMU64_X87_DRAWS` (default 20,000, which the rarest differences found so far needed) states are drawn per encoding.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind};
@@ -370,8 +370,20 @@ fn defined(mnemonic: Mnemonic, state: &State, got: &Outcome, host: &Outcome) -> 
     }
     if approximate {
         undefined |= C1;
-        // A host may call an exact result inexact, and then a tiny one underflows.
-        if got.status & !state.status & 0x20 == 0 {
+        // The host calls these exact results inexact, and then a tiny one
+        // underflows.
+        let exact = match mnemonic {
+            F2xm1 => st0.abs() == F80::ONE,
+            Fyl2x => {
+                st0.to_bytes()[..8]
+                    .iter()
+                    .map(|b| b.count_ones())
+                    .sum::<u32>()
+                    == 1
+            }
+            _ => false,
+        };
+        if exact {
             want.status = want.status & !0x30 | got.status & 0x30;
             if want.status & !state.control & 0x3f == 0 {
                 want.status &= !0x8080;
@@ -386,7 +398,7 @@ fn defined(mnemonic: Mnemonic, state: &State, got: &Outcome, host: &Outcome) -> 
 fn every_x87_encoding_leaves_the_state_the_host_leaves() {
     let draws: usize = std::env::var("REMU64_X87_DRAWS")
         .ok()
-        .map_or(400, |v| v.parse().expect("REMU64_X87_DRAWS"));
+        .map_or(20_000, |v| v.parse().expect("REMU64_X87_DRAWS"));
     let host = Host::new();
     let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode64);
     engine.memory.map(PC, 0x1000, Permission::ALL).unwrap();
@@ -396,6 +408,9 @@ fn every_x87_encoding_leaves_the_state_the_host_leaves() {
         .unwrap();
     let mut wrong: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let mut runs = 0usize;
+    let mut skipped: BTreeMap<Mnemonic, usize> = BTreeMap::new();
+    // Compared states that raised IE, DE, ZE, OE, UE, PE and SF, masked and not.
+    let mut raised_by = [[0usize; 2]; 7];
     for (code, forms) in encodings() {
         // A row's states depend on its name alone.
         let mut rng = Rng(code.bytes().fold(0x5eed_0087, |h, b| {
@@ -416,8 +431,15 @@ fn every_x87_encoding_leaves_the_state_the_host_leaves() {
                 Err(error) => (format!("refused {error}"), String::new()),
                 Ok(got) => {
                     let Some(expected) = defined(mnemonic, &state, &got, &expected) else {
+                        *skipped.entry(mnemonic).or_default() += 1;
                         continue;
                     };
+                    let new = expected.status & !state.status;
+                    for (bit, count) in raised_by.iter_mut().enumerate() {
+                        let flag = if bit == 6 { 1 } else { 1 << bit };
+                        count[usize::from(state.control & flag == 0)] +=
+                            usize::from(new >> bit & 1);
+                    }
                     if got == expected {
                         continue;
                     }
@@ -468,5 +490,13 @@ fn every_x87_encoding_leaves_the_state_the_host_leaves() {
             println!("   {first}");
         }
     }
+    println!(
+        "not compared: {skipped:?}
+raised and compared: {raised_by:?}"
+    );
+    assert!(
+        raised_by.iter().flatten().all(|&n| n > draws / 100),
+        "an exception was hardly drawn: {raised_by:?}"
+    );
     assert_eq!(total, 0, "{total} of {runs} runs differ from the host");
 }

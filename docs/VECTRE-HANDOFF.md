@@ -2460,8 +2460,13 @@ four true Mode32 string groups (single, REP, REPE, REPNE) agree with the process
 gate is green with them (`14c863dd`). They also agree at 20,000 draws a case.
 
 Known weak spots in 32-bit code, as of the same date:
-- **x87 exceptions and stack faults.** Ordinary compiled code is computed correctly; code that overflows the
-  register stack or unmasks exceptions may not be. See the plan `x87-reliability`.
+- **x87 exceptions and stack faults: fixed 2026-12-04, both modes.** Every x87 encoding leaves the state the
+  processor leaves (`remu64/tests/x87_host_matrix.rs`). What changed for a caller:
+  - an unmasked exception is pending in the status word and comes as `FaultsInUserMode` (#MF) at the next
+    waiting x87 instruction; FCOMI and FCMOV used to refuse with `UnsupportedInstruction`;
+  - an empty operand or a full stack gives the indefinite value with IE and SF, as on hardware;
+  - FXSAVE and XSAVE carry the address of the last x87 instruction;
+  - the x87 state is `engine.cpu.fpu`; its doc comment shows how to load and read all of it.
 - **MMX is refused**, by design.
 - A read-modify-write of an absent page is reported as a read; the processor reports a write.
 
