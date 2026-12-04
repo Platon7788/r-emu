@@ -73,6 +73,7 @@ use super::{ApiCall, ShimRefusalReason, WinEnvState, world};
 /// `ERROR_MOD_NOT_FOUND`, what the host reports for every module lookup that
 /// finds nothing — including `FreeLibrary` of a handle it never issued.
 pub const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 /// `ERROR_INVALID_PARAMETER`, for the argument-shape failures above.
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -295,6 +296,12 @@ pub(super) fn module_containing(state: &WinEnvState, address: u64) -> Option<u64
 /// [`declare`]: super::WindowsEnvironment::declare
 pub fn get_proc_address(call: &mut ApiCall<'_>) -> Result<u64> {
     let pointer = call.arg(1)?;
+    if let Some(found) = world::export(call, pointer)? {
+        if found == 0 {
+            call.set_last_error(ERROR_PROC_NOT_FOUND)?;
+        }
+        return Ok(found);
+    }
 
     // The Win32 convention: a "pointer" whose high 48 bits are zero is an
     // ordinal, not a string.
@@ -318,6 +325,17 @@ pub fn get_proc_address(call: &mut ApiCall<'_>) -> Result<u64> {
             name
         ))),
     }
+}
+
+/// `PVOID RtlPcToFileHeader(PVOID PcValue, PVOID *BaseOfImage)`.
+pub fn rtl_pc_to_file_header(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (pc, to) = (call.arg(0)?, call.arg(1)?);
+    let mut modules = call.state().modules.iter();
+    let base = modules
+        .find(|module| pc.wrapping_sub(module.base_address) < module.size)
+        .map_or(0, |module| module.base_address);
+    call.write_pointer(to, base)?;
+    Ok(base)
 }
 
 /// `DWORD GetModuleFileNameA(HMODULE hModule, LPSTR lpFilename, DWORD nSize)`.

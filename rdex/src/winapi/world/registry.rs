@@ -44,6 +44,8 @@ const USER: &str = "HKEY_CURRENT_USER";
 const CLASSES: &str = r"HKEY_LOCAL_MACHINE\SOFTWARE\Classes";
 const USERS: &str = "HKEY_USERS";
 
+/// The machine's Windows, as its texts below and the PEB say.
+pub(super) const BUILD: u32 = 26100;
 /// What a new machine has: key, name, text.
 const TEXTS: [(&str, &str, &str); 12] = [
     (WINDOWS_NT, "ProductName", "Windows 10 Pro"),

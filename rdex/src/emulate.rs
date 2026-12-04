@@ -55,8 +55,7 @@ use crate::pe_image::PeImage;
 use crate::process_trait::ProcessTrait;
 pub use crate::winapi::probe_trail::Author;
 use crate::winapi::probe_trail::{Writer, bytes_at};
-use crate::winapi::world::{MODULES_SIZE, WorldState};
-pub use crate::winapi::world::{RegistryValue, World, WorldFile, WorldRegistry};
+pub use crate::winapi::world::{RegistryValue, World, WorldFile, WorldLibrary, WorldRegistry};
 
 #[cfg(test)]
 mod tests;
@@ -257,6 +256,9 @@ pub struct Emulated {
     pub files: Vec<WorldFile>,
     /// The registry keys and values it named, found or not, by path.
     pub registry: Vec<WorldRegistry>,
+    /// The libraries the world gave it. Their own work, starting included, is in
+    /// the lists of this result too; these addresses tell it apart.
+    pub libraries: Vec<WorldLibrary>,
     /// What a limit cut off.
     pub truncated: Truncated,
     /// Instructions executed, one for each API call included.
@@ -622,17 +624,18 @@ impl<'p> EmulationEnvironment<'p> {
         let mapped = |arg: &Arg| size(arg).max(1).next_multiple_of(PAGE);
         let mut buffers: Vec<(u64, u64, &[u8])> = Vec::new();
         let mut base = None;
+        let modules = call.world.as_ref().map_or(0, World::room);
         if !contents.is_empty() || call.world.is_some() {
             guard.state.restore();
             let mut room = contents.iter().map(|arg| mapped(arg) + PAGE).sum::<u64>() + PAGE;
             if call.world.is_some() {
-                room += MODULES_SIZE + MODULE_ALIGNMENT;
+                room += modules + MODULE_ALIGNMENT;
             }
             let mut va = guard.state.place(process, room)?;
             if call.world.is_some() {
                 let start = va.next_multiple_of(MODULE_ALIGNMENT);
                 base = Some(start);
-                va = start + MODULES_SIZE;
+                va = start + modules;
             }
             va += PAGE;
             for arg in &contents {
@@ -741,13 +744,12 @@ impl<'p> EmulationEnvironment<'p> {
             xmm0: report.regs_after.xmm[0],
             st0: (fpu.tag_of(0) != remu64::cpu::FPU_TAG_EMPTY).then(|| fpu.read_st(0)),
         });
-        let of_world = run.world.map(WorldState::finish).unwrap_or_default();
-        let ([output, errors], files, registry) = of_world;
-        let emulated = Emulated {
-            output,
-            errors,
-            files,
-            registry,
+        let mut emulated = Emulated {
+            output: Vec::new(),
+            errors: Vec::new(),
+            files: Vec::new(),
+            registry: Vec::new(),
+            libraries: Vec::new(),
             result,
             sp_delta: report.callee_pop(),
             written,
@@ -774,6 +776,9 @@ impl<'p> EmulationEnvironment<'p> {
             executed,
         };
         drop(trail);
+        if let Some(world) = run.world {
+            world.finish(&mut emulated);
+        }
         let watched = Watched {
             watch: run.watch,
             written: writers.unwrap_or_default(),

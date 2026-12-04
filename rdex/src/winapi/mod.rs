@@ -2145,6 +2145,11 @@ impl WindowsEnvironment {
         )?;
         self.register("FreeLibrary", ShimAbi::stdcall(1), loader::free_library)?;
         self.register(
+            "RtlPcToFileHeader",
+            ShimAbi::stdcall(2),
+            loader::rtl_pc_to_file_header,
+        )?;
+        self.register(
             "GetModuleFileNameA",
             ShimAbi::stdcall(3),
             loader::get_module_file_name_a,

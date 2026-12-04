@@ -819,7 +819,11 @@ impl<'p> EnvState<'p> {
         let state = environment.expect("installed at build").state_mut();
         if let Some((base, own)) = door.as_ref().and_then(|door| door.world) {
             let peb = self.peb.map(|(start, _)| start);
-            world::install(&mut self.executor.vm_context.engine, state, base, own, peb)
+            let imports = slots.iter();
+            let imports =
+                imports.filter_map(|slot| Some((slot.iat_va, slot.imported_as.as_ref()?)));
+            let engine = &mut self.executor.vm_context.engine;
+            world::install(engine, state, base, own, peb, imports)
                 .map_err(|e| frame_failure("laying out the simulated world", e))?;
         }
         let regs_entry = self.registers();
@@ -947,13 +951,17 @@ impl<'p> EnvState<'p> {
             assist.contracts = prepared.slots;
             assist.preconditions = prepared.preconditions;
             environment.state_mut().run_records.assist = Some(assist);
-            let result = environment.run_guest(
-                &mut self.executor.vm_context.engine,
-                &mut hooks,
-                input.entry_va,
-                return_address,
-                "the function probe",
-            );
+            let engine = &mut self.executor.vm_context.engine;
+            let result = match world::start(environment, engine, &mut hooks, return_address) {
+                Ok(RunEnd::Reached) => environment.run_guest(
+                    engine,
+                    &mut hooks,
+                    input.entry_va,
+                    return_address,
+                    "the function probe",
+                ),
+                stopped => stopped,
+            };
             if result.is_ok() {
                 hooks.complete_write();
             }

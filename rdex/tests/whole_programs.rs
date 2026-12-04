@@ -9,38 +9,62 @@ use rdex::function_probe::{ProbeAbi, ProbeEnding};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-/// `source`, built with the C runtime inside it.
-fn build(source: &str, width: &str) -> PathBuf {
+/// `source`, built with the C runtime inside it, and the library it uses.
+fn build(source: &str, width: &str, library: Option<&Path>) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("whole-programs");
     std::fs::create_dir_all(&dir).unwrap();
     let target = match width {
         "x64" => "x86_64-pc-windows-msvc",
         _ => "i686-pc-windows-msvc",
     };
-    let name = format!("{source}-{width}");
+    // The library's name is inside the program: it is the same at both widths.
+    let name = match source {
+        "library" => format!("{width}/library"),
+        _ => format!("{source}-{width}"),
+    };
+    std::fs::create_dir_all(dir.join(width)).unwrap();
     let tool = cc::windows_registry::find_tool(target, "cl.exe").expect("cl.exe");
-    let file =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/whole_programs/{source}.c"));
+    let extension = match source {
+        "library" => ".dll",
+        _ => ".exe",
+    };
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/whole_programs");
+    let mut file = sources.join(format!("{source}.c"));
+    if !file.exists() {
+        file.set_extension("cpp");
+    }
     let output = tool
         .to_command()
         .current_dir(&dir)
-        .args(["/nologo", "/W3", "/MT", "/Od"])
+        .args(["/nologo", "/W3", "/MT", "/Od", "/EHsc"])
         .arg(file)
-        .args([format!("/Fe{name}.exe"), format!("/Fo{name}.obj")])
+        .args([format!("/Fe{name}{extension}"), format!("/Fo{name}.obj")])
+        .args(library.map(|path| path.with_extension("lib")))
+        .args((source == "library").then_some("/LD"))
         .output()
         .expect("cl.exe runs");
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{text}");
-    dir.join(format!("{name}.exe"))
+    dir.join(format!("{name}{extension}"))
 }
 
 fn compare(source: &str) {
+    compare_with(source, false);
+}
+
+fn compare_with(source: &str, library: bool) {
     for width in ["x64", "x86"] {
-        let path = build(source, width);
+        let library = library.then(|| build("library", width, None));
+        let path = build(source, width, library.as_deref());
         // A folder of its own, empty, for what it does with files.
         let folder = path.with_extension("run");
         _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
+        let mut world = World::default();
+        if let Some(library) = &library {
+            std::fs::copy(library, folder.join("library.dll")).unwrap();
+            world = world.with_library("library.dll", std::fs::read(library).unwrap());
+        }
         let host = std::process::Command::new(&path)
             .current_dir(&folder)
             .env("RDEX_HIVE", folder.join("registry"))
@@ -58,7 +82,7 @@ fn compare(source: &str) {
         let entry = process.entry_point().unwrap();
         let mut limits = EmulateLimits::default();
         limits.max_steps = 10_000_000;
-        let call = Call::new(entry, abi).world(World::default()).limits(limits);
+        let call = Call::new(entry, abi).world(world).limits(limits);
         let run = env.call(&call, &options).unwrap();
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let stopped = format!("{source} {width}: {:?}", run.ending);
@@ -105,4 +129,19 @@ fn a_program_finds_the_same_surroundings() {
 #[test]
 fn the_registry_behaves_as_on_windows() {
     compare("registry");
+}
+
+#[test]
+fn a_librarys_own_code_runs() {
+    compare_with("library_user", true);
+}
+
+#[test]
+fn exceptions_are_handled_as_on_windows() {
+    compare("exceptions");
+}
+
+#[test]
+fn cxx_exceptions_are_handled_as_on_windows() {
+    compare("throws");
 }

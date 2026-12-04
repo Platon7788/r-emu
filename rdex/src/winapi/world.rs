@@ -28,6 +28,8 @@ macro_rules! pairs {
 mod disk;
 mod drives;
 mod environment;
+#[cfg(feature = "emulate")]
+mod libraries;
 #[cfg_attr(
     not(feature = "emulate"),
     expect(
@@ -43,10 +45,13 @@ use environment::Variables;
 use registry::Registry;
 
 #[cfg(feature = "emulate")]
+use crate::pe_imports::PeImport;
+#[cfg(feature = "emulate")]
 pub use disk::WorldFile;
 #[cfg(feature = "emulate")]
-pub use registry::{RegistryValue, WorldRegistry};
+pub(crate) use libraries::start;
 #[cfg(feature = "emulate")]
+pub use registry::{RegistryValue, WorldRegistry};
 use std::collections::BTreeMap;
 
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -113,6 +118,24 @@ pub struct World {
     pub files: BTreeMap<String, Vec<u8>>,
     /// Values its registry has beside a new machine's.
     pub registry: Vec<RegistryValue>,
+    /// Libraries whose own code runs, by file name. Without them, only the
+    /// functions rdex models can be called.
+    pub libraries: BTreeMap<String, Vec<u8>>,
+}
+
+/// Where a library given to a [`World`] was in memory.
+#[cfg(feature = "emulate")]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldLibrary {
+    /// Its file name, in lower case.
+    pub name: String,
+    /// Its first address.
+    pub base: u64,
+    /// Its size in memory.
+    pub size: u64,
+    /// Its start function, which ran before the program's code.
+    pub entry: Option<u64>,
 }
 
 #[cfg(feature = "emulate")]
@@ -120,6 +143,13 @@ impl World {
     /// Add a file at `path`, such as `C:\Users\User\Desktop\a.txt`.
     pub fn with_file(mut self, path: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
         self.files.insert(path.into(), bytes.into());
+        self
+    }
+
+    /// Add a library by its file name, such as `ucrtbase.dll`, and what is in the
+    /// file. Most programs need that one and `vcruntime140.dll`.
+    pub fn with_library(mut self, name: impl Into<String>, file: impl Into<Vec<u8>>) -> Self {
+        self.libraries.insert(name.into(), file.into());
         self
     }
 
@@ -164,6 +194,10 @@ pub(crate) struct WorldState {
     variables: Variables,
     disk: Disk,
     registry: Registry,
+    #[cfg(feature = "emulate")]
+    libraries: Vec<WorldLibrary>,
+    /// Where each library's exports are, by its first address.
+    exports: BTreeMap<u64, BTreeMap<String, u64>>,
     /// The code it ended with.
     pub exit: Option<u32>,
 }
@@ -175,11 +209,13 @@ impl WorldState {
         self.registry.closed(object);
     }
 
-    /// What the run's result says: its output and errors, the files and the
-    /// registry.
+    /// Fill in what the run's result says of it.
     #[cfg(feature = "emulate")]
-    pub fn finish(self) -> ([Vec<u8>; 2], Vec<WorldFile>, Vec<WorldRegistry>) {
-        (self.written, self.disk.named(), self.registry.named())
+    pub fn finish(self, run: &mut crate::emulate::Emulated) {
+        [run.output, run.errors] = self.written;
+        run.files = self.disk.named();
+        run.registry = self.registry.named();
+        run.libraries = self.libraries;
     }
 }
 
@@ -238,12 +274,13 @@ const HANDLERS: &[Row] = &[
 /// Give a run its world: the system's modules at `base`, and the parameters a
 /// program finds through its PEB.
 #[cfg(feature = "emulate")]
-pub(crate) fn install(
+pub(crate) fn install<'a>(
     engine: &mut GuestEngine,
     state: &mut WinEnvState,
     base: u64,
     own: &World,
     peb: Option<u64>,
+    imports: impl Iterator<Item = (u64, &'a PeImport)>,
 ) -> Result<()> {
     use crate::process_trait::ModuleInfo;
     use remu64::memory::MemoryTrait;
@@ -258,7 +295,16 @@ pub(crate) fn install(
         size: MODULE_SIZE,
         path: None,
     });
-    state.modules.extend(modules);
+    let given = |name: &str| {
+        own.libraries
+            .keys()
+            .any(|own| own.eq_ignore_ascii_case(name))
+    };
+    state
+        .modules
+        .extend(modules.filter(|module| !given(&module.name)));
+    let (libraries, exports) =
+        libraries::install(engine, state, base + MODULES_SIZE, own, imports)?;
     let mut world = WorldState {
         modules: base,
         command_line: [None; 2],
@@ -267,6 +313,8 @@ pub(crate) fn install(
         variables: Variables::new(),
         disk,
         registry,
+        libraries,
+        exports,
         exit: None,
     };
     // A dump's own PEB has its own parameters.
@@ -299,6 +347,11 @@ pub(crate) fn install(
         let layout = state.teb_layout;
         let field = if record.width == 4 { 0x10 } else { 0x20 };
         super::teb::write_pointer(engine, &layout, peb + field, at)?;
+        // Windows 10.0, as the registry says.
+        let field = if record.width == 4 { 0xa4 } else { 0x118 };
+        for (number, at) in [10, 0, registry::BUILD, 2].into_iter().zip(0..) {
+            engine.memory.write_u32(peb + field + 4 * at, number)?;
+        }
     }
     state.run_records.world = Some(world);
     Ok(())
@@ -311,6 +364,22 @@ pub(super) fn note_module(call: &mut ApiCall<'_>, base: u64) {
     {
         world_of(call);
     }
+}
+
+/// What `GetProcAddress` answers about a library of the world's: 0 if there is no
+/// such export. `None` for any other module.
+pub(super) fn export(call: &mut ApiCall<'_>, name: u64) -> Result<Option<u64>> {
+    let module = call.arg(0)?;
+    let world = call.state().run_records.world.as_ref();
+    if !world.is_some_and(|world| world.exports.contains_key(&module)) {
+        return Ok(None);
+    }
+    let name = match name {
+        0..0x1_0000 => format!("#{name}"),
+        _ => call.read_c_string(name)?,
+    };
+    let exports = &world_of(call).exports[&module];
+    Ok(Some(exports.get(&name).copied().unwrap_or_default()))
 }
 
 /// What a loader call answers about a name no module has. `None` without a

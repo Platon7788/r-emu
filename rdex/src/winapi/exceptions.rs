@@ -956,6 +956,8 @@ struct DispatchFrame {
     frame: u64,
     owner_depth: usize,
     context: ThreadContext,
+    /// The depth of the run the exception came in, and where its `CONTEXT` is.
+    fault: (usize, u64),
 }
 
 struct BridgeWalk {
@@ -1961,6 +1963,11 @@ struct ChainRecord {
     handler: u64,
 }
 
+/// The handler of the record the 32-bit dispatch puts at the head of the chain
+/// while it calls a handler, as Windows does. The C++ runtime links that record
+/// again before a `catch` block. Both walks pass over it.
+const DISPATCHER_HANDLER: u32 = nested_sentinel_32(0) as u32;
+
 /// The walk over the `FS:[0]` chain both the 32-bit dispatch and
 /// `RtlUnwind` make: from the chain head to [`EXCEPTION_CHAIN_END`], every
 /// record checked against the thread's stack bounds and alignment, against
@@ -1986,12 +1993,25 @@ impl ChainWalk {
         engine: &GuestEngine,
         record: &ExceptionRecord,
     ) -> Result<Self> {
-        Ok(ChainWalk {
+        let mut walk = ChainWalk {
             bounds: environment.stack_bounds(engine, record)?,
             visited: std::collections::BTreeSet::new(),
             frame: read_chain_head(engine, environment.state.teb, record)?,
             walked: 0,
-        })
+        };
+        walk.pass_dispatcher(engine);
+        Ok(walk)
+    }
+
+    /// Go past the dispatcher's own records.
+    fn pass_dispatcher(&mut self, engine: &GuestEngine) {
+        let word = |at| engine.memory.read_u32(at).ok();
+        while self.bounds.holds(self.frame)
+            && word(self.frame + 4) == Some(DISPATCHER_HANDLER)
+            && self.visited.insert(self.frame)
+        {
+            self.frame = word(self.frame).map_or(EXCEPTION_CHAIN_END, u64::from);
+        }
     }
 
     /// The record the next call hands out — [`EXCEPTION_CHAIN_END`] at the
@@ -2030,6 +2050,7 @@ impl ChainWalk {
         let (next, handler) = read_registration(engine, frame, self.walked, record)?;
         self.walked += 1;
         self.frame = next;
+        self.pass_dispatcher(engine);
         Ok(Some(ChainRecord {
             frame,
             next,
@@ -2432,6 +2453,7 @@ impl WindowsEnvironment {
                             frame: unwound.establisher_frame,
                             owner_depth,
                             context: current.clone(),
+                            fault: (self.state.exceptions.depth, structures.context_at),
                         });
                         let outcome = self.call_guest_inner(
                             engine,
@@ -2567,6 +2589,15 @@ impl WindowsEnvironment {
             return Ok(outcome);
         }
 
+        let teb = self.state.teb;
+        let own = {
+            let mut stack = GuestStack::below(engine)?;
+            let own = stack.push(8, "EXCEPTION_REGISTRATION_RECORD")?;
+            stack.apply(engine)?;
+            engine.memory.write_u32(own + 4, DISPATCHER_HANDLER)?;
+            own
+        };
+
         // 3. The chain walk.
         let mut frames = Vec::new();
         let mut walk = ChainWalk::start(self, engine, &record)?;
@@ -2646,6 +2677,9 @@ impl WindowsEnvironment {
             engine
                 .memory
                 .write_u32(structures.dispatcher_at, frame as u32)?;
+            let head = engine.memory.read_u32(teb)?;
+            engine.memory.write_u32(own, head)?;
+            engine.memory.write_u32(teb, own as u32)?;
             self.state.run_records.handler_registration = Some(HandlerRegistration::SehChain {
                 frame,
                 next,
@@ -2670,6 +2704,8 @@ impl WindowsEnvironment {
             let outcome = outcome?;
             match outcome {
                 CallOutcome::Returned(value) => {
+                    let head = engine.memory.read_u32(own)?;
+                    engine.memory.write_u32(teb, head)?;
                     let disposition = value as u32;
                     walked.disposition = Some(disposition);
                     match disposition {
@@ -3740,7 +3776,7 @@ impl WindowsEnvironment {
                     // draft zero-extended it and was red on `Rax` at the
                     // landing pad.
                     let return_value = record.code as i32 as i64 as u64;
-                    let landing = self.unwind_to(
+                    let (landing, _) = self.unwind_to(
                         engine,
                         rest,
                         call,
@@ -3881,14 +3917,25 @@ impl WindowsEnvironment {
         call: &Reentrant,
     ) -> Result<Invoked> {
         call.refuse_32_bit(self)?;
+        let context_record = call.arg(engine, 4)?;
+        // Argument 5, `HistoryTable`, is a caller-side cache the lookup does
+        // not consult.
+        self.unwind_as(engine, rest, call, context_record)
+    }
+
+    /// `RtlUnwindEx` with the first four arguments of `call` and this
+    /// `ContextRecord`. The x64 `RtlUnwind` is the same with a record of its own.
+    fn unwind_as(
+        &mut self,
+        engine: &mut GuestEngine,
+        rest: &mut GuestHooks<'_>,
+        call: &Reentrant,
+        context_record: u64,
+    ) -> Result<Invoked> {
         let target_frame = call.arg(engine, 0)?;
         let target_ip = call.arg(engine, 1)?;
         let exception_record = call.arg(engine, 2)?;
         let return_value = call.arg(engine, 3)?;
-        let context_record = call.arg(engine, 4)?;
-        // Argument 5, `HistoryTable`, is a caller-side cache the lookup does
-        // not consult.
-
         if target_frame == 0 {
             return Err(call.fail(
                 "TargetFrame is NULL, which asks for an exit unwind — every frame on the stack unwound and the thread's handlers run with EXCEPTION_EXIT_UNWIND; a walk to the top of the stack has no frame to continue in",
@@ -3899,7 +3946,11 @@ impl WindowsEnvironment {
                 "ContextRecord is NULL; the real function captures the current context into it and would fault",
             ));
         }
-        call.refuse_actionable_record(engine, exception_record)?;
+        let consolidate = exception_record != 0
+            && engine.memory.read_u32(exception_record)? == STATUS_UNWIND_CONSOLIDATE;
+        if !consolidate {
+            call.refuse_actionable_record(engine, exception_record)?;
+        }
 
         let (rip, rsp) = call.caller_rip_and_rsp(engine)?;
         let mut start = context::capture(engine)?;
@@ -3922,7 +3973,7 @@ impl WindowsEnvironment {
             exception_record
         };
 
-        let landing = self.unwind_to(
+        let (mut landing, depth) = self.unwind_to(
             engine,
             rest,
             call,
@@ -3933,6 +3984,36 @@ impl WindowsEnvironment {
             return_value,
             context_record,
         )?;
+        if consolidate {
+            // The frames are one now. The record names a function, such as a C++
+            // `catch` block, that runs in their place, below them on the stack,
+            // and returns where to go on.
+            let record = ExceptionRecord::read(&engine.memory, record_at)?;
+            let callback = record.information.first().copied().unwrap_or_default();
+            self.state.exceptions.scope_bridges.push(ScopeBridge {
+                sentinel: nested_sentinel(self.state.exceptions.depth + 1),
+                context: landing.registers.clone(),
+                owner_depth: depth,
+                frame: 0,
+            });
+            let purpose = format!("the consolidation callback at {callback:#x}");
+            let outcome =
+                self.call_guest_inner(engine, rest, callback, &[record_at], &purpose, None);
+            self.state.exceptions.scope_bridges.pop();
+            match outcome? {
+                CallOutcome::Returned(rip) => landing.registers.rip = rip,
+                CallOutcome::Landed(landing) => {
+                    self.land(engine, &landing)?;
+                    if self.state.exceptions.landing.is_some() {
+                        engine.emu_stop();
+                    }
+                    return Ok(Invoked::Resumed);
+                }
+            }
+        }
+        if depth < self.state.exceptions.depth {
+            return self.hand_up_at(engine, landing, depth);
+        }
         context::apply(engine, &landing)?;
         Ok(Invoked::Resumed)
     }
@@ -3945,7 +4026,7 @@ impl WindowsEnvironment {
     /// frame), and leaving in `context_record` what the host leaves — the
     /// context one unwind past the target, `Rax = ReturnValue`. Returns the
     /// context that continues: the target frame's own, `Rip = target_ip`,
-    /// `Rax = return_value`.
+    /// `Rax = return_value`; and the depth of the run it belongs to.
     // `expect`: the ten arguments are the unwind's own state, and if they are
     // ever gathered into one the attribute goes red instead of lingering.
     #[expect(clippy::too_many_arguments)]
@@ -3960,7 +4041,7 @@ impl WindowsEnvironment {
         record_at: u64,
         return_value: u64,
         context_record: u64,
-    ) -> Result<GuestContext> {
+    ) -> Result<(GuestContext, usize)> {
         let mut record = ExceptionRecord::read(&engine.memory, record_at)?;
         record.flags |= EXCEPTION_UNWINDING;
         record.write(&mut engine.memory, record_at)?;
@@ -3987,6 +4068,18 @@ impl WindowsEnvironment {
             if is_sentinel(pc) {
                 if let Some(bridge) = self.state.exceptions.walk_bridge(pc, &mut bridges)? {
                     context = bridge.context;
+                    continue;
+                }
+                // A language handler, such as a program's own copy of
+                // `__C_specific_handler`, unwinds from inside its call: what was
+                // running when the exception came is next.
+                let dispatches = self.state.exceptions.dispatch_frames.iter().rev();
+                let fault = dispatches
+                    .map(|dispatch| dispatch.fault)
+                    .find(|(depth, _)| *depth < bridges.depth && nested_sentinel(*depth + 1) == pc);
+                if let Some((depth, fault_at)) = fault {
+                    bridges.depth = depth;
+                    context = context::read(&engine.memory, fault_at)?.registers;
                     continue;
                 }
                 return Err(call.fail(format!(
@@ -4145,12 +4238,15 @@ impl WindowsEnvironment {
             frames += 1;
         }
 
-        context.rip = target_ip;
+        if record.code != STATUS_UNWIND_CONSOLIDATE {
+            context.rip = target_ip;
+        }
         context.gpr[0] = return_value;
-        Ok(GuestContext {
+        let landing = GuestContext {
             flags: context::CONTEXT_FULL,
             registers: context,
-        })
+        };
+        Ok((landing, bridges.depth))
     }
 
     /// `VOID RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags, DWORD nNumberOfArguments, const ULONG_PTR *lpArguments)`.
@@ -4243,9 +4339,10 @@ impl WindowsEnvironment {
         call: &Reentrant,
     ) -> Result<Invoked> {
         if !self.is_x86() {
-            return Err(call.fail(
-                "called from a 64-bit guest: the x64 RtlUnwind captures a context of its own and calls RtlUnwindEx with it, which this layer has not measured; only the 32-bit chain walk is modelled (hardening wave 5, task 6), and a 64-bit guest's unwinds reach RtlUnwindEx",
-            ));
+            let mut stack = GuestStack::below(engine)?;
+            let context_record = stack.push(CONTEXT_SIZE, "CONTEXT")?;
+            stack.apply(engine)?;
+            return self.unwind_as(engine, rest, call, context_record);
         }
         let target_frame = call.arg(engine, 0)?;
         let target_ip = call.arg(engine, 1)?;
@@ -4782,6 +4879,7 @@ mod tests {
             frame: 0x1000,
             owner_depth: 0,
             context: context.clone(),
+            fault: (0, 0),
         });
         state.scope_bridges.push(ScopeBridge {
             sentinel: nested_sentinel(1),
@@ -4823,6 +4921,7 @@ mod tests {
             frame: 0x1000,
             owner_depth: 0,
             context,
+            fault: (0, 0),
         });
         assert_eq!(
             state.bridge_context(&memory, 0x1000, 0xdead).unwrap().rip,
@@ -5012,6 +5111,7 @@ mod tests {
             frame: 0x1000,
             owner_depth: 0,
             context: context.clone(),
+            fault: (0, 0),
         });
         state.scope_bridges.push(ScopeBridge {
             sentinel: nested_sentinel(1),
