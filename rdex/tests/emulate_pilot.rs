@@ -2047,6 +2047,10 @@ fn programs_go_round_the_usual_functions() {
         let text = u32::from_le_bytes(*b"x\0\0a");
         assert_eq!(numbers(&run), [text, 3, 0xCBF4_3926, 1, 4, 1]);
     }
+}
+
+#[test]
+fn programs_ask_the_system_itself_for_the_time() {
     let time = [
         "NtDelayExecution",
         "NtQuerySystemTime",
@@ -2055,6 +2059,10 @@ fn programs_go_round_the_usual_functions() {
     for run in plain("s_native_time", &time) {
         assert_eq!(numbers(&run), [0, 0, 1, 0, 1]);
     }
+}
+
+#[test]
+fn programs_ask_the_system_itself_for_libraries() {
     for build in builds().iter().filter(|b| b.name.starts_with("world")) {
         let process = build.process();
         let options = EmulateOptions::new();
