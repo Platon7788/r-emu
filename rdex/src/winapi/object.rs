@@ -1857,7 +1857,7 @@ fn try_acquire(call: &mut ApiCall<'_>, handle: u64) -> Result<bool> {
 ///
 /// `what` names the object in the refusal, because "this run stopped in an
 /// infinite wait" is only actionable if it says *which*.
-fn unsatisfied_wait(call: &mut ApiCall<'_>, timeout: u32, what: &str) -> Result<u64> {
+pub(super) fn unsatisfied_wait(call: &mut ApiCall<'_>, timeout: u32, what: &str) -> Result<u64> {
     if timeout == INFINITE {
         return Err(call.fail(format!(
             "an INFINITE wait on {} that is not signalled cannot return. This emulator runs one \

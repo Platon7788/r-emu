@@ -160,3 +160,8 @@ fn interlocked_lists_behave_as_on_windows() {
 fn a_slots_destructor_runs_when_it_is_freed() {
     compare("slots");
 }
+
+#[test]
+fn waits_that_nothing_ends_do_as_on_windows() {
+    compare("waits");
+}

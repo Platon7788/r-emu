@@ -63,9 +63,8 @@
 //!   a locale of its own — see `text.rs`.**
 //! * **`InitOnceExecuteOnce` (608).** Its whole contract is that it *calls the
 //!   callback*, and a `TRUE` without the call leaves the guest's singleton
-//!   uninitialised while telling it the opposite. Re-entering the emulator from
-//!   inside a handler is a real mechanism worth building, and it is a project
-//!   rather than a shim. **The mechanism exists since: `FlsFree` uses it.**
+//!   uninitialised while telling it the opposite. **Implemented since — see
+//!   `waits.rs`.**
 //! * **The ETW four** (`EtwEventRegister` 558, `EventWriteTransfer` 525,
 //!   `EtwEventWriteTransfer` 485, `EtwTraceMessage` 887). Deferred rather than
 //!   refused on principle: with no session enabled the host really does return
@@ -249,6 +248,7 @@ pub mod tls;
 pub mod trampoline;
 pub mod unwind;
 pub mod virtual_memory;
+mod waits;
 pub(crate) mod world;
 
 use std::collections::{HashMap, HashSet};
@@ -2044,6 +2044,7 @@ impl WindowsEnvironment {
                 "__C_SPECIFIC_HANDLER" => self.c_specific_handler(engine, rest, &call),
                 "RTLUNWINDEX" => self.rtl_unwind_ex(engine, rest, &call),
                 "RTLUNWIND" => self.rtl_unwind(engine, rest, &call),
+                "INITONCEEXECUTEONCE" => self.execute_once(engine, rest, &call),
                 "RAISEEXCEPTION" => self.raise_exception(engine, rest, &call),
                 "UNHANDLEDEXCEPTIONFILTER" => self.unhandled_exception_filter(engine, rest, &call),
                 other => Err(EmulatorError::HookError(format!(
@@ -2117,7 +2118,7 @@ impl WindowsEnvironment {
     ///
     /// The `__cdecl` rows carry no count on purpose; see [`shim_abi`].
     fn register_defaults(&mut self) -> Result<()> {
-        for (name, abi, handler) in dates::HANDLERS {
+        for (name, abi, handler) in dates::HANDLERS.iter().chain(waits::HANDLERS) {
             self.register(name, *abi, *handler)?;
         }
         for (name, abi, handler) in world::handlers() {

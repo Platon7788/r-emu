@@ -4470,3 +4470,51 @@ fn serviced_call_budget_does_not_charge_unbound_or_unimplemented_services() {
         assert_eq!(e.vm_context.engine.call_budget(), Some((0, 0)));
     }
 }
+
+/// What Windows answers here is compared in `whole_programs/waits.c`.
+#[test]
+fn a_wait_that_nothing_ends_takes_its_time() {
+    let mut e = executor();
+    let mut call = |name, args: &[u64]| {
+        let args = args.iter().map(|arg| ArgumentType::Integer(*arg));
+        call_api(&mut e, name, args.collect()).unwrap() as u32
+    };
+    call("InitializeConditionVariable", &[DATA]);
+    call("WakeConditionVariable", &[DATA]);
+    call("WakeAllConditionVariable", &[DATA]);
+    assert_eq!(
+        call("SleepConditionVariableSRW", &[DATA, DATA + 8, 5, 0]),
+        0
+    );
+    assert_eq!(call("SleepConditionVariableCS", &[DATA, DATA + 8, 5]), 0);
+    assert_eq!(call("GetLastError", &[]), 1460);
+    assert_eq!(call("WaitOnAddress", &[DATA, DATA, 8, 5]), 0);
+    assert_eq!(call("WaitOnAddress", &[DATA, CODE, 1, 5]), 1);
+    call("WakeByAddressSingle", &[DATA]);
+    call("WakeByAddressAll", &[DATA]);
+}
+
+/// As above.
+#[test]
+fn what_is_done_once_is_done_once() {
+    let mut e = executor();
+    // A function that returns its second argument.
+    let function = assemble(|a| {
+        a.mov(rax, rdx)?;
+        a.ret()
+    });
+    let at = CODE + 0x800;
+    e.vm_context.engine.memory.write(at, &function).unwrap();
+    let mut call = |name, args: &[u64]| {
+        let args = args.iter().map(|arg| ArgumentType::Integer(*arg));
+        call_api(&mut e, name, args.collect()).unwrap() as u32
+    };
+    call("InitOnceInitialize", &[DATA]);
+    assert_eq!(call("InitOnceExecuteOnce", &[DATA, at, 0, 0]), 0);
+    assert_eq!(call("InitOnceExecuteOnce", &[DATA, at, 1, 0]), 1);
+    assert_eq!(call("InitOnceExecuteOnce", &[DATA, at, 0, 0]), 1);
+    call("InitOnceInitialize", &[DATA]);
+    assert_eq!(call("InitOnceBeginInitialize", &[DATA, 0, DATA + 8, 0]), 1);
+    assert_eq!(call("InitOnceComplete", &[DATA, 0, 0x30]), 1);
+    assert_eq!(call("InitOnceComplete", &[DATA, 0, 0x30]), 0);
+}

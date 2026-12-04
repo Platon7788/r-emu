@@ -3861,7 +3861,11 @@ impl WindowsEnvironment {
     /// A landing computed inside a guest call: record it for the loop of the
     /// run it belongs to (one depth up — the run that called the handler),
     /// stop the engine, and return without the trampoline's `ret`.
-    fn hand_up(&mut self, engine: &mut GuestEngine, landing: GuestContext) -> Result<Invoked> {
+    pub(super) fn hand_up(
+        &mut self,
+        engine: &mut GuestEngine,
+        landing: GuestContext,
+    ) -> Result<Invoked> {
         let owner_depth = self.state.exceptions.depth.saturating_sub(1);
         self.hand_up_at(engine, landing, owner_depth)
     }
@@ -4574,11 +4578,11 @@ pub(super) struct Reentrant {
 }
 
 impl Reentrant {
-    fn arg(&self, engine: &mut GuestEngine, index: usize) -> Result<u64> {
+    pub(super) fn arg(&self, engine: &mut GuestEngine, index: usize) -> Result<u64> {
         integer_argument(engine, self.abi, self.entry_rsp, index)
     }
 
-    fn fail(&self, detail: impl fmt::Display) -> EmulatorError {
+    pub(super) fn fail(&self, detail: impl fmt::Display) -> EmulatorError {
         EmulatorError::HookError(format!("{}: {}", self.name, detail))
     }
 
@@ -4677,7 +4681,8 @@ pub fn reentrant_placeholder(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// The names `invoke` routes to the environment rather than to the table,
 /// upper-cased as the table keys are.
-pub(super) const REENTRANT_NAMES: [&str; 5] = [
+pub(super) const REENTRANT_NAMES: [&str; 6] = [
+    "INITONCEEXECUTEONCE",
     "__C_SPECIFIC_HANDLER",
     "RTLUNWINDEX",
     "RTLUNWIND",
