@@ -1359,3 +1359,25 @@ EXPORT s_local_movable(unsigned char *out) {
     n[4] = LocalFree(memory) == NULL;
     return 1;
 }
+
+/* Settings in a file. */
+EXPORT s_settings(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = WritePrivateProfileStringA("One", "key", "12", "C:\\own.ini");
+    n[1] = WritePrivateProfileStringW(L"One", L"other", L"x", L"C:\\own.ini");
+    n[2] = GetPrivateProfileIntA("one", "KEY", 5, "C:\\own.ini");
+    n[3] = GetPrivateProfileIntW(L"One", L"missing", 5, L"C:\\own.ini");
+    n[4] = GetPrivateProfileStringA("One", "other", "", (char *)out + 64, 16, "C:\\own.ini");
+    n[5] = GetPrivateProfileStringW(L"Two", L"other", L"no", (WCHAR *)(out + 80), 8, L"C:\\own.ini");
+    return 1;
+}
+
+EXPORT s_sections(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = WritePrivateProfileStringA("One", "key", "12", "C:\\own.ini");
+    n[1] = GetPrivateProfileSectionA("One", (char *)out + 64, 16, "C:\\own.ini");
+    n[2] = GetPrivateProfileSectionW(L"One", (WCHAR *)(out + 80), 8, L"C:\\own.ini");
+    n[3] = GetPrivateProfileSectionNamesA((char *)out + 96, 16, "C:\\own.ini");
+    n[4] = GetPrivateProfileSectionNamesW((WCHAR *)(out + 112), 8, L"C:\\own.ini");
+    return 1;
+}

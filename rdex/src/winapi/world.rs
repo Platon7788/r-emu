@@ -320,6 +320,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         disk::mapped::ROWS,
         disk::mapped::PAIRS,
         disk::names::PAIRS,
+        disk::settings::PAIRS,
         jobs::ROWS,
         jobs::PAIRS,
         languages::ROWS,

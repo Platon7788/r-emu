@@ -379,6 +379,11 @@ fn memory_that_moves_is_locked_as_on_windows() {
 }
 
 #[test]
+fn a_program_keeps_settings_as_on_windows() {
+    compare("settings");
+}
+
+#[test]
 fn a_program_asks_web_servers_as_on_windows() {
     const PAGES: &[(&str, &str)] = &[
         (

@@ -1823,6 +1823,42 @@ fn local_memory_that_moves_has_to_be_locked() {
 }
 
 #[test]
+fn a_world_keeps_settings() {
+    let apis = [
+        "WritePrivateProfileStringA",
+        "WritePrivateProfileStringW",
+        "GetPrivateProfileIntA",
+        "GetPrivateProfileIntW",
+        "GetPrivateProfileStringA",
+        "GetPrivateProfileStringW",
+    ];
+    for (_, run) in with_a_world("s_settings", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 12, 5, 1, 2]);
+        assert_eq!(text_at(&run, 64), "x");
+        let kept = b"[One]\r\nkey=12\r\nother=x\r\n";
+        assert_eq!(
+            file(&run, r"C:\own.ini").written.as_deref(),
+            Some(&kept[..])
+        );
+    }
+}
+
+#[test]
+fn a_world_lists_settings() {
+    let apis = [
+        "WritePrivateProfileStringA",
+        "GetPrivateProfileSectionA",
+        "GetPrivateProfileSectionW",
+        "GetPrivateProfileSectionNamesA",
+        "GetPrivateProfileSectionNamesW",
+    ];
+    for (_, run) in with_a_world("s_sections", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 7, 6, 4, 4]);
+        assert_eq!([text_at(&run, 64), text_at(&run, 96)], ["key=12", "One"]);
+    }
+}
+
+#[test]
 fn a_world_schedules_one_thread() {
     let apis = [
         "SetThreadPriority",
