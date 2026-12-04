@@ -1416,6 +1416,17 @@ const FETCH_CHUNK_SIZE: usize = 16;
 const MAX_INSTRUCTION_LEN: usize = 15;
 const DECODE_BUFFER_LEN: usize = MAX_INSTRUCTION_LEN + FETCH_CHUNK_SIZE;
 
+/// Whether the instruction reads its memory operand and then writes it.
+fn changes_memory_in_place(inst: &Instruction) -> bool {
+    use iced_x86::{InstructionInfoFactory, OpAccess, OpKind};
+    inst.op_count() != 0
+        && inst.op0_kind() == OpKind::Memory
+        && matches!(
+            InstructionInfoFactory::new().info(inst).op0_access(),
+            OpAccess::ReadWrite | OpAccess::ReadCondWrite
+        )
+}
+
 /// What came back from trying to turn the bytes at RIP into an instruction.
 ///
 /// Fetching runs hooks (`on_fetch`, plus `on_mem_fault` when a fetch crosses
@@ -1731,13 +1742,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// redirect and the restart a REP already arranged both stand. An
     /// instruction that has transferred to its handler is not refused; the
     /// error is the handler's.
+    ///
+    /// The processor asks for write access before it reads what an instruction
+    /// changes in place, so the refused read of one is reported as a write.
     #[cold]
     #[inline(never)]
     pub(super) fn restart_refused_access(
         &mut self,
-        error: EmulatorError,
+        mut error: EmulatorError,
         rip: u64,
-        len: usize,
+        inst: &Instruction,
     ) -> EmulatorError {
         let stopped = std::mem::take(&mut self.recovery.stopped_at_access);
         let refused = match &error {
@@ -1748,9 +1762,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
         if refused
             && self.engine.work.phase == Phase::Scalar
-            && self.engine.cpu.rip == self.next_ip(rip, len)
+            && self.engine.cpu.rip == self.next_ip(rip, inst.len())
         {
             self.engine.cpu.rip = rip;
+            if let EmulatorError::UnmappedMemory { kind, .. }
+            | EmulatorError::PermissionDenied { kind, .. } = &mut error
+                && changes_memory_in_place(inst)
+            {
+                *kind = AccessKind::Write;
+            }
         }
         error
     }

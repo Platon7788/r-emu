@@ -95,7 +95,7 @@ impl<'a, H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionCont
         }
         match result {
             Ok(()) => Ok(()),
-            Err(error) => Err(self.restart_refused_access(error, rip, inst.len())),
+            Err(error) => Err(self.restart_refused_access(error, rip, inst)),
         }
     }
     pub(super) fn commit_precise_element(&mut self) {

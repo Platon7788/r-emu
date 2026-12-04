@@ -1389,6 +1389,25 @@ mod rep_state_at_a_fault {
             ("neg m", 4, crate::asm(|a| a.neg(dword_ptr(rdi)))),
             ("not m", 4, crate::asm(|a| a.not(dword_ptr(rdi)))),
             ("shl m,cl", 4, crate::asm(|a| a.shl(dword_ptr(rdi), cl))),
+            ("shl m,0", 4, crate::asm(|a| a.shl(dword_ptr(rdi), 0))),
+            (
+                "shld m,0",
+                4,
+                crate::asm(|a| a.shld(dword_ptr(rdi), eax, 0)),
+            ),
+            (
+                "shld m,cl",
+                4,
+                crate::asm(|a| a.shld(dword_ptr(rdi), eax, cl)),
+            ),
+            ("btc m,r", 4, crate::asm(|a| a.btc(dword_ptr(rdi), ecx))),
+            ("bt m,imm", 4, crate::asm(|a| a.bt(dword_ptr(rdi), 3))),
+            (
+                "lock add",
+                4,
+                crate::asm(|a| a.lock().add(dword_ptr(rdi), eax)),
+            ),
+            ("cmpxchg8b", 8, crate::asm(|a| a.cmpxchg8b(qword_ptr(rdi)))),
             ("rcr m,cl", 4, crate::asm(|a| a.rcr(dword_ptr(rdi), cl))),
             ("bts m,imm", 4, crate::asm(|a| a.bts(dword_ptr(rdi), 3))),
             ("setc m", 1, crate::asm(|a| a.setc(byte_ptr(rdi)))),
@@ -1415,7 +1434,6 @@ mod rep_state_at_a_fault {
         let mut table = Vec::new();
         let mut state_mismatches = Vec::new();
         let mut rip_mismatches = Vec::new();
-        let mut rmw_reported_as_read = 0usize;
         let mut host_faults = 0usize;
         for (name, width, bytes) in &forms {
             let mut oracle = NativeOracle::new();
@@ -1503,12 +1521,7 @@ mod rep_state_at_a_fault {
                     if host_page != engine_page {
                         wrong.push("page".into());
                     }
-                    // Open difference, pinned below: a read-modify-write of an
-                    // absent page is a write to the hardware and the read it
-                    // begins with to remu64.
-                    if access.kind == 1 && remu_access == Some((0, access.address)) {
-                        rmw_reported_as_read += 1;
-                    } else if remu_access != Some((access.kind, access.address)) {
+                    if remu_access != Some((access.kind, access.address)) {
                         wrong.push(format!(
                             "access host {} {:#x} remu64 {result:?}",
                             access.name(),
@@ -1555,10 +1568,6 @@ mod rep_state_at_a_fault {
                 "
 "
             )
-        );
-        assert_eq!(
-            rmw_reported_as_read, 22,
-            "the read-modify-write rows whose access kind differs from the host's moved"
         );
         assert!(
             state_mismatches.is_empty(),
