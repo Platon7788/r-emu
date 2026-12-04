@@ -222,6 +222,18 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "coupled_snapshot_copy_refuses_a_capture_lost_after_selection's synthetic capture: PAGE is the local constant 0x1000, so exactly 8192 bytes, never a file-declared count",
     ),
     (
+        "winapi/probe_trail.rs",
+        "size",
+        2,
+        "the range an origin question names: `EmulationEnvironment::origin` refuses more than EMULATE_MAX_ORIGIN (4,096 bytes) before the run",
+    ),
+    (
+        "winapi/probe_trail.rs",
+        "self.bytes.len()",
+        1,
+        "a second copy of the range above",
+    ),
+    (
         "winapi/heap/work_scope_tests.rs",
         "size",
         1,
