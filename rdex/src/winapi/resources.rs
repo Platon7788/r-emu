@@ -313,10 +313,10 @@ fn resources_of(call: &mut ApiCall<'_>, base: u64) -> Result<Option<Vec<PeResour
     let Some((rva, size)) = image.resource_directory else {
         return Ok(None);
     };
-    let memory = &call.engine_ref().memory;
+    let engine = call.engine_ref();
     let mut read_failure = None;
     let walked = walk_resource_directory(rva, size, &mut |rva, buffer| {
-        memory.read(base + u64::from(rva), buffer).map_err(|error| {
+        super::probe_work::read(engine, base + u64::from(rva), buffer).map_err(|error| {
             read_failure = Some(error);
             anyhow::anyhow!(
                 "guest memory at {:#x} could not be read",

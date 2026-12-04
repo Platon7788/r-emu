@@ -48,9 +48,10 @@ echo "pre-push: running the full gate (cargo xtask gate); --no-verify skips it."
 gate_status=0
 cargo xtask gate || gate_status=$?
 # Retention is maintenance, never an alternative gate or a reason to fail it.
-if command -v python3 >/dev/null 2>&1; then
+# Run it, not just find it: Windows puts a Store stub named python3 on PATH.
+if python3 -c '' >/dev/null 2>&1; then
     python3 -IB xtask/target_budget.py || :
-elif command -v python >/dev/null 2>&1; then
+elif python -c '' >/dev/null 2>&1; then
     python -IB xtask/target_budget.py || :
 fi
 exit "$gate_status"

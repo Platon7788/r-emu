@@ -200,6 +200,10 @@ impl Win32CallOutcome {
 /// [`vm_context`](Self::vm_context) — for as long as it lives, so successive
 /// calls see each other's writes. [`reset_for_reuse`](Self::reset_for_reuse)
 /// is how a caller gets a clean guest without re-reading the dump.
+///
+/// It starts without limits: a guest that never ends never returns, unless
+/// [`set_budget`](Self::set_budget) gave it some. To run code nobody trusts,
+/// use `rdex::emulate` (feature `emulate`), which has limits and a cancel.
 pub struct FunctionExecutor<'a> {
     /// The guest itself: the engine, its copy-on-write memory over the
     /// process image, and the address-space layout the two were built from.

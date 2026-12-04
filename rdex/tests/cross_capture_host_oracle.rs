@@ -2371,7 +2371,7 @@ mod host {
                 continue;
             };
             out.compared += x.len() as u64;
-            let mut k = 0;
+            let mut k = if x == y { x.len() } else { 0 };
             while k < x.len() {
                 if x[k] == y[k] {
                     k += 1;

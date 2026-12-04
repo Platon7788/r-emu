@@ -636,7 +636,10 @@ fn same_bytes(
             .map_err(|err| format!("{at:#x}: {err}"))?;
         file.read_exact(&mut theirs[..n])
             .map_err(|err| format!("{}+{:#x}: {err}", path.display(), offset + (at - s)))?;
-        if let Some(i) = ours[..n].iter().zip(&theirs[..n]).position(|(x, y)| x != y) {
+        // The whole block first: byte by byte is slow in an unoptimised build.
+        if ours[..n] != theirs[..n]
+            && let Some(i) = ours[..n].iter().zip(&theirs[..n]).position(|(x, y)| x != y)
+        {
             return Err(format!("the first difference is at {:#x}", at + i as u64));
         }
         at += n as u64;
