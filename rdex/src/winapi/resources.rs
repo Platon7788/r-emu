@@ -248,7 +248,7 @@ fn resource_id(call: &ApiCall<'_>, value: u64, wide: bool) -> Result<ResourceId>
 /// The module `handle` names: `NULL` is the process's own image, the first in
 /// the module list; anything else is taken as a base address and checked to
 /// be a mapped PE image when its headers are read.
-fn module_base(call: &ApiCall<'_>, handle: u64) -> Result<u64> {
+pub(super) fn module_base(call: &ApiCall<'_>, handle: u64) -> Result<u64> {
     if handle != 0 {
         return Ok(handle);
     }
@@ -308,7 +308,7 @@ impl MappedImage {
 
 /// The resource tree of the module at `base`, walked in guest memory, or
 /// `None` when the image declares no resource directory.
-fn resources_of(call: &mut ApiCall<'_>, base: u64) -> Result<Option<Vec<PeResource>>> {
+pub(super) fn resources_of(call: &mut ApiCall<'_>, base: u64) -> Result<Option<Vec<PeResource>>> {
     let image = MappedImage::at(call, base)?;
     let Some((rva, size)) = image.resource_directory else {
         return Ok(None);

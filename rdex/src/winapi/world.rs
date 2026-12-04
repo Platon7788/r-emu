@@ -39,6 +39,7 @@ mod libraries;
 )]
 mod registry;
 mod tree;
+mod versions;
 
 use disk::Disk;
 use environment::Variables;
@@ -237,6 +238,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         environment::PAIRS,
         registry::ROWS,
         registry::PAIRS,
+        versions::ROWS,
     ];
     HANDLERS.iter().chain(more.into_iter().flatten())
 }
