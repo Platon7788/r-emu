@@ -2413,6 +2413,12 @@ From the unpacked SDK's `host/` directory, run
 [Scope, CPU capture and exact-rational checker](../openspec/changes/harden-emulator-for-vectre/checkpoints/17b8aaff-x87-remainder.md).
 Do not assume bit-identical intermediate results for partially reduced inputs.
 
+**x87 exceptions in guest code run by `rdex`.** A pending #MF now reaches the
+guest's handlers, x64 and x86, with the `STATUS_FLOAT_*` code, the context and
+the continuation Windows gives. Before, it ended the run with
+`FaultsInUserMode`; with no handler it is now an `UnhandledException`. A bare
+`remu64::Engine` still returns `FaultsInUserMode`.
+
 **x87 integer and packed-decimal stores.** FIST/FISTP/FISTTP and FBSTP
 publish the rounded result and sticky PE after a successful inexact store.
 C1 reports an increase in the rounded magnitude, not the signed value.

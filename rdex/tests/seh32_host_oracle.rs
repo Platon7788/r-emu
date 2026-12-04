@@ -1794,7 +1794,7 @@ mod oracle {
             printed,
             [
                 "a", "b", "c", "d", "e", "f", "f_filter", "g", "h", "i_veh", "j", "k", "l", "m",
-                "n", "o", "o_above", "p"
+                "n", "o", "o_above", "p", "q"
             ],
             "the results the fixture printed are not the ones this file compares (`i` itself is printed only if the host survives case (i), which it does not — see that case)"
         );
