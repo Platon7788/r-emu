@@ -342,3 +342,51 @@ EXPORT s_listing(unsigned char *out) {
     n[10] = RegEnumValueA(key, 1, (char *)out + 112, &size, NULL, &kind, NULL, NULL);
     return 1;
 }
+
+#pragma warning(disable : 4996)
+EXPORT s_versions(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    OSVERSIONINFOA narrow = {sizeof narrow};
+    OSVERSIONINFOEXW wide = {sizeof wide};
+    DWORDLONG mask;
+    n[0] = GetVersion();
+    n[1] = GetVersionExA(&narrow);
+    n[2] = narrow.dwMinorVersion;
+    n[3] = GetVersionExW((OSVERSIONINFOW *)&wide);
+    n[4] = wide.dwBuildNumber;
+    mask = VerSetConditionMask(0, VER_MINORVERSION, VER_GREATER_EQUAL);
+    n[5] = (DWORD)mask;
+    n[6] = VerifyVersionInfoW(&wide, VER_MINORVERSION, mask);
+    wide.dwMinorVersion = 3;
+    n[7] = VerifyVersionInfoW(&wide, VER_MINORVERSION, mask);
+    n[8] = GetLastError();
+    return 1;
+}
+
+static BOOL WINAPI interrupted(DWORD kind) {
+    return kind == 0;
+}
+
+EXPORT s_interrupts(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = SetConsoleCtrlHandler(interrupted, TRUE);
+    n[1] = SetConsoleCtrlHandler(interrupted, FALSE);
+    n[2] = SetConsoleCtrlHandler(interrupted, FALSE);
+    n[3] = GetLastError();
+    return 1;
+}
+
+/* Only newer headers have it. */
+EXPORT s_by_name(unsigned char *out) {
+    typedef BOOL(WINAPI * Function)(PCWSTR, int, PVOID, ULONG);
+    HMODULE dll = GetModuleHandleA("kernel32.dll");
+    Function function = (Function)GetProcAddress(dll, "GetFileInformationByName");
+    DWORD *n = (DWORD *)out;
+    DWORD info[26];
+    n[0] = function(L"given.txt", 3, info, sizeof info);
+    n[1] = info[12];
+    n[2] = info[14];
+    n[3] = function(L"none", 3, info, sizeof info);
+    n[4] = GetLastError();
+    return 1;
+}

@@ -933,6 +933,37 @@ fn a_file_with_no_place_in_a_world_is_refused() {
 }
 
 #[test]
+fn a_world_has_a_version() {
+    let apis = [
+        "GetVersion",
+        "GetVersionExA",
+        "GetVersionExW",
+        "VerSetConditionMask",
+        "VerifyVersionInfoW",
+    ];
+    for (_, run) in with_a_world("s_versions", &apis, ProbeEnding::Returned) {
+        let expected = [9200 << 16 | 0x206, 1, 2, 1, 9200, 3, 1, 0, 1150];
+        assert_eq!(numbers(&run), expected);
+    }
+}
+
+#[test]
+fn a_world_takes_a_handler_of_interrupts() {
+    let apis = ["SetConsoleCtrlHandler"];
+    for (_, run) in with_a_world("s_interrupts", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 0, 87]);
+    }
+}
+
+#[test]
+fn a_world_says_what_a_named_file_is() {
+    let apis = ["GetFileInformationByName"];
+    for (_, run) in with_a_world("s_by_name", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 5, 0x20, 0, 2]);
+    }
+}
+
+#[test]
 fn a_world_lets_a_program_end() {
     for (function, api, code) in [
         ("s_exit", "ExitProcess", 7),

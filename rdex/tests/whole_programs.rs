@@ -34,6 +34,8 @@ fn build(source: &str, width: &str, runtime: &str, library: Option<&Path>) -> Pa
     if !file.exists() {
         file.set_extension("cpp");
     }
+    let manifest = sources.join("manifest.xml");
+    let manifest = format!("/MANIFESTINPUT:{}", manifest.display());
     let output = tool
         .to_command()
         .current_dir(&dir)
@@ -42,6 +44,12 @@ fn build(source: &str, width: &str, runtime: &str, library: Option<&Path>) -> Pa
         .args([format!("/Fe{name}{extension}"), format!("/Fo{name}.obj")])
         .args(library.map(|path| path.with_extension("lib")))
         .args((source == "library").then_some("/LD"))
+        .args(
+            (source == "manifest")
+                .then_some(["/link", "/MANIFEST:EMBED", &manifest])
+                .iter()
+                .flatten(),
+        )
         .output()
         .expect("cl.exe runs");
     let text = String::from_utf8_lossy(&output.stdout);
@@ -203,4 +211,9 @@ fn the_c_library_computes_what_it_does_on_windows() {
 #[test]
 fn the_cxx_library_works_as_on_windows() {
     compare("cxx_library");
+}
+
+#[test]
+fn a_manifest_decides_the_version_a_program_hears() {
+    compare("manifest");
 }

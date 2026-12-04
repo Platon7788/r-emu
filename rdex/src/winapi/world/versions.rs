@@ -92,6 +92,7 @@ fn get_version_ex_w(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `ULONGLONG VerSetConditionMask(ULONGLONG mask, DWORD types, BYTE condition)`: the
 /// highest of `types` gets it.
 fn set_condition(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
     let mask = call.arg_u64(0)?;
     let next = if call.state().teb_layout.pointer_bytes() == 4 {
         2
