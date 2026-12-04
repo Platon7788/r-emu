@@ -70,11 +70,70 @@ const FILE_DEVICE_DISK: u32 = 7;
 const DEVICE_FLAGS: u32 = 0x100;
 
 pub(super) const SYSTEM: &str = r"C:\Windows\System32";
+/// The programs of Windows. What is in them is not known.
+#[cfg(feature = "emulate")]
+const PROGRAMS: &[&str] = &[
+    "attrib",
+    "bcdedit",
+    "bitsadmin",
+    "calc",
+    "certutil",
+    "cipher",
+    "cmd",
+    "cmstp",
+    "conhost",
+    "control",
+    "cscript",
+    "curl",
+    "dllhost",
+    "fsutil",
+    "icacls",
+    "ipconfig",
+    "msiexec",
+    "mshta",
+    "net",
+    "net1",
+    "netsh",
+    "netstat",
+    "notepad",
+    "nslookup",
+    "ping",
+    "reg",
+    "regsvr32",
+    "robocopy",
+    "rundll32",
+    "sc",
+    "schtasks",
+    "shutdown",
+    "svchost",
+    "systeminfo",
+    "takeown",
+    "tar",
+    "taskkill",
+    "tasklist",
+    "timeout",
+    "vssadmin",
+    "wbadmin",
+    "wevtutil",
+    "where",
+    "whoami",
+    "wscript",
+    "xcopy",
+    r"wbem\WMIC",
+    r"WindowsPowerShell\v1.0\powershell",
+    r"..\explorer",
+    r"..\regedit",
+];
+/// The size each of them has.
+const PROGRAM_SIZE: u64 = 278_528;
+
 /// Where temporary files go, as the environment says too.
 pub(super) const TEMP: &str = r"C:\Users\User\AppData\Local\Temp";
 #[cfg(feature = "emulate")]
-const FOLDERS: [&str; 7] = [
+const FOLDERS: [&str; 9] = [
     SYSTEM,
+    r"C:\Windows\System32\wbem",
+    r"C:\Windows\System32\WindowsPowerShell\v1.0",
     r"C:\Program Files",
     r"C:\ProgramData",
     TEMP,
@@ -94,11 +153,16 @@ struct Node {
     times: [u64; 3],
     /// The program made it or changed what is in it.
     changed: bool,
+    /// It is a program of Windows.
+    closed: bool,
 }
 
 impl Node {
     fn size(&self) -> u64 {
-        self.data.as_ref().map_or(0, Vec::len) as u64
+        match self.closed {
+            true => PROGRAM_SIZE,
+            false => self.data.as_ref().map_or(0, Vec::len) as u64,
+        }
     }
 }
 
@@ -203,6 +267,16 @@ impl Disk {
             }
             disk.create(path, data, ARCHIVE, now);
         }
+        for name in PROGRAMS {
+            let path = match name.strip_prefix(r"..\") {
+                Some(name) => format!(r"C:\Windows\{name}.exe"),
+                None => format!(r"{SYSTEM}\{name}.exe"),
+            };
+            if disk.at(&key(&path)).is_none() {
+                let node = disk.create(&path, Some(Vec::new()), ARCHIVE, now);
+                disk.nodes[node].closed = true;
+            }
+        }
         for node in &mut disk.nodes {
             node.changed = false;
         }
@@ -217,6 +291,7 @@ impl Disk {
             data,
             times: [now; 3],
             changed: true,
+            closed: false,
         });
         self.paths.insert(key(path), node);
         node
@@ -409,7 +484,7 @@ fn disk_of<'a>(call: &'a mut ApiCall<'_>) -> &'a mut Disk {
 }
 
 /// Run `body`; its failure is the last error and the answer `otherwise`.
-fn answer(
+pub(super) fn answer(
     call: &mut ApiCall<'_>,
     otherwise: u64,
     body: impl FnOnce(&mut ApiCall<'_>) -> Done<u64>,
@@ -423,6 +498,41 @@ fn answer(
         }
         Err(Failure::Stop(error)) => Err(error),
     }
+}
+
+/// The run needs what is in a program of Windows, which only a given file says.
+fn unknown(call: &ApiCall<'_>, path: &str) -> Failure {
+    let what = format!("what is in {path} is not known; a file given to the world has it");
+    call.fail(what).into()
+}
+
+/// What is at a path.
+pub(super) enum File {
+    Data(String, [u8; 2]),
+    Folder(String),
+    Missing,
+}
+
+/// What is at `text`, with the full path and how a file starts.
+pub(super) fn file_at(call: &mut ApiCall<'_>, text: &str) -> Done<File> {
+    let path = look(call, text)?;
+    Ok(
+        match path.node.map(|node| &disk_of(call).nodes[node].data) {
+            None => File::Missing,
+            Some(None) => File::Folder(path.full),
+            Some(Some(data)) => {
+                let start = data.first_chunk().copied().unwrap_or_default();
+                let closed = path
+                    .node
+                    .is_some_and(|node| disk_of(call).nodes[node].closed);
+                File::Data(path.full, if closed { *b"MZ" } else { start })
+            }
+        },
+    )
+}
+
+pub(super) fn current_folder(call: &mut ApiCall<'_>) -> String {
+    disk_of(call).current.clone()
 }
 
 /// A path the program gave.
@@ -577,6 +687,9 @@ fn open_path(
         }
     };
     disk.shared(node, access, share)?;
+    if disk.nodes[node].closed && access & (READ | WRITE | EXECUTE) != 0 {
+        return Err(unknown(call, &path.full));
+    }
     if existed && (how == 2 || how == 5) {
         if disk.mapped.holds(node) {
             return Err(Failure::Code(mapped::IS_MAPPED));
@@ -1096,6 +1209,9 @@ fn copy(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         if source.data.is_none() {
             return Err(Failure::Code(ACCESS_DENIED));
         }
+        if source.closed {
+            return Err(unknown(call, &from.full));
+        }
         let size = source.size();
         grow(call, size)?;
         settle(call, node)?;
@@ -1112,6 +1228,7 @@ fn copy(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         };
         let target = &mut disk.nodes[target];
         target.data = data;
+        target.closed = false;
         target.attributes = attributes | ARCHIVE;
         target.changed = true;
         target.times[2] = times[2];

@@ -4,7 +4,7 @@
 use remu64::Result;
 
 use super::text::letters::upper;
-use super::world::Row;
+use super::world::{Row, processes};
 use super::{ApiCall, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, ShimAbi};
 use super::{clock, environment, probe_work};
 
@@ -69,7 +69,8 @@ fn own(call: &mut ApiCall<'_>, thread: bool) -> Result<()> {
 
 fn exit_code(call: &mut ApiCall<'_>, thread: bool) -> Result<u64> {
     let handle = call.arg_handle(0)?;
-    let code = match call.thread_facts(handle).filter(|_| thread) {
+    let known = call.thread_facts(handle).filter(|_| thread);
+    let code = match known.or_else(|| processes::facts(call, handle, thread)) {
         Some((_, code)) => code,
         None => {
             own(call, thread)?;
@@ -93,6 +94,10 @@ fn thread_exit_code(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// `DWORD GetProcessId(HANDLE)`.
 fn process_id(call: &mut ApiCall<'_>) -> Result<u64> {
+    let handle = call.arg_handle(0)?;
+    if let Some((id, _)) = processes::facts(call, handle, false) {
+        return Ok(id);
+    }
     own(call, false)?;
     environment::get_current_process_id(call)
 }
@@ -100,7 +105,8 @@ fn process_id(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `DWORD GetThreadId(HANDLE)`.
 fn thread_id(call: &mut ApiCall<'_>) -> Result<u64> {
     let handle = call.arg_handle(0)?;
-    if let Some((id, _)) = call.thread_facts(handle) {
+    let known = call.thread_facts(handle);
+    if let Some((id, _)) = known.or_else(|| processes::facts(call, handle, true)) {
         return Ok(id);
     }
     own(call, true)?;

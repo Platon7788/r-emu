@@ -820,13 +820,23 @@ impl HandleTable {
         self.thread = number;
     }
 
+    /// The number of the object behind `handle`.
+    pub(super) fn id_of(&self, handle: u64) -> Option<u32> {
+        self.object_of(handle)
+    }
+
+    /// Signal an event by its number.
+    pub(super) fn signal(&mut self, id: u32) {
+        if let ObjectState::Event { signalled, .. } = &mut self.live_object_mut(id).state {
+            *signalled = true;
+        }
+    }
+
     /// Signal a thread that ends. Its mutexes are abandoned.
     pub(super) fn end_thread(&mut self, number: usize) {
         let ended = self.threads.iter().filter(|(_, own)| **own == number);
         for id in Vec::from_iter(ended.map(|(id, _)| *id)) {
-            if let ObjectState::Event { signalled, .. } = &mut self.live_object_mut(id).state {
-                *signalled = true;
-            }
+            self.signal(id);
         }
         for slot in &mut self.objects {
             if let ObjectSlot::Live(KernelObject {

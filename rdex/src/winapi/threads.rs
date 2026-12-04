@@ -12,7 +12,7 @@ use remu64::{CpuState, EmulatorError, Register, Result, RunStop};
 use super::exceptions::{GuestHooks, RunEnd, RunError};
 use super::fls::FLS_MAXIMUM_AVAILABLE;
 use super::object::{CreateOutcome, finish_create};
-use super::world::{Row, world_of};
+use super::world::{Row, processes, world_of};
 use super::{Answer, ApiCall, CURRENT_THREAD_HANDLE, GuestEngine, ShimAbi, WinEnvState};
 use super::{WindowsEnvironment, clock, probe_work, teb, thread_data, virtual_memory};
 use crate::address_space::{AddressSpaceLayout, SYNTHETIC_TEB_SIZE};
@@ -506,6 +506,9 @@ fn suspend(call: &mut ApiCall<'_>, more: bool) -> Result<u64> {
     }
     world_of(call);
     let handle = call.arg_handle(0)?;
+    if let Some(before) = processes::suspend(call, handle, more) {
+        return Ok(before.into());
+    }
     let Some(thread) = call.thread(handle) else {
         call.set_last_error(ERROR_INVALID_HANDLE)?;
         return Ok(u64::from(u32::MAX));

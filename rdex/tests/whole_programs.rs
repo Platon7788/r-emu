@@ -114,6 +114,7 @@ fn compare_with(source: &str, runtime: &str, library: bool) {
         let host = std::process::Command::new(&path)
             .current_dir(&folder)
             .env("RDEX_HIVE", folder.join("registry"))
+            .env_remove("NoDefaultCurrentDirectoryInExePath")
             .stdin(Stdio::piped())
             .output()
             .unwrap();
@@ -275,4 +276,9 @@ fn cxx_threads_work_as_on_windows() {
 #[test]
 fn rust_threads_work_as_on_windows() {
     compare("rust_threads");
+}
+
+#[test]
+fn a_program_starts_others() {
+    compare("processes");
 }

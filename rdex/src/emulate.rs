@@ -55,7 +55,9 @@ use crate::pe_image::PeImage;
 use crate::process_trait::ProcessTrait;
 pub use crate::winapi::probe_trail::Author;
 use crate::winapi::probe_trail::{Writer, bytes_at};
-pub use crate::winapi::world::{RegistryValue, World, WorldFile, WorldLibrary, WorldRegistry};
+pub use crate::winapi::world::{
+    RegistryValue, World, WorldFile, WorldLibrary, WorldProcess, WorldRegistry,
+};
 
 #[cfg(test)]
 mod tests;
@@ -256,6 +258,8 @@ pub struct Emulated {
     pub files: Vec<WorldFile>,
     /// The registry keys and values it named, found or not, by path.
     pub registry: Vec<WorldRegistry>,
+    /// The programs it started, in order. Their code did not run.
+    pub processes: Vec<WorldProcess>,
     /// The libraries the world gave it. Their own work, starting included, is in
     /// the lists of this result too; these addresses tell it apart.
     pub libraries: Vec<WorldLibrary>,
@@ -749,6 +753,7 @@ impl<'p> EmulationEnvironment<'p> {
             errors: Vec::new(),
             files: Vec::new(),
             registry: Vec::new(),
+            processes: Vec::new(),
             libraries: Vec::new(),
             result,
             sp_delta: report.callee_pop(),
@@ -781,6 +786,7 @@ impl<'p> EmulationEnvironment<'p> {
             [emulated.output, emulated.errors] = left.written;
             emulated.files = left.files;
             emulated.registry = left.registry;
+            emulated.processes = left.processes;
             emulated.libraries = left.libraries;
         }
         let watched = Watched {

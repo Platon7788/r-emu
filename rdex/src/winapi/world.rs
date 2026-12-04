@@ -31,6 +31,7 @@ mod environment;
 #[cfg(feature = "emulate")]
 mod libraries;
 mod machine;
+pub(super) mod processes;
 #[cfg_attr(
     not(feature = "emulate"),
     expect(
@@ -44,6 +45,7 @@ mod versions;
 
 use disk::Disk;
 use environment::Variables;
+use processes::Processes;
 use registry::Registry;
 
 use super::threads::{self, Threads};
@@ -56,6 +58,8 @@ use crate::pe_imports::PeImport;
 pub use disk::WorldFile;
 #[cfg(feature = "emulate")]
 pub(crate) use libraries::run;
+#[cfg(feature = "emulate")]
+pub use processes::WorldProcess;
 #[cfg(feature = "emulate")]
 pub use registry::{RegistryValue, WorldRegistry};
 use std::collections::BTreeMap;
@@ -201,6 +205,7 @@ pub(crate) struct WorldState {
     variables: Variables,
     disk: Disk,
     registry: Registry,
+    processes: Processes,
     #[cfg(feature = "emulate")]
     libraries: Vec<WorldLibrary>,
     /// Where each library's exports are, by its first address.
@@ -233,6 +238,7 @@ impl WorldState {
     pub fn closed(&mut self, object: u32) {
         self.disk.closed(object);
         self.registry.closed(object);
+        self.processes.closed(object);
     }
 
     /// What is left of it when the run is over.
@@ -247,6 +253,7 @@ impl WorldState {
             written: self.written,
             files: self.disk.named(),
             registry: self.registry.named(),
+            processes: self.processes.named(),
             libraries: self.libraries,
         }
     }
@@ -259,6 +266,7 @@ pub struct Left {
     pub written: [Vec<u8>; 2],
     pub files: Vec<WorldFile>,
     pub registry: Vec<WorldRegistry>,
+    pub processes: Vec<WorldProcess>,
     pub libraries: Vec<WorldLibrary>,
 }
 
@@ -276,6 +284,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         disk::mapped::ROWS,
         disk::mapped::PAIRS,
         machine::ROWS,
+        processes::ROWS,
         threads::ROWS,
         machine::PAIRS,
         drives::ROWS,
@@ -388,6 +397,7 @@ pub(crate) fn install<'a>(
         variables: Variables::new(),
         disk,
         registry,
+        processes: Processes::default(),
         libraries,
         exports,
         exit: None,
@@ -839,6 +849,9 @@ fn exit_process(call: &mut ApiCall<'_>) -> Result<u64> {
 /// `BOOL TerminateProcess(HANDLE, UINT)`.
 fn terminate_process(call: &mut ApiCall<'_>) -> Result<u64> {
     let (process, code) = (call.arg_handle(0)?, call.arg_u32(1)?);
+    if let Some(answer) = processes::terminate(call, process, code)? {
+        return Ok(answer);
+    }
     if process != CURRENT_PROCESS_HANDLE {
         return Err(call.refuse(ShimRefusalReason::ForeignProcess, "another process"));
     }

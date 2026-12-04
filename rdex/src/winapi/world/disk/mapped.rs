@@ -184,6 +184,7 @@ fn create(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
                 attributes: 0,
                 times: [time; 3],
                 changed: false,
+                closed: false,
             });
             Section {
                 node: disk.nodes.len() - 1,
