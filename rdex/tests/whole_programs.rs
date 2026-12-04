@@ -222,7 +222,9 @@ fn in_pieces(env: &mut EmulationEnvironment<'_>, call: &Call, whole: &Emulated, 
             break run;
         }
         if let Some(state) = env.save() {
-            part.start.map(|old| env.forget(old));
+            if let Some(old) = part.start {
+                env.forget(old);
+            }
             (steps, saved) = (steps + run.steps, saved + 1);
             part = call.clone().resume(state);
             part.limits.max_steps = piece;

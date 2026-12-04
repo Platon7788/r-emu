@@ -1765,3 +1765,27 @@ EXPORT s_thread_control(unsigned char *out) {
     n[4] = code;
     return 1;
 }
+
+/* A function that others need first. */
+static char *prepared;
+
+EXPORT s_prepare(unsigned char *out) {
+    DWORD count;
+    HANDLE file = CreateFileA("kept", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    WriteFile(file, "file", 4, &count, NULL);
+    CloseHandle(file);
+    prepared = HeapAlloc(GetProcessHeap(), 0, 5);
+    prepared[0] = 'h';
+    out[0] = 1;
+    return 1;
+}
+
+EXPORT s_prepared(unsigned char *out) {
+    DWORD count;
+    HANDLE file = CreateFileA("kept", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    ReadFile(file, out, 4, &count, NULL);
+    CloseHandle(file);
+    DeleteFileA("kept");
+    out[4] = prepared ? prepared[0]++ : '-';
+    return 1;
+}

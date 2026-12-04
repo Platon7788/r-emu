@@ -89,6 +89,7 @@ pub use processes::WorldProcess;
 #[cfg(feature = "emulate")]
 pub use registry::{RegistryValue, WorldRegistry};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -253,7 +254,7 @@ pub(crate) struct WorldState {
     #[cfg(feature = "emulate")]
     libraries: Vec<WorldLibrary>,
     /// Where each library's exports are, by its first address.
-    exports: BTreeMap<u64, BTreeMap<String, u64>>,
+    exports: Arc<BTreeMap<u64, BTreeMap<String, u64>>>,
     /// The code it ended with.
     pub exit: Option<u32>,
     /// What it asked to call on Ctrl+C, which nobody presses.
@@ -493,7 +494,7 @@ pub(crate) fn install<'a>(
         ui_languages: ui_languages::Wanted::new(),
         security: Security::default(),
         libraries,
-        exports,
+        exports: Arc::new(exports),
         exit: None,
         interrupts: Vec::new(),
         random: 0,

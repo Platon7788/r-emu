@@ -2149,6 +2149,29 @@ fn a_thread_controls_another() {
 }
 
 #[test]
+fn a_function_finds_what_another_prepared() {
+    for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+        let process = build.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        let first = build.call(process.image(), "s_prepare");
+        let run = env.call(&first.world(World::default()), &options).unwrap();
+        assert_eq!(run.ending, ProbeEnding::Returned, "{}", build.name);
+        let state = env.save().unwrap();
+        let call = build.call(process.image(), "s_prepared").after(state);
+        let one = env.call(&call, &options).unwrap();
+        assert_eq!(one.ending, ProbeEnding::Returned, "{}", build.name);
+        assert_eq!(text_at(&one, 0), "fileh");
+        // Each starts from the same state, whatever the others did to theirs.
+        assert_eq!(env.call(&call, &options), Ok(one));
+        let later = call.clone().after(env.save().unwrap());
+        let gone = env.call(&later, &options).unwrap();
+        assert_eq!(gone.buffers.last().unwrap()[4], b'i', "{}", build.name);
+        assert_eq!(gone.buffers.last().unwrap()[0], 0);
+    }
+}
+
+#[test]
 fn a_world_schedules_one_thread() {
     let apis = [
         "SetThreadPriority",

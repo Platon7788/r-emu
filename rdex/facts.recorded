@@ -987,3 +987,7 @@ baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 version 36 additive 2026-12-04 (who a run spoke to over the network)
 baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 + emulate::WorldConnection
+
+version 37 additive 2026-12-04 (the state a run left, for others to start from)
+baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
++ emulate::SavedState

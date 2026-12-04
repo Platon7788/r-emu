@@ -140,6 +140,15 @@ impl Threads {
         all.any(|(n, thread)| n != self.current && thread.exit.is_none())
     }
 
+    /// The current thread's stack, unless it is the run's.
+    pub fn stack(&self) -> Option<(u64, u64)> {
+        self.all.get(self.current)?.stack
+    }
+}
+
+/// For runs that start in the state of another.
+#[cfg(feature = "emulate")]
+impl Threads {
     /// The current thread's thread block.
     pub fn block(&self) -> Option<u64> {
         Some(self.all.get(self.current)?.teb)
@@ -159,11 +168,6 @@ impl Threads {
     /// Whether the run's own thread is the current one.
     pub fn in_first(&self) -> bool {
         self.current == 0
-    }
-
-    /// The current thread's stack, unless it is the run's.
-    pub fn stack(&self) -> Option<(u64, u64)> {
-        self.all.get(self.current)?.stack
     }
 }
 
