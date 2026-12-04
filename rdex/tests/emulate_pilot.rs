@@ -1622,6 +1622,126 @@ fn a_world_downloads_files() {
     }
 }
 
+/// The bytes after the numbers, in hexadecimal.
+fn hex_at(run: &Emulated, at: usize, size: usize) -> String {
+    let bytes = run.buffers[0][at..at + size].iter();
+    bytes.map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The example of FIPS 197, which a key of 0, 1, 2… encrypts.
+const FIPS_TEXT: &str = "00112233445566778899aabbccddeeff";
+
+#[test]
+fn a_program_can_hash() {
+    let apis = [
+        "CryptAcquireContextA",
+        "CryptCreateHash",
+        "CryptDestroyHash",
+        "CryptGetHashParam",
+        "CryptHashData",
+        "CryptReleaseContext",
+    ];
+    for run in plain("s_old_hash", &apis) {
+        assert_eq!(numbers(&run), [1; 6]);
+        // RFC 1321.
+        assert_eq!(hex_at(&run, 64, 16), "900150983cd24fb0d6963f7d28e17f72");
+    }
+}
+
+#[test]
+fn a_program_can_hash_with_a_key() {
+    let apis = [
+        "CryptAcquireContextW",
+        "CryptCreateHash",
+        "CryptDestroyKey",
+        "CryptGetHashParam",
+        "CryptHashData",
+        "CryptImportKey",
+        "CryptSetHashParam",
+    ];
+    for run in plain("s_old_keyed_hash", &apis) {
+        assert_eq!(numbers(&run), [1; 6]);
+        // RFC 2202.
+        assert_eq!(hex_at(&run, 64, 16), "750c783e6ab0b503eaa86e310a5db738");
+    }
+}
+
+#[test]
+fn a_program_can_encrypt() {
+    let apis = [
+        "CryptAcquireContextA",
+        "CryptDecrypt",
+        "CryptEncrypt",
+        "CryptGetKeyParam",
+        "CryptImportKey",
+        "CryptSetKeyParam",
+    ];
+    for run in plain("s_old_cipher", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1, 1, 128]);
+        assert_eq!(hex_at(&run, 64, 16), "69c4e0d86a7b0430d8cdb78070b4c55a");
+        assert_eq!(hex_at(&run, 80, 16), FIPS_TEXT);
+    }
+}
+
+#[test]
+fn a_program_can_make_a_key_of_a_hash() {
+    let apis = [
+        "CryptAcquireContextA",
+        "CryptCreateHash",
+        "CryptDeriveKey",
+        "CryptExportKey",
+        "CryptHashData",
+    ];
+    for run in plain("s_derived_key", &apis) {
+        assert_eq!(numbers(&run), [1; 5]);
+        assert_eq!(hex_at(&run, 64, 16), "900150983cd24fb0d6963f7d28e17f72");
+    }
+}
+
+#[test]
+fn a_provider_has_random_numbers() {
+    for (_, run) in with_a_world("s_own_random", &["CryptGenRandom"], ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1]);
+        assert_ne!(run.buffers[0][64..80], [0; 16]);
+    }
+}
+
+#[test]
+fn a_program_can_hash_the_newer_way() {
+    let apis = [
+        "BCryptCloseAlgorithmProvider",
+        "BCryptCreateHash",
+        "BCryptDestroyHash",
+        "BCryptFinishHash",
+        "BCryptGetProperty",
+        "BCryptHashData",
+        "BCryptOpenAlgorithmProvider",
+    ];
+    for run in plain("s_new_hash", &apis) {
+        assert_eq!(numbers(&run), [0, 0, 32]);
+        // FIPS 180.
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(hex_at(&run, 64, 32), expected);
+    }
+}
+
+#[test]
+fn a_program_can_encrypt_the_newer_way() {
+    let apis = [
+        "BCryptDecrypt",
+        "BCryptDestroyKey",
+        "BCryptEncrypt",
+        "BCryptGenerateSymmetricKey",
+        "BCryptOpenAlgorithmProvider",
+        "BCryptSetProperty",
+    ];
+    for run in plain("s_new_cipher", &apis) {
+        assert_eq!(run.buffers[0][..24], [0; 24]);
+        assert_eq!(hex_at(&run, 64, 16), "8ea2b7ca516745bfeafc49904b496089");
+        assert_eq!(hex_at(&run, 80, 16), FIPS_TEXT);
+    }
+}
+
 #[test]
 fn a_world_schedules_one_thread() {
     let apis = [

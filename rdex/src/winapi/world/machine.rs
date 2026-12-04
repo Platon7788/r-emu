@@ -14,7 +14,7 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const STACK: u32 = 1 << 20;
 
 /// Random bytes, the same in every run.
-fn random(call: &mut ApiCall<'_>, to: u64, size: u64) -> Result<()> {
+pub(super) fn random(call: &mut ApiCall<'_>, to: u64, size: u64) -> Result<()> {
     for at in (0..size).step_by(8) {
         let world = world_of(call);
         world.random += 1;

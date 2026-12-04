@@ -2185,6 +2185,7 @@ impl WindowsEnvironment {
             .chain(world::languages::HANDLERS)
             .chain(world::sids::HANDLERS)
             .chain(world::network::HANDLERS)
+            .chain(world::crypto::HANDLERS)
         {
             self.register(name, *abi, *handler)?;
         }

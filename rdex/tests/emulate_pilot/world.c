@@ -5,6 +5,8 @@
 #include <tlhelp32.h>
 #include <shellapi.h>
 #include <sddl.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
 #include <wininet.h>
 #pragma comment(lib, "advapi32")
 #pragma comment(lib, "bcrypt")
@@ -484,7 +486,6 @@ EXPORT s_console(unsigned char *out) {
 }
 
 BOOLEAN NTAPI SystemFunction036(void *, ULONG);
-LONG WINAPI BCryptGenRandom(void *, unsigned char *, ULONG, ULONG);
 
 EXPORT s_random(unsigned char *out) {
     DWORD *n = (DWORD *)out;
@@ -1163,5 +1164,126 @@ EXPORT s_downloads(unsigned char *out) {
     n[1] = InternetOpenUrlW(session, L"http://elsewhere.com/", NULL, 0, 0, 0) != NULL;
     n[2] = URLDownloadToFileA(NULL, "http://example.com/page", "C:\\a.txt", 0, NULL);
     n[3] = URLDownloadToFileW(NULL, L"http://elsewhere.com/", L"C:\\b.txt", 0, NULL);
+    return 1;
+}
+
+/* Hashes and ciphers. */
+static const unsigned char fips_text[16] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+
+typedef struct {
+    BLOBHEADER head;
+    DWORD size;
+    BYTE key[32];
+} PLAIN_KEY;
+
+static HCRYPTKEY a_key(HCRYPTPROV provider, ALG_ID kind, const char *key, DWORD size, DWORD flags) {
+    PLAIN_KEY blob;
+    HCRYPTKEY made = 0;
+    DWORD i;
+    blob.head.bType = PLAINTEXTKEYBLOB;
+    blob.head.bVersion = CUR_BLOB_VERSION;
+    blob.head.reserved = 0;
+    blob.head.aiKeyAlg = kind;
+    blob.size = size;
+    for (i = 0; i < size; i++) blob.key[i] = key ? key[i] : (BYTE)i;
+    CryptImportKey(provider, (BYTE *)&blob, 12 + size, 0, flags, &made);
+    return made;
+}
+
+EXPORT s_old_hash(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 16;
+    HCRYPTPROV provider = 0;
+    HCRYPTHASH hash = 0;
+    n[0] = CryptAcquireContextA(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
+    n[1] = CryptCreateHash(provider, CALG_MD5, 0, 0, &hash);
+    n[2] = CryptHashData(hash, (const BYTE *)"abc", 3, 0);
+    n[3] = CryptGetHashParam(hash, HP_HASHVAL, out + 64, &size, 0);
+    n[4] = CryptDestroyHash(hash);
+    n[5] = CryptReleaseContext(provider, 0);
+    return 1;
+}
+
+EXPORT s_old_keyed_hash(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 16;
+    HCRYPTPROV provider = 0;
+    HCRYPTHASH hash = 0;
+    HCRYPTKEY key;
+    HMAC_INFO info = {CALG_MD5, NULL, 0, NULL, 0};
+    n[0] = CryptAcquireContextW(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
+    key = a_key(provider, CALG_RC2, "Jefe", 4, CRYPT_IPSEC_HMAC_KEY);
+    n[1] = CryptCreateHash(provider, CALG_HMAC, key, 0, &hash);
+    n[2] = CryptSetHashParam(hash, HP_HMAC_INFO, (const BYTE *)&info, 0);
+    n[3] = CryptHashData(hash, (const BYTE *)"what do ya want for nothing?", 28, 0);
+    n[4] = CryptGetHashParam(hash, HP_HASHVAL, out + 64, &size, 0);
+    n[5] = CryptDestroyKey(key);
+    return 1;
+}
+
+EXPORT s_old_cipher(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 16, mode = CRYPT_MODE_ECB;
+    HCRYPTPROV provider = 0;
+    HCRYPTKEY key;
+    int i;
+    n[0] = CryptAcquireContextA(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
+    key = a_key(provider, CALG_AES_128, NULL, 16, CRYPT_EXPORTABLE);
+    for (i = 0; i < 16; i++) out[64 + i] = fips_text[i];
+    n[1] = CryptSetKeyParam(key, KP_MODE, (const BYTE *)&mode, 0);
+    n[2] = CryptEncrypt(key, 0, FALSE, 0, out + 64, &size, 16);
+    for (i = 0; i < 16; i++) out[80 + i] = out[64 + i];
+    n[3] = CryptDecrypt(key, 0, FALSE, 0, out + 80, &size);
+    size = 4;
+    n[4] = CryptGetKeyParam(key, KP_KEYLEN, (BYTE *)&n[5], &size, 0);
+    return 1;
+}
+
+EXPORT s_derived_key(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 28;
+    HCRYPTPROV provider = 0;
+    HCRYPTHASH hash = 0;
+    HCRYPTKEY key = 0;
+    n[0] = CryptAcquireContextA(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
+    n[1] = CryptCreateHash(provider, CALG_MD5, 0, 0, &hash);
+    n[2] = CryptHashData(hash, (const BYTE *)"abc", 3, 0);
+    n[3] = CryptDeriveKey(provider, CALG_RC4, hash, CRYPT_EXPORTABLE, &key);
+    n[4] = CryptExportKey(key, 0, PLAINTEXTKEYBLOB, 0, out + 52, &size);
+    return 1;
+}
+
+EXPORT s_own_random(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HCRYPTPROV provider = 0;
+    n[0] = CryptAcquireContextA(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
+    n[1] = CryptGenRandom(provider, 16, out + 64);
+    return 1;
+}
+
+EXPORT s_new_hash(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size;
+    BCRYPT_ALG_HANDLE algorithm = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    n[0] = BCryptOpenAlgorithmProvider(&algorithm, L"SHA256", NULL, 0);
+    n[1] = BCryptGetProperty(algorithm, L"HashDigestLength", (BYTE *)&n[2], 4, &size, 0);
+    n[3] = BCryptCreateHash(algorithm, &hash, NULL, 0, NULL, 0, 0);
+    n[4] = BCryptHashData(hash, (BYTE *)"abc", 3, 0);
+    n[5] = BCryptFinishHash(hash, out + 64, 32, 0);
+    n[6] = BCryptDestroyHash(hash);
+    n[7] = BCryptCloseAlgorithmProvider(algorithm, 0);
+    return 1;
+}
+
+EXPORT s_new_cipher(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size;
+    BCRYPT_ALG_HANDLE algorithm = NULL;
+    BCRYPT_KEY_HANDLE key = NULL;
+    BYTE bytes[32];
+    int i;
+    for (i = 0; i < 32; i++) bytes[i] = (BYTE)i;
+    n[0] = BCryptOpenAlgorithmProvider(&algorithm, L"AES", NULL, 0);
+    n[1] = BCryptSetProperty(algorithm, L"ChainingMode", (BYTE *)L"ChainingModeECB", 32, 0);
+    n[2] = BCryptGenerateSymmetricKey(algorithm, &key, NULL, 0, bytes, 32, 0);
+    n[3] = BCryptEncrypt(key, (BYTE *)fips_text, 16, NULL, NULL, 0, out + 64, 16, &size, 0);
+    n[4] = BCryptDecrypt(key, out + 64, 16, NULL, NULL, 0, out + 80, 16, &size, 0);
+    n[5] = BCryptDestroyKey(key);
     return 1;
 }

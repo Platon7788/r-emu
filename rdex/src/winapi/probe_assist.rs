@@ -209,6 +209,7 @@ pub(crate) struct RunRecords {
     pub unbound_syscall: Option<UnboundSyscall>,
     /// The simulated world, during a run that asked for one.
     pub world: Option<super::world::WorldState>,
+    pub crypto: super::world::crypto::Crypto,
     pub dispatch_site: Option<u64>,
     pub libraries: Arc<BTreeMap<u64, BTreeSet<String>>>,
 }

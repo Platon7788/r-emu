@@ -26,6 +26,7 @@ macro_rules! pairs {
 }
 
 mod addresses;
+pub(super) mod crypto;
 mod disk;
 mod drives;
 mod environment;
@@ -316,6 +317,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         disk::mapped::PAIRS,
         languages::ROWS,
         languages::PAIRS,
+        crypto::ROWS,
         machine::ROWS,
         processes::ROWS,
         network::ROWS,
