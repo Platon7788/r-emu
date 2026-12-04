@@ -833,10 +833,11 @@ mod oracle {
         WriteReserved,
         CallReserved,
         CallNoExec,
+        AddReserved,
     }
 
     impl Fault {
-        const ALL: [Fault; 11] = [
+        const ALL: [Fault; 12] = [
             Fault::WriteNull,
             Fault::ReadNull,
             Fault::Cli,
@@ -848,6 +849,7 @@ mod oracle {
             Fault::WriteReserved,
             Fault::CallReserved,
             Fault::CallNoExec,
+            Fault::AddReserved,
         ];
 
         fn emit(
@@ -889,6 +891,11 @@ mod oracle {
                     a.mov(rcx, reserved + 0x20)?;
                     a.mov(dword_ptr(rcx), 1)
                 }
+                // A read and a write, which is a write to the processor.
+                Fault::AddReserved => {
+                    a.mov(rcx, reserved + 0x20)?;
+                    a.add(dword_ptr(rcx), 1)
+                }
                 Fault::CallReserved => {
                     a.mov(rax, reserved + 0x30)?;
                     a.call(rax)
@@ -919,7 +926,9 @@ mod oracle {
                 Fault::Ud2 | Fault::InvalidBytes => (STATUS_ILLEGAL_INSTRUCTION, 0, None),
                 Fault::DivZero => (STATUS_INTEGER_DIVIDE_BY_ZERO, 0, None),
                 Fault::ReadReserved => (STATUS_ACCESS_VIOLATION, 2, Some((0, reserved + 0x10))),
-                Fault::WriteReserved => (STATUS_ACCESS_VIOLATION, 2, Some((1, reserved + 0x20))),
+                Fault::WriteReserved | Fault::AddReserved => {
+                    (STATUS_ACCESS_VIOLATION, 2, Some((1, reserved + 0x20)))
+                }
                 Fault::CallReserved => (STATUS_ACCESS_VIOLATION, 2, Some((8, reserved + 0x30))),
                 Fault::CallNoExec => (STATUS_ACCESS_VIOLATION, 2, Some((8, data_page))),
             }
