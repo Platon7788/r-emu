@@ -688,6 +688,8 @@ pub struct HandleTable {
     /// The name each named object was created under, the other way round, so
     /// the last close takes it out of `names` in one lookup.
     object_names: BTreeMap<u32, (ObjectKind, String)>,
+    /// The events that are timers, and when each is due by the emulated clock.
+    timers: BTreeMap<u32, Option<u64>>,
     /// Every handle value [`adopt`](Self::adopt) has taken from a dump, kept
     /// for the life of the table. A seeded handle sits below
     /// [`FIRST_OBJECT_HANDLE`], where the arithmetic that tells a closed
@@ -726,6 +728,7 @@ impl HandleTable {
             table_limit: limit,
             names: BTreeMap::new(),
             object_names: BTreeMap::new(),
+            timers: BTreeMap::new(),
             adopted: BTreeSet::new(),
         }
     }
@@ -755,6 +758,42 @@ impl HandleTable {
     pub(super) fn foreign_object(&self, handle: u64) -> Option<u32> {
         self.foreign_type(handle)?;
         self.object_of(handle)
+    }
+
+    /// Make the event behind `handle` a timer.
+    pub(super) fn make_timer(&mut self, handle: u64) {
+        let id = self.object_of(handle);
+        self.timers.extend(id.map(|id| (id, None)));
+    }
+
+    /// Set when the timer behind `handle` is due; `false` when it is none.
+    pub(super) fn set_timer(&mut self, handle: u64, due: Option<u64>) -> bool {
+        let id = self.object_of(handle);
+        let Some(timer) = id.and_then(|id| self.timers.get_mut(&id)) else {
+            return false;
+        };
+        *timer = due;
+        if due.is_some() {
+            self.set_event(handle, false);
+        }
+        true
+    }
+
+    /// Signal the first timer among `handles` that is due by `until`, and say when
+    /// it was.
+    fn ring(&mut self, handles: &[u64], until: u64) -> Option<u64> {
+        if self.timers.is_empty() {
+            return None;
+        }
+        let due = handles.iter().filter_map(|handle| {
+            let due = (*self.timers.get(&self.object_of(*handle)?)?)?;
+            (due <= until).then_some((due, *handle))
+        });
+        let (due, handle) = due.min()?;
+        let id = self.object_of(handle)?;
+        self.timers.insert(id, None);
+        self.set_event(handle, true);
+        Some(due)
     }
 
     /// The index of a value this table's numbering has issued, live or
@@ -1030,6 +1069,7 @@ impl HandleTable {
     /// event rather than finding a dead one, which is what Windows does when
     /// the last handle to a named object closes.
     fn free(&mut self, id: u32) {
+        self.timers.remove(&id);
         if let Some(key) = self.object_names.remove(&id)
             && self.names.get(&key) == Some(&id)
         {
@@ -1423,7 +1463,7 @@ fn win32_name_of_nt_path(path: &str) -> Option<String> {
 // ===========================================================================
 
 /// Read an optional object name: `NULL` is an unnamed object, not an error.
-fn optional_wide_name(call: &ApiCall<'_>, pointer: u64) -> Result<Option<String>> {
+pub(super) fn optional_wide_name(call: &ApiCall<'_>, pointer: u64) -> Result<Option<String>> {
     if pointer == 0 {
         Ok(None)
     } else {
@@ -1447,7 +1487,7 @@ fn optional_ansi_name(call: &ApiCall<'_>, pointer: u64) -> Result<Option<String>
 /// `ERROR_ALREADY_EXISTS`, because that code is the only way a caller learns it
 /// opened rather than created. A shim that cleared the error there would leave
 /// a guest initialising a shared object twice.
-fn finish_create(call: &mut ApiCall<'_>, outcome: CreateOutcome) -> Result<u64> {
+pub(super) fn finish_create(call: &mut ApiCall<'_>, outcome: CreateOutcome) -> Result<u64> {
     match outcome {
         CreateOutcome::Created(handle) => Ok(handle),
         CreateOutcome::Existing(handle) => {
@@ -1921,6 +1961,25 @@ pub fn wait_for_single_object_ex(call: &mut ApiCall<'_>) -> Result<u64> {
     wait_one(call, handle, timeout)
 }
 
+/// When a wait that starts now ends, by the emulated clock.
+fn deadline(call: &mut ApiCall<'_>, timeout: u32) -> u64 {
+    if timeout == INFINITE {
+        return u64::MAX;
+    }
+    let ticks = u64::from(timeout) * clock::TICKS_PER_MILLISECOND;
+    call.engine().cpu.tsc.saturating_add(ticks)
+}
+
+/// Go to when the next timer among `handles` is due, unless the wait ends first.
+fn let_timer_ring(call: &mut ApiCall<'_>, handles: &[u64], until: u64) -> bool {
+    let Some(due) = call.state_mut().objects.ring(handles, until) else {
+        return false;
+    };
+    let now = &mut call.engine().cpu.tsc;
+    *now = due.max(*now);
+    true
+}
+
 /// The body both single-object waits share.
 ///
 /// A **closed** handle is `WAIT_FAILED` with `ERROR_INVALID_HANDLE`, not a
@@ -1933,8 +1992,14 @@ fn wait_one(call: &mut ApiCall<'_>, handle: u64, timeout: u32) -> Result<u64> {
         call.set_last_error(ERROR_INVALID_HANDLE)?;
         return Ok(u64::from(WAIT_FAILED));
     }
-    if try_acquire(call, handle)? {
-        return Ok(u64::from(WAIT_OBJECT_0));
+    let until = deadline(call, timeout);
+    loop {
+        if try_acquire(call, handle)? {
+            return Ok(u64::from(WAIT_OBJECT_0));
+        }
+        if !let_timer_ring(call, &[handle], until) {
+            break;
+        }
     }
     let what = describe(call, handle);
     unsatisfied_wait(call, timeout, &what)
@@ -2012,22 +2077,29 @@ fn wait_many(
         }
     }
 
-    if wait_all {
-        let all = handles.iter().all(|&handle| {
-            !HandleTable::is_pseudo_handle(handle)
-                && call.state().objects.is_signalled(handle) == Some(true)
-        });
-        if all {
-            for &handle in &handles {
-                call.state_mut().objects.acquire(handle);
+    let until = deadline(call, timeout);
+    loop {
+        if wait_all {
+            let all = handles.iter().all(|&handle| {
+                !HandleTable::is_pseudo_handle(handle)
+                    && call.state().objects.is_signalled(handle) == Some(true)
+            });
+            if all {
+                for &handle in &handles {
+                    call.state_mut().objects.acquire(handle);
+                }
+                return Ok(u64::from(WAIT_OBJECT_0));
             }
-            return Ok(u64::from(WAIT_OBJECT_0));
+        } else {
+            for (index, &handle) in handles.iter().enumerate() {
+                if try_acquire(call, handle)? {
+                    return Ok(u64::from(WAIT_OBJECT_0) + index as u64);
+                }
+            }
         }
-    } else {
-        for (index, &handle) in handles.iter().enumerate() {
-            if try_acquire(call, handle)? {
-                return Ok(u64::from(WAIT_OBJECT_0) + index as u64);
-            }
+
+        if !let_timer_ring(call, &handles, until) {
+            break;
         }
     }
 

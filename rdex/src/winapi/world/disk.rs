@@ -15,6 +15,8 @@ use crate::winapi::clock;
 use crate::winapi::object::{INVALID_HANDLE_VALUE, close_own};
 use crate::winapi::record::Record;
 
+pub(super) mod by_handle;
+
 const NOT_FOUND: u32 = 2;
 const PATH_NOT_FOUND: u32 = 3;
 const ACCESS_DENIED: u32 = 5;
@@ -38,6 +40,10 @@ const READ: u32 = 1;
 const WRITE: u32 = 2;
 const DELETE: u32 = 4;
 const APPEND: u32 = 8;
+/// The right to set a file's times and attributes.
+const TIMES: u32 = 16;
+/// Folders can be opened too.
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 /// A path that starts so is taken as it is.
 const VERBATIM: &str = r"\\?\";
@@ -209,6 +215,11 @@ impl Disk {
 
     /// The full path `text` means, and whether `text` ends in a separator.
     fn full(&self, text: &str) -> std::result::Result<(String, bool), NoPath> {
+        self.spelled(text, false)
+    }
+
+    /// [`full`](Self::full), and perhaps for letters no name has.
+    fn spelled(&self, text: &str, any: bool) -> std::result::Result<(String, bool), NoPath> {
         let text = text.replace('/', "\\");
         let verbatim = text.strip_prefix(VERBATIM);
         let text = verbatim.unwrap_or(&text);
@@ -250,7 +261,7 @@ impl Disk {
             *last = last.trim_end_matches(['.', ' ']);
         }
         let wrong = |c: char| c < ' ' || "<>\"|?*".contains(c);
-        if parts.iter().any(|part| part.contains(wrong)) {
+        if !any && parts.iter().any(|part| part.contains(wrong)) {
             return Err(NoPath::Code(INVALID_NAME));
         }
         if parts.iter().any(|part| part.contains(':')) {
@@ -481,19 +492,6 @@ fn open(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     answer(call, INVALID_HANDLE_VALUE, |call| {
         let (asked, share) = (call.arg_u32(1)?, call.arg_u32(2)? & 7);
         let (how, flags) = (call.arg_u32(4)?, call.arg_u32(5)?);
-        let mut access = 0;
-        for (bits, means) in [
-            (0xB200_0021, READ),
-            (0x5000_0002, WRITE),
-            (0x1001_0000, DELETE),
-        ] {
-            if asked & bits != 0 {
-                access |= means;
-            }
-        }
-        if asked & 4 != 0 && access & WRITE == 0 {
-            access |= WRITE | APPEND;
-        }
         if !(1..=5).contains(&how) || how == 5 && asked & 0x4000_0000 == 0 {
             return Err(Failure::Code(INVALID_PARAMETER));
         }
@@ -501,71 +499,113 @@ fn open(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
             let error = call.fail("asynchronous and unbuffered handles are not modelled");
             return Err(error.into());
         }
-        let time = now(call);
         let path = path(call, 0, wide)?;
-        let disk = disk_of(call);
-        let existed = path.node.is_some();
-        let attributes = flags & 0x3127 | ARCHIVE;
-        let node = match path.node {
-            Some(node) if disk.nodes[node].data.is_none() => {
-                let code = match how {
-                    _ if flags & 0x0200_0000 == 0 => ACCESS_DENIED,
-                    1 | 2 => FILE_EXISTS,
-                    5 => INVALID_PARAMETER,
-                    _ => 0,
-                };
-                if code != 0 {
-                    return Err(Failure::Code(code));
-                }
-                node
-            }
-            Some(_) if how == 1 => return Err(Failure::Code(FILE_EXISTS)),
-            Some(_) => {
-                let node = path.node(disk)?;
-                let held = disk.nodes[node].attributes;
-                let read_only = held & READ_ONLY != 0 && (access & WRITE != 0 || how == 2);
-                if read_only || how == 2 && held & 6 & !flags != 0 {
-                    return Err(Failure::Code(ACCESS_DENIED));
-                }
-                node
-            }
-            None => {
-                path.free(disk)?;
-                if how == 3 || how == 5 {
-                    return Err(Failure::Code(NOT_FOUND));
-                }
-                if path.folder {
-                    return Err(Failure::Code(INVALID_NAME));
-                }
-                disk.create(&path.full, Some(Vec::new()), attributes, time)
-            }
-        };
-        disk.shared(node, access, share)?;
-        if existed && (how == 2 || how == 5) {
-            let node = &mut disk.nodes[node];
-            node.data = Some(Vec::new());
-            node.changed = true;
-            node.times[2] = time;
-            if how == 2 {
-                node.attributes = attributes;
-            }
-        }
-        let (handle, object) = issue(call, "File")?;
-        let open = Open {
-            node,
-            access,
-            share,
-            at: 0,
-            delete_on_close: flags & 0x0400_0000 != 0,
-        };
-        disk_of(call).open.insert(object, open);
-        call.set_last_error(if existed && (how == 2 || how == 4) {
-            ALREADY_EXISTS
-        } else {
-            0
-        })?;
-        Ok(handle)
+        open_path(call, path, asked, share, how, flags)
     })
+}
+
+/// [`open`] for a path that was looked up.
+fn open_path(
+    call: &mut ApiCall<'_>,
+    path: Path,
+    asked: u32,
+    share: u32,
+    how: u32,
+    flags: u32,
+) -> Done<u64> {
+    let mut access = 0;
+    for (bits, means) in [
+        (0xB200_0021, READ),
+        (0x5000_0002, WRITE),
+        (0x1001_0000, DELETE),
+        (0x5000_0100, TIMES),
+    ] {
+        if asked & bits != 0 {
+            access |= means;
+        }
+    }
+    if asked & 4 != 0 && access & WRITE == 0 {
+        access |= WRITE | APPEND;
+    }
+    let time = now(call);
+    let disk = disk_of(call);
+    let existed = path.node.is_some();
+    let attributes = flags & 0x3127 | ARCHIVE;
+    let node = match path.node {
+        Some(node) if disk.nodes[node].data.is_none() => {
+            let code = match how {
+                _ if flags & BACKUP_SEMANTICS == 0 => ACCESS_DENIED,
+                1 | 2 => FILE_EXISTS,
+                5 => INVALID_PARAMETER,
+                _ => 0,
+            };
+            if code != 0 {
+                return Err(Failure::Code(code));
+            }
+            node
+        }
+        Some(_) if how == 1 => return Err(Failure::Code(FILE_EXISTS)),
+        Some(_) => {
+            let node = path.node(disk)?;
+            let held = disk.nodes[node].attributes;
+            let read_only = held & READ_ONLY != 0 && (access & WRITE != 0 || how == 2);
+            if read_only || how == 2 && held & 6 & !flags != 0 {
+                return Err(Failure::Code(ACCESS_DENIED));
+            }
+            node
+        }
+        None => {
+            path.free(disk)?;
+            if how == 3 || how == 5 {
+                return Err(Failure::Code(NOT_FOUND));
+            }
+            if path.folder {
+                return Err(Failure::Code(INVALID_NAME));
+            }
+            disk.create(&path.full, Some(Vec::new()), attributes, time)
+        }
+    };
+    disk.shared(node, access, share)?;
+    if existed && (how == 2 || how == 5) {
+        let node = &mut disk.nodes[node];
+        node.data = Some(Vec::new());
+        node.changed = true;
+        node.times[2] = time;
+        if how == 2 {
+            node.attributes = attributes;
+        }
+    }
+    let (handle, object) = issue(call, "File")?;
+    let open = Open {
+        node,
+        access,
+        share,
+        at: 0,
+        delete_on_close: flags & 0x0400_0000 != 0,
+    };
+    disk_of(call).open.insert(object, open);
+    call.set_last_error(if existed && (how == 2 || how == 4) {
+        ALREADY_EXISTS
+    } else {
+        0
+    })?;
+    Ok(handle)
+}
+
+/// The status a system call has for a last error.
+pub(super) fn status_of(code: u32) -> u32 {
+    match code {
+        NOT_FOUND => 0xC000_0034,
+        PATH_NOT_FOUND => 0xC000_003A,
+        ACCESS_DENIED => 0xC000_0022,
+        INVALID_HANDLE => 0xC000_0008,
+        SHARING_VIOLATION => 0xC000_0043,
+        INVALID_NAME => 0xC000_0033,
+        NOT_A_FOLDER => 0xC000_0103,
+        // The pipe is broken.
+        109 => 0xC000_014B,
+        _ => 0xC000_000D,
+    }
 }
 
 /// The open file behind `handle`; `None` when it is something else.
@@ -732,21 +772,27 @@ fn set_pointer_ex(call: &mut ApiCall<'_>) -> Result<u64> {
 fn set_end(call: &mut ApiCall<'_>) -> Result<u64> {
     answer(call, 0, |call| {
         let object = own(call)?;
-        let open = disk_of(call).open[&object];
-        if open.access & (WRITE | APPEND) != WRITE {
-            return Err(Failure::Code(ACCESS_DENIED));
-        }
-        let length = disk_of(call).nodes[open.node].size();
-        grow(call, open.at.saturating_sub(length))?;
-        let time = now(call);
-        let node = &mut disk_of(call).nodes[open.node];
-        if let Some(data) = &mut node.data {
-            data.truncate(open.at as usize);
-        }
-        put(node, open.at, &[]);
-        node.times[2] = time;
+        let at = disk_of(call).open[&object].at;
+        set_length(call, object, at)?;
         Ok(1)
     })
+}
+
+fn set_length(call: &mut ApiCall<'_>, object: u32, length: u64) -> Done<()> {
+    let open = disk_of(call).open[&object];
+    if open.access & (WRITE | APPEND) != WRITE {
+        return Err(Failure::Code(ACCESS_DENIED));
+    }
+    let before = disk_of(call).nodes[open.node].size();
+    grow(call, length.saturating_sub(before))?;
+    let time = now(call);
+    let node = &mut disk_of(call).nodes[open.node];
+    if let Some(data) = &mut node.data {
+        data.truncate(length as usize);
+    }
+    put(node, length, &[]);
+    node.times[2] = time;
+    Ok(())
 }
 
 fn size(call: &mut ApiCall<'_>) -> Done<u64> {
@@ -1049,12 +1095,9 @@ fn copy(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     })
 }
 
-/// Fill a `WIN32_FIND_DATA` with the next name a search finds.
-fn next(call: &mut ApiCall<'_>, object: u32, to: u64, wide: bool) -> Done<u64> {
-    let mut record = Record::new(&call.teb_layout());
-    let disk = disk_of(call);
-    let mut find = disk.finds[&object].clone();
-    let name = loop {
+/// The next name a search finds, and what is there.
+fn found(disk: &Disk, find: &mut Find) -> Done<(String, usize)> {
+    loop {
         if find.dots < 2 {
             let name = &".."[..=find.dots];
             find.dots += 1;
@@ -1062,8 +1105,7 @@ fn next(call: &mut ApiCall<'_>, object: u32, to: u64, wide: bool) -> Done<u64> {
             if find.folder.len() > 2 && matches(&find.pattern, &key(name)) {
                 let node = disk.at(&find.folder);
                 let node = node.ok_or(Failure::Code(NO_MORE_FILES))?;
-                facts(&disk.nodes[node], &mut record, &[]);
-                break name.to_string();
+                return Ok((name.to_string(), node));
             }
             continue;
         }
@@ -1072,10 +1114,18 @@ fn next(call: &mut ApiCall<'_>, object: u32, to: u64, wide: bool) -> Done<u64> {
         };
         find.last = path.clone();
         if matches(&find.pattern, &path[find.folder.len() + 1..]) {
-            facts(&disk.nodes[node], &mut record, &[]);
-            break disk.nodes[node].name.clone();
+            return Ok((disk.nodes[node].name.clone(), node));
         }
-    };
+    }
+}
+
+/// Fill a `WIN32_FIND_DATA` with the next name a search finds.
+fn next(call: &mut ApiCall<'_>, object: u32, to: u64, wide: bool) -> Done<u64> {
+    let mut record = Record::new(&call.teb_layout());
+    let disk = disk_of(call);
+    let mut find = disk.finds[&object].clone();
+    let (name, node) = found(disk, &mut find)?;
+    facts(&disk.nodes[node], &mut record, &[]);
     disk.finds.insert(object, find);
     record.numbers(&[0, 0]);
     let name = encode(&format!("{name}\0"), wide);
@@ -1198,7 +1248,7 @@ fn set_current(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
 fn full_path(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     let asked = text(call, 0, wide)?;
     let (size, to, last) = (call.arg_u32(1)?, call.arg(2)?, call.arg(3)?);
-    let Ok((mut path, folder)) = disk_of(call).full(&asked) else {
+    let Ok((mut path, folder)) = disk_of(call).spelled(&asked, true) else {
         return Err(call.fail(format!("{asked:?} is not modelled")));
     };
     if folder || path.len() == 2 {

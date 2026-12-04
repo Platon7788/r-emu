@@ -246,6 +246,7 @@ pub mod teb;
 mod text;
 #[cfg(feature = "emulate")]
 pub(crate) mod thread_data;
+mod timers;
 pub mod tls;
 pub mod trampoline;
 pub mod unwind;
@@ -2120,7 +2121,11 @@ impl WindowsEnvironment {
     ///
     /// The `__cdecl` rows carry no count on purpose; see [`shim_abi`].
     fn register_defaults(&mut self) -> Result<()> {
-        for (name, abi, handler) in dates::HANDLERS.iter().chain(waits::HANDLERS) {
+        for (name, abi, handler) in dates::HANDLERS
+            .iter()
+            .chain(waits::HANDLERS)
+            .chain(timers::HANDLERS)
+        {
             self.register(name, *abi, *handler)?;
         }
         for (name, abi, handler) in world::handlers() {

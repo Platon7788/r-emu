@@ -30,6 +30,7 @@ mod drives;
 mod environment;
 #[cfg(feature = "emulate")]
 mod libraries;
+mod machine;
 #[cfg_attr(
     not(feature = "emulate"),
     expect(
@@ -60,6 +61,7 @@ use std::collections::BTreeMap;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
+const STATUS_END_OF_FILE: u32 = 0xC000_0011;
 const FILE_TYPE_DISK: u64 = 1;
 const FILE_TYPE_PIPE: u64 = 3;
 const STARTF_USESTDHANDLES: u32 = 0x100;
@@ -205,6 +207,11 @@ pub(crate) struct WorldState {
     pub exit: Option<u32>,
     /// What it asked to call on Ctrl+C, which nobody presses.
     interrupts: Vec<u64>,
+    /// How many random numbers it took.
+    random: u64,
+    /// What `SetErrorMode` and `SetThreadStackGuarantee` were given.
+    error_mode: u32,
+    stack_guarantee: u32,
     /// What to call when the program starts and ends, by the module it is in.
     #[cfg(feature = "emulate")]
     pub callbacks: BTreeMap<u64, Vec<u64>>,
@@ -239,6 +246,10 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         dates::LOCAL,
         disk::ROWS,
         disk::PAIRS,
+        disk::by_handle::ROWS,
+        disk::by_handle::PAIRS,
+        machine::ROWS,
+        machine::PAIRS,
         drives::ROWS,
         drives::PAIRS,
         environment::ROWS,
@@ -269,10 +280,21 @@ const HANDLERS: &[Row] = &[
     ("GetStdHandle", ShimAbi::stdcall(1), get_std_handle),
     ("SetStdHandle", ShimAbi::stdcall(2), set_std_handle),
     ("GetFileType", ShimAbi::stdcall(1), get_file_type),
-    ("GetConsoleMode", ShimAbi::stdcall(2), get_console_mode),
+    ("GetConsoleMode", ShimAbi::stdcall(2), no_console),
+    ("SetConsoleMode", ShimAbi::stdcall(2), no_console),
+    ("WriteConsoleA", ShimAbi::stdcall(5), no_console),
+    ("WriteConsoleW", ShimAbi::stdcall(5), no_console),
+    ("ReadConsoleA", ShimAbi::stdcall(5), no_console),
+    ("ReadConsoleW", ShimAbi::stdcall(5), no_console),
     ("ReadFile", ShimAbi::stdcall(5), read_file),
     ("WriteFile", ShimAbi::stdcall(5), write_file),
     ("FlushFileBuffers", ShimAbi::stdcall(1), flush_file_buffers),
+    ("NtReadFile", ShimAbi::stdcall(9), |call| {
+        nt_transfer(call, false)
+    }),
+    ("NtWriteFile", ShimAbi::stdcall(9), |call| {
+        nt_transfer(call, true)
+    }),
     ("GetConsoleOutputCP", ShimAbi::stdcall(0), |call| {
         world_of(call);
         Ok(437)
@@ -337,6 +359,9 @@ pub(crate) fn install<'a>(
         exports,
         exit: None,
         interrupts: Vec::new(),
+        random: 0,
+        error_mode: 0,
+        stack_guarantee: 0,
         callbacks: Default::default(),
         ends_libraries: false,
     };
@@ -616,8 +641,8 @@ fn get_file_type(call: &mut ApiCall<'_>) -> Result<u64> {
     })
 }
 
-/// `BOOL GetConsoleMode(HANDLE, LPDWORD)`: nothing is a console.
-fn get_console_mode(call: &mut ApiCall<'_>) -> Result<u64> {
+/// `BOOL GetConsoleMode(HANDLE, LPDWORD)` and the like: nothing is a console.
+fn no_console(call: &mut ApiCall<'_>) -> Result<u64> {
     target(call)?;
     call.set_last_error(ERROR_INVALID_HANDLE)?;
     Ok(0)
@@ -642,15 +667,27 @@ fn read_file(call: &mut ApiCall<'_>) -> Result<u64> {
     if overlapped != 0 {
         return Err(call.fail("an overlapped read is not modelled"));
     }
-    let result = match target(call)? {
+    match take(call, to, size)? {
+        Some(result) => moved(call, read, result),
+        None => Ok(0),
+    }
+}
+
+/// Read from what argument 0 is: how much, or the last error; `None` when it is
+/// nothing to read.
+fn take(
+    call: &mut ApiCall<'_>,
+    to: u64,
+    size: u32,
+) -> Result<Option<std::result::Result<u64, u32>>> {
+    Ok(Some(match target(call)? {
         Some(Target::Disk(object)) => disk::read(call, object, to, size.into())?,
         Some(Target::Stream(0)) => Err(ERROR_BROKEN_PIPE),
         Some(Target::Stream(_)) => {
             return Err(call.fail("reading an output stream is not modelled"));
         }
-        None => return Ok(0),
-    };
-    moved(call, read, result)
+        None => return Ok(None),
+    }))
 }
 
 /// `BOOL WriteFile(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED)`. What is
@@ -661,16 +698,27 @@ fn write_file(call: &mut ApiCall<'_>) -> Result<u64> {
     if overlapped != 0 {
         return Err(call.fail("an overlapped write is not modelled"));
     }
+    match put(call, from, size)? {
+        Some(result) => moved(call, written, result),
+        None => Ok(0),
+    }
+}
+
+/// Write to what argument 0 is, like [`take`].
+fn put(
+    call: &mut ApiCall<'_>,
+    from: u64,
+    size: u32,
+) -> Result<Option<std::result::Result<u64, u32>>> {
     let index = match target(call)? {
         Some(Target::Disk(object)) => {
-            let result = disk::write(call, object, from, size.into())?;
-            return moved(call, written, result);
+            return Ok(Some(disk::write(call, object, from, size.into())?));
         }
         Some(Target::Stream(0)) => {
             return Err(call.fail("writing the standard input is not modelled"));
         }
         Some(Target::Stream(index)) => index,
-        None => return Ok(0),
+        None => return Ok(None),
     };
     let mut bytes = vec![0; 4096];
     let mut done = 0;
@@ -685,7 +733,34 @@ fn write_file(call: &mut ApiCall<'_>) -> Result<u64> {
         world_of(call).written[index - 1].extend_from_slice(bytes);
         done += chunk;
     }
-    moved(call, written, Ok(done))
+    Ok(Some(Ok(done)))
+}
+
+/// `NTSTATUS NtReadFile(HANDLE, HANDLE event, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK,
+/// PVOID, ULONG, PLARGE_INTEGER at, PULONG)`, and `NtWriteFile`.
+fn nt_transfer(call: &mut ApiCall<'_>, write: bool) -> Result<u64> {
+    let (event, routine, block) = (call.arg(1)?, call.arg(2)?, call.arg(4)?);
+    let (buffer, size, at) = (call.arg(5)?, call.arg_u32(6)?, call.arg(7)?);
+    if event != 0 || routine != 0 || at != 0 {
+        return Err(call.fail("this kind of transfer is not modelled"));
+    }
+    let result = if write {
+        put(call, buffer, size)?
+    } else {
+        take(call, buffer, size)?
+    };
+    let status = match result {
+        Some(Ok(0)) if !write && size != 0 => STATUS_END_OF_FILE,
+        Some(Ok(_)) => 0,
+        Some(Err(code)) => disk::status_of(code),
+        None => disk::status_of(ERROR_INVALID_HANDLE),
+    };
+    if let Some(Ok(count)) = result {
+        let width = call.teb_layout().pointer_bytes();
+        call.write_pointer(block, status.into())?;
+        call.write_pointer(block + width, count)?;
+    }
+    Ok(status.into())
 }
 
 /// `LONG AppPolicyGetProcessTerminationMethod(HANDLE, AppPolicyProcessTerminationMethod*)`:

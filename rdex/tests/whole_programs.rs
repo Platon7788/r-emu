@@ -30,7 +30,21 @@ fn build(source: &str, width: &str, runtime: &str, library: Option<&Path>) -> Pa
         _ => ".exe",
     };
     let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/whole_programs");
-    let mut file = sources.join(format!("{source}.c"));
+    let mut file = sources.join(format!("{source}.rs"));
+    if file.exists() {
+        let path = dir.join(format!("{name}.exe"));
+        let linked = if runtime == "/MT" { "+" } else { "-" };
+        let output = std::process::Command::new("rustc")
+            .args(["--edition=2024", "-Copt-level=1", "--target", target])
+            .arg(format!("-Ctarget-feature={linked}crt-static"))
+            .args([&file, Path::new("-o"), &path])
+            .output()
+            .expect("rustc runs");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
+        return path;
+    }
+    file.set_extension("c");
     if !file.exists() {
         file.set_extension("cpp");
     }
@@ -221,4 +235,14 @@ fn a_manifest_decides_the_version_a_program_hears() {
 #[test]
 fn a_thread_has_its_own_data() {
     compare("thread_data");
+}
+
+#[test]
+fn a_rust_program_runs_as_on_windows() {
+    compare("in_rust");
+}
+
+#[test]
+fn files_and_timers_have_handles_as_on_windows() {
+    compare("handles");
 }
