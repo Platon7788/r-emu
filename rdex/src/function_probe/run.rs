@@ -3,18 +3,19 @@
 //! typed endings, work bounds and completed guest writes.
 
 use crate::winapi::probe_pop::{Catalog, Origin, Request};
-use crate::winapi::probe_trail::{Author, Trail, read_any};
+use crate::winapi::probe_trail::{Trail, Writer, Writers, read_any};
 use crate::winapi::probe_work::{Stop as WorkStop, Work};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use remu64::memory::MemoryTrait;
 use remu64::{
-    AccessKind, CowMemory, CpuState, Engine, FaultOutcome, HookAction, HookManager, Permission,
-    Register,
+    AccessDirection, AccessKind, CowMemory, CpuState, Engine, FaultOutcome, HookAction,
+    HookManager, Permission, Register,
 };
 use sha2::{Digest, Sha256};
 
+use super::watch::Watch;
 use super::*;
 use crate::cancel::{Checkpoint, Stride};
 use crate::diagnostics::{PROBE_ENGINE_STOPPED, PROBE_STEP_LIMIT, Refusal};
@@ -132,14 +133,19 @@ pub(crate) struct Door<'a> {
     pub registers: &'a [(u8, u64)],
     pub max_commit: u64,
     pub max_returned: usize,
+    /// Taken for the run and given back in `out`.
+    pub watch: Option<Watch>,
+    /// The range whose last writers are wanted: its address and size.
+    pub written: Option<(u64, usize)>,
     pub out: Option<DoorRun>,
 }
 
 pub(crate) struct DoorRun {
     pub work: Arc<Work>,
     pub regions: Regions,
-    /// The first [`CALL_ARGS`] argument slots of each listed call.
-    pub args: Vec<Vec<u64>>,
+    /// The step of each listed call and its first [`CALL_ARGS`] argument slots.
+    pub args: Vec<(u64, Vec<u64>)>,
+    pub watch: Watch,
 }
 
 /// An import's arity is not known, so a fixed number of slots is kept.
@@ -848,10 +854,14 @@ impl<'p> EnvState<'p> {
             options.cancel().cloned(),
         );
         if let Some(door) = &door {
-            let trail = Trail::new(engine.memory.clone(), regions.edges(), door.max_returned);
+            let mut trail = Trail::new(engine.memory.clone(), regions.edges(), door.max_returned);
+            trail.writers = door
+                .written
+                .map(|(start, size)| Writers::new(&engine.memory, start, size));
             let _ = work.trail.set(Mutex::new(trail));
         }
-        let (outcome, record, assist, fatal, syscall) = {
+        let watch = door.as_mut().and_then(|door| door.watch.take());
+        let (outcome, record, assist, fatal, syscall, watch) = {
             let mut hooks = ProbeHooks {
                 inner: ExecutionHooks::new(process, &mut self.tracer, None),
                 limits: input.limits,
@@ -867,6 +877,7 @@ impl<'p> EnvState<'p> {
                 pending_write: None,
                 pending_bytes: (Vec::new(), Vec::new()),
                 args: Vec::new(),
+                watch,
                 hits: Vec::new(),
                 next_hit: 0,
                 calls_truncated: 0,
@@ -917,6 +928,7 @@ impl<'p> EnvState<'p> {
             if result.is_ok() {
                 hooks.complete_write();
             }
+            hooks.end_step(&self.executor.vm_context.engine, result.is_ok());
             environment.state_mut().run_records.work = None;
             hooks.writes.sort_by_key(|write| write.start);
             (
@@ -955,6 +967,7 @@ impl<'p> EnvState<'p> {
                     .expect("probe installed an assist"),
                 environment.state_mut().run_records.fatal.take(),
                 environment.state_mut().run_records.unbound_syscall.take(),
+                hooks.watch,
             )
         };
 
@@ -963,6 +976,7 @@ impl<'p> EnvState<'p> {
                 work: work.clone(),
                 regions,
                 args: record.args,
+                watch: watch.expect("the door gives a watch"),
             });
         }
 
@@ -1483,7 +1497,7 @@ struct RunRecord {
     bytes_written: u64,
     accesses: u64,
     hits: Vec<Hit>,
-    args: Vec<Vec<u64>>,
+    args: Vec<(u64, Vec<u64>)>,
     calls_truncated: u64,
     last_hit_site: u64,
 }
@@ -1584,7 +1598,8 @@ struct ProbeHooks<'h, 'c, 'p> {
     pending_write: Option<(u64, u64)>,
     /// The pending write's old and new bytes, when the run keeps a trail.
     pending_bytes: (Vec<u8>, Vec<u8>),
-    args: Vec<Vec<u64>>,
+    args: Vec<(u64, Vec<u64>)>,
+    watch: Option<Watch>,
     hits: Vec<Hit>,
     next_hit: u64,
     calls_truncated: u64,
@@ -1710,7 +1725,15 @@ impl ProbeHooks<'_, '_, '_> {
             self.work.complete(length);
             if let Some(mut trail) = self.work.trail() {
                 let (old, new) = &self.pending_bytes;
-                trail.wrote(start, old, new, Author::Guest);
+                let by = Writer {
+                    step: self.steps,
+                    element: self.watch.as_ref().map_or(0, Watch::element),
+                    api: false,
+                };
+                trail.wrote(start, old, new, by);
+                if let Some(watch) = &mut self.watch {
+                    watch.access(AccessDirection::Write, start, new);
+                }
             }
             let end = start.saturating_add(length);
             let mut part = start;
@@ -1723,6 +1746,21 @@ impl ProbeHooks<'_, '_, '_> {
     }
 }
 
+impl ProbeHooks<'_, '_, '_> {
+    /// The step in progress is over; `completed` says the engine went on from it.
+    fn end_step(&mut self, engine: &GuestEngine, completed: bool) {
+        let Some(watch) = &mut self.watch else { return };
+        let completed = completed && self.work.raised_step.get() != self.steps;
+        watch.end(&engine.cpu, completed);
+        if self.work.api_step.get() == self.steps
+            && let Some(mut trail) = self.work.trail()
+            && let Some(writers) = &mut trail.writers
+        {
+            writers.sync(&engine.memory, self.steps);
+        }
+    }
+}
+
 impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
     fn on_code(
         &mut self,
@@ -1731,6 +1769,7 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         size: usize,
     ) -> remu64::Result<HookAction> {
         self.complete_write();
+        self.end_step(engine, true);
         if self.stop.is_some() {
             return Ok(HookAction::Stop);
         }
@@ -1746,7 +1785,8 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
             return Ok(self.stop_with(engine, ProbeStop::Cancelled));
         }
         self.work.site.set(address);
-        if self.trampoline_band.0 <= address && address < self.trampoline_band.1 {
+        let api = self.trampoline_band.0 <= address && address < self.trampoline_band.1;
+        if api {
             let previous = self.last_instruction;
             self.last_hit_site = previous.map(|i| i.ip()).unwrap_or(address);
             self.work.site.set(self.last_hit_site);
@@ -1793,7 +1833,7 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
                     let sp = engine.reg_read(Register::RSP);
                     let args = (0..CALL_ARGS)
                         .map_while(|n| crate::syscall::integer_argument(engine, abi, sp, n).ok());
-                    self.args.push(args.collect());
+                    self.args.push((self.steps, args.collect()));
                 }
             } else {
                 self.calls_truncated += 1;
@@ -1802,23 +1842,20 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         }
         let mut bytes = [0u8; 15];
         let len = size.min(bytes.len());
-        self.last_instruction = if engine.memory.read(address, &mut bytes[..len]).is_ok() {
-            Some(
-                iced_x86::Decoder::with_ip(
-                    if self.width == AddressWidth::Bits32 {
-                        32
-                    } else {
-                        64
-                    },
-                    &bytes[..len],
-                    address,
-                    iced_x86::DecoderOptions::NONE,
-                )
-                .decode(),
-            )
+        // The page may be executable and not readable.
+        read_any(&engine.memory, address, &mut bytes[..len]);
+        let bits = if self.width == AddressWidth::Bits32 {
+            32
         } else {
-            None
+            64
         };
+        let options = iced_x86::DecoderOptions::NONE;
+        let mut decoder = iced_x86::Decoder::with_ip(bits, &bytes[..len], address, options);
+        self.last_instruction = Some(decoder.decode());
+        if let Some(watch) = &mut self.watch {
+            let instruction = self.last_instruction.as_ref().filter(|_| !api);
+            watch.begin(self.steps, &engine.cpu, instruction);
+        }
         Ok(HookAction::Continue)
     }
 
@@ -1838,6 +1875,27 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
             });
         }
         result
+    }
+
+    fn on_mem_post_read(
+        &mut self,
+        _engine: &mut GuestEngine,
+        address: u64,
+        data: &[u8],
+    ) -> remu64::Result<()> {
+        if let Some(watch) = &mut self.watch {
+            watch.access(AccessDirection::Read, address, data);
+        }
+        Ok(())
+    }
+
+    fn on_rep_retired(&mut self, _engine: &GuestEngine, _address: u64) {
+        if self.watch.is_some() {
+            self.complete_write();
+        }
+        if let Some(watch) = &mut self.watch {
+            watch.retired();
+        }
     }
 
     fn on_mem_write(

@@ -42,6 +42,7 @@ fn a_repaired_store_is_counted_once_after_success() {
         pending_write: None,
         pending_bytes: Default::default(),
         args: Vec::new(),
+        watch: None,
         hits: Vec::new(),
         next_hit: 0,
         calls_truncated: 0,

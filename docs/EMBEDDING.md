@@ -343,6 +343,8 @@ assert_eq!(run.buffers[0], [7, 8, 9]);
   option to read DLLs from disk and does not read `_NT_SYMBOL_PATH`. A `process` that
   you set up to look for files still does.
 - **Pass every pointer argument** as `Arg::buffer` or `Arg::out`. One you leave out faults.
+- **`executed` says which instructions ran.** `env.origin` finds the instruction that wrote a
+  byte or a register, and `env.trace` lists what chosen instructions read and changed.
 - **Nothing is kept between two calls**, and the same call gives the same answer.
 - The environment is not `Send`: one per thread. A run may hold about three times the
   memory the guest touched.

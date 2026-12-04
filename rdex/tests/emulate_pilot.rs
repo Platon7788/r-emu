@@ -11,12 +11,14 @@
 mod synth_dump;
 
 use rdex::emulate::{
-    Arg, Author, Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment,
+    Arg, Author, Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment, OriginWriter,
+    Place, Reg, Trace,
 };
 use rdex::function_probe::{ProbeAbi, ProbeEnding, WriteRegion};
 use rdex::pe_exports::{PeExportTarget, read_pe_exports};
 use rdex::pe_image::PeImage;
 use rdex::{MinidumpLoader, PeProcess};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -571,4 +573,152 @@ fn a_patched_file_and_a_dump_module_run_like_the_file() {
         assert_eq!(run.ending, ProbeEnding::Returned);
         assert_eq!(run.buffers[0][..text.len()], text);
     }
+}
+
+/// The bytes of `[cipher, cipher + length)` that the byte at `va` was made from.
+fn made_from(
+    env: &mut EmulationEnvironment<'_>,
+    call: &Call,
+    va: u64,
+    cipher: std::ops::Range<u64>,
+) -> BTreeSet<u64> {
+    let options = EmulateOptions::new();
+    let mut reached = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut queue = VecDeque::from([(Place::memory(va, 1), None)]);
+    while let Some((place, before)) = queue.pop_front() {
+        for origin in env.origin(call, place, before, &options).unwrap() {
+            let record = match &origin.written {
+                OriginWriter::Guest(record) => record,
+                _ => {
+                    if let Place::Memory { va, size, .. } = origin.place {
+                        reached.extend((va..va + size).filter(|va| cipher.contains(va)));
+                    }
+                    continue;
+                }
+            };
+            for input in &record.inputs {
+                // Where the stack is says nothing about what is in it.
+                let follow = !matches!(input.register, Reg::General(4 | 5) | Reg::Flags);
+                if follow && seen.insert((record.step, input.register)) {
+                    queue.push_back((Place::Register(input.register), Some(record.step)));
+                }
+            }
+            for read in &record.accesses {
+                if read.direction == remu64::AccessDirection::Read {
+                    let from = Place::memory(read.address, read.data.len() as u64);
+                    queue.push_back((from, Some(record.step)));
+                }
+            }
+        }
+    }
+    reached
+}
+
+/// Asked again and again where a value came from, the door leads from a letter
+/// of the text to its own byte of the cipher.
+#[test]
+fn a_letter_is_followed_back_to_its_byte_of_the_cipher() {
+    for build in decryptors() {
+        let process = build.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        for (function, _, _, cipher) in corpus() {
+            if !["d_xorkey", "d_runtimekey"].contains(&function) {
+                continue;
+            }
+            let call = build.call(process.image(), function);
+            let run = env.call(&call, &options).unwrap();
+            let out = run
+                .written
+                .iter()
+                .find(|w| matches!(w.region, WriteRegion::Buffer { .. }))
+                .unwrap();
+            let image = process.image().image().to_flat();
+            let at = image.windows(cipher.len()).position(|w| w == cipher);
+            let at = process.image().base() + at.unwrap() as u64;
+            let n = 5;
+            let from = made_from(&mut env, &call, out.va + n, at..at + cipher.len() as u64);
+            assert_eq!(from, BTreeSet::from([at + n]), "{} {function}", build.name);
+        }
+    }
+}
+
+/// What each step is said to have read is what the steps before it left there,
+/// and listing the steps changes nothing.
+#[test]
+fn the_steps_of_a_run_fit_together() {
+    let (mut steps, mut by_api) = (0, 0);
+    for build in decryptors().chain(writes()) {
+        let process = build.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        let exports = read_pe_exports(process.image()).unwrap();
+        let names = exports.iter().filter_map(|e| e.name.as_deref());
+        for function in names {
+            let mut call = build.call(process.image(), function);
+            call.limits.max_steps = 20_000;
+            let Ok(plain) = env.call(&call, &options) else {
+                continue; // an exported variable
+            };
+            let all = Trace::of(0..u64::MAX).max(usize::MAX);
+            let traced = env.trace(&call, &all, &options).unwrap();
+            assert_eq!(traced.run, plain, "{} {function}", build.name);
+            assert_eq!(traced.cut, 0);
+            let mut counted = BTreeMap::new();
+            let mut registers = BTreeMap::new();
+            let mut memory: BTreeMap<u64, u8> = BTreeMap::new();
+            let mut last = 0;
+            for step in &traced.steps {
+                *counted.entry(step.va).or_insert(0) += 1;
+                if step.step != last + 1 || !step.completed {
+                    // The API layer ran in between.
+                    registers.clear();
+                    memory.clear();
+                }
+                last = step.step;
+                for input in &step.inputs {
+                    let held = registers.insert(input.register, *input);
+                    assert!(
+                        held.is_none_or(|held| held == *input),
+                        "{step:x?} {held:x?}"
+                    );
+                }
+                for access in &step.accesses {
+                    for (va, byte) in (access.address..).zip(&access.data) {
+                        let held = memory.insert(va, *byte);
+                        let read = access.direction == remu64::AccessDirection::Read;
+                        assert!(!read || held.is_none_or(|held| held == *byte), "{step:x?}");
+                    }
+                }
+                registers.extend(step.changed.iter().map(|now| (now.register, *now)));
+            }
+            assert_eq!(counted.into_iter().collect::<Vec<_>>(), plain.executed);
+            assert_eq!(
+                traced.steps.len() + plain.calls.len(),
+                plain.steps as usize,
+                "{} {function}",
+                build.name
+            );
+            steps += traced.steps.len();
+            for written in plain.written.iter().filter(|w| !w.freed) {
+                let size = written.bytes.len().min(64) as u64;
+                let place = Place::memory(written.va, size);
+                for origin in env.origin(&call, place, None, &options).unwrap() {
+                    let by = match origin.written {
+                        OriginWriter::Api { step, .. } => {
+                            by_api += 1;
+                            assert!(plain.calls.iter().any(|call| call.step == step));
+                            Author::Api
+                        }
+                        OriginWriter::Guest(_) => Author::Guest,
+                        _ => panic!("nobody wrote {written:x?}"),
+                    };
+                    assert_eq!(by, written.by, "{} {function}: {written:x?}", build.name);
+                }
+            }
+        }
+    }
+    println!("{steps} steps, {by_api} ranges written by an API");
+    assert!(steps > 100_000 && by_api > 10);
 }

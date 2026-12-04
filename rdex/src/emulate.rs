@@ -26,26 +26,35 @@
 //! }
 //! ```
 //!
+//! [`Emulated::executed`] says which instructions ran.
+//! [`EmulationEnvironment::trace`] lists what chosen ones did, and
+//! [`EmulationEnvironment::origin`] finds the instruction that wrote a byte.
+//!
 //! An environment is built once per process and image. Every call starts from
 //! the state it was built with: nothing is kept between two calls. Like
 //! [`ProbeEnvironment`], it is not `Send`.
 
 use remu64::F80;
+use std::collections::BTreeSet;
+use std::ops::Range;
 
 use crate::cancel::{CancelProbe, Checkpoint};
 use crate::function_probe::run::{Door, ProbeCancelGuard};
+use crate::function_probe::watch::{Pick, Watch};
+pub use crate::function_probe::watch::{Reg, RegisterValue, StepRecord};
 use crate::function_probe::{
     CallModel, ProbeAbi, ProbeArg, ProbeEnding, ProbeEnvironment, ProbeInput, ProbeLimitName,
     ProbeLimits, ProbeOptions, ProbeRefusal, ProbeSentinels, SentinelKind, WriteRegion,
 };
 use crate::limits::{
-    EMULATE_MAX_ACCESSES, EMULATE_MAX_BYTES_WRITTEN, EMULATE_MAX_COMMIT, EMULATE_MAX_RETURNED,
-    EMULATE_MAX_RETURNED_CEILING, EMULATE_MAX_STEPS, MAX_GUEST_COMMIT, PROBE_MAX_CALLS_RECORDED,
+    EMULATE_MAX_ACCESSES, EMULATE_MAX_BYTES_WRITTEN, EMULATE_MAX_COMMIT, EMULATE_MAX_ORIGIN,
+    EMULATE_MAX_RETURNED, EMULATE_MAX_RETURNED_CEILING, EMULATE_MAX_STEPS, EMULATE_MAX_TRACE,
+    MAX_GUEST_COMMIT, PROBE_MAX_CALLS_RECORDED,
 };
 use crate::pe_image::PeImage;
 use crate::process_trait::ProcessTrait;
 pub use crate::winapi::probe_trail::Author;
-use crate::winapi::probe_trail::bytes_at;
+use crate::winapi::probe_trail::{Writer, bytes_at};
 
 #[cfg(test)]
 mod tests;
@@ -200,8 +209,114 @@ pub struct Emulated {
     pub calls: Vec<ApiCalled>,
     /// What a limit cut off.
     pub truncated: Truncated,
-    /// Instructions executed.
+    /// Instructions executed, one for each API call included.
     pub steps: u64,
+    /// The addresses of the instructions that ran, in order of address, and how
+    /// often each did. A REP instruction counts once, and the API layer's own
+    /// steps are not listed.
+    pub executed: Vec<(u64, u64)>,
+}
+
+/// Which steps [`EmulationEnvironment::trace`] lists.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trace {
+    /// Instructions at these addresses.
+    pub addresses: Range<u64>,
+    /// Leave out this many of them first; 0 by default.
+    pub skip: u64,
+    /// List at most this many; 10,000 by default.
+    pub max: usize,
+}
+
+impl Trace {
+    /// The first 10,000 steps at `addresses`.
+    pub fn of(addresses: Range<u64>) -> Self {
+        Self {
+            addresses,
+            skip: 0,
+            max: 10_000,
+        }
+    }
+
+    /// Leave out the first `skip` steps.
+    pub fn skip(mut self, skip: u64) -> Self {
+        self.skip = skip;
+        self
+    }
+
+    /// List at most `max` steps.
+    pub fn max(mut self, max: usize) -> Self {
+        self.max = max;
+        self
+    }
+}
+
+/// What [`EmulationEnvironment::trace`] answers.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Traced {
+    /// The run, the same as [`EmulationEnvironment::call`] gives.
+    pub run: Emulated,
+    /// The steps, in order.
+    pub steps: Vec<StepRecord>,
+    /// Steps past [`Trace::max`] or past [`EMULATE_MAX_TRACE`] bytes of records.
+    pub cut: u64,
+}
+
+/// Something that holds a value.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// `size` bytes at `va`, at most [`EMULATE_MAX_ORIGIN`].
+    #[non_exhaustive]
+    Memory {
+        /// The first byte's address.
+        va: u64,
+        /// How many bytes.
+        size: u64,
+    },
+    /// A register.
+    Register(Reg),
+}
+
+impl Place {
+    /// [`Place::Memory`].
+    pub fn memory(va: u64, size: u64) -> Self {
+        Place::Memory { va, size }
+    }
+}
+
+/// Where a value came from.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// What this answer is about: the register, or adjacent bytes that one
+    /// instruction, or one element of a REP instruction, wrote last.
+    pub place: Place,
+    /// Where the bytes lie; `None` for a register.
+    pub region: Option<WriteRegion>,
+    /// Who wrote it last.
+    pub written: OriginWriter,
+}
+
+/// Who wrote a value last.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginWriter {
+    /// Nobody: the run started with it.
+    Start,
+    /// This instruction. To go on from here, ask for the origin of an input it
+    /// names, before its step. Of a REP instruction only the accesses of the
+    /// element that wrote the value are listed.
+    Guest(StepRecord),
+    /// The API layer, answering the call with this [`ApiCalled::step`] or
+    /// delivering an exception during this step.
+    #[non_exhaustive]
+    Api {
+        /// The step.
+        step: u64,
+    },
 }
 
 /// The registers a result is returned in. Only the one the function's prototype
@@ -250,6 +365,8 @@ pub struct ApiCalled {
     pub libraries: Vec<String>,
     /// The instruction that made the call.
     pub call_site: u64,
+    /// The call's own step.
+    pub step: u64,
     /// The first eight argument slots as they were laid. rdex does not know how
     /// many the API takes, so the later ones may be no arguments.
     pub args: Vec<u64>,
@@ -293,6 +410,111 @@ impl<'p> EmulationEnvironment<'p> {
         call: &Call,
         options: &EmulateOptions,
     ) -> Result<Emulated, ProbeRefusal> {
+        Ok(self.run(call, options, Pick::None, None)?.0)
+    }
+
+    /// [`call`](Self::call), listing the steps `trace` names.
+    pub fn trace(
+        &mut self,
+        call: &Call,
+        trace: &Trace,
+        options: &EmulateOptions,
+    ) -> Result<Traced, ProbeRefusal> {
+        let pick = Pick::Addresses {
+            range: trace.addresses.clone(),
+            skip: trace.skip,
+            max: trace.max,
+        };
+        let (run, watched) = self.run(call, options, pick, None)?;
+        Ok(Traced {
+            run,
+            steps: watched.watch.records,
+            cut: watched.watch.cut,
+        })
+    }
+
+    /// Where the value in `place` came from: as it was before step `before`, or
+    /// at the end of the run. Runs `call` twice at most.
+    pub fn origin(
+        &mut self,
+        call: &Call,
+        place: Place,
+        before: Option<u64>,
+        options: &EmulateOptions,
+    ) -> Result<Vec<Origin>, ProbeRefusal> {
+        let mut call = call.clone();
+        if let Some(before) = before {
+            call.limits.max_steps = call.limits.max_steps.min(before.saturating_sub(1));
+        }
+        let (pick, memory) = match place {
+            Place::Register(register) => (Pick::Register(register), None),
+            Place::Memory { va, size } => {
+                if size > EMULATE_MAX_ORIGIN {
+                    return Err(ProbeRefusal::LimitAboveCeiling {
+                        limit: ProbeLimitName::OriginBytes,
+                        value: size,
+                        ceiling: EMULATE_MAX_ORIGIN,
+                    });
+                }
+                (Pick::None, Some((va, size as usize)))
+            }
+        };
+        let (_, found) = self.run(&call, options, pick, memory)?;
+        let mut answers: Vec<(Place, Option<WriteRegion>, Option<Writer>)> = Vec::new();
+        match place {
+            Place::Register(_) => answers.push((place, None, found.watch.register)),
+            Place::Memory { va, .. } => {
+                for (n, (by, region)) in found.written.into_iter().enumerate() {
+                    match answers.last_mut() {
+                        Some((Place::Memory { size, .. }, at, last))
+                            if *last == by && at.as_ref() == Some(&region) =>
+                        {
+                            *size += 1;
+                        }
+                        _ => answers.push((
+                            Place::memory(va.wrapping_add(n as u64), 1),
+                            Some(region),
+                            by,
+                        )),
+                    }
+                }
+            }
+        }
+        let wanted: BTreeSet<_> = answers
+            .iter()
+            .filter_map(|(.., by)| by.filter(|by| !by.api))
+            .map(|by| (by.step, by.element))
+            .collect();
+        let mut records = std::collections::BTreeMap::new();
+        if let Some(&(last, _)) = wanted.last() {
+            call.limits.max_steps = last;
+            let keys = wanted.clone();
+            let (_, found) = self.run(&call, options, Pick::Steps(wanted), None)?;
+            records.extend(keys.into_iter().zip(found.watch.records));
+        }
+        Ok(answers
+            .into_iter()
+            .map(|(place, region, by)| Origin {
+                place,
+                region,
+                written: match by {
+                    None => OriginWriter::Start,
+                    Some(by) if by.api => OriginWriter::Api { step: by.step },
+                    Some(by) => OriginWriter::Guest(records[&(by.step, by.element)].clone()),
+                },
+            })
+            .collect())
+    }
+
+    /// Run `call` once and watch the steps `pick` names, and who writes the
+    /// bytes of `written`.
+    fn run(
+        &mut self,
+        call: &Call,
+        options: &EmulateOptions,
+        pick: Pick,
+        written_by: Option<(u64, usize)>,
+    ) -> Result<(Emulated, Watched), ProbeRefusal> {
         let checkpoint = Checkpoint::new(options.probe.cancel());
         if checkpoint.poll() {
             return Err(ProbeRefusal::Cancelled);
@@ -390,6 +612,8 @@ impl<'p> EmulationEnvironment<'p> {
             registers: &call.registers,
             max_commit: limits.max_commit,
             max_returned: limits.max_returned,
+            watch: Some(Watch::new(pick, EMULATE_MAX_TRACE)),
+            written: written_by,
             out: None,
         };
         let report = guard.state.probe(
@@ -400,7 +624,7 @@ impl<'p> EmulationEnvironment<'p> {
             &options.probe,
             Some(&mut door),
         )?;
-        let run = door.out.expect("the run filled it");
+        let mut run = door.out.expect("the run filled it");
 
         let engine = guard.state.engine();
         let mut stride = checkpoint.stride(64);
@@ -420,6 +644,15 @@ impl<'p> EmulationEnvironment<'p> {
                 None => run.regions.classify(va),
             }
         };
+        let writers = trail.writers.take();
+        let writers = written_by.zip(writers).map(|((va, _), writers)| {
+            let regions = (0..).map(|n| region(va.wrapping_add(n)));
+            writers.by.into_iter().zip(regions).collect()
+        });
+        let mut executed: Vec<_> = std::mem::take(&mut run.watch.executed)
+            .into_iter()
+            .collect();
+        executed.sort_unstable();
         let written = runs
             .into_iter()
             .map(|run| Written {
@@ -446,7 +679,7 @@ impl<'p> EmulationEnvironment<'p> {
             xmm0: report.regs_after.xmm[0],
             st0: (fpu.tag_of(0) != remu64::cpu::FPU_TAG_EMPTY).then(|| fpu.read_st(0)),
         });
-        Ok(Emulated {
+        let emulated = Emulated {
             result,
             sp_delta: report.callee_pop(),
             written,
@@ -459,7 +692,8 @@ impl<'p> EmulationEnvironment<'p> {
                 .calls
                 .into_iter()
                 .map(|call| ApiCalled {
-                    args: run.args[call.index as usize].clone(),
+                    step: run.args[call.index as usize].0,
+                    args: run.args[call.index as usize].1.clone(),
                     name: call.name,
                     libraries: call.libraries,
                     call_site: call.call_site,
@@ -469,6 +703,20 @@ impl<'p> EmulationEnvironment<'p> {
                 .collect(),
             ending: report.ending,
             steps: report.steps,
-        })
+            executed,
+        };
+        drop(trail);
+        let watched = Watched {
+            watch: run.watch,
+            written: writers.unwrap_or_default(),
+        };
+        Ok((emulated, watched))
     }
+}
+
+/// What a run's watcher saw.
+struct Watched {
+    watch: Watch,
+    /// Each asked byte's last writer, and where the byte lies.
+    written: Vec<(Option<Writer>, WriteRegion)>,
 }

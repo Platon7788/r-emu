@@ -193,3 +193,141 @@ fn addresses_at_the_end_of_the_address_space_end_the_run() {
     let answer = run(&called, &call(&called)).unwrap();
     assert_ne!(answer.ending, ProbeEnding::Returned);
 }
+
+fn guest(origin: &Origin) -> &StepRecord {
+    match &origin.written {
+        OriginWriter::Guest(record) => record,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Each byte a REP instruction copies comes from its own source byte.
+#[test]
+fn a_copied_byte_comes_from_the_byte_it_was_copied_from() {
+    // mov rdi, rdx; mov rsi, rcx; mov ecx, 8; rep movsb; ret
+    let code = [
+        0x48, 0x89, 0xD7, 0x48, 0x89, 0xCE, 0xB9, 8, 0, 0, 0, 0xF3, 0xA4, 0xC3,
+    ];
+    let process = process(true, &code, None);
+    let call = call(&process)
+        .arg(Arg::buffer(*b"original"))
+        .arg(Arg::out(16));
+    let options = EmulateOptions::new();
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    let run = env.call(&call, &options).unwrap();
+    let to = run.written[0].va;
+    let found = env
+        .origin(&call, Place::memory(to + 3, 6), None, &options)
+        .unwrap();
+    assert_eq!(found.len(), 6);
+    let copy = process.image().base() + 0x1000 + 11;
+    for (n, origin) in found[..5].iter().enumerate() {
+        assert_eq!(origin.place, Place::memory(to + 3 + n as u64, 1));
+        assert_eq!(origin.region, Some(WriteRegion::Buffer { index: 1 }));
+        let record = guest(origin);
+        assert_eq!((record.step, record.va, record.length), (4, copy, 2));
+        let bytes: Vec<_> = record.accesses.iter().map(|a| a.data[0]).collect();
+        assert_eq!(bytes, [b"original"[3 + n]; 2]);
+        // Who wrote that byte before? The run started with it.
+        let source = Place::memory(record.accesses[0].address, 1);
+        let source = env.origin(&call, source, Some(4), &options).unwrap();
+        assert_eq!(source[0].written, OriginWriter::Start);
+        assert_eq!(source[0].region, Some(WriteRegion::Buffer { index: 0 }));
+    }
+    assert_eq!(found[5].place, Place::memory(to + 8, 1));
+    assert_eq!(found[5].written, OriginWriter::Start);
+    assert_eq!(
+        env.origin(
+            &call,
+            Place::memory(to, EMULATE_MAX_ORIGIN + 1),
+            None,
+            &options
+        ),
+        Err(ProbeRefusal::LimitAboveCeiling {
+            limit: ProbeLimitName::OriginBytes,
+            value: EMULATE_MAX_ORIGIN + 1,
+            ceiling: EMULATE_MAX_ORIGIN,
+        })
+    );
+}
+
+#[test]
+fn a_register_is_followed_to_the_instruction_that_wrote_it() {
+    // mov eax, 5; mov al, 5; xor edx, edx; nop; ret
+    let code = [0xB8, 5, 0, 0, 0, 0xB0, 5, 0x31, 0xD2, 0x90, 0xC3];
+    let process = process(true, &code, None);
+    let call = call(&process);
+    let options = EmulateOptions::new();
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    let mut origin = |number, before| {
+        let place = Place::Register(Reg::General(number));
+        let found = env.origin(&call, place, before, &options).unwrap();
+        assert_eq!(found.len(), 1);
+        found.into_iter().next().unwrap()
+    };
+    // The second write changed nothing and is still the last one; the rest of
+    // the register came from before it.
+    let last = origin(0, None);
+    assert_eq!(guest(&last).step, 2);
+    assert_eq!(guest(&last).inputs[0].register, Reg::General(0));
+    assert_eq!(guest(&last).changed, []);
+    let first = origin(0, Some(2));
+    assert_eq!(guest(&first).step, 1);
+    assert_eq!(guest(&first).changed[0].value, 5);
+    assert_eq!(origin(0, Some(1)).written, OriginWriter::Start);
+    // Cleared with itself: nothing it held before matters.
+    assert_eq!(guest(&origin(2, None)).inputs, []);
+    assert_eq!(origin(3, None).written, OriginWriter::Start);
+}
+
+#[test]
+fn a_trace_lists_chosen_steps_and_counts_the_rest() {
+    // mov ecx, 5; again: dec ecx; jnz again; mov eax, [0]; ret
+    let code = [
+        0xB9, 5, 0, 0, 0, 0xFF, 0xC9, 0x75, 0xFC, 0x8B, 4, 0x25, 0, 0, 0, 0, 0xC3,
+    ];
+    let process = process(true, &code, None);
+    let call = call(&process);
+    let start = process.image().base() + 0x1000;
+    let options = EmulateOptions::new();
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    let run = env.call(&call, &options).unwrap();
+    assert_eq!(
+        run.executed,
+        [(start, 1), (start + 5, 5), (start + 7, 5), (start + 9, 1)]
+    );
+    let trace = Trace::of(start + 5..start + 6).skip(1).max(2);
+    let traced = env.trace(&call, &trace, &options).unwrap();
+    assert_eq!(traced.run, run);
+    assert_eq!(traced.cut, 2);
+    let counter: Vec<_> = traced
+        .steps
+        .iter()
+        .map(|s| (s.step, s.inputs[0].value, s.changed[0].value))
+        .collect();
+    assert_eq!(counter, [(4, 4, 3), (6, 3, 2)]);
+    let fault = env
+        .trace(&call, &Trace::of(start + 9..start + 10), &options)
+        .unwrap();
+    assert_eq!(fault.steps.len(), 1);
+    assert!(!fault.steps[0].completed);
+    assert_eq!(fault.steps[0].accesses, []);
+}
+
+#[test]
+fn x87_registers_are_followed_by_their_place() {
+    // fld1; fldpi; faddp; ret
+    let code = [0xD9, 0xE8, 0xD9, 0xEB, 0xDE, 0xC1, 0xC3];
+    let process = process(true, &code, None);
+    let call = call(&process);
+    let options = EmulateOptions::new();
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    let found = env
+        .origin(&call, Place::Register(Reg::X87(7)), None, &options)
+        .unwrap();
+    let sum = guest(&found[0]);
+    assert_eq!(sum.step, 3);
+    let inputs: Vec<_> = sum.inputs.iter().map(|i| i.register).collect();
+    assert!(inputs.contains(&Reg::X87(6)), "{inputs:?}");
+    assert!(inputs.contains(&Reg::X87(7)), "{inputs:?}");
+}

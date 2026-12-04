@@ -2985,6 +2985,10 @@ pub const EMULATE_MAX_RETURNED: usize = 16 << 20;
 /// are bounded by it too, and each is copied in one piece between two asks of
 /// the cancel probe.
 pub const EMULATE_MAX_RETURNED_CEILING: usize = 64 << 20;
+/// The step records one trace holds: 64 MiB. Past it they are counted.
+pub const EMULATE_MAX_TRACE: usize = 64 << 20;
+/// Bytes whose origin one call asks for: 4,096. Each may have a record.
+pub const EMULATE_MAX_ORIGIN: u64 = 4096;
 
 /// The default number of coalesced write ranges one report lists: 4,096;
 /// past it the report counts them (`writes_truncated`, `PE0340`), so the

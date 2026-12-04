@@ -80,6 +80,8 @@ use crate::process_trait::ProcessTrait;
 mod bindings;
 #[cfg(feature = "emulate")]
 pub(crate) mod run;
+#[cfg(feature = "emulate")]
+pub(crate) mod watch;
 #[cfg(feature = "oracle")]
 pub use run::{probe_function, probe_function_with};
 
@@ -1094,6 +1096,8 @@ pub enum ProbeLimitName {
     MaxReturned,
     /// The buffer arguments' bytes (ceiling: the call's `max_returned`).
     BufferBytes,
+    /// The bytes whose origin is asked for (ceiling `EMULATE_MAX_ORIGIN`).
+    OriginBytes,
 }
 
 /// Why the environment is not ready.

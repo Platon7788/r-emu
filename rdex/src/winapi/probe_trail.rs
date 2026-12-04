@@ -33,6 +33,60 @@ pub(crate) struct Run {
     pub rewritten: bool,
 }
 
+/// Who wrote something last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Writer {
+    pub step: u64,
+    /// Which element of a REP instruction; 0 for any other.
+    pub element: u64,
+    pub api: bool,
+}
+
+/// The last writer of every byte of one range.
+pub(crate) struct Writers {
+    start: u64,
+    bytes: Vec<u8>,
+    pub by: Vec<Option<Writer>>,
+}
+
+impl Writers {
+    pub fn new(memory: &CowMemory<VmMemory>, start: u64, size: usize) -> Self {
+        let mut bytes = vec![0; size];
+        read_any(memory, start, &mut bytes);
+        Self {
+            start,
+            bytes,
+            by: vec![None; size],
+        }
+    }
+
+    pub fn wrote(&mut self, address: u64, new: &[u8], writer: Writer) {
+        for (n, byte) in new.iter().enumerate() {
+            let at = address.wrapping_add(n as u64).wrapping_sub(self.start);
+            if let Some(slot) = usize::try_from(at).ok().and_then(|at| self.by.get_mut(at)) {
+                *slot = Some(writer);
+                self.bytes[at as usize] = *byte;
+            }
+        }
+    }
+
+    /// The API layer ran during `step`: what differs now is its work.
+    pub fn sync(&mut self, memory: &CowMemory<VmMemory>, step: u64) {
+        let mut now = vec![0; self.bytes.len()];
+        read_any(memory, self.start, &mut now);
+        for ((old, new), by) in self.bytes.iter_mut().zip(now).zip(&mut self.by) {
+            if *old != new {
+                *old = new;
+                *by = Some(Writer {
+                    step,
+                    element: 0,
+                    api: true,
+                });
+            }
+        }
+    }
+}
+
 /// What a listed range costs beyond its bytes, so single-byte ranges cannot
 /// outgrow the caller's limit.
 const RUN_COST: usize = 64;
@@ -61,6 +115,8 @@ pub(crate) struct Trail {
     /// Heap bytes given back by the API call in progress, still intact: pieces
     /// of one page each.
     pub freed: VecDeque<(u64, u64)>,
+    /// Kept when somebody asked where a range's bytes came from.
+    pub writers: Option<Writers>,
 }
 
 /// The page at `va` whatever its protection; unmapped bytes are zero.
@@ -135,6 +191,7 @@ impl Trail {
             room,
             cut: 0,
             freed: VecDeque::new(),
+            writers: None,
         }
     }
 
@@ -148,8 +205,11 @@ impl Trail {
     }
 
     /// `new` was written at `address` over `old`.
-    pub fn wrote(&mut self, address: u64, old: &[u8], new: &[u8], by: Author) {
-        let mark = if by == Author::Guest { GUEST } else { API };
+    pub fn wrote(&mut self, address: u64, old: &[u8], new: &[u8], by: Writer) {
+        if let Some(writers) = &mut self.writers {
+            writers.wrote(address, new, by);
+        }
+        let mark = if by.api { API } else { GUEST };
         let mut done = 0;
         while done < new.len() {
             let va = address.wrapping_add(done as u64);

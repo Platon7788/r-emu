@@ -48,6 +48,19 @@ Feature `emulate`, off by default. "Run this function on these inputs and show w
 - A cancel ends a run within 6 ms: the worst of 44 cancels in a loop, a `rep movsb` and `memcpy` calls at both
   widths, release build, 2026-12-04 (`emulate_call_stops_within_100_ms`).
 
+### Tracing, 2026-12-04
+
+- `Emulated::executed`: the address of every instruction that ran, and how often. Always filled.
+- `env.origin(&call, place, before, &options)`: the last instruction that wrote a register or each byte of a range,
+  as of the end of the run or of a step. The answer has that instruction's register inputs and memory accesses; ask
+  for the origin of one of them with `Some(record.step)` to walk back. A question runs the call at most twice.
+- `env.trace(&call, &Trace::of(range).skip(n).max(m), &options)`: full records of the steps at those addresses.
+- A step number means the same in every run of the same `Call`. `Traced::cut` and `StepRecord::accesses_cut` count what
+  a limit left out.
+- An API call is one step without a record: `ApiCalled::step` is its number, and `OriginWriter::Api` names it. A byte
+  that it wrote over with the same value may keep its earlier writer.
+- For an instruction that raised an exception, or that the run ended in, `completed` is `false`.
+
 ## FACTS 30 status (2026-11-10): published; the held-out judgement of x86 discovery FAILED — read before relying on x86 starts
 
 FACTS 30 is published at the owner's decision, before its x86 discovery passed the held-out run (S4). The API is what the rows below say; the S4 result changes no signature, no type and no default, and the fix that follows is a change of decisions inside `FunctionMap`, not of the API.

@@ -1972,12 +1972,10 @@ impl WindowsEnvironment {
         trap: Trap,
         rest: &mut GuestHooks<'_>,
     ) -> Result<Invoked> {
-        let _work_scope = self
-            .state
-            .run_records
-            .work
-            .clone()
-            .map(probe_work::Scope::enter);
+        let _work_scope = self.state.run_records.work.clone().map(|work| {
+            work.api_step.set(work.step.get());
+            probe_work::Scope::enter(work)
+        });
         let Trap {
             entry_rsp,
             site,

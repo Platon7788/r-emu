@@ -1,6 +1,6 @@
 //! Shared guest/shim work counters. The scoped shim bridge never outlives invoke.
 use super::GuestEngine;
-use super::probe_trail::{Author, Trail, pieces, read_any};
+use super::probe_trail::{Trail, Writer, pieces, read_any};
 use crate::cancel::CancelProbe;
 use remu64::{EmulatorError, Result, memory::MemoryTrait};
 use std::cell::RefCell;
@@ -61,6 +61,9 @@ pub(crate) struct Work {
     pub site: Counter,
     pub step: Counter,
     pub unchecked_step: Counter,
+    /// The last step the API layer ran in, and the last that raised an exception.
+    pub api_step: Counter,
+    pub raised_step: Counter,
     max_bytes: u64,
     max_accesses: u64,
     cancel: Mutex<Option<CancelProbe>>,
@@ -94,6 +97,8 @@ impl Work {
             site: Counter::new(0),
             step: Counter::new(0),
             unchecked_step: Counter::new(0),
+            api_step: Counter::new(0),
+            raised_step: Counter::new(0),
             max_bytes,
             max_accesses,
             cancel: Mutex::new(cancel),
@@ -216,7 +221,12 @@ pub(super) fn write(engine: &mut GuestEngine, address: u64, bytes: &[u8]) -> Res
             let mut old = new.to_vec();
             read_any(&engine.memory, at, &mut old);
             engine.memory.write(at, new)?;
-            trail.wrote(at, &old, new, Author::Api);
+            let by = Writer {
+                step: work.step.get(),
+                element: 0,
+                api: true,
+            };
+            trail.wrote(at, &old, new, by);
         } else {
             engine.memory.write(at, new)?;
         }

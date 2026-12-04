@@ -2234,6 +2234,10 @@ impl WindowsEnvironment {
         context: ThreadContext,
         context_flags: u32,
     ) -> Result<DetailedDispatch> {
+        if let Some(work) = &self.state.run_records.work {
+            work.api_step.set(work.step.get());
+            work.raised_step.set(work.step.get());
+        }
         let nesting = self.state.exceptions.dispatch_nesting;
         if nesting >= MAX_DISPATCH_NESTING {
             return Err(EmulatorError::HookError(format!(
