@@ -10,7 +10,7 @@ use std::ops::Bound;
 
 use remu64::{EmulatorError, Result};
 
-use super::{ApiCall, Handler, Row, ShimAbi, encode, probe_work, world_of};
+use super::{ApiCall, Row, ShimAbi, encode, give, grow, probe_work, text, world_of};
 use crate::winapi::clock;
 use crate::winapi::object::INVALID_HANDLE_VALUE;
 use crate::winapi::record::Record;
@@ -43,9 +43,11 @@ const APPEND: u32 = 8;
 const SEPARATOR: u16 = b'\\' as u16;
 const BLOCK: usize = 4096;
 
-const SYSTEM: &str = r"C:\Windows\System32";
+/// The drive's serial number.
+pub(super) const SERIAL: u32 = 0x5EAD_D15C;
+pub(super) const SYSTEM: &str = r"C:\Windows\System32";
 /// Where temporary files go, as the environment says too.
-const TEMP: &str = r"C:\Users\User\AppData\Local\Temp";
+pub(super) const TEMP: &str = r"C:\Users\User\AppData\Local\Temp";
 const FOLDERS: [&str; 7] = [
     SYSTEM,
     r"C:\Program Files",
@@ -432,16 +434,6 @@ fn answer(
     }
 }
 
-/// The text at argument `index`.
-fn text(call: &mut ApiCall<'_>, index: usize, wide: bool) -> Result<String> {
-    let at = call.arg(index)?;
-    if wide {
-        call.read_wide_string(at)
-    } else {
-        call.read_c_string(at)
-    }
-}
-
 /// A path the program gave.
 struct Path {
     full: String,
@@ -501,15 +493,6 @@ impl Path {
 
 fn now(call: &mut ApiCall<'_>) -> u64 {
     clock::system_time_as_file_time(call.engine())
-}
-
-/// What a file grows by counts as written by the run.
-fn grow(call: &mut ApiCall<'_>, bytes: u64) -> Result<()> {
-    if let Some(work) = &call.state().run_records.work {
-        work.check_write(bytes)?;
-        work.complete(bytes);
-    }
-    Ok(())
 }
 
 /// `HANDLE CreateFile(LPCTSTR, DWORD access, DWORD share, …, DWORD how, DWORD flags, HANDLE)`.
@@ -863,7 +846,7 @@ fn get_information(call: &mut ApiCall<'_>) -> Result<u64> {
         let disk = disk_of(call);
         let node = disk.open[&object].node;
         // The drive's serial number; then one link, and the file's own number.
-        facts(&disk.nodes[node], &mut record, &[0x5EAD_D15C]);
+        facts(&disk.nodes[node], &mut record, &[SERIAL]);
         record.numbers(&[1, 0, node as u32 + 1]);
         probe_work::write(call.engine(), to, &record.bytes)?;
         Ok(1)
@@ -880,6 +863,38 @@ fn set_attributes(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         let folder = disk.nodes[node].attributes & FOLDER;
         disk.nodes[node].attributes = attributes | folder;
         Ok(1)
+    })
+}
+
+/// `UINT GetTempFileName(LPCTSTR folder, LPCTSTR prefix, UINT number, LPTSTR)`:
+/// number 0 takes the first free one and makes the file.
+fn temp_name(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    answer(call, 0, |call| {
+        let (folder, prefix) = (text(call, 0, wide)?, text(call, 1, wide)?);
+        let (asked, to) = (call.arg_u32(2)? & 0xFFFF, call.arg(3)?);
+        let time = now(call);
+        let place = look(call, &folder)?;
+        match place.node {
+            Some(node) if disk_of(call).nodes[node].data.is_none() => {}
+            _ => return Err(Failure::Code(NOT_A_FOLDER)),
+        }
+        let prefix: String = prefix.chars().take(3).collect();
+        let name = |number: u32| format!("{prefix}{number:X}.tmp");
+        let mut number = asked;
+        if asked == 0 {
+            number = 1;
+            let inside = |number| format!("{}\\{}", place.full, name(number));
+            while disk_of(call).at(&key(&inside(number))).is_some() {
+                probe_work::access(1)?;
+                number += 1;
+            }
+            let made = look(call, &inside(number))?;
+            disk_of(call).create(&made.full, Some(Vec::new()), ARCHIVE, time);
+        }
+        let folder = folder.trim_end_matches('\\');
+        let path = format!("{folder}\\{}", name(number));
+        give(call, &path, to, u32::MAX, wide)?;
+        Ok(number.into())
     })
 }
 
@@ -1053,11 +1068,28 @@ fn next(call: &mut ApiCall<'_>, object: u32, to: u64, wide: bool) -> Done<u64> {
     Ok(1)
 }
 
+/// `HANDLE FindFirstFileEx(LPCTSTR, FINDEX_INFO_LEVELS, LPVOID, FINDEX_SEARCH_OPS,
+/// LPVOID, DWORD)`.
+fn find_first_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    let (level, to) = (call.arg_u32(1)?, call.arg(2)?);
+    let (operation, filter, flags) = (call.arg_u32(3)?, call.arg(4)?, call.arg_u32(5)?);
+    // Without short names, or with: there are none here. And folders only is a
+    // hint. Letter case and the like are flags that change the answer.
+    if level > 1 || operation > 1 || filter != 0 || flags & !2 != 0 {
+        return Err(call.fail("this kind of search is not modelled"));
+    }
+    search_for(call, to, wide)
+}
+
 /// `HANDLE FindFirstFile(LPCTSTR, LPWIN32_FIND_DATA)`.
 fn find_first(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    let to = call.arg(1)?;
+    search_for(call, to, wide)
+}
+
+fn search_for(call: &mut ApiCall<'_>, to: u64, wide: bool) -> Result<u64> {
     answer(call, INVALID_HANDLE_VALUE, |call| {
         let asked = text(call, 0, wide)?.replace('/', "\\");
-        let to = call.arg(1)?;
         let (folder, last) = match asked.rfind(['\\', ':']) {
             Some(at) => asked.split_at(at + 1),
             None => (".", &asked[..]),
@@ -1121,31 +1153,6 @@ fn find_close(call: &mut ApiCall<'_>) -> Result<u64> {
     })
 }
 
-/// Give a program `text` in its buffer: the length, or the room it needs.
-fn give(call: &mut ApiCall<'_>, text: &str, to: u64, size: u32, wide: bool) -> Result<u64> {
-    let bytes = encode(&format!("{text}\0"), wide);
-    let length = bytes.len() as u64 / if wide { 2 } else { 1 };
-    if u64::from(size) < length {
-        return Ok(length);
-    }
-    probe_work::write(call.engine(), to, &bytes)?;
-    Ok(length - 1)
-}
-
-/// `UINT GetSystemDirectory(LPTSTR, UINT)` and its like.
-fn system(call: &mut ApiCall<'_>, path: &str, wide: bool) -> Result<u64> {
-    world_of(call);
-    let (to, size) = (call.arg(0)?, call.arg_u32(1)?);
-    give(call, path, to, size, wide)
-}
-
-/// `DWORD GetTempPath(DWORD, LPTSTR)`.
-fn temp(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
-    world_of(call);
-    let (size, to) = (call.arg_u32(0)?, call.arg(1)?);
-    give(call, &format!("{TEMP}\\"), to, size, wide)
-}
-
 /// `DWORD GetCurrentDirectory(DWORD, LPTSTR)`.
 fn current(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     let mut path = disk_of(call).current.clone();
@@ -1189,21 +1196,12 @@ fn full_path(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     Ok(length)
 }
 
-/// The functions with a narrow and a wide form.
-macro_rules! pairs {
-    ($($narrow:literal $wide:literal $arguments:literal $handler:expr;)*) => {
-        &[$(
-            ($narrow, ShimAbi::stdcall($arguments), (|call| $handler(call, false)) as Handler),
-            ($wide, ShimAbi::stdcall($arguments), (|call| $handler(call, true)) as Handler),
-        )*]
-    };
-}
-
 pub(super) const PAIRS: &[Row] = pairs! {
     "CreateFileA" "CreateFileW" 7 open;
     "GetFileAttributesA" "GetFileAttributesW" 1 get_attributes;
     "GetFileAttributesExA" "GetFileAttributesExW" 3 get_attributes_ex;
     "SetFileAttributesA" "SetFileAttributesW" 2 set_attributes;
+    "GetTempFileNameA" "GetTempFileNameW" 4 temp_name;
     "DeleteFileA" "DeleteFileW" 1 delete;
     "CreateDirectoryA" "CreateDirectoryW" 2 make_folder;
     "RemoveDirectoryA" "RemoveDirectoryW" 1 remove_folder;
@@ -1214,15 +1212,11 @@ pub(super) const PAIRS: &[Row] = pairs! {
     });
     "CopyFileA" "CopyFileW" 3 copy;
     "FindFirstFileA" "FindFirstFileW" 2 find_first;
+    "FindFirstFileExA" "FindFirstFileExW" 6 find_first_ex;
     "FindNextFileA" "FindNextFileW" 2 find_next;
     "GetCurrentDirectoryA" "GetCurrentDirectoryW" 2 current;
     "SetCurrentDirectoryA" "SetCurrentDirectoryW" 1 set_current;
     "GetFullPathNameA" "GetFullPathNameW" 4 full_path;
-    "GetTempPathA" "GetTempPathW" 2 temp;
-    "GetSystemDirectoryA" "GetSystemDirectoryW" 2
-        (|call: &mut ApiCall<'_>, wide| system(call, SYSTEM, wide));
-    "GetWindowsDirectoryA" "GetWindowsDirectoryW" 2
-        (|call: &mut ApiCall<'_>, wide| system(call, r"C:\Windows", wide));
 };
 
 pub(super) const ROWS: &[Row] = &[

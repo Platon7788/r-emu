@@ -225,6 +225,7 @@
 pub mod clock;
 pub mod context;
 pub mod crt;
+mod dates;
 pub mod environment;
 pub mod etw;
 pub mod exceptions;
@@ -2096,7 +2097,7 @@ impl WindowsEnvironment {
     ///
     /// The `__cdecl` rows carry no count on purpose; see [`shim_abi`].
     fn register_defaults(&mut self) -> Result<()> {
-        for (name, abi, handler) in world::handlers() {
+        for (name, abi, handler) in world::handlers().chain(dates::HANDLERS) {
             self.register(name, *abi, *handler)?;
         }
         self.register(

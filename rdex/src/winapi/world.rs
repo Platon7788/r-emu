@@ -7,6 +7,7 @@
 
 use remu64::{EmulatorError, Result};
 
+use super::dates;
 use super::object::{HandleStatus, INVALID_HANDLE_VALUE};
 use super::{
     ApiCall, CURRENT_PROCESS_HANDLE, ShimAbi, ShimRefusalReason, WinEnvState, probe_work,
@@ -14,14 +15,26 @@ use super::{
 };
 use crate::syscall::GuestEngine;
 
+/// The functions with a narrow and a wide form.
+macro_rules! pairs {
+    ($($narrow:literal $wide:literal $arguments:literal $handler:expr;)*) => {
+        &[$(
+            ($narrow, ShimAbi::stdcall($arguments), |call| $handler(call, false)),
+            ($wide, ShimAbi::stdcall($arguments), |call| $handler(call, true)),
+        )*]
+    };
+}
+
 mod disk;
+mod drives;
+mod environment;
 
 use disk::Disk;
+use environment::Variables;
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
-const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 const FILE_TYPE_DISK: u64 = 1;
 const FILE_TYPE_PIPE: u64 = 3;
 const STARTF_USESTDHANDLES: u32 = 0x100;
@@ -65,30 +78,6 @@ const MODULE_SIZE: u64 = 0x1_0000;
 #[cfg(feature = "emulate")]
 pub(crate) const MODULES_SIZE: u64 = MODULES.len() as u64 * MODULE_SIZE;
 
-/// The environment block, in the order Windows keeps it.
-const ENVIRONMENT: [(&str, &str); 20] = [
-    ("ALLUSERSPROFILE", r"C:\ProgramData"),
-    ("APPDATA", r"C:\Users\User\AppData\Roaming"),
-    ("COMPUTERNAME", "DESKTOP"),
-    ("ComSpec", r"C:\Windows\system32\cmd.exe"),
-    ("HOMEDRIVE", "C:"),
-    ("HOMEPATH", r"\Users\User"),
-    ("LOCALAPPDATA", r"C:\Users\User\AppData\Local"),
-    ("NUMBER_OF_PROCESSORS", "4"),
-    ("OS", "Windows_NT"),
-    ("Path", r"C:\Windows\system32;C:\Windows"),
-    ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
-    ("ProgramData", r"C:\ProgramData"),
-    ("ProgramFiles", r"C:\Program Files"),
-    ("SystemDrive", "C:"),
-    ("SystemRoot", r"C:\Windows"),
-    ("TEMP", r"C:\Users\User\AppData\Local\Temp"),
-    ("TMP", r"C:\Users\User\AppData\Local\Temp"),
-    ("USERNAME", "User"),
-    ("USERPROFILE", r"C:\Users\User"),
-    ("windir", r"C:\Windows"),
-];
-
 /// What a run's world holds.
 #[derive(Clone)]
 pub(crate) struct WorldState {
@@ -98,17 +87,27 @@ pub(crate) struct WorldState {
     standard: [u64; 3],
     /// What the program wrote to its output and to its error stream.
     pub written: [Vec<u8>; 2],
+    variables: Variables,
     pub disk: Disk,
     /// The code it ended with.
     pub exit: Option<u32>,
 }
 
-type Handler = fn(&mut ApiCall<'_>) -> Result<u64>;
-type Row = (&'static str, ShimAbi, Handler);
+pub(super) type Handler = fn(&mut ApiCall<'_>) -> Result<u64>;
+pub(super) type Row = (&'static str, ShimAbi, Handler);
 
 /// The APIs only a world answers.
 pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
-    HANDLERS.iter().chain(disk::ROWS).chain(disk::PAIRS)
+    let more = [
+        dates::LOCAL,
+        disk::ROWS,
+        disk::PAIRS,
+        drives::ROWS,
+        drives::PAIRS,
+        environment::ROWS,
+        environment::PAIRS,
+    ];
+    HANDLERS.iter().chain(more.into_iter().flatten())
 }
 
 const HANDLERS: &[Row] = &[
@@ -125,22 +124,6 @@ const HANDLERS: &[Row] = &[
     }),
     ("GetStartupInfoW", ShimAbi::stdcall(1), |call| {
         startup_info(call, true)
-    }),
-    (
-        "GetEnvironmentStringsW",
-        ShimAbi::stdcall(0),
-        environment_strings,
-    ),
-    (
-        "FreeEnvironmentStringsW",
-        ShimAbi::stdcall(1),
-        free_environment_strings,
-    ),
-    ("GetEnvironmentVariableA", ShimAbi::stdcall(3), |call| {
-        variable(call, false)
-    }),
-    ("GetEnvironmentVariableW", ShimAbi::stdcall(3), |call| {
-        variable(call, true)
     }),
     ("GetStdHandle", ShimAbi::stdcall(1), get_std_handle),
     ("SetStdHandle", ShimAbi::stdcall(2), set_std_handle),
@@ -193,6 +176,7 @@ pub(crate) fn install(
         command_line: [None; 2],
         standard: STANDARD,
         written: Default::default(),
+        variables: Variables::new(),
         disk,
         exit: None,
     };
@@ -215,7 +199,7 @@ pub(crate) fn install(
         text(engine, state, &mut record, &program)?;
         let line = text(engine, state, &mut record, &format!("\"{program}\""))?;
         world.command_line[1] = Some(line);
-        record.pointers(&[place(engine, state, &environment_block(), true)?]);
+        record.pointers(&[place(engine, state, &world.variables.block(), true)?]);
         record.numbers(&[0, 0, 0, 0, 0, 0, 0, STARTF_USESTDHANDLES, 0]);
         text(engine, state, &mut record, &program)?;
         text(engine, state, &mut record, DESKTOP)?;
@@ -259,12 +243,27 @@ pub(super) fn missing_module(call: &mut ApiCall<'_>, name: &str) -> Option<u64> 
 }
 
 /// The run's world; the call is marked as one that rests on it.
-fn world_of<'a>(call: &'a mut ApiCall<'_>) -> &'a mut WorldState {
+pub(super) fn world_of<'a>(call: &'a mut ApiCall<'_>) -> &'a mut WorldState {
     let records = &mut call.state_mut().run_records;
     if let Some(entry) = records.assist.as_mut().and_then(|a| a.log.last_mut()) {
         entry.world = true;
     }
     records.world.as_mut().expect("checked before the handler")
+}
+
+/// The text at argument `index`. Other letters than ASCII in a narrow one depend
+/// on the machine's code page, which ends the run by name.
+fn text(call: &mut ApiCall<'_>, index: usize, wide: bool) -> Result<String> {
+    let at = call.arg(index)?;
+    let text = if wide {
+        call.read_wide_string(at)?
+    } else {
+        call.read_c_string(at)?
+    };
+    if !wide && !text.is_ascii() || text.contains('\u{FFFD}') {
+        return Err(call.fail(format!("the letters of {text:?} are not modelled")));
+    }
+    Ok(text)
 }
 
 fn encode(text: &str, wide: bool) -> Vec<u8> {
@@ -276,6 +275,26 @@ fn encode(text: &str, wide: bool) -> Vec<u8> {
             .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
             .collect()
     }
+}
+
+/// Give a program `text` in its buffer: the length, or the room it needs.
+fn give(call: &mut ApiCall<'_>, text: &str, to: u64, size: u32, wide: bool) -> Result<u64> {
+    let bytes = encode(&format!("{text}\0"), wide);
+    let length = bytes.len() as u64 / if wide { 2 } else { 1 };
+    if u64::from(size) < length {
+        return Ok(length);
+    }
+    probe_work::write(call.engine(), to, &bytes)?;
+    Ok(length - 1)
+}
+
+/// What the world keeps for the program counts as written by the run.
+fn grow(call: &mut ApiCall<'_>, bytes: u64) -> Result<()> {
+    if let Some(work) = &call.state().run_records.work {
+        work.check_write(bytes)?;
+        work.complete(bytes);
+    }
+    Ok(())
 }
 
 fn allocate(engine: &mut GuestEngine, state: &mut WinEnvState, size: u64) -> Result<u64> {
@@ -329,51 +348,6 @@ fn startup_info(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     record.pointers(&standard);
     probe_work::write(call.engine(), info, &record.bytes)?;
     Ok(0)
-}
-
-/// `LPWCH GetEnvironmentStringsW(void)`.
-fn environment_strings(call: &mut ApiCall<'_>) -> Result<u64> {
-    world_of(call);
-    let (engine, state) = call.split();
-    place(engine, state, &environment_block(), true)
-}
-
-fn environment_block() -> String {
-    let mut text: String = ENVIRONMENT
-        .iter()
-        .map(|(name, value)| format!("{name}={value}\0"))
-        .collect();
-    text.push('\0');
-    text
-}
-
-/// `BOOL FreeEnvironmentStringsW(LPWCH)`.
-fn free_environment_strings(call: &mut ApiCall<'_>) -> Result<u64> {
-    let at = call.arg(0)?;
-    Ok(u64::from(call.state_mut().heap.free(at)))
-}
-
-/// `DWORD GetEnvironmentVariableW(LPCWSTR, LPWSTR, DWORD)`.
-fn variable(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
-    let (name, buffer, size) = (call.arg(0)?, call.arg(1)?, call.arg_u32(2)?);
-    let name = if wide {
-        call.read_wide_string(name)?
-    } else {
-        call.read_c_string(name)?
-    };
-    world_of(call);
-    let found = ENVIRONMENT.iter().find(|v| v.0.eq_ignore_ascii_case(&name));
-    let Some((_, value)) = found else {
-        call.set_last_error(ERROR_ENVVAR_NOT_FOUND)?;
-        return Ok(0);
-    };
-    let length = value.len() as u64;
-    if u64::from(size) <= length {
-        return Ok(length + 1);
-    }
-    let bytes = encode(&format!("{value}\0"), wide);
-    probe_work::write(call.engine(), buffer, &bytes)?;
-    Ok(length)
 }
 
 /// Which standard handle a `STD_*_HANDLE` constant names.

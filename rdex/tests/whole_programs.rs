@@ -90,3 +90,13 @@ fn standard_streams_are_the_pipes_windows_gives() {
 fn files_behave_as_on_windows() {
     compare("files");
 }
+
+#[test]
+fn the_c_runtime_has_its_files() {
+    compare("runtime");
+}
+
+#[test]
+fn a_program_finds_the_same_surroundings() {
+    compare("surroundings");
+}
