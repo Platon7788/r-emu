@@ -51,10 +51,9 @@
 //! *Unheld* is `LockCount == -1`, `RecursionCount == 0`, `OwningThread == 0`.
 //! *Held* is `LockCount == -2` with `RecursionCount` the nesting depth and
 //! `OwningThread` the current thread id. `LockCount` stays `-2` however deep
-//! the nesting goes, because the extra bits count *waiters* and there is
-//! exactly one thread here, so there are none. That is the whole reason this
-//! module never blocks: contention is not merely unlikely, it is
-//! unrepresentable.
+//! the nesting goes: the extra bits count *waiters*, which a program's threads
+//! in a simulated world do not write there. They wait for `OwningThread` to
+//! change.
 //!
 //! What *is* representable is a section a dump captured while **another**
 //! thread held it. `Enter` there would block forever on Windows, so this
