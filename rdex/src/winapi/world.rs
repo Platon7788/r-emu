@@ -54,6 +54,7 @@ mod registry;
 mod security;
 mod services;
 pub(super) mod sids;
+mod transfers;
 mod tree;
 mod ui_languages;
 mod versions;
@@ -346,6 +347,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         ui_languages::ROWS,
         jobs::ROWS,
         pipes::ROWS,
+        transfers::ROWS,
         attributes::ROWS,
         services::ROWS,
         services::PAIRS,
@@ -816,7 +818,7 @@ fn read_file(call: &mut ApiCall<'_>) -> Result<u64> {
     let (to, size) = (call.arg(1)?, call.arg_u32(2)?);
     let (read, overlapped) = (call.arg(3)?, call.arg(4)?);
     if overlapped != 0 {
-        return Err(call.fail("an overlapped read is not modelled"));
+        return transfers::transfer(call, false, overlapped);
     }
     let Some(result) = take(call, to, size)? else {
         return Ok(0);
@@ -856,7 +858,7 @@ fn write_file(call: &mut ApiCall<'_>) -> Result<u64> {
     let (from, size) = (call.arg(1)?, call.arg_u32(2)?);
     let (written, overlapped) = (call.arg(3)?, call.arg(4)?);
     if overlapped != 0 {
-        return Err(call.fail("an overlapped write is not modelled"));
+        return transfers::transfer(call, true, overlapped);
     }
     match put(call, from, size)? {
         Some(result) => moved(call, written, result),
@@ -908,9 +910,15 @@ fn put(
 fn nt_transfer(call: &mut ApiCall<'_>, write: bool) -> Result<u64> {
     let (event, routine, block) = (call.arg(1)?, call.arg(2)?, call.arg(4)?);
     let (buffer, size, at) = (call.arg(5)?, call.arg_u32(6)?, call.arg(7)?);
-    if event != 0 || routine != 0 || at != 0 {
-        return Err(call.fail("this kind of transfer is not modelled"));
+    if routine != 0 {
+        return Err(call.fail("a transfer that calls a function is not modelled"));
     }
+    let place = match at {
+        0 => None,
+        // The second last number is the current place.
+        at => Some(transfers::wide(call, at)?).filter(|&place| place != u64::MAX - 1),
+    };
+    transfers::begin(call, place, event)?;
     let result = if write {
         put(call, buffer, size)?
     } else {
@@ -929,6 +937,7 @@ fn nt_transfer(call: &mut ApiCall<'_>, write: bool) -> Result<u64> {
         let width = call.teb_layout().pointer_bytes();
         call.write_pointer(block, status.into())?;
         call.write_pointer(block + width, count)?;
+        transfers::tell(call, event, true);
     }
     Ok(status.into())
 }

@@ -630,12 +630,11 @@ fn open(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         if !(1..=5).contains(&how) || how == 5 && asked & 0x4000_0000 == 0 {
             return Err(Failure::Code(INVALID_PARAMETER));
         }
-        if flags & 0x6000_0000 != 0 {
-            let error = call.fail("asynchronous and unbuffered handles are not modelled");
-            return Err(error.into());
-        }
         let text = text(call, 0, wide)?;
         if let Some(name) = pipes::name_of(&text) {
+            if flags & 0x4000_0000 != 0 {
+                return Err(call.fail("an overlapped pipe is not modelled").into());
+            }
             return pipes::open(call, name, asked);
         }
         let path = look(call, &text)?;
@@ -774,6 +773,17 @@ fn own(call: &mut ApiCall<'_>) -> Done<u32> {
             .fail("a standard stream has no size or position")
             .into()),
         None => Err(Failure::Code(INVALID_HANDLE)),
+    }
+}
+
+/// Go to a place of an open file; the last number is its end.
+pub(super) fn go_to(call: &mut ApiCall<'_>, object: u32, place: u64) {
+    let disk = disk_of(call);
+    if let Some(open) = disk.open.get_mut(&object) {
+        open.at = match place {
+            u64::MAX => disk.nodes[open.node].size(),
+            place => place,
+        };
     }
 }
 

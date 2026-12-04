@@ -1789,3 +1789,21 @@ EXPORT s_prepared(unsigned char *out) {
     out[4] = prepared ? prepared[0]++ : '-';
     return 1;
 }
+
+/* Transfers at a place of a file. */
+EXPORT s_transfers(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    OVERLAPPED place = {0};
+    HANDLE file = CreateFileA("placed", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                              FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    place.Offset = 3;
+    WriteFile(file, "abc", 3, NULL, &place);
+    n[0] = GetOverlappedResult(file, &place, &n[1], TRUE);
+    place.Offset = 4;
+    ReadFile(file, &n[2], 4, NULL, &place);
+    n[3] = GetOverlappedResultEx(file, &place, &n[4], INFINITE, FALSE);
+    n[5] = CancelIoEx(file, &place);
+    n[6] = CancelIo(file);
+    n[7] = CancelSynchronousIo((HANDLE)-2);
+    return 1;
+}

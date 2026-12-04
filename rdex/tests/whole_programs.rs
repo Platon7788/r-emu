@@ -295,6 +295,11 @@ fn cxx_exceptions_are_handled_as_on_windows() {
 }
 
 #[test]
+fn files_are_read_and_written_at_a_place() {
+    compare("overlapped");
+}
+
+#[test]
 fn what_the_world_says_of_its_machine_agrees() {
     compare("agreement");
 }
