@@ -43,6 +43,7 @@ use remu64::memory::MemoryTrait;
 use remu64::{Permission, Result};
 
 use super::ApiCall;
+use super::world::{injection, processes};
 use crate::minidump_memory::protection_to_permission;
 use crate::syscall::{STATUS_INVALID_PAGE_PROTECTION, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
@@ -142,6 +143,17 @@ pub fn nt_protect_virtual_memory(call: &mut ApiCall<'_>) -> Result<u64> {
     let requested_base = call.read_pointer(base_pointer)?;
     let requested_size = call.read_pointer(size_pointer)?;
 
+    let process = call.arg_handle(0)?;
+    if let Some(n) = processes::process_of(call, process) {
+        let place = (requested_base, requested_size);
+        return match injection::protect(call, n, place, new_protect)? {
+            Some(old) => {
+                call.write_u32(old_protect_pointer, old)?;
+                Ok(0)
+            }
+            None => Ok(u64::from(STATUS_NOT_COMMITTED)),
+        };
+    }
     let (base, size, old) = match protect(call, requested_base, requested_size, new_protect)? {
         Ok(rounded) => rounded,
         Err(status) => return Ok(u64::from(status)),

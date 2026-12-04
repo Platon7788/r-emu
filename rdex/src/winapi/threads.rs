@@ -13,8 +13,11 @@ use remu64::{CpuState, EmulatorError, Register, Result, RunStop};
 use super::exceptions::{GuestHooks, RunEnd, RunError};
 use super::fls::FLS_MAXIMUM_AVAILABLE;
 use super::object::{CreateOutcome, finish_create};
-use super::world::{Row, processes, world_of};
-use super::{Answer, ApiCall, CURRENT_THREAD_HANDLE, GuestEngine, ShimAbi, WinEnvState};
+use super::world::{Row, injection, processes, world_of};
+use super::{
+    Answer, ApiCall, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, GuestEngine, ShimAbi,
+    WinEnvState,
+};
 use super::{WindowsEnvironment, clock, probe_work, teb, thread_data, virtual_memory};
 use crate::address_space::{AddressSpaceLayout, SYNTHETIC_TEB_SIZE};
 use crate::pe_image::TlsDirectory;
@@ -443,8 +446,40 @@ fn start(
 /// `HANDLE CreateThread(LPSECURITY_ATTRIBUTES, SIZE_T stack, LPTHREAD_START_ROUTINE,
 /// LPVOID, DWORD flags, LPDWORD id)`.
 fn create(call: &mut ApiCall<'_>) -> Result<u64> {
-    let (size, function) = (call.arg(1)?, call.arg(2)?);
-    let (argument, flags, id_at) = (call.arg(3)?, call.arg_u32(4)?, call.arg(5)?);
+    create_from(call, 1)
+}
+
+/// `HANDLE CreateRemoteThread(HANDLE, …)`, and `CreateRemoteThreadEx`, which has a list of
+/// attributes before the last argument.
+fn create_remote(call: &mut ApiCall<'_>, extended: bool) -> Result<u64> {
+    let process = call.arg_handle(0)?;
+    if extended && call.arg(6)? != 0 {
+        return Err(call.fail("a thread's attributes are not modelled"));
+    }
+    if let Some(n) = processes::process_of(call, process) {
+        let (entry, id_at) = (
+            (call.arg(3)?, call.arg(4)?),
+            call.arg(6 + usize::from(extended))?,
+        );
+        let flags = call.arg_u32(5)?;
+        let handle = injection::start(call, n, entry, flags)?;
+        if id_at != 0 {
+            let (id, _) = processes::facts(call, handle, true).expect("just made");
+            call.write_u32(id_at, id as u32)?;
+        }
+        return Ok(handle);
+    }
+    if process != CURRENT_PROCESS_HANDLE || extended {
+        return Err(call.fail("another process is not modelled"));
+    }
+    create_from(call, 2)
+}
+
+/// Start a thread; its stack's size is argument `first`.
+fn create_from(call: &mut ApiCall<'_>, first: usize) -> Result<u64> {
+    let (size, function) = (call.arg(first)?, call.arg(first + 1)?);
+    let (argument, flags) = (call.arg(first + 2)?, call.arg_u32(first + 3)?);
+    let id_at = call.arg(first + 4)?;
     let made = call.state_mut().objects.create_event(true, false, None);
     let CreateOutcome::Created(handle) = made else {
         return finish_create(call, made);
@@ -589,6 +624,12 @@ fn be_quiet(call: &mut ApiCall<'_>) -> Result<u64> {
 
 pub(super) const ROWS: &[Row] = &[
     ("CreateThread", ShimAbi::stdcall(6), create),
+    ("CreateRemoteThread", ShimAbi::stdcall(7), |call| {
+        create_remote(call, false)
+    }),
+    ("CreateRemoteThreadEx", ShimAbi::stdcall(8), |call| {
+        create_remote(call, true)
+    }),
     ("ExitThread", ShimAbi::stdcall(1), |call| exit(call, 0)),
     ("FreeLibraryAndExitThread", ShimAbi::stdcall(2), |call| {
         exit(call, 1)

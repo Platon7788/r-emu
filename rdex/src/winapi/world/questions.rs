@@ -2,7 +2,8 @@
 
 use remu64::Result;
 
-use super::processes::running;
+use super::injection::PEB;
+use super::processes::{self, running};
 use super::{ApiCall, Row, ShimAbi, encode, probe_work, world_of};
 use crate::winapi::record::Record;
 use crate::winapi::{environment, virtual_memory};
@@ -40,6 +41,16 @@ fn exactly(call: &mut ApiCall<'_>, first: usize, length: usize, bytes: &[u8]) ->
 
 /// `NTSTATUS NtQueryInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG)`.
 fn process(call: &mut ApiCall<'_>) -> Result<u64> {
+    let handle = call.arg_handle(0)?;
+    if let Some((id, code)) = processes::facts(call, handle, false) {
+        if call.arg_u32(1)? != 0 {
+            return Err(call.fail("only the basic facts of another process are modelled"));
+        }
+        let own = environment::get_current_process_id(call)?;
+        let mut record = Record::new(&call.teb_layout());
+        record.pointers(&[code.into(), PEB, 1, 8, id, own]);
+        return exactly(call, 2, 4, &record.bytes);
+    }
     own(call)?;
     let class = call.arg_u32(1)?;
     let (layout, teb) = (call.teb_layout(), call.teb());

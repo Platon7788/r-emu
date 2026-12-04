@@ -4,10 +4,11 @@ use remu64::memory::MemoryTrait;
 use remu64::{Permission, Result};
 
 use super::memory::{page_permission, protect_from};
-use super::world::Row;
+use super::world::{Row, injection, processes};
 use super::{ApiCall, CURRENT_PROCESS_HANDLE, ShimAbi, last_error_api, probe_work, virtual_memory};
 
 const PARTIAL_COPY: u32 = 299;
+const INVALID_ADDRESS: u32 = 487;
 const NO_ACCESS: u32 = 998;
 const PAGE: u64 = remu64::DEFAULT_PAGE_SIZE;
 
@@ -15,6 +16,15 @@ fn check(call: &mut ApiCall<'_>) -> Result<()> {
     match call.arg_handle(0)? {
         CURRENT_PROCESS_HANDLE => Ok(()),
         _ => Err(call.fail("another process is not modelled")),
+    }
+}
+
+/// The process at argument 0, if it is another one that the world has.
+fn other(call: &mut ApiCall<'_>) -> Result<Option<usize>> {
+    let handle = call.arg_handle(0)?;
+    match processes::process_of(call, handle) {
+        None => check(call).map(|()| None),
+        other => Ok(other),
     }
 }
 
@@ -65,16 +75,20 @@ fn copy(call: &mut ApiCall<'_>, from: u64, to: u64, own: u64, needs: Permission)
 
 /// `BOOL ReadProcessMemory(HANDLE, LPCVOID, LPVOID to, SIZE_T, SIZE_T *)`.
 fn read(call: &mut ApiCall<'_>) -> Result<u64> {
-    check(call)?;
     let (from, to) = (call.arg(1)?, call.arg(2)?);
+    if let Some(n) = other(call)? {
+        return injection::copy(call, n, from, to, false);
+    }
     copy(call, from, to, from, Permission::READ)
 }
 
 /// `BOOL WriteProcessMemory(HANDLE, LPVOID to, LPCVOID from, SIZE_T, SIZE_T *)`. Code can be
 /// written too.
 fn write(call: &mut ApiCall<'_>) -> Result<u64> {
-    check(call)?;
     let (to, from) = (call.arg(1)?, call.arg(2)?);
+    if let Some(n) = other(call)? {
+        return injection::copy(call, n, to, from, true);
+    }
     copy(call, from, to, to, Permission::WRITE | Permission::EXEC)
 }
 
@@ -86,23 +100,35 @@ fn query(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// `LPVOID VirtualAllocEx(HANDLE, LPVOID, SIZE_T, DWORD, DWORD)`.
 fn allocate(call: &mut ApiCall<'_>) -> Result<u64> {
-    check(call)?;
     let (address, size) = (call.arg(1)?, call.arg(2)?);
     let (kind, protect) = (call.arg_u32(3)?, call.arg_u32(4)?);
+    if let Some(n) = other(call)? {
+        return injection::allocate(call, n, (address, size), protect);
+    }
     virtual_memory::allocate(call, address, size, kind, protect)
 }
 
 /// `BOOL VirtualFreeEx(HANDLE, LPVOID, SIZE_T, DWORD)`.
 fn free(call: &mut ApiCall<'_>) -> Result<u64> {
-    check(call)?;
     let (address, size, kind) = (call.arg(1)?, call.arg(2)?, call.arg_u32(3)?);
+    if let Some(n) = other(call)? {
+        return injection::free(call, n, address, kind);
+    }
     virtual_memory::free(call, address, size, kind)
 }
 
 /// `BOOL VirtualProtectEx(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD)`.
 fn protect(call: &mut ApiCall<'_>) -> Result<u64> {
-    check(call)?;
-    protect_from(call, 1)
+    let Some(n) = other(call)? else {
+        return protect_from(call, 1);
+    };
+    let (place, new, to) = ((call.arg(1)?, call.arg(2)?), call.arg_u32(3)?, call.arg(4)?);
+    let Some(old) = injection::protect(call, n, place, new)? else {
+        call.set_last_error(INVALID_ADDRESS)?;
+        return Ok(0);
+    };
+    call.write_u32(to, old)?;
+    Ok(1)
 }
 
 const INFO_LENGTH_MISMATCH: u64 = 0xc000_0004;
@@ -119,7 +145,7 @@ const COMMITMENT_LIMIT: u64 = 0xc000_012d;
 /// `NTSTATUS NtAllocateVirtualMemory(HANDLE, PVOID *, ULONG_PTR zeros, PSIZE_T, ULONG,
 /// ULONG)`. The last error stays as it was.
 fn nt_allocate(call: &mut ApiCall<'_>) -> Result<u64> {
-    check(call)?;
+    let other = other(call)?;
     let (base_at, size_at) = (call.arg(1)?, call.arg(3)?);
     let (kind, protect) = (call.arg_u32(4)?, call.arg_u32(5)?);
     if call.arg(2)? != 0 {
@@ -133,7 +159,10 @@ fn nt_allocate(call: &mut ApiCall<'_>) -> Result<u64> {
         return Ok(INVALID_PAGE_PROTECTION);
     }
     let before = last_error_api::get(call)? as u32;
-    let given = virtual_memory::allocate(call, base, size, kind, protect)?;
+    let given = match other {
+        Some(n) => injection::allocate(call, n, (base, size), protect)?,
+        None => virtual_memory::allocate(call, base, size, kind, protect)?,
+    };
     let error = last_error_api::get(call)? as u32;
     call.set_last_error(before)?;
     if given == 0 {
@@ -202,10 +231,32 @@ fn nt_query(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(0)
 }
 
+/// `NtReadVirtualMemory` and `NtWriteVirtualMemory`: as the functions above, but the last
+/// error stays as it was.
+fn status(call: &mut ApiCall<'_>, copy: fn(&mut ApiCall<'_>) -> Result<u64>) -> Result<u64> {
+    let before = last_error_api::get(call)? as u32;
+    if copy(call)? != 0 {
+        return Ok(0);
+    }
+    let error = last_error_api::get(call)? as u32;
+    call.set_last_error(before)?;
+    Ok(if error == PARTIAL_COPY {
+        0x8000_000d
+    } else {
+        0xc000_0005
+    })
+}
+
 pub(super) const HANDLERS: &[Row] = &[
     ("NtAllocateVirtualMemory", ShimAbi::stdcall(6), nt_allocate),
     ("NtFreeVirtualMemory", ShimAbi::stdcall(4), nt_free),
     ("NtQueryVirtualMemory", ShimAbi::stdcall(6), nt_query),
+    ("NtReadVirtualMemory", ShimAbi::stdcall(5), |call| {
+        status(call, read)
+    }),
+    ("NtWriteVirtualMemory", ShimAbi::stdcall(5), |call| {
+        status(call, write)
+    }),
     ("ReadProcessMemory", ShimAbi::stdcall(5), read),
     ("WriteProcessMemory", ShimAbi::stdcall(5), write),
     ("VirtualAllocEx", ShimAbi::stdcall(5), allocate),

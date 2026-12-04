@@ -61,6 +61,7 @@ pub use crate::winapi::probe_trail::Author;
 use crate::winapi::probe_trail::{Writer, bytes_at};
 pub use crate::winapi::world::{
     RegistryValue, World, WorldConnection, WorldFile, WorldLibrary, WorldProcess, WorldRegistry,
+    WorldThread,
 };
 
 #[cfg(test)]
@@ -339,7 +340,8 @@ pub struct Emulated {
     pub files: Vec<WorldFile>,
     /// The registry keys and values it named, found or not, by path.
     pub registry: Vec<WorldRegistry>,
-    /// The programs it started, in order. Their code did not run.
+    /// The programs it started or opened, in order. Their code did not run; what it wrote
+    /// to their memory is here too.
     pub processes: Vec<WorldProcess>,
     /// Who the program connected to or asked the address of, in order.
     pub connections: Vec<WorldConnection>,

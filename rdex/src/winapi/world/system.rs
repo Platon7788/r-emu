@@ -68,6 +68,11 @@ impl System {
         }
     }
 
+    /// The function at `address`.
+    pub fn name_of(&self, address: u64) -> Option<String> {
+        self.functions.get(&address).map(|(_, name)| name.clone())
+    }
+
     /// Every function: its library, its name and its address.
     #[cfg(feature = "emulate")]
     pub fn functions(&self) -> impl Iterator<Item = (&str, &str, u64)> {

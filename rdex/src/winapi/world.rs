@@ -32,6 +32,7 @@ mod disk;
 mod drives;
 mod environment;
 mod http;
+pub(super) mod injection;
 mod jobs;
 pub(super) mod languages;
 #[cfg(feature = "emulate")]
@@ -83,6 +84,8 @@ use crate::pe_image::TlsDirectory;
 use crate::pe_imports::PeImport;
 #[cfg(feature = "emulate")]
 pub use disk::WorldFile;
+#[cfg(feature = "emulate")]
+pub use injection::WorldThread;
 #[cfg(feature = "emulate")]
 pub(crate) use libraries::{Beginning, run};
 #[cfg(feature = "emulate")]
@@ -397,6 +400,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         crypto::ROWS,
         machine::ROWS,
         processes::ROWS,
+        injection::ROWS,
         network::ROWS,
         network::PAIRS,
         http::ROWS,

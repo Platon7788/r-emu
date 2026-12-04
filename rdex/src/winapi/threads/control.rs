@@ -6,7 +6,7 @@ use remu64::{Register, Result};
 use super::super::context::{self, GuestContext};
 use super::super::object::{CreateOutcome, finish_create};
 use super::super::virtual_memory;
-use super::super::world::{Row, world_of};
+use super::super::world::{Row, injection, world_of};
 use super::super::{ApiCall, CURRENT_THREAD_HANDLE, ShimAbi};
 use super::{ERROR_INVALID_HANDLE, exit};
 
@@ -102,7 +102,10 @@ fn with_registers<T>(
 
 /// `BOOL GetThreadContext(HANDLE, LPCONTEXT)`. Sets it did not ask for are written too.
 fn get(call: &mut ApiCall<'_>) -> Result<u64> {
-    let at = call.arg(1)?;
+    let (thread, at) = (call.arg_handle(0)?, call.arg(1)?);
+    if injection::with_registers(call, thread, |call| show(call, at))?.is_some() {
+        return Ok(1);
+    }
     let n = match other(call)? {
         Ok(n) => n,
         Err(code) => {
@@ -110,22 +113,25 @@ fn get(call: &mut ApiCall<'_>) -> Result<u64> {
             return Ok(0);
         }
     };
-    let x86 = call.teb_layout().pointer_bytes() == 4;
-    with_registers(call, n, |call| {
-        let engine = call.engine();
-        if x86 {
-            let flags = engine.memory.read_u32(at + context::CONTEXT32_FLAGS)?;
-            let registers = context::capture_x86(engine)?;
-            context::write_full_x86(engine, at, &registers, flags)?;
-            debug_registers(call, at + DEBUG_AT.1, flags, 4, false)
-        } else {
-            let flags = engine.memory.read_u32(at + context::CONTEXT_FLAGS)?;
-            let registers = context::capture(engine)?;
-            context::write_full(engine, at, &registers, flags)?;
-            debug_registers(call, at + DEBUG_AT.0, flags, 8, false)
-        }
-    })?;
+    with_registers(call, n, |call| show(call, at))?;
     Ok(1)
+}
+
+/// Write the engine's registers to the `CONTEXT` at `at`.
+fn show(call: &mut ApiCall<'_>, at: u64) -> Result<()> {
+    let x86 = call.teb_layout().pointer_bytes() == 4;
+    let engine = call.engine();
+    if x86 {
+        let flags = engine.memory.read_u32(at + context::CONTEXT32_FLAGS)?;
+        let registers = context::capture_x86(engine)?;
+        context::write_full_x86(engine, at, &registers, flags)?;
+        debug_registers(call, at + DEBUG_AT.1, flags, 4, false)
+    } else {
+        let flags = engine.memory.read_u32(at + context::CONTEXT_FLAGS)?;
+        let registers = context::capture(engine)?;
+        context::write_full(engine, at, &registers, flags)?;
+        debug_registers(call, at + DEBUG_AT.0, flags, 8, false)
+    }
 }
 
 /// The six debug registers of a `CONTEXT`: all are zero, and nothing else can be set.
@@ -151,14 +157,7 @@ fn debug_registers(
 
 /// `BOOL SetThreadContext(HANDLE, const CONTEXT *)`.
 fn set(call: &mut ApiCall<'_>) -> Result<u64> {
-    let at = call.arg(1)?;
-    let n = match other(call)? {
-        Ok(n) => n,
-        Err(code) => {
-            call.set_last_error(code)?;
-            return Ok(0);
-        }
-    };
+    let (thread, at) = (call.arg_handle(0)?, call.arg(1)?);
     let x86 = call.teb_layout().pointer_bytes() == 4;
     let memory = &call.engine_ref().memory;
     let (context, debug_at, width) = if x86 {
@@ -170,6 +169,16 @@ fn set(call: &mut ApiCall<'_>) -> Result<u64> {
     if context.flags & 0xFFFF & !DEBUG == 0 {
         return Ok(1);
     }
+    if injection::with_registers(call, thread, |call| load(call, &context, x86))?.is_some() {
+        return Ok(1);
+    }
+    let n = match other(call)? {
+        Ok(n) => n,
+        Err(code) => {
+            call.set_last_error(code)?;
+            return Ok(0);
+        }
+    };
     let waits = n.is_none_or(|n| {
         let thread = &call.state().threads().expect("a world's").all[n];
         thread.call.is_some() || thread.wait.is_some()

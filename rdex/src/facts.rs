@@ -526,7 +526,7 @@
 ///
 /// To hear about every such change at one line of your build:
 /// `const _: () = assert!(rdex::facts::FACTS_VERSION == 33);`.
-pub const FACTS_VERSION: u32 = 39;
+pub const FACTS_VERSION: u32 = 40;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -887,7 +887,7 @@ pub use crate::emulate::{
     ApiCalled, Arg, Author, Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment,
     F80, OriginWriter, Place, ProgramFile, Reg, RegisterValue, RegistryValue, ReturnRegisters,
     SavedState, StepRecord, Trace, Traced, TracedOrigin, Truncated, World, WorldConnection,
-    WorldFile, WorldLibrary, WorldProcess, WorldRegistry, Written,
+    WorldFile, WorldLibrary, WorldProcess, WorldRegistry, WorldThread, Written,
 };
 pub use crate::limits::{EMULATE_MAX_ORIGIN, EMULATE_MAX_RETURNED_CEILING, MAX_GUEST_COMMIT};
 pub use crate::pe_process::PeProcess;

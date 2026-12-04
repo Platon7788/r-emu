@@ -1939,3 +1939,32 @@ EXPORT s_codes(unsigned char *out) {
     n[5] = size == 18 && text[17] == 'c';
     return 1;
 }
+
+/* What programs do to another process. */
+NTSYSAPI LONG NTAPI NtWriteVirtualMemory(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
+NTSYSAPI LONG NTAPI NtReadVirtualMemory(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+NTSYSAPI LONG NTAPI NtUnmapViewOfSection(HANDLE, void *);
+
+EXPORT s_injects(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    STARTUPINFOA start = {sizeof start};
+    PROCESS_INFORMATION info;
+    LPTHREAD_START_ROUTINE load;
+    void *image = (void *)(sizeof image == 8 ? (ULONG_PTR)0x40000000 * 5 : 0x400000);
+    char *text;
+    HANDLE own;
+    CreateProcessA(NULL, "notepad.exe", NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &start, &info);
+    own = info.hProcess;
+    load = (LPTHREAD_START_ROUTINE)(void *)LoadLibraryA;
+    text = VirtualAllocEx(own, NULL, 100, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    n[0] = NtWriteVirtualMemory(own, text, "C:/a.dll", 9, NULL);
+    n[1] = NtReadVirtualMemory(own, text, &n[2], 4, NULL);
+    n[3] = NtUnmapViewOfSection(own, image);
+    VirtualAllocEx(own, image, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    NtWriteVirtualMemory(own, image, "MZ", 2, NULL);
+    n[4] = CreateRemoteThread(own, NULL, 0, load, text, 0, NULL) != NULL;
+    n[5] = CreateRemoteThreadEx(own, NULL, 0, load, (void *)1, 0, NULL, NULL) != NULL;
+    n[6] = QueueUserAPC((PAPCFUNC)(void *)load, info.hThread, 2);
+    n[7] = QueueUserAPC((PAPCFUNC)(ULONG_PTR)((char *)image + 0x1000), info.hThread, 3);
+    return 1;
+}

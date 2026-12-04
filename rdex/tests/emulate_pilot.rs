@@ -2096,6 +2096,48 @@ fn hidden_data_is_decoded() {
 }
 
 #[test]
+fn what_is_done_to_another_process_is_told() {
+    let memory = [
+        "CreateProcessA",
+        "NtWriteVirtualMemory",
+        "NtReadVirtualMemory",
+        "NtUnmapViewOfSection",
+        "CreateRemoteThread",
+        "CreateRemoteThreadEx",
+        "QueueUserAPC",
+    ];
+    for (build, run) in with_a_world("s_injects", &memory, ProbeEnding::Returned) {
+        let [process] = &run.processes[..] else {
+            panic!("{}: {:?}", build.name, run.processes);
+        };
+        let mut written = process.written.clone();
+        written.sort_by_key(|(_, bytes)| bytes.len());
+        let [(image, start), (text, bytes)] = &written[..] else {
+            panic!("{}: {:?}", build.name, process.written);
+        };
+        assert_eq!(bytes, b"C:/a.dll\0", "{}", build.name);
+        assert_eq!(start, b"MZ");
+        assert_eq!(
+            numbers(&run),
+            [0, 0, u32::from_le_bytes(*b"C:/a"), 0, 1, 1, 1, 1]
+        );
+        let threads = Vec::from_iter(process.threads.iter().map(|thread| {
+            let function = thread.function.as_deref();
+            (function, thread.va == image + 0x1000, thread.argument)
+        }));
+        let load = Some("LoadLibraryA");
+        let own = [
+            (load, false, *text),
+            (load, false, 1),
+            (load, false, 2),
+            (None, true, 3),
+        ];
+        assert_eq!(threads, own, "{}", build.name);
+        assert!(process.suspended && !process.ran_before);
+    }
+}
+
+#[test]
 fn a_program_walks_its_heap() {
     for run in plain(
         "s_heap_walk",

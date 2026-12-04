@@ -191,6 +191,10 @@ fn compare_all(source: &str, runtime: &str, library: bool, pages: &'static [(&st
             .output()
             .unwrap();
         let file = std::fs::read(&path).unwrap();
+        if source == "others" {
+            // It starts itself.
+            world = world.with_file(r"C:\program.exe", file.clone());
+        }
         let process = PeProcess::from_bytes("program.exe", &file).unwrap();
         let options = EmulateOptions::new();
         let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
@@ -280,6 +284,11 @@ fn programs_go_round_the_usual_functions() {
 #[test]
 fn hidden_data_is_decoded() {
     compare("codes");
+}
+
+#[test]
+fn programs_change_other_processes() {
+    compare("others");
 }
 
 #[test]

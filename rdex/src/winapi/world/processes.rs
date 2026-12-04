@@ -7,8 +7,11 @@ use remu64::Result;
 use remu64::memory::MemoryTrait;
 
 use super::disk::{self, Found, answer};
+use super::injection::Memory;
+#[cfg(feature = "emulate")]
+use super::injection::WorldThread;
 use super::tree::{Done, Failure};
-use super::{Row, encode, grow, program, text, world_of};
+use super::{Row, WorldState, encode, grow, program, text, world_of};
 use crate::winapi::object::CreateOutcome;
 use crate::winapi::record::Record;
 use crate::winapi::{ApiCall, CURRENT_PROCESS_HANDLE, ShimAbi, environment, probe_work};
@@ -63,6 +66,12 @@ pub struct WorldProcess {
     pub folder: String,
     /// It was started suspended and never resumed.
     pub suspended: bool,
+    /// It ran before, and was opened.
+    pub ran_before: bool,
+    /// What the program wrote to its memory, by address; memory it gave back is first.
+    pub written: Vec<(u64, Vec<u8>)>,
+    /// The code that the program started in it. It did not run.
+    pub threads: Vec<WorldThread>,
 }
 
 #[derive(Clone)]
@@ -71,6 +80,9 @@ pub struct WorldProcess {
     expect(dead_code, reason = "read by the run's result (feature emulate)")
 )]
 struct Process {
+    id: u32,
+    ran_before: bool,
+    memory: Option<Memory>,
     path: String,
     command: String,
     folder: String,
@@ -80,9 +92,11 @@ struct Process {
 
 /// What a handle of this module names.
 #[derive(Clone)]
-enum Object {
+pub(super) enum Object {
     Process(usize),
     Thread(usize),
+    /// A thread that the program started in it.
+    Remote(usize),
     /// A list of processes, and the next one to tell of.
     List(Vec<(u32, u32, String)>, usize),
 }
@@ -100,11 +114,17 @@ impl Processes {
 
     #[cfg(feature = "emulate")]
     pub fn named(self) -> Vec<WorldProcess> {
-        let all = self.all.into_iter().map(|process| WorldProcess {
-            path: process.path,
-            command: process.command,
-            folder: process.folder,
-            suspended: process.suspended != 0 && process.exit.is_none(),
+        let all = self.all.into_iter().map(|process| {
+            let (written, threads) = process.memory.map(Memory::told).unwrap_or_default();
+            WorldProcess {
+                path: process.path,
+                command: process.command,
+                folder: process.folder,
+                suspended: process.suspended != 0 && process.exit.is_none(),
+                ran_before: process.ran_before,
+                written,
+                threads,
+            }
         });
         all.collect()
     }
@@ -205,6 +225,9 @@ fn keep(
     let suspended = u32::from(flags & CREATE_SUSPENDED != 0);
     let all = &mut world_of(call).processes.all;
     all.push(Process {
+        id: FIRST_ID + 8 * all.len() as u32,
+        ran_before: false,
+        memory: None,
         path,
         command,
         folder,
@@ -214,8 +237,30 @@ fn keep(
     Ok(all.len() - 1)
 }
 
-fn process_id(number: usize) -> u32 {
-    FIRST_ID + 8 * number as u32
+/// The process that `handle` names, if it is another.
+pub(in crate::winapi) fn process_of(call: &mut ApiCall<'_>, handle: u64) -> Option<usize> {
+    match object(call, handle)? {
+        Object::Process(number) => Some(*number),
+        _ => None,
+    }
+}
+
+/// The process whose first thread `handle` names.
+pub(super) fn thread_of(call: &mut ApiCall<'_>, handle: u64) -> Option<usize> {
+    match object(call, handle)? {
+        Object::Thread(number) => Some(*number),
+        _ => None,
+    }
+}
+
+pub(super) fn memory(world: &mut WorldState, number: usize, width: u64) -> &mut Memory {
+    let memory = &mut world.processes.all[number].memory;
+    memory.get_or_insert_with(|| Memory::new(width))
+}
+
+/// Say what the handle's object `id` is.
+pub(super) fn name(call: &mut ApiCall<'_>, id: u32, object: Object) {
+    world_of(call).processes.objects.insert(id, object);
 }
 
 /// A handle to a new object, which is signalled when process `number` has ended.
@@ -246,7 +291,7 @@ fn create(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         let thread = handle_to(call, number, Object::Thread(number))?;
         let mut record = Record::new(&call.teb_layout());
         record.pointers(&[process, thread]);
-        let id = process_id(number);
+        let id = world_of(call).processes.all[number].id;
         record.numbers(&[id, id + 4]);
         probe_work::write(call.engine(), to, &record.bytes)?;
         Ok(1)
@@ -299,13 +344,19 @@ pub(in crate::winapi) fn facts(
     handle: u64,
     thread: bool,
 ) -> Option<(u64, u32)> {
-    let (number, id) = match object(call, handle)? {
-        Object::Process(number) if !thread => (*number, process_id(*number)),
-        Object::Thread(number) if thread => (*number, process_id(*number) + 4),
+    let (number, more) = match object(call, handle)? {
+        Object::Process(number) if !thread => (*number, 0),
+        Object::Thread(number) if thread => (*number, 4),
+        // It has ended, and nobody knows with what.
+        Object::Remote(number) if thread => {
+            let number = *number;
+            return Some((u64::from(world_of(call).processes.all[number].id) + 6, 0));
+        }
         _ => return None,
     };
-    let exit = world_of(call).processes.all[number].exit;
-    Some((id.into(), exit.unwrap_or(STILL_ACTIVE)))
+    let process = &world_of(call).processes.all[number];
+    let code = process.exit.unwrap_or(STILL_ACTIVE);
+    Some(((process.id + more).into(), code))
 }
 
 fn end(call: &mut ApiCall<'_>, number: usize, code: u32) {
@@ -358,8 +409,25 @@ fn open_process(call: &mut ApiCall<'_>) -> Result<u64> {
     if u64::from(id) == environment::get_current_process_id(call)? {
         return Ok(CURRENT_PROCESS_HANDLE);
     }
-    let count = world_of(call).processes.all.len();
-    if let Some(number) = (0..count).find(|number| process_id(*number) == id) {
+    let mut all = world_of(call).processes.all.iter();
+    if let Some(number) = all.position(|process| process.id == id) {
+        return handle_to(call, number, Object::Process(number));
+    }
+    if id == EXPLORER {
+        // The only one of the user's own.
+        let path = r"C:\Windows\explorer.exe".to_string();
+        let all = &mut world_of(call).processes.all;
+        all.push(Process {
+            id,
+            ran_before: true,
+            memory: None,
+            command: path.clone(),
+            path,
+            folder: r"C:\Windows\system32".into(),
+            suspended: 0,
+            exit: None,
+        });
+        let number = all.len() - 1;
         return handle_to(call, number, Object::Process(number));
     }
     let runs = RUNNING.iter().any(|(known, ..)| *known == id && id != 0);
@@ -380,13 +448,15 @@ pub(super) fn running(call: &mut ApiCall<'_>) -> Result<Vec<(u32, u32, String)>>
     let known = known.map(|(id, parent, name)| (*id, *parent, name.to_string()));
     let mut list = Vec::from_iter(known);
     list.push((id, EXPLORER, file_name(&program).into()));
-    let all = world_of(call).processes.all.iter().zip(0..);
-    let started = all.filter(|(process, _)| process.exit.is_none());
-    list.extend(
-        started.map(|(process, number)| {
-            (process_id(number), id, file_name(&process.path).to_string())
-        }),
-    );
+    for process in &world_of(call).processes.all {
+        match process.exit {
+            None if !process.ran_before => {
+                list.push((process.id, id, file_name(&process.path).into()));
+            }
+            Some(_) => list.retain(|(known, ..)| *known != process.id),
+            None => {}
+        }
+    }
     Ok(list)
 }
 
