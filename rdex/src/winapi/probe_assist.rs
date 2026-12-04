@@ -207,6 +207,8 @@ pub(crate) struct RunRecords {
     pub assist: Option<TrampolineAssist>,
     pub fatal: Option<FatalInterrupt>,
     pub unbound_syscall: Option<UnboundSyscall>,
+    /// The run stopped between two instructions of its own, and can go on.
+    pub paused: bool,
     /// The simulated world, during a run that asked for one.
     pub world: Option<super::world::WorldState>,
     pub crypto: super::world::crypto::Crypto,

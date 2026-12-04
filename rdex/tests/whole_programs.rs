@@ -4,7 +4,7 @@
 #![cfg(all(windows, target_arch = "x86_64", feature = "emulate"))]
 
 use rdex::PeProcess;
-use rdex::emulate::{Call, EmulateLimits, EmulateOptions, EmulationEnvironment, World};
+use rdex::emulate::{Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment, World};
 use rdex::function_probe::{ProbeAbi, ProbeEnding};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -205,7 +205,41 @@ fn compare_all(source: &str, runtime: &str, library: bool, pages: &'static [(&st
             let ours = run.connections.iter().map(|contact| text(&contact.sent));
             assert_eq!(Vec::from_iter(ours), host, "{stopped}");
         }
+        in_pieces(&mut env, &call, &run, &stopped);
     }
+}
+
+/// Run `call` again, stopping and going on from saved states: it must end as `whole`.
+fn in_pieces(env: &mut EmulationEnvironment<'_>, call: &Call, whole: &Emulated, what: &str) {
+    let options = EmulateOptions::new();
+    let piece = whole.steps / 5 + 1;
+    let (mut part, mut steps, mut saved) = (call.clone(), 0, 0);
+    part.limits.max_steps = piece;
+    let last = loop {
+        let run = env.call(&part, &options).unwrap();
+        if !matches!(run.ending, ProbeEnding::StepLimit { .. }) {
+            steps += run.steps;
+            break run;
+        }
+        if let Some(state) = env.save() {
+            part.start.map(|old| env.forget(old));
+            (steps, saved) = (steps + run.steps, saved + 1);
+            part = call.clone().resume(state);
+            part.limits.max_steps = piece;
+        } else {
+            // It stopped in a function that was called back: a little later, then.
+            part.limits.max_steps += piece / 5;
+        }
+    };
+    assert!(saved > 0, "{what}");
+    assert_eq!(last.ending, whole.ending, "{what}");
+    assert_eq!((&last.output, &last.errors), (&whole.output, &whole.errors));
+    assert_eq!(
+        (&last.files, &last.registry),
+        (&whole.files, &whole.registry)
+    );
+    assert_eq!(last.connections, whole.connections, "{what}");
+    assert_eq!(steps, whole.steps, "{what}");
 }
 
 #[test]

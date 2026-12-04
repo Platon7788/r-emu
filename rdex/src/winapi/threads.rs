@@ -5,6 +5,7 @@
 //! function, which learns from [`ApiCall::woken`] how the wait ended.
 
 use std::collections::HashMap;
+use std::num::NonZero;
 
 use remu64::memory::MemoryTrait;
 use remu64::{CpuState, EmulatorError, Register, Result, RunStop};
@@ -106,6 +107,8 @@ pub(crate) struct Threads {
     waits: u64,
     /// The engine was stopped for the threads' sake.
     stopped: bool,
+    /// What is left of the current turn, when a run stopped in it.
+    left: Option<NonZero<usize>>,
     /// The code the current thread ends with.
     ending: Option<u32>,
     /// Whether the program itself runs, not what comes before and after it.
@@ -135,6 +138,27 @@ impl Threads {
     fn others(&self) -> bool {
         let mut all = self.all.iter().enumerate();
         all.any(|(n, thread)| n != self.current && thread.exit.is_none())
+    }
+
+    /// The current thread's thread block.
+    pub fn block(&self) -> Option<u64> {
+        Some(self.all.get(self.current)?.teb)
+    }
+
+    /// The calls that wait are not in the next run's list.
+    pub fn forget_calls(&mut self) {
+        for call in self
+            .all
+            .iter_mut()
+            .filter_map(|thread| thread.call.as_mut())
+        {
+            call.index = None;
+        }
+    }
+
+    /// Whether the run's own thread is the current one.
+    pub fn in_first(&self) -> bool {
+        self.current == 0
     }
 
     /// The current thread's stack, unless it is the run's.
@@ -607,12 +631,28 @@ type RunResult<T> = std::result::Result<T, RunError>;
 
 impl WindowsEnvironment {
     /// How many instructions the run may take at once; 0 is any number.
-    pub(super) fn turn_length(&self) -> usize {
-        let shared = self.state.threads().is_some_and(Threads::others);
-        if shared && self.state.exceptions.is_outermost() {
-            TURN
-        } else {
-            0
+    pub(super) fn turn_length(&mut self) -> usize {
+        let outermost = self.state.exceptions.is_outermost();
+        match self.state.threads_mut() {
+            Some(threads) if outermost && threads.others() => {
+                threads.left.take().map_or(TURN, NonZero::get)
+            }
+            _ => 0,
+        }
+    }
+
+    /// How many instructions the run has taken.
+    pub(super) fn steps(&self) -> u64 {
+        let work = self.state.run_records.work.as_ref();
+        work.map_or(0, |work| work.step.get())
+    }
+
+    /// The run stopped in a turn of `count` that began at step `began`: a run that goes
+    /// on with it has the rest.
+    pub(super) fn keep_turn(&mut self, count: usize, began: u64) {
+        let left = count.saturating_sub((self.steps() - began) as usize);
+        if let Some(threads) = self.state.threads_mut() {
+            threads.left = NonZero::new(left);
         }
     }
 

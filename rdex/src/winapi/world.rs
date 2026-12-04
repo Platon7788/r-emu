@@ -81,7 +81,7 @@ use crate::pe_imports::PeImport;
 #[cfg(feature = "emulate")]
 pub use disk::WorldFile;
 #[cfg(feature = "emulate")]
-pub(crate) use libraries::run;
+pub(crate) use libraries::{Beginning, run};
 #[cfg(feature = "emulate")]
 pub use network::WorldConnection;
 #[cfg(feature = "emulate")]

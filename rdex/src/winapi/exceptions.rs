@@ -3450,6 +3450,7 @@ impl WindowsEnvironment {
         let mut start = start;
         loop {
             let count = self.turn_length();
+            let began = self.steps();
             let (result, last_instruction) = {
                 let mut run = GuestRun {
                     environment: self,
@@ -3503,6 +3504,8 @@ impl WindowsEnvironment {
                         self.state.exceptions.landing = Some(landing);
                         return Ok(RunEnd::Stopped);
                     }
+                    self.state.run_records.paused = self.state.exceptions.is_outermost();
+                    self.keep_turn(count, began);
                     return Ok(RunEnd::Stopped);
                 }
                 Err(error) => {

@@ -186,6 +186,16 @@ pub(super) fn install<'a>(
     Ok((sorted.collect(), exports.collect()))
 }
 
+/// How a run begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Beginning {
+    New,
+    /// In the state another left.
+    After,
+    /// Where another stopped.
+    Resumed,
+}
+
 /// Run the code at `entry` between the libraries' start functions and, if it ends
 /// with `ExitProcess`, the destructors of its slots and their end functions. `program` is the program's first address.
 pub(crate) fn run(
@@ -195,11 +205,16 @@ pub(crate) fn run(
     program: u64,
     entry: u64,
     until: u64,
+    beginning: Beginning,
 ) -> std::result::Result<RunEnd, RunError> {
     let teb = environment.state().teb;
-    let result = run_between(environment, engine, hooks, program, entry, until);
+    let mut paused = false;
+    let place = (program, entry, until);
+    let result = run_between(environment, engine, hooks, place, beginning, &mut paused);
+    let state = environment.state_mut();
     // It may have ended in another thread.
-    environment.state_mut().teb = teb;
+    state.teb = teb;
+    state.run_records.paused = paused;
     result
 }
 
@@ -207,12 +222,20 @@ fn run_between(
     environment: &mut WindowsEnvironment,
     engine: &mut GuestEngine,
     hooks: &mut GuestHooks<'_>,
-    program: u64,
-    entry: u64,
-    until: u64,
+    (program, entry, until): (u64, u64, u64),
+    beginning: Beginning,
+    paused: &mut bool,
 ) -> std::result::Result<RunEnd, RunError> {
     let mut starts = Vec::new();
-    if let Some(world) = &mut environment.state_mut().run_records.world {
+    if beginning != Beginning::New {
+        let state = environment.state_mut();
+        if let Some(threads) = state.threads_mut() {
+            threads.forget_calls();
+            starts = threads.starts.clone();
+            let block = threads.block();
+            state.teb = block.unwrap_or(state.teb);
+        }
+    } else if let Some(world) = &mut environment.state_mut().run_records.world {
         let callbacks = |base| world.callbacks.get(&base).into_iter().flatten();
         for library in &world.libraries {
             let name = format!("a thread-local callback of {}", library.name);
@@ -231,7 +254,8 @@ fn run_between(
         ));
         world.threads.starts = starts.clone();
     }
-    for start in starts.iter().flatten() {
+    let new = starts.iter().flatten();
+    for start in new.filter(|_| beginning == Beginning::New) {
         match environment.tell(engine, hooks, until, start, DLL_PROCESS_ATTACH)? {
             RunEnd::Reached => {}
             stopped => return Ok(stopped),
@@ -244,7 +268,9 @@ fn run_between(
     if let Some(threads) = environment.state_mut().threads_mut() {
         threads.open = false;
     }
-    let world = environment.state_mut().run_records.world.as_mut();
+    let records = &mut environment.state_mut().run_records;
+    let world = records.world.as_mut();
+    *paused = records.paused && world.as_ref().is_none_or(|world| world.exit.is_none());
     let Some(code) = world.and_then(|world| world.exit.take_if(|_| world.ends_libraries)) else {
         return result;
     };

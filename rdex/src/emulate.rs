@@ -31,15 +31,19 @@
 //! [`EmulationEnvironment::origin`] finds the instruction that wrote a byte.
 //!
 //! An environment is built once per process and image. Every call starts from
-//! the state it was built with: nothing is kept between two calls. Like
-//! [`ProbeEnvironment`], it is not `Send`.
+//! the state it was built with, unless it names a [`SavedState`]: prepare a key
+//! once, save, and decrypt many strings [after](Call::after) it. A run that its
+//! step limit stopped can be [gone on](Call::resume) with, on other data. Like
+//! [`ProbeEnvironment`], an environment is not `Send`.
 
 pub use remu64::F80;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cancel::{CancelProbe, Checkpoint};
-use crate::function_probe::run::{Door, ProbeCancelGuard};
+use crate::function_probe::run::{Door, ProbeCancelGuard, Saved};
 use crate::function_probe::watch::{Pick, Watch};
 pub use crate::function_probe::watch::{Reg, RegisterValue, StepRecord};
 use crate::function_probe::{
@@ -178,7 +182,18 @@ pub struct Call {
     pub limits: EmulateLimits,
     /// What the program finds around it; `None` ends the run where it asks.
     pub world: Option<World>,
+    /// Bytes to write before the run starts, whatever the protection there.
+    pub writes: Vec<(u64, Vec<u8>)>,
+    /// What the run starts from; `None` is a new process.
+    pub start: Option<SavedState>,
+    /// Go on with the run that left `start`, and do not call anything.
+    pub resumes: bool,
 }
+
+/// A state of the process, kept in the [`EmulationEnvironment`] that
+/// [saved](EmulationEnvironment::save) it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SavedState(u64);
 
 impl Call {
     /// The function at `entry_va`, without arguments.
@@ -190,6 +205,9 @@ impl Call {
             registers: Vec::new(),
             limits: EmulateLimits::default(),
             world: None,
+            writes: Vec::new(),
+            start: None,
+            resumes: false,
         }
     }
 
@@ -217,6 +235,28 @@ impl Call {
     /// Give the run a simulated world.
     pub fn world(mut self, world: World) -> Self {
         self.world = Some(world);
+        self
+    }
+
+    /// Write `bytes` at `va` first, whatever the protection there. They are not in
+    /// [`Emulated::written`].
+    pub fn write(mut self, va: u64, bytes: impl Into<Vec<u8>>) -> Self {
+        self.writes.push((va, bytes.into()));
+        self
+    }
+
+    /// Call the function in the state another run left: its memory, its heap, its
+    /// threads and its world, which is why this call cannot have a world of its own.
+    pub fn after(mut self, state: SavedState) -> Self {
+        (self.start, self.resumes, self.world) = (Some(state), false, None);
+        self
+    }
+
+    /// Go on where the run that left `state` stopped. This is the call that made it:
+    /// its arguments are not laid out again. [`register`](Self::register) and
+    /// [`write`](Self::write) change the data it goes on with.
+    pub fn resume(mut self, state: SavedState) -> Self {
+        (self.start, self.resumes, self.world) = (Some(state), true, None);
         self
     }
 }
@@ -447,7 +487,11 @@ pub struct Truncated {
 /// An emulated process around one image.
 pub struct EmulationEnvironment<'p> {
     probe: ProbeEnvironment<'p>,
+    saved: BTreeMap<u64, Rc<Saved>>,
 }
+
+/// The number of the next state: an environment must not take another's.
+static NEXT_STATE: AtomicU64 = AtomicU64::new(0);
 
 impl<'p> EmulationEnvironment<'p> {
     /// The environment for running functions of `image` in `process`: a PE the
@@ -458,7 +502,49 @@ impl<'p> EmulationEnvironment<'p> {
         options: &EmulateOptions,
     ) -> Result<Self, ProbeRefusal> {
         let probe = ProbeEnvironment::new_with(process, image, &options.probe)?;
-        Ok(Self { probe })
+        Ok(Self {
+            probe,
+            saved: BTreeMap::new(),
+        })
+    }
+
+    /// Keep the state the last run left, for other calls to start from. It holds the
+    /// pages the run wrote until it is [forgotten](Self::forget).
+    ///
+    /// `None` if the run neither returned nor stopped at its step limit, or stopped
+    /// in a function that the API layer called.
+    pub fn save(&mut self) -> Option<SavedState> {
+        let saved = self.probe.state.save()?;
+        let id = NEXT_STATE.fetch_add(1, Ordering::Relaxed);
+        self.saved.insert(id, Rc::new(saved));
+        Some(SavedState(id))
+    }
+
+    /// Drop a saved state.
+    pub fn forget(&mut self, state: SavedState) {
+        self.saved.remove(&state.0);
+    }
+
+    /// The state `call` starts from.
+    fn start(&self, call: &Call) -> Result<Option<Rc<Saved>>, ProbeRefusal> {
+        let Some(state) = call.start else {
+            return Ok(None);
+        };
+        let saved = self.saved.get(&state.0);
+        let buffers = call.args.iter().filter(|arg| arg.is_memory()).count();
+        let reason = match saved {
+            None => "this environment has no such state",
+            Some(_) if call.world.is_some() => "it has its own world",
+            Some(saved) => match &saved.point {
+                None if call.resumes => "its run returned",
+                Some(point) if call.resumes && point.buffers.len() != buffers => {
+                    "another call made it"
+                }
+                _ if !call.resumes && !saved.in_first_thread() => "another thread was running",
+                _ => return Ok(Some(Rc::clone(saved))),
+            },
+        };
+        Err(ProbeRefusal::StateNotUsable { reason })
     }
 
     /// Run `call` once. A cancel is [`ProbeRefusal::Cancelled`], never a
@@ -544,7 +630,7 @@ impl<'p> EmulationEnvironment<'p> {
             .filter_map(|(.., by)| by.filter(|by| !by.api))
             .map(|by| (by.step, by.element))
             .collect();
-        let mut records = std::collections::BTreeMap::new();
+        let mut records = BTreeMap::new();
         if let Some(&(last, _)) = wanted.last() {
             call.limits.max_steps = last;
             let keys = wanted.clone();
@@ -622,6 +708,7 @@ impl<'p> EmulationEnvironment<'p> {
             return Err(ProbeRefusal::RegisterNotSettable { register });
         }
 
+        let from = self.start(call)?;
         let process = self.probe.process;
         let guard = ProbeCancelGuard {
             state: &mut self.probe.state,
@@ -631,8 +718,12 @@ impl<'p> EmulationEnvironment<'p> {
         let mut buffers: Vec<(u64, u64, &[u8])> = Vec::new();
         let mut base = None;
         let modules = call.world.as_ref().map_or(0, World::room);
-        if !contents.is_empty() || call.world.is_some() {
-            guard.state.restore();
+        let resumed = from.as_ref().filter(|_| call.resumes);
+        if let Some(point) = resumed.and_then(|from| from.point.as_ref()) {
+            let places = point.buffers.iter();
+            buffers.extend(places.map(|(va, size)| (*va, *size, &[][..])));
+        } else if !contents.is_empty() || call.world.is_some() {
+            guard.state.restore_to(from.as_deref());
             let mut room = contents.iter().map(|arg| mapped(arg) + PAGE).sum::<u64>() + PAGE;
             if call.world.is_some() {
                 room += modules + MODULE_ALIGNMENT;
@@ -685,6 +776,8 @@ impl<'p> EmulationEnvironment<'p> {
             watch: Some(Watch::new(pick, EMULATE_MAX_TRACE)),
             written: written_by,
             world: base.zip(call.world.as_ref()),
+            from: from.map(|from| (from, call.resumes)),
+            writes: &call.writes,
             out: None,
         };
         let report = guard.state.probe(

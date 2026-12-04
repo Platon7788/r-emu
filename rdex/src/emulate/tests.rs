@@ -87,6 +87,83 @@ fn a_run_leaves_no_movable_memory_to_the_next() {
 }
 
 #[test]
+fn a_call_starts_from_the_state_another_left() {
+    for wide in [false, true] {
+        // add dword ptr [rsi], 2; mov eax, [rsi]; ret
+        let process = process(wide, &[0x83, 0x06, 2, 0x8B, 0x06, 0xC3], None);
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        assert_eq!(env.save(), None);
+        let first = env
+            .call(&call(&process).arg(Arg::buffer([40, 0, 0, 0])), &options)
+            .unwrap();
+        assert_ne!(first.ending, ProbeEnding::Returned);
+        assert_eq!(env.save(), None);
+
+        let stack = env.probe.state.engine().reg_read(remu64::Register::RSP) & !0xFFF;
+        let call = call(&process).register(6, stack);
+        let mut add = |from: Option<SavedState>, value: Option<u8>| {
+            let mut call = call.clone();
+            call.start = from;
+            call.writes.extend(value.map(|v| (stack, vec![v, 0, 0, 0])));
+            let run = env.call(&call, &options).unwrap();
+            (run.result.unwrap().rax, env.save().unwrap())
+        };
+        let (value, one) = add(None, Some(5));
+        assert_eq!(value, 7);
+        let (value, two) = add(Some(one), None);
+        assert_eq!(value, 9);
+        assert_eq!(add(Some(two), None).0, 11);
+        assert_eq!(add(Some(one), None).0, 9);
+        assert_eq!(add(Some(one), Some(30)).0, 32);
+
+        let refuses = |env: &mut EmulationEnvironment<'_>, call: &Call| {
+            let answer = env.call(call, &options);
+            assert!(matches!(answer, Err(ProbeRefusal::StateNotUsable { .. })));
+        };
+        refuses(&mut env, &call.clone().resume(one));
+        refuses(&mut env, &call.clone().after(one).world(World::default()));
+        env.forget(one);
+        refuses(&mut env, &call.clone().after(one));
+    }
+}
+
+#[test]
+fn a_run_goes_on_where_it_stopped() {
+    for wide in [false, true] {
+        // add eax, ecx; dec ecx; jnz -6; ret, the 32-bit `dec` as `FF /1`.
+        let process = process(wide, &[0x01, 0xC8, 0xFF, 0xC9, 0x75, 0xFA, 0xC3], None);
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        let call = call(&process).register(0, 0).register(1, 10);
+        let whole = env.call(&call, &options).unwrap();
+        assert_eq!(whole.result.unwrap().rax, 55);
+        for steps in 0..whole.steps {
+            let mut short = call.clone();
+            short.limits.max_steps = steps;
+            let first = env.call(&short, &options).unwrap();
+            assert_eq!(first.steps, steps);
+            let state = env.save().unwrap();
+            let mut rest = call.clone();
+            rest.registers.clear();
+            let rest = rest.resume(state);
+            for _ in 0..2 {
+                let last = env.call(&rest, &options).unwrap();
+                assert_eq!(last.steps, whole.steps - steps);
+                assert_eq!(last.result, whole.result);
+                assert_eq!(last.sp_delta, whole.sp_delta);
+                // Something else in between changes nothing.
+                env.call(&call, &options).unwrap();
+            }
+            if steps == 0 {
+                let last = env.call(&rest.register(1, 2), &options).unwrap();
+                assert_eq!(last.result.unwrap().rax, 3);
+            }
+        }
+    }
+}
+
+#[test]
 fn st0_is_given_only_when_it_is_occupied() {
     for wide in [false, true] {
         let answer = |code: &[u8]| {

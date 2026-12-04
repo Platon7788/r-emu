@@ -1077,6 +1077,12 @@ pub enum ProbeRefusal {
     },
     /// The environment cannot be built or used.
     EnvironmentNotReady(EnvironmentCause),
+    /// The call cannot start from the saved state it names.
+    #[non_exhaustive]
+    StateNotUsable {
+        /// Why.
+        reason: &'static str,
+    },
     /// This input's frame or sentinel words could not be laid out. The
     /// reusable environment itself is still valid.
     #[non_exhaustive]

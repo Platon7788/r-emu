@@ -29,6 +29,7 @@ use crate::limits::{
 };
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory};
 use crate::pe_image::PeImage;
+use crate::process_trait::ModuleInfo;
 use crate::process_trait::{DynamicFunctionTable, ProcessArchitecture, VmMemory};
 use crate::tracer::InstructionTracer;
 use crate::win32_call::{Abi, Win32Argument, setup_win32_call};
@@ -143,6 +144,10 @@ pub(crate) struct Door<'a> {
     /// Where the simulated world's module handles go and what is in it, when the
     /// run has a world.
     pub world: Option<(u64, &'a world::World)>,
+    /// The state the run starts from, and whether it goes on with the run that left it.
+    pub from: Option<(std::rc::Rc<Saved>, bool)>,
+    /// Bytes to write first.
+    pub writes: &'a [(u64, Vec<u8>)],
     pub out: Option<DoorRun>,
 }
 
@@ -182,6 +187,8 @@ pub(crate) struct EnvState<'p> {
     /// The TEB's range.
     teb: (u64, u64),
     pub(crate) snapshot: Snapshot,
+    /// How the last run ended, if another can start there.
+    ended: Option<Ended>,
     unbound: BTreeMap<u64, u64>,
     bound_iat: BTreeSet<u64>,
     unreadable_modules: Vec<(u64, u64, Refusal)>,
@@ -189,6 +196,37 @@ pub(crate) struct EnvState<'p> {
     disk_images: Option<crate::disk_image::DiskImageOptions>,
     helper_cache: Option<HelperCache>,
     disk_cache: Option<DiskCache>,
+}
+
+struct Ended {
+    /// The registers before the call that returned.
+    before: Option<CpuState>,
+    /// Where a run that did not return stopped.
+    point: Option<Point>,
+}
+
+/// Where a run stopped.
+#[derive(Clone)]
+pub(crate) struct Point {
+    rip: u64,
+    entry_sp: u64,
+    /// The addresses and mapped sizes of its buffer arguments.
+    pub buffers: Vec<(u64, u64)>,
+    last_instruction: Option<iced_x86::Instruction>,
+}
+
+/// What a run left, for others to start from.
+pub(crate) struct Saved {
+    snapshot: Snapshot,
+    pub point: Option<Point>,
+}
+
+impl Saved {
+    /// Whether the run's own thread was the current one.
+    pub fn in_first_thread(&self) -> bool {
+        let world = self.snapshot.run_records.world.as_ref();
+        world.is_none_or(|world| world.threads.in_first())
+    }
 }
 
 struct HelperCache {
@@ -246,10 +284,19 @@ pub(crate) struct Snapshot {
     run_records: RunRecords,
     /// How many modules the process has; a run's world adds its own.
     modules: usize,
+    more_modules: Vec<ModuleInfo>,
     pub(crate) unwind_bases: BTreeSet<u64>,
 }
 
 impl Snapshot {
+    /// Keep what is particular to one run of `first`'s environment.
+    fn follow(&mut self, first: &Snapshot, state: &WinEnvState) {
+        self.modules = first.modules;
+        self.more_modules = state.modules[first.modules..].to_vec();
+        // Another run may have had other modules at the same addresses.
+        self.unwind_bases = first.unwind_bases.clone();
+    }
+
     fn take(engine: &GuestEngine, state: &WinEnvState, peb: Option<(u64, u64)>) -> Snapshot {
         // Freeze the installed environment as the backing of a fresh
         // page-granular overlay. Cloning the installed overlay directly
@@ -263,6 +310,14 @@ impl Snapshot {
                 .begin_write_watch(base)
                 .expect("the executor watched this page");
         }
+        Self::take_over(memory, engine, state)
+    }
+
+    fn take_over(
+        memory: CowMemory<VmMemory>,
+        engine: &GuestEngine,
+        state: &WinEnvState,
+    ) -> Snapshot {
         // By name, so that a new field cannot be forgotten.
         let WinEnvState {
             run_records,
@@ -297,6 +352,7 @@ impl Snapshot {
             exceptions: exceptions.clone(),
             run_records: run_records.clone(),
             modules: modules.len(),
+            more_modules: Vec::new(),
             unwind_bases: unwind_tables.keys().copied().collect(),
         }
     }
@@ -316,6 +372,7 @@ impl Snapshot {
         state.exceptions = self.exceptions.clone();
         state.run_records = self.run_records.clone();
         state.modules.truncate(self.modules);
+        state.modules.extend_from_slice(&self.more_modules);
         state
             .unwind_tables
             .retain(|base, _| self.unwind_bases.contains(base));
@@ -515,6 +572,7 @@ impl<'p> ProbeEnvironment<'p> {
                 program_entry: image.entry_point(),
                 teb: (teb, teb + layout.teb().size),
                 snapshot,
+                ended: None,
                 unbound: bound.unbound,
                 bound_iat,
                 pop_catalog,
@@ -562,16 +620,44 @@ fn image_key(image: &PeImage, checkpoint: &Checkpoint<'_>) -> Result<Vec<u8>, Pr
 
 impl<'p> EnvState<'p> {
     /// The engine and the environment's state, restored to the snapshot.
+    #[cfg(test)]
     pub(crate) fn restore(&mut self) {
+        self.restore_to(None);
+    }
+
+    /// Where the last run ended, for others to start there.
+    pub(crate) fn save(&self) -> Option<Saved> {
+        let ended = self.ended.as_ref()?;
+        let environment = self.executor.environment.as_ref().expect("installed");
+        let engine = &self.executor.vm_context.engine;
+        let mut snapshot = Snapshot::take_over(engine.memory.clone(), engine, environment.state());
+        snapshot.follow(&self.snapshot, environment.state());
+        if let Some(cpu) = &ended.before {
+            snapshot.cpu = cpu.clone();
+            snapshot.cpu.tsc = engine.cpu.tsc;
+            snapshot.cpu.mxcsr = engine.cpu.mxcsr;
+            snapshot.cpu.fpu.control_word = engine.cpu.fpu.control_word;
+        }
+        Some(Saved {
+            snapshot,
+            point: ended.point.clone(),
+        })
+    }
+
+    /// The same, or restored to what another run left.
+    pub(crate) fn restore_to(&mut self, saved: Option<&Saved>) {
+        self.ended = None;
         let environment = self
             .executor
             .environment
             .as_mut()
             .expect("the environment was installed at build");
-        self.snapshot.restore(
-            &mut self.executor.vm_context.engine,
-            environment.state_mut(),
-        );
+        saved
+            .map_or(&self.snapshot, |saved| &saved.snapshot)
+            .restore(
+                &mut self.executor.vm_context.engine,
+                environment.state_mut(),
+            );
     }
 
     /// Where `size` bytes can be mapped for the next run.
@@ -614,6 +700,127 @@ impl<'p> EnvState<'p> {
         self.executable
             .iter()
             .any(|&(start, end)| start <= va && va < end)
+    }
+
+    /// Set the registers and lay the frame of a call. Gives the stack pointer at the
+    /// entry and the sentinel words above the arguments.
+    fn lay_frame(
+        &mut self,
+        input: &ProbeInput<'_>,
+        return_address: u64,
+    ) -> Result<(u64, Vec<u64>), ProbeRefusal> {
+        let width = self.width;
+        let gprs = match width {
+            AddressWidth::Bits32 => 8,
+            AddressWidth::Bits64 => 16,
+        };
+
+        // Step 3 before step 2: every register takes its sentinel, then the
+        // marshaller overwrites the argument registers.
+        let gpr_values: Vec<u64> = (0..gprs as u8)
+            .map(|n| self.entry_value(&input.sentinels, n))
+            .collect();
+        let xmm_values: Vec<u128> = (0..gprs as u8)
+            .map(|k| {
+                input
+                    .sentinels
+                    .xmm
+                    .iter()
+                    .find(|(register, _)| *register == k)
+                    .map_or(xmm_sentinel(k), |(_, value)| *value)
+            })
+            .collect();
+        let mut slot_values: Vec<(ProbeArg, Option<u64>)> = Vec::new();
+        let mut slot = 0u8;
+        for arg in &input.args {
+            let consumed = match (arg, width) {
+                (ProbeArg::Int64Pair(_) | ProbeArg::Double(_), AddressWidth::Bits32) => 2,
+                _ => 1,
+            };
+            let sentinel = matches!(arg, ProbeArg::Sentinel)
+                .then(|| self.entry_value(&input.sentinels, ARG_SLOT_BASE + slot));
+            slot_values.push((*arg, sentinel));
+            slot += consumed;
+        }
+
+        let vm = &mut self.executor.vm_context;
+        for (n, value) in gpr_values.iter().enumerate() {
+            if n != RSP_NUMBER {
+                vm.engine.reg_write(GPRS[n], *value);
+            }
+        }
+        for (k, value) in xmm_values.iter().enumerate() {
+            vm.engine.xmm_write(XMMS[k], *value);
+        }
+        vm.engine.reg_write(Register::RFLAGS, 0x202);
+
+        let (entry_sp, words_at, word_bytes) = match width {
+            AddressWidth::Bits64 => {
+                let args: Vec<ArgumentType> = slot_values
+                    .iter()
+                    .map(|(arg, sentinel)| match arg {
+                        ProbeArg::Int(value) | ProbeArg::Int64Pair(value) => {
+                            ArgumentType::Integer(*value)
+                        }
+                        ProbeArg::Float(bits) => ArgumentType::Float32(f32::from_bits(*bits)),
+                        ProbeArg::Double(bits) => ArgumentType::Float(f64::from_bits(*bits)),
+                        _ => ArgumentType::Integer(sentinel.unwrap_or_default()),
+                    })
+                    .collect();
+                let stack_args = args.len().saturating_sub(4) as u64;
+                CallingConvention::setup_fastcall(vm, args, return_address, ReturnKind::InRegister)
+                    .map_err(|e| frame_failure("laying the Win64 frame", e))?;
+                let entry_sp = vm.engine.reg_read(Register::RSP);
+                (entry_sp, entry_sp + 0x28 + 8 * stack_args, 8)
+            }
+            AddressWidth::Bits32 => {
+                let abi = match input.abi {
+                    ProbeAbi::Cdecl => Abi::Cdecl32,
+                    ProbeAbi::Stdcall => Abi::Stdcall32,
+                    ProbeAbi::Fastcall => Abi::Fastcall32,
+                    ProbeAbi::Thiscall => Abi::Thiscall32,
+                    ProbeAbi::Win64 => {
+                        return Err(ProbeRefusal::AbiNotForWidth {
+                            abi: input.abi,
+                            width,
+                        });
+                    }
+                };
+                let args: Vec<Win32Argument> = slot_values
+                    .iter()
+                    .map(|(arg, sentinel)| match arg {
+                        ProbeArg::Int(value) => Win32Argument::Integer(*value as u32),
+                        ProbeArg::Int64Pair(value) => Win32Argument::Integer64(*value),
+                        ProbeArg::Float(bits) => Win32Argument::Float(f32::from_bits(*bits)),
+                        ProbeArg::Double(bits) => Win32Argument::Double(f64::from_bits(*bits)),
+                        _ => Win32Argument::Integer(sentinel.unwrap_or_default() as u32),
+                    })
+                    .collect();
+                let marshalled =
+                    setup_win32_call(vm, abi, args, return_address, ReturnKind::InRegister)
+                        .map_err(|e| frame_failure("laying the 32-bit frame", e))?;
+                (
+                    marshalled.entry_esp,
+                    marshalled.entry_esp + 4 + marshalled.argument_bytes,
+                    4,
+                )
+            }
+        };
+
+        let mut stack_entry = Vec::new();
+        for k in 0..input.sentinels.stack_words {
+            let value = self.entry_value(&input.sentinels, STACK_SLOT_BASE + k as u8);
+            stack_entry.push(value);
+            let at = words_at + u64::from(k) * word_bytes;
+            self.write_word(at, value, word_bytes)?;
+        }
+        if width == AddressWidth::Bits64 {
+            for h in 0..4u8 {
+                let value = plain_sentinel(HOME_SLOT_BASE + h) + self.sentinel_base;
+                self.write_word(entry_sp + 8 + 8 * u64::from(h), value, 8)?;
+            }
+        }
+        Ok((entry_sp, stack_entry))
     }
 
     /// The refusals of §2.3 step 1, in order.
@@ -717,126 +924,31 @@ impl<'p> EnvState<'p> {
         options: &ProbeOptions,
         mut door: Option<&mut Door<'_>>,
     ) -> Result<ProbeReport, ProbeRefusal> {
-        self.restore();
+        let from = door.as_ref().and_then(|door| door.from.clone());
+        self.restore_to(from.as_ref().map(|(saved, _)| &**saved));
         self.refuse(input)?;
         let width = self.width;
-        let gprs = match width {
-            AddressWidth::Bits32 => 8,
-            AddressWidth::Bits64 => 16,
-        };
-
-        // Step 3 before step 2: every register takes its sentinel, then the
-        // marshaller overwrites the argument registers.
-        let gpr_values: Vec<u64> = (0..gprs as u8)
-            .map(|n| self.entry_value(&input.sentinels, n))
-            .collect();
-        let xmm_values: Vec<u128> = (0..gprs as u8)
-            .map(|k| {
-                input
-                    .sentinels
-                    .xmm
-                    .iter()
-                    .find(|(register, _)| *register == k)
-                    .map_or(xmm_sentinel(k), |(_, value)| *value)
-            })
-            .collect();
-        let mut slot_values: Vec<(ProbeArg, Option<u64>)> = Vec::new();
-        let mut slot = 0u8;
-        for arg in &input.args {
-            let consumed = match (arg, width) {
-                (ProbeArg::Int64Pair(_) | ProbeArg::Double(_), AddressWidth::Bits32) => 2,
-                _ => 1,
-            };
-            let sentinel = matches!(arg, ProbeArg::Sentinel)
-                .then(|| self.entry_value(&input.sentinels, ARG_SLOT_BASE + slot));
-            slot_values.push((*arg, sentinel));
-            slot += consumed;
-        }
-
+        let before = door.is_some().then(|| self.engine().cpu.clone());
         let return_address = self.executor.vm_context.layout.return_sentinel();
-        let vm = &mut self.executor.vm_context;
-        for (n, value) in gpr_values.iter().enumerate() {
-            if n != RSP_NUMBER {
-                vm.engine.reg_write(GPRS[n], *value);
-            }
-        }
-        for (k, value) in xmm_values.iter().enumerate() {
-            vm.engine.xmm_write(XMMS[k], *value);
-        }
-        vm.engine.reg_write(Register::RFLAGS, 0x202);
-
-        let (entry_sp, words_at, word_bytes) = match width {
-            AddressWidth::Bits64 => {
-                let args: Vec<ArgumentType> = slot_values
-                    .iter()
-                    .map(|(arg, sentinel)| match arg {
-                        ProbeArg::Int(value) | ProbeArg::Int64Pair(value) => {
-                            ArgumentType::Integer(*value)
-                        }
-                        ProbeArg::Float(bits) => ArgumentType::Float32(f32::from_bits(*bits)),
-                        ProbeArg::Double(bits) => ArgumentType::Float(f64::from_bits(*bits)),
-                        _ => ArgumentType::Integer(sentinel.unwrap_or_default()),
-                    })
-                    .collect();
-                let stack_args = args.len().saturating_sub(4) as u64;
-                CallingConvention::setup_fastcall(vm, args, return_address, ReturnKind::InRegister)
-                    .map_err(|e| frame_failure("laying the Win64 frame", e))?;
-                let entry_sp = vm.engine.reg_read(Register::RSP);
-                (entry_sp, entry_sp + 0x28 + 8 * stack_args, 8)
-            }
-            AddressWidth::Bits32 => {
-                let abi = match input.abi {
-                    ProbeAbi::Cdecl => Abi::Cdecl32,
-                    ProbeAbi::Stdcall => Abi::Stdcall32,
-                    ProbeAbi::Fastcall => Abi::Fastcall32,
-                    ProbeAbi::Thiscall => Abi::Thiscall32,
-                    ProbeAbi::Win64 => {
-                        return Err(ProbeRefusal::AbiNotForWidth {
-                            abi: input.abi,
-                            width,
-                        });
-                    }
-                };
-                let args: Vec<Win32Argument> = slot_values
-                    .iter()
-                    .map(|(arg, sentinel)| match arg {
-                        ProbeArg::Int(value) => Win32Argument::Integer(*value as u32),
-                        ProbeArg::Int64Pair(value) => Win32Argument::Integer64(*value),
-                        ProbeArg::Float(bits) => Win32Argument::Float(f32::from_bits(*bits)),
-                        ProbeArg::Double(bits) => Win32Argument::Double(f64::from_bits(*bits)),
-                        _ => Win32Argument::Integer(sentinel.unwrap_or_default() as u32),
-                    })
-                    .collect();
-                let marshalled =
-                    setup_win32_call(vm, abi, args, return_address, ReturnKind::InRegister)
-                        .map_err(|e| frame_failure("laying the 32-bit frame", e))?;
-                (
-                    marshalled.entry_esp,
-                    marshalled.entry_esp + 4 + marshalled.argument_bytes,
-                    4,
-                )
-            }
+        let resumed = from
+            .as_ref()
+            .and_then(|(saved, resumes)| saved.point.as_ref().filter(|_| *resumes));
+        let (entry_sp, stack_entry) = match resumed {
+            Some(point) => (point.entry_sp, Vec::new()),
+            None => self.lay_frame(input, return_address)?,
         };
-
-        let mut stack_entry = Vec::new();
-        for k in 0..input.sentinels.stack_words {
-            let value = self.entry_value(&input.sentinels, STACK_SLOT_BASE + k as u8);
-            stack_entry.push(value);
-            let at = words_at + u64::from(k) * word_bytes;
-            self.write_word(at, value, word_bytes)?;
-        }
-        if width == AddressWidth::Bits64 {
-            for h in 0..4u8 {
-                let value = plain_sentinel(HOME_SLOT_BASE + h) + self.sentinel_base;
-                self.write_word(entry_sp + 8 + 8 * u64::from(h), value, 8)?;
-            }
-        }
         if let Some(door) = &door {
             let engine = &mut self.executor.vm_context.engine;
             for (number, value) in door.registers {
                 engine.reg_write(GPRS[usize::from(*number)], at_width(*value, width));
             }
-            for (va, size, bytes) in &door.buffers {
+            for (va, bytes) in door.writes {
+                engine
+                    .memory
+                    .write_code(*va, bytes)
+                    .map_err(|e| frame_failure("writing into the state", e))?;
+            }
+            for (va, size, bytes) in door.buffers.iter().filter(|_| resumed.is_none()) {
                 engine
                     .memory
                     .map(*va, *size as usize, Permission::READ | Permission::WRITE)
@@ -851,7 +963,8 @@ impl<'p> EnvState<'p> {
         let state = environment.state_mut();
         let program = self.image.0;
         let own_data = self.thread_data.clone().map(|data| (program, data));
-        let mut thread_data = Vec::from_iter(own_data.filter(|_| door.is_some()));
+        let new = door.is_some() && from.is_none();
+        let mut thread_data = Vec::from_iter(own_data.filter(|_| new));
         if let Some((base, own)) = door.as_ref().and_then(|door| door.world) {
             let peb = self.peb.map(|(start, _)| start);
             let imports = slots.iter();
@@ -863,9 +976,10 @@ impl<'p> EnvState<'p> {
                 .map_err(|e| frame_failure("laying out the simulated world", e))?;
         }
         let engine = &mut self.executor.vm_context.engine;
-        let new_data = thread_data::install(engine, state, self.teb.0, program, &thread_data)
-            .map_err(|e| frame_failure("laying out thread-local data", e))?;
-        if let Some(world) = &mut state.run_records.world {
+        let new_data = from.is_none()
+            && thread_data::install(engine, state, self.teb.0, program, &thread_data)
+                .map_err(|e| frame_failure("laying out thread-local data", e))?;
+        if let Some(world) = state.run_records.world.as_mut().filter(|_| from.is_none()) {
             world.threads.data = new_data.then(|| thread_data.clone());
             let starts = self.program_entry == Some(input.entry_va);
             thread_data.retain(|(base, _)| starts || *base != program);
@@ -916,7 +1030,8 @@ impl<'p> EnvState<'p> {
         let config_digest = (helper_digest, disk_digest);
         // Step 4: the run.
         let engine = &mut self.executor.vm_context.engine;
-        engine.reg_write(Register::RIP, input.entry_va);
+        let entry = resumed.map_or(input.entry_va, |point| point.rip);
+        engine.reg_write(Register::RIP, entry);
         let layout = self.executor.vm_context.layout;
         let regions = Regions {
             arena: (self.arena_base, self.arena_base + ARENA_BYTES),
@@ -940,7 +1055,7 @@ impl<'p> EnvState<'p> {
             let _ = work.trail.set(Mutex::new(trail));
         }
         let watch = door.as_mut().and_then(|door| door.watch.take());
-        let (outcome, record, assist, fatal, syscall, watch) = {
+        let (outcome, record, assist, fatal, syscall, watch, last_instruction) = {
             let mut hooks = ProbeHooks {
                 inner: ExecutionHooks::new(process, &mut self.tracer, None),
                 limits: input.limits,
@@ -960,8 +1075,8 @@ impl<'p> EnvState<'p> {
                 hits: Vec::new(),
                 next_hit: 0,
                 calls_truncated: 0,
-                last_hit_site: input.entry_va,
-                last_instruction: None,
+                last_hit_site: entry,
+                last_instruction: resumed.and_then(|point| point.last_instruction),
                 width,
                 trampoline_band: (layout.trampolines().base, layout.trampolines().end()),
                 bound_iat: &self.bound_iat,
@@ -998,7 +1113,11 @@ impl<'p> EnvState<'p> {
             assist.preconditions = prepared.preconditions;
             environment.state_mut().run_records.assist = Some(assist);
             let engine = &mut self.executor.vm_context.engine;
-            let entry = input.entry_va;
+            let beginning = match (&from, resumed) {
+                (None, _) => world::Beginning::New,
+                (_, None) => world::Beginning::After,
+                _ => world::Beginning::Resumed,
+            };
             let result = world::run(
                 environment,
                 engine,
@@ -1006,6 +1125,7 @@ impl<'p> EnvState<'p> {
                 self.image.0,
                 entry,
                 return_address,
+                beginning,
             );
             if result.is_ok() {
                 hooks.complete_write();
@@ -1050,6 +1170,7 @@ impl<'p> EnvState<'p> {
                 environment.state_mut().run_records.fatal.take(),
                 environment.state_mut().run_records.unbound_syscall.take(),
                 hooks.watch,
+                hooks.last_instruction,
             )
         };
 
@@ -1337,6 +1458,21 @@ impl<'p> EnvState<'p> {
                 },
             }
         };
+
+        let returned = ending == ProbeEnding::Returned;
+        let paused = matches!(ending, ProbeEnding::StepLimit { .. }) && records.paused;
+        if let Some(door) = door.filter(|_| returned || paused) {
+            let buffers = door.buffers.iter().map(|(va, size, _)| (*va, *size));
+            self.ended = Some(Ended {
+                before: before.filter(|_| returned),
+                point: paused.then(|| Point {
+                    rip,
+                    entry_sp,
+                    buffers: buffers.collect(),
+                    last_instruction,
+                }),
+            });
+        }
 
         let mut findings = Diagnostics::default();
         for (start, end, finding) in &self.unreadable_modules {
