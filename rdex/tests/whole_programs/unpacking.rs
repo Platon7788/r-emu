@@ -1,6 +1,6 @@
 //! Packed programs, unpacked by running them.
 
-use super::runtime_libraries;
+use super::{of_windows, runtime_libraries};
 use rdex::PeProcess;
 use rdex::emulate::{Call, EmulateLimits, EmulateOptions, EmulationEnvironment, World};
 use rdex::function_probe::{ProbeAbi, ProbeEnding};
@@ -253,6 +253,10 @@ fn an_unpacked_program_runs_as_the_one_that_was_packed() {
         if runtime == "/MD" {
             for (name, file) in runtime_libraries(width) {
                 world = world.with_library(name, file);
+            }
+        } else {
+            for name in ["ntdll.dll", "kernel32.dll", "KernelBase.dll"] {
+                world = world.with_system_library(name, of_windows(width, name));
             }
         }
         let call = Call::new(process.entry_point().unwrap(), abi)

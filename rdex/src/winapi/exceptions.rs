@@ -1709,6 +1709,10 @@ impl HookManager<CowMemory<VmMemory>> for GuestRun<'_> {
         address: u64,
         size: usize,
     ) -> Result<remu64::HookAction> {
+        #[cfg(feature = "emulate")]
+        if self.environment.enters_system(engine, address)? {
+            return Ok(remu64::HookAction::Stop);
+        }
         self.last_instruction = Some((address, size));
         self.rest.on_code(engine, address, size)
     }
@@ -3460,6 +3464,11 @@ impl WindowsEnvironment {
                 let result = engine.emu_start_with_reason(start, until, 0, count, &mut run);
                 (result, run.last_instruction)
             };
+            if let Some(rip) = self.state.run_records.redirected.take() {
+                self.keep_turn(count, began);
+                start = rip;
+                continue;
+            }
             if let Ok(stop) = result
                 && !self.state.exceptions.has_pending_landing()
             {

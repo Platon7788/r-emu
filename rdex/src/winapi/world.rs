@@ -54,6 +54,8 @@ mod registry;
 mod security;
 mod services;
 pub(super) mod sids;
+#[cfg(feature = "emulate")]
+mod system;
 mod transfers;
 mod tree;
 mod ui_languages;
@@ -160,6 +162,8 @@ pub struct World {
     /// Libraries whose own code runs, by file name. Without them, only the
     /// functions rdex models can be called.
     pub libraries: BTreeMap<String, Vec<u8>>,
+    /// Windows' own libraries, by file name: see [`with_system_library`](Self::with_system_library).
+    pub system: BTreeMap<String, Vec<u8>>,
     /// Servers it can reach, as `name:port` or `name:port/page`, and what each one sends. Without any, it
     /// has no network.
     pub servers: BTreeMap<String, Vec<u8>>,
@@ -192,6 +196,23 @@ impl World {
     /// file. Most programs need that one and `vcruntime140.dll`.
     pub fn with_library(mut self, name: impl Into<String>, file: impl Into<Vec<u8>>) -> Self {
         self.libraries.insert(name.into(), file.into());
+        self
+    }
+
+    /// Add one of Windows' own libraries by its file name, such as `kernel32.dll`, and
+    /// what is in the file. The program finds it in memory as on Windows, and rdex
+    /// answers the calls of its functions: its code does not run.
+    ///
+    /// Packed programs and shellcode look for functions through the loader's lists,
+    /// and read these libraries. They need `ntdll.dll`, `kernel32.dll` and
+    /// `KernelBase.dll` of the program's own width. Without any, reading the lists
+    /// ends the run by name.
+    pub fn with_system_library(
+        mut self,
+        name: impl Into<String>,
+        file: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.system.insert(name.into(), file.into());
         self
     }
 
@@ -254,6 +275,8 @@ pub(crate) struct WorldState {
     security: Security,
     #[cfg(feature = "emulate")]
     libraries: Vec<WorldLibrary>,
+    #[cfg(feature = "emulate")]
+    pub system: system::System,
     /// Where each library's exports are, by its first address.
     exports: Arc<BTreeMap<u64, BTreeMap<String, u64>>>,
     /// The code it ended with.
@@ -279,10 +302,11 @@ impl WorldState {
     /// What the given libraries export: the library, the name and the address.
     #[cfg(feature = "emulate")]
     pub fn exports(&self) -> impl Iterator<Item = (&str, &str, u64)> {
-        self.libraries.iter().flat_map(|library| {
+        let own = self.libraries.iter().flat_map(|library| {
             let own = self.exports.get(&library.base).into_iter().flatten();
             own.map(|(name, at)| (&*library.name, &**name, *at))
-        })
+        });
+        own.chain(self.system.functions())
     }
 
     /// The program ends by itself, and not by a call.
@@ -475,12 +499,13 @@ pub(crate) fn install<'a>(
     let given = |name: &str| {
         own.libraries
             .keys()
+            .chain(own.system.keys())
             .any(|own| own.eq_ignore_ascii_case(name))
     };
     state
         .modules
         .extend(modules.filter(|module| !given(&module.name)));
-    let (libraries, exports) = libraries::install(
+    let (libraries, exports, system) = libraries::install(
         engine,
         state,
         base + MODULES_SIZE,
@@ -505,6 +530,7 @@ pub(crate) fn install<'a>(
         ui_languages: ui_languages::Wanted::new(),
         security: Security::default(),
         libraries,
+        system,
         exports: Arc::new(exports),
         exit: None,
         interrupts: Vec::new(),
@@ -551,6 +577,20 @@ pub(crate) fn install<'a>(
         let field = if record.width == 4 { 0xa4 } else { 0x118 };
         for (number, at) in [10, 0, registry::BUILD, 2].into_iter().zip(0..) {
             engine.memory.write_u32(peb + field + 4 * at, number)?;
+        }
+        if !own.system.is_empty() {
+            let file = |name: &str| name.to_ascii_lowercase();
+            let own = own
+                .libraries
+                .keys()
+                .chain(own.system.keys())
+                .map(|name| file(name));
+            let own = own.filter_map(|name| {
+                let module = state.find_module(&name)?;
+                Some((name, module.base_address))
+            });
+            let own = Vec::from_iter(own);
+            system::tell_loader(engine, state, &world, peb, &program, &own)?;
         }
     }
     state.run_records.world = Some(world);

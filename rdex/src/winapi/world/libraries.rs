@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Result};
 
+use super::system::System;
 use super::{MODULE_SIZE, MODULES_SIZE, World, WorldLibrary};
 use crate::limits::PROBE_MAX_FORWARD_HOPS;
 use crate::pe_exports::{PeExportTarget, read_pe_exports};
@@ -42,6 +43,7 @@ impl World {
             + self
                 .libraries
                 .values()
+                .chain(self.system.values())
                 .map(|file| room_of(file))
                 .sum::<u64>()
     }
@@ -57,14 +59,18 @@ fn symbol(name: &ImportName) -> String {
 /// Where each library's exports are, by its first address.
 type Exports = BTreeMap<u64, BTreeMap<String, u64>>;
 
-struct Library {
-    name: String,
-    image: PeImage,
-    exports: BTreeMap<String, PeExportTarget>,
+pub(super) struct Library {
+    pub name: String,
+    pub image: PeImage,
+    pub exports: BTreeMap<String, PeExportTarget>,
     imports: Vec<PeImport>,
+    /// One of Windows' own, whose code does not run.
+    pub system: bool,
+    /// Where those of its exports are that it passes on to other libraries.
+    passed_on: BTreeMap<String, u64>,
 }
 
-fn load(name: &str, file: &[u8], at: u64) -> anyhow::Result<Library> {
+fn load(name: &str, file: &[u8], at: u64, system: bool) -> anyhow::Result<Library> {
     let image = PeImage::load_at(file, at)?;
     let mut exports = BTreeMap::new();
     for export in read_pe_exports(&image)? {
@@ -75,9 +81,15 @@ fn load(name: &str, file: &[u8], at: u64) -> anyhow::Result<Library> {
     }
     Ok(Library {
         name: file_name(name),
-        imports: read_pe_imports(&image)?,
+        imports: if system {
+            Vec::new()
+        } else {
+            read_pe_imports(&image)?
+        },
         exports,
         image,
+        system,
+        passed_on: BTreeMap::new(),
     })
 }
 
@@ -85,6 +97,9 @@ fn load(name: &str, file: &[u8], at: u64) -> anyhow::Result<Library> {
 fn find(libraries: &[Library], library: &str, symbol: &str, hops: u8) -> Option<u64> {
     let library = file_name(library);
     let library = libraries.iter().find(|own| own.name == library)?;
+    if let Some(at) = library.passed_on.get(symbol) {
+        return Some(*at);
+    }
     let (next, symbol) = match library.exports.get(symbol)? {
         PeExportTarget::Address { rva } => return Some(library.image.base() + u64::from(*rva)),
         PeExportTarget::ForwardByName { library, name } => (library, name.clone()),
@@ -117,22 +132,35 @@ pub(super) fn install<'a>(
     own: &World,
     program: impl Iterator<Item = (u64, &'a PeImport)>,
     thread_data: &mut Vec<(u64, TlsDirectory)>,
-) -> Result<(Vec<WorldLibrary>, Exports)> {
+) -> Result<(Vec<WorldLibrary>, Exports, System)> {
     let refused = |name: &str, error: String| {
         EmulatorError::InvalidArgument(format!("the library {name:?} cannot be loaded: {error}"))
     };
     let width = state.teb_layout.pointer_bytes() as usize;
     let mut libraries = Vec::new();
-    for (name, file) in &own.libraries {
-        let library = load(name, file, at).map_err(|e| refused(name, format!("{e:#}")))?;
+    let files = own.libraries.iter().map(|file| (file, false));
+    let files = files.chain(own.system.iter().map(|file| (file, true)));
+    for ((name, file), system) in files {
+        let library = load(name, file, at, system);
+        let mut library = library.map_err(|e| refused(name, format!("{e:#}")))?;
         if ThunkWidth::of(&library.image).bytes() != width {
             return Err(refused(name, "its pointers have another size".into()));
         }
         let mapped = library.image.map_into(&mut engine.memory);
         mapped.map_err(|e| refused(name, format!("{e:#}")))?;
-        let data = library.image.tls_directory();
-        let data = data.map_err(|e| refused(name, format!("{e:#}")))?;
-        thread_data.extend(data.map(|data| (at, data)));
+        if system {
+            for (symbol, target) in &library.exports {
+                if !matches!(target, PeExportTarget::Address { .. }) && !symbol.starts_with('#') {
+                    let to = state.trampolines.reserve(symbol, None)?;
+                    state.run_records.bind_library(to, &library.name);
+                    library.passed_on.insert(symbol.clone(), to);
+                }
+            }
+        } else {
+            let data = library.image.tls_directory();
+            let data = data.map_err(|e| refused(name, format!("{e:#}")))?;
+            thread_data.extend(data.map(|data| (at, data)));
+        }
         at += room_of(file);
         libraries.push(library);
     }
@@ -168,6 +196,7 @@ pub(super) fn install<'a>(
     for at in 0..libraries.len() {
         order(&libraries, at, &mut sorted, &mut seen);
     }
+    sorted.retain(|at| !libraries[*at].system);
     let sorted = sorted.into_iter().map(|at| {
         let image = &libraries[at].image;
         WorldLibrary {
@@ -183,7 +212,8 @@ pub(super) fn install<'a>(
         let own = own.filter_map(|symbol| Some((symbol.clone(), at(symbol)?)));
         (library.image.base(), own.collect())
     });
-    Ok((sorted.collect(), exports.collect()))
+    let system = System::new(state, &libraries);
+    Ok((sorted.collect(), exports.collect(), system))
 }
 
 /// How a run begins.

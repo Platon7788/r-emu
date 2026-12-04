@@ -213,6 +213,8 @@ pub(crate) struct RunRecords {
     pub world: Option<super::world::WorldState>,
     pub crypto: super::world::crypto::Crypto,
     pub dispatch_site: Option<u64>,
+    /// The run was stopped to go on at this address.
+    pub redirected: Option<u64>,
     pub libraries: Arc<BTreeMap<u64, BTreeSet<String>>>,
 }
 

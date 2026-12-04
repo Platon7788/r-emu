@@ -80,10 +80,6 @@ fn build(source: &str, width: &str, runtime: &str, library: Option<&Path>) -> Pa
 
 /// The C runtime's DLLs of this Windows. They are only read.
 fn runtime_libraries(width: &str) -> impl Iterator<Item = (&'static str, Vec<u8>)> {
-    let folder = match width {
-        "x64" => r"C:\Windows\System32",
-        _ => r"C:\Windows\SysWOW64",
-    };
     let names = [
         "ucrtbase.dll",
         "vcruntime140.dll",
@@ -91,7 +87,16 @@ fn runtime_libraries(width: &str) -> impl Iterator<Item = (&'static str, Vec<u8>
         "vcruntime140_1.dll",
     ];
     let names = names.into_iter().take(if width == "x64" { 4 } else { 3 });
-    names.map(move |name| (name, std::fs::read(Path::new(folder).join(name)).unwrap()))
+    names.map(move |name| (name, of_windows(width, name)))
+}
+
+/// A library of this Windows. It is only read.
+fn of_windows(width: &str, name: &str) -> Vec<u8> {
+    let folder = match width {
+        "x64" => r"C:\Windows\System32",
+        _ => r"C:\Windows\SysWOW64",
+    };
+    std::fs::read(Path::new(folder).join(name)).unwrap()
 }
 
 type Requests = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -159,6 +164,11 @@ fn compare_all(source: &str, runtime: &str, library: bool, pages: &'static [(&st
         if runtime == "/MD" {
             for (name, file) in runtime_libraries(width) {
                 world = world.with_library(name, file);
+            }
+        }
+        if source == "by_hash" {
+            for name in ["ntdll.dll", "kernel32.dll", "KernelBase.dll"] {
+                world = world.with_system_library(name, of_windows(width, name));
             }
         }
         if let Some(library) = &library {
@@ -250,6 +260,11 @@ fn in_pieces(env: &mut EmulationEnvironment<'_>, call: &Call, whole: &Emulated, 
 #[test]
 fn a_program_prints_and_ends_as_it_does_on_windows() {
     compare("hello");
+}
+
+#[test]
+fn functions_are_found_by_hash() {
+    compare("by_hash");
 }
 
 #[test]
