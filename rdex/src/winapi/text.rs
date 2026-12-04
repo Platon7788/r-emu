@@ -81,6 +81,30 @@ fn narrow(table: usize) -> &'static HashMap<u16, (u8, bool)> {
     })
 }
 
+/// The place of the machine's own code page.
+fn own_page() -> usize {
+    PAGES
+        .iter()
+        .position(|page| page.number == ANSI)
+        .expect("a table")
+}
+
+/// What `byte` is in the machine's code page.
+pub(super) fn widened(byte: u8) -> u16 {
+    match byte.checked_sub(0x80) {
+        Some(index) => high(own_page())[usize::from(index)],
+        None => byte.into(),
+    }
+}
+
+/// The byte for `unit` in the machine's code page, or a question mark.
+pub(super) fn narrowed(unit: u16) -> u8 {
+    match u8::try_from(unit) {
+        Ok(byte) if byte < 0x80 => byte,
+        _ => narrow(own_page()).get(&unit).map_or(b'?', |own| own.0),
+    }
+}
+
 /// The character at the start of `bytes` and how many bytes it took; U+FFFD for
 /// what is none. A lead byte with a second byte that can never follow it takes
 /// both with it (measured: Windows counts `ED A0 80` as two errors).

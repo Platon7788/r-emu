@@ -355,18 +355,19 @@ pub fn rtl_pc_to_file_header(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// `DWORD GetModuleFileNameA(HMODULE hModule, LPSTR lpFilename, DWORD nSize)`.
 pub fn get_module_file_name_a(call: &mut ApiCall<'_>) -> Result<u64> {
-    get_module_file_name(call, false)
+    module_file_name(call, 0, false)
 }
 
 /// `DWORD GetModuleFileNameW(HMODULE hModule, LPWSTR lpFilename, DWORD nSize)`.
 pub fn get_module_file_name_w(call: &mut ApiCall<'_>) -> Result<u64> {
-    get_module_file_name(call, true)
+    module_file_name(call, 0, true)
 }
 
 /// The answer is always `C:\` and the module's file name: a directory of the
-/// machine rdex runs on must not reach the guest.
-fn get_module_file_name(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
-    let (handle, buffer, size) = (call.arg(0)?, call.arg(1)?, call.arg_u32(2)? as usize);
+/// machine rdex runs on must not reach the guest. `first` is the module's argument.
+pub(super) fn module_file_name(call: &mut ApiCall<'_>, first: usize, wide: bool) -> Result<u64> {
+    let (handle, buffer) = (call.arg(first)?, call.arg(first + 1)?);
+    let size = call.arg_u32(first + 2)? as usize;
     let base = if handle == 0 {
         main_module(call)
     } else {

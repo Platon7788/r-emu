@@ -126,6 +126,7 @@ pub(super) const PAIRS: &[Row] = pairs! {
     "GetTempPath2A" "GetTempPath2W" 2 temp;
     "GetSystemDirectoryA" "GetSystemDirectoryW" 2 system_folder;
     "GetWindowsDirectoryA" "GetWindowsDirectoryW" 2 windows_folder;
+    "GetSystemWindowsDirectoryA" "GetSystemWindowsDirectoryW" 2 windows_folder;
     "GetDriveTypeA" "GetDriveTypeW" 1 drive_type;
     "GetVolumeInformationA" "GetVolumeInformationW" 8 volume;
     "GetDiskFreeSpaceExA" "GetDiskFreeSpaceExW" 4 free_space;

@@ -2209,6 +2209,210 @@ fn rights_are_written_as_text() {
 }
 
 #[test]
+fn identifiers_have_texts() {
+    let apis = [
+        "CLSIDFromString",
+        "IIDFromString",
+        "IsEqualGUID",
+        "StringFromGUID2",
+        "StringFromCLSID",
+        "StringFromIID",
+    ];
+    for run in plain("s_guids", &apis) {
+        assert_eq!(numbers(&run), [1, 39, 1, 1]);
+    }
+}
+
+#[test]
+fn identifiers_have_plain_texts() {
+    let apis = [
+        "UuidFromStringA",
+        "UuidFromStringW",
+        "UuidToStringA",
+        "UuidToStringW",
+        "RpcStringFreeA",
+        "RpcStringFreeW",
+    ];
+    for run in plain("s_uuids", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 1]);
+    }
+}
+
+#[test]
+fn new_identifiers_are_random() {
+    let apis = ["CoCreateGuid", "UuidCreate"];
+    for (_, run) in with_a_world("s_new_ids", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 4, 0]);
+    }
+}
+
+#[test]
+fn letters_have_cases() {
+    let apis = [
+        "CharUpperA",
+        "CharLowerA",
+        "CharUpperBuffA",
+        "CharLowerBuffA",
+        "CharUpperW",
+        "CharLowerW",
+        "CharUpperBuffW",
+        "CharLowerBuffW",
+    ];
+    for run in plain("s_cases", &apis) {
+        let text = &run.buffers[0][..22];
+        assert_eq!(text[..3], *b"abC");
+        assert_eq!(text[16..], *b"a\0b\0C\0");
+    }
+}
+
+#[test]
+fn letters_follow_each_other() {
+    let apis = ["CharNextA", "CharNextW", "CharPrevA", "CharPrevW"];
+    for run in plain("s_steps", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 2, 2]);
+    }
+}
+
+#[test]
+fn letters_have_kinds() {
+    let apis = [
+        "IsCharAlphaA",
+        "IsCharAlphaW",
+        "IsCharAlphaNumericA",
+        "IsCharAlphaNumericW",
+        "IsCharUpperA",
+        "IsCharUpperW",
+        "IsCharLowerA",
+        "IsCharLowerW",
+    ];
+    for run in plain("s_kinds", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1]);
+    }
+}
+
+#[test]
+fn numbers_are_written_by_a_format() {
+    let apis = ["wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW"];
+    for run in plain("s_printed", &apis) {
+        assert_eq!(
+            numbers(&run),
+            [13, u32::from(b'5'), 10, u32::from(b'6'), 4, u32::from(b'7')]
+        );
+    }
+}
+
+#[test]
+fn small_questions_have_answers() {
+    let apis = [
+        "FindStringOrdinal",
+        "GetCurrentProcessorNumber",
+        "SetDllDirectoryA",
+        "SetDllDirectoryW",
+        "SetDefaultDllDirectories",
+        "HeapLock",
+        "HeapUnlock",
+        "GetProcessHeap",
+        "FileTimeToDosDateTime",
+        "DosDateTimeToFileTime",
+    ];
+    for run in plain("s_odds", &apis) {
+        assert_eq!(numbers(&run), [4, 0, 3, 2, 0x5AFC, 1]);
+    }
+}
+
+#[test]
+fn texts_have_numbers() {
+    let apis = [
+        "AddAtomA",
+        "AddAtomW",
+        "FindAtomA",
+        "FindAtomW",
+        "GetAtomNameA",
+        "GetAtomNameW",
+        "DeleteAtom",
+    ];
+    for (_, run) in with_a_world("s_atoms", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 6, 0]);
+    }
+}
+
+#[test]
+fn texts_have_numbers_for_everyone() {
+    let apis = [
+        "GlobalAddAtomA",
+        "GlobalAddAtomW",
+        "GlobalFindAtomA",
+        "GlobalFindAtomW",
+        "GlobalGetAtomNameA",
+        "GlobalGetAtomNameW",
+        "GlobalDeleteAtom",
+    ];
+    for (_, run) in with_a_world("s_global_atoms", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 6, 0]);
+    }
+}
+
+#[test]
+fn a_program_lists_its_modules() {
+    let apis = [
+        "EnumProcessModules",
+        "K32EnumProcessModules",
+        "EnumProcessModulesEx",
+        "K32EnumProcessModulesEx",
+        "EnumProcesses",
+        "K32EnumProcesses",
+    ];
+    for (_, run) in with_a_world("s_module_lists", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1]);
+    }
+}
+
+#[test]
+fn modules_have_names() {
+    let apis = [
+        "GetModuleBaseNameA",
+        "K32GetModuleBaseNameA",
+        "GetModuleBaseNameW",
+        "K32GetModuleBaseNameW",
+        "GetModuleFileNameExA",
+        "K32GetModuleFileNameExA",
+        "GetModuleFileNameExW",
+        "K32GetModuleFileNameExW",
+    ];
+    for (_, run) in with_a_world("s_module_names", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1]);
+    }
+}
+
+#[test]
+fn modules_have_places() {
+    let apis = [
+        "K32EnumProcessModules",
+        "GetModuleInformation",
+        "K32GetModuleInformation",
+        "GetSystemWindowsDirectoryA",
+        "GetSystemWindowsDirectoryW",
+    ];
+    for (_, run) in with_a_world("s_module_facts", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 20]);
+    }
+}
+
+#[test]
+fn a_program_takes_a_snapshot_of_its_modules() {
+    let apis = [
+        "CreateToolhelp32Snapshot",
+        "Module32First",
+        "Module32FirstW",
+        "Module32Next",
+        "Module32NextW",
+    ];
+    for (_, run) in with_a_world("s_module_snapshot", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1, 1]);
+    }
+}
+
+#[test]
 fn winrt_strings_have_owners() {
     let apis = [
         "WindowsCreateString",

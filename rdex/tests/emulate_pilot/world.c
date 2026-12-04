@@ -2112,7 +2112,6 @@ EXPORT s_trace(unsigned char *out) {
 }
 
 /* Who may do what, written as text. */
-#include <sddl.h>
 
 EXPORT s_rights(unsigned char *out) {
     static SECURITY_DESCRIPTOR own;
@@ -2130,5 +2129,222 @@ EXPORT s_rights(unsigned char *out) {
     n[3] = acl->AceCount;
     InitializeSecurityDescriptor(&own, 1);
     n[4] = SetSecurityDescriptorSacl(&own, TRUE, acl, FALSE);
+    return 1;
+}
+
+/* Identifiers and their texts. */
+#include <rpc.h>
+#pragma comment(lib, "rpcrt4")
+#pragma comment(lib, "user32")
+#undef IsEqualGUID
+BOOL WINAPI IsEqualGUID(const GUID *one, const GUID *other);
+
+EXPORT s_guids(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    GUID one, other;
+    WCHAR room[50], *text, *same;
+    CLSIDFromString(L"{00112233-4455-6677-8899-AABBCCDDEEFF}", &one);
+    IIDFromString(L"{00112233-4455-6677-8899-AABBCCDDEEFF}", &other);
+    n[0] = IsEqualGUID(&one, &other);
+    n[1] = StringFromGUID2(&one, room, 50);
+    StringFromCLSID(&one, &text);
+    StringFromIID(&one, &same);
+    n[2] = text[1] == room[1];
+    n[3] = same[37] == '}';
+    return 1;
+}
+
+EXPORT s_uuids(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    UUID one, other;
+    unsigned char *text;
+    unsigned short *wide;
+    UuidFromStringA((unsigned char *)"00112233-4455-6677-8899-aabbccddeeff", &one);
+    UuidFromStringW((unsigned short *)L"00112233-4455-6677-8899-aabbccddeeff", &other);
+    n[0] = one.Data1 == other.Data1;
+    UuidToStringA(&one, &text);
+    UuidToStringW(&other, &wide);
+    n[1] = text[35] == wide[35];
+    RpcStringFreeA(&text);
+    RpcStringFreeW(&wide);
+    n[2] = text == NULL && wide == NULL;
+    return 1;
+}
+
+EXPORT s_new_ids(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    GUID one, other;
+    n[0] = CoCreateGuid(&one);
+    n[1] = UuidCreate(&other);
+    n[2] = one.Data3 >> 12;
+    n[3] = one.Data1 == other.Data1;
+    return 1;
+}
+
+/* Letters. */
+EXPORT s_cases(unsigned char *out) {
+    char *text = (char *)out;
+    WCHAR *wide = (WCHAR *)(out + 16);
+    text[0] = 'a', text[1] = 'B', text[2] = 'c';
+    wide[0] = 'a', wide[1] = 'B', wide[2] = 'c';
+    CharUpperA(text);
+    CharLowerA(text + 1);
+    CharUpperBuffA(text + 2, 1);
+    CharLowerBuffA(text, 1);
+    CharUpperW(wide);
+    CharLowerW(wide + 1);
+    CharUpperBuffW(wide + 2, 1);
+    CharLowerBuffW(wide, 1);
+    return 1;
+}
+
+EXPORT s_steps(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static const char text[] = "abc";
+    static const WCHAR wide[] = L"abc";
+    n[0] = (DWORD)(CharNextA(text) - text);
+    n[1] = (DWORD)(CharNextW(wide) - wide);
+    n[2] = (DWORD)(CharPrevA(text, text + 3) - text);
+    n[3] = (DWORD)(CharPrevW(wide, wide + 3) - wide);
+    return 1;
+}
+
+EXPORT s_kinds(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = !!IsCharAlphaA('a') + !!IsCharAlphaW('1');
+    n[1] = !!IsCharAlphaNumericA('1') + !!IsCharAlphaNumericW('-');
+    n[2] = !!IsCharUpperA('A') + !!IsCharUpperW('a');
+    n[3] = !!IsCharLowerA('a') + !!IsCharLowerW('A');
+    return 1;
+}
+
+static int listed(char *to, WCHAR *wide, int number) {
+    va_list arguments;
+    arguments = (va_list)&number;
+    return wvsprintfA(to, "%d", arguments) + wvsprintfW(wide, L"%d", arguments);
+}
+
+EXPORT s_printed(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    char text[50];
+    WCHAR wide[50];
+    n[0] = wsprintfA(text, "%s is %05d", "five", 5);
+    n[1] = text[12];
+    n[2] = wsprintfW(wide, L"%s is %#x", L"six", 6);
+    n[3] = wide[9];
+    n[4] = listed(text, wide, 77);
+    n[5] = text[1];
+    return 1;
+}
+
+/* What needs no world. */
+EXPORT s_odds(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    FILETIME time = {0xd53e8000, 0x1dc0000};
+    WORD date, hours;
+    n[0] = FindStringOrdinal(FIND_FROMSTART, L"one Two", -1, L"two", -1, TRUE);
+    n[1] = GetCurrentProcessorNumber();
+    n[2] = SetDllDirectoryA("") + SetDllDirectoryW(L"") + SetDefaultDllDirectories(0x800);
+    n[3] = HeapLock(GetProcessHeap()) + HeapUnlock(GetProcessHeap());
+    FileTimeToDosDateTime(&time, &date, &hours);
+    n[4] = date;
+    n[5] = DosDateTimeToFileTime(date, hours, &time);
+    return 1;
+}
+
+/* Texts with numbers. */
+EXPORT s_atoms(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    ATOM one = AddAtomA("one"), two = AddAtomW(L"ONE");
+    char text[20];
+    WCHAR wide[20];
+    n[0] = one == two;
+    n[1] = FindAtomA("one") == FindAtomW(L"one");
+    n[2] = GetAtomNameA(one, text, 20) + GetAtomNameW(one, wide, 20);
+    n[3] = DeleteAtom(one);
+    return 1;
+}
+
+EXPORT s_global_atoms(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    ATOM one = GlobalAddAtomA("one"), two = GlobalAddAtomW(L"ONE");
+    char text[20];
+    WCHAR wide[20];
+    n[0] = one == two;
+    n[1] = GlobalFindAtomA("one") == GlobalFindAtomW(L"one");
+    n[2] = GlobalGetAtomNameA(one, text, 20) + GlobalGetAtomNameW(one, wide, 20);
+    n[3] = GlobalDeleteAtom(one);
+    return 1;
+}
+
+/* The program's modules, by the old names and the new. */
+BOOL WINAPI K32EnumProcessModules(HANDLE, HMODULE *, DWORD, DWORD *);
+BOOL WINAPI K32EnumProcessModulesEx(HANDLE, HMODULE *, DWORD, DWORD *, DWORD);
+BOOL WINAPI K32EnumProcesses(DWORD *, DWORD, DWORD *);
+BOOL WINAPI K32GetModuleInformation(HANDLE, HMODULE, MODULEINFO *, DWORD);
+DWORD WINAPI K32GetModuleBaseNameA(HANDLE, HMODULE, char *, DWORD);
+DWORD WINAPI K32GetModuleBaseNameW(HANDLE, HMODULE, WCHAR *, DWORD);
+DWORD WINAPI K32GetModuleFileNameExA(HANDLE, HMODULE, char *, DWORD);
+DWORD WINAPI K32GetModuleFileNameExW(HANDLE, HMODULE, WCHAR *, DWORD);
+#define OWN_PROCESS ((HANDLE)(LONG_PTR)-1)
+
+EXPORT s_module_lists(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static HMODULE all[200];
+    static DWORD ids[200];
+    DWORD size, same;
+    EnumProcessModules(OWN_PROCESS, all, sizeof all, &size);
+    K32EnumProcessModules(OWN_PROCESS, all, sizeof all, &same);
+    n[0] = size == same;
+    EnumProcessModulesEx(OWN_PROCESS, all, sizeof all, &size, 3);
+    K32EnumProcessModulesEx(OWN_PROCESS, all, sizeof all, &same, 3);
+    n[1] = size == same;
+    EnumProcesses(ids, sizeof ids, &size);
+    K32EnumProcesses(ids, sizeof ids, &same);
+    n[2] = size == same;
+    return 1;
+}
+
+EXPORT s_module_names(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    char text[260];
+    WCHAR wide[260];
+    n[0] = GetModuleBaseNameA(OWN_PROCESS, NULL, text, 260) == K32GetModuleBaseNameA(OWN_PROCESS, NULL, text, 260);
+    n[1] = GetModuleBaseNameW(OWN_PROCESS, NULL, wide, 260) == K32GetModuleBaseNameW(OWN_PROCESS, NULL, wide, 260);
+    n[2] = GetModuleFileNameExA(OWN_PROCESS, NULL, text, 260) == K32GetModuleFileNameExA(OWN_PROCESS, NULL, text, 260);
+    n[3] = GetModuleFileNameExW(OWN_PROCESS, NULL, wide, 260) == K32GetModuleFileNameExW(OWN_PROCESS, NULL, wide, 260);
+    return 1;
+}
+
+EXPORT s_module_facts(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    char text[260];
+    WCHAR wide[260];
+    MODULEINFO facts;
+    HMODULE all[1];
+    DWORD size;
+    K32EnumProcessModules(OWN_PROCESS, all, sizeof all, &size);
+    n[0] = GetModuleInformation(OWN_PROCESS, all[0], &facts, sizeof facts);
+    n[1] = K32GetModuleInformation(OWN_PROCESS, all[0], &facts, sizeof facts);
+    n[2] = facts.lpBaseOfDll == all[0];
+    n[3] = GetSystemWindowsDirectoryA(text, 260) + GetSystemWindowsDirectoryW(wide, 260);
+    return 1;
+}
+
+#undef MODULEENTRY32
+#undef Module32First
+#undef Module32Next
+EXPORT s_module_snapshot(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static MODULEENTRY32 entry;
+    static MODULEENTRY32W wide;
+    HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+    entry.dwSize = sizeof entry;
+    wide.dwSize = sizeof wide;
+    n[0] = Module32First(all, &entry);
+    n[1] = Module32FirstW(all, &wide);
+    n[2] = entry.modBaseAddr == wide.modBaseAddr;
+    n[3] = Module32Next(all, &entry);
+    n[4] = Module32NextW(all, &wide);
     return 1;
 }

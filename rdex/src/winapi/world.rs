@@ -24,8 +24,10 @@ macro_rules! pairs {
         )*]
     };
 }
+pub(super) use pairs;
 
 mod addresses;
+mod atoms;
 mod attributes;
 mod com;
 pub(super) mod crypto;
@@ -40,6 +42,7 @@ pub(super) mod languages;
 #[cfg(feature = "emulate")]
 mod libraries;
 mod machine;
+mod modules;
 pub(super) mod network;
 mod pipes;
 mod ports;
@@ -300,6 +303,7 @@ pub(crate) struct WorldState {
     pub callbacks: BTreeMap<u64, Vec<u64>>,
     pub threads: Threads,
     apartments: com::Apartments,
+    atoms: atoms::Atoms,
     /// Whether the libraries are told of it: `TerminateProcess` does not.
     ends_libraries: bool,
 }
@@ -406,6 +410,10 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         processes::ROWS,
         injection::ROWS,
         com::ROWS,
+        atoms::ROWS,
+        atoms::PAIRS,
+        modules::ROWS,
+        modules::PAIRS,
         network::ROWS,
         network::PAIRS,
         http::ROWS,
@@ -553,6 +561,7 @@ pub(crate) fn install<'a>(
         callbacks: Default::default(),
         threads: Threads::default(),
         apartments: com::Apartments::default(),
+        atoms: atoms::Atoms::default(),
         ends_libraries: false,
     };
     // A dump's own PEB has its own parameters.

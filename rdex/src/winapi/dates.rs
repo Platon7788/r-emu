@@ -148,6 +148,35 @@ fn to_file_time(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(1)
 }
 
+/// `BOOL FileTimeToDosDateTime(const FILETIME *, LPWORD date, LPWORD time)`.
+fn to_dos(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (from, date_to, time_to) = (call.arg(0)?, call.arg(1)?, call.arg(2)?);
+    // To the next of its units of two seconds.
+    let unit = 2000 * TICKS_PER_MILLISECOND;
+    let time = read_file_time(call, from)?.saturating_add(unit - 1) / unit * unit;
+    let Some([year @ 1980..=2107, month, _, day, hour, minute, second, _]) = date(time) else {
+        return wrong(call);
+    };
+    let date = ((year - 1980) << 9) | month << 5 | day;
+    let time = hour << 11 | minute << 5 | (second / 2);
+    probe_work::write(call.engine(), date_to, &date.to_le_bytes())?;
+    probe_work::write(call.engine(), time_to, &time.to_le_bytes())?;
+    Ok(1)
+}
+
+/// `BOOL DosDateTimeToFileTime(WORD date, WORD time, LPFILETIME)`.
+fn from_dos(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (date, time) = (call.arg_u32(0)? as u16, call.arg_u32(1)? as u16);
+    let to = call.arg(2)?;
+    let (year, month, day) = (1980 + (date >> 9), date >> 5 & 15, date & 31);
+    let (hour, minute, second) = (time >> 11, time >> 5 & 63, 2 * (time & 31));
+    let Some(time) = file_time([year, month, 0, day, hour, minute, second, 0]) else {
+        return wrong(call);
+    };
+    probe_work::write(call.engine(), to, &time.to_le_bytes())?;
+    Ok(1)
+}
+
 /// `LONG CompareFileTime(const FILETIME *, const FILETIME *)`.
 fn compare(call: &mut ApiCall<'_>) -> Result<u64> {
     let (one, other) = (call.arg(0)?, call.arg(1)?);
@@ -216,6 +245,8 @@ fn time_zone(call: &mut ApiCall<'_>) -> Result<u64> {
 pub(super) const HANDLERS: &[Row] = &[
     ("FileTimeToSystemTime", ShimAbi::stdcall(2), to_date),
     ("SystemTimeToFileTime", ShimAbi::stdcall(2), to_file_time),
+    ("FileTimeToDosDateTime", ShimAbi::stdcall(3), to_dos),
+    ("DosDateTimeToFileTime", ShimAbi::stdcall(3), from_dos),
     ("CompareFileTime", ShimAbi::stdcall(2), compare),
     ("GetSystemTime", ShimAbi::stdcall(1), system_time),
 ];

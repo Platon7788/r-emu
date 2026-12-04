@@ -232,6 +232,8 @@ pub mod environment;
 pub mod etw;
 pub mod exceptions;
 pub mod fls;
+mod formatted;
+mod guids;
 pub mod heap;
 mod heaps;
 pub mod last_error;
@@ -257,6 +259,7 @@ mod threads;
 mod timers;
 pub mod tls;
 pub mod trampoline;
+mod units;
 pub mod unwind;
 pub mod virtual_memory;
 mod waits;
@@ -2204,6 +2207,9 @@ impl WindowsEnvironment {
             .chain(native::HANDLERS)
             .chain(codes::HANDLERS)
             .chain(winrt::HANDLERS)
+            .chain(guids::HANDLERS)
+            .chain(units::PAIRS)
+            .chain(formatted::HANDLERS)
             .chain(back_trace::HANDLERS)
             .chain(threads::itself::HANDLERS)
             .chain(object::HANDLERS)

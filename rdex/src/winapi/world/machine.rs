@@ -30,6 +30,18 @@ pub(super) fn random(call: &mut ApiCall<'_>, to: u64, size: u64) -> Result<()> {
     Ok(())
 }
 
+/// `HRESULT CoCreateGuid(GUID *)`, and `RPC_STATUS UuidCreate(UUID *)`.
+fn new_guid(call: &mut ApiCall<'_>) -> Result<u64> {
+    let to = call.arg(0)?;
+    random(call, to, 16)?;
+    // It says of itself that it is random.
+    for (at, kept, set) in [(to + 7, 0xF, 0x40), (to + 8, 0x3F, 0x80)] {
+        let byte = probe_work::read_u8(call.engine_ref(), at)?;
+        probe_work::write(call.engine(), at, &[byte & kept | set])?;
+    }
+    Ok(0)
+}
+
 /// `BOOL ProcessPrng(PBYTE, SIZE_T)`.
 fn process_prng(call: &mut ApiCall<'_>) -> Result<u64> {
     let (to, size) = (call.arg(0)?, call.arg(1)?);
@@ -439,6 +451,8 @@ pub(super) const PAIRS: &[Row] = pairs! {
 pub(super) const ROWS: &[Row] = &[
     ("ProcessPrng", ShimAbi::stdcall(2), process_prng),
     ("SystemFunction036", ShimAbi::stdcall(2), rtl_gen_random),
+    ("CoCreateGuid", ShimAbi::stdcall(1), new_guid),
+    ("UuidCreate", ShimAbi::stdcall(1), new_guid),
     ("BCryptGenRandom", ShimAbi::stdcall(4), bcrypt_gen_random),
     ("GlobalMemoryStatusEx", ShimAbi::stdcall(1), memory_status),
     ("SetErrorMode", ShimAbi::stdcall(1), set_error_mode),

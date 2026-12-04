@@ -91,7 +91,14 @@ fn walk(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(1)
 }
 
+/// `BOOL HeapLock(HANDLE)`, and `HeapUnlock`: no other thread runs meanwhile.
+fn lock(_: &mut ApiCall<'_>) -> Result<u64> {
+    Ok(1)
+}
+
 pub(super) const HANDLERS: &[Row] = &[
+    ("HeapLock", ShimAbi::stdcall(1), lock),
+    ("HeapUnlock", ShimAbi::stdcall(1), lock),
     ("HeapWalk", ShimAbi::stdcall(2), walk),
     ("HeapCreate", ShimAbi::stdcall(3), create),
     ("HeapDestroy", ShimAbi::stdcall(1), destroy),

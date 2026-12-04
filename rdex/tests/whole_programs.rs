@@ -307,6 +307,16 @@ fn descriptors_are_written_as_text() {
 }
 
 #[test]
+fn letters_and_numbers_are_written() {
+    compare("letters");
+}
+
+#[test]
+fn small_functions_answer() {
+    compare("odds");
+}
+
+#[test]
 fn programs_start_com() {
     compare("manners");
 }

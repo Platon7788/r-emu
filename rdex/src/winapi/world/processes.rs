@@ -11,7 +11,7 @@ use super::injection::Memory;
 #[cfg(feature = "emulate")]
 use super::injection::WorldThread;
 use super::tree::{Done, Failure};
-use super::{Row, WorldState, encode, grow, program, text, world_of};
+use super::{Row, WorldState, encode, grow, modules, program, text, world_of};
 use crate::winapi::object::CreateOutcome;
 use crate::winapi::record::Record;
 use crate::winapi::{ApiCall, CURRENT_PROCESS_HANDLE, ShimAbi, environment, probe_work};
@@ -27,6 +27,9 @@ const DIRECTORY: u32 = 267;
 const STILL_ACTIVE: u32 = 259;
 const CREATE_SUSPENDED: u32 = 4;
 const SNAP_PROCESS: u32 = 2;
+/// With and without those of 32 bits.
+const SNAP_MODULE: u32 = 8;
+const SNAP_MODULE_32: u32 = 0x10;
 /// What `ShellExecute` answers when it worked.
 const SHELL_WORKED: u64 = 42;
 
@@ -99,6 +102,8 @@ pub(super) enum Object {
     Remote(usize),
     /// A list of processes, and the next one to tell of.
     List(Vec<(u32, u32, String)>, usize),
+    /// The same for the program's modules.
+    Modules(Vec<(String, u64, u64)>, usize),
 }
 
 #[derive(Clone, Default)]
@@ -467,17 +472,37 @@ pub(super) fn running(call: &mut ApiCall<'_>) -> Result<Vec<(u32, u32, String)>>
 /// `HANDLE CreateToolhelp32Snapshot(DWORD what, DWORD process)`.
 fn snapshot(call: &mut ApiCall<'_>) -> Result<u64> {
     let what = call.arg_u32(0)?;
-    if what & 0xFFFF != SNAP_PROCESS {
-        return Err(call.fail(format!("a list of {what:#x} is not modelled")));
-    }
-    let list = running(call)?;
+    let list = match what & 0xFFFF {
+        SNAP_PROCESS => Object::List(running(call)?, 0),
+        wanted if wanted & !SNAP_MODULE_32 == SNAP_MODULE => {
+            let process = call.arg_u32(1)?;
+            if ![0, environment::get_current_process_id(call)? as u32].contains(&process) {
+                return Err(call.fail("the modules of other processes are not modelled"));
+            }
+            Object::Modules(modules::all(call), 0)
+        }
+        _ => return Err(call.fail(format!("a list of {what:#x} is not modelled"))),
+    };
     let made = call.state_mut().objects.issue_foreign("Snapshot");
     let Some((handle, object)) = made else {
         return Err(call.fail("there is no room for its handle"));
     };
     let objects = &mut world_of(call).processes.objects;
-    objects.insert(object, Object::List(list, 0));
+    objects.insert(object, list);
     Ok(handle)
+}
+
+/// `BOOL Module32First(HANDLE, LPMODULEENTRY32)`, and `Module32Next`.
+fn next_module(call: &mut ApiCall<'_>, first: bool, wide: bool) -> Result<u64> {
+    let (handle, to) = (call.arg_handle(0)?, call.arg(1)?);
+    world_of(call);
+    let Some(Object::Modules(list, at)) = object(call, handle) else {
+        call.set_last_error(INVALID_HANDLE)?;
+        return Ok(0);
+    };
+    *at = if first { 1 } else { *at + 1 };
+    let module = list.get(*at - 1).cloned();
+    modules::next(call, module, to, wide)
 }
 
 /// `BOOL Process32First(HANDLE, LPPROCESSENTRY32)`, and `Process32Next`.
@@ -527,6 +552,18 @@ pub(super) const ROWS: &[Row] = &[
     }),
     ("OpenProcess", ShimAbi::stdcall(3), open_process),
     ("CreateToolhelp32Snapshot", ShimAbi::stdcall(2), snapshot),
+    ("Module32First", ShimAbi::stdcall(2), |call| {
+        next_module(call, true, false)
+    }),
+    ("Module32FirstW", ShimAbi::stdcall(2), |call| {
+        next_module(call, true, true)
+    }),
+    ("Module32Next", ShimAbi::stdcall(2), |call| {
+        next_module(call, false, false)
+    }),
+    ("Module32NextW", ShimAbi::stdcall(2), |call| {
+        next_module(call, false, true)
+    }),
     ("Process32First", ShimAbi::stdcall(2), |call| {
         next(call, true, false)
     }),

@@ -28,6 +28,15 @@ pub(in crate::winapi) fn upper(unit: u16) -> u16 {
     unit.wrapping_add(look_up(&UPPER, unit))
 }
 
+pub(in crate::winapi) fn lower(unit: u16) -> u16 {
+    unit.wrapping_add(look_up(&LOWER, unit))
+}
+
+/// What `GetStringTypeW` says of a unit.
+pub(in crate::winapi) fn kind(unit: u16) -> u16 {
+    look_up(&KIND, unit)
+}
+
 /// Read `size` units at `source`, change them and write them to `target`.
 fn each(
     call: &mut ApiCall<'_>,

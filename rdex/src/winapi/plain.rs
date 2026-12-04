@@ -6,7 +6,7 @@ use remu64::Result;
 use super::text::letters::upper;
 use super::world::{Row, processes};
 use super::{ApiCall, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, ShimAbi};
-use super::{clock, environment, probe_work};
+use super::{clock, environment, probe_work, units};
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const STILL_ACTIVE: u32 = 259;
@@ -52,6 +52,37 @@ fn compare_ordinal(call: &mut ApiCall<'_>) -> Result<u64> {
         }
     }
     unreachable!("one of them ended")
+}
+
+/// `int FindStringOrdinal(DWORD flags, LPCWSTR, int, LPCWSTR wanted, int, BOOL ignore_case)`.
+fn find_ordinal(call: &mut ApiCall<'_>) -> Result<u64> {
+    const FROM_START: u32 = 0x40_0000;
+    if call.arg_u32(0)? != FROM_START {
+        return Err(call.fail("only a search from the start is modelled"));
+    }
+    let (all_at, all_length) = (call.arg(1)?, call.arg_u32(2)?);
+    let (own_at, own_length) = (call.arg(3)?, call.arg_u32(4)?);
+    let ignores_case = call.arg_u32(5)? != 0;
+    let mut read = |text, length| {
+        let mut all = Vec::new();
+        while let Some(unit) = unit(call, text, length, all.len() as u32)? {
+            all.push(if ignores_case { upper(unit) } else { unit });
+        }
+        Ok::<_, remu64::EmulatorError>(all)
+    };
+    let (all, own) = (read(all_at, all_length)?, read(own_at, own_length)?);
+    let found = units::find(&all, &own)?;
+    Ok(found.map_or(u64::from(u32::MAX), |at| at as u64))
+}
+
+/// `DWORD GetCurrentProcessorNumber(void)`: there is one.
+fn processor(_: &mut ApiCall<'_>) -> Result<u64> {
+    Ok(0)
+}
+
+/// `BOOL SetDllDirectory(LPCTSTR)`, and others that change where libraries are looked for.
+fn library_folders(_: &mut ApiCall<'_>) -> Result<u64> {
+    Ok(1)
 }
 
 /// Whether argument 0 is the program, or its thread; anything else ends the run.
@@ -126,6 +157,15 @@ fn handle_count(call: &mut ApiCall<'_>) -> Result<u64> {
 
 pub(super) const HANDLERS: &[Row] = &[
     ("MulDiv", ShimAbi::stdcall(3), mul_div),
+    ("FindStringOrdinal", ShimAbi::stdcall(6), find_ordinal),
+    ("GetCurrentProcessorNumber", ShimAbi::stdcall(0), processor),
+    ("SetDllDirectoryA", ShimAbi::stdcall(1), library_folders),
+    ("SetDllDirectoryW", ShimAbi::stdcall(1), library_folders),
+    (
+        "SetDefaultDllDirectories",
+        ShimAbi::stdcall(1),
+        library_folders,
+    ),
     ("CompareStringOrdinal", ShimAbi::stdcall(5), compare_ordinal),
     ("GetExitCodeProcess", ShimAbi::stdcall(2), process_exit_code),
     ("GetExitCodeThread", ShimAbi::stdcall(2), thread_exit_code),
