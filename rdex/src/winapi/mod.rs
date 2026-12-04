@@ -57,14 +57,9 @@
 //!   return value — it belongs to the executor's stop conditions, next to the
 //!   trap handling, not to a handler that has to answer in RAX.
 //! * **`MultiByteToWideChar` (1,271) and `WideCharToMultiByte` (1,083).** Their
-//!   answer depends on the code page, and the two that matter — `CP_ACP` and
-//!   `CP_OEMCP` — are properties of the *host's* locale, which is exactly what
-//!   this crate's clocks and TSC already refuse to read. A conversion that is
-//!   wrong in a way the guest cannot see corrupts a string silently, which is
-//!   the direction that costs an analysis its answer. `CP_UTF8` alone is
-//!   well-defined and would be honest, but registering the name while servicing
-//!   one code page buys a coverage point and hands the other code pages a
-//!   handler that fails *later*, further from the cause.
+//!   answer depends on the code page, and `CP_ACP` is a property of the *host's*
+//!   locale, which no shim reads. **Implemented since: the emulated machine has
+//!   a locale of its own — see [`text`].**
 //! * **`InitOnceExecuteOnce` (608).** Its whole contract is that it *calls the
 //!   callback*, and a `TRUE` without the call leaves the guest's singleton
 //!   uninitialised while telling it the opposite. Re-entering the emulator from
@@ -243,6 +238,7 @@ pub mod shim_abi;
 pub mod sync;
 pub mod task_memory;
 pub mod teb;
+pub mod text;
 pub mod tls;
 pub mod trampoline;
 pub mod unwind;
@@ -2553,6 +2549,13 @@ impl WindowsEnvironment {
         self.register("wcslen", ShimAbi::Cdecl, crt::wcslen)?;
         self.register("lstrlenA", ShimAbi::stdcall(1), crt::lstrlen_a)?;
         self.register("lstrlenW", ShimAbi::stdcall(1), crt::lstrlen_w)?;
+        let convert = text::multi_byte_to_wide_char;
+        self.register("MultiByteToWideChar", ShimAbi::stdcall(6), convert)?;
+        let convert = text::wide_char_to_multi_byte;
+        self.register("WideCharToMultiByte", ShimAbi::stdcall(8), convert)?;
+        self.register("GetACP", ShimAbi::stdcall(0), text::get_acp)?;
+        self.register("GetOEMCP", ShimAbi::stdcall(0), text::get_oemcp)?;
+        self.register("GetCPInfo", ShimAbi::stdcall(2), text::get_cp_info)?;
         self.register("strcmp", ShimAbi::Cdecl, crt::strcmp)?;
         self.register("strncmp", ShimAbi::Cdecl, crt::strncmp)?;
         self.register("wcsncmp", ShimAbi::Cdecl, crt::wcsncmp)?;

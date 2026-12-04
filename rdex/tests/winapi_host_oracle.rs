@@ -343,6 +343,25 @@ mod oracle {
             pub fn SetLastError(code: u32);
             pub fn lstrlenA(text: *const u8) -> i32;
             pub fn lstrlenW(text: *const u16) -> i32;
+            pub fn GetCPInfo(page: u32, info: *mut u8) -> i32;
+            pub fn MultiByteToWideChar(
+                page: u32,
+                flags: u32,
+                source: *const u8,
+                size: i32,
+                target: *mut u8,
+                room: i32,
+            ) -> i32;
+            pub fn WideCharToMultiByte(
+                page: u32,
+                flags: u32,
+                source: *const u8,
+                size: i32,
+                target: *mut u8,
+                room: i32,
+                default: *const u8,
+                used: *mut i32,
+            ) -> i32;
             pub fn VirtualAlloc(address: *mut u8, bytes: usize, kind: u32, protect: u32)
             -> *mut u8;
             pub fn VirtualFree(address: *mut u8, bytes: usize, kind: u32) -> i32;
@@ -7806,6 +7825,231 @@ mod oracle {
         assert_eq!(compared, 16);
         // SAFETY: the region above, released once.
         unsafe { win32::VirtualFree(host, 0, 0x8000) };
+    }
+
+    const TEXT: u64 = 0x7_1000_0000;
+    const TEXT_OUT: u64 = 0x7_1010_0000;
+    const TEXT_DEFAULT: u64 = 0x7_1020_0000;
+    const TEXT_USED: u64 = 0x7_1020_0010;
+
+    fn text_executor() -> FunctionExecutor<'static> {
+        let mut executor = executor();
+        let memory = &mut executor.vm_context.engine.memory;
+        memory
+            .map(TEXT, 0x21_0000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        executor
+    }
+
+    /// One conversion on both sides: the answer, the last error when it failed,
+    /// the whole output buffer and what `used` is.
+    #[track_caller]
+    fn same_conversion(
+        executor: &mut FunctionExecutor<'_>,
+        to_wide: bool,
+        (page, flags): (u32, u32),
+        text: &[u8],
+        size: i32,
+        room: i32,
+        default: Option<u8>,
+    ) {
+        let bytes = room.max(0) as usize * if to_wide { 2 } else { 1 } + 8;
+        let mut host_out = vec![0xAAu8; bytes];
+        write_bytes(executor, TEXT, text);
+        write_bytes(executor, TEXT_OUT, &host_out);
+        write_bytes(executor, TEXT_DEFAULT, &[default.unwrap_or(0), 0]);
+        write_bytes(executor, TEXT_USED, &7i32.to_le_bytes());
+        let mut host_used = 7;
+        let default_byte = [default.unwrap_or(0), 0];
+        // SAFETY: the buffers are this frame's and as long as they are said to be.
+        let (answer, error) = unsafe {
+            win32::SetLastError(0);
+            let out = host_out.as_mut_ptr();
+            let answer = if to_wide {
+                win32::MultiByteToWideChar(page, flags, text.as_ptr(), size, out, room)
+            } else {
+                let default = default.map_or(std::ptr::null(), |_| default_byte.as_ptr());
+                let used = &mut host_used;
+                win32::WideCharToMultiByte(
+                    page,
+                    flags,
+                    text.as_ptr(),
+                    size,
+                    out,
+                    room,
+                    default,
+                    used,
+                )
+            };
+            (answer, win32::GetLastError())
+        };
+        let mut args = vec![
+            ArgumentType::Integer(page.into()),
+            ArgumentType::Integer(flags.into()),
+            ArgumentType::Pointer(TEXT),
+            ArgumentType::Integer(size as u32 as u64),
+            ArgumentType::Pointer(TEXT_OUT),
+            ArgumentType::Integer(room as u32 as u64),
+        ];
+        let name = if to_wide {
+            "MultiByteToWideChar"
+        } else {
+            args.push(ArgumentType::Pointer(default.map_or(0, |_| TEXT_DEFAULT)));
+            args.push(ArgumentType::Pointer(TEXT_USED));
+            "WideCharToMultiByte"
+        };
+        let guest = call_api_wide(executor, name, args).unwrap() as i32;
+        let start = &text[..text.len().min(16)];
+        let what = format!("{name}({page}, {flags:#x}, {start:02x?}, {size}, {room}, {default:?})");
+        assert_eq!(guest, answer, "{what}: the answer");
+        if answer == 0 {
+            assert_eq!(guest_last_error(executor), error, "{what}: the last error");
+        }
+        let mut out = vec![0; bytes];
+        let memory = &executor.vm_context.engine.memory;
+        memory.read(TEXT_OUT, &mut out).unwrap();
+        let differ = out.iter().zip(&host_out).position(|(a, b)| a != b);
+        assert_eq!(differ, None, "{what}: the text differs at this byte");
+        let mut used = [0; 4];
+        memory.read(TEXT_USED, &mut used).unwrap();
+        assert_eq!(i32::from_le_bytes(used), host_used, "{what}: used");
+    }
+
+    fn units(text: &[u16]) -> Vec<u8> {
+        text.iter().flat_map(|unit| unit.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn code_pages_are_the_hosts() {
+        let mut executor = text_executor();
+        let all_bytes: Vec<u8> = (0..=255).collect();
+        let all_units: Vec<u16> = (0..=u16::MAX).collect();
+        for page in [437, 866, 1251, 1252] {
+            for flags in [0, 1, 8] {
+                let to = (page, flags);
+                same_conversion(&mut executor, true, to, &all_bytes, 256, 300, None);
+            }
+            for flags in [0, 0x400] {
+                let text = units(&all_units);
+                let to = (page, flags);
+                same_conversion(&mut executor, false, to, &text, 0x10000, 0x10000, None);
+                same_conversion(
+                    &mut executor,
+                    false,
+                    to,
+                    &text,
+                    0x10000,
+                    0x10000,
+                    Some(b'#'),
+                );
+            }
+        }
+        for page in [437, 866, 1251, 1252, 65001] {
+            let mut host = [0xAAu8; 24];
+            write_bytes(&mut executor, TEXT_OUT, &host);
+            // SAFETY: a CPINFO is 20 bytes.
+            assert_eq!(unsafe { win32::GetCPInfo(page, host.as_mut_ptr()) }, 1);
+            let args = vec![
+                ArgumentType::Integer(page.into()),
+                ArgumentType::Pointer(TEXT_OUT),
+            ];
+            assert_eq!(call_api(&mut executor, "GetCPInfo", args).unwrap(), 1);
+            let mut guest = [0; 24];
+            let memory = &executor.vm_context.engine.memory;
+            memory.read(TEXT_OUT, &mut guest).unwrap();
+            assert_eq!(guest, host, "GetCPInfo({page})");
+        }
+    }
+
+    /// Every lead, and continuation bytes on both sides of each limit, broken
+    /// and whole, alone and across the pieces a long text is converted in.
+    #[test]
+    fn utf8_is_converted_as_the_host_does() {
+        const BYTES: [u8; 22] = [
+            0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xe1,
+            0xed, 0xef, 0xf0, 0xf1, 0xf4, 0xf5, 0xf8, 0xff,
+        ];
+        let mut executor = text_executor();
+        let utf8 = 65001;
+        let mut joined = Vec::new();
+        for a in BYTES {
+            for b in BYTES {
+                for c in BYTES {
+                    joined.extend([a, b, c, 0x41]);
+                    joined.extend([a, b, c, 0x80, 0x41]);
+                }
+            }
+        }
+        let size = joined.len() as i32;
+        for flags in [0, 8] {
+            same_conversion(
+                &mut executor,
+                true,
+                (utf8, flags),
+                &joined,
+                size,
+                size,
+                None,
+            );
+        }
+        for a in BYTES {
+            for b in BYTES {
+                for size in [1, 2] {
+                    same_conversion(&mut executor, true, (utf8, 8), &[a, b], size, 8, None);
+                }
+            }
+        }
+        // A real U+FFFD is no error.
+        for text in ["\u{fffd}", "a\u{fffd}\u{20ac}\u{1f600}"] {
+            let (text, size) = (text.as_bytes(), text.len() as i32);
+            same_conversion(&mut executor, true, (utf8, 8), text, size, 8, None);
+        }
+        const UNITS: [u16; 10] = [
+            0x41, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xd83d, 0xde00, 0xe000, 0xfffd,
+        ];
+        let mut joined = Vec::new();
+        for a in UNITS {
+            for b in UNITS {
+                for c in UNITS {
+                    joined.extend([a, b, c]);
+                }
+                for flags in [0, 0x80] {
+                    let text = units(&[a, b]);
+                    same_conversion(&mut executor, false, (utf8, flags), &text, 2, 8, None);
+                }
+            }
+        }
+        for shift in 0..2 {
+            let text = units(&[&vec![0x41; 4095 + shift], &joined[..]].concat());
+            let size = text.len() as i32 / 2;
+            for flags in [0, 0x80] {
+                let to = (utf8, flags);
+                same_conversion(&mut executor, false, to, &text, size, size * 3, None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_conversion_that_cannot_be_done_fails_as_the_hosts_does() {
+        let mut executor = text_executor();
+        let narrow = "ab\u{20ac}\u{1f600}c\0".as_bytes();
+        let wide = units(&[0x61, 0x62, 0x20ac, 0xd83d, 0xde00, 0x63, 0]);
+        for page in [1252, 65001] {
+            for room in -1..14 {
+                for size in [-2, -1, 0, 1, 5, 6, 9] {
+                    same_conversion(&mut executor, true, (page, 0), narrow, size, room, None);
+                    let size = size.min(6);
+                    same_conversion(&mut executor, false, (page, 0), &wide, size, room, None);
+                }
+            }
+            for flags in [0x10, 0x100, 0x8000_0000] {
+                same_conversion(&mut executor, true, (page, flags), narrow, 3, 8, None);
+            }
+            for flags in [0x80, 0x1000, 0x8000_0000] {
+                same_conversion(&mut executor, false, (page, flags), &wide, 3, 8, None);
+            }
+        }
+        same_conversion(&mut executor, true, (1252, 3), narrow, 3, 8, None);
     }
 
     // =======================================================================
