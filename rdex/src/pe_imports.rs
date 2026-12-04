@@ -282,12 +282,18 @@ impl PeImport {
     /// down its error path. This is the same argument as the unimplemented case,
     /// one step further along.
     pub fn trampoline_name(&self) -> String {
+        let known = match &self.name {
+            ImportName::Named(_) => None,
+            ImportName::Ordinal(ordinal) => name_of(&self.library, *ordinal),
+        };
+        known.map_or_else(|| self.name_in_file(), str::to_string)
+    }
+
+    /// What the file itself says: the name, or `"LIBRARY#42"`.
+    fn name_in_file(&self) -> String {
         match &self.name {
             ImportName::Named(name) => name.clone(),
-            ImportName::Ordinal(ordinal) => match name_of(&self.library, *ordinal) {
-                Some(name) => name.to_string(),
-                None => format!("{}#{}", self.library, ordinal),
-            },
+            ImportName::Ordinal(ordinal) => format!("{}#{}", self.library, ordinal),
         }
     }
 }
@@ -1360,7 +1366,7 @@ fn walk_imports<S: ModuleSource + ?Sized, const COUNT: bool>(
                         image: reader.who.to_string(),
                         library: library.into_owned(),
                         index,
-                        name: import.trampoline_name(),
+                        name: import.name_in_file(),
                         iat_rva,
                         width: stride,
                         directory_rva: iat_directory_rva,
@@ -1717,7 +1723,7 @@ pub enum PeImportsError {
         library: String,
         /// The import's index in its table.
         index: u32,
-        /// [`PeImport::trampoline_name`] of the import.
+        /// The import as the file names it: its name, or `"LIBRARY#42"`.
         name: String,
         /// The slot's RVA.
         iat_rva: u32,
