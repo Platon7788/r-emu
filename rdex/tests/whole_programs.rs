@@ -145,3 +145,8 @@ fn exceptions_are_handled_as_on_windows() {
 fn cxx_exceptions_are_handled_as_on_windows() {
     compare("throws");
 }
+
+#[test]
+fn what_the_world_says_of_its_machine_agrees() {
+    compare("agreement");
+}

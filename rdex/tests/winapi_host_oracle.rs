@@ -6982,6 +6982,24 @@ mod oracle {
     }
 
     #[test]
+    fn rtl_pc_to_file_header_names_the_module_the_host_names() {
+        type Function = unsafe extern "system" fn(u64, *mut u64) -> u64;
+        // SAFETY: this is `PVOID RtlPcToFileHeader(PVOID, PVOID *)`.
+        let host: Function = unsafe { std::mem::transmute(ntdll_export(c"RtlPcToFileHeader")) };
+        let inside = ntdll_export(c"RtlPcToFileHeader") as u64;
+        let mut executor = executor_with_host_modules();
+        for pc in [inside, 0, 0x1000] {
+            let mut out = MODULE_OUT_SENTINEL;
+            // SAFETY: `out` is this frame's, and the address is only compared.
+            let returned = unsafe { host(pc, &mut out) };
+            let args = vec![ArgumentType::Integer(pc), ArgumentType::Pointer(MODULE_OUT)];
+            let guest = call_api(&mut executor, "RtlPcToFileHeader", args).unwrap();
+            let guest_out = guest_u64(&executor, MODULE_OUT);
+            assert_eq!((guest, guest_out), (returned, out), "{pc:#x}");
+        }
+    }
+
+    #[test]
     fn get_module_handle_ex_refuses_the_argument_shapes_the_host_refuses() {
         let mut executor = executor_with_host_modules();
 

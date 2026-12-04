@@ -4329,9 +4329,8 @@ impl WindowsEnvironment {
 
     /// `VOID RtlUnwind(PVOID TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD ExceptionRecord, PVOID ReturnValue)`
     /// — the x86 unwind pass over the `FS:[0]` chain; see the module docs
-    /// for what was measured. A 64-bit guest's `RtlUnwind` is refused by
-    /// name: on x64 it is a wrapper over `RtlUnwindEx` with a context of its
-    /// own, which this layer has not measured.
+    /// for what was measured. On x64 it is `RtlUnwindEx` with a context of
+    /// its own.
     pub(super) fn rtl_unwind(
         &mut self,
         engine: &mut GuestEngine,
@@ -4594,8 +4593,8 @@ impl Reentrant {
         Ok(())
     }
 
-    /// The `ExceptionRecord` rule `RtlUnwindEx` shares with the restore:
-    /// `STATUS_LONGJUMP` and `STATUS_UNWIND_CONSOLIDATE` are refused by name.
+    /// The `ExceptionRecord` rule `RtlUnwindEx` shares with the restore. It is
+    /// not asked about the `STATUS_UNWIND_CONSOLIDATE` `RtlUnwindEx` acts on.
     fn refuse_actionable_record(&self, engine: &GuestEngine, exception_record: u64) -> Result<()> {
         match actionable_record_refusal(engine, exception_record, false)? {
             Some(refusal) => Err(self.fail(refusal)),
