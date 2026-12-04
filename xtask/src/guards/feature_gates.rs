@@ -149,6 +149,14 @@ const NOT_A_MODULE: &[(&str, &str)] = &[
         "the Rust fixture crate's source, compiled by the fixture build into an image",
     ),
     (
+        "rdex/tests/whole_programs/in_rust.rs",
+        "a program whole_programs compiles with its own rustc call and runs on Windows and in the emulator",
+    ),
+    (
+        "rdex/tests/whole_programs/rust_threads.rs",
+        "a program whole_programs compiles with its own rustc call and runs on Windows and in the emulator",
+    ),
+    (
         "rdex/tests/win32_fixture/callee32.rs",
         "the 32-bit fixture win32_abi_oracle cross-compiles with its own rustc call",
     ),

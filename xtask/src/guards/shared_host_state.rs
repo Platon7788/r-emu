@@ -303,6 +303,11 @@ fn a_cache_hit_and_how_it_is_filled_are_found() {
 /// the line, why)`.
 const REVIEWED_RENAMES: &[(&str, &str, &str)] = &[
     (
+        "rdex/tests/whole_programs/in_rust.rs",
+        "std::fs::rename(\"folder/a.txt\", \"folder/b.txt\")",
+        "a program under test renames a file in the folder of its own run; publishes nothing",
+    ),
+    (
         "rdex/tests/producer_digest.rs",
         "std::fs::rename(crate_dir.join(\"src/lib.rs\"), crate_dir.join(\"src/lib2.rs\"))",
         "renames a file of the test's own scratch tree to see the digest move; publishes nothing",

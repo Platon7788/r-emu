@@ -777,7 +777,11 @@ impl<'p> EmulationEnvironment<'p> {
         };
         drop(trail);
         if let Some(world) = run.world {
-            world.finish(&mut emulated, &engine.memory);
+            let left = world.finish(&engine.memory);
+            [emulated.output, emulated.errors] = left.written;
+            emulated.files = left.files;
+            emulated.registry = left.registry;
+            emulated.libraries = left.libraries;
         }
         let watched = Watched {
             watch: run.watch,

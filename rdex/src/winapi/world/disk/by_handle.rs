@@ -146,7 +146,7 @@ fn list(call: &mut ApiCall<'_>, object: u32, restart: bool) -> Done<u64> {
             }
             break;
         }
-        bytes.resize(start, 0);
+        bytes.extend(&[0; 8][..start - bytes.len()]);
         if start != 0 {
             let next = (start - last) as u32;
             bytes[last..last + 4].copy_from_slice(&next.to_le_bytes());
@@ -161,7 +161,7 @@ fn list(call: &mut ApiCall<'_>, object: u32, restart: bool) -> Done<u64> {
         bytes.extend(shown(node.attributes).to_le_bytes());
         bytes.extend((name.len() as u32).to_le_bytes());
         // No extended attributes and no short name.
-        bytes.resize(start + 96, 0);
+        bytes.extend([0; 32]);
         bytes.extend((number as u64 + 1).to_le_bytes());
         bytes.extend(name);
         disk.finds.insert(object, find);

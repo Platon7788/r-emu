@@ -1057,6 +1057,30 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         1,
         "the trampoline region's size, the table's own configuration",
     ),
+    (
+        "winapi/world/disk/by_handle.rs",
+        "usize::from(u16::from_le_bytes(length))",
+        1,
+        "a UNICODE_STRING's length: 65,535 bytes at most",
+    ),
+    (
+        "winapi/world/disk/mapped.rs",
+        "view.size as usize",
+        2,
+        "a view the guest has mapped: no longer than its file or section, whose bytes were counted as written by the run",
+    ),
+    (
+        "winapi/world/disk/mapped.rs",
+        "asked as usize",
+        1,
+        "a section without a file: `grow` counts its bytes against the run's write budget before this line",
+    ),
+    (
+        "winapi/world/libraries.rs",
+        "&import.trampoline_name(), None",
+        1,
+        "Trampolines::reserve for one import, bounded by the installed table's slot capacity; not a guest-sized buffer",
+    ),
     ("zero_fill.rs", "ranges.len()", 1, "ranges already held"),
     // --- task FUZZ fix round 1: the code after a mid-file test module
     // (review I1) and the `resize` / `repeat` forms (review M3) ---

@@ -235,20 +235,31 @@ impl WorldState {
         self.registry.closed(object);
     }
 
-    /// Fill in what the run's result says of it.
+    /// What is left of it when the run is over.
     #[cfg(feature = "emulate")]
     pub fn finish(
         mut self,
-        run: &mut crate::emulate::Emulated,
         memory: &remu64::memory::CowMemory<crate::process_trait::VmMemory>,
-    ) {
+    ) -> Left {
         self.disk
             .settle(|at, bytes| super::probe_trail::read_any(memory, at, bytes));
-        [run.output, run.errors] = self.written;
-        run.files = self.disk.named();
-        run.registry = self.registry.named();
-        run.libraries = self.libraries;
+        Left {
+            written: self.written,
+            files: self.disk.named(),
+            registry: self.registry.named(),
+            libraries: self.libraries,
+        }
     }
+}
+
+/// What a run leaves behind in its world.
+#[cfg(feature = "emulate")]
+pub struct Left {
+    /// What it wrote out, and its errors.
+    pub written: [Vec<u8>; 2],
+    pub files: Vec<WorldFile>,
+    pub registry: Vec<WorldRegistry>,
+    pub libraries: Vec<WorldLibrary>,
 }
 
 pub(super) type Handler = fn(&mut ApiCall<'_>) -> Result<u64>;
