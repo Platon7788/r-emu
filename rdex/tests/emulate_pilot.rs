@@ -647,9 +647,21 @@ fn a_letter_is_followed_back_to_its_byte_of_the_cipher() {
 /// What each step is said to have read is what the steps before it left there,
 /// and listing the steps changes nothing.
 #[test]
-fn the_steps_of_a_run_fit_together() {
+fn the_steps_of_a_decryptor_fit_together() {
+    let (steps, _) = steps_fit_together(decryptors());
+    assert!(steps > 100_000);
+}
+
+#[test]
+fn the_steps_of_a_writer_fit_together() {
+    let (_, by_api) = steps_fit_together(writes());
+    assert!(by_api > 10);
+}
+
+/// How many steps there were, and how many ranges an API wrote.
+fn steps_fit_together(builds: impl Iterator<Item = &'static Build>) -> (usize, usize) {
     let (mut steps, mut by_api) = (0, 0);
-    for build in decryptors().chain(writes()) {
+    for build in builds {
         let process = build.process();
         let options = EmulateOptions::new();
         let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
@@ -720,5 +732,5 @@ fn the_steps_of_a_run_fit_together() {
         }
     }
     println!("{steps} steps, {by_api} ranges written by an API");
-    assert!(steps > 100_000 && by_api > 10);
+    (steps, by_api)
 }
