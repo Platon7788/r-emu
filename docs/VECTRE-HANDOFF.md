@@ -69,8 +69,9 @@ it.
 - **A program linked with its own C runtime (`/MT`) runs from its entry point to its end.** Call
   `process.entry_point()` with no arguments, `Win64` or `Stdcall`. What it printed is in `Emulated::output` and
   `Emulated::errors`; the ending is `ProbeEnding::Exited { code }`.
-- **A program that uses the C runtime's DLL (`/MD`) does not run yet**: it stops at the first function of `ucrtbase` that
-  is not modelled.
+- **A program that uses the C runtime's DLLs (`/MD`) needs their files**, of its own width: `ucrtbase.dll` and
+  `vcruntime140.dll`, and for C++ `vcruntime140_1.dll` (x64) and `msvcp140.dll`. Give each with
+  `World::with_library(name, file)`; the ones of the user's Windows will do.
 - **What rests on the world is marked**: `CallModel::World` on each such call. What a program reads straight from its
   PEB (the process parameters) is not a call and is not marked.
 - **The values are fixed.** The user is `User`, the machine `DESKTOP`, the program is `C:\<its file name>` without
@@ -80,17 +81,46 @@ it.
   this machine's disk. Errors, sharing and search patterns are those of Windows on NTFS.
 - **`Emulated::files` lists every path the program named**, also the ones that were not there: whether it existed before,
   whether it exists now, and what is in it if the program wrote it.
-- **Not modelled, and named when a program asks**: other streams of a file, devices, network shares, asynchronous
-  handles, file mappings, and letters beyond ASCII in the narrow (`...A`) functions.
+- **Not modelled, and named when a program asks**: other streams of a file, devices, network shares and letters beyond ASCII in the narrow (`...A`) functions.
 - **Local time is UTC.** The clock starts on 2020-01-01, as in every run.
 - **It has a registry** in memory, with a few keys every machine has and the values you add with `with_registry_text`
   and `with_registry_value`. `Emulated::registry` lists every key and value the program named: whether it existed before,
   whether it exists now, and what the program set. A 32-bit program sees the same keys as a 64-bit one.
 - **Libraries run their own code** when you give them with `with_library(name, file)`. They start before the program, as on
   Windows. Their calls and instructions are in the result's lists too; `Emulated::libraries` says where each one was, to tell them apart.
-- **No network yet.** A call that needs it ends the run and is named.
+- **It has a network of the servers you give**: `with_server("example.com:80", bytes)` for all it sends, or
+  `with_server("example.com:80/page", bytes)` for a page. Nothing is sent from this machine. `Emulated::connections`
+  lists whom the program asked for, also those that were not there, and what it sent.
 - **`GetProcAddress` gives an address for every name**, so a program that looks for a function to see where it runs
-  always finds it.
+  always finds it. With `with_system_library` (below) it knows the real names of that library.
+
+### Programs that look for functions themselves (FACTS 39)
+
+Packed programs and shellcode walk the loader's lists from the PEB and read the export tables, often by the hash of a
+name. Give the world the user's own `ntdll.dll`, `kernel32.dll` and `KernelBase.dll`, of the program's width
+(`System32` for x64, `SysWOW64` for x86): `World::with_system_library(name, file)`. The program finds them in memory as
+on Windows, and their code does not run: rdex answers the calls by name, and a function it does not know ends the run
+with its name, however the program found it. System calls that an x64 program makes itself are answered too, by the
+numbers in that `ntdll.dll`. Without these files, reading the lists ends the run by name.
+
+## Start from a saved state, 2026-12-04 (FACTS 37)
+
+`let state = env.save()` keeps what the last run left; then `Call::after(state)` calls a function in that state, as often
+as you like and always from the same one. One initialiser and thousands of calls of a decryptor cost one world. The
+state belongs to its `EmulationEnvironment`; `env.forget(state)` drops it. `call.resume(state)` goes on with a run that
+stopped at its step limit.
+
+## Unpack a program, 2026-12-04 (FACTS 39)
+
+1. Run it from its entry point with `Call::until_written_code()`. It stops before the first instruction it wrote itself:
+   `ProbeEnding::WrittenCode { at }`, the unpacked program's entry point as a rule.
+2. If it stops at its step limit, `save`, `resume` and go on: what was written before counts.
+3. `let state = env.save()`, then `env.program_file(state, at, &options)`: a PE file with its imports, to analyse like
+   any other. `unresolved` lists pointers whose library is not known.
+4. If `at` is only the next layer of a packer, `resume(state)` with `until_written_code()` stops at the one after it.
+
+Checked with programs we packed ourselves; the files it writes run on Windows as the originals do. Not handled: calls
+that a packer rewrote so that they do not go through an import's pointer.
 
 Fixed with it, for every run:
 
