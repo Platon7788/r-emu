@@ -48,6 +48,10 @@
 //! its own offset in its own subsegment; and its unused-byte field carries
 //! the mark `0x80`. A block that fails either refuses its subsegment.
 //!
+//! A freed block waiting on the subsegment's `DelayFreeList` keeps its busy
+//! bit while its header already carries the bare mark: it is free, as
+//! `HeapWalk` lists it (measured 2026-12-04 on an x64 witness's dump).
+//!
 //! An intersection of key *sets* (every legal first offset per subsegment)
 //! was tried first and does not work: `EncodedOffsets ^ UserBlocks` is the
 //! same for nearly every subsegment of a world, so the sets overlap almost
@@ -281,7 +285,7 @@ fn walk_sub(r: &Reader<'_>, sub: &Sub, key: u32, budget: usize) -> Result<Walked
             return Err(Stopped::Budget);
         }
         let address = sub.user_blocks + first + i * stride;
-        let busy = bitmap[(i / 8) as usize] & (1 << (i % 8)) != 0;
+        let marked = bitmap[(i / 8) as usize] & (1 << (i % 8)) != 0;
         // Below `end` too: `entry_code + 8` is at most the stride.
         let Some(raw) = r.read::<8>(address + layout.entry_code) else {
             return Err(HeapRefusalReason::NotCaptured.into());
@@ -295,6 +299,8 @@ fn walk_sub(r: &Reader<'_>, sub: &Sub, key: u32, budget: usize) -> Result<Walked
         if unused & LFH_HEADER_MARK == 0 || !sub.code_holds(code, address, key) {
             return Err(HeapRefusalReason::SubsegmentInvalid.into());
         }
+        // The bare mark is no busy block's count: a delayed free.
+        let busy = marked && unused != LFH_HEADER_MARK;
         let user_size = if busy {
             let unused = if unused & 0x3f == 0x3f {
                 // Too many unused bytes for the header's six bits: the

@@ -28,6 +28,11 @@ dumps.
 - A dump folder that holds a link at any depth is refused whole (`DumpFolderRefusal::LinkInside`, `PE0280`)
   before anything in it is read: the link may lead to another machine.
 
+## Heap walk: delayed frees, 2026-12-04
+
+An NT LFH block waiting on its subsegment's delay-free list is now `Free`. Before, one such block refused
+its whole subsegment (`PE0148`) and the subsegment's other blocks were missing. No API change.
+
 ## Emulate call (R34), 2026-12-03: `rdex::emulate`
 
 Feature `emulate`, off by default. "Run this function on these inputs and show what happened"; the

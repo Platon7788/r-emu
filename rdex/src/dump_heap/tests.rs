@@ -2040,6 +2040,29 @@ mod nt_lfh_multi {
         }
     }
 
+    /// A freed block on the subsegment's `DelayFreeList`: its busy bit is
+    /// still set, its header already says free.
+    #[test]
+    fn a_delayed_free_is_a_free_block_and_its_subsegment_is_walked() {
+        for width in [HeapWidth::Bits32, HeapWidth::Bits64] {
+            let layout = layout_of(width);
+            let (mut laid, subs) = laid(width, &[spec(12), spec(20)]);
+            let (ss, ud, first, stride) = subs[0];
+            let before = lfh_count(&walk(&laid), laid.base, ss);
+            let block = ud + first;
+            let state = |heaps: &DumpHeaps| {
+                let (_, found) = heaps.blocks().find(|(_, b)| b.address == block)?;
+                Some((found.state, found.user_size))
+            };
+            assert!(matches!(state(&walk(&laid)), Some((BlockState::Busy, _))));
+            laid.memory.write(block + layout.entry_code + 7, &[0x80]);
+            let heaps = walk(&laid);
+            assert_eq!(lfh_count(&heaps, laid.base, ss), before, "{width:?}");
+            let free = (BlockState::Free, Some(stride - layout.granularity));
+            assert_eq!(state(&heaps), Some(free), "{width:?}");
+        }
+    }
+
     /// The budget: never exceeded with LFH blocks in the walk, and what a
     /// refused subsegment took is given back for the next one.
     #[test]
