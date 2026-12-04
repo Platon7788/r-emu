@@ -4512,6 +4512,33 @@ impl WindowsEnvironment {
             CallOutcome::Landed(landing) => self.hand_up(engine, *landing),
         }
     }
+
+    /// Call the destructor of the slot this `FlsFree` frees, as Windows does when
+    /// the slot has a value.
+    pub(super) fn end_fls_value(
+        &mut self,
+        engine: &mut GuestEngine,
+        rest: &mut GuestHooks<'_>,
+        call: &Reentrant,
+    ) -> Result<()> {
+        let index = call.arg(engine, 0)? as u32;
+        let slots = &self.state.fls;
+        let (Some(callback), value @ 1..) = (slots.callback(index), slots.get(index)) else {
+            return Ok(());
+        };
+        let what = format!("the destructor {callback:#x} of FLS index {index}");
+        self.state.fls.set(index, 0);
+        let before = engine.cpu.clone();
+        match self.call_guest_inner(engine, rest, callback, &[value], &what, None)? {
+            CallOutcome::Returned(_) => {
+                engine.cpu = before;
+                Ok(())
+            }
+            CallOutcome::Landed(_) => {
+                Err(call.fail(format!("{what} left FlsFree by an exception")))
+            }
+        }
+    }
 }
 
 /// How a reentrant shim ended, as [`super::WindowsEnvironment`]'s `invoke`

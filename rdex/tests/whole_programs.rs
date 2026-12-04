@@ -150,3 +150,13 @@ fn cxx_exceptions_are_handled_as_on_windows() {
 fn what_the_world_says_of_its_machine_agrees() {
     compare("agreement");
 }
+
+#[test]
+fn interlocked_lists_behave_as_on_windows() {
+    compare("lists");
+}
+
+#[test]
+fn a_slots_destructor_runs_when_it_is_freed() {
+    compare("slots");
+}

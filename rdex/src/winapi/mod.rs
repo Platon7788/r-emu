@@ -64,8 +64,8 @@
 //! * **`InitOnceExecuteOnce` (608).** Its whole contract is that it *calls the
 //!   callback*, and a `TRUE` without the call leaves the guest's singleton
 //!   uninitialised while telling it the opposite. Re-entering the emulator from
-//!   inside a handler is a real mechanism worth building — `FlsAlloc`'s callback
-//!   wants it too — and it is a project rather than a shim.
+//!   inside a handler is a real mechanism worth building, and it is a project
+//!   rather than a shim. **The mechanism exists since: `FlsFree` uses it.**
 //! * **The ETW four** (`EtwEventRegister` 558, `EventWriteTransfer` 525,
 //!   `EtwEventWriteTransfer` 485, `EtwTraceMessage` 887). Deferred rather than
 //!   refused on principle: with no session enabled the host really does return
@@ -2055,6 +2055,16 @@ impl WindowsEnvironment {
             }
             return result;
         }
+        if key == "FLSFREE" {
+            let call = Reentrant {
+                name: name.to_string(),
+                abi,
+                entry_rsp,
+                site,
+                callee_pop,
+            };
+            self.end_fls_value(engine, rest, &call)?;
+        }
 
         let WindowsEnvironment {
             state,
@@ -2566,6 +2576,26 @@ impl WindowsEnvironment {
             "RtlInitializeSListHead",
             ShimAbi::stdcall(1),
             sync::initialize_slist_head,
+        )?;
+        self.register(
+            "InterlockedPushEntrySList",
+            ShimAbi::stdcall(2),
+            sync::push_entry_slist,
+        )?;
+        self.register(
+            "InterlockedPopEntrySList",
+            ShimAbi::stdcall(1),
+            sync::pop_entry_slist,
+        )?;
+        self.register(
+            "InterlockedFlushSList",
+            ShimAbi::stdcall(1),
+            sync::flush_slist,
+        )?;
+        self.register(
+            "QueryDepthSList",
+            ShimAbi::stdcall(1),
+            sync::query_depth_slist,
         )?;
 
         self.register("memset", ShimAbi::Cdecl, crt::memset)?;

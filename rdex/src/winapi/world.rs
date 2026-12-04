@@ -49,7 +49,7 @@ use crate::pe_imports::PeImport;
 #[cfg(feature = "emulate")]
 pub use disk::WorldFile;
 #[cfg(feature = "emulate")]
-pub(crate) use libraries::start;
+pub(crate) use libraries::run;
 #[cfg(feature = "emulate")]
 pub use registry::{RegistryValue, WorldRegistry};
 use std::collections::BTreeMap;
@@ -200,6 +200,9 @@ pub(crate) struct WorldState {
     exports: BTreeMap<u64, BTreeMap<String, u64>>,
     /// The code it ended with.
     pub exit: Option<u32>,
+    /// Whether the libraries are told of it: `TerminateProcess` does not.
+    #[cfg(feature = "emulate")]
+    ends_libraries: bool,
 }
 
 impl WorldState {
@@ -316,6 +319,7 @@ pub(crate) fn install<'a>(
         libraries,
         exports,
         exit: None,
+        ends_libraries: false,
     };
     // A dump's own PEB has its own parameters.
     if let Some(peb) = peb {
@@ -682,6 +686,8 @@ fn end(call: &mut ApiCall<'_>, code: u32) -> Result<u64> {
 /// `void ExitProcess(UINT)`.
 fn exit_process(call: &mut ApiCall<'_>) -> Result<u64> {
     let code = call.arg_u32(0)?;
+    #[cfg(feature = "emulate")]
+    (world_of(call).ends_libraries = true);
     end(call, code)
 }
 

@@ -52,13 +52,7 @@
 //!
 //! `FlsAlloc` takes a destructor that Windows runs at fibre and thread exit
 //! **and inside `FlsFree`**, for every fibre whose slot holds a non-`NULL`
-//! value. This environment cannot run it: a handler services a trampoline in
-//! the middle of the guest's own call, and re-entering the engine to call back
-//! into guest code from there is not something this layer does. So `FlsFree`
-//! on a slot that has both a callback and a live value **fails the run naming
-//! the callback**, rather than quietly skipping a destructor the guest
-//! registered and believes ran. Nothing else about a callback slot is
-//! special — allocating, reading and writing it all work.
+//! value. Here it runs inside `FlsFree`, not yet when the program ends.
 
 use std::collections::{HashMap, HashSet};
 
@@ -238,24 +232,12 @@ pub fn set_value(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(1)
 }
 
-/// `BOOL FlsFree(DWORD dwFlsIndex)`.
+/// `BOOL FlsFree(DWORD dwFlsIndex)`, after the slot's destructor, if any, ran.
 pub fn free(call: &mut ApiCall<'_>) -> Result<u64> {
     let index = call.arg_u32(0)?;
     if !call.state().fls.is_allocated(index) {
         call.set_last_error(ERROR_INVALID_PARAMETER)?;
         return Ok(0);
-    }
-    if let Some(callback) = call.state().fls.callback(index) {
-        let value = call.state().fls.get(index);
-        if value != 0 {
-            return Err(call.fail(format!(
-                "FLS index {} has the destructor {:#x} registered and holds {:#x}. Windows calls \
-                 that destructor from inside FlsFree, and this environment cannot call back into \
-                 guest code from an API handler — so completing the free would silently skip a \
-                 function the guest registered and believes ran",
-                index, callback, value
-            )));
-        }
     }
     Ok(call.state_mut().fls.free(index) as u64)
 }

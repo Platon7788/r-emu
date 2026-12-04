@@ -439,6 +439,10 @@ mod oracle {
             pub fn ReleaseSRWLockShared(lock: *mut u64);
             pub fn TryAcquireSRWLockShared(lock: *mut u64) -> u8;
             pub fn InitializeSListHead(head: *mut u8);
+            pub fn InterlockedPushEntrySList(head: *mut u8, entry: *mut u8) -> u64;
+            pub fn InterlockedPopEntrySList(head: *mut u8) -> u64;
+            pub fn InterlockedFlushSList(head: *mut u8) -> u64;
+            pub fn QueryDepthSList(head: *mut u8) -> u16;
 
             pub fn FlsAlloc(callback: *mut core::ffi::c_void) -> u32;
             pub fn FlsFree(index: u32) -> i32;
@@ -5389,10 +5393,55 @@ mod oracle {
             .unwrap();
         assert_eq!(
             guest, host,
-            "the empty SLIST_HEADER encoding is what the host writes, byte for byte — and it is \
-             the only part of the SList family shipped, because the packed head pointer the \
-             interlocked operations need is undocumented"
+            "the empty SLIST_HEADER encoding is what the host writes, byte for byte"
         );
+    }
+
+    /// The header and the entries are at one address on both sides in turn, so
+    /// the host's pointers are compared as offsets from the header.
+    #[test]
+    fn an_interlocked_list_changes_as_the_hosts_does() {
+        #[repr(align(16))]
+        struct List([u8; 64]);
+        let mut host = List([0; 64]);
+        let base = host.0.as_mut_ptr();
+        let mut executor = executor();
+        let memory = &mut executor.vm_context.engine.memory;
+        memory.write(SRW_LOCK, &[0; 64]).unwrap();
+        let relative = |value: u64, base: u64| if value == 0 { 0 } else { value - base };
+        for (step, entry) in [(0, 16), (0, 32), (3, 0), (1, 0), (0, 48), (2, 0), (1, 0)] {
+            let entry_at = base.wrapping_add(entry);
+            // SAFETY: the header and its entries are this frame's, aligned to 16.
+            let (name, returned) = unsafe {
+                match step {
+                    0 => (
+                        "InterlockedPushEntrySList",
+                        win32::InterlockedPushEntrySList(base, entry_at),
+                    ),
+                    1 => (
+                        "InterlockedPopEntrySList",
+                        win32::InterlockedPopEntrySList(base),
+                    ),
+                    2 => ("InterlockedFlushSList", win32::InterlockedFlushSList(base)),
+                    _ => ("QueryDepthSList", u64::from(win32::QueryDepthSList(base))),
+                }
+            };
+            let mut args = vec![ArgumentType::Pointer(SRW_LOCK)];
+            if step == 0 {
+                args.push(ArgumentType::Pointer(SRW_LOCK + entry as u64));
+            }
+            let guest = call_api(&mut executor, name, args).unwrap();
+            if step == 3 {
+                assert_eq!(guest, returned);
+            } else {
+                assert_eq!(relative(guest, SRW_LOCK), relative(returned, base as u64));
+            }
+            // SAFETY: the 16 bytes are this frame's.
+            let words = unsafe { base.cast::<[u64; 2]>().read() };
+            assert_eq!(guest_u64(&executor, SRW_LOCK), words[0], "{name}");
+            let first = guest_u64(&executor, SRW_LOCK + 8);
+            assert_eq!(relative(first, SRW_LOCK), relative(words[1], base as u64));
+        }
     }
 
     // =======================================================================
@@ -5644,10 +5693,7 @@ mod oracle {
 
     #[test]
     fn freeing_a_slot_whose_destructor_cannot_be_run_ends_the_run() {
-        // Windows calls the FlsAlloc callback from inside FlsFree for every
-        // fibre whose slot is non-NULL. This environment cannot re-enter guest
-        // code from an API handler, so it says so rather than skipping a
-        // function the guest registered and believes ran.
+        // There is no code at the destructor's address.
         let mut executor = executor();
         let (index, _) = guest_fls(
             &mut executor,

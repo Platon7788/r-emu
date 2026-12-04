@@ -15,6 +15,7 @@ use crate::winapi::exceptions::{GuestHooks, RunEnd, RunError};
 use crate::winapi::{GuestEngine, WinEnvState, WindowsEnvironment};
 
 const DLL_PROCESS_ATTACH: u64 = 1;
+const DLL_PROCESS_DETACH: u64 = 0;
 
 /// The file name of a library, in lower case. The C runtime's API sets are all
 /// `ucrtbase.dll`.
@@ -185,50 +186,91 @@ pub(super) fn install<'a>(
     Ok((sorted.collect(), exports.collect()))
 }
 
-/// Run every library's start function, before the program's own code.
-pub(crate) fn start(
+/// Run the code at `entry` between the libraries' start functions and, if it ends
+/// with `ExitProcess`, their end functions.
+pub(crate) fn run(
+    environment: &mut WindowsEnvironment,
+    engine: &mut GuestEngine,
+    hooks: &mut GuestHooks<'_>,
+    entry: u64,
+    until: u64,
+) -> std::result::Result<RunEnd, RunError> {
+    let world = environment.state().run_records.world.as_ref();
+    let mut libraries = world.map_or(Vec::new(), |world| world.libraries.clone());
+    for library in &libraries {
+        match tell(
+            environment,
+            engine,
+            hooks,
+            until,
+            library,
+            DLL_PROCESS_ATTACH,
+        )? {
+            RunEnd::Reached => {}
+            stopped => return Ok(stopped),
+        }
+    }
+    let result = environment.run_guest(engine, hooks, entry, until, "the function probe");
+    let world = environment.state_mut().run_records.world.as_mut();
+    let Some(code) = world.and_then(|world| world.exit.take_if(|_| world.ends_libraries)) else {
+        return result;
+    };
+    libraries.reverse();
+    for library in &libraries {
+        match tell(
+            environment,
+            engine,
+            hooks,
+            until,
+            library,
+            DLL_PROCESS_DETACH,
+        )? {
+            RunEnd::Reached => {}
+            stopped => return Ok(stopped),
+        }
+    }
+    let world = environment.state_mut().run_records.world.as_mut();
+    world.expect("it had one").exit = Some(code);
+    result
+}
+
+/// Call a library's `DllMain`.
+fn tell(
     environment: &mut WindowsEnvironment,
     engine: &mut GuestEngine,
     hooks: &mut GuestHooks<'_>,
     until: u64,
+    library: &WorldLibrary,
+    reason: u64,
 ) -> std::result::Result<RunEnd, RunError> {
-    let Some(world) = &environment.state().run_records.world else {
+    let Some(entry) = library.entry else {
         return Ok(RunEnd::Reached);
     };
     let width = environment.state().teb_layout.pointer_bytes() as usize;
-    for library in world.libraries.clone() {
-        let Some(entry) = library.entry else {
-            continue;
-        };
-        let before = engine.cpu.clone();
-        let args = [until, library.base, DLL_PROCESS_ATTACH, 1];
-        let sp = (engine.reg_read(Register::RSP) - 0x100) / 16 * 16 - 8;
-        for (value, n) in args.into_iter().zip(0..) {
-            let at = sp + n * width as u64;
-            let written = engine.memory.write(at, &value.to_le_bytes()[..width]);
-            written.map_err(RunError::Engine)?;
+    let before = engine.cpu.clone();
+    let args = [until, library.base, reason, 1];
+    let sp = (engine.reg_read(Register::RSP) - 0x100) / 16 * 16 - 8;
+    for (value, n) in args.into_iter().zip(0..) {
+        let at = sp + n * width as u64;
+        let written = engine.memory.write(at, &value.to_le_bytes()[..width]);
+        written.map_err(RunError::Engine)?;
+    }
+    engine.reg_write(Register::RSP, sp);
+    engine.reg_write(Register::RIP, entry);
+    if width == 8 {
+        let registers = [Register::RCX, Register::RDX, Register::R8];
+        for (value, register) in args[1..].iter().zip(registers) {
+            engine.reg_write(register, *value);
         }
-        engine.reg_write(Register::RSP, sp);
-        engine.reg_write(Register::RIP, entry);
-        if width == 8 {
-            for (value, register) in
-                args[1..]
-                    .iter()
-                    .zip([Register::RCX, Register::RDX, Register::R8])
-            {
-                engine.reg_write(register, *value);
-            }
-        }
-        let purpose = format!("the start of {}", library.name);
-        match environment.run_guest(engine, hooks, entry, until, &purpose)? {
-            RunEnd::Reached => {}
-            stopped => return Ok(stopped),
-        }
-        if engine.reg_read(Register::EAX) == 0 {
+    }
+    let purpose = format!("DllMain of {}", library.name);
+    let end = environment.run_guest(engine, hooks, entry, until, &purpose)?;
+    if end == RunEnd::Reached {
+        if reason == DLL_PROCESS_ATTACH && engine.reg_read(Register::EAX) == 0 {
             let error = format!("{} did not start: its DllMain returned 0", library.name);
             return Err(RunError::Engine(EmulatorError::HookError(error)));
         }
         engine.cpu = before;
     }
-    Ok(RunEnd::Reached)
+    Ok(end)
 }

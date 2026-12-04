@@ -952,16 +952,8 @@ impl<'p> EnvState<'p> {
             assist.preconditions = prepared.preconditions;
             environment.state_mut().run_records.assist = Some(assist);
             let engine = &mut self.executor.vm_context.engine;
-            let result = match world::start(environment, engine, &mut hooks, return_address) {
-                Ok(RunEnd::Reached) => environment.run_guest(
-                    engine,
-                    &mut hooks,
-                    input.entry_va,
-                    return_address,
-                    "the function probe",
-                ),
-                stopped => stopped,
-            };
+            let entry = input.entry_va;
+            let result = world::run(environment, engine, &mut hooks, entry, return_address);
             if result.is_ok() {
                 hooks.complete_write();
             }

@@ -627,22 +627,66 @@ pub fn release_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
 ///
 /// Sixteen zeroed bytes, and eight in a 32-bit program, which is exactly what the host's
 /// `InitializeSListHead` leaves behind — measured, byte for byte.
-///
-/// **The rest of the SList family is deliberately absent**, and the reason is
-/// the same one the plan gives for refusing the x64 unwinder: a stub there is
-/// worse than nothing. On x64 the `SLIST_HEADER` is a packed 16-byte structure
-/// with the head pointer compressed into a bitfield alongside a depth and a
-/// sequence number, and the packing is not documented. `InterlockedPopEntrySList`
-/// returning the wrong pointer — or `NULL` for a list that is not empty — hands
-/// the guest an object graph that is silently wrong, which is worse than a run
-/// that stops at an unimplemented import naming itself. Zeroing sixteen bytes
-/// needs none of that: the empty encoding is all-zero at every width, and it is
-/// what 58 binaries actually call.
 pub fn initialize_slist_head(call: &mut ApiCall<'_>) -> Result<u64> {
     let address = call.arg(0)?;
     let bytes = 2 * pointer_bytes(call) as usize;
     call.engine().memory.write(address, &[0; 16][..bytes])?;
     Ok(0)
+}
+
+/// The fields of an `SLIST_HEADER`: where its first entry is, and where its
+/// count is, whose low 16 bits are the depth.
+fn slist_fields(call: &mut ApiCall<'_>) -> Result<(u64, u64)> {
+    let head = call.arg(0)?;
+    Ok(match pointer_bytes(call) {
+        4 => (head, head + 4),
+        _ => (head + 8, head),
+    })
+}
+
+/// `PSLIST_ENTRY InterlockedPushEntrySList(PSLIST_HEADER, PSLIST_ENTRY)`.
+pub fn push_entry_slist(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (first, count) = slist_fields(call)?;
+    let entry = call.arg(1)?;
+    // A 64-bit header counts pushes above the depth: measured.
+    let step = if pointer_bytes(call) == 4 {
+        1
+    } else {
+        0x2_0001
+    };
+    let (old, counted) = (call.read_pointer(first)?, call.read_pointer(count)?);
+    call.write_pointer(entry, old)?;
+    call.write_pointer(first, entry)?;
+    call.write_pointer(count, counted.wrapping_add(step))?;
+    Ok(old)
+}
+
+/// `PSLIST_ENTRY InterlockedPopEntrySList(PSLIST_HEADER)`.
+pub fn pop_entry_slist(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (first, count) = slist_fields(call)?;
+    let old = call.read_pointer(first)?;
+    if old != 0 {
+        let next = call.read_pointer(old)?;
+        let counted = call.read_pointer(count)?;
+        call.write_pointer(first, next)?;
+        call.write_pointer(count, counted.wrapping_sub(1))?;
+    }
+    Ok(old)
+}
+
+/// `PSLIST_ENTRY InterlockedFlushSList(PSLIST_HEADER)`.
+pub fn flush_slist(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (first, count) = slist_fields(call)?;
+    let (old, counted) = (call.read_pointer(first)?, call.read_pointer(count)?);
+    call.write_pointer(first, 0)?;
+    call.write_pointer(count, counted & !0xffff)?;
+    Ok(old)
+}
+
+/// `USHORT QueryDepthSList(PSLIST_HEADER)`.
+pub fn query_depth_slist(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (_, count) = slist_fields(call)?;
+    Ok(call.read_pointer(count)? & 0xffff)
 }
 
 #[cfg(test)]

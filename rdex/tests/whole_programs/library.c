@@ -38,6 +38,8 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved) {
                  module == GetModuleHandleW(L"library.dll") ? "found" : "not found");
         started = text;
         shared = 7;
+    } else if (reason == DLL_PROCESS_DETACH) {
+        printf("the end, %s\n", reserved ? "of the program" : "of the library");
     }
     return TRUE;
 }
