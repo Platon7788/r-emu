@@ -93,7 +93,11 @@ fn get_version_ex_w(call: &mut ApiCall<'_>) -> Result<u64> {
 /// highest of `types` gets it.
 fn set_condition(call: &mut ApiCall<'_>) -> Result<u64> {
     let mask = call.arg_u64(0)?;
-    let next = if call.pointer_bytes() == 4 { 2 } else { 1 };
+    let next = if call.state().teb_layout.pointer_bytes() == 4 {
+        2
+    } else {
+        1
+    };
     let (types, condition) = (call.arg_u32(next)?, call.arg_u32(next + 1)?);
     Ok(match types.checked_ilog2() {
         Some(bit) => mask | u64::from(condition & 7) << (3 * bit) | 1 << 63,

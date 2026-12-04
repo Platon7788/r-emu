@@ -242,6 +242,27 @@ static void lengths(void) {
     }
 }
 
+/* `FILE_STAT_BASIC_INFORMATION`, which only newer headers have. */
+typedef struct {
+    LONGLONG id, created, read, written, changed, allocated, size;
+    DWORD attributes, reparse, links, type, characteristics, reserved;
+    LONGLONG serial, id128[2];
+} Basic;
+
+static void by_name(const wchar_t *path, ULONG size) {
+    typedef BOOL(WINAPI * Function)(PCWSTR, int, PVOID, ULONG);
+    HMODULE dll = GetModuleHandleW(L"kernel32.dll");
+    Function function = (Function)GetProcAddress(dll, "GetFileInformationByName");
+    Basic info = {0};
+    SetLastError(0);
+    printf("by name %ls: %d", path, function(path, 3, &info, size));
+    printf(" error %lu, size %lld, attributes %lx, reparse %lx, links %lu, type %lu %lx\n",
+           GetLastError(), info.size, info.attributes & ~0x2000, info.reparse, info.links, info.type,
+           info.characteristics);
+    printf("%d %d %d\n", info.id != 0, info.created && info.created <= info.written,
+           info.allocated >= info.size);
+}
+
 int main(void) {
     CreateDirectoryW(L"dir", NULL);
     dispositions();
@@ -255,6 +276,11 @@ int main(void) {
     make(L"dir\\three", "333");
     make(L"dir\\a.b.c", "");
     CreateDirectoryW(L"dir\\sub", NULL);
+    by_name(L"dir\\three", sizeof(Basic));
+    by_name(L"dir\\sub", sizeof(Basic));
+    by_name(L"dir\\none", sizeof(Basic));
+    by_name(L"none\\none", sizeof(Basic));
+    by_name(L"dir\\three", sizeof(Basic) - 1);
     find(L"dir\\*");
     find(L"dir\\*.*");
     find(L"dir\\*.txt");

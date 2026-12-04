@@ -251,8 +251,7 @@ use super::context::{
 };
 use super::teb;
 use super::unwind::{
-    Found, MAX_UNWIND_FRAMES, MISSING_ON_32_BIT, actionable_record_refusal, caller_rip_and_rsp_at,
-    find_function_entry,
+    Found, MAX_UNWIND_FRAMES, MISSING_ON_32_BIT, caller_rip_and_rsp_at, find_function_entry,
 };
 use super::{ApiCall, WindowsEnvironment};
 
@@ -598,6 +597,12 @@ impl ExceptionRecord {
             memory.write_u64(at(RECORD_INFORMATION + index as u64 * 8)?, value)?;
         }
         Ok(())
+    }
+
+    /// Write only the flags, which have one place at both widths. An unwind changes
+    /// nothing else: `longjmp` gives a record without room for unused parameters.
+    fn write_flags(&self, memory: &mut dyn MemoryTrait, address: u64) -> Result<()> {
+        memory.write_u32(record_field(address)(RECORD_FLAGS)?, self.flags)
     }
 
     /// Read the x86 record at `address`: the same fields at four bytes a
@@ -3950,11 +3955,10 @@ impl WindowsEnvironment {
                 "ContextRecord is NULL; the real function captures the current context into it and would fault",
             ));
         }
-        let consolidate = exception_record != 0
-            && engine.memory.read_u32(exception_record)? == STATUS_UNWIND_CONSOLIDATE;
-        if !consolidate {
-            call.refuse_actionable_record(engine, exception_record)?;
-        }
+        let code = match exception_record {
+            0 => STATUS_UNWIND,
+            at => engine.memory.read_u32(at)?,
+        };
 
         let (rip, rsp) = call.caller_rip_and_rsp(engine)?;
         let mut start = context::capture(engine)?;
@@ -3988,7 +3992,12 @@ impl WindowsEnvironment {
             return_value,
             context_record,
         )?;
-        if consolidate {
+        if code == STATUS_LONGJUMP {
+            let record = ExceptionRecord::read(&engine.memory, record_at)?;
+            let buffer = record.information.first().copied().unwrap_or_default();
+            read_jump_buffer(engine, buffer, &mut landing.registers)?;
+        }
+        if code == STATUS_UNWIND_CONSOLIDATE {
             // The frames are one now. The record names a function, such as a C++
             // `catch` block, that runs in their place, below them on the stack,
             // and returns where to go on.
@@ -4048,7 +4057,7 @@ impl WindowsEnvironment {
     ) -> Result<(GuestContext, usize)> {
         let mut record = ExceptionRecord::read(&engine.memory, record_at)?;
         record.flags |= EXCEPTION_UNWINDING;
-        record.write(&mut engine.memory, record_at)?;
+        record.write_flags(&mut engine.memory, record_at)?;
 
         // The dispatcher context the handlers see, and a context record for
         // them, below the current stack pointer.
@@ -4132,7 +4141,7 @@ impl WindowsEnvironment {
                         let is_target = unwound.establisher_frame == target_frame;
                         if is_target {
                             record.flags |= EXCEPTION_TARGET_UNWIND;
-                            record.write(&mut engine.memory, record_at)?;
+                            record.write_flags(&mut engine.memory, record_at)?;
                         }
                         context::write_full(
                             engine,
@@ -4180,7 +4189,7 @@ impl WindowsEnvironment {
                         )?;
                         if is_target {
                             record.flags &= !(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
-                            record.write(&mut engine.memory, record_at)?;
+                            record.write_flags(&mut engine.memory, record_at)?;
                         }
                         match outcome {
                             CallOutcome::Returned(value) => match value as u32 {
@@ -4356,7 +4365,7 @@ impl WindowsEnvironment {
                 "TargetFrame is NULL, which asks for an exit unwind — every record on the FS:[0] chain unwound with EXCEPTION_EXIT_UNWIND and the thread ended; a walk to the chain's end has no frame to continue in",
             ));
         }
-        // Not `refuse_actionable_record`: `STATUS_LONGJUMP` and
+        // Nothing of the record is acted on: `STATUS_LONGJUMP` and
         // `STATUS_UNWIND_CONSOLIDATE` are what the x64 `RtlUnwindEx` and
         // `RtlRestoreContext` act on; the x86 `RtlUnwind` has no such rule
         // and walks whatever record it is handed (the x86 CRT's `longjmp`
@@ -4389,7 +4398,7 @@ impl WindowsEnvironment {
         // the fixture saves them as the CRT does), a divergence in the
         // caller's favour.
         record.flags |= EXCEPTION_UNWINDING;
-        record.write_x86(&mut engine.memory, record_at)?;
+        record.write_flags(&mut engine.memory, record_at)?;
 
         // The context the handlers see: the caller's capture with
         // `Eax = ReturnValue`, `ContextFlags` the capture's (measured), and
@@ -4545,6 +4554,23 @@ impl WindowsEnvironment {
     }
 }
 
+/// What `setjmp` saved in its `_JUMP_BUFFER` at `at`, on x64: the registers a call
+/// keeps, after the frame it was called in.
+fn read_jump_buffer(engine: &GuestEngine, at: u64, registers: &mut ThreadContext) -> Result<()> {
+    let mut saved = [0; 0x100];
+    engine.memory.read(at, &mut saved)?;
+    let word = |at: usize| u64::from_le_bytes(*saved[at..].first_chunk().expect("in it"));
+    for (n, register) in [3, 4, 5, 6, 7, 12, 13, 14, 15].into_iter().enumerate() {
+        registers.gpr[register] = word(8 + 8 * n);
+    }
+    registers.rip = word(0x50);
+    registers.mxcsr = word(0x58) as u32;
+    for (n, xmm) in registers.xmm[6..].iter_mut().enumerate() {
+        *xmm = u128::from_le_bytes(*saved[0x60 + 16 * n..].first_chunk().expect("in it"));
+    }
+    Ok(())
+}
+
 /// How a reentrant shim ended, as [`super::WindowsEnvironment`]'s `invoke`
 /// reports it: with a value for the return register, or resumed at a
 /// context the shim loaded (or stopped with one to hand up).
@@ -4622,15 +4648,6 @@ impl Reentrant {
             return Err(self.fail(MISSING_ON_32_BIT));
         }
         Ok(())
-    }
-
-    /// The `ExceptionRecord` rule `RtlUnwindEx` shares with the restore. It is
-    /// not asked about the `STATUS_UNWIND_CONSOLIDATE` `RtlUnwindEx` acts on.
-    fn refuse_actionable_record(&self, engine: &GuestEngine, exception_record: u64) -> Result<()> {
-        match actionable_record_refusal(engine, exception_record, false)? {
-            Some(refusal) => Err(self.fail(refusal)),
-            None => Ok(()),
-        }
     }
 }
 

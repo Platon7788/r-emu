@@ -49,6 +49,13 @@ const BLOCK: usize = 4096;
 
 /// The drive's serial number.
 pub(super) const SERIAL: u32 = 0x5EAD_D15C;
+const BAD_LENGTH: u32 = 24;
+/// `FileStatBasicByNameInfo`.
+const FILE_STAT_BASIC: u32 = 3;
+const FILE_DEVICE_DISK: u32 = 7;
+/// `FILE_DEVICE_SECURE_OPEN`.
+const DEVICE_FLAGS: u32 = 0x100;
+
 pub(super) const SYSTEM: &str = r"C:\Windows\System32";
 /// Where temporary files go, as the environment says too.
 pub(super) const TEMP: &str = r"C:\Users\User\AppData\Local\Temp";
@@ -822,6 +829,49 @@ fn get_information(call: &mut ApiCall<'_>) -> Result<u64> {
     })
 }
 
+/// `BOOL GetFileInformationByName(PCWSTR, FILE_INFO_BY_NAME_CLASS, PVOID, ULONG)`.
+fn information_by_name(call: &mut ApiCall<'_>) -> Result<u64> {
+    answer(call, 0, |call| {
+        let (class, to, size) = (call.arg_u32(1)?, call.arg(2)?, call.arg_u32(3)?);
+        if class != FILE_STAT_BASIC {
+            return Err(call
+                .fail(format!("class {class} of it is not modelled"))
+                .into());
+        }
+        let path = path(call, 0, true)?;
+        let disk = disk_of(call);
+        let node = path.node(disk)?;
+        let number = node as u64 + 1;
+        let node = &disk.nodes[node];
+        let mut values = vec![number];
+        values.extend(node.times);
+        // It was changed when it was written. Space is given in clusters.
+        values.extend([
+            node.times[2],
+            node.size().next_multiple_of(4096),
+            node.size(),
+        ]);
+        let mut bytes: Vec<u8> = values.into_iter().flat_map(u64::to_le_bytes).collect();
+        let more = [
+            shown(node.attributes),
+            0,
+            1,
+            FILE_DEVICE_DISK,
+            DEVICE_FLAGS,
+            0,
+            SERIAL,
+            0,
+        ];
+        bytes.extend(more.into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend(u128::from(number).to_le_bytes());
+        if (size as usize) < bytes.len() {
+            return Err(Failure::Code(BAD_LENGTH));
+        }
+        probe_work::write(call.engine(), to, &bytes)?;
+        Ok(1)
+    })
+}
+
 /// `BOOL SetFileAttributes(LPCTSTR, DWORD)`.
 fn set_attributes(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     answer(call, 0, |call| {
@@ -1193,6 +1243,11 @@ pub(super) const ROWS: &[Row] = &[
     ("SetEndOfFile", ShimAbi::stdcall(1), set_end),
     ("GetFileSize", ShimAbi::stdcall(2), get_size),
     ("GetFileSizeEx", ShimAbi::stdcall(2), get_size_ex),
+    (
+        "GetFileInformationByName",
+        ShimAbi::stdcall(4),
+        information_by_name,
+    ),
     (
         "GetFileInformationByHandle",
         ShimAbi::stdcall(2),

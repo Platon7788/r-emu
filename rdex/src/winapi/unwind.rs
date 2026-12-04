@@ -702,15 +702,14 @@ fn resume(call: &mut ApiCall<'_>, context: &GuestContext) -> Result<u64> {
     Ok(0)
 }
 
-/// The `ExceptionRecord` rule shared by the restore and the unwind: `NULL`
+/// The restore's `ExceptionRecord` rule: `NULL`
 /// is the common case and needs nothing; a record whose code is
 /// `STATUS_LONGJUMP` or `STATUS_UNWIND_CONSOLIDATE` — with the
 /// `EXCEPTION_UNWINDING` flag, when `check_flag` — is one the host acts on
 /// beyond loading the context, and the refusal is returned for the caller
 /// to name itself; any other record is accepted and ignored, as the host
-/// ignores it there. Shared with the reentrant `RtlUnwindEx` in
-/// [`super::exceptions`].
-pub(super) fn actionable_record_refusal(
+/// ignores it there.
+fn actionable_record_refusal(
     engine: &GuestEngine,
     exception_record: u64,
     check_flag: bool,

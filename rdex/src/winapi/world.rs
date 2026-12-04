@@ -201,6 +201,8 @@ pub(crate) struct WorldState {
     exports: BTreeMap<u64, BTreeMap<String, u64>>,
     /// The code it ended with.
     pub exit: Option<u32>,
+    /// What it asked to call on Ctrl+C, which nobody presses.
+    interrupts: Vec<u64>,
     /// Whether the libraries are told of it: `TerminateProcess` does not.
     #[cfg(feature = "emulate")]
     ends_libraries: bool,
@@ -245,6 +247,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
 
 const HANDLERS: &[Row] = &[
     ("ExitProcess", ShimAbi::stdcall(1), exit_process),
+    ("SetConsoleCtrlHandler", ShimAbi::stdcall(2), set_interrupt),
     ("TerminateProcess", ShimAbi::stdcall(2), terminate_process),
     ("GetCommandLineA", ShimAbi::stdcall(0), |call| {
         command_line(call, false)
@@ -321,6 +324,7 @@ pub(crate) fn install<'a>(
         libraries,
         exports,
         exit: None,
+        interrupts: Vec::new(),
         ends_libraries: false,
     };
     // A dump's own PEB has its own parameters.
@@ -678,6 +682,23 @@ fn termination_method(call: &mut ApiCall<'_>) -> Result<u64> {
     world_of(call);
     probe_work::write(call.engine(), policy, &[0; 4])?;
     Ok(0)
+}
+
+/// `BOOL SetConsoleCtrlHandler(PHANDLER_ROUTINE, BOOL add)`. Without a handler, it
+/// says whether to ignore Ctrl+C.
+fn set_interrupt(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (handler, add) = (call.arg(0)?, call.arg_u32(1)? != 0);
+    let known = &mut world_of(call).interrupts;
+    if handler != 0 && add {
+        known.push(handler);
+    } else if handler != 0 {
+        let Some(at) = known.iter().rposition(|own| *own == handler) else {
+            call.set_last_error(super::loader::ERROR_INVALID_PARAMETER)?;
+            return Ok(0);
+        };
+        known.remove(at);
+    }
+    Ok(1)
 }
 
 fn end(call: &mut ApiCall<'_>, code: u32) -> Result<u64> {

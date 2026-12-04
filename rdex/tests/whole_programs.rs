@@ -55,13 +55,20 @@ fn runtime_libraries(width: &str) -> impl Iterator<Item = (&'static str, Vec<u8>
         "x64" => r"C:\Windows\System32",
         _ => r"C:\Windows\SysWOW64",
     };
-    let names = ["ucrtbase.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
-    let names = names.into_iter().take(if width == "x64" { 3 } else { 2 });
+    let names = [
+        "ucrtbase.dll",
+        "vcruntime140.dll",
+        "msvcp140.dll",
+        "vcruntime140_1.dll",
+    ];
+    let names = names.into_iter().take(if width == "x64" { 4 } else { 3 });
     names.map(move |name| (name, std::fs::read(Path::new(folder).join(name)).unwrap()))
 }
 
 fn compare(source: &str) {
-    compare_with(source, "/MT", false);
+    for runtime in ["/MT", "/MD"] {
+        compare_with(source, runtime, false);
+    }
 }
 
 fn compare_with(source: &str, runtime: &str, library: bool) {
@@ -184,11 +191,16 @@ fn waits_that_nothing_ends_do_as_on_windows() {
 }
 
 #[test]
-fn a_program_runs_with_the_c_runtimes_dlls() {
-    compare_with("hello", "/MD", false);
+fn the_version_is_the_one_windows_says() {
+    compare("versions");
 }
 
 #[test]
-fn the_version_is_the_one_windows_says() {
-    compare("versions");
+fn the_c_library_computes_what_it_does_on_windows() {
+    compare("c_library");
+}
+
+#[test]
+fn the_cxx_library_works_as_on_windows() {
+    compare("cxx_library");
 }

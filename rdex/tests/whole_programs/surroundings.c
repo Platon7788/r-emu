@@ -44,6 +44,10 @@ static void wrong(WORD year, WORD month, WORD day, WORD hour, WORD minute, WORD 
     said("date", 0);
 }
 
+static BOOL WINAPI interrupted(DWORD kind) {
+    return kind == 0;
+}
+
 int main(void) {
     wchar_t name[MAX_PATH], folder[MAX_PATH], buffer[32];
     unsigned long long time;
@@ -113,5 +117,11 @@ int main(void) {
     wrong(2001, 4, 30, 0, 0, 0, 1000);
     wrong(30827, 12, 31, 0, 0, 0, 0);
     wrong(30828, 1, 1, 0, 0, 0, 0);
+    SetLastError(0);
+    printf("%d ", SetConsoleCtrlHandler(interrupted, FALSE));
+    printf("%lu\n", GetLastError());
+    printf("%d ", SetConsoleCtrlHandler(interrupted, TRUE));
+    printf("%d ", SetConsoleCtrlHandler(NULL, TRUE));
+    printf("%d\n", SetConsoleCtrlHandler(interrupted, FALSE));
     return 0;
 }
