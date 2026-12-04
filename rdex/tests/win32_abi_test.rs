@@ -190,7 +190,7 @@ fn a_32_bit_trampoline_pops_a_one_argument_stdcall_shim() {
 /// registered argument count, each name taken from the environment's own
 /// registration so the count under test is the one the crate registered.
 ///
-/// The set of counts is asserted rather than assumed: 0 to 9.
+/// The set of counts is asserted rather than assumed: 0 to 9, and `RegQueryInfoKey`'s 12.
 /// Seven arrived with `EventWriteTransfer`, whose six declared parameters
 /// occupy seven slots — a `REGHANDLE` is `ULONGLONG` and takes two of them at
 /// 32 bits — and it is the one a `0..=5` loop would have skipped entirely.
@@ -224,7 +224,7 @@ fn the_pop_matches_the_registered_count_for_every_arity() {
     seen.dedup();
     assert_eq!(
         seen,
-        vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12],
         "every registered arity must be exercised, or the pop is only checked at the widths that \
          happen to be common. Eight is `WideCharToMultiByte`'s, seven is `EventWriteTransfer`'s and six is \
          `CreateSemaphoreExW`'s, and all are ones a `0..=5` sweep would have missed"
