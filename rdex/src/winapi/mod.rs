@@ -127,6 +127,8 @@
 //!   does not carry — a silent wrong answer in the direction that makes a
 //!   parser skip input. It is a table to be generated, not a shim to be
 //!   written, and it is the strongest candidate the next wave has.
+//!   **The table was generated and `GetStringTypeW` is implemented — see
+//!   `text/letters.rs`.**
 //! * **The x64 unwinder trio plus `_CxxThrowException` — marginal gain 795,
 //!   the largest number in the sweep by a factor of three.** The plan's refusal
 //!   stands and the measurement is why it is worth restating: this is the most
