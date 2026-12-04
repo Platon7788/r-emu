@@ -11,6 +11,7 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
 
 /// What a new machine has.
+#[cfg(feature = "emulate")]
 const ENVIRONMENT: [(&str, &str); 20] = [
     ("ALLUSERSPROFILE", r"C:\ProgramData"),
     ("APPDATA", r"C:\Users\User\AppData\Roaming"),
@@ -43,6 +44,7 @@ fn key(name: &str) -> Vec<u16> {
 }
 
 impl Variables {
+    #[cfg(feature = "emulate")]
     pub fn new() -> Self {
         let own = |&(name, value): &(&str, &str)| (key(name), (name.into(), value.into()));
         Self(ENVIRONMENT.iter().map(own).collect())

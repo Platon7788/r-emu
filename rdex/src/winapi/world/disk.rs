@@ -54,6 +54,7 @@ pub(super) const SERIAL: u32 = 0x5EAD_D15C;
 pub(super) const SYSTEM: &str = r"C:\Windows\System32";
 /// Where temporary files go, as the environment says too.
 pub(super) const TEMP: &str = r"C:\Users\User\AppData\Local\Temp";
+#[cfg(feature = "emulate")]
 const FOLDERS: [&str; 7] = [
     SYSTEM,
     r"C:\Program Files",
@@ -105,6 +106,10 @@ struct Find {
 
 /// A path the program named.
 #[derive(Clone)]
+#[cfg_attr(
+    not(feature = "emulate"),
+    expect(dead_code, reason = "read by the run's result (feature emulate)")
+)]
 struct Seen {
     path: String,
     existed: bool,
