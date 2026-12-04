@@ -279,8 +279,11 @@ impl DumpFile {
         write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
     ) -> std::io::Result<Self> {
         sweep_stale_fixture_dumps();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // Two tests can read the same time.
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "{FIXTURE_PREFIX}{tag}-{}-{}.dmp",
+            "{FIXTURE_PREFIX}{tag}-{}-{}-{serial}.dmp",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

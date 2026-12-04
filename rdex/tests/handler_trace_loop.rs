@@ -423,9 +423,12 @@ struct DumpFile(PathBuf);
 
 impl DumpFile {
     fn new(name: &str, bytes: &[u8]) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // Two tests can read the same time.
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut path = std::env::temp_dir();
         path.push(format!(
-            "rdex-handler-trace-{}-{}-{name}.dmp",
+            "rdex-handler-trace-{}-{}-{serial}-{name}.dmp",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

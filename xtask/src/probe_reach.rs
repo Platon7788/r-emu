@@ -469,8 +469,11 @@ mod ratchet_guard {
     struct GuardRepo(std::path::PathBuf);
     impl GuardRepo {
         fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            // Two tests can read the same time.
+            let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "reach-guard-{}-{}",
+                "reach-guard-{}-{}-{serial}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
