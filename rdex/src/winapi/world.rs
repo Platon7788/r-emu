@@ -31,6 +31,7 @@ mod disk;
 mod drives;
 mod environment;
 mod http;
+mod jobs;
 pub(super) mod languages;
 #[cfg(feature = "emulate")]
 mod libraries;
@@ -59,6 +60,7 @@ use security::Security;
 
 use super::threads::{self, Threads};
 use http::Http;
+use jobs::Jobs;
 use network::Network;
 
 #[cfg(feature = "emulate")]
@@ -230,6 +232,7 @@ pub(crate) struct WorldState {
     disk: Disk,
     registry: Registry,
     processes: Processes,
+    jobs: Jobs,
     network: Network,
     http: Http,
     security: Security,
@@ -266,6 +269,7 @@ impl WorldState {
         self.disk.closed(object);
         self.registry.closed(object);
         self.processes.closed(object);
+        self.jobs.closed(object);
         self.network.closed(object);
         self.http.closed(object);
         self.security.closed(object);
@@ -315,6 +319,9 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         disk::by_handle::PAIRS,
         disk::mapped::ROWS,
         disk::mapped::PAIRS,
+        disk::names::PAIRS,
+        jobs::ROWS,
+        jobs::PAIRS,
         languages::ROWS,
         languages::PAIRS,
         crypto::ROWS,
@@ -360,6 +367,12 @@ const HANDLERS: &[Row] = &[
     ("GetFileType", ShimAbi::stdcall(1), get_file_type),
     ("GetConsoleMode", ShimAbi::stdcall(2), no_console),
     ("SetConsoleMode", ShimAbi::stdcall(2), no_console),
+    (
+        "GetConsoleScreenBufferInfo",
+        ShimAbi::stdcall(2),
+        no_console,
+    ),
+    ("SetConsoleTextAttribute", ShimAbi::stdcall(2), no_console),
     ("WriteConsoleA", ShimAbi::stdcall(5), no_console),
     ("WriteConsoleW", ShimAbi::stdcall(5), no_console),
     ("ReadConsoleA", ShimAbi::stdcall(5), no_console),
@@ -442,6 +455,7 @@ pub(crate) fn install<'a>(
         processes: Processes::default(),
         network,
         http: Http::default(),
+        jobs: Jobs::default(),
         security: Security::default(),
         libraries,
         exports,

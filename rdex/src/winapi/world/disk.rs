@@ -19,6 +19,7 @@ use crate::winapi::record::Record;
 
 pub(super) mod by_handle;
 pub(super) mod mapped;
+pub(super) mod names;
 
 use mapped::{Mapped, settle};
 

@@ -1744,6 +1744,55 @@ fn a_program_can_encrypt_the_newer_way() {
 }
 
 #[test]
+fn a_world_looks_files_up() {
+    let apis = [
+        "SearchPathA",
+        "SearchPathW",
+        "GetLongPathNameA",
+        "GetLongPathNameW",
+        "GetShortPathNameA",
+        "GetShortPathNameW",
+        "GetVolumePathNameA",
+        "GetVolumePathNameW",
+    ];
+    for (_, run) in with_a_world("s_lookups", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [19, 0, 10, 0, 10, 11, 1, 1]);
+        let texts = [text_at(&run, 64), text_at(&run, 96)];
+        assert_eq!(texts, [r"C:\Windows", r"C:\"]);
+    }
+}
+
+#[test]
+fn a_world_has_jobs() {
+    let apis = [
+        "CreateJobObjectA",
+        "CreateJobObjectW",
+        "SetInformationJobObject",
+        "QueryInformationJobObject",
+        "TerminateJobObject",
+        "AssignProcessToJobObject",
+        "IsProcessInJob",
+        "OpenJobObjectA",
+        "OpenJobObjectW",
+    ];
+    for (_, run) in with_a_world("s_jobs", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 0x400, 1, 1, 1, 1, 1, 0]);
+    }
+}
+
+#[test]
+fn a_world_has_no_console_to_color() {
+    let apis = [
+        "GetStdHandle",
+        "GetConsoleScreenBufferInfo",
+        "SetConsoleTextAttribute",
+    ];
+    for (_, run) in with_a_world("s_no_console", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 6]);
+    }
+}
+
+#[test]
 fn a_world_schedules_one_thread() {
     let apis = [
         "SetThreadPriority",

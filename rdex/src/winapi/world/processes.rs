@@ -129,6 +129,17 @@ fn program_at(call: &mut ApiCall<'_>, path: &str) -> Done<String> {
     }
 }
 
+/// Where Windows looks for programs: beside this one, in the current folder, and in its
+/// own folders.
+pub(super) const PLACES: [&str; 6] = [
+    r"C:\",
+    "",
+    r"C:\Windows\System32\",
+    r"C:\Windows\",
+    r"C:\Windows\System32\wbem\",
+    r"C:\Windows\System32\WindowsPowerShell\v1.0\",
+];
+
 /// Look for `name` where Windows does: beside the program, in the current folder, and
 /// in its own folders.
 fn search(call: &mut ApiCall<'_>, name: &str) -> Done<String> {
@@ -138,14 +149,7 @@ fn search(call: &mut ApiCall<'_>, name: &str) -> Done<String> {
     }
     let folders: &[&str] = match name.contains(['\\', '/', ':']) {
         true => &[""],
-        false => &[
-            r"C:\",
-            "",
-            r"C:\Windows\System32\",
-            r"C:\Windows\",
-            r"C:\Windows\System32\wbem\",
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\",
-        ],
+        false => &PLACES,
     };
     for folder in folders {
         match program_at(call, &format!("{folder}{name}")) {

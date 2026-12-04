@@ -369,6 +369,11 @@ fn a_program_hashes_and_encrypts_as_on_windows() {
 }
 
 #[test]
+fn a_program_looks_files_up_and_makes_jobs_as_on_windows() {
+    compare("lookups");
+}
+
+#[test]
 fn a_program_asks_web_servers_as_on_windows() {
     const PAGES: &[(&str, &str)] = &[
         (

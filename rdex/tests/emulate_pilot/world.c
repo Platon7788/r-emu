@@ -1287,3 +1287,50 @@ EXPORT s_new_cipher(unsigned char *out) {
     n[5] = BCryptDestroyKey(key);
     return 1;
 }
+
+/* Looking files up. */
+EXPORT s_lookups(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    char text[64];
+    WCHAR wide[64];
+    n[0] = SearchPathA("C:\\Windows", "system32", NULL, 64, text, NULL);
+    n[1] = SearchPathW(L"C:\\Windows", L"nothing", L".txt", 64, wide, NULL);
+    n[2] = GetLongPathNameA("C:\\WINDOWS", (char *)out + 64, 32);
+    n[3] = GetLongPathNameW(L"C:\\nothing", wide, 64);
+    n[4] = GetShortPathNameA("C:\\Windows", text, 64);
+    n[5] = GetShortPathNameW(L"C:\\Windows", wide, 4);
+    n[6] = GetVolumePathNameA("C:\\Windows", (char *)out + 96, 32);
+    n[7] = GetVolumePathNameW(L"C:\\Windows", wide, 64);
+    return 1;
+}
+
+EXPORT s_jobs(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    HANDLE job = CreateJobObjectA(NULL, "job"), same = CreateJobObjectW(NULL, L"job");
+    unsigned i;
+    BOOL in = 9;
+    for (i = 0; i < sizeof limits; i++) ((volatile char *)&limits)[i] = 0;
+    limits.BasicLimitInformation.LimitFlags = 0x400;
+    n[0] = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
+    limits.BasicLimitInformation.LimitFlags = 0;
+    n[1] = QueryInformationJobObject(same, JobObjectExtendedLimitInformation, &limits, sizeof limits, NULL);
+    n[2] = limits.BasicLimitInformation.LimitFlags;
+    n[3] = TerminateJobObject(job, 1);
+    n[4] = AssignProcessToJobObject(job, GetCurrentProcess());
+    n[5] = IsProcessInJob(GetCurrentProcess(), same, &in);
+    n[6] = in;
+    n[7] = OpenJobObjectA(JOB_OBJECT_ALL_ACCESS, FALSE, "job") != NULL;
+    n[8] = OpenJobObjectW(JOB_OBJECT_ALL_ACCESS, FALSE, L"other") != NULL;
+    return 1;
+}
+
+EXPORT s_no_console(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    n[0] = GetConsoleScreenBufferInfo(output, &info);
+    n[1] = SetConsoleTextAttribute(output, 7);
+    n[2] = GetLastError();
+    return 1;
+}
