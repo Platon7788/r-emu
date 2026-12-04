@@ -224,9 +224,10 @@ fn an_absent_root_is_named_and_recorded() {
 /// (`CARGO_FEATURE_<NAME>` lowercased), and whether this test was built
 /// with it. Task R21 S0 added `oracle`, which the gate builds, and this list
 /// did not hear of it: the first gate over R21 was red here.
-const FEATURES: [(&str, bool); 6] = [
+const FEATURES: [(&str, bool); 7] = [
     ("cli", cfg!(feature = "cli")),
     ("default", cfg!(feature = "default")),
+    ("emulate", cfg!(feature = "emulate")),
     ("oracle", cfg!(feature = "oracle")),
     ("parallel", cfg!(feature = "parallel")),
     ("pdb_symbols", cfg!(feature = "pdb-symbols")),

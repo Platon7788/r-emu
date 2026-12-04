@@ -1506,6 +1506,7 @@ fn emulate_doors() -> Vec<Door> {
             };
             call.limits.max_accesses = 1 << 30;
             call.limits.max_bytes_written = 1 << 30;
+            call.limits.max_returned = 64 << 20;
             let run =
                 move |options: EmulateOptions| match environment.borrow_mut().call(&call, &options)
                 {
@@ -1520,7 +1521,8 @@ fn emulate_doors() -> Vec<Door> {
                         hasher.finish()
                     })),
                     Err(ProbeRefusal::Cancelled) => Outcome::Cancelled,
-                    Err(error) => Outcome::Refused(format!("{error:?}")),
+                    // A refused run is over at once and would measure nothing.
+                    Err(error) => panic!("{error:?}"),
                 };
             let plain = run.clone();
             let input = format!("{} {what}", if wide { "x64" } else { "x86" });
