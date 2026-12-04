@@ -607,20 +607,20 @@ pub fn fold_case(unit: u32) -> u32 {
 
 /// The width one of these functions walks in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Width {
+pub(super) enum Width {
     Byte,
     Wide,
 }
 
 impl Width {
-    fn stride(self) -> u64 {
+    pub(super) fn stride(self) -> u64 {
         match self {
             Width::Byte => 1,
             Width::Wide => 2,
         }
     }
 
-    fn read(self, engine: &GuestEngine, address: u64) -> Result<u32> {
+    pub(super) fn read(self, engine: &GuestEngine, address: u64) -> Result<u32> {
         match self {
             Width::Byte => Ok(u32::from(super::probe_work::read_u8(engine, address)?)),
             Width::Wide => Ok(u32::from(super::probe_work::read_u16(engine, address)?)),
@@ -755,7 +755,7 @@ fn search_string(
 
 /// The failure a scan that never terminated produces, phrased the same way for
 /// every function that can hit it.
-fn runaway(call: &ApiCall<'_>, pointer: u64) -> remu64::EmulatorError {
+pub(super) fn runaway(call: &ApiCall<'_>, pointer: u64) -> remu64::EmulatorError {
     call.fail(format!(
         "no terminator within {} units of {:#x}, so this is not a string and there is no answer \
          to report",

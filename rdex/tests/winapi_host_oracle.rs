@@ -8052,6 +8052,151 @@ mod oracle {
         same_conversion(&mut executor, true, (1252, 3), narrow, 3, 8, None);
     }
 
+    /// A function this process can call, by the name a guest imports it by.
+    fn host_function(name: &str) -> extern "system" fn(usize, usize, usize, usize) -> usize {
+        let name_z = std::ffi::CString::new(name).unwrap();
+        // SAFETY: both modules are loaded in this process; the caller passes as
+        // many arguments as the function takes, and the x64 convention ignores more.
+        unsafe {
+            let found = ["kernel32.dll", "ucrtbase.dll"].iter().find_map(|module| {
+                let module = win32::GetModuleHandleW(wide(module).as_ptr());
+                let address = win32::GetProcAddress(module, name_z.as_ptr().cast());
+                (!address.is_null()).then_some(address)
+            });
+            std::mem::transmute(found.unwrap_or_else(|| panic!("no {name} on this host")))
+        }
+    }
+
+    /// `name(target, args...)` on both sides. A text argument is copied into a
+    /// buffer of the side's own; what comes back and the target are compared.
+    #[track_caller]
+    fn same_string_call(
+        executor: &mut FunctionExecutor<'_>,
+        name: &str,
+        wide: bool,
+        target: Option<&str>,
+        args: &[Result<usize, Option<&str>>],
+    ) {
+        let encode = |text: &str| -> Vec<u8> {
+            let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let bytes = if wide { 2 } else { 1 };
+            units
+                .iter()
+                .flat_map(|unit| unit.to_le_bytes().into_iter().take(bytes))
+                .collect()
+        };
+        let mut held = vec![0xAAu8; 64];
+        if let Some(text) = target {
+            let text = encode(text);
+            held[..text.len()].copy_from_slice(&text);
+        }
+        write_bytes(executor, TEXT, &held);
+        let host_target = held.as_mut_ptr() as usize;
+        let mut host = [host_target, 0, 0, 0];
+        let mut guest = vec![ArgumentType::Pointer(TEXT)];
+        let mut texts = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let value = match arg {
+                Ok(value) => {
+                    guest.push(ArgumentType::Integer(*value as u64));
+                    *value
+                }
+                Err(None) => {
+                    guest.push(ArgumentType::Pointer(0));
+                    0
+                }
+                Err(Some(text)) => {
+                    texts.push(encode(text));
+                    write_bytes(executor, TEXT_OUT, texts.last().unwrap());
+                    guest.push(ArgumentType::Pointer(TEXT_OUT));
+                    texts.last().unwrap().as_ptr() as usize
+                }
+            };
+            host[index + 1] = value;
+        }
+        let function = host_function(name);
+        let expected = function(host[0], host[1], host[2], host[3]);
+        let answer = call_api_wide(executor, name, guest).unwrap();
+        let what = format!("{name}({target:?}, {args:?})");
+        if expected == host_target {
+            assert_eq!(answer, TEXT, "{what}: the target comes back");
+        } else {
+            assert_eq!(answer as u32, expected as u32, "{what}: the answer");
+        }
+        let mut after = vec![0; held.len()];
+        let memory = &executor.vm_context.engine.memory;
+        memory.read(TEXT, &mut after).unwrap();
+        // The host's checked copies write characters the caller is not meant to
+        // see again behind the terminator of a refused copy; so does the guest's.
+        assert_eq!(after, held, "{what}: the target");
+    }
+
+    #[test]
+    fn strings_are_copied_and_joined_as_the_host_does() {
+        let mut executor = text_executor();
+        // SAFETY: this thread's handler only returns; removed below.
+        unsafe {
+            crt::_set_thread_local_invalid_parameter_handler(Some(swallow_invalid_parameter))
+        };
+        let hello = Err(Some("hello"));
+        let texts = [Err(Some("")), Err(Some("a")), hello];
+        for wide in [false, true] {
+            let kind = |name: &str| match wide {
+                true => name.replace("str", "wcs"),
+                false => name.to_owned(),
+            };
+            let letter = if wide { "W" } else { "A" };
+            for source in texts {
+                for (name, target) in [("strcpy", None), ("strcat", Some("ab"))] {
+                    let windows = format!("l{name}{letter}");
+                    for name in [kind(name), windows] {
+                        same_string_call(&mut executor, &name, wide, target, &[source]);
+                    }
+                }
+                for count in [0, 1, 2, 5, 6, 12] {
+                    let args = [source, Ok(count)];
+                    same_string_call(&mut executor, &kind("strncpy"), wide, None, &args);
+                    same_string_call(&mut executor, &kind("strncat"), wide, Some("ab"), &args);
+                    let name = format!("lstrcpyn{letter}");
+                    same_string_call(&mut executor, &name, wide, None, &args);
+                }
+            }
+            for count in [0, 1, 4, 5, 9] {
+                let name = kind("strnlen");
+                same_string_call(&mut executor, &name, wide, Some("hello"), &[Ok(count)]);
+            }
+            for source in [Err(None), Err(Some("")), Err(Some("a")), hello] {
+                for room in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
+                    let args = [Ok(room), source];
+                    same_string_call(&mut executor, &kind("strcpy_s"), wide, None, &args);
+                    let name = kind("strcat_s");
+                    same_string_call(&mut executor, &name, wide, Some("ab"), &args);
+                    for count in [0, 1, 2, 3, 5, 6, 9, usize::MAX] {
+                        let args = [Ok(room), source, Ok(count)];
+                        same_string_call(&mut executor, &kind("strncpy_s"), wide, None, &args);
+                        let name = kind("strncat_s");
+                        same_string_call(&mut executor, &name, wide, Some("ab"), &args);
+                    }
+                }
+            }
+            for name in ["lstrcpy", "lstrcat"] {
+                let name = format!("{name}{letter}");
+                same_string_call(&mut executor, &name, wide, Some("ab"), &[Err(None)]);
+            }
+        }
+        // SAFETY: as above.
+        unsafe { crt::_set_thread_local_invalid_parameter_handler(None) };
+        for name in ["toupper", "tolower"] {
+            let function = host_function(name);
+            for value in (0..=255).chain([u32::MAX]) {
+                let args = vec![ArgumentType::Integer(value.into())];
+                let answer = call_api(&mut executor, name, args).unwrap() as u32;
+                let expected = function(value as usize, 0, 0, 0) as u32;
+                assert_eq!(answer, expected, "{name}({value:#x})");
+            }
+        }
+    }
+
     // =======================================================================
     // The CRT allocator
     //

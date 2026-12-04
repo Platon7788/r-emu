@@ -59,7 +59,7 @@
 //! * **`MultiByteToWideChar` (1,271) and `WideCharToMultiByte` (1,083).** Their
 //!   answer depends on the code page, and `CP_ACP` is a property of the *host's*
 //!   locale, which no shim reads. **Implemented since: the emulated machine has
-//!   a locale of its own — see [`text`].**
+//!   a locale of its own — see `text.rs`.**
 //! * **`InitOnceExecuteOnce` (608).** Its whole contract is that it *calls the
 //!   callback*, and a `TRUE` without the call leaves the guest's singleton
 //!   uninitialised while telling it the opposite. Re-entering the emulator from
@@ -235,10 +235,11 @@ pub mod ntstatus;
 pub mod object;
 pub mod resources;
 pub mod shim_abi;
+mod strings;
 pub mod sync;
 pub mod task_memory;
 pub mod teb;
-pub mod text;
+mod text;
 pub mod tls;
 pub mod trampoline;
 pub mod unwind;
@@ -2569,6 +2570,33 @@ impl WindowsEnvironment {
         self.register("wcsrchr", ShimAbi::Cdecl, crt::wcsrchr)?;
         self.register("strstr", ShimAbi::Cdecl, crt::strstr)?;
         self.register("wcsstr", ShimAbi::Cdecl, crt::wcsstr)?;
+
+        self.register("strcpy", ShimAbi::Cdecl, strings::strcpy)?;
+        self.register("strcat", ShimAbi::Cdecl, strings::strcat)?;
+        self.register("strncpy", ShimAbi::Cdecl, strings::strncpy)?;
+        self.register("strncat", ShimAbi::Cdecl, strings::strncat)?;
+        self.register("strcpy_s", ShimAbi::Cdecl, strings::strcpy_s)?;
+        self.register("strcat_s", ShimAbi::Cdecl, strings::strcat_s)?;
+        self.register("strncpy_s", ShimAbi::Cdecl, strings::strncpy_s)?;
+        self.register("strncat_s", ShimAbi::Cdecl, strings::strncat_s)?;
+        self.register("strnlen", ShimAbi::Cdecl, strings::strnlen)?;
+        self.register("wcscpy", ShimAbi::Cdecl, strings::wcscpy)?;
+        self.register("wcscat", ShimAbi::Cdecl, strings::wcscat)?;
+        self.register("wcsncpy", ShimAbi::Cdecl, strings::wcsncpy)?;
+        self.register("wcsncat", ShimAbi::Cdecl, strings::wcsncat)?;
+        self.register("wcscpy_s", ShimAbi::Cdecl, strings::wcscpy_s)?;
+        self.register("wcscat_s", ShimAbi::Cdecl, strings::wcscat_s)?;
+        self.register("wcsncpy_s", ShimAbi::Cdecl, strings::wcsncpy_s)?;
+        self.register("wcsncat_s", ShimAbi::Cdecl, strings::wcsncat_s)?;
+        self.register("wcsnlen", ShimAbi::Cdecl, strings::wcsnlen)?;
+        self.register("toupper", ShimAbi::Cdecl, strings::toupper)?;
+        self.register("tolower", ShimAbi::Cdecl, strings::tolower)?;
+        self.register("lstrcpyA", ShimAbi::stdcall(2), strings::lstrcpy_a)?;
+        self.register("lstrcpyW", ShimAbi::stdcall(2), strings::lstrcpy_w)?;
+        self.register("lstrcatA", ShimAbi::stdcall(2), strings::lstrcat_a)?;
+        self.register("lstrcatW", ShimAbi::stdcall(2), strings::lstrcat_w)?;
+        self.register("lstrcpynA", ShimAbi::stdcall(3), strings::lstrcpyn_a)?;
+        self.register("lstrcpynW", ShimAbi::stdcall(3), strings::lstrcpyn_w)?;
 
         self.register("LocalAlloc", ShimAbi::stdcall(2), local_heap::local_alloc)?;
         self.register("LocalFree", ShimAbi::stdcall(1), local_heap::local_free)?;
