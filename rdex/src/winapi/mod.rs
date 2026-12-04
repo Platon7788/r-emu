@@ -2211,6 +2211,7 @@ impl WindowsEnvironment {
             .chain(codes::HANDLERS)
             .chain(winrt::HANDLERS)
             .chain(guids::HANDLERS)
+            .chain(world::desktop::STRING)
             .chain(variants::HANDLERS)
             .chain(world::shell::HANDLERS)
             .chain(paths::PAIRS)

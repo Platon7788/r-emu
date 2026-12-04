@@ -2686,6 +2686,72 @@ fn values_have_kinds() {
 }
 
 #[test]
+fn nobody_works_at_the_machine() {
+    let apis = [
+        "GetSystemMetrics",
+        "GetSysColor",
+        "GetAsyncKeyState",
+        "GetKeyState",
+        "GetCursorPos",
+        "GetLastInputInfo",
+    ];
+    for (_, run) in with_a_world("s_screen", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1920, 0xFF_FFFF, 0, 1, 1, 960]);
+    }
+}
+
+#[test]
+fn the_desktop_is_the_only_window() {
+    let apis = [
+        "GetDesktopWindow",
+        "IsWindow",
+        "GetForegroundWindow",
+        "GetActiveWindow",
+        "GetFocus",
+        "GetWindowRect",
+        "GetClientRect",
+        "GetWindowThreadProcessId",
+        "ShowWindow",
+    ];
+    for (_, run) in with_a_world("s_windows", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1, 1, 1920, 640, 1]);
+    }
+}
+
+#[test]
+fn no_window_has_a_name() {
+    let apis = [
+        "FindWindowA",
+        "FindWindowW",
+        "FindWindowExA",
+        "FindWindowExW",
+        "RegisterClipboardFormatA",
+        "RegisterClipboardFormatW",
+        "RegisterWindowMessageA",
+        "RegisterWindowMessageW",
+    ];
+    for (_, run) in with_a_world("s_window_names", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1]);
+    }
+}
+
+#[test]
+fn windows_has_pictures() {
+    let apis = ["LoadCursorA", "LoadCursorW", "LoadIconA", "LoadIconW"];
+    for (_, run) in with_a_world("s_pictures", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1]);
+    }
+}
+
+#[test]
+fn a_library_without_texts_has_none() {
+    let apis = ["LoadStringA", "LoadStringW"];
+    for run in plain("s_no_strings", &apis) {
+        assert_eq!(numbers(&run), [0, 0]);
+    }
+}
+
+#[test]
 fn winrt_strings_have_owners() {
     let apis = [
         "WindowsCreateString",

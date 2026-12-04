@@ -12,9 +12,9 @@ const INVALID_HANDLE: u32 = 6;
 /// Smaller ones are numbers.
 const FIRST: u16 = 0xC000;
 
-/// Each with how often it was added.
+/// Each with how often it was added. The last are formats and messages.
 #[derive(Clone, Default)]
-pub(super) struct Atoms([BTreeMap<u16, (String, u32)>; 2]);
+pub(super) struct Atoms([BTreeMap<u16, (String, u32)>; 3]);
 
 /// What argument 0 names: a number, or a text.
 fn named(call: &mut ApiCall<'_>, wide: bool) -> Result<std::result::Result<u16, String>> {
@@ -33,6 +33,11 @@ fn add(call: &mut ApiCall<'_>, wide: bool, table: usize) -> Result<u64> {
         Ok(number) => return Ok(number.into()),
         Err(text) => text,
     };
+    number_of(call, text, table)
+}
+
+/// The number of `text`, which is new if it had none.
+pub(super) fn number_of(call: &mut ApiCall<'_>, text: String, table: usize) -> Result<u64> {
     grow(call, text.len() as u64)?;
     let all = &mut world_of(call).atoms.0[table];
     for (atom, (own, count)) in all.iter_mut() {

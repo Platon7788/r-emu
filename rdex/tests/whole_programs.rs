@@ -57,6 +57,10 @@ fn build(source: &str, width: &str, runtime: &str, library: Option<&Path>) -> Pa
     }
     let manifest = sources.join("manifest.xml");
     let manifest = format!("/MANIFESTINPUT:{}", manifest.display());
+    let strings = dir.join(format!("{name}.res"));
+    if source == "desktop" {
+        std::fs::write(&strings, strings_resource()).unwrap();
+    }
     let output = tool
         .to_command()
         .current_dir(&dir)
@@ -65,6 +69,7 @@ fn build(source: &str, width: &str, runtime: &str, library: Option<&Path>) -> Pa
         .args([format!("/Fe{name}{extension}"), format!("/Fo{name}.obj")])
         .args(library.map(|path| path.with_extension("lib")))
         .args((source == "library").then_some("/LD"))
+        .args((source == "desktop").then_some(strings))
         .args(
             (source == "manifest")
                 .then_some(["/link", "/MANIFEST:EMBED", &manifest])
@@ -76,6 +81,35 @@ fn build(source: &str, width: &str, runtime: &str, library: Option<&Path>) -> Pa
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{text}");
     dir.join(format!("{name}{extension}"))
+}
+
+/// A compiled resource file (`.res`) with the texts 1 and 2 in a table of texts.
+fn strings_resource() -> Vec<u8> {
+    let texts = ["", "first text", "the second"];
+    let mut data = Vec::new();
+    for n in 0..16 {
+        let text = Vec::from_iter(texts.get(n).unwrap_or(&"").encode_utf16());
+        data.push(text.len() as u16);
+        data.extend(text);
+    }
+    data.push(0);
+    // An empty resource says what kind of file it is.
+    let mut file = Vec::new();
+    for (kind, size) in [(0, 0), (6, 2 * data.len() as u32)] {
+        for word in [size, 32, 0xFFFF | kind << 16] {
+            file.extend(word.to_le_bytes());
+        }
+        let name = if kind == 0 { 0xFFFF } else { 0x1_FFFF_u32 };
+        let language = if kind == 0 { 0 } else { 0x409_0000 };
+        for word in [name, 0, language, 0, 0] {
+            file.extend(word.to_le_bytes());
+        }
+    }
+    file.extend(data.iter().flat_map(|unit| unit.to_le_bytes()));
+    while file.len() % 4 != 0 {
+        file.push(0);
+    }
+    file
 }
 
 /// The C runtime's DLLs of this Windows. They are only read.
@@ -319,6 +353,11 @@ fn paths_are_taken_apart() {
 #[test]
 fn folders_and_arguments_are_told() {
     compare("shells");
+}
+
+#[test]
+fn the_desktop_is_asked() {
+    compare("desktop");
 }
 
 #[test]

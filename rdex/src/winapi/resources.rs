@@ -230,6 +230,24 @@ fn find(
     }
 }
 
+/// Where the data of a resource of the module at `base` is, if there is one.
+pub(super) fn data_of(
+    call: &mut ApiCall<'_>,
+    base: u64,
+    kind: &ResourceId,
+    name: &ResourceId,
+) -> Result<Option<u64>> {
+    let Some(resources) = resources_of(call, base)? else {
+        return Ok(None);
+    };
+    let languages = call.state().resource_languages;
+    let Ok(found) = lookup_resource(&resources, kind, name, None, languages) else {
+        return Ok(None);
+    };
+    let data = call.read_u32(base + u64::from(found.entry_rva))?;
+    Ok(Some(base + u64::from(data)))
+}
+
 /// `MAKEINTRESOURCE` (a value whose high word is zero) is an id; anything
 /// else is a pointer to a string, and `"#123"` is the id 123 as
 /// `FindResource` documents.

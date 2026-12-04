@@ -32,6 +32,7 @@ mod attributes;
 mod com;
 pub(super) mod crypto;
 pub(super) mod descriptors;
+pub(super) mod desktop;
 mod disk;
 mod drives;
 mod environment;
@@ -415,6 +416,8 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         atoms::PAIRS,
         modules::ROWS,
         modules::PAIRS,
+        desktop::ROWS,
+        desktop::PAIRS,
         shell::ROWS,
         shell::PAIRS,
         network::ROWS,

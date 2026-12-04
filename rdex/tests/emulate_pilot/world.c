@@ -2728,3 +2728,59 @@ EXPORT s_variants(unsigned char *out) {
     n[3] = one.vt;
     return 1;
 }
+
+/* The screen of a machine nobody works at. */
+EXPORT s_screen(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    POINT point;
+    LASTINPUTINFO last = {sizeof last};
+    n[0] = GetSystemMetrics(SM_CXSCREEN);
+    n[1] = GetSysColor(COLOR_WINDOW);
+    n[2] = GetAsyncKeyState('A') + GetKeyState('A');
+    n[3] = GetCursorPos(&point);
+    n[4] = GetLastInputInfo(&last);
+    n[5] = point.x;
+    return 1;
+}
+
+EXPORT s_windows(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    RECT rect;
+    DWORD process = 0;
+    HWND desktop = GetDesktopWindow();
+    n[0] = IsWindow(desktop);
+    n[1] = GetForegroundWindow() == desktop;
+    n[2] = GetActiveWindow() == GetFocus();
+    n[3] = GetWindowRect(desktop, &rect);
+    n[4] = GetClientRect(desktop, &rect);
+    n[5] = rect.right;
+    GetWindowThreadProcessId(desktop, &process);
+    n[6] = process;
+    n[7] = ShowWindow(desktop, SW_SHOW);
+    return 1;
+}
+
+EXPORT s_window_names(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = FindWindowA("x", NULL) == FindWindowW(L"x", NULL);
+    n[1] = FindWindowExA(NULL, NULL, "x", NULL) == FindWindowExW(NULL, NULL, L"x", NULL);
+    n[2] = RegisterClipboardFormatA("x") == RegisterClipboardFormatW(L"X");
+    n[3] = RegisterWindowMessageA("y") == RegisterWindowMessageW(L"Y");
+    return 1;
+}
+
+EXPORT s_pictures(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = LoadCursorA(NULL, (char *)IDC_ARROW) == LoadCursorW(NULL, (WCHAR *)IDC_ARROW);
+    n[1] = LoadIconA(NULL, (char *)IDI_APPLICATION) == LoadIconW(NULL, (WCHAR *)IDI_APPLICATION);
+    return 1;
+}
+
+EXPORT s_no_strings(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    char text[20];
+    WCHAR wide[20];
+    n[0] = LoadStringA(NULL, 1, text, 20);
+    n[1] = LoadStringW(NULL, 1, wide, 20);
+    return 1;
+}
