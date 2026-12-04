@@ -5,7 +5,7 @@ use remu64::Result;
 
 use super::{ApiCall, Row, ShimAbi, give, place, probe_work, world_of};
 use crate::winapi::clock::EMULATED_EPOCH_FILETIME;
-use crate::winapi::environment::get_current_process_id;
+use crate::winapi::environment::{get_current_process_id, get_system_info};
 use crate::winapi::record::Record;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -270,6 +270,26 @@ fn one(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(1)
 }
 
+/// `void GetNativeSystemInfo(LPSYSTEM_INFO)`: a 32-bit program is on a 64-bit Windows.
+fn native_system_info(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
+    get_system_info(call)?;
+    if call.teb_layout().pointer_bytes() == 4 {
+        let at = call.arg(0)?;
+        let native = [(0, 9), (12, 0xFFFE_FFFF), (24, 8664)];
+        for (offset, value) in native {
+            probe_work::write(call.engine(), at + offset, &u32::to_le_bytes(value))?;
+        }
+    }
+    Ok(0)
+}
+
+/// `SIZE_T GetLargePageMinimum(void)`.
+fn large_page(call: &mut ApiCall<'_>) -> Result<u64> {
+    world_of(call);
+    Ok(2 << 20)
+}
+
 /// What Windows in English says an error is.
 const MESSAGES: &[(u32, &str)] = &[
     (0, "The operation completed successfully."),
@@ -370,6 +390,12 @@ pub(super) const ROWS: &[Row] = &[
     ("GetUserDefaultUILanguage", ShimAbi::stdcall(0), language),
     ("GetSystemDefaultUILanguage", ShimAbi::stdcall(0), language),
     ("DisableThreadLibraryCalls", ShimAbi::stdcall(1), one),
+    (
+        "GetNativeSystemInfo",
+        ShimAbi::stdcall(1),
+        native_system_info,
+    ),
+    ("GetLargePageMinimum", ShimAbi::stdcall(0), large_page),
     ("SetThreadDescription", ShimAbi::stdcall(2), nothing),
     ("IsWow64Process", ShimAbi::stdcall(2), is_wow64),
 ];

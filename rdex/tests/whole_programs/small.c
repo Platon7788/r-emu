@@ -26,6 +26,18 @@ static void heaps(void) {
     SAY(GetProcessHeap() == HeapCreate(0, 0, 0));
 }
 
+/* Where a block was before it grew is free for another heap. */
+static void moved(void) {
+    HANDLE heap = HeapCreate(0, 0, 0);
+    char *first = HeapAlloc(heap, 0, 64), *next = HeapAlloc(heap, 0, 64), *grown, *blocks[200];
+    int i;
+    grown = HeapReAlloc(heap, 0, first, 50000);
+    for (i = 0; i < 200; i++) blocks[i] = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 64);
+    for (i = 0; i < 100; i++) HeapFree(GetProcessHeap(), 0, blocks[i]);
+    printf("%d\n", HeapDestroy(heap) && grown != next);
+    for (; i < 200; i++) HeapFree(GetProcessHeap(), 0, blocks[i]);
+}
+
 static void texts(void) {
     SAY(CompareStringOrdinal(L"abc", -1, L"ABD", -1, FALSE));
     SAY(CompareStringOrdinal(L"abc", -1, L"ABC", -1, TRUE));
@@ -88,6 +100,7 @@ static void process(void) {
 
 int main(void) {
     heaps();
+    moved();
     texts();
     numbers();
     process();

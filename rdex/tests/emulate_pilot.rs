@@ -995,7 +995,18 @@ fn a_worlds_files_have_facts_by_handle() {
 fn a_world_answers_system_calls_about_files() {
     let apis = ["CreateFileW", "NtOpenFile", "NtReadFile", "NtWriteFile"];
     for (_, run) in with_a_world("s_system_calls", &apis, ProbeEnding::Returned) {
-        let expected = [0, 0, 5, 0xC000_0011, 0, 4, 0xC000_0034, 0, 0xC000_0103];
+        let expected = [
+            0,
+            0,
+            5,
+            0xC000_0011,
+            0,
+            4,
+            0xC000_0034,
+            0,
+            0xC000_0103,
+            0xC000_00BA,
+        ];
         assert_eq!(numbers(&run), expected);
         assert_eq!(text_at(&run, 64), "given");
     }
@@ -1040,9 +1051,11 @@ fn a_world_has_a_machine() {
         "SwitchToThread",
         "SetThreadDescription",
         "IsWow64Process",
+        "GetNativeSystemInfo",
+        "GetLargePageMinimum",
     ];
     for (_, run) in with_a_world("s_machine", &apis, ProbeEnding::Returned) {
-        assert_eq!(numbers(&run), [1, 8, 0, 5, 1, 0, 0, 0, 1, 1]);
+        assert_eq!(numbers(&run), [1, 8, 0, 5, 1, 0, 0, 0, 1, 1, 9, 2 << 20]);
     }
 }
 
@@ -1164,15 +1177,13 @@ fn some_answers_need_no_world() {
         "FlushInstructionCache",
         "GetExitCodeProcess",
         "GetExitCodeThread",
-        "GetLargePageMinimum",
-        "GetNativeSystemInfo",
         "GetProcessId",
         "GetThreadId",
         "MulDiv",
         "SetHandleCount",
     ];
     for run in plain("s_plain", &apis) {
-        let expected = [-11i32 as u32, 1, 1, 259, 1, 259, 1, 1, 9, 20, 2 << 20];
+        let expected = [-11i32 as u32, 1, 1, 259, 1, 259, 1, 1, 20];
         assert_eq!(numbers(&run), expected);
     }
 }

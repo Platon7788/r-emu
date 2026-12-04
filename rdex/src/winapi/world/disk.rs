@@ -33,6 +33,8 @@ const NEGATIVE_SEEK: u32 = 131;
 const DIR_NOT_EMPTY: u32 = 145;
 const ALREADY_EXISTS: u32 = 183;
 const NOT_A_FOLDER: u32 = 267;
+/// Only for [`status_of`]: the status it stands for has no last error of its own.
+const IS_A_FOLDER: u32 = u32::MAX;
 
 const READ_ONLY: u32 = 1;
 const FOLDER: u32 = 0x10;
@@ -614,6 +616,7 @@ pub(super) fn status_of(code: u32) -> u32 {
         SHARING_VIOLATION => 0xC000_0043,
         INVALID_NAME => 0xC000_0033,
         NOT_A_FOLDER => 0xC000_0103,
+        IS_A_FOLDER => 0xC000_00BA,
         // The pipe is broken.
         109 => 0xC000_014B,
         _ => 0xC000_000D,

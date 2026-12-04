@@ -124,6 +124,7 @@ int main(void) {
     CreateDirectoryW(L"dir\\a longer name of a folder", NULL);
     list(folder, 1024);
     list(folder, 260);
+    list(folder, 120);
     list(folder, 111);
     CloseHandle(folder);
     folder = open(L"dir\\b", GENERIC_READ);

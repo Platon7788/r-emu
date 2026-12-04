@@ -102,27 +102,9 @@ fn flush_instructions(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(1)
 }
 
-/// `void GetNativeSystemInfo(LPSYSTEM_INFO)`: a 32-bit program is on a 64-bit Windows.
-fn native_system_info(call: &mut ApiCall<'_>) -> Result<u64> {
-    environment::get_system_info(call)?;
-    if call.teb_layout().pointer_bytes() == 4 {
-        let at = call.arg(0)?;
-        let native = [(0, 9), (12, 0xFFFE_FFFF), (24, 8664)];
-        for (offset, value) in native {
-            probe_work::write(call.engine(), at + offset, &u32::to_le_bytes(value))?;
-        }
-    }
-    Ok(0)
-}
-
 /// `UINT SetHandleCount(UINT)`.
 fn handle_count(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(call.arg_u32(0)?.into())
-}
-
-/// `SIZE_T GetLargePageMinimum(void)`.
-fn large_page(_call: &mut ApiCall<'_>) -> Result<u64> {
-    Ok(2 << 20)
 }
 
 pub(super) const HANDLERS: &[Row] = &[
@@ -137,13 +119,7 @@ pub(super) const HANDLERS: &[Row] = &[
         ShimAbi::stdcall(3),
         flush_instructions,
     ),
-    (
-        "GetNativeSystemInfo",
-        ShimAbi::stdcall(1),
-        native_system_info,
-    ),
     ("SetHandleCount", ShimAbi::stdcall(1), handle_count),
-    ("GetLargePageMinimum", ShimAbi::stdcall(0), large_page),
     (
         "GetSystemTimePreciseAsFileTime",
         ShimAbi::stdcall(1),

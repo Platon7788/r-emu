@@ -18,6 +18,13 @@ const ID_BOTH_DIRECTORY_RESTART: u32 = 11;
 const ID: u32 = 18;
 const DISPOSITION_EX: u32 = 21;
 
+/// `NtOpenFile`'s options.
+const ONLY_FOLDERS: u32 = 1;
+const ONLY_FILES: u32 = 0x40;
+/// How it is cached and waited for, `FILE_OPEN_FOR_BACKUP_INTENT` and
+/// `FILE_OPEN_REPARSE_POINT` change nothing here.
+const HARMLESS: u32 = ONLY_FOLDERS | ONLY_FILES | 0x0020_4836;
+
 /// A directory entry's size before its name.
 const ENTRY: usize = 104;
 
@@ -158,6 +165,10 @@ fn list(call: &mut ApiCall<'_>, object: u32, restart: bool) -> Done<u64> {
         bytes.extend((number as u64 + 1).to_le_bytes());
         bytes.extend(name);
         disk.finds.insert(object, find);
+    }
+    // NTFS passes `..` over when it did not fit in the first call.
+    if let Some(find) = disk.finds.get_mut(&object) {
+        find.dots = 2;
     }
     probe_work::write(call.engine(), to, &bytes)?;
     Ok(1)
@@ -300,6 +311,9 @@ fn final_path(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
 fn nt_open_file(call: &mut ApiCall<'_>) -> Result<u64> {
     let (handle, asked, object) = (call.arg(0)?, call.arg_u32(1)?, call.arg(2)?);
     let (status, share, options) = (call.arg(3)?, call.arg_u32(4)? & 7, call.arg_u32(5)?);
+    if options & !HARMLESS != 0 {
+        return Err(call.fail(format!("options {options:#x} are not modelled")));
+    }
     let width = call.teb_layout().pointer_bytes();
     let root = call.read_pointer(object + width)?;
     let text = call.read_pointer(object + 2 * width)?;
@@ -333,7 +347,10 @@ fn nt_open_file(call: &mut ApiCall<'_>) -> Result<u64> {
         let path = look(call, &format!("{VERBATIM}{path}"))?;
         let disk = disk_of(call);
         let is_file = disk.nodes[path.node(disk)?].data.is_some();
-        if options & 1 != 0 && is_file {
+        if options & ONLY_FILES != 0 && !is_file {
+            return Err(Failure::Code(IS_A_FOLDER));
+        }
+        if options & ONLY_FOLDERS != 0 && is_file {
             return Err(Failure::Code(NOT_A_FOLDER));
         }
         open_path(call, path, asked, share, 3, BACKUP_SEMANTICS)

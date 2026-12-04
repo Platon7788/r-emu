@@ -453,8 +453,10 @@ EXPORT s_system_calls(unsigned char *out) {
     object.name = &whole;
     whole.length = whole.room = 32;
     n[7] = NtOpenFile(&file, GENERIC_READ, &object, &block, 7, 0);
-    /* It must be a folder. */
+    /* It must be a folder, or a file. */
     n[8] = NtOpenFile(&file, GENERIC_READ, &object, &block, 7, 1);
+    whole.length = 14;
+    n[9] = NtOpenFile(&file, GENERIC_READ, &object, &block, 7, 0x40);
     return 1;
 }
 
@@ -488,6 +490,7 @@ EXPORT s_machine(unsigned char *out) {
     ULONG size = 100;
     BOOL narrow;
     MEMORYSTATUSEX memory = {sizeof memory};
+    SYSTEM_INFO info;
     n[0] = GlobalMemoryStatusEx(&memory);
     n[1] = (DWORD)(memory.ullTotalPhys >> 30);
     n[2] = SetErrorMode(5);
@@ -498,6 +501,9 @@ EXPORT s_machine(unsigned char *out) {
     n[7] = SetThreadDescription(GetCurrentThread(), L"main");
     n[8] = IsWow64Process(GetCurrentProcess(), &narrow);
     n[9] = narrow == (sizeof(void *) == 4);
+    GetNativeSystemInfo(&info);
+    n[10] = info.wProcessorArchitecture;
+    n[11] = (DWORD)GetLargePageMinimum();
     return 1;
 }
 
@@ -592,17 +598,13 @@ EXPORT s_another_heap(unsigned char *out) {
 EXPORT s_plain(unsigned char *out) {
     DWORD *n = (DWORD *)out;
     HANDLE process = (HANDLE)-1, thread = (HANDLE)-2;
-    SYSTEM_INFO info;
     n[0] = MulDiv(-7, 3, 2);
     n[1] = CompareStringOrdinal(L"a", -1, L"B", 1, TRUE);
     n[2] = GetExitCodeProcess(process, n + 3);
     n[4] = GetExitCodeThread(thread, n + 5);
     n[6] = GetProcessId(process) != 0 && GetThreadId(thread) != 0;
     n[7] = FlushInstructionCache(process, NULL, 0);
-    GetNativeSystemInfo(&info);
-    n[8] = info.wProcessorArchitecture;
-    n[9] = SetHandleCount(20);
-    n[10] = (DWORD)GetLargePageMinimum();
+    n[8] = SetHandleCount(20);
     return 1;
 }
 
