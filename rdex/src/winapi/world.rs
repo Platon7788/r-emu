@@ -235,11 +235,6 @@ const HANDLERS: &[Row] = &[
     ),
 ];
 
-/// Whether `name`, in upper case, is an API only a world answers.
-pub(super) fn answers(name: &str) -> bool {
-    handlers().any(|row| row.0.eq_ignore_ascii_case(name))
-}
-
 /// Give a run its world: the system's modules at `base`, and the parameters a
 /// program finds through its PEB.
 #[cfg(feature = "emulate")]

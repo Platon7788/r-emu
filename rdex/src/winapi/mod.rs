@@ -251,7 +251,7 @@ pub mod unwind;
 pub mod virtual_memory;
 pub(crate) mod world;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
 use remu64::memory::MemoryTrait;
@@ -912,6 +912,8 @@ pub struct WindowsEnvironment {
     /// module-level `DEFAULT_*` constants describe.
     layout: AddressSpaceLayout,
     handlers: HashMap<String, ApiHandler>,
+    /// The names in `handlers` that only a simulated world answers.
+    of_world: HashSet<String>,
     /// Syscall number to the API name bound to it. Empty by default; see
     /// [`crate::syscall`] for why no numbers are guessed.
     syscalls: HashMap<u64, String>,
@@ -958,6 +960,7 @@ impl WindowsEnvironment {
             layout: AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)
                 .expect("the x64 layout is validated by rdex's own tests"),
             handlers: HashMap::new(),
+            of_world: HashSet::new(),
             syscalls: HashMap::new(),
             synthetic_peb: None,
             teb_proof: None,
@@ -1434,7 +1437,9 @@ impl WindowsEnvironment {
         handler: impl FnMut(&mut ApiCall<'_>) -> Result<u64> + 'static,
     ) -> Result<u64> {
         let address = self.state.trampolines.reserve(name, Some(abi))?;
-        self.handlers.insert(name.to_uppercase(), Box::new(handler));
+        let key = name.to_uppercase();
+        self.of_world.remove(&key);
+        self.handlers.insert(key, Box::new(handler));
         Ok(address)
     }
 
@@ -1485,7 +1490,9 @@ impl WindowsEnvironment {
     /// The APIs that answer with a simulated world have one only during a run
     /// that was given a world.
     pub fn is_implemented(&self, name: &str) -> bool {
-        self.has_handler(name) && (self.state.run_records.world.is_some() || !world::answers(name))
+        self.has_handler(name)
+            && (self.state.run_records.world.is_some()
+                || !self.of_world.contains(&name.to_uppercase()))
     }
 
     fn has_handler(&self, name: &str) -> bool {
@@ -2050,12 +2057,15 @@ impl WindowsEnvironment {
         }
 
         let WindowsEnvironment {
-            state, handlers, ..
+            state,
+            handlers,
+            of_world,
+            ..
         } = self;
 
         let handler = handlers
             .get_mut(&key)
-            .filter(|_| state.run_records.world.is_some() || !world::answers(name))
+            .filter(|_| state.run_records.world.is_some() || !of_world.contains(&key))
             .ok_or_else(|| state.run_records.missing(name, entry_rsp, site))?;
 
         let mut call = ApiCall {
@@ -2097,8 +2107,12 @@ impl WindowsEnvironment {
     ///
     /// The `__cdecl` rows carry no count on purpose; see [`shim_abi`].
     fn register_defaults(&mut self) -> Result<()> {
-        for (name, abi, handler) in world::handlers().chain(dates::HANDLERS) {
+        for (name, abi, handler) in dates::HANDLERS {
             self.register(name, *abi, *handler)?;
+        }
+        for (name, abi, handler) in world::handlers() {
+            self.register(name, *abi, *handler)?;
+            self.of_world.insert(name.to_uppercase());
         }
         self.register(
             "GetProcessHeap",
