@@ -110,6 +110,15 @@ as you like and always from the same one. One initialiser and thousands of calls
 state belongs to its `EmulationEnvironment`; `env.forget(state)` drops it. `call.resume(state)` goes on with a run that
 stopped at its step limit.
 
+## Answer for an unknown function, stop at an address, 2026-12-04
+
+- A run that stopped at a function rdex does not know (`ProbeEnding::StoppedAtUnmodelledImport`) can go on:
+  `let state = env.save()`, then `call.resume(state).answer(value, arguments)`. `value` is what the function returned;
+  `arguments` is how many it takes from the stack, which matters in 32-bit code only. What it would have written can be
+  given with `Call::write`. A user can so get past any function without waiting for rdex.
+- `Call::until(va)` stops before the instruction at `va` (`ProbeEnding::ReachedAddress { at }`): a breakpoint. `save` and
+  `resume` go on from there.
+
 ## Unpack a program, 2026-12-04 (FACTS 39)
 
 1. Run it from its entry point with `Call::until_written_code()`. It stops before the first instruction it wrote itself:
