@@ -138,9 +138,9 @@ pub(crate) struct Door<'a> {
     pub watch: Option<Watch>,
     /// The range whose last writers are wanted: its address and size.
     pub written: Option<(u64, usize)>,
-    /// Where the simulated world's module handles go and its files, when the
+    /// Where the simulated world's module handles go and what is in it, when the
     /// run has a world.
-    pub world: Option<(u64, &'a std::collections::BTreeMap<String, Vec<u8>>)>,
+    pub world: Option<(u64, &'a world::World)>,
     pub out: Option<DoorRun>,
 }
 
@@ -817,16 +817,10 @@ impl<'p> EnvState<'p> {
         }
         let environment = self.executor.environment.as_mut();
         let state = environment.expect("installed at build").state_mut();
-        if let Some((base, files)) = door.as_ref().and_then(|door| door.world) {
+        if let Some((base, own)) = door.as_ref().and_then(|door| door.world) {
             let peb = self.peb.map(|(start, _)| start);
-            world::install(
-                &mut self.executor.vm_context.engine,
-                state,
-                base,
-                files,
-                peb,
-            )
-            .map_err(|e| frame_failure("laying out the simulated world", e))?;
+            world::install(&mut self.executor.vm_context.engine, state, base, own, peb)
+                .map_err(|e| frame_failure("laying out the simulated world", e))?;
         }
         let regs_entry = self.registers();
 

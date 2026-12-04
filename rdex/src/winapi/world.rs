@@ -28,9 +28,26 @@ macro_rules! pairs {
 mod disk;
 mod drives;
 mod environment;
+#[cfg_attr(
+    not(feature = "emulate"),
+    expect(
+        dead_code,
+        reason = "only a run with a world makes one (feature emulate)"
+    )
+)]
+mod registry;
+mod tree;
 
 use disk::Disk;
 use environment::Variables;
+use registry::Registry;
+
+#[cfg(feature = "emulate")]
+pub use disk::WorldFile;
+#[cfg(feature = "emulate")]
+pub use registry::{RegistryValue, WorldRegistry};
+#[cfg(feature = "emulate")]
+use std::collections::BTreeMap;
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -78,6 +95,63 @@ const MODULE_SIZE: u64 = 0x1_0000;
 #[cfg(feature = "emulate")]
 pub(crate) const MODULES_SIZE: u64 = MODULES.len() as u64 * MODULE_SIZE;
 
+#[cfg(feature = "emulate")]
+/// A simulated machine around the program, the same in every run: a command
+/// line without arguments, an environment, the system's modules, and standard
+/// handles that are pipes with nothing to read.
+///
+/// With one, a whole program can run from its entry point. Every call whose
+/// answer rests on it is marked `CallModel::World`. Its drive `C:` has the folders of a
+/// new machine and the files given to it; its registry has a few keys every
+/// machine has and the values given to it. No network is in it yet: a call that
+/// asks for it ends the run and is named.
+/// `GetProcAddress` gives an address for every name, real or not.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct World {
+    /// The files on it: full paths on `C:`, and what is in them.
+    pub files: BTreeMap<String, Vec<u8>>,
+    /// Values its registry has beside a new machine's.
+    pub registry: Vec<RegistryValue>,
+}
+
+#[cfg(feature = "emulate")]
+impl World {
+    /// Add a file at `path`, such as `C:\Users\User\Desktop\a.txt`.
+    pub fn with_file(mut self, path: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.files.insert(path.into(), bytes.into());
+        self
+    }
+
+    /// Add a text to the registry: `name` of the key at the full path `key`, such
+    /// as `HKEY_CURRENT_USER\Software\Example`.
+    pub fn with_registry_text(
+        self,
+        key: impl Into<String>,
+        name: impl Into<String>,
+        text: &str,
+    ) -> Self {
+        self.with_registry_value(key, name, 1, encode(&format!("{text}\0"), true))
+    }
+
+    /// Add a value of any type to the registry; 4 is a `REG_DWORD`.
+    pub fn with_registry_value(
+        mut self,
+        key: impl Into<String>,
+        name: impl Into<String>,
+        kind: u32,
+        data: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.registry.push(RegistryValue {
+            key: key.into(),
+            name: name.into(),
+            kind,
+            data: data.into(),
+        });
+        self
+    }
+}
+
 /// What a run's world holds.
 #[derive(Clone)]
 pub(crate) struct WorldState {
@@ -88,9 +162,25 @@ pub(crate) struct WorldState {
     /// What the program wrote to its output and to its error stream.
     pub written: [Vec<u8>; 2],
     variables: Variables,
-    pub disk: Disk,
+    disk: Disk,
+    registry: Registry,
     /// The code it ended with.
     pub exit: Option<u32>,
+}
+
+impl WorldState {
+    /// The last handle to an object was closed.
+    pub fn closed(&mut self, object: u32) {
+        self.disk.closed(object);
+        self.registry.closed(object);
+    }
+
+    /// What the run's result says: its output and errors, the files and the
+    /// registry.
+    #[cfg(feature = "emulate")]
+    pub fn finish(self) -> ([Vec<u8>; 2], Vec<WorldFile>, Vec<WorldRegistry>) {
+        (self.written, self.disk.named(), self.registry.named())
+    }
 }
 
 pub(super) type Handler = fn(&mut ApiCall<'_>) -> Result<u64>;
@@ -106,6 +196,8 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         drives::PAIRS,
         environment::ROWS,
         environment::PAIRS,
+        registry::ROWS,
+        registry::PAIRS,
     ];
     HANDLERS.iter().chain(more.into_iter().flatten())
 }
@@ -155,14 +247,15 @@ pub(crate) fn install(
     engine: &mut GuestEngine,
     state: &mut WinEnvState,
     base: u64,
-    files: &std::collections::BTreeMap<String, Vec<u8>>,
+    own: &World,
     peb: Option<u64>,
 ) -> Result<()> {
     use crate::process_trait::ModuleInfo;
     use remu64::memory::MemoryTrait;
 
     let now = super::clock::EMULATED_EPOCH_FILETIME;
-    let disk = Disk::new(files, now).map_err(EmulatorError::InvalidArgument)?;
+    let disk = Disk::new(&own.files, now).map_err(EmulatorError::InvalidArgument)?;
+    let registry = Registry::new(&own.registry).map_err(EmulatorError::InvalidArgument)?;
     let program = program(state);
     let modules = MODULES.iter().zip(0..).map(|(name, n)| ModuleInfo {
         name: (*name).to_string(),
@@ -178,6 +271,7 @@ pub(crate) fn install(
         written: Default::default(),
         variables: Variables::new(),
         disk,
+        registry,
         exit: None,
     };
     // A dump's own PEB has its own parameters.

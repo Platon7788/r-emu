@@ -43,6 +43,7 @@ fn compare(source: &str) {
         std::fs::create_dir_all(&folder).unwrap();
         let host = std::process::Command::new(&path)
             .current_dir(&folder)
+            .env("RDEX_HIVE", folder.join("registry"))
             .stdin(Stdio::piped())
             .output()
             .unwrap();
@@ -99,4 +100,9 @@ fn the_c_runtime_has_its_files() {
 #[test]
 fn a_program_finds_the_same_surroundings() {
     compare("surroundings");
+}
+
+#[test]
+fn the_registry_behaves_as_on_windows() {
+    compare("registry");
 }

@@ -6,15 +6,14 @@
 //! by name.
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
 
-use remu64::{EmulatorError, Result};
+use remu64::Result;
 
+use super::tree::{Done, Failure, Paths, folder_of, inside, issue, key, last_part, next_in};
 use super::{ApiCall, Row, ShimAbi, encode, give, grow, probe_work, text, world_of};
 use crate::winapi::clock;
 use crate::winapi::object::{INVALID_HANDLE_VALUE, close_own};
 use crate::winapi::record::Record;
-use crate::winapi::text::letters::upper;
 
 const NOT_FOUND: u32 = 2;
 const PATH_NOT_FOUND: u32 = 3;
@@ -40,7 +39,6 @@ const WRITE: u32 = 2;
 const DELETE: u32 = 4;
 const APPEND: u32 = 8;
 
-const SEPARATOR: u16 = b'\\' as u16;
 /// A path that starts so is taken as it is.
 const VERBATIM: &str = r"\\?\";
 const LONGEST_PATH: usize = 259;
@@ -115,60 +113,37 @@ struct Seen {
     existed: bool,
 }
 
-/// One file or folder the program named, for the run's result.
 #[cfg(feature = "emulate")]
-pub(crate) struct Named {
+/// A file or folder of a simulated world that the program named.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldFile {
+    /// Its full path.
     pub path: String,
+    /// It was there before the program first named it.
     pub existed: bool,
+    /// It is there at the end.
     pub exists: bool,
+    /// What is in it, if the program made or changed it.
     pub written: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
-pub(crate) struct Disk {
+pub(super) struct Disk {
     /// The folder relative paths start from; `C:` is the root.
     current: String,
     /// Every path, in upper case.
-    paths: BTreeMap<Vec<u16>, usize>,
+    paths: Paths,
     nodes: Vec<Node>,
     open: BTreeMap<u32, Open>,
     finds: BTreeMap<u32, Find>,
     seen: BTreeMap<Vec<u16>, Seen>,
 }
 
-/// Why a call did not do what it was asked: the last error, or the run's end.
-enum Failure {
-    Code(u32),
-    Stop(EmulatorError),
-}
-
-impl From<EmulatorError> for Failure {
-    fn from(error: EmulatorError) -> Self {
-        Failure::Stop(error)
-    }
-}
-
-type Done<T> = std::result::Result<T, Failure>;
-
 /// Why a text is no path: the last error, or what is not modelled.
 enum NoPath {
     Code(u32),
     Unmodelled(&'static str),
-}
-
-fn key(path: &str) -> Vec<u16> {
-    path.encode_utf16().map(upper).collect()
-}
-
-/// What the paths in a folder start with.
-fn inside(folder: &[u16]) -> Vec<u16> {
-    let mut start = folder.to_vec();
-    start.push(SEPARATOR);
-    start
-}
-
-fn last_part(path: &str) -> &str {
-    path.rsplit('\\').next().unwrap_or_default()
 }
 
 impl Disk {
@@ -298,8 +273,7 @@ impl Disk {
 
     /// The last error for a path with nothing at it.
     fn missing(&self, key: &[u16]) -> u32 {
-        let end = key.iter().rposition(|&unit| unit == SEPARATOR);
-        match end.and_then(|end| self.at(&key[..end])) {
+        match folder_of(key).and_then(|folder| self.at(folder)) {
             Some(node) if self.nodes[node].data.is_none() => NOT_FOUND,
             _ => PATH_NOT_FOUND,
         }
@@ -324,29 +298,6 @@ impl Disk {
         Ok(())
     }
 
-    /// The first path in `folder` after `last`.
-    fn next_in(&self, folder: &[u16], last: &[u16]) -> Result<Option<(&Vec<u16>, usize)>> {
-        let start = inside(folder);
-        let mut from = Bound::Excluded(last.to_vec());
-        loop {
-            probe_work::access(1)?;
-            let from_here = (from.as_ref().map(Vec::as_slice), Bound::Unbounded);
-            let Some((path, &node)) = self.paths.range::<[u16], _>(from_here).next() else {
-                return Ok(None);
-            };
-            let Some(rest) = path.strip_prefix(&start[..]) else {
-                return Ok(None);
-            };
-            let Some(end) = rest.iter().position(|&unit| unit == SEPARATOR) else {
-                return Ok(Some((path, node)));
-            };
-            // It is in a folder of this one: go past everything there.
-            let mut past = path[..start.len() + end].to_vec();
-            past.push(SEPARATOR + 1);
-            from = Bound::Included(past);
-        }
-    }
-
     /// The last handle to an object was closed.
     pub fn closed(&mut self, object: u32) {
         self.finds.remove(&object);
@@ -358,14 +309,14 @@ impl Disk {
     }
 
     #[cfg(feature = "emulate")]
-    pub fn named(self) -> Vec<Named> {
+    pub fn named(self) -> Vec<WorldFile> {
         let Self {
             paths, nodes, seen, ..
         } = self;
         seen.into_iter()
             .map(|(key, seen)| {
                 let node = paths.get(&key).map(|&node| &nodes[node]);
-                Named {
+                WorldFile {
                     path: seen.path,
                     existed: seen.existed,
                     exists: node.is_some(),
@@ -435,6 +386,7 @@ fn answer(
     otherwise: u64,
     body: impl FnOnce(&mut ApiCall<'_>) -> Done<u64>,
 ) -> Result<u64> {
+    world_of(call);
     match body(call) {
         Ok(value) => Ok(value),
         Err(Failure::Code(code)) => {
@@ -607,11 +559,6 @@ fn open(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         })?;
         Ok(handle)
     })
-}
-
-fn issue(call: &mut ApiCall<'_>, kind: &str) -> Done<(u64, u32)> {
-    let issued = call.state_mut().objects.issue_foreign(kind);
-    issued.ok_or_else(|| call.fail("the handle table is full").into())
 }
 
 /// The open file behind `handle`; `None` when it is something else.
@@ -960,7 +907,7 @@ fn remove_folder(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         if disk.nodes[node].data.is_some() {
             return Err(Failure::Code(NOT_A_FOLDER));
         }
-        if disk.next_in(&path.key, &inside(&path.key))?.is_some() {
+        if next_in(&disk.paths, &path.key, &inside(&path.key))?.is_some() {
             return Err(Failure::Code(DIR_NOT_EMPTY));
         }
         disk.shared(node, DELETE, 7)?;
@@ -993,7 +940,7 @@ fn rename(call: &mut ApiCall<'_>, flags: u32, wide: bool) -> Result<u64> {
             }
             None => to.free(disk)?,
         }
-        if disk.next_in(&from.key, &inside(&from.key))?.is_some() {
+        if next_in(&disk.paths, &from.key, &inside(&from.key))?.is_some() {
             return Err(call
                 .fail("renaming a folder with something in it is not modelled")
                 .into());
@@ -1070,7 +1017,7 @@ fn next(call: &mut ApiCall<'_>, object: u32, to: u64, wide: bool) -> Done<u64> {
             }
             continue;
         }
-        let Some((path, node)) = disk.next_in(&find.folder, &find.last)? else {
+        let Some((path, node)) = next_in(&disk.paths, &find.folder, &find.last)? else {
             return Err(Failure::Code(NO_MORE_FILES));
         };
         find.last = path.clone();

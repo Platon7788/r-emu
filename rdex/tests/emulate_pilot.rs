@@ -471,7 +471,9 @@ fn with_a_world(
             matches!(&alone.ending, ProbeEnding::StoppedAtUnmodelledImport { name, .. } if name == only_there[0]),
             "{what}"
         );
-        let world = World::default().with_file(r"C:\given.txt", "given");
+        let world = World::default()
+            .with_file(r"C:\given.txt", "given")
+            .with_registry_text(r"HKEY_CURRENT_USER\Software\Given", "text", "a");
         let call = call.world(world);
         let run = env.call(&call, &options).unwrap();
         assert_eq!(run, env.call(&call, &options).unwrap(), "{what}, again");
@@ -770,6 +772,114 @@ fn a_file_cannot_grow_past_what_a_run_may_write() {
                 run.ending
             );
         }
+    }
+}
+
+#[test]
+fn a_worlds_registry_has_values() {
+    let apis = [
+        "RegOpenKeyExW",
+        "RegQueryValueExW",
+        "RegQueryValueExA",
+        "RegSetValueExW",
+        "RegSetValueExA",
+        "RegGetValueW",
+        "RegGetValueA",
+        "RegDeleteValueW",
+        "RegDeleteValueA",
+    ];
+    for (_, run) in with_a_world("s_values", &apis, ProbeEnding::Returned) {
+        let expected = [0, 1, 2, 0, 0, 0, 0x0403_0201, 0, 0, 2];
+        assert_eq!(numbers(&run), expected);
+        assert_eq!(run.buffers[0][64..68], *b"a\0\0\0");
+        assert_eq!(text_at(&run, 72), "xyz");
+        let key = r"HKEY_CURRENT_USER\software\GIVEN";
+        let asked = |name: Option<&str>| {
+            let mut all = run.registry.iter();
+            let found = all.find(|e| e.key == key && e.name.as_deref() == name);
+            let found = found.unwrap();
+            (found.existed, found.exists, found.written.clone())
+        };
+        assert_eq!(asked(None), (true, true, None));
+        let text = b"x\0y\0z\0\0\0".to_vec();
+        assert_eq!(asked(Some("TEXT")), (true, true, Some((1, text))));
+        assert_eq!(asked(Some("none")), (false, false, None));
+        assert_eq!(asked(Some("new")), (false, false, None));
+    }
+}
+
+#[test]
+fn a_worlds_registry_has_keys() {
+    let apis = [
+        "RegOpenKeyExW",
+        "RegCreateKeyExW",
+        "RegCreateKeyExA",
+        "RegOpenKeyExA",
+        "RegFlushKey",
+        "RegCloseKey",
+        "RegDeleteKeyW",
+        "RegDeleteKeyA",
+        "RegDeleteTreeW",
+        "RegDeleteTreeA",
+    ];
+    for (_, run) in with_a_world("s_keys", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 1, 0, 2, 0, 0, 0, 5, 0, 0, 2]);
+    }
+}
+
+#[test]
+fn a_worlds_registry_has_the_old_functions() {
+    let apis = [
+        "RegCreateKeyW",
+        "RegCreateKeyA",
+        "RegOpenKeyW",
+        "RegOpenKeyA",
+        "RegEnumKeyW",
+        "RegEnumKeyA",
+        "RegDeleteKeyExW",
+        "RegDeleteKeyExA",
+    ];
+    for (_, run) in with_a_world("s_old_keys", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 0, 2, 0, 0, 0, 2]);
+        assert_eq!(run.buffers[0][64..72], *b"O\0n\0e\0\0\0");
+        assert_eq!(text_at(&run, 80), "One");
+    }
+}
+
+#[test]
+fn a_worlds_registry_can_be_listed() {
+    let apis = [
+        "RegOpenKeyExW",
+        "RegEnumKeyExW",
+        "RegEnumKeyExA",
+        "RegQueryInfoKeyW",
+        "RegQueryInfoKeyA",
+        "RegEnumValueW",
+        "RegEnumValueA",
+    ];
+    for (_, run) in with_a_world("s_listing", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 259]);
+        assert_eq!(run.buffers[0][64..70], *b"C\0l\0a\0");
+        assert_eq!(text_at(&run, 80), "Microsoft");
+        assert_eq!(run.buffers[0][96..106], *b"t\0e\0x\0t\0\0\0");
+    }
+}
+
+#[test]
+fn a_value_with_no_place_in_a_registry_is_refused() {
+    let build = builds().iter().find(|b| b.name.starts_with("world"));
+    let build = build.unwrap();
+    let process = build.process();
+    let options = EmulateOptions::new();
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    for key in ["", "Software", r"HKEY_CURRENT_USER\", r"HKCU\Software"] {
+        let world = World::default().with_registry_text(key, "name", "text");
+        let call = build.call(process.image(), "s_values").world(world);
+        let refused = env.call(&call, &options).unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("no place"),
+            "{key}: {refused:?}"
+        );
     }
 }
 

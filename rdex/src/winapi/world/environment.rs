@@ -112,12 +112,10 @@ fn set(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     Ok(1)
 }
 
-/// `DWORD ExpandEnvironmentStrings(LPCTSTR, LPTSTR, DWORD)`.
-fn expand(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
-    let source = text(call, 0, wide)?;
-    let (buffer, size) = (call.arg(1)?, call.arg_u32(2)?);
+/// `source` with the variables it names between `%` replaced.
+pub(super) fn expand(call: &mut ApiCall<'_>, source: &str) -> Result<String> {
     let mut out = String::new();
-    let mut rest = source.as_str();
+    let mut rest = source;
     while let Some(at) = rest.find('%') {
         out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
@@ -138,6 +136,14 @@ fn expand(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         };
     }
     out.push_str(rest);
+    Ok(out)
+}
+
+/// `DWORD ExpandEnvironmentStrings(LPCTSTR, LPTSTR, DWORD)`.
+fn expand_strings(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    let source = text(call, 0, wide)?;
+    let (buffer, size) = (call.arg(1)?, call.arg_u32(2)?);
+    let out = expand(call, &source)?;
     let bytes = encode(&format!("{out}\0"), wide);
     let length = bytes.len() as u32 / if wide { 2 } else { 1 };
     // The narrow form wants room for one more.
@@ -152,7 +158,7 @@ fn expand(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
 pub(super) const PAIRS: &[Row] = pairs! {
     "GetEnvironmentVariableA" "GetEnvironmentVariableW" 3 get;
     "SetEnvironmentVariableA" "SetEnvironmentVariableW" 2 set;
-    "ExpandEnvironmentStringsA" "ExpandEnvironmentStringsW" 3 expand;
+    "ExpandEnvironmentStringsA" "ExpandEnvironmentStringsW" 3 expand_strings;
 };
 
 pub(super) const ROWS: &[Row] = &[

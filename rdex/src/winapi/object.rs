@@ -2079,7 +2079,7 @@ pub(super) fn close_own(state: &mut WinEnvState, handle: u64) -> CloseOutcome {
     if let (Some(object), Some(world)) = (object, &mut state.run_records.world)
         && let ObjectSlot::Free { .. } = state.objects.objects[object as usize]
     {
-        world.disk.closed(object);
+        world.closed(object);
     }
     outcome
 }

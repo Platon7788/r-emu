@@ -35,7 +35,7 @@
 //! [`ProbeEnvironment`], it is not `Send`.
 
 pub use remu64::F80;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crate::cancel::{CancelProbe, Checkpoint};
@@ -55,7 +55,8 @@ use crate::pe_image::PeImage;
 use crate::process_trait::ProcessTrait;
 pub use crate::winapi::probe_trail::Author;
 use crate::winapi::probe_trail::{Writer, bytes_at};
-use crate::winapi::world::MODULES_SIZE;
+use crate::winapi::world::{MODULES_SIZE, WorldState};
+pub use crate::winapi::world::{RegistryValue, World, WorldFile, WorldRegistry};
 
 #[cfg(test)]
 mod tests;
@@ -219,44 +220,6 @@ impl Call {
     }
 }
 
-/// A simulated machine around the program, the same in every run: a command
-/// line without arguments, an environment, the system's modules, and standard
-/// handles that are pipes with nothing to read.
-///
-/// With one, a whole program can run from its entry point. Every call whose
-/// answer rests on it is [`CallModel::World`]. Its drive `C:` has the folders of a
-/// new machine and the files given to it. No registry key or network address is
-/// in it yet: a call that asks for one ends the run and is named.
-/// `GetProcAddress` gives an address for every name, real or not.
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct World {
-    /// The files on it: full paths on `C:`, and what is in them.
-    pub files: BTreeMap<String, Vec<u8>>,
-}
-
-impl World {
-    /// Add a file at `path`, such as `C:\Users\User\Desktop\a.txt`.
-    pub fn with_file(mut self, path: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
-        self.files.insert(path.into(), bytes.into());
-        self
-    }
-}
-
-/// A file or folder of a [`World`] that the program named.
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorldFile {
-    /// Its full path.
-    pub path: String,
-    /// It was there before the program first named it.
-    pub existed: bool,
-    /// It is there at the end.
-    pub exists: bool,
-    /// What is in it, if the program made or changed it.
-    pub written: Option<Vec<u8>>,
-}
-
 /// Whether the byte `size` bytes after the start of `first` is the one in `next`.
 fn continues(first: &WriteRegion, size: u64, next: &WriteRegion) -> bool {
     match (first, next) {
@@ -292,6 +255,8 @@ pub struct Emulated {
     pub errors: Vec<u8>,
     /// The files and folders it named, found or not, by path.
     pub files: Vec<WorldFile>,
+    /// The registry keys and values it named, found or not, by path.
+    pub registry: Vec<WorldRegistry>,
     /// What a limit cut off.
     pub truncated: Truncated,
     /// Instructions executed, one for each API call included.
@@ -710,7 +675,7 @@ impl<'p> EmulationEnvironment<'p> {
             max_returned: limits.max_returned,
             watch: Some(Watch::new(pick, EMULATE_MAX_TRACE)),
             written: written_by,
-            world: base.zip(call.world.as_ref().map(|world| &world.files)),
+            world: base.zip(call.world.as_ref()),
             out: None,
         };
         let report = guard.state.probe(
@@ -776,21 +741,13 @@ impl<'p> EmulationEnvironment<'p> {
             xmm0: report.regs_after.xmm[0],
             st0: (fpu.tag_of(0) != remu64::cpu::FPU_TAG_EMPTY).then(|| fpu.read_st(0)),
         });
-        let (written_out, files) = run
-            .world
-            .map(|world| (world.written, world.disk.named()))
-            .unwrap_or_default();
-        let [output, errors] = written_out;
-        let files = files.into_iter().map(|named| WorldFile {
-            path: named.path,
-            existed: named.existed,
-            exists: named.exists,
-            written: named.written,
-        });
+        let of_world = run.world.map(WorldState::finish).unwrap_or_default();
+        let ([output, errors], files, registry) = of_world;
         let emulated = Emulated {
             output,
             errors,
-            files: files.collect(),
+            files,
+            registry,
             result,
             sp_delta: report.callee_pop(),
             written,

@@ -1,5 +1,6 @@
 /* Calls that only a run with a simulated world answers. */
 #include <windows.h>
+#pragma comment(lib, "advapi32")
 
 #define EXPORT __declspec(dllexport) unsigned __cdecl
 
@@ -265,5 +266,79 @@ EXPORT s_last_handle(unsigned char *out) {
     n[3] = GetFileAttributesW(L"C:/once") != INVALID_FILE_ATTRIBUTES;
     f = CreateFileW(L"C:/once", GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
     n[4] = f != INVALID_HANDLE_VALUE;
+    return 1;
+}
+
+/* The registry. `HKEY_CURRENT_USER\Software\Given` is there with the text "a" of
+   its value `text`. The answers are compared with Windows in `whole_programs`. */
+static HKEY given(void) {
+    HKEY key = NULL;
+    RegOpenKeyExW(HKEY_CURRENT_USER, L"software\\GIVEN", 0, KEY_ALL_ACCESS, &key);
+    return key;
+}
+
+EXPORT s_values(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 8;
+    HKEY key = given();
+    n[0] = RegQueryValueExW(key, L"TEXT", NULL, n + 1, out + 64, &size);
+    size = 8;
+    n[2] = RegQueryValueExA(key, "none", NULL, NULL, out + 72, &size);
+    n[3] = RegSetValueExW(key, L"new", 0, REG_DWORD, (BYTE *)"\1\2\3\4", 4);
+    n[4] = RegSetValueExA(key, "text", 0, REG_SZ, (BYTE *)"xyz", 4);
+    size = 4;
+    n[5] = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Given", L"new", RRF_RT_REG_DWORD,
+                        NULL, n + 6, &size);
+    size = 8;
+    n[7] = RegGetValueA(key, NULL, "text", RRF_RT_REG_SZ, NULL, out + 72, &size);
+    n[8] = RegDeleteValueW(key, L"new");
+    n[9] = RegDeleteValueA(key, "new");
+    return 1;
+}
+
+EXPORT s_keys(unsigned char *out) {
+    DWORD *n = (DWORD *)out, how = 0;
+    HKEY a, b, root = given();
+    n[0] = RegCreateKeyExW(root, L"One\\Two", 0, NULL, 0, KEY_READ, NULL, &a, &how);
+    n[1] = how;
+    n[2] = RegCreateKeyExA(root, "one", 0, NULL, 0, KEY_READ, NULL, &b, &how);
+    n[3] = how;
+    n[4] = RegOpenKeyExA(b, "two", 0, KEY_READ, &b);
+    n[5] = RegFlushKey(b);
+    n[6] = RegCloseKey(b);
+    n[7] = RegDeleteKeyW(root, L"one");
+    n[8] = RegDeleteKeyA(root, "one\\two");
+    n[9] = RegDeleteTreeW(root, L"One");
+    n[10] = RegDeleteTreeA(root, "One");
+    return 1;
+}
+
+EXPORT s_old_keys(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HKEY a = NULL, b = NULL;
+    n[0] = RegCreateKeyW(HKEY_LOCAL_MACHINE, L"Software\\Old", &a);
+    n[1] = RegCreateKeyA(a, "One", &b);
+    n[2] = RegOpenKeyW(a, L"one", &b);
+    n[3] = RegOpenKeyA(a, "none", &b);
+    n[4] = RegEnumKeyW(a, 0, (WCHAR *)(out + 64), 8);
+    n[5] = RegEnumKeyA(a, 0, (char *)out + 80, 8);
+    n[6] = RegDeleteKeyExW(a, L"One", 0, 0);
+    n[7] = RegDeleteKeyExA(a, "One", 0, 0);
+    return 1;
+}
+
+EXPORT s_listing(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 8, kind;
+    HKEY key;
+    n[0] = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE", 0, KEY_READ, &key);
+    n[1] = RegEnumKeyExW(key, 0, (WCHAR *)(out + 64), &size, NULL, NULL, NULL, NULL);
+    size = 16;
+    n[2] = RegEnumKeyExA(key, 1, (char *)out + 80, &size, NULL, NULL, NULL, NULL);
+    n[3] = RegQueryInfoKeyW(key, NULL, NULL, NULL, n + 4, NULL, NULL, n + 5, NULL, NULL, NULL, NULL);
+    key = given();
+    n[6] = RegQueryInfoKeyA(key, NULL, NULL, NULL, n + 7, NULL, NULL, n + 8, NULL, NULL, NULL, NULL);
+    size = 8;
+    n[9] = RegEnumValueW(key, 0, (WCHAR *)(out + 96), &size, NULL, &kind, NULL, NULL);
+    size = 8;
+    n[10] = RegEnumValueA(key, 1, (char *)out + 112, &size, NULL, &kind, NULL, NULL);
     return 1;
 }
