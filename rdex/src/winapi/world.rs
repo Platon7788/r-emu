@@ -41,6 +41,8 @@ pub(super) mod processes;
     )
 )]
 mod registry;
+mod security;
+pub(super) mod sids;
 mod tree;
 mod versions;
 
@@ -48,6 +50,7 @@ use disk::Disk;
 use environment::Variables;
 use processes::Processes;
 use registry::Registry;
+use security::Security;
 
 use super::threads::{self, Threads};
 
@@ -207,6 +210,7 @@ pub(crate) struct WorldState {
     disk: Disk,
     registry: Registry,
     processes: Processes,
+    security: Security,
     #[cfg(feature = "emulate")]
     libraries: Vec<WorldLibrary>,
     /// Where each library's exports are, by its first address.
@@ -240,6 +244,7 @@ impl WorldState {
         self.disk.closed(object);
         self.registry.closed(object);
         self.processes.closed(object);
+        self.security.closed(object);
     }
 
     /// What is left of it when the run is over.
@@ -296,6 +301,8 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         environment::PAIRS,
         registry::ROWS,
         registry::PAIRS,
+        security::ROWS,
+        security::PAIRS,
         versions::ROWS,
     ];
     HANDLERS.iter().chain(more.into_iter().flatten())
@@ -401,6 +408,7 @@ pub(crate) fn install<'a>(
         disk,
         registry,
         processes: Processes::default(),
+        security: Security::default(),
         libraries,
         exports,
         exit: None,

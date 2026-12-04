@@ -1248,6 +1248,98 @@ fn a_world_writes_dates() {
 }
 
 #[test]
+fn identifiers_of_users_are_memory() {
+    let apis = [
+        "AllocateAndInitializeSid",
+        "CopySid",
+        "EqualSid",
+        "FreeSid",
+        "GetLengthSid",
+        "GetSidLengthRequired",
+        "GetSidSubAuthority",
+        "GetSidSubAuthorityCount",
+        "InitializeSid",
+        "IsValidSid",
+    ];
+    for run in plain("s_sids", &apis) {
+        assert_eq!(numbers(&run), [1, 16, 1, 1, 1, 1, 2, 24, 1]);
+    }
+}
+
+#[test]
+fn identifiers_of_users_have_texts() {
+    let apis = [
+        "ConvertSidToStringSidA",
+        "ConvertSidToStringSidW",
+        "ConvertStringSidToSidA",
+        "ConvertStringSidToSidW",
+        "CreateWellKnownSid",
+        "GetSidIdentifierAuthority",
+        "IsWellKnownSid",
+        "lstrcpynA",
+    ];
+    for run in plain("s_sid_texts", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 5, u32::from(b'8'), 0, 1, 1]);
+        assert_eq!(text_at(&run, 64), "S-1-5-18");
+    }
+}
+
+#[test]
+fn lists_say_who_may_do_what() {
+    let apis = [
+        "AddAccessAllowedAce",
+        "AddAccessAllowedAceEx",
+        "CreateWellKnownSid",
+        "GetAce",
+        "GetAclInformation",
+        "InitializeAcl",
+        "IsValidAcl",
+    ];
+    for run in plain("s_lists", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 0, 1, 12, 5]);
+    }
+}
+
+#[test]
+fn a_descriptor_has_an_owner_and_a_list() {
+    let apis = [
+        "CreateWellKnownSid",
+        "GetSecurityDescriptorDacl",
+        "GetSecurityDescriptorGroup",
+        "GetSecurityDescriptorOwner",
+        "InitializeSecurityDescriptor",
+        "IsValidSecurityDescriptor",
+        "SetSecurityDescriptorDacl",
+        "SetSecurityDescriptorGroup",
+        "SetSecurityDescriptorOwner",
+    ];
+    for run in plain("s_descriptor", &apis) {
+        assert_eq!(numbers(&run), [1; 8]);
+    }
+}
+
+#[test]
+fn a_worlds_user_is_an_administrator() {
+    let apis = [
+        "OpenProcessToken",
+        "LookupPrivilegeValueA",
+        "LookupPrivilegeValueW",
+        "AdjustTokenPrivileges",
+        "GetTokenInformation",
+        "LookupPrivilegeNameA",
+        "LookupPrivilegeNameW",
+        "OpenThreadToken",
+    ];
+    for (_, run) in with_a_world("s_token", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 20, 1, 1, 0, 1, 1, 1, 0, 0]);
+    }
+    let apis = ["CheckTokenMembership", "IsUserAnAdmin"];
+    for (_, run) in with_a_world("s_member", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1]);
+    }
+}
+
+#[test]
 fn a_world_schedules_one_thread() {
     let apis = [
         "SetThreadPriority",

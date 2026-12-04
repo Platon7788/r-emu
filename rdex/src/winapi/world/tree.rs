@@ -28,6 +28,22 @@ impl From<EmulatorError> for Failure {
 
 pub(super) type Done<T> = std::result::Result<T, Failure>;
 
+/// Run `body`; its failure is the last error and the answer `otherwise`.
+pub(super) fn plainly(
+    call: &mut ApiCall<'_>,
+    otherwise: u64,
+    body: impl FnOnce(&mut ApiCall<'_>) -> Done<u64>,
+) -> Result<u64> {
+    match body(call) {
+        Ok(value) => Ok(value),
+        Err(Failure::Code(code)) => {
+            call.set_last_error(code)?;
+            Ok(otherwise)
+        }
+        Err(Failure::Stop(error)) => Err(error),
+    }
+}
+
 pub(super) fn key(path: &str) -> Vec<u16> {
     path.encode_utf16().map(upper).collect()
 }

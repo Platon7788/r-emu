@@ -165,6 +165,10 @@ const NOT_A_MODULE: &[(&str, &str)] = &[
         "the ordinary i686 caller compiled by win32_abi_oracle for its fixed fixture DLL",
     ),
     (
+        "rdex/tests/win32_fixture/popped32.rs",
+        "the 32-bit program win32_abi_oracle builds to see what a function takes off the stack",
+    ),
+    (
         "rdex/tests/win32_fixture/exports32.rs",
         "the 32-bit child loader_parity_oracle cross-compiles with its own rustc call",
     ),

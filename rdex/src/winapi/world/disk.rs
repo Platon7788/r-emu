@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 
 use remu64::Result;
 
-use super::tree::{Done, Failure, Paths, folder_of, inside, issue, key, last_part, next_in};
+use super::tree::{
+    Done, Failure, Paths, folder_of, inside, issue, key, last_part, next_in, plainly,
+};
 use super::{ApiCall, Row, ShimAbi, encode, give, grow, probe_work, text, world_of};
 use crate::winapi::clock;
 use crate::winapi::object::{INVALID_HANDLE_VALUE, close_own};
@@ -490,14 +492,7 @@ pub(super) fn answer(
     body: impl FnOnce(&mut ApiCall<'_>) -> Done<u64>,
 ) -> Result<u64> {
     world_of(call);
-    match body(call) {
-        Ok(value) => Ok(value),
-        Err(Failure::Code(code)) => {
-            call.set_last_error(code)?;
-            Ok(otherwise)
-        }
-        Err(Failure::Stop(error)) => Err(error),
-    }
+    plainly(call, otherwise, body)
 }
 
 /// The run needs what is in a program of Windows, which only a given file says.

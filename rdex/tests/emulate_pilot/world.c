@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <shellapi.h>
+#include <sddl.h>
 #pragma comment(lib, "advapi32")
 #pragma comment(lib, "bcrypt")
 #pragma comment(lib, "ntdll")
@@ -807,5 +808,118 @@ EXPORT s_calendar(unsigned char *out) {
     n[3] = GetTimeFormatA(0x409, TIME_NOSECONDS, &when, NULL, (char *)out + 128, 64);
     n[4] = GetTimeFormatW(0x409, 0, &when, L"HH", w, 64);
     n[5] = GetTimeFormatEx(L"en-US", 0, &when, NULL, w, 2);
+    return 1;
+}
+
+/* Who may do what. */
+static SID_IDENTIFIER_AUTHORITY nt = {{0, 0, 0, 0, 0, 5}};
+
+EXPORT s_sids(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    BYTE sid[SECURITY_MAX_SID_SIZE], other[SECURITY_MAX_SID_SIZE];
+    PSID made;
+    n[0] = AllocateAndInitializeSid(&nt, 2, 32, 544, 0, 0, 0, 0, 0, 0, &made);
+    n[1] = GetLengthSid(made);
+    n[2] = InitializeSid(sid, &nt, 2);
+    *GetSidSubAuthority(sid, 0) = 32;
+    *GetSidSubAuthority(sid, 1) = 544;
+    n[3] = EqualSid(sid, made);
+    n[4] = CopySid(sizeof other, other, made);
+    n[5] = IsValidSid(other);
+    n[6] = *GetSidSubAuthorityCount(other);
+    n[7] = GetSidLengthRequired(4);
+    n[8] = FreeSid(made) == NULL;
+    return 1;
+}
+
+EXPORT s_sid_texts(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 68;
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    char *text;
+    WCHAR *wide;
+    PSID made;
+    n[0] = CreateWellKnownSid(WinLocalSystemSid, NULL, sid, &size);
+    n[1] = IsWellKnownSid(sid, WinLocalSystemSid);
+    n[2] = GetSidIdentifierAuthority(sid)->Value[5];
+    ConvertSidToStringSidA(sid, &text);
+    lstrcpynA((char *)out + 64, text, 32);
+    ConvertSidToStringSidW(sid, &wide);
+    n[3] = wide[7];
+    n[4] = ConvertStringSidToSidA("S-1-1", &made);
+    n[5] = ConvertStringSidToSidA("BA", &made);
+    n[6] = ConvertStringSidToSidW(L"S-1-5-18", &made) && IsWellKnownSid(made, WinLocalSystemSid);
+    return 1;
+}
+
+EXPORT s_lists(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 68, space[20];
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    PACL list = (PACL)space;
+    ACL_SIZE_INFORMATION info;
+    ACCESS_ALLOWED_ACE *entry;
+    CreateWellKnownSid(WinWorldSid, NULL, sid, &size);
+    n[0] = InitializeAcl(list, 40, ACL_REVISION);
+    n[1] = AddAccessAllowedAce(list, ACL_REVISION, 5, sid);
+    n[2] = AddAccessAllowedAceEx(list, ACL_REVISION, 0, 6, sid);
+    n[3] = IsValidAcl(list);
+    GetAclInformation(list, &info, sizeof info, AclSizeInformation);
+    n[4] = info.AclBytesFree;
+    n[5] = GetAce(list, 0, (void **)&entry) ? entry->Mask : 0;
+    return 1;
+}
+
+EXPORT s_descriptor(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 68;
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    SECURITY_DESCRIPTOR descriptor;
+    BOOL present = 9, defaulted = 9;
+    PSID owner = NULL, group = NULL;
+    PACL list = (PACL)1;
+    CreateWellKnownSid(WinWorldSid, NULL, sid, &size);
+    n[0] = InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION);
+    n[1] = SetSecurityDescriptorDacl(&descriptor, TRUE, NULL, FALSE);
+    n[2] = SetSecurityDescriptorOwner(&descriptor, sid, FALSE);
+    n[3] = SetSecurityDescriptorGroup(&descriptor, sid, TRUE);
+    n[4] = IsValidSecurityDescriptor(&descriptor);
+    GetSecurityDescriptorDacl(&descriptor, &present, &list, &defaulted);
+    n[5] = present && !list && !defaulted;
+    GetSecurityDescriptorOwner(&descriptor, &owner, &defaulted);
+    n[6] = owner == sid && !defaulted;
+    GetSecurityDescriptorGroup(&descriptor, &group, &defaulted);
+    n[7] = group == sid && defaulted;
+    return 1;
+}
+
+EXPORT s_token(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size, elevation = 0;
+    TOKEN_PRIVILEGES wanted = {1};
+    BYTE user[80];
+    char text[32];
+    HANDLE token, thread;
+    LUID id;
+    n[0] = OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &token);
+    n[1] = LookupPrivilegeValueA(NULL, SE_DEBUG_NAME, &id) ? id.LowPart : 0;
+    n[2] = LookupPrivilegeValueW(NULL, L"SeDebugPrivilege", &wanted.Privileges[0].Luid);
+    wanted.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    n[3] = AdjustTokenPrivileges(token, FALSE, &wanted, 0, NULL, NULL);
+    n[4] = GetLastError();
+    n[5] = GetTokenInformation(token, TokenElevation, &elevation, 4, &size) && elevation;
+    n[6] = GetTokenInformation(token, TokenUser, user, sizeof user, &size) &&
+           IsValidSid(((TOKEN_USER *)user)->User.Sid);
+    size = 32;
+    n[7] = LookupPrivilegeNameA(NULL, &id, text, &size);
+    size = 5;
+    n[8] = LookupPrivilegeNameW(NULL, &id, (WCHAR *)text, &size);
+    n[9] = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread);
+    return 1;
+}
+
+EXPORT s_member(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 68;
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    BOOL is;
+    CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, sid, &size);
+    n[0] = CheckTokenMembership(NULL, sid, &is) && is;
+    n[1] = ((BOOL(WINAPI *)(void))GetProcAddress(GetModuleHandleW(L"shell32.dll"), "IsUserAnAdmin"))();
     return 1;
 }

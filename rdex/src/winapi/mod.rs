@@ -821,6 +821,18 @@ impl<'a> ApiCall<'a> {
         teb::write_pointer(self.engine, &self.state.teb_layout, address, value)
     }
 
+    /// A `DWORD`, counted as work of the run.
+    pub(super) fn read_u32(&self, address: u64) -> Result<u32> {
+        let mut bytes = [0; 4];
+        probe_work::read(self.engine, address, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    /// Write a `DWORD`, counted as work of the run.
+    pub(super) fn write_u32(&mut self, address: u64, value: u32) -> Result<()> {
+        probe_work::write(self.engine, address, &value.to_le_bytes())
+    }
+
     /// Write `TEB.LastErrorValue`, which is what a handler taking a documented
     /// failure path has to do before it returns.
     ///
@@ -2171,6 +2183,7 @@ impl WindowsEnvironment {
             .chain(heaps::HANDLERS)
             .chain(plain::HANDLERS)
             .chain(world::languages::HANDLERS)
+            .chain(world::sids::HANDLERS)
         {
             self.register(name, *abi, *handler)?;
         }

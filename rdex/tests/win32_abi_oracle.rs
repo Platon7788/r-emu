@@ -149,6 +149,23 @@ fn the_win32_abi_oracle_needs_a_windows_x86_64_host() {
     );
 }
 
+/// Where the fixture is built and mapped. `CARGO_TARGET_TMPDIR`, never
+/// `%TEMP%`, for the reason `minidump_host_oracle.rs` gives at length.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn scratch_directory() -> std::path::PathBuf {
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("win32-abi-oracle");
+    std::fs::create_dir_all(&root).expect("CARGO_TARGET_TMPDIR must be writable");
+    for serial in 0u32.. {
+        let mine = root.join(format!("run-{}-{serial}", std::process::id()));
+        match std::fs::create_dir(&mine) {
+            Ok(()) => return mine,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("creating a private ABI fixture directory: {e}"),
+        }
+    }
+    unreachable!("no free run directory")
+}
+
 // ===========================================================================
 // Part 1 — the argument counts, against the SDK's x86 import libraries.
 // ===========================================================================
@@ -171,7 +188,8 @@ mod counts {
     use rdex::winapi::ShimAbi;
     use rdex::{ProcessArchitecture, WindowsEnvironment};
     use std::collections::{BTreeSet, HashMap, HashSet};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     /// Where the Windows SDK keeps its 32-bit import libraries.
     ///
@@ -263,12 +281,49 @@ mod counts {
             }
         }
 
+        if libraries != 0 {
+            for (name, popped) in popped_by_the_host() {
+                decorated.entry(name).or_default().insert(popped);
+            }
+        }
         Decorations {
             decorated,
             undecorated,
             libraries,
             unread,
         }
+    }
+
+    /// What the functions that are in no import library take off the stack: a 32-bit
+    /// program calls them.
+    fn popped_by_the_host() -> Vec<(String, u32)> {
+        let directory = crate::scratch_directory();
+        let program = directory.join("popped32.exe");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/win32_fixture/popped32.rs");
+        let build = Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--target",
+                "i686-pc-windows-msvc",
+                "-O",
+            ])
+            .arg(source)
+            .arg("-o")
+            .arg(&program)
+            .output()
+            .expect("rustc runs");
+        let errors = String::from_utf8_lossy(&build.stderr);
+        assert!(build.status.success(), "popped32.rs: {errors}");
+        let run = Command::new(program).output().expect("popped32.exe runs");
+        assert!(run.status.success(), "popped32.exe: {run:?}");
+        let text = String::from_utf8(run.stdout).unwrap();
+        let rows = text.lines().filter_map(|line| line.split_once(' '));
+        let rows = rows.map(|(name, popped)| (name.to_string(), popped.parse().unwrap()));
+        let rows = Vec::from_iter(rows);
+        assert_eq!(rows.len(), 1, "{text}");
+        _ = std::fs::remove_dir_all(directory);
+        rows
     }
 
     /// Split a library's bytes into maximal runs of symbol characters.
@@ -632,22 +687,6 @@ mod placement {
     // Native execution is entirely inside an i686 child with typed imports.
     // -----------------------------------------------------------------------
 
-    /// Where the fixture is built and mapped. `CARGO_TARGET_TMPDIR`, never
-    /// `%TEMP%`, for the reason `minidump_host_oracle.rs` gives at length.
-    fn scratch_directory() -> PathBuf {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("win32-abi-oracle");
-        std::fs::create_dir_all(&root).expect("CARGO_TARGET_TMPDIR must be writable");
-        for serial in 0u32.. {
-            let mine = root.join(format!("run-{}-{serial}", std::process::id()));
-            match std::fs::create_dir(&mine) {
-                Ok(()) => return mine,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("creating a private ABI fixture directory: {e}"),
-            }
-        }
-        unreachable!("no free run directory")
-    }
-
     /// Cross-compile the fixture, or say why not.
     ///
     /// One `rustc` invocation, no cargo and no dependency — the same shape
@@ -764,7 +803,7 @@ mod placement {
     }
 
     fn build_and_map() -> Result<Fixture, String> {
-        let directory = scratch_directory();
+        let directory = super::scratch_directory();
         let dll = build_fixture(&directory)?;
         let file = std::fs::read(&dll).map_err(|error| format!("reading the fixture: {error}"))?;
 

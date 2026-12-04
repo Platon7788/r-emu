@@ -287,3 +287,8 @@ fn a_program_starts_others() {
 fn a_language_orders_and_writes_as_on_windows() {
     compare("languages");
 }
+
+#[test]
+fn a_program_runs_as_somebody() {
+    compare("security");
+}

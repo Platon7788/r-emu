@@ -419,12 +419,6 @@ fn put(call: &mut ApiCall<'_>, at: u64, value: u32) -> Result<()> {
     probe_work::write(call.engine(), at, &value.to_le_bytes())
 }
 
-fn read_u32(call: &ApiCall<'_>, at: u64) -> Result<u32> {
-    let mut bytes = [0; 4];
-    probe_work::read(call.engine_ref(), at, &mut bytes)?;
-    Ok(u32::from_le_bytes(bytes))
-}
-
 /// Give the program a handle to `open` at `to`.
 fn give_key(call: &mut ApiCall<'_>, open: Open, to: u64) -> Done<()> {
     let (handle, object) = issue(call, "Key")?;
@@ -575,7 +569,7 @@ impl Target {
     fn room(&self, call: &ApiCall<'_>) -> Result<u32> {
         match self.size {
             0 => Ok(0),
-            at => read_u32(call, at),
+            at => call.read_u32(at),
         }
     }
 
@@ -874,7 +868,7 @@ fn enumerate_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         let (index, to, size) = (call.arg_u32(1)?, call.arg(2)?, call.arg(3)?);
         let open = own(call, ENUMERATE)?;
         let name = nth(call, &open, index)?;
-        let room = read_u32(call, size)?;
+        let room = call.read_u32(size)?;
         let length = give_name(call, &name, to, room, wide)?;
         put(call, size, length)?;
         give_class(call, 5, 7, wide)?;
@@ -902,7 +896,7 @@ fn enumerate_values(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         let values = &registry_of(call).keys[open.node].values;
         let value = values.get(index as usize).cloned();
         let value = value.ok_or(Failure::Code(NO_MORE_ITEMS))?;
-        let room = read_u32(call, size)?;
+        let room = call.read_u32(size)?;
         if value.name.encode_utf16().count() as u32 >= room {
             return Err(Failure::Code(MORE_DATA));
         }
