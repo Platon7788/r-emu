@@ -1041,7 +1041,7 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "winapi/loader.rs",
-        "&name, None",
+        "name, None",
         1,
         "Trampolines::reserve for one late probe name, bounded by the installed table's slot capacity; not a guest-sized buffer",
     ),

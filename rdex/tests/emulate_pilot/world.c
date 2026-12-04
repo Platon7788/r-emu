@@ -1838,3 +1838,80 @@ EXPORT s_unknown(unsigned char *out) {
     n[1] = GetSystemMetrics(SM_CXSCREEN) + n[0];
     return 1;
 }
+
+/* What code calls that goes round the usual functions. */
+typedef struct {
+    USHORT length, room;
+    const void *text;
+} NATIVE_TEXT;
+#undef RtlMoveMemory
+#undef RtlFillMemory
+#undef RtlZeroMemory
+#undef RtlCompareMemory
+NTSYSAPI void NTAPI RtlMoveMemory(void *, const void *, SIZE_T);
+NTSYSAPI void NTAPI RtlFillMemory(void *, SIZE_T, int);
+NTSYSAPI void NTAPI RtlZeroMemory(void *, SIZE_T);
+NTSYSAPI SIZE_T NTAPI RtlCompareMemory(const void *, const void *, SIZE_T);
+NTSYSAPI ULONG NTAPI RtlComputeCrc32(ULONG, const void *, int);
+NTSYSAPI LONG NTAPI NtDelayExecution(BOOLEAN, LARGE_INTEGER *);
+NTSYSAPI LONG NTAPI NtQuerySystemTime(LARGE_INTEGER *);
+NTSYSAPI LONG NTAPI NtQueryPerformanceCounter(LARGE_INTEGER *, LARGE_INTEGER *);
+NTSYSAPI LONG NTAPI LdrLoadDll(const WCHAR *, ULONG *, NATIVE_TEXT *, HMODULE *);
+NTSYSAPI LONG NTAPI LdrGetDllHandle(const WCHAR *, ULONG *, NATIVE_TEXT *, HMODULE *);
+NTSYSAPI LONG NTAPI LdrGetProcedureAddress(HMODULE, NATIVE_TEXT *, ULONG, void **);
+NTSYSAPI LONG NTAPI NtTerminateProcess(HANDLE, LONG);
+NTSYSAPI void NTAPI RtlExitUserProcess(LONG);
+
+EXPORT s_native_memory(unsigned char *out) {
+    DWORD *n = (DWORD *)out, old = 0;
+    HANDLE own = (HANDLE)(LONG_PTR)-1;
+    void *base;
+    RtlMoveMemory(out + 3, "a", 1);
+    RtlFillMemory(out, 1, 'x');
+    RtlZeroMemory(out + 1, 2);
+    n[1] = (DWORD)RtlCompareMemory("abcdef", "abcxef", 6);
+    n[2] = RtlComputeCrc32(0, "123456789", 9);
+    base = VirtualAllocEx(own, NULL, 100, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    n[3] = VirtualProtectEx(own, base, 100, PAGE_READONLY, &old);
+    n[4] = old;
+    n[5] = VirtualFreeEx(own, base, 0, MEM_RELEASE);
+    return 1;
+}
+
+EXPORT s_native_time(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    LARGE_INTEGER wait, before, after, frequency;
+    wait.QuadPart = -200000;
+    NtQuerySystemTime(&before);
+    n[0] = NtDelayExecution(FALSE, &wait);
+    n[1] = NtQuerySystemTime(&after);
+    n[2] = after.QuadPart - before.QuadPart >= 200000;
+    n[3] = NtQueryPerformanceCounter(&after, &frequency);
+    n[4] = frequency.QuadPart == 10000000;
+    return 1;
+}
+
+EXPORT s_native_loader(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    NATIVE_TEXT kernel = {24, 26, L"kernel32.dll"}, none = {16, 18, L"none.dll"};
+    NATIVE_TEXT tick = {12, 13, "GetTickCount"};
+    HMODULE module = NULL, same = NULL;
+    void *at = NULL;
+    n[0] = LdrLoadDll(NULL, NULL, &kernel, &module);
+    n[2] = LdrGetDllHandle(NULL, NULL, &kernel, &same);
+    n[1] = module && module == same;
+    n[3] = LdrLoadDll(NULL, NULL, &none, &same);
+    n[4] = LdrGetProcedureAddress(module, &tick, 0, &at);
+    n[5] = at != NULL;
+    return 1;
+}
+
+EXPORT s_end_process(unsigned char *out) {
+    NtTerminateProcess((HANDLE)(LONG_PTR)-1, 9);
+    return 1;
+}
+
+EXPORT s_exit_process(unsigned char *out) {
+    RtlExitUserProcess(6);
+    return 1;
+}

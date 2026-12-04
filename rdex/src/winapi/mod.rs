@@ -237,6 +237,7 @@ pub mod loader;
 pub mod local_heap;
 pub mod memory;
 pub(crate) mod movable;
+mod native;
 pub mod ntstatus;
 pub mod object;
 mod own_memory;
@@ -2197,6 +2198,7 @@ impl WindowsEnvironment {
             .chain(plain::HANDLERS)
             .chain(counted::HANDLERS)
             .chain(own_memory::HANDLERS)
+            .chain(native::HANDLERS)
             .chain(object::HANDLERS)
             .chain(world::languages::HANDLERS)
             .chain(world::sids::HANDLERS)

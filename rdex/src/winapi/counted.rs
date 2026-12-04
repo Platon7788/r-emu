@@ -26,6 +26,23 @@ fn described(call: &ApiCall<'_>, from: u64) -> Result<(u32, u32, u64)> {
     Ok((lengths & 0xFFFF, lengths >> 16, at))
 }
 
+/// The text described at `from`, which is wide or narrow.
+pub(super) fn text(call: &mut ApiCall<'_>, from: u64, wide: bool) -> Result<String> {
+    let (length, _, at) = described(call, from)?;
+    let width = if wide { 2 } else { 1 };
+    let mut units = Vec::new();
+    for n in 0..u64::from(length) / width {
+        let mut letter = [0; 2];
+        let place = at.wrapping_add(n * width);
+        probe_work::read(call.engine_ref(), place, &mut letter[..width as usize])?;
+        units.push(u16::from_le_bytes(letter));
+    }
+    if !wide && units.iter().any(|unit| *unit >= 0x80) {
+        return Err(call.fail("letters beyond ASCII depend on the machine"));
+    }
+    Ok(String::from_utf16_lossy(&units))
+}
+
 /// Describe the text at argument 1, whose letters have `width` bytes. A longer text than
 /// the lengths can say is cut.
 fn init(call: &mut ApiCall<'_>, width: u32) -> Result<u64> {

@@ -164,10 +164,15 @@ pub fn nt_protect_virtual_memory(call: &mut ApiCall<'_>) -> Result<u64> {
 /// The Win32 face of the same operation. Windows requires `lpflOldProtect` to be
 /// non-null and fails the call otherwise; so does this.
 pub fn virtual_protect(call: &mut ApiCall<'_>) -> Result<u64> {
-    let address = call.arg(0)?;
-    let size = call.arg(1)?;
-    let new_protect = call.arg_u32(2)?;
-    let old_protect_pointer = call.arg(3)?;
+    protect_from(call, 0)
+}
+
+/// [`virtual_protect`], whose first argument is argument `first`.
+pub(super) fn protect_from(call: &mut ApiCall<'_>, first: usize) -> Result<u64> {
+    let address = call.arg(first)?;
+    let size = call.arg(first + 1)?;
+    let new_protect = call.arg_u32(first + 2)?;
+    let old_protect_pointer = call.arg(first + 3)?;
 
     if old_protect_pointer == 0 {
         return Ok(0);

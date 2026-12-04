@@ -3,7 +3,7 @@
 use remu64::memory::MemoryTrait;
 use remu64::{Permission, Result};
 
-use super::memory::page_permission;
+use super::memory::{page_permission, protect_from};
 use super::world::Row;
 use super::{ApiCall, CURRENT_PROCESS_HANDLE, ShimAbi, last_error_api, probe_work, virtual_memory};
 
@@ -82,6 +82,27 @@ fn write(call: &mut ApiCall<'_>) -> Result<u64> {
 fn query(call: &mut ApiCall<'_>) -> Result<u64> {
     check(call)?;
     virtual_memory::query(call, 1)
+}
+
+/// `LPVOID VirtualAllocEx(HANDLE, LPVOID, SIZE_T, DWORD, DWORD)`.
+fn allocate(call: &mut ApiCall<'_>) -> Result<u64> {
+    check(call)?;
+    let (address, size) = (call.arg(1)?, call.arg(2)?);
+    let (kind, protect) = (call.arg_u32(3)?, call.arg_u32(4)?);
+    virtual_memory::allocate(call, address, size, kind, protect)
+}
+
+/// `BOOL VirtualFreeEx(HANDLE, LPVOID, SIZE_T, DWORD)`.
+fn free(call: &mut ApiCall<'_>) -> Result<u64> {
+    check(call)?;
+    let (address, size, kind) = (call.arg(1)?, call.arg(2)?, call.arg_u32(3)?);
+    virtual_memory::free(call, address, size, kind)
+}
+
+/// `BOOL VirtualProtectEx(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD)`.
+fn protect(call: &mut ApiCall<'_>) -> Result<u64> {
+    check(call)?;
+    protect_from(call, 1)
 }
 
 const INFO_LENGTH_MISMATCH: u64 = 0xc000_0004;
@@ -187,5 +208,8 @@ pub(super) const HANDLERS: &[Row] = &[
     ("NtQueryVirtualMemory", ShimAbi::stdcall(6), nt_query),
     ("ReadProcessMemory", ShimAbi::stdcall(5), read),
     ("WriteProcessMemory", ShimAbi::stdcall(5), write),
+    ("VirtualAllocEx", ShimAbi::stdcall(5), allocate),
+    ("VirtualFreeEx", ShimAbi::stdcall(4), free),
+    ("VirtualProtectEx", ShimAbi::stdcall(5), protect),
     ("VirtualQueryEx", ShimAbi::stdcall(4), query),
 ];

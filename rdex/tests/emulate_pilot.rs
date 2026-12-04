@@ -2032,6 +2032,46 @@ fn the_system_gives_memory() {
 }
 
 #[test]
+fn programs_go_round_the_usual_functions() {
+    let memory = [
+        "RtlMoveMemory",
+        "RtlFillMemory",
+        "RtlZeroMemory",
+        "RtlCompareMemory",
+        "RtlComputeCrc32",
+        "VirtualAllocEx",
+        "VirtualProtectEx",
+        "VirtualFreeEx",
+    ];
+    for run in plain("s_native_memory", &memory) {
+        let text = u32::from_le_bytes(*b"x\0\0a");
+        assert_eq!(numbers(&run), [text, 3, 0xCBF4_3926, 1, 4, 1]);
+    }
+    let time = [
+        "NtDelayExecution",
+        "NtQuerySystemTime",
+        "NtQueryPerformanceCounter",
+    ];
+    for run in plain("s_native_time", &time) {
+        assert_eq!(numbers(&run), [0, 0, 1, 0, 1]);
+    }
+    for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+        let process = build.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        let call = build.call(process.image(), "s_native_loader");
+        // No library is known without a world, so this cannot say that there is none.
+        let alone = env.call(&call, &options).unwrap().ending;
+        assert!(matches!(alone, ProbeEnding::ShimRefused { api, .. } if api == "LdrLoadDll"));
+        let run = env.call(&call.world(World::default()), &options).unwrap();
+        for name in ["LdrLoadDll", "LdrGetDllHandle", "LdrGetProcedureAddress"] {
+            assert!(run.calls.iter().any(|call| call.name == name), "{name}");
+        }
+        assert_eq!(numbers(&run), [0, 1, 0, 0xC000_0135, 0, 1]);
+    }
+}
+
+#[test]
 fn a_program_walks_its_heap() {
     for run in plain(
         "s_heap_walk",
@@ -2393,6 +2433,8 @@ fn a_world_lets_a_program_end() {
         ("s_exit", "ExitProcess", 7),
         ("s_terminate", "AppPolicyGetProcessTerminationMethod", 8),
         ("s_exit_thread", "AppPolicyGetThreadInitializationType", 3),
+        ("s_end_process", "NtTerminateProcess", 9),
+        ("s_exit_process", "RtlExitUserProcess", 6),
     ] {
         for build in builds().iter().filter(|b| b.name.starts_with("world")) {
             let process = build.process();

@@ -295,29 +295,38 @@ pub(super) fn module_containing(state: &WinEnvState, address: u64) -> Option<u64
 ///
 /// [`declare`]: super::WindowsEnvironment::declare
 pub fn get_proc_address(call: &mut ApiCall<'_>) -> Result<u64> {
-    let pointer = call.arg(1)?;
-    if let Some(found) = world::export(call, pointer)? {
-        if found == 0 {
-            call.set_last_error(ERROR_PROC_NOT_FOUND)?;
-        }
+    let (module, pointer) = (call.arg(0)?, call.arg(1)?);
+    let name = match pointer {
+        0..0x1_0000 => format!("#{pointer}"),
+        _ => call.read_c_string(pointer)?,
+    };
+    let found = function(call, module, &name)?;
+    if found == 0 {
+        call.set_last_error(ERROR_PROC_NOT_FOUND)?;
+    }
+    Ok(found)
+}
+
+/// Where `name`, or `#` and its number, of `module` is; 0 if it has none.
+pub(super) fn function(call: &mut ApiCall<'_>, module: u64, name: &str) -> Result<u64> {
+    if let Some(found) = world::export(call, module, name)? {
         return Ok(found);
     }
 
     // The Win32 convention: a "pointer" whose high 48 bits are zero is an
     // ordinal, not a string.
-    if pointer < 0x1_0000 {
+    if let Some(ordinal) = name.strip_prefix('#') {
         return Err(call.fail(format!(
             "resolution by ordinal (#{}) needs a real export directory, which an emulated import \
              table does not have",
-            pointer
+            ordinal
         )));
     }
 
-    let name = call.read_c_string(pointer)?;
-    let address = match call.state().trampolines.address_of(&name) {
+    let address = match call.state().trampolines.address_of(name) {
         Some(address) => Ok(address),
         None if call.state().run_records.assist.is_some() => {
-            call.state_mut().trampolines.reserve(&name, None)
+            call.state_mut().trampolines.reserve(name, None)
         }
         None => Err(EmulatorError::HookError(format!(
             "GetProcAddress: no emulated import named `{}` — register it with \
@@ -325,9 +334,8 @@ pub fn get_proc_address(call: &mut ApiCall<'_>) -> Result<u64> {
             name
         ))),
     }?;
-    let base = call.arg(0)?;
     let state = call.state_mut();
-    if let Some(module) = state.modules.iter().find(|m| m.base_address == base) {
+    if let Some(module) = state.modules.iter().find(|m| m.base_address == module) {
         let library = module.name.rsplit(['\\', '/']).next().unwrap_or_default();
         state.run_records.bind_library(address, library);
     }
@@ -416,6 +424,15 @@ fn main_module(call: &mut ApiCall<'_>) -> u64 {
 
 /// Look up a module, failing the run if the dump does not have it.
 fn resolve_required(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
+    let base = load(call, name)?;
+    if base == 0 {
+        call.set_last_error(ERROR_MOD_NOT_FOUND)?;
+    }
+    Ok(base)
+}
+
+/// [`resolve_required`] without the last error; 0 if a simulated world has no such module.
+pub(super) fn load(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
     match call.state().find_module(name) {
         Some(module) => {
             let base = module.base_address;
@@ -424,9 +441,6 @@ fn resolve_required(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
         }
         None => {
             if let Some(base) = world::missing_module(call, name) {
-                if base == 0 {
-                    call.set_last_error(ERROR_MOD_NOT_FOUND)?;
-                }
                 return Ok(base);
             }
             let detail = format!(
@@ -445,7 +459,7 @@ fn resolve_required(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
 }
 
 /// Resolve a lookup name without assigning last error for an absent module.
-fn resolve_optional(call: &mut ApiCall<'_>, name: &str) -> Result<Option<u64>> {
+pub(super) fn resolve_optional(call: &mut ApiCall<'_>, name: &str) -> Result<Option<u64>> {
     let found = call
         .state()
         .find_module(name)

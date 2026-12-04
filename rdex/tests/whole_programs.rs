@@ -273,6 +273,11 @@ fn programs_make_system_calls_themselves() {
 }
 
 #[test]
+fn programs_go_round_the_usual_functions() {
+    compare("native");
+}
+
+#[test]
 fn structures_are_written_at_the_programs_own_pointer_size() {
     compare("structures");
 }

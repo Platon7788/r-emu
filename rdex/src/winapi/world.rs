@@ -420,6 +420,8 @@ const HANDLERS: &[Row] = &[
     ("ExitProcess", ShimAbi::stdcall(1), exit_process),
     ("SetConsoleCtrlHandler", ShimAbi::stdcall(2), set_interrupt),
     ("TerminateProcess", ShimAbi::stdcall(2), terminate_process),
+    ("NtTerminateProcess", ShimAbi::stdcall(2), terminate_process),
+    ("RtlExitUserProcess", ShimAbi::stdcall(1), exit_process),
     ("GetCommandLineA", ShimAbi::stdcall(0), |call| {
         command_line(call, false)
     }),
@@ -608,18 +610,13 @@ pub(super) fn note_module(call: &mut ApiCall<'_>, base: u64) {
 
 /// What `GetProcAddress` answers about a library of the world's: 0 if there is no
 /// such export. `None` for any other module.
-pub(super) fn export(call: &mut ApiCall<'_>, name: u64) -> Result<Option<u64>> {
-    let module = call.arg(0)?;
+pub(super) fn export(call: &mut ApiCall<'_>, module: u64, name: &str) -> Result<Option<u64>> {
     let world = call.state().run_records.world.as_ref();
     if !world.is_some_and(|world| world.exports.contains_key(&module)) {
         return Ok(None);
     }
-    let name = match name {
-        0..0x1_0000 => format!("#{name}"),
-        _ => call.read_c_string(name)?,
-    };
     let exports = &world_of(call).exports[&module];
-    Ok(Some(exports.get(&name).copied().unwrap_or_default()))
+    Ok(Some(exports.get(name).copied().unwrap_or_default()))
 }
 
 /// What a loader call answers about a name no module has. `None` without a
