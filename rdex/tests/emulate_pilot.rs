@@ -2064,6 +2064,7 @@ fn a_world_has_code_pages() {
     let apis = ["GetConsoleCP", "RtlGetLastNtStatus", "IsDBCSLeadByte"];
     for (_, run) in with_a_world("s_console_pages", &apis, ProbeEnding::Returned) {
         assert_eq!(numbers(&run), [1, 0, 0, 1]);
+        assert!(run.calls.iter().any(|call| call.name == "IsDBCSLeadByteEx"));
     }
 }
 
