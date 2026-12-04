@@ -1,11 +1,11 @@
 //! Packed programs, unpacked by running them.
 
-#![cfg(all(windows, target_arch = "x86_64", feature = "emulate"))]
-
+use super::runtime_libraries;
 use rdex::PeProcess;
 use rdex::emulate::{Call, EmulateLimits, EmulateOptions, EmulationEnvironment, World};
 use rdex::function_probe::{ProbeAbi, ProbeEnding};
 use rdex::pe_image::PeImage;
+use rdex::pe_imports::{PeImport, read_pe_imports};
 use std::path::{Path, PathBuf};
 
 const IMAGE: u32 = 0x1000_0000;
@@ -23,7 +23,7 @@ fn compile(width: &str, source: &Path, name: &str, options: &[String]) -> Vec<u8
         .expect("cl.exe")
         .to_command()
         .current_dir(&dir)
-        .args(["/nologo", "/O1", "/GS-", "/MT"])
+        .args(["/nologo", "/O1", "/GS-"])
         .args([format!("/Fe{name}.exe"), format!("/Fo{name}.obj")])
         .arg(source)
         .args(options)
@@ -108,8 +108,9 @@ fn mapped(file: &[u8]) -> Vec<u8> {
 /// A packed program: the headers of `program`, room for it, the code of `stub.c`
 /// and the packed bytes.
 fn packed(width: &str, program: &[u8]) -> Vec<u8> {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/unpacking/stub.c");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/whole_programs/stub.c");
     let options = [
+        "/MT".into(),
         format!("/DIMAGE={IMAGE:#x}"),
         format!("/DDATA={DATA:#x}"),
         "/link".into(),
@@ -218,19 +219,26 @@ fn host(name: &str, program: &[u8]) -> (String, Option<i32>) {
 }
 
 #[test]
-fn a_packed_program_stops_at_its_own_code() {
-    for width in ["x64", "x86"] {
+fn an_unpacked_program_runs_as_the_one_that_was_packed() {
+    for (width, runtime) in [
+        ("x64", "/MT"),
+        ("x64", "/MD"),
+        ("x86", "/MT"),
+        ("x86", "/MD"),
+    ] {
+        let what = format!("{width}{}", runtime.replace('/', "-"));
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/whole_programs/hello.c");
         let options = [
+            runtime.into(),
             "/link".into(),
             format!("/BASE:{IMAGE:#x}"),
             "/FIXED".into(),
             "/DYNAMICBASE:NO".into(),
         ];
-        let program = compile(width, &source, &format!("program-{width}"), &options);
+        let program = compile(width, &source, &format!("program-{what}"), &options);
         let packed = packed(width, &program);
-        let known = host(&format!("known-{width}.exe"), &program);
-        assert_eq!(host(&format!("packed-{width}.exe"), &packed), known);
+        let known = host(&format!("known-{what}.exe"), &program);
+        assert_eq!(host(&format!("packed-{what}.exe"), &packed), known);
 
         let process = PeProcess::from_bytes("program.exe", &packed).unwrap();
         let options = EmulateOptions::new();
@@ -241,28 +249,52 @@ fn a_packed_program_stops_at_its_own_code() {
         };
         let mut limits = EmulateLimits::default();
         limits.max_steps = 10_000_000;
+        let mut world = World::default();
+        if runtime == "/MD" {
+            for (name, file) in runtime_libraries(width) {
+                world = world.with_library(name, file);
+            }
+        }
         let call = Call::new(process.entry_point().unwrap(), abi)
-            .world(World::default())
+            .world(world)
             .limits(limits);
+        // In pieces: what one of them wrote counts in the next.
         let mut part = call.clone().until_written_code();
         part.limits.max_steps = 100_000;
+        let mut pieces = 0;
         let run = loop {
             let run = env.call(&part, &options).unwrap();
             if !matches!(run.ending, ProbeEnding::StepLimit { .. }) {
                 break run;
             }
-            part = part.resume(env.save().unwrap());
+            // It may have stopped in a library's start function.
+            match env.save() {
+                Some(state) => (part, pieces) = (part.resume(state), pieces + 1),
+                None => part.limits.max_steps += 100_000,
+            }
         };
-        let image = PeImage::load(&program).unwrap();
-        let entry = image.base() + u64::from(word(&program, headers(&program).pe + 40));
+        assert!(pieces > 0, "{what}");
+        let entry = u64::from(IMAGE + word(&program, headers(&program).pe + 40));
         assert!(
             matches!(run.ending, ProbeEnding::WrittenCode { at, .. } if at == entry),
-            "{width}: {:x?}, not {entry:#x}",
+            "{what}: {:x?}, not {entry:#x}",
             run.ending
         );
         let state = env.save().unwrap();
+
+        let unpacked = env.program_file(state, entry, &options).unwrap();
+        assert_eq!(unpacked.unresolved, [], "{what}");
+        let image = PeImage::load(&program).unwrap();
+        for import in read_pe_imports(&image).unwrap() {
+            let same = |own: &&PeImport| own.iat_rva == import.iat_rva;
+            let found = unpacked.imports.iter().find(same);
+            assert_eq!(found.map(|own| &own.name), Some(&import.name), "{what}");
+        }
+        assert_eq!(host(&format!("unpacked-{what}.exe"), &unpacked.file), known);
+
         let run = env.call(&call.resume(state), &options).unwrap();
-        let text = String::from_utf8_lossy(&run.output).into_owned();
-        assert_eq!(text, known.0);
+        assert_eq!(String::from_utf8_lossy(&run.output), known.0);
+        let code = known.1.unwrap() as u32;
+        assert!(matches!(run.ending, ProbeEnding::Exited { code: own, .. } if own == code));
     }
 }

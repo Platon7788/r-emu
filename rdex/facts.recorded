@@ -1005,3 +1005,7 @@ baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 + pe_cxx_eh::UnwindEntry
 + pe_cxx_eh::X86CxxFrame
 + pe_cxx_eh::x86_cxx_frame
+
+version 39 additive 2026-12-04 (an unpacked program as a file)
+baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
++ emulate::ProgramFile

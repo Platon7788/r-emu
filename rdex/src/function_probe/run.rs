@@ -29,6 +29,7 @@ use crate::limits::{
 };
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory};
 use crate::pe_image::PeImage;
+use crate::pe_imports::{ImportName, ThunkWidth};
 use crate::process_trait::ModuleInfo;
 use crate::process_trait::{DynamicFunctionTable, ProcessArchitecture, VmMemory};
 use crate::tracer::InstructionTracer;
@@ -229,6 +230,33 @@ pub(crate) struct Saved {
 }
 
 impl Saved {
+    pub fn memory(&self) -> &CowMemory<VmMemory> {
+        &self.snapshot.memory
+    }
+
+    /// The functions of libraries that the program can have a pointer to: the
+    /// libraries known to have each, and its name.
+    pub fn functions(&self) -> BTreeMap<u64, (Vec<String>, ImportName)> {
+        let name = |name: &str| match name.rsplit_once('#').map(|(_, n)| n.parse()) {
+            Some(Ok(ordinal)) => ImportName::Ordinal(ordinal),
+            _ => ImportName::Named(name.into()),
+        };
+        let (trampolines, records) = (&self.snapshot.trampolines, &self.snapshot.run_records);
+        let mut functions = BTreeMap::new();
+        for own in trampolines.names() {
+            let at = trampolines.address_of(own).expect("it has a name");
+            let libraries = records.libraries.get(&at).into_iter().flatten();
+            functions.insert(at, (Vec::from_iter(libraries.cloned()), name(own)));
+        }
+        if let Some(world) = &records.world {
+            // An ordinal comes before the names, which are better.
+            for (library, own, at) in world.exports() {
+                functions.insert(at, (vec![library.into()], name(own)));
+            }
+        }
+        functions
+    }
+
     /// Whether the run's own thread was the current one.
     pub fn in_first_thread(&self) -> bool {
         let world = self.snapshot.run_records.world.as_ref();
@@ -649,6 +677,20 @@ impl<'p> EnvState<'p> {
             snapshot,
             point: ended.point.clone(),
         })
+    }
+
+    /// The image's addresses, and how wide its pointers are.
+    pub(crate) fn image(&self) -> (u64, u64, ThunkWidth) {
+        let width = match self.width {
+            AddressWidth::Bits64 => ThunkWidth::Bits64,
+            _ => ThunkWidth::Bits32,
+        };
+        (self.image.0, self.image.1, width)
+    }
+
+    /// Memory before any run.
+    pub(crate) fn first_memory(&self) -> &CowMemory<VmMemory> {
+        &self.snapshot.memory
     }
 
     /// The same, or restored to what another run left.

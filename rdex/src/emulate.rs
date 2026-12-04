@@ -66,6 +66,9 @@ pub use crate::winapi::world::{
 #[cfg(test)]
 mod tests;
 
+mod program_file;
+pub use program_file::ProgramFile;
+
 const PAGE: u64 = 0x1000;
 /// Where a module may start.
 const MODULE_ALIGNMENT: u64 = 0x1_0000;

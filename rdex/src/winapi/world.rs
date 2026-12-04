@@ -276,6 +276,15 @@ pub(crate) struct WorldState {
 }
 
 impl WorldState {
+    /// What the given libraries export: the library, the name and the address.
+    #[cfg(feature = "emulate")]
+    pub fn exports(&self) -> impl Iterator<Item = (&str, &str, u64)> {
+        self.libraries.iter().flat_map(|library| {
+            let own = self.exports.get(&library.base).into_iter().flatten();
+            own.map(|(name, at)| (&*library.name, &**name, *at))
+        })
+    }
+
     /// The program ends by itself, and not by a call.
     pub fn end_with(&mut self, code: u32) {
         (self.exit, self.ends_libraries) = (Some(code), true);

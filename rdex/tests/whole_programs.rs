@@ -3,6 +3,9 @@
 
 #![cfg(all(windows, target_arch = "x86_64", feature = "emulate"))]
 
+#[path = "whole_programs/unpacking.rs"]
+mod unpacking;
+
 use rdex::PeProcess;
 use rdex::emulate::{Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment, World};
 use rdex::function_probe::{ProbeAbi, ProbeEnding};

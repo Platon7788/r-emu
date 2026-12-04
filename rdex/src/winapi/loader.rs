@@ -314,7 +314,7 @@ pub fn get_proc_address(call: &mut ApiCall<'_>) -> Result<u64> {
     }
 
     let name = call.read_c_string(pointer)?;
-    match call.state().trampolines.address_of(&name) {
+    let address = match call.state().trampolines.address_of(&name) {
         Some(address) => Ok(address),
         None if call.state().run_records.assist.is_some() => {
             call.state_mut().trampolines.reserve(&name, None)
@@ -324,7 +324,14 @@ pub fn get_proc_address(call: &mut ApiCall<'_>) -> Result<u64> {
              WindowsEnvironment::register, or declare it so the call itself is what fails",
             name
         ))),
+    }?;
+    let base = call.arg(0)?;
+    let state = call.state_mut();
+    if let Some(module) = state.modules.iter().find(|m| m.base_address == base) {
+        let library = module.name.rsplit(['\\', '/']).next().unwrap_or_default();
+        state.run_records.bind_library(address, library);
     }
+    Ok(address)
 }
 
 /// `PVOID RtlPcToFileHeader(PVOID PcValue, PVOID *BaseOfImage)`.

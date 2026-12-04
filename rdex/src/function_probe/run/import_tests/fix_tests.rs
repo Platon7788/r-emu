@@ -49,6 +49,8 @@ fn a_repaired_store_is_counted_once_after_success() {
         last_hit_site: 0,
         last_instruction: None,
         width: AddressWidth::Bits64,
+        foreign_code: None,
+        earlier: None,
         trampoline_band: (0, 0),
         bound_iat: &bound_iat,
     };
