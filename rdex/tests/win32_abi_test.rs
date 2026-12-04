@@ -224,10 +224,10 @@ fn the_pop_matches_the_registered_count_for_every_arity() {
     seen.dedup();
     assert_eq!(
         seen,
-        vec![0, 1, 2, 3, 4, 5, 6, 7],
+        vec![0, 1, 2, 3, 4, 5, 6, 7, 8],
         "every registered arity must be exercised, or the pop is only checked at the widths that \
-         happen to be common. Seven is `EventWriteTransfer`'s and six is \
-         `CreateSemaphoreExW`'s, and both are ones a `0..=5` sweep would have missed"
+         happen to be common. Eight is `WideCharToMultiByte`'s, seven is `EventWriteTransfer`'s and six is \
+         `CreateSemaphoreExW`'s, and all are ones a `0..=5` sweep would have missed"
     );
 
     // One name per distinct arity is enough: the pop is `4 * argc` and the

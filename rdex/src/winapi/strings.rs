@@ -117,11 +117,11 @@ fn join_caught(call: &mut ApiCall<'_>, width: Width, append: bool) -> Result<u64
 
 fn copy_caught(call: &mut ApiCall<'_>, width: Width) -> Result<u64> {
     let (target, source, room) = (call.arg(0)?, call.arg(1)?, call.arg_u32(2)?);
-    if target == 0 || source == 0 {
-        return Ok(0);
-    }
     if room == 0 {
         return Ok(target);
+    }
+    if target == 0 || source == 0 {
+        return Ok(0);
     }
     caught(join(call, width, false, u64::from(room) - 1))
 }

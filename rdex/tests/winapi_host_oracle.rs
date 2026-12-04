@@ -8149,61 +8149,82 @@ mod oracle {
         }
     }
 
+    const SOURCES: [Result<usize, Option<&str>>; 3] =
+        [Err(Some("")), Err(Some("a")), Err(Some("hello"))];
+
     #[test]
     fn strings_are_copied_and_joined_as_the_host_does() {
+        let mut executor = text_executor();
+        for (wide, copy, join, copy_some, join_some) in [
+            (false, "strcpy", "strcat", "strncpy", "strncat"),
+            (true, "wcscpy", "wcscat", "wcsncpy", "wcsncat"),
+        ] {
+            for source in SOURCES {
+                same_string_call(&mut executor, copy, wide, None, &[source]);
+                same_string_call(&mut executor, join, wide, Some("ab"), &[source]);
+                for count in [0, 1, 2, 5, 6, 12] {
+                    let args = [source, Ok(count)];
+                    same_string_call(&mut executor, copy_some, wide, None, &args);
+                    same_string_call(&mut executor, join_some, wide, Some("ab"), &args);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_checked_string_copies_refuse_what_the_hosts_refuse() {
         let mut executor = text_executor();
         // SAFETY: this thread's handler only returns; removed below.
         unsafe {
             crt::_set_thread_local_invalid_parameter_handler(Some(swallow_invalid_parameter))
         };
-        let hello = Err(Some("hello"));
-        let texts = [Err(Some("")), Err(Some("a")), hello];
-        for wide in [false, true] {
-            let kind = |name: &str| match wide {
-                true => name.replace("str", "wcs"),
-                false => name.to_owned(),
-            };
-            let letter = if wide { "W" } else { "A" };
-            for source in texts {
-                for (name, target) in [("strcpy", None), ("strcat", Some("ab"))] {
-                    let windows = format!("l{name}{letter}");
-                    for name in [kind(name), windows] {
-                        same_string_call(&mut executor, &name, wide, target, &[source]);
-                    }
-                }
-                for count in [0, 1, 2, 5, 6, 12] {
-                    let args = [source, Ok(count)];
-                    same_string_call(&mut executor, &kind("strncpy"), wide, None, &args);
-                    same_string_call(&mut executor, &kind("strncat"), wide, Some("ab"), &args);
-                    let name = format!("lstrcpyn{letter}");
-                    same_string_call(&mut executor, &name, wide, None, &args);
-                }
-            }
-            for count in [0, 1, 4, 5, 9] {
-                let name = kind("strnlen");
-                same_string_call(&mut executor, &name, wide, Some("hello"), &[Ok(count)]);
-            }
-            for source in [Err(None), Err(Some("")), Err(Some("a")), hello] {
-                for room in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
+        for (wide, copy, join, copy_some, join_some) in [
+            (false, "strcpy_s", "strcat_s", "strncpy_s", "strncat_s"),
+            (true, "wcscpy_s", "wcscat_s", "wcsncpy_s", "wcsncat_s"),
+        ] {
+            for source in SOURCES.into_iter().chain([Err(None)]) {
+                for room in 0..10 {
                     let args = [Ok(room), source];
-                    same_string_call(&mut executor, &kind("strcpy_s"), wide, None, &args);
-                    let name = kind("strcat_s");
-                    same_string_call(&mut executor, &name, wide, Some("ab"), &args);
+                    same_string_call(&mut executor, copy, wide, None, &args);
+                    same_string_call(&mut executor, join, wide, Some("ab"), &args);
                     for count in [0, 1, 2, 3, 5, 6, 9, usize::MAX] {
                         let args = [Ok(room), source, Ok(count)];
-                        same_string_call(&mut executor, &kind("strncpy_s"), wide, None, &args);
-                        let name = kind("strncat_s");
-                        same_string_call(&mut executor, &name, wide, Some("ab"), &args);
+                        same_string_call(&mut executor, copy_some, wide, None, &args);
+                        same_string_call(&mut executor, join_some, wide, Some("ab"), &args);
                     }
                 }
-            }
-            for name in ["lstrcpy", "lstrcat"] {
-                let name = format!("{name}{letter}");
-                same_string_call(&mut executor, &name, wide, Some("ab"), &[Err(None)]);
             }
         }
         // SAFETY: as above.
         unsafe { crt::_set_thread_local_invalid_parameter_handler(None) };
+    }
+
+    #[test]
+    fn kernel32_copies_strings_as_the_host_does() {
+        let mut executor = text_executor();
+        for (wide, copy, join, copy_some) in [
+            (false, "lstrcpyA", "lstrcatA", "lstrcpynA"),
+            (true, "lstrcpyW", "lstrcatW", "lstrcpynW"),
+        ] {
+            for source in SOURCES.into_iter().chain([Err(None)]) {
+                same_string_call(&mut executor, copy, wide, Some("ab"), &[source]);
+                same_string_call(&mut executor, join, wide, Some("ab"), &[source]);
+                for room in [0, 1, 2, 5, 6, 12] {
+                    let args = [source, Ok(room)];
+                    same_string_call(&mut executor, copy_some, wide, None, &args);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_lengths_and_the_case_of_a_letter_are_the_hosts() {
+        let mut executor = text_executor();
+        for (wide, name) in [(false, "strnlen"), (true, "wcsnlen")] {
+            for count in [0, 1, 4, 5, 9] {
+                same_string_call(&mut executor, name, wide, Some("hello"), &[Ok(count)]);
+            }
+        }
         for name in ["toupper", "tolower"] {
             let function = host_function(name);
             for value in (0..=255).chain([u32::MAX]) {
@@ -8212,6 +8233,31 @@ mod oracle {
                 let expected = function(value as usize, 0, 0, 0) as u32;
                 assert_eq!(answer, expected, "{name}({value:#x})");
             }
+        }
+    }
+
+    /// Whatever this machine is set to, and `CP_ACP` follows.
+    #[test]
+    fn the_guest_is_on_an_english_machine() {
+        let mut executor = text_executor();
+        assert_eq!(call_api(&mut executor, "GetACP", vec![]).unwrap(), 1252);
+        assert_eq!(call_api(&mut executor, "GetOEMCP", vec![]).unwrap(), 437);
+        write_bytes(&mut executor, TEXT, &[0x80]);
+        for (page, unit) in [(0, 0x20ac), (1, 0xc7)] {
+            let args = vec![
+                ArgumentType::Integer(page),
+                ArgumentType::Integer(0),
+                ArgumentType::Pointer(TEXT),
+                ArgumentType::Integer(1),
+                ArgumentType::Pointer(TEXT_OUT),
+                ArgumentType::Integer(1),
+            ];
+            assert_eq!(
+                call_api_wide(&mut executor, "MultiByteToWideChar", args).unwrap(),
+                1
+            );
+            let memory = &executor.vm_context.engine.memory;
+            assert_eq!(memory.read_u16(TEXT_OUT).unwrap(), unit);
         }
     }
 
