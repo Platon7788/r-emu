@@ -207,6 +207,7 @@ const TAG_NONCONTINUABLE_FIRST: u32 = 9;
 const TAG_NONCONTINUABLE_SECOND: u32 = 10;
 const TAG_VEH: u32 = 11;
 const TAG_OFF_STACK_HANDLER: u32 = 12;
+const TAG_X87_HANDLER: u32 = 13;
 
 /// The buffer both runs write into: a `static` inside the image, so it sits
 /// at a known RVA on both sides.
@@ -706,6 +707,95 @@ pub extern "C" fn seh_case_int3() -> u32 {
     // SAFETY: header slot.
     unsafe { set_word(R_EXTRA0, eax_after) };
     eax_after
+}
+
+// ---------------------------------------------------------------------------
+// (q) a pending x87 exception, continued with an edited x87 state
+// ---------------------------------------------------------------------------
+
+/// One word for a run of words, so a whole x87 image fits a header slot.
+unsafe fn digest(base: *const u32, words: core::ops::Range<usize>, mask: u32) -> u32 {
+    let mut hash = 0x811C_9DC5u32;
+    let mut index = words.start;
+    while index < words.end {
+        // SAFETY: the caller's range is inside the image.
+        let value = unsafe { read_volatile(base.add(index)) } & mask;
+        hash = (hash ^ value).wrapping_mul(0x0100_0193);
+        index += 1;
+    }
+    hash
+}
+
+unsafe extern "C" fn handler_x87(
+    record: *mut ExceptionRecord,
+    frame: *mut Registration,
+    context: *mut u32,
+    _dispatcher: *mut c_void,
+) -> u32 {
+    // SAFETY: the dispatcher's arguments; the offsets are `winnt.h`'s.
+    unsafe {
+        if (*record).flags & EXCEPTION_UNWINDING != 0 || word(R_COUNT) != 0 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let entry = record_entry(TAG_X87_HANDLER, record, frame, context);
+        // FIP, FDP, FOP and the selectors are left out on both images.
+        let float_save = context.byte_add(0x1c);
+        let extended = context.byte_add(0xcc);
+        set_word(
+            R_EXTRA0,
+            digest(float_save, 0..3, !0) ^ digest(float_save, 7..28, !0).rotate_left(1),
+        );
+        set_word(
+            R_EXTRA1,
+            digest(extended, 0..1, !0)
+                ^ digest(extended, 1..2, 0xFF).rotate_left(1)
+                ^ digest(extended, 8..40, !0).rotate_left(2),
+        );
+        // The image that counts: FCW 0x27f, FSW with TOP 5, three registers
+        // in use, ST0 = 3.0. `FloatSave` says otherwise and is ignored.
+        set_at(context, 0xcc, 0x2800_027F);
+        set_at(context, 0xcc + 4, 0xE0);
+        set_at(context, 0xcc + 32, 0);
+        set_at(context, 0xcc + 36, 0xC000_0000);
+        set_at(context, 0xcc + 40, 0x4000);
+        set_at(context, 0x1c, 0x37F);
+        set_at(context, 0x1c + 4, 0);
+        answer(entry, EXCEPTION_CONTINUE_EXECUTION)
+    }
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn seh_case_x87() -> u32 {
+    clear_results();
+    let mut saved = [0u32; 27];
+    let control = 0x37Bu16;
+    // SAFETY: the frame is pushed and popped inside the block; the handler
+    // resumes on the waiting instruction with nothing pending, and `fnsave`
+    // leaves the x87 state as `fninit` does.
+    unsafe {
+        asm!(
+            "fninit",
+            "fldcw word ptr [ecx]",
+            "push eax",
+            "push dword ptr fs:[0]",
+            "mov dword ptr fs:[0], esp",
+            "fld1",
+            "fldz",
+            "fdivp st(1), st",
+            "xor eax, eax",
+            "fwait",
+            "fnsave [edx]",
+            "pop dword ptr fs:[0]",
+            "add esp, 4",
+            inout("ecx") &raw const control => _,
+            inout("edx") saved.as_mut_ptr() => _,
+            inout("eax") handler_x87 as *const () as usize as u32 => _,
+            clobber_abi("C"),
+        );
+        // What the thread continued with: FCW, FSW, the tags, the registers.
+        digest(saved.as_ptr(), 0..3, 0xFFFF) ^ digest(saved.as_ptr(), 7..27, !0).rotate_left(1)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1563,6 +1653,7 @@ fn main() {
     report("case_a", seh_case_av_continue as *const () as usize);
     report("case_b", seh_case_two_handlers as *const () as usize);
     report("case_c", seh_case_int3 as *const () as usize);
+    report("case_q", seh_case_x87 as *const () as usize);
     report("case_d", seh_case_raise_exception as *const () as usize);
     report("case_e", seh_case_rtl_unwind as *const () as usize);
     report("case_f", seh_case_unhandled as *const () as usize);
@@ -1649,6 +1740,9 @@ fn main() {
     let c = seh_case_int3();
     print_results("c");
     println!("c_answer {c:#x}");
+    let q = seh_case_x87();
+    print_results("q");
+    println!("q_answer {q:#x}");
     let d = seh_case_raise_exception();
     print_results("d");
     println!("d_answer {d:#x}");

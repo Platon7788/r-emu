@@ -844,7 +844,7 @@ impl FpuState {
     /// real `FNSAVE` ever wrote.
     ///
     /// `FXRSTOR`'s abridged byte says the same thing in one bit per register;
-    /// `load_x87_legacy_state` spells that path out separately because the
+    /// [`FpuState::load_fxsave`] spells that path out separately because the
     /// field is a different width, but it is this rule.
     pub fn load_tag_word(&mut self, stored: u16) {
         let mut rebuilt = 0u16;

@@ -54,7 +54,9 @@
 //!
 //! [`apply`] loads what `ContextFlags` says: the control set (`Rsp`, `Rip`,
 //! `EFlags`), the integer set (the other fourteen GPRs), the floating-point
-//! set (`MxCsr` and the sixteen XMMs). The segment set is not loadable in
+//! set (`MxCsr` and the sixteen XMMs). The x87 half of `FltSave` is
+//! [`apply_x87`]'s, for a thread that continues in a record from guest memory;
+//! an unwind leaves the x87 state as it is. The segment set is not loadable in
 //! user mode — the host ignores it there — and the debug set is not
 //! modelled. Measured in `tests/unwind_host_oracle.rs` with a full record
 //! and with a control-only one.
@@ -69,7 +71,7 @@
 //! ```text
 //! 0x000  ContextFlags             DWORD
 //! 0x004  Dr0 Dr1 Dr2 Dr3 Dr6 Dr7  untouched here
-//! 0x01c  FloatSave                FLOATING_SAVE_AREA, 112 bytes: FNSAVE image; untouched here
+//! 0x01c  FloatSave                FLOATING_SAVE_AREA, 112 bytes: FNSAVE image
 //! 0x08c  SegGs SegFs SegEs SegDs  four DWORDs
 //! 0x09c  Edi Esi Ebx Edx Ecx Eax  the integer set, in this order
 //! 0x0b4  Ebp
@@ -88,7 +90,8 @@
 //! context carries `0x1007f` (`CONTEXT_ALL | CONTEXT_XSTATE`). Both
 //! measured on the same host the same day. [`write_full_x86`] writes the
 //! control, integer and segment sets plus the FXSAVE image's `MxCsr` and
-//! the eight XMMs; [`apply_x86`] loads the sets the flags select, as
+//! the eight XMMs, and both copies of the x87 state when the flags name
+//! them; [`apply_x86`] loads the sets the flags select, as
 //! [`apply`] does for x64.
 
 use remu64::memory::MemoryTrait;
@@ -96,6 +99,31 @@ use remu64::{Flags, Register, Result};
 
 use crate::syscall::GuestEngine;
 use crate::thread_context::{GPR_ENCODING_ORDER, ThreadContext, XMM_REGISTERS};
+
+/// Load the x87 state a thread continues with from the `CONTEXT` at
+/// `address`, if its `flags` select it: what `NtContinue` does with the record
+/// a handler left. On x86 the FXSAVE image in `ExtendedRegisters` is what
+/// counts, and an edit to `FloatSave` alone is ignored (both measured
+/// 2026-12-04).
+pub fn apply_x87(engine: &mut GuestEngine, address: u64, flags: u32, x86: bool) -> Result<()> {
+    let (set, offset) = if x86 {
+        (CONTEXT32_EXTENDED, CONTEXT32_EXTENDED_REGISTERS)
+    } else {
+        (CONTEXT_FLOATING_POINT, CONTEXT_FLT_SAVE)
+    };
+    if flags & set != set {
+        return Ok(());
+    }
+    let at = address.checked_add(offset).ok_or_else(|| {
+        remu64::EmulatorError::HookError(format!(
+            "the CONTEXT at {address:#x} runs past the end of the address space at offset {offset:#x}"
+        ))
+    })?;
+    let mut image = [0u8; 512];
+    engine.memory.read(at, &mut image[..0xa0])?;
+    engine.cpu.fpu.load_fxsave(&image, !x86);
+    Ok(())
+}
 
 /// `sizeof(CONTEXT)` on AMD64.
 pub const CONTEXT_SIZE: u64 = 0x4d0;
@@ -280,29 +308,12 @@ pub fn write_full(
     let rflags = registers.rflags as u32;
     let mxcsr = registers.mxcsr;
     let xmm = registers.xmm;
-    // The FXSAVE image's x87 half, as `remu64`'s own FXSAVE writes it: FCW,
-    // FSW with TOP folded in, the abridged tag (one bit per physical
-    // register, set when its two-bit tag is not "empty"), FOP/FIP/FDP zero,
-    // and the eight ST slots in stack order, each 10 bytes plus padding.
-    let fpu = &engine.cpu.fpu;
-    let mut abridged_tag = 0u8;
-    for i in 0..8u16 {
-        if (fpu.tag_word >> (i * 2)) & 0b11 != remu64::cpu::FPU_TAG_EMPTY {
-            abridged_tag |= 1 << i;
-        }
-    }
-    let mut flt_save = [0u8; 0x20];
-    flt_save[0..2].copy_from_slice(&fpu.control_word.to_le_bytes());
-    flt_save[2..4].copy_from_slice(&fpu.status_word_with_top().to_le_bytes());
-    flt_save[4] = abridged_tag;
+    let mut flt_save = [0u8; 512];
+    engine.cpu.fpu.store_fxsave(&mut flt_save, true);
     let mxcsr_at = (CONTEXT_FLT_SAVE_MXCSR - CONTEXT_FLT_SAVE) as usize;
     let mask_at = (CONTEXT_FLT_SAVE_MXCSR_MASK - CONTEXT_FLT_SAVE) as usize;
     flt_save[mxcsr_at..mxcsr_at + 4].copy_from_slice(&mxcsr.to_le_bytes());
     flt_save[mask_at..mask_at + 4].copy_from_slice(&engine.cpu.mxcsr_mask().to_le_bytes());
-    let mut st = [[0u8; 16]; 8];
-    for (index, slot) in st.iter_mut().enumerate() {
-        slot[..10].copy_from_slice(&fpu.read_st(index as u8).to_bytes());
-    }
 
     let memory = &mut engine.memory;
     memory.write_u32(at(CONTEXT_FLAGS)?, flags)?;
@@ -315,10 +326,8 @@ pub fn write_full(
         memory.write_u64(at(CONTEXT_RAX + index as u64 * 8)?, *value)?;
     }
     memory.write_u64(at(CONTEXT_RIP)?, rip)?;
-    memory.write(at(CONTEXT_FLT_SAVE)?, &flt_save)?;
-    for (index, slot) in st.iter().enumerate() {
-        memory.write(at(CONTEXT_ST0 + index as u64 * 16)?, slot)?;
-    }
+    let st_end = (CONTEXT_XMM0 - CONTEXT_FLT_SAVE) as usize;
+    memory.write(at(CONTEXT_FLT_SAVE)?, &flt_save[..st_end])?;
     for (index, value) in xmm.iter().enumerate() {
         memory.write(at(CONTEXT_XMM0 + index as u64 * 16)?, &value.to_le_bytes())?;
     }
@@ -397,6 +406,8 @@ pub const CONTEXT32_EFLAGS: u64 = 0xc0;
 pub const CONTEXT32_ESP: u64 = 0xc4;
 /// `CONTEXT.SegSs`.
 pub const CONTEXT32_SEG_SS: u64 = 0xc8;
+/// `CONTEXT.FloatSave`: the 112-byte `FLOATING_SAVE_AREA`.
+pub const CONTEXT32_FLOAT_SAVE: u64 = 0x1c;
 /// `CONTEXT.ExtendedRegisters`: the 512-byte FXSAVE image.
 pub const CONTEXT32_EXTENDED_REGISTERS: u64 = 0xcc;
 /// `ExtendedRegisters`' `MxCsr`.
@@ -518,8 +529,10 @@ pub fn read_x86(memory: &dyn MemoryTrait, address: u64) -> Result<GuestContext> 
 
 /// Write the x86 record at `address` with `ContextFlags = flags`: the
 /// control, integer and segment sets from `registers` and the engine's
-/// selectors, and the FXSAVE image's `MxCsr` and eight XMMs. `Dr0..Dr7`,
-/// `FloatSave` and the rest of `ExtendedRegisters` are left as they are.
+/// selectors, and the FXSAVE image's `MxCsr` and eight XMMs. The x87 state goes
+/// into `FloatSave` and into the FXSAVE image when `flags` name those sets, as a
+/// fault's do and a capture's do not. `Dr0..Dr7` and the rest of
+/// `ExtendedRegisters` are left as they are.
 pub fn write_full_x86(
     engine: &mut GuestEngine,
     address: u64,
@@ -531,8 +544,28 @@ pub fn write_full_x86(
     for (slot, (_, reg)) in selectors.iter_mut().zip(CONTEXT32_SEGMENT_SLOTS) {
         *slot = engine.try_reg_read(reg)? as u16;
     }
+    let fpu = &engine.cpu.fpu;
+    let mut image = [0u8; 512];
+    fpu.store_fxsave(&mut image, false);
+    // `FLOATING_SAVE_AREA`: FCW, FSW and the full tag word in a dword each,
+    // FIP, three dwords that are not tracked, then the registers packed.
+    let mut float_save = [0u8; 112];
+    float_save[0..2].copy_from_slice(&image[0..2]);
+    float_save[4..6].copy_from_slice(&image[2..4]);
+    float_save[8..10].copy_from_slice(&fpu.tag_word.to_le_bytes());
+    float_save[12..16].copy_from_slice(&image[8..12]);
+    for i in 0..8 {
+        float_save[28 + i * 10..][..10].copy_from_slice(&image[32 + i * 16..][..10]);
+    }
     let memory = &mut engine.memory;
     memory.write_u32(at(CONTEXT32_FLAGS)?, flags)?;
+    if flags & CONTEXT32_FLOATING_POINT == CONTEXT32_FLOATING_POINT {
+        memory.write(at(CONTEXT32_FLOAT_SAVE)?, &float_save)?;
+    }
+    if flags & CONTEXT32_EXTENDED == CONTEXT32_EXTENDED {
+        memory.write(at(CONTEXT32_EXTENDED_REGISTERS)?, &image[..24])?;
+        memory.write(at(CONTEXT32_EXTENDED_REGISTERS + 32)?, &image[32..160])?;
+    }
     for (selector, (offset, _)) in selectors.iter().zip(CONTEXT32_SEGMENT_SLOTS) {
         memory.write_u32(at(offset)?, u32::from(*selector))?;
     }
@@ -557,7 +590,7 @@ pub fn write_full_x86(
 /// set (`Ebp`, `Eip`, `EFlags`, `Esp`), the integer set (the other six
 /// GPRs) and the extended set (`MxCsr`, the eight XMMs) each load only when
 /// their flag is set. The segment set is not loadable in user mode and the
-/// debug and x87 sets are not modelled, as for x64.
+/// debug set is not modelled, as for x64; the x87 state is [`apply_x87`]'s.
 pub fn apply_x86(engine: &mut GuestEngine, context: &GuestContext) -> Result<()> {
     let registers = &context.registers;
     let flags = context.flags;

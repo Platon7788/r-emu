@@ -704,6 +704,7 @@ mod oracle {
             10 => "noncontinuable(second)",
             11 => "veh",
             12 => "off-stack handler",
+            13 => "x87 handler",
             _ => "?",
         }
     }
@@ -1600,6 +1601,32 @@ mod oracle {
             },
             entry.number_parameters,
             &entry.information[..entry.number_parameters.min(2) as usize]
+        );
+    }
+
+    /// (q) A pending x87 exception: the handler finds the x87 state in both
+    /// of the context's copies, edits both, and the thread continues with the
+    /// `ExtendedRegisters` one.
+    #[test]
+    fn a_pending_x87_exception_continues_with_the_extended_registers() {
+        let Some(fixture) = ready() else {
+            return;
+        };
+        let theirs = fixture.host_results("q");
+        assert_eq!(theirs.tags(), ["x87 handler"]);
+        assert_eq!(theirs.entries[0].code, 0xC000_008E, "divide by zero");
+        assert_eq!(theirs.entries[0].eip, theirs.entries[0].address);
+        let ours = run_emulated(fixture, "case_q");
+        let eax = ours
+            .outcome
+            .as_ref()
+            .unwrap_or_else(|error| panic!("the emulator did not continue: {error:#}"));
+        // The digests of both copies are header words, compared here too.
+        assert_agree("q", fixture, &theirs, &ours);
+        assert_eq!(
+            *eax,
+            fixture.host_answer("q"),
+            "digest of the x87 state after the continue"
         );
     }
 

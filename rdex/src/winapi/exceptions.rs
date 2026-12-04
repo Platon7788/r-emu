@@ -139,7 +139,8 @@
 //! instruction fetch, `[1]` the address; `STATUS_ILLEGAL_INSTRUCTION` for
 //! `ud2` and for bytes that decode to nothing; `STATUS_PRIVILEGED_INSTRUCTION`
 //! for `cli`, `sti`, `in`, `out` and their kin; `STATUS_INTEGER_DIVIDE_BY_ZERO`
-//! for `#DE`; `STATUS_BREAKPOINT` for `int3` with one parameter
+//! for `#DE`; a `STATUS_FLOAT_*` for a pending x87 exception, at the waiting
+//! instruction that met it; `STATUS_BREAKPOINT` for `int3` with one parameter
 //! (`BREAKPOINT_BREAK`) and **`ExceptionAddress` and `Rip` both on the
 //! `int3`** — the kernel takes the trap's return address back by one, so a
 //! handler's `Rip += 1` lands on the byte after it (the brief had `Rip` past
@@ -291,6 +292,18 @@ pub const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
 /// `STATUS_BAD_STACK`: an `EXCEPTION_REGISTRATION_RECORD` outside the
 /// thread's stack, or misaligned, met by the x86 dispatcher's chain walk.
 pub const STATUS_BAD_STACK: u32 = 0xC000_028F;
+/// `STATUS_FLOAT_DIVIDE_BY_ZERO`: x87 `#Z`.
+pub const STATUS_FLOAT_DIVIDE_BY_ZERO: u32 = 0xC000_008E;
+/// `STATUS_FLOAT_INEXACT_RESULT`: x87 `#P`.
+pub const STATUS_FLOAT_INEXACT_RESULT: u32 = 0xC000_008F;
+/// `STATUS_FLOAT_INVALID_OPERATION`: x87 `#IA`, and `#D` too.
+pub const STATUS_FLOAT_INVALID_OPERATION: u32 = 0xC000_0090;
+/// `STATUS_FLOAT_OVERFLOW`: x87 `#O`.
+pub const STATUS_FLOAT_OVERFLOW: u32 = 0xC000_0091;
+/// `STATUS_FLOAT_STACK_CHECK`: x87 `#IS`.
+pub const STATUS_FLOAT_STACK_CHECK: u32 = 0xC000_0092;
+/// `STATUS_FLOAT_UNDERFLOW`: x87 `#U`.
+pub const STATUS_FLOAT_UNDERFLOW: u32 = 0xC000_0093;
 /// `STATUS_INTEGER_OVERFLOW`: `into` with `OF` set (32-bit mode only).
 pub const STATUS_INTEGER_OVERFLOW: u32 = 0xC000_0095;
 /// `STATUS_PRIVILEGED_INSTRUCTION`: `cli`, `sti`, `in`, `out`, `iret`, …
@@ -532,6 +545,12 @@ impl ExceptionRecord {
             STATUS_INVALID_UNWIND_TARGET => "STATUS_INVALID_UNWIND_TARGET",
             STATUS_BAD_STACK => "STATUS_BAD_STACK",
             STATUS_INTEGER_DIVIDE_BY_ZERO => "STATUS_INTEGER_DIVIDE_BY_ZERO",
+            STATUS_FLOAT_DIVIDE_BY_ZERO => "STATUS_FLOAT_DIVIDE_BY_ZERO",
+            STATUS_FLOAT_INEXACT_RESULT => "STATUS_FLOAT_INEXACT_RESULT",
+            STATUS_FLOAT_INVALID_OPERATION => "STATUS_FLOAT_INVALID_OPERATION",
+            STATUS_FLOAT_OVERFLOW => "STATUS_FLOAT_OVERFLOW",
+            STATUS_FLOAT_STACK_CHECK => "STATUS_FLOAT_STACK_CHECK",
+            STATUS_FLOAT_UNDERFLOW => "STATUS_FLOAT_UNDERFLOW",
             STATUS_INTEGER_OVERFLOW => "STATUS_INTEGER_OVERFLOW",
             STATUS_PRIVILEGED_INSTRUCTION => "STATUS_PRIVILEGED_INSTRUCTION",
             STATUS_STACK_OVERFLOW => "STATUS_STACK_OVERFLOW",
@@ -1488,6 +1507,46 @@ pub fn record_for_fault(
         }
         _ => None,
     }
+}
+
+/// The record of a pending x87 exception (`#MF`), at the waiting instruction
+/// that met it. The engine's error does not say which exception is pending, so
+/// the code comes from the status word, in the kernel's order: invalid first
+/// (a stack fault has its own code), then divide by zero, denormal (reported
+/// as an invalid operation), overflow, underflow, inexact. Measured on every
+/// status and mask, x64 and x86, 2026-12-04.
+fn x87_record(
+    error: &EmulatorError,
+    fault_site: u64,
+    fpu: &remu64::cpu::FpuState,
+) -> Option<ExceptionRecord> {
+    let EmulatorError::FaultsInUserMode(what) = error else {
+        return None;
+    };
+    if !what.contains("(#MF)") {
+        return None;
+    }
+    let pending = fpu.status_word & !fpu.control_word & 0x3f;
+    let code = if pending & 0x01 != 0 && fpu.status_word & 0x40 != 0 {
+        STATUS_FLOAT_STACK_CHECK
+    } else if pending & 0x01 != 0 {
+        STATUS_FLOAT_INVALID_OPERATION
+    } else if pending & 0x04 != 0 {
+        STATUS_FLOAT_DIVIDE_BY_ZERO
+    } else if pending & 0x02 != 0 {
+        STATUS_FLOAT_INVALID_OPERATION
+    } else if pending & 0x08 != 0 {
+        STATUS_FLOAT_OVERFLOW
+    } else if pending & 0x10 != 0 {
+        STATUS_FLOAT_UNDERFLOW
+    } else if pending & 0x20 != 0 {
+        STATUS_FLOAT_INEXACT_RESULT
+    } else {
+        return None;
+    };
+    let mut record = ExceptionRecord::new(code, 0, fault_site);
+    record.information = vec![0];
+    Some(record)
 }
 
 // ---------------------------------------------------------------------------
@@ -2957,6 +3016,7 @@ impl WindowsEnvironment {
     ) -> Result<DetailedDispatch> {
         let context = self.read_context(engine, context_at)?;
         self.apply_context(engine, &context)?;
+        context::apply_x87(engine, context_at, context.flags, self.is_x86())?;
         Ok(DetailedDispatch::Continued)
     }
 
@@ -3403,7 +3463,9 @@ impl WindowsEnvironment {
                         Some((address, _)) => address,
                         None => rip,
                     };
-                    let Some(record) = record_for_fault(&error, site, rip) else {
+                    let record = record_for_fault(&error, site, rip)
+                        .or_else(|| x87_record(&error, site, &engine.cpu.fpu));
+                    let Some(record) = record else {
                         return Err(RunError::Engine(error));
                     };
                     // The context at the fault: every register as the engine

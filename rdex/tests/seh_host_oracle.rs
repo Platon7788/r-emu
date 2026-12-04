@@ -2299,6 +2299,214 @@ mod oracle {
     }
 
     // -----------------------------------------------------------------------
+    // Pending x87 exceptions
+    // -----------------------------------------------------------------------
+
+    /// Where the x87 cases keep their `FLDENV` image and the two `FXSAVE`
+    /// images, past the recorded results.
+    const X87_ENV: u32 = 0x400;
+    const X87_IN_HANDLER: u32 = 0x600;
+    const X87_AFTER: u32 = 0x800;
+
+    /// With `rax` = the results: two values on the x87 stack, the environment
+    /// at [`X87_ENV`], and the waiting instruction that meets what it left
+    /// pending.
+    fn x87_fault(a: &mut CodeAssembler) -> Result<(), IcedError> {
+        // fninit; fld1; fldpi; fldenv [rax + X87_ENV]
+        a.db(&[0xdb, 0xe3, 0xd9, 0xe8, 0xd9, 0xeb, 0xd9, 0xa0])?;
+        a.db(&X87_ENV.to_le_bytes())?;
+        a.wait()
+    }
+
+    fn x87_environment(control: u16, status: u16) -> [u8; 28] {
+        let mut env = [0u8; 28];
+        env[0..2].copy_from_slice(&control.to_le_bytes());
+        env[4..6].copy_from_slice(&(status | 0x3000).to_le_bytes());
+        env[8..10].copy_from_slice(&0x0fff_u16.to_le_bytes());
+        env
+    }
+
+    /// An `FXSAVE` image without FOP, FIP and FDP (the host loses them on a
+    /// task switch) and without MXCSR.
+    fn x87_half(image: &[u8]) -> Vec<u8> {
+        [&image[..6], &image[32..160]].concat()
+    }
+
+    /// Every pending status under every single mask, continued by a vectored
+    /// handler that edits the x87 state: the record, the state the handler
+    /// finds in the context and the state the thread continues with are the
+    /// host's.
+    #[test]
+    fn a_pending_x87_exception_reaches_a_handler_and_continues_with_its_edits() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(57);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
+        let (function, labels) = builder.code(|a| {
+            let mut end = a.create_label();
+            guarded_prologue(a, results)?;
+            x87_fault(a)?;
+            // fxsave [rax + X87_AFTER]; fninit
+            a.mov(rax, results)?;
+            a.db(&[0x0f, 0xae, 0x80])?;
+            a.db(&X87_AFTER.to_le_bytes())?;
+            a.db(&[0xdb, 0xe3])?;
+            a.mov(eax, 7)?;
+            guarded_epilogue(a)?;
+            a.set_label(&mut end)?;
+            a.nop()?;
+            Ok(vec![end])
+        });
+        builder.function(function, labels[0], guarded_unwind_info(0, None));
+        let (low, high) = (arena.base, arena.base + fx::ARENA_SIZE as u64);
+        let (veh, _) = builder.code(|a| {
+            let mut search = a.create_label();
+            a.mov(r8, qword_ptr(rcx))?;
+            a.mov(r10, qword_ptr(r8 + 0x10))?;
+            a.mov(rax, low)?;
+            a.cmp(r10, rax)?;
+            a.jb(search)?;
+            a.mov(rax, high)?;
+            a.cmp(r10, rax)?;
+            a.jae(search)?;
+            log(a, results, TAG_VEH)?;
+            record_pointers(a, results)?;
+            for at in (0..0xa0).step_by(8) {
+                a.mov(r10, qword_ptr(r9 + 0x100 + at))?;
+                a.mov(qword_ptr(rax + X87_IN_HANDLER as i32 + at), r10)?;
+            }
+            // FCW 0x27f, FSW with TOP 5, three registers in use, ST0 = 3.0.
+            a.mov(dword_ptr(r9 + 0x100), 0x2800_027f)?;
+            a.mov(byte_ptr(r9 + 0x104), 0xe0u32 as i32)?;
+            a.mov(r10, 0xc000_0000_0000_0000u64)?;
+            a.mov(qword_ptr(r9 + 0x120), r10)?;
+            a.mov(dword_ptr(r9 + 0x128), 0x4000)?;
+            a.mov(eax, EXCEPTION_CONTINUE_EXECUTION as u32)?;
+            a.ret()?;
+            a.set_label(&mut search)?;
+            a.xor(eax, eax)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        let module = builder.finish(thunk_rva, slot);
+        let handle = guest
+            .call_api("AddVectoredExceptionHandler", [1, veh, 0, 0])
+            .expect("AddVectoredExceptionHandler");
+
+        let mut codes = std::collections::BTreeMap::<u32, u32>::new();
+        for control in [0x340u16, 0x37e, 0x37d, 0x37b, 0x377, 0x36f, 0x35f] {
+            for status in 0..0x80u16 {
+                let what = format!("control {control:#x}, status {status:#x}");
+                module.clear_results(&arena, &mut guest);
+                let images = results + u64::from(X87_IN_HANDLER);
+                fx::fill_both(&arena, &mut guest, images, 0x400, 0);
+                fx::put_both(
+                    &arena,
+                    &mut guest,
+                    results + u64::from(X87_ENV),
+                    &x87_environment(control, status),
+                );
+                let host_value =
+                    with_host_vectored(true, veh, || run_host(&module, &arena, function));
+                let guest_value = run_guest(&module, &mut guest, function)
+                    .unwrap_or_else(|error| panic!("{what}: the emulator stopped: {error:#}"));
+                assert_eq!(guest_value, host_value, "{what}: the return value");
+                let theirs = module.host_results(&arena);
+                let ours = module.guest_results(&guest);
+                if theirs.code == 0 {
+                    assert_eq!(ours.code, 0, "{what}: the host raised nothing");
+                } else {
+                    assert_agree(&theirs, &ours, &what, false);
+                }
+                for (image, name) in [
+                    (X87_IN_HANDLER, "in the handler's context"),
+                    (X87_AFTER, "after the continue"),
+                ] {
+                    let at = results + u64::from(image);
+                    assert_eq!(
+                        x87_half(&guest.read(at, 0xa0)),
+                        x87_half(&arena.host_read(at, 0xa0)),
+                        "{what}: the x87 state {name} (left: emulator, right: host)"
+                    );
+                }
+                *codes.entry(theirs.code).or_default() += 1;
+            }
+        }
+        guest
+            .call_api("RemoveVectoredExceptionHandler", [handle, 0, 0, 0])
+            .expect("RemoveVectoredExceptionHandler");
+        // Zero is "nothing pending"; the rest are the six x87 statuses.
+        assert_eq!(codes.len(), 7, "the codes the host raised: {codes:x?}");
+        eprintln!("seh oracle (x87): {codes:x?}");
+    }
+
+    /// An `__except` around a pending x87 exception lands with the x87 state
+    /// as the fault left it, exceptions still pending: an unwind does not
+    /// touch it.
+    #[test]
+    fn an_except_lands_with_the_x87_exception_still_pending() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(58);
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let (thunk_rva, slot) = builder.handler_thunk();
+        let guarded = guarded(&mut builder, x87_fault);
+        let filter_at = filter(&mut builder, TAG_FILTER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(guarded.try_begin),
+            end: builder.rva(guarded.try_end),
+            handler: builder.rva(filter_at),
+            jump_target: builder.rva(guarded.landing),
+        }]);
+        builder.function(
+            guarded.function,
+            guarded.end,
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let env = builder.results() + u64::from(X87_ENV);
+        let module = builder.finish(thunk_rva, slot);
+        fx::put_both(&arena, &mut guest, env, &x87_environment(0x37b, 0x04));
+
+        module.clear_results(&arena, &mut guest);
+        #[repr(align(16))]
+        struct Image([u8; 512]);
+        let mut left = Image([0; 512]);
+        let host_value = run_host(&module, &arena, guarded.function);
+        // SAFETY: the image is 512 bytes, 16-byte aligned; `fninit` clears the
+        // exception the case left pending on this thread.
+        unsafe {
+            std::arch::x86_64::_fxsave(left.0.as_mut_ptr());
+            std::arch::asm!("fninit");
+        }
+        let guest_value = run_guest(&module, &mut guest, guarded.function)
+            .unwrap_or_else(|error| panic!("the emulator did not reach the __except: {error:#}"));
+        assert_eq!((host_value, guest_value), (7, 7));
+        let theirs = module.host_results(&arena);
+        assert_eq!(theirs.log_names(), ["filter", "landing"]);
+        assert_agree(
+            &theirs,
+            &module.guest_results(&guest),
+            "x87 __except",
+            false,
+        );
+        let mut ours = [0u8; 512];
+        let fpu = &guest.executor.vm_context.engine.cpu.fpu;
+        fpu.store_fxsave(&mut ours, true);
+        assert_eq!(
+            x87_half(&ours),
+            x87_half(&left.0),
+            "left: emulator, right: host"
+        );
+        assert_eq!(left.0[2] & 0x84, 0x84, "the host left #Z pending");
+    }
+
+    // -----------------------------------------------------------------------
     // (f): ud2 with no handler
     // -----------------------------------------------------------------------
 

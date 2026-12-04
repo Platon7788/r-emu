@@ -679,7 +679,9 @@ pub fn rtl_restore_context(call: &mut ApiCall<'_>) -> Result<u64> {
     }
     refuse_actionable_exception_record(call, exception_record, true)?;
     let context = context::read(&call.engine_ref().memory, context_record)?;
-    resume(call, &context)
+    let resumed = resume(call, &context)?;
+    context::apply_x87(call.engine(), context_record, context.flags, false)?;
+    Ok(resumed)
 }
 
 /// Load `context` and continue there. A record whose flags select none of

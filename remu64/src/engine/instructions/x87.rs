@@ -53,12 +53,77 @@ fn commit(fpu: &mut FpuState, flags: u16, before: u16) -> bool {
     !held
 }
 
-/// Bytes of FIP in a legacy save image: the REX.W forms hold all 64 bits.
-fn saved_pointer_width(inst: &Instruction) -> usize {
+/// Whether `inst` saves all 64 bits of FIP: the REX.W forms do.
+fn saves_wide_pointer(inst: &Instruction) -> bool {
     use iced_x86::Mnemonic::*;
-    match inst.mnemonic() {
-        Fxsave64 | Fxrstor64 | Xsave64 | Xsavec64 | Xrstor64 => 8,
-        _ => 4,
+    matches!(
+        inst.mnemonic(),
+        Fxsave64 | Fxrstor64 | Xsave64 | Xsavec64 | Xrstor64
+    )
+}
+
+impl FpuState {
+    /// Fill the x87 half of a 512-byte `FXSAVE` image: bytes 0-23 and the
+    /// eight ST slots at 32-159. MXCSR (24-31) and the XMM slots (160 on)
+    /// belong to the SSE state and are left as the caller had them, so one
+    /// half can be saved without the other.
+    ///
+    /// The ST slots go out in `ST(i)` order, while the abridged tag byte at 4
+    /// has one bit per *physical* register, as [`FpuState::tag_word`] does.
+    /// `wide_pointer` writes all 64 bits of the instruction pointer, as
+    /// `FXSAVE64` does, and 32 otherwise. The opcode, the data pointer and the
+    /// selectors are not tracked and go out as zero.
+    pub fn store_fxsave(&self, image: &mut [u8; 512], wide_pointer: bool) {
+        // One bit per physical register, set unless its two-bit tag is
+        // "empty": "zero" and "special" both count as in use.
+        let mut abridged_tag = 0u8;
+        for i in 0..8u16 {
+            if (self.tag_word >> (i * 2)) & 0b11 != crate::cpu::FPU_TAG_EMPTY {
+                abridged_tag |= 1 << i;
+            }
+        }
+        image[0..2].copy_from_slice(&self.control_word.to_le_bytes());
+        image[2..4].copy_from_slice(&self.status_word_with_top().to_le_bytes());
+        image[4] = abridged_tag;
+        image[5..24].fill(0);
+        let width = if wide_pointer { 8 } else { 4 };
+        image[8..8 + width].copy_from_slice(&self.last_instruction_pointer.to_le_bytes()[..width]);
+        for i in 0..8usize {
+            let off = 32 + i * 16;
+            image[off..off + 10].copy_from_slice(&self.read_st(i as u8).to_bytes());
+            // Bytes 10-15 of each slot are the MMX alias's unused padding.
+            image[off + 10..off + 16].fill(0);
+        }
+    }
+
+    /// Load the x87 half of a 512-byte `FXSAVE` image: the inverse of
+    /// [`FpuState::store_fxsave`], reading only the bytes that writes.
+    ///
+    /// TOP travels inside FSW bits 11-13, and has to be split out *before*
+    /// the ST slots are loaded, since "ST(i)" is only defined relative to it.
+    /// The abridged tag byte says no more than empty-or-not; `write_st`
+    /// rebuilds the two-bit tags from the values, and the empty ones are put
+    /// back afterwards.
+    pub fn load_fxsave(&mut self, image: &[u8; 512], wide_pointer: bool) {
+        let status_word = u16::from_le_bytes([image[2], image[3]]);
+        self.control_word = loaded_x87_control_word(u16::from_le_bytes([image[0], image[1]]));
+        self.top = ((status_word >> 11) & 7) as u8;
+        self.status_word = status_word & !0x3800;
+        refresh_x87_summary(self);
+        let width = if wide_pointer { 8 } else { 4 };
+        let mut pointer = [0; 8];
+        pointer[..width].copy_from_slice(&image[8..8 + width]);
+        self.last_instruction_pointer = u64::from_le_bytes(pointer);
+        for i in 0..8u8 {
+            let off = 32 + i as usize * 16;
+            let bytes: [u8; 10] = image[off..off + 10].try_into().expect("ten bytes");
+            self.write_st(i, F80::from_bytes(bytes));
+        }
+        for physical in 0..8u16 {
+            if (image[4] >> physical) & 1 == 0 {
+                self.tag_word |= crate::cpu::FPU_TAG_EMPTY << (physical * 2);
+            }
+        }
     }
 }
 
@@ -2028,82 +2093,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// Fill the x87 half of a 512-byte legacy save image — the bytes
-    /// [`X87_LEGACY_CONTROL_AREA`] and [`X87_LEGACY_REGISTER_AREA`] name, and
-    /// only those. MXCSR at 24-31 and the XMM slots from 160 are the *SSE*
-    /// state component's, and are left exactly as the caller had them, which
-    /// is what lets `XSAVEC64` honour a request for one component without the
-    /// other.
-    ///
-    /// The eight ST slots go out in `ST(i)` order — the stack's logical order,
-    /// the one FSAVE and FSTENV use — while the abridged tag byte at +4 is per
-    /// *physical* register, matching `FpuState::tag_word` with no reindexing.
-    /// Every byte in the two ranges is written, padding and reserved bytes
-    /// included, so the result does not depend on what the buffer held first.
+    /// [`FpuState::store_fxsave`], at the pointer width `inst` saves.
     pub(crate) fn store_x87_legacy_state(&self, inst: &Instruction, image: &mut [u8; 512]) {
-        let fpu = &self.engine.cpu.fpu;
-
-        // The abridged FTW packs one bit per physical register: clear when
-        // that register's two-bit tag is 11 (empty), set otherwise — the
-        // "zero" and "special" tags both count as "not empty" here.
-        let mut abridged_tag = 0u8;
-        for i in 0..8u16 {
-            if (fpu.tag_word >> (i * 2)) & 0b11 != 0b11 {
-                abridged_tag |= 1 << i;
-            }
-        }
-
-        image[0..2].copy_from_slice(&fpu.control_word.to_le_bytes());
-        image[2..4].copy_from_slice(&fpu.status_word_with_top().to_le_bytes());
-        image[4] = abridged_tag;
-        // Byte 5 is reserved, and 6-23 are FOP/FIP/FDP. The opcode and the data
-        // pointer are not tracked and go out as zero.
-        image[5..24].fill(0);
-        let width = saved_pointer_width(inst);
-        image[8..8 + width].copy_from_slice(&fpu.last_instruction_pointer.to_le_bytes()[..width]);
-
-        for i in 0..8usize {
-            let off = 32 + i * 16;
-            image[off..off + 10].copy_from_slice(&fpu.read_st(i as u8).to_bytes());
-            // Bytes 10-15 of each slot are the MMX alias's unused padding.
-            image[off + 10..off + 16].fill(0);
-        }
+        self.engine
+            .cpu
+            .fpu
+            .store_fxsave(image, saves_wide_pointer(inst));
     }
 
-    /// Load the x87 half of a 512-byte legacy save image: the exact inverse of
-    /// [`Self::store_x87_legacy_state`], reading only the bytes that function
-    /// writes and touching no SSE state.
-    ///
-    /// TOP travels inside FSW bits 11-13, so it is split back out into
-    /// `FpuState::top` and masked out of the stored status word — and that has
-    /// to happen *before* the ST slots are loaded, since "ST(i)" is only
-    /// defined relative to TOP. The abridged tag byte says no more than
-    /// empty-or-not; the two-bit tags are rebuilt from the values by
-    /// `write_st`, and the empty ones are put back afterwards, or a restored
-    /// image would claim eight live registers whatever it was saved from.
+    /// [`FpuState::load_fxsave`], at the pointer width `inst` saves.
     pub(crate) fn load_x87_legacy_state(&mut self, inst: &Instruction, image: &[u8; 512]) {
-        let status_word = u16::from_le_bytes([image[2], image[3]]);
-        let abridged_tag = image[4];
-
-        let fpu = &mut self.engine.cpu.fpu;
-        fpu.control_word = loaded_x87_control_word(u16::from_le_bytes([image[0], image[1]]));
-        fpu.top = ((status_word >> 11) & 7) as u8;
-        fpu.status_word = status_word & !0x3800;
-        refresh_x87_summary(fpu);
-        let width = saved_pointer_width(inst);
-        let mut pointer = [0; 8];
-        pointer[..width].copy_from_slice(&image[8..8 + width]);
-        fpu.last_instruction_pointer = u64::from_le_bytes(pointer);
-        for i in 0..8u8 {
-            let off = 32 + i as usize * 16;
-            let bytes: [u8; 10] = image[off..off + 10].try_into().expect("ten bytes");
-            fpu.write_st(i, F80::from_bytes(bytes));
-        }
-        for physical in 0..8u16 {
-            if (abridged_tag >> physical) & 1 == 0 {
-                fpu.tag_word |= crate::cpu::FPU_TAG_EMPTY << (physical * 2);
-            }
-        }
+        self.engine
+            .cpu
+            .fpu
+            .load_fxsave(image, saves_wide_pointer(inst));
     }
 
     /// The x87 state component's *initial configuration*, which `XRSTOR` loads
