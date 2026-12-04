@@ -95,7 +95,7 @@ handwritten_encodings: 1740
 handwritten_checked_pct: 28.3
 
 [structure-census]
-measured: 2026-09-21
+measured: 2026-12-04
 pe_classified: 12
 pe_ignored: 0
 pe_directories: 16
@@ -105,7 +105,7 @@ stream_types: 22
 
 [api-census]
 measured: 2026-12-04
-api_population: 189
+api_population: 222
 api_called_unnamed: 0
 api_never_called: 18
-api_called_pct: 90.5
+api_called_pct: 91.9
