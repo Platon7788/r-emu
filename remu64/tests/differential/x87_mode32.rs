@@ -1101,12 +1101,9 @@ fn the_control_and_status_words() {
 /// `x87.rs::fill_the_stack`, and here it does a second job that roster does not
 /// need. **The stack must be full before any of the state cases below runs**,
 /// and the reason is measured rather than reasoned about: with two registers
-/// live, `FDECSTP` moves TOP onto an *empty* one, the `FSTP` that follows is a
-/// masked stack underflow, and the host stores the QNaN indefinite where remu64
-/// stores the register's bits. That is a divergence about what this engine
-/// does not model — stack underflow — rather than about `FDECSTP`, and it hid
-/// the instruction under test behind it in seven of the fourteen cases when
-/// this file was first written. A full stack has no empty register for TOP to
+/// live, `FDECSTP` moves TOP onto an *empty* one and the `FSTP` that follows is a
+/// masked stack underflow, which stores the indefinite and hides the
+/// instruction under test. A full stack has no empty register for TOP to
 /// land on, so every one of these observes the instruction and nothing else.
 fn fill_the_stack(a: &mut CodeAssembler) -> Result<(), IcedError> {
     for i in 0..8 {
@@ -1169,8 +1166,7 @@ fn stack_control_and_the_obsolete_forms() {
         // sequence moved off it first.
         state_case("mode32 fninit", Code::Fninit, 0, |a| a.fninit()),
         // FFREEP frees ST(i) and *then* pops. ST(0) after the pop must be a
-        // register the free did not empty, or the FSTP below reads an empty one
-        // — a stack underflow this engine deliberately does not model.
+        // register the free did not empty, or the FSTP below reads an empty one.
         state_case("mode32 ffreep st(0)", Code::Ffreep_sti, 2, |a| {
             a.ffreep(st0)
         }),

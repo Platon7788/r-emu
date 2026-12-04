@@ -1202,9 +1202,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// The bytes themselves come from `store_x87_legacy_state`, the same
     /// function `FXSAVE` uses: one layout, one implementation, because two
     /// implementations of one layout drift apart and this pair already had.
-    fn xsave_store_component_0(&mut self, addr: u64) -> Result<()> {
+    fn xsave_store_component_0(&mut self, inst: &Instruction, addr: u64) -> Result<()> {
         let mut image = [0u8; 512];
-        self.store_x87_legacy_state(&mut image);
+        self.store_x87_legacy_state(inst, &mut image);
         self.mem_write_with_hooks(addr, &image[X87_LEGACY_CONTROL_AREA])?;
         self.mem_write_with_hooks(
             addr + X87_LEGACY_REGISTER_AREA.start as u64,
@@ -1295,9 +1295,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// See [`YMM_HI128_OFFSET`] for why "both formats agree" is a fact about
     /// this `XCR0` rather than a convenient assumption.
-    fn xsave_store_components(&mut self, addr: u64, rfbm: u64) -> Result<()> {
+    fn xsave_store_components(&mut self, inst: &Instruction, addr: u64, rfbm: u64) -> Result<()> {
         if rfbm & X_COMPONENT_X87 != 0 {
-            self.xsave_store_component_0(addr)?;
+            self.xsave_store_component_0(inst, addr)?;
         }
         if rfbm & X_COMPONENT_SSE != 0 {
             self.xsave_store_component_1(addr)?;
@@ -1407,7 +1407,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if rfbm & MXCSR_IS_ASKED_FOR != 0 {
             self.xsave_store_mxcsr(addr)?;
         }
-        self.xsave_store_components(addr, rfbm)?;
+        self.xsave_store_components(inst, addr, rfbm)?;
 
         let old_bv = self.read_memory_64(addr + XSTATE_BV_OFFSET)?;
         // (OLD_BV AND NOT RFBM) OR (XINUSE AND RFBM), with XINUSE all-ones.
@@ -1439,7 +1439,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if rfbm & X_COMPONENT_SSE != 0 {
             self.xsave_store_mxcsr(addr)?;
         }
-        self.xsave_store_components(addr, rfbm)?;
+        self.xsave_store_components(inst, addr, rfbm)?;
 
         self.write_memory_sized(addr + XSTATE_BV_OFFSET, rfbm, 8)?;
         self.write_memory_sized(addr + XCOMP_BV_OFFSET, XCOMP_BV_COMPACTED | rfbm, 8)?;
@@ -1708,7 +1708,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     addr + X87_LEGACY_REGISTER_AREA.start as u64,
                     &mut image[X87_LEGACY_REGISTER_AREA],
                 )?;
-                self.load_x87_legacy_state(&image);
+                self.load_x87_legacy_state(inst, &image);
             } else {
                 self.initialize_x87_state();
             }

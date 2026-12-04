@@ -397,6 +397,22 @@ fn fnstenv_get_eip_idiom_returns_the_address_of_the_fpu_instruction() {
 }
 
 #[test]
+fn fxsave_and_fxrstor_carry_the_fpu_instruction_pointer() {
+    let mut engine = engine();
+    // fldz; fxsave [DATA]; fninit; fxrstor [DATA]; fnstenv [DATA+0x200]
+    let code = [
+        0xD9, 0xEE, 0x0F, 0xAE, 0x05, 0x00, 0x60, 0x00, 0x00, 0xDB, 0xE3, 0x0F, 0xAE, 0x0D, 0x00,
+        0x60, 0x00, 0x00, 0xD9, 0x35, 0x00, 0x62, 0x00, 0x00,
+    ];
+    run(&mut engine, &code, 5);
+    for at in [DATA + 8, DATA + 0x200 + 12] {
+        let mut pointer = [0; 4];
+        engine.memory.read(at, &mut pointer).unwrap();
+        assert_eq!(u64::from(u32::from_le_bytes(pointer)), CODE, "at {at:#x}");
+    }
+}
+
+#[test]
 fn control_instructions_do_not_clobber_the_fpu_instruction_pointer() {
     // fldz at CODE sets FIP. The control instructions that follow must leave
     // it pointing at the fldz.
@@ -955,7 +971,7 @@ fn fcomi_empty_tags_match_masked_hardware_in_both_guest_modes() {
 }
 
 #[test]
-fn unmasked_fcomi_empty_operand_is_refused_without_popping_or_setting_flags() {
+fn unmasked_fcomi_empty_operand_is_pending_without_popping_or_setting_flags() {
     for mode in [EngineMode::Mode32, EngineMode::Mode64] {
         for opcode in [[0xdb, 0xf3], [0xdf, 0xf3], [0xdb, 0xeb], [0xdf, 0xeb]] {
             let mut e = engine_at(mode);
@@ -966,26 +982,23 @@ fn unmasked_fcomi_empty_operand_is_refused_without_popping_or_setting_flags() {
             let fpu = &e.cpu.fpu;
             let saved = (fpu.control_word, fpu.status_word_with_top(), fpu.tag_word);
             e.memory.write(CODE + 32, &opcode).unwrap();
-            let err = e.emu_start(CODE + 32, CODE + 34, 0, 1).unwrap_err();
-            assert!(
-                matches!(err,remu64::EmulatorError::UnsupportedInstruction(ref why) if why.contains("unmasked x87 stack underflow")),
-                "{err:?}"
-            );
+            e.emu_start(CODE + 32, CODE + 34, 0, 1).unwrap();
             let fpu = &e.cpu.fpu;
             assert_eq!(
                 (fpu.control_word, fpu.status_word_with_top(), fpu.tag_word),
-                saved
+                (saved.0, saved.1 | 0x80c1, saved.2) // B, ES, SF, IE
             );
             assert_eq!(e.reg_read(Register::RFLAGS), 0xad7);
         }
     }
 }
 
-/// IM=0 does not disable *valid* compares. Decline exactly the rows on which
-/// the native witness reported a pending invalid exception, without emulating
-/// its partial architectural state or completing a pop.
+/// IM=0 does not disable *valid* compares. On the rows where the native witness
+/// reported a pending invalid exception, the status word matches it, nothing is
+/// popped, and EFLAGS stay as they were: the SDM sets them only when the
+/// exception is masked.
 #[test]
-fn unmasked_fcomi_refuses_only_native_pending_invalid() {
+fn unmasked_fcomi_holds_back_only_native_pending_invalid() {
     const ROWS: &str = include_str!("fixtures/x87_compare32/unmasked-amd-pe32.txt");
     let setup = [
         0xdb, 0xe3, 0xdb, 0x6e, 16, 0xdb, 0x2e, 0xd9, 0xe5, 0xd9, 0x6e, 48,
@@ -1029,8 +1042,8 @@ fn unmasked_fcomi_refuses_only_native_pending_invalid() {
                     let result = e.emu_start(pc, pc + 2, 0, 1);
                     if raw(4) & 0x80 != 0 {
                         pending += 1;
-                        if !matches!(result,Err(remu64::EmulatorError::UnsupportedInstruction(ref why)) if why.contains("unmasked x87 invalid operand"))
-                            || snapshot(&e) != before
+                        if result.is_err()
+                            || snapshot(&e) != (0x037e, raw(4), before.2)
                             || e.reg_read(Register::RFLAGS) != 0xa93
                         {
                             wrong += 1;
@@ -1058,10 +1071,9 @@ fn unmasked_fcomi_refuses_only_native_pending_invalid() {
 }
 
 /// FCMOV checks *both* logical tags even when its predicate is false.
-/// Compare completed states to a native PE32 receipt. When IM=0 and the
-/// hardware reports ES, the supported client behavior is an explicit refusal.
+/// Compare the states to a native PE32 receipt, a pending exception included.
 #[test]
-fn fcmov_both_predicate_paths_match_native_or_refuse_pending_underflow() {
+fn fcmov_both_predicate_paths_match_native_and_pending_underflow() {
     const ROWS: &str = include_str!("fixtures/x87_fcmov32/amd-pe32.txt");
     let ops = [
         [0xda, 0xc3],
@@ -1146,17 +1158,13 @@ fn fcmov_both_predicate_paths_match_native_or_refuse_pending_underflow() {
                                 0
                             };
                             counts[bucket] += 1;
-                            let correct = if pending {
-                                matches!(r,Err(remu64::EmulatorError::UnsupportedInstruction(ref why)) if why.contains("unmasked x87 stack underflow"))
-                                    && after == before
-                            } else {
-                                let raw = fields[9];
-                                assert_eq!(raw.len(), 20);
-                                let dest = std::array::from_fn(|i| {
-                                    u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).unwrap()
-                                });
-                                r.is_ok() && after == (cw, hex(6), hex(8), dest, before.4)
-                            };
+                            let raw = fields[9];
+                            assert_eq!(raw.len(), 20);
+                            let dest = std::array::from_fn(|i| {
+                                u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).unwrap()
+                            });
+                            let correct =
+                                r.is_ok() && after == (cw, hex(6), hex(8), dest, before.4);
                             if !correct
                                 || e.reg_read(Register::RFLAGS) != incoming
                                 || u64::from(hex(7)) != incoming & 0x8d5
@@ -1174,7 +1182,7 @@ fn fcmov_both_predicate_paths_match_native_or_refuse_pending_underflow() {
         assert_eq!(
             wrong,
             [0, 0, 0],
-            "{mode:?}: mismatches [valid, masked underflow, unmasked refusal]; first {first:?}"
+            "{mode:?}: mismatches [valid, masked underflow, pending underflow]; first {first:?}"
         );
     }
 }

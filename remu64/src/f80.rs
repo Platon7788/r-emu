@@ -532,7 +532,7 @@ impl F80 {
     /// For a store, use `to_ieee_bits`, which honors the
     /// control word's rounding mode.
     pub fn to_f64(self) -> f64 {
-        f64::from_bits(self.to_ieee_bits(11, 52, RoundingMode::Nearest))
+        f64::from_bits(self.to_ieee_bits(11, 52, &mut Rounding::new(64, RoundingMode::Nearest)))
     }
 
     /// Narrow to an IEEE binary format of `exponent_bits` and `fraction_bits`,
@@ -542,7 +542,7 @@ impl F80 {
         self,
         exponent_bits: u32,
         fraction_bits: u32,
-        mode: RoundingMode,
+        r: &mut Rounding,
     ) -> u64 {
         let sign = (self.is_sign_negative() as u64) << (exponent_bits + fraction_bits);
         let max_exponent = ((1u64 << exponent_bits) - 1) << fraction_bits;
@@ -580,15 +580,25 @@ impl F80 {
         let (negative, exponent, significand) = self.decompose();
         let bias = (1i32 << (exponent_bits - 1)) - 1;
         let precision = fraction_bits + 1;
-        let (quotient, out) = round_core(
-            negative,
-            exponent,
-            (significand as u128) << 64,
-            false,
-            precision,
-            1 - bias,
-            mode,
-        );
+        let emin = 1 - bias;
+        let core = |emin| {
+            let wide = (significand as u128) << 64;
+            round_core(negative, exponent, wide, false, precision, emin, r.mode)
+        };
+        let Rounded {
+            quotient,
+            exponent: out,
+            inexact,
+            up,
+        } = core(emin);
+        // An unmasked underflow is raised by an exact tiny value too.
+        if exponent < emin
+            && (inexact || r.unmasked & Rounding::UNDERFLOW != 0)
+            && core(i32::MIN / 2).exponent < emin
+        {
+            r.status |= Rounding::UNDERFLOW;
+        }
+        r.note(inexact, up);
 
         if quotient == 0 {
             return sign;
@@ -600,10 +610,10 @@ impl F80 {
             return sign | quotient as u64;
         }
         if out > bias {
-            return match overflow_goes_to_infinity(negative, mode) {
-                true => sign | max_exponent,
-                false => sign | (max_exponent - 1),
-            };
+            let infinity = overflow_goes_to_infinity(negative, r.mode);
+            r.status |= Rounding::OVERFLOW;
+            r.note(true, infinity);
+            return sign | (max_exponent - u64::from(!infinity));
         }
         sign | (((out + bias) as u64) << fraction_bits) | ((quotient - hidden) as u64)
     }
@@ -653,7 +663,7 @@ impl F80 {
     /// Precision control does not apply: the result is an integer the format
     /// holds exactly whenever the operand's magnitude is under `2^64`, and above
     /// that the operand was already integral.
-    pub(crate) fn round_to_integral(self, mode: RoundingMode) -> F80 {
+    pub(crate) fn round_to_integral(self, r: &mut Rounding) -> F80 {
         match self.class() {
             Class::Nan | Class::Infinity | Class::Zero | Class::Unsupported => return self,
             Class::Normal | Class::Denormal => {}
@@ -664,7 +674,14 @@ impl F80 {
             // units place.
             return self;
         }
-        let (magnitude, _) = Self::round_integer_magnitude(sign, exponent, significand, mode);
+        let (magnitude, status) =
+            Self::round_integer_magnitude(sign, exponent, significand, r.mode);
+        if let IntegerRounding::Inexact {
+            increased_magnitude,
+        } = status
+        {
+            r.note(true, increased_magnitude);
+        }
         F80::from_u64_with_sign(magnitude, sign)
     }
 
@@ -760,7 +777,7 @@ impl F80 {
 
     /// Multiply by `2^scale` — `FSCALE`, and the exponent half of nothing else.
     /// Finite and nonzero only.
-    pub(crate) fn scale_by(self, scale: i64, mode: RoundingMode) -> F80 {
+    pub(crate) fn scale_by(self, scale: i64, r: &mut Rounding) -> F80 {
         let (sign, exponent, significand) = self.decompose();
         // Saturating, because the exponent arithmetic must not wrap: a scale far
         // outside the format's range is an ordinary masked overflow or
@@ -769,25 +786,18 @@ impl F80 {
         let shifted = (exponent as i64)
             .saturating_add(scale)
             .clamp(i32::MIN as i64 / 4, i32::MAX as i64 / 4) as i32;
-        round_pack(sign, shifted, (significand as u128) << 64, false, 64, mode)
+        round_pack(sign, shifted, (significand as u128) << 64, false, r)
     }
 
     /// Round to `precision` significand bits under `mode`, leaving the value
     /// otherwise alone. What an arithmetic operation with a zero operand still
     /// owes the destination.
-    pub(crate) fn round_to_precision(self, precision: u32, mode: RoundingMode) -> F80 {
+    pub(crate) fn round_to_precision(self, r: &mut Rounding) -> F80 {
         match self.class() {
             Class::Nan | Class::Infinity | Class::Zero | Class::Unsupported => self,
             Class::Normal | Class::Denormal => {
                 let (sign, exponent, significand) = self.decompose();
-                round_pack(
-                    sign,
-                    exponent,
-                    (significand as u128) << 64,
-                    false,
-                    precision,
-                    mode,
-                )
+                round_pack(sign, exponent, (significand as u128) << 64, false, r)
             }
         }
     }
@@ -817,13 +827,22 @@ fn round_up(sign: bool, round_bit: bool, sticky: bool, lsb_odd: bool, mode: Roun
     }
 }
 
+/// What [`round_core`] decided.
+struct Rounded {
+    quotient: u128,
+    exponent: i32,
+    inexact: bool,
+    /// The magnitude grew.
+    up: bool,
+}
+
 /// **The one rounding decision in this module.**
 ///
 /// The infinitely precise result is `significand · 2^(exponent - 127)` plus, if
 /// `sticky`, some strictly positive amount below the low bit — the caller's
 /// exact remainder. `significand` must be normalized with bit 127 set.
 ///
-/// Returns `(q, e)` describing the rounded value as `q · 2^(e - (precision-1))`,
+/// Returns the quotient `q` and exponent `e` describing the rounded value as `q · 2^(e - (precision-1))`,
 /// where `q < 2^(precision-1)` means the result landed in the destination's
 /// subnormal range and `e` is `emin`. The caller packs that into whichever
 /// format it is heading for, which is the only thing the 80-bit and the two IEEE
@@ -842,7 +861,7 @@ fn round_core(
     precision: u32,
     emin: i32,
     mode: RoundingMode,
-) -> (u128, i32) {
+) -> Rounded {
     debug_assert!(
         significand >> 127 == 1,
         "round_core needs a normalized significand"
@@ -864,46 +883,135 @@ fn round_core(
     };
     let tail = tail || sticky;
 
-    let mut quotient = quotient + round_up(sign, round_bit, tail, quotient & 1 != 0, mode) as u128;
+    let up = round_up(sign, round_bit, tail, quotient & 1 != 0, mode);
+    let mut quotient = quotient + up as u128;
     let mut out = if subnormal_by > 0 { emin } else { exponent };
     if subnormal_by <= 0 && quotient >> precision != 0 {
         // The rounding carried out of the top of the significand.
         quotient >>= 1;
         out += 1;
     }
-    (quotient, out)
+    Rounded {
+        quotient,
+        exponent: out,
+        inexact: round_bit || tail,
+        up,
+    }
+}
+
+/// How one instruction rounds, and what its roundings reported.
+pub(crate) struct Rounding {
+    /// Significand bits of a register result.
+    pub(crate) precision: u32,
+    pub(crate) mode: RoundingMode,
+    /// The OE and UE bits of the control word that are *clear*: such an
+    /// overflow or underflow delivers the result with its exponent wrapped.
+    pub(crate) unmasked: u16,
+    /// PE, UE, OE and C1 as the status word holds them.
+    pub(crate) status: u16,
+}
+
+impl Rounding {
+    pub(crate) fn new(precision: u32, mode: RoundingMode) -> Rounding {
+        Rounding {
+            precision,
+            mode,
+            unmasked: 0,
+            status: 0,
+        }
+    }
+
+    pub(crate) fn from_control_word(control_word: u16) -> Rounding {
+        Rounding {
+            unmasked: !control_word & (Self::OVERFLOW | Self::UNDERFLOW),
+            ..Rounding::new(
+                precision_from_control_word(control_word),
+                RoundingMode::from_x87_control_word(control_word),
+            )
+        }
+    }
+
+    pub(crate) const ZERO_DIVIDE: u16 = 0x0004;
+    pub(crate) const OVERFLOW: u16 = 0x0008;
+    pub(crate) const UNDERFLOW: u16 = 0x0010;
+    pub(crate) const PRECISION: u16 = 0x0020;
+    pub(crate) const ROUNDED_UP: u16 = 0x0200;
+    /// What an unmasked overflow takes off the exponent and an unmasked
+    /// underflow adds to it (SDM Vol. 1 8.5.4, 8.5.5).
+    const WRAP: i32 = 24576;
+
+    fn note(&mut self, inexact: bool, up: bool) {
+        self.status &= !Self::ROUNDED_UP;
+        if inexact {
+            self.status |= Self::PRECISION;
+            if up {
+                self.status |= Self::ROUNDED_UP;
+            }
+        }
+    }
 }
 
 /// [`round_core`] packed back into an [`F80`], overflow and underflow included.
-fn round_pack(
-    sign: bool,
-    exponent: i32,
-    significand: u128,
-    sticky: bool,
-    precision: u32,
-    mode: RoundingMode,
-) -> F80 {
-    let (quotient, out) = round_core(sign, exponent, significand, sticky, precision, EMIN, mode);
-    if quotient == 0 {
+fn round_pack(sign: bool, exponent: i32, significand: u128, sticky: bool, r: &mut Rounding) -> F80 {
+    let core = |emin| {
+        round_core(
+            sign,
+            exponent,
+            significand,
+            sticky,
+            r.precision,
+            emin,
+            r.mode,
+        )
+    };
+    let mut result = core(EMIN);
+    // Tiny is judged after rounding, as if the exponent had no bound.
+    if exponent < EMIN {
+        let free = core(i32::MIN / 2);
+        if free.exponent < EMIN {
+            if r.unmasked & Rounding::UNDERFLOW != 0 {
+                r.status |= Rounding::UNDERFLOW;
+                result = free;
+                result.exponent += Rounding::WRAP;
+            } else if result.inexact {
+                r.status |= Rounding::UNDERFLOW;
+            }
+        }
+    }
+    if result.exponent > EMAX {
+        r.status |= Rounding::OVERFLOW;
+        if r.unmasked & Rounding::OVERFLOW != 0 {
+            result.exponent -= Rounding::WRAP;
+        } else {
+            let infinity = overflow_goes_to_infinity(sign, r.mode);
+            r.note(true, infinity);
+            return if infinity {
+                F80::infinity_with_sign(sign)
+            } else {
+                F80::max_finite(sign, r.precision)
+            };
+        }
+    }
+    r.note(result.inexact, result.up);
+    if result.quotient == 0 {
         return F80::zero_with_sign(sign);
     }
-    if quotient >> (precision - 1) == 0 {
+    // FSCALE can leave the range even after the exponent has been wrapped.
+    if result.exponent > EMAX {
+        r.note(true, true);
+        return F80::infinity_with_sign(sign);
+    }
+    if result.exponent < EMIN {
+        r.note(true, false);
+        return F80::zero_with_sign(sign);
+    }
+    let significand = (result.quotient as u64) << (64 - r.precision);
+    if result.quotient >> (r.precision - 1) == 0 {
         // Denormal: the exponent field is zero and the significand carries the
         // leading zeros that say so.
-        return F80::new(sign, 0, (quotient as u64) << (64 - precision));
+        return F80::new(sign, 0, significand);
     }
-    if out > EMAX {
-        return if overflow_goes_to_infinity(sign, mode) {
-            F80::infinity_with_sign(sign)
-        } else {
-            F80::max_finite(sign, precision)
-        };
-    }
-    F80::new(
-        sign,
-        (out + BIAS) as u16,
-        (quotient as u64) << (64 - precision),
-    )
+    F80::new(sign, (result.exponent + BIAS) as u16, significand)
 }
 
 /// The precision-control field of an x87 control word (bits 9:8) as a
@@ -924,7 +1032,7 @@ pub(crate) fn precision_from_control_word(control_word: u16) -> u32 {
 
 /// `a + b`, rounded to `precision` bits under `mode`. Neither operand is a NaN
 /// or unsupported — `x87_binary` has already answered for those.
-pub(crate) fn add(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
+pub(crate) fn add(a: F80, b: F80, r: &mut Rounding) -> F80 {
     let (ca, cb) = (a.class(), b.class());
     if ca == Class::Infinity || cb == Class::Infinity {
         return match (ca, cb) {
@@ -945,15 +1053,15 @@ pub(crate) fn add(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
         let sign = if a.is_sign_negative() == b.is_sign_negative() {
             a.is_sign_negative()
         } else {
-            mode == RoundingMode::Down
+            r.mode == RoundingMode::Down
         };
         return F80::zero_with_sign(sign);
     }
     if ca == Class::Zero {
-        return b.round_to_precision(precision, mode);
+        return b.round_to_precision(r);
     }
     if cb == Class::Zero {
-        return a.round_to_precision(precision, mode);
+        return a.round_to_precision(r);
     }
 
     let (sa, ea, ma) = a.decompose();
@@ -987,11 +1095,10 @@ pub(crate) fn add(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
                 ea + 1,
                 (sum >> 1) | (1 << 127),
                 sticky || sum & 1 != 0,
-                precision,
-                mode,
+                r,
             );
         }
-        return round_pack(sa, ea, sum, sticky, precision, mode);
+        return round_pack(sa, ea, sum, sticky, r);
     }
 
     // Opposite signs: subtract, borrowing one unit for the sticky tail. The
@@ -999,26 +1106,19 @@ pub(crate) fn add(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
     // puts `small` below `2^64` and `large` at `2^127` or above.
     let difference_value = large - small - sticky as u128;
     if difference_value == 0 {
-        return F80::zero_with_sign(mode == RoundingMode::Down);
+        return F80::zero_with_sign(r.mode == RoundingMode::Down);
     }
     let shift = difference_value.leading_zeros();
-    round_pack(
-        sa,
-        ea - shift as i32,
-        difference_value << shift,
-        sticky,
-        precision,
-        mode,
-    )
+    round_pack(sa, ea - shift as i32, difference_value << shift, sticky, r)
 }
 
 /// `a - b`. The x87 NaN rule is decided on the operands as given, so the
 /// negation happens here rather than at the call site.
-pub(crate) fn sub(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
-    add(a, -b, precision, mode)
+pub(crate) fn sub(a: F80, b: F80, r: &mut Rounding) -> F80 {
+    add(a, -b, r)
 }
 
-pub(crate) fn mul(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
+pub(crate) fn mul(a: F80, b: F80, r: &mut Rounding) -> F80 {
     let (ca, cb) = (a.class(), b.class());
     let sign = a.is_sign_negative() != b.is_sign_negative();
     if ca == Class::Infinity || cb == Class::Infinity {
@@ -1037,14 +1137,7 @@ pub(crate) fn mul(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
     // leading one at bit 127 or 126.
     let product = (ma as u128) * (mb as u128);
     let shift = product.leading_zeros();
-    round_pack(
-        sign,
-        ea + eb + 1 - shift as i32,
-        product << shift,
-        false,
-        precision,
-        mode,
-    )
+    round_pack(sign, ea + eb + 1 - shift as i32, product << shift, false, r)
 }
 
 // Q96 operands below 3. Multiplication in two 48-bit limbs gives the
@@ -1059,52 +1152,52 @@ fn product_q96(a: u128, b: u128) -> u128 {
 /// Finite in-range argument for FSIN, FCOS, FSINCOS and FPTAN.
 #[derive(Clone, Copy)]
 pub(crate) enum TrigArgument {
-    Tiny(F80, RoundingMode),
-    Series(F80, RoundingMode),
+    Tiny(F80),
+    Series(F80),
 }
 
 impl TrigArgument {
-    pub(crate) fn new(x: F80, mode: RoundingMode) -> Self {
+    pub(crate) fn new(x: F80) -> Self {
         // |x| <= 2^-32. At the endpoint 1-cos(x) < 2^-65, half the
         // spacing below one. The cubic corrections to sin and tan are
         // also smaller than half a binary80 ulp of x throughout this region.
         let exp = x.biased_exponent();
         if exp < (BIAS - 32) as u16 || (exp == (BIAS - 32) as u16 && x.significand == 1 << 63) {
-            Self::Tiny(x, mode)
+            Self::Tiny(x)
         } else {
-            Self::Series(x, mode)
+            Self::Series(x)
         }
     }
 
-    pub(crate) fn sin(self) -> F80 {
+    pub(crate) fn sin(self, r: &mut Rounding) -> F80 {
         match self {
-            Self::Tiny(x, mode) => just_beside(x, false, mode),
-            Self::Series(x, mode) => primary_trig::Phase::new(x).single(true, mode),
+            Self::Tiny(x) => just_beside(x, false, r),
+            Self::Series(x) => primary_trig::Phase::new(x).single(true, r),
         }
     }
 
-    pub(crate) fn cos(self) -> F80 {
+    pub(crate) fn cos(self, r: &mut Rounding) -> F80 {
         match self {
-            Self::Tiny(x, _) if x.is_zero() => F80::ONE,
-            Self::Tiny(_, mode) => just_beside(F80::ONE, false, mode),
-            Self::Series(x, mode) => primary_trig::Phase::new(x).single(false, mode),
+            Self::Tiny(x) if x.is_zero() => F80::ONE,
+            Self::Tiny(_) => just_beside(F80::ONE, false, r),
+            Self::Series(x) => primary_trig::Phase::new(x).single(false, r),
         }
     }
 
-    pub(crate) fn sin_cos(self) -> (F80, F80) {
+    pub(crate) fn sin_cos(self, r: &mut Rounding) -> (F80, F80) {
         match self {
-            Self::Series(x, mode) => {
+            Self::Series(x) => {
                 let p = primary_trig::Phase::new(x);
-                (p.single(true, mode), p.single(false, mode))
+                (p.single(true, r), p.single(false, r))
             }
-            _ => (self.sin(), self.cos()),
+            _ => (self.sin(r), self.cos(r)),
         }
     }
 
-    pub(crate) fn tan(self) -> F80 {
+    pub(crate) fn tan(self, r: &mut Rounding) -> F80 {
         match self {
-            Self::Tiny(x, mode) => just_beside(x, true, mode),
-            Self::Series(x, mode) => primary_trig::Phase::new(x).tangent(mode),
+            Self::Tiny(x) => just_beside(x, true, r),
+            Self::Series(x) => primary_trig::Phase::new(x).tangent(r),
         }
     }
 }
@@ -1113,7 +1206,7 @@ impl TrigArgument {
 /// of greater (or lesser) magnitude. Zero itself is exact for sin and tan.
 /// For the tiny trig functions only the side of the midpoint matters: never
 /// form x^3 or narrow the significand. round_pack handles gradual underflow.
-fn just_beside(x: F80, greater: bool, mode: RoundingMode) -> F80 {
+fn just_beside(x: F80, greater: bool, r: &mut Rounding) -> F80 {
     if x.is_zero() {
         return x;
     }
@@ -1126,7 +1219,7 @@ fn just_beside(x: F80, greater: bool, mode: RoundingMode) -> F80 {
     } else {
         (exp, wide - 1)
     };
-    round_pack(sign, exp, wide, true, 64, mode)
+    round_pack(sign, exp, wide, true, r)
 }
 
 /// Fixed-point arithmetic local to the primary trigonometric series. Three
@@ -1134,7 +1227,7 @@ fn just_beside(x: F80, greater: bool, mode: RoundingMode) -> F80 {
 /// anywhere in (2^-32, 1]. The head limb is used for carries and division.
 /// No host floating-point environment or heap allocation is involved.
 mod primary_trig {
-    use super::{F80, RoundingMode, round_pack};
+    use super::{F80, Rounding, round_pack};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Fixed([u64; 4]);
@@ -1206,7 +1299,7 @@ mod primary_trig {
             Self(w)
         }
 
-        fn pack(self, sign: bool, scale: i32, mode: RoundingMode) -> F80 {
+        fn pack(self, sign: bool, scale: i32, r: &mut Rounding) -> F80 {
             let i = self
                 .0
                 .iter()
@@ -1224,12 +1317,11 @@ mod primary_trig {
                 i as i32 * 64 - 192 + 63 - shift as i32 + scale,
                 window << shift,
                 sticky,
-                64,
-                mode,
+                r,
             )
         }
 
-        fn ratio(mut self, mut d: Self, sign: bool, mut e: i32, mode: RoundingMode) -> F80 {
+        fn ratio(mut self, mut d: Self, sign: bool, mut e: i32, r: &mut Rounding) -> F80 {
             // Extract the guard bit and sticky remainder before rounding. The
             // two series have independent scales near odd multiples of pi/2.
             while self.at_least(d.add(d)) {
@@ -1250,7 +1342,7 @@ mod primary_trig {
                 }
                 m = (m << 1) | u128::from(bit);
             }
-            round_pack(sign, e, m << 63, self != Self::ZERO, 64, mode)
+            round_pack(sign, e, m << 63, self != Self::ZERO, r)
         }
     }
 
@@ -1349,14 +1441,14 @@ mod primary_trig {
                 },
             )
         }
-        pub(super) fn single(&self, sine: bool, mode: RoundingMode) -> F80 {
+        pub(super) fn single(&self, sine: bool, r: &mut Rounding) -> F80 {
             let (m, e, sign) = self.component(sine);
-            m.pack(sign, e, mode)
+            m.pack(sign, e, r)
         }
-        pub(super) fn tangent(&self, mode: RoundingMode) -> F80 {
+        pub(super) fn tangent(&self, r: &mut Rounding) -> F80 {
             let (s, se, ss) = self.component(true);
             let (c, ce, cs) = self.component(false);
-            s.ratio(c, ss ^ cs, se - ce, mode)
+            s.ratio(c, ss ^ cs, se - ce, r)
         }
     }
 }
@@ -1383,27 +1475,20 @@ fn atan_factor_q96(z: u128) -> u128 {
 
 /// atan2(y, x) with no narrowing of either operand. The caller handles NaNs
 /// and unsupported encodings. PC does not shorten a transcendental result.
-pub(crate) fn atan2(y: F80, x: F80, mode: RoundingMode) -> F80 {
+pub(crate) fn atan2(y: F80, x: F80, r: &mut Rounding) -> F80 {
     // floor(pi * 2^96). Carry 32 guard bits past the register precision.
     const PI: u128 = 0x3_243f_6a88_85a3_08d3_1319_8a2e;
     let neg = y.is_sign_negative();
     let left = x.is_sign_negative();
-    let pack = |m: u128, scale: i32, sticky: bool| {
+    let mut pack = |m: u128, scale: i32, sticky: bool| {
         if m == 0 {
             F80::zero_with_sign(neg)
         } else {
             let shift = m.leading_zeros();
-            round_pack(
-                neg,
-                127 - shift as i32 + scale,
-                m << shift,
-                sticky,
-                64,
-                mode,
-            )
+            round_pack(neg, 127 - shift as i32 + scale, m << shift, sticky, r)
         }
     };
-    let constant = |m| pack(m, -96, false);
+    let mut constant = |m| pack(m, -96, false);
     if y.is_zero() || (x.is_infinite() && !y.is_infinite()) {
         return constant(if left { PI } else { 0 });
     }
@@ -1529,18 +1614,21 @@ fn log2_parts(x: F80) -> (bool, u128, i32) {
 
 /// y * log2(x) for operands already screened for NaNs and unsupported
 /// encodings. Only the final result is packed to guest precision.
-pub(crate) fn mul_log2(x: F80, y: F80, mode: RoundingMode) -> F80 {
+pub(crate) fn mul_log2(x: F80, y: F80, r: &mut Rounding) -> F80 {
     if x.is_zero() {
-        return mul(y, F80::NEG_INFINITY, 64, mode);
+        if !y.is_zero() && !y.is_infinite() {
+            r.status |= Rounding::ZERO_DIVIDE;
+        }
+        return mul(y, F80::NEG_INFINITY, r);
     }
     if x.is_sign_negative() {
         return F80::INDEFINITE;
     }
     if x.is_infinite() {
-        return mul(y, F80::INFINITY, 64, mode);
+        return mul(y, F80::INFINITY, r);
     }
     if x.significand.is_power_of_two() {
-        return mul(y, x.split_exponent().0, 64, mode);
+        return mul(y, x.split_exponent().0, r);
     }
     let negative = x.biased_exponent() < BIAS as u16;
     let sign = y.is_sign_negative() ^ negative;
@@ -1552,11 +1640,11 @@ pub(crate) fn mul_log2(x: F80, y: F80, mode: RoundingMode) -> F80 {
     }
     let (log_sign, mag, scale) = log2_parts(x);
     debug_assert_eq!(log_sign, negative);
-    scaled_log_product(y, sign, mag, scale, mode)
+    scaled_log_product(y, sign, mag, scale, r)
 }
 
 /// Multiply a finite nonzero y by the fixed-point magnitude mag * 2^scale.
-fn scaled_log_product(y: F80, sign: bool, mag: u128, scale: i32, mode: RoundingMode) -> F80 {
+fn scaled_log_product(y: F80, sign: bool, mag: u128, scale: i32, r: &mut Rounding) -> F80 {
     let (_, ye, ym) = y.decompose();
     let shift = mag.leading_zeros();
     let log = mag << shift;
@@ -1573,13 +1661,13 @@ fn scaled_log_product(y: F80, sign: bool, mag: u128, scale: i32, mode: RoundingM
     } else {
         ((hi << 1) | u128::from(lo >> 63), (lo << 1) != 0)
     };
-    round_pack(sign, exp, sig, sticky, 64, mode)
+    round_pack(sign, exp, sig, sticky, r)
 }
 
 /// F2XM1 on nonzero finite inputs with |x| < 1. Factor out x before
 /// evaluating the exponential so even an extended subnormal keeps its
 /// own exponent up to the final rounding.
-pub(crate) fn exp2_minus_one(x: F80, mode: RoundingMode) -> F80 {
+pub(crate) fn exp2_minus_one(x: F80, r: &mut Rounding) -> F80 {
     const Q: u128 = 1 << 96;
     const LN2: u128 = 0xb172_17f7_d1cf_79ab_c9e3_b398; // round(ln(2) * Q)
     let (negative, e, sig) = x.decompose();
@@ -1604,19 +1692,20 @@ pub(crate) fn exp2_minus_one(x: F80, mode: RoundingMode) -> F80 {
             factor += term;
         }
     }
-    scaled_log_product(x, negative, product_q96(LN2, factor), -96, mode)
+    scaled_log_product(x, negative, product_q96(LN2, factor), -96, r)
 }
 
 /// FYL2XP1 with already-screened operands. Its specified finite interval
-/// is contained in |x| < 1/2. Outside that half-unit window preserve the
-/// existing host approximation; no numerical accuracy is promised there.
-pub(crate) fn mul_log2p1(x: F80, y: F80, mode: RoundingMode) -> F80 {
+/// is contained in |x| < 1/2. Outside that half-unit window 1 + x is rounded
+/// first; no numerical accuracy is promised there.
+pub(crate) fn mul_log2p1(x: F80, y: F80, r: &mut Rounding) -> F80 {
     if x.biased_exponent() >= (BIAS - 1) as u16 {
-        return F80::from_f64(y.to_f64() * x.to_f64().ln_1p() / std::f64::consts::LN_2);
+        let sum = add(x, F80::ONE, &mut Rounding::new(64, r.mode));
+        return mul_log2(sum, y, r);
     }
     if x.is_zero() || y.is_zero() || y.is_infinite() {
         // log2(1+x) has the sign of x, including either signed zero.
-        return mul(x, y, 64, mode);
+        return mul(x, y, r);
     }
 
     // log2(1+x) = 2*atanh(x/(2+x))/ln(2). Keep x's exponent separate
@@ -1647,27 +1736,27 @@ pub(crate) fn mul_log2p1(x: F80, y: F80, mode: RoundingMode) -> F80 {
         negative ^ y.is_sign_negative(),
         mag,
         -96 - shift as i32,
-        mode,
+        r,
     )
 }
 
 /// One FPREM/FPREM1 step for a finite dividend and a nonzero modulus. None means the
 /// guest must reduce again; otherwise return the three low quotient bits.
-pub(crate) fn remainder_step(a: F80, b: F80, nearest: bool) -> (F80, Option<u8>) {
+pub(crate) fn remainder_step(a: F80, b: F80, nearest: bool, r: &mut Rounding) -> (F80, Option<u8>) {
     if a.is_zero() {
         return (a, Some(0));
     }
     if b.is_infinite() {
         // An unchanged arithmetic value still has a canonical encoding:
         // a pseudo-denormal uses exponent one on output.
-        return (a.round_to_precision(64, RoundingMode::Nearest), Some(0));
+        return (a.round_to_precision(r), Some(0));
     }
     let (negative, ea, ma) = a.decompose();
     let (_, eb, mb) = b.decompose();
     let d = ea - eb;
     // A remainder magnitude in units of 2^(e-63). It is an exact multiple
     // of the format's smallest subnormal, so neither guest RC nor PC applies.
-    let pack = |m: u64, e: i32, sign: bool| {
+    let mut pack = |m: u64, e: i32, sign: bool| {
         if m == 0 {
             return F80::zero_with_sign(sign);
         }
@@ -1677,8 +1766,7 @@ pub(crate) fn remainder_step(a: F80, b: F80, nearest: bool) -> (F80, Option<u8>)
             e - shift as i32,
             u128::from(m << shift) << 64,
             false,
-            64,
-            RoundingMode::Nearest,
+            r,
         )
     };
     if d < 0 {
@@ -1710,7 +1798,7 @@ pub(crate) fn remainder_step(a: F80, b: F80, nearest: bool) -> (F80, Option<u8>)
     )
 }
 
-pub(crate) fn div(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
+pub(crate) fn div(a: F80, b: F80, r: &mut Rounding) -> F80 {
     let (ca, cb) = (a.class(), b.class());
     let sign = a.is_sign_negative() != b.is_sign_negative();
     if ca == Class::Infinity {
@@ -1727,7 +1815,7 @@ pub(crate) fn div(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
         return if ca == Class::Zero {
             F80::INDEFINITE
         } else {
-            // The masked result; the x87 instruction layer records sticky ZE.
+            r.status |= Rounding::ZERO_DIVIDE;
             F80::infinity_with_sign(sign)
         };
     }
@@ -1738,7 +1826,7 @@ pub(crate) fn div(a: F80, b: F80, precision: u32, mode: RoundingMode) -> F80 {
     let (_, ea, ma) = a.decompose();
     let (_, eb, mb) = b.decompose();
     let (exponent, sig, sticky) = finite_quotient(ea, ma, eb, mb);
-    round_pack(sign, exponent, sig, sticky, precision, mode)
+    round_pack(sign, exponent, sig, sticky, r)
 }
 
 /// Divide two normalized finite significands, preserving 128 result bits
@@ -1763,7 +1851,7 @@ fn finite_quotient(ea: i32, ma: u64, eb: i32, mb: u64) -> (i32, u128, bool) {
 
 /// `sqrt(a)`. A negative operand — other than `-0`, which is its own square root
 /// under IEEE-754 — is the caller's invalid operation, not this function's.
-pub(crate) fn sqrt(a: F80, precision: u32, mode: RoundingMode) -> F80 {
+pub(crate) fn sqrt(a: F80, r: &mut Rounding) -> F80 {
     match a.class() {
         Class::Zero => return a,
         Class::Infinity => return a,
@@ -1800,8 +1888,7 @@ pub(crate) fn sqrt(a: F80, precision: u32, mode: RoundingMode) -> F80 {
         (scale - lift as i32) / 2 + 63,
         root << 63,
         residue != 0,
-        precision,
-        mode,
+        r,
     )
 }
 
@@ -1884,16 +1971,16 @@ mod tests {
     fn the_default_precision_quotient_lands_on_one() {
         let a = F80::from_f64(f64::from_bits(0x41e0_0000_0000_0000));
         let b = F80::from_f64(f64::from_bits(0x41df_ffff_ffff_ffff));
-        let quotient = div(a, b, 64, RoundingMode::Nearest);
+        let quotient = div(a, b, &mut Rounding::new(64, RoundingMode::Nearest));
         assert_eq!(
-            quotient.to_ieee_bits(11, 52, RoundingMode::Nearest),
+            quotient.to_ieee_bits(11, 52, &mut Rounding::new(64, RoundingMode::Nearest)),
             0x3ff0_0000_0000_0000
         );
         // And at 53-bit precision control the same division rounds once, to the
         // next double above 1.0 — the answer the old engine gave everywhere.
-        let narrow = div(a, b, 53, RoundingMode::Nearest);
+        let narrow = div(a, b, &mut Rounding::new(53, RoundingMode::Nearest));
         assert_eq!(
-            narrow.to_ieee_bits(11, 52, RoundingMode::Nearest),
+            narrow.to_ieee_bits(11, 52, &mut Rounding::new(64, RoundingMode::Nearest)),
             0x3ff0_0000_0000_0001
         );
     }
@@ -1904,9 +1991,9 @@ mod tests {
     fn the_subnormal_quotient_rounds_twice() {
         let a = F80::from_f64(f64::from_bits(0x800f_ffff_ffff_ffff));
         let b = F80::from_f64(f64::from_bits(0x4006_035d_ecbe_fd85));
-        let quotient = div(a, b, 53, RoundingMode::Nearest);
+        let quotient = div(a, b, &mut Rounding::new(53, RoundingMode::Nearest));
         assert_eq!(
-            quotient.to_ieee_bits(11, 52, RoundingMode::Nearest),
+            quotient.to_ieee_bits(11, 52, &mut Rounding::new(64, RoundingMode::Nearest)),
             0x8005_d090_8d82_8e8c
         );
     }
@@ -1927,11 +2014,15 @@ mod tests {
         for (x, y) in cases {
             let (a, b) = (F80::from_f64(x), F80::from_f64(y));
             let m = RoundingMode::Nearest;
-            assert_eq!(rn(add(a, b, 53, m)), x + y, "{x} + {y}");
-            assert_eq!(rn(sub(a, b, 53, m)), x - y, "{x} - {y}");
-            assert_eq!(rn(mul(a, b, 53, m)), x * y, "{x} * {y}");
-            assert_eq!(rn(div(a, b, 53, m)), x / y, "{x} / {y}");
-            assert_eq!(rn(sqrt(a.abs(), 53, m)), x.abs().sqrt(), "sqrt({x})");
+            assert_eq!(rn(add(a, b, &mut Rounding::new(53, m))), x + y, "{x} + {y}");
+            assert_eq!(rn(sub(a, b, &mut Rounding::new(53, m))), x - y, "{x} - {y}");
+            assert_eq!(rn(mul(a, b, &mut Rounding::new(53, m))), x * y, "{x} * {y}");
+            assert_eq!(rn(div(a, b, &mut Rounding::new(53, m))), x / y, "{x} / {y}");
+            assert_eq!(
+                rn(sqrt(a.abs(), &mut Rounding::new(53, m))),
+                x.abs().sqrt(),
+                "sqrt({x})"
+            );
         }
     }
 
@@ -1939,14 +2030,14 @@ mod tests {
     fn square_root_is_exact_on_squares() {
         for n in 1u64..2000 {
             let value = F80::from_u64_with_sign(n * n, false);
-            let root = sqrt(value, 64, RoundingMode::Nearest);
+            let root = sqrt(value, &mut Rounding::new(64, RoundingMode::Nearest));
             assert_eq!(root, F80::from_u64_with_sign(n, false), "sqrt({})", n * n);
         }
     }
 
     #[test]
     fn rounding_modes_move_the_answer_the_way_they_say() {
-        let third = |mode| div(F80::ONE, F80::from_f64(3.0), 64, mode);
+        let third = |mode| div(F80::ONE, F80::from_f64(3.0), &mut Rounding::new(64, mode));
         let down = third(RoundingMode::Down).significand;
         let up = third(RoundingMode::Up).significand;
         assert_eq!(up - down, 1, "the two directed modes bracket by one ulp");
@@ -1963,15 +2054,29 @@ mod tests {
     fn overflow_and_underflow_are_masked_the_way_the_modes_say() {
         let huge = F80::new(false, 0x7FFE, u64::MAX);
         let m = RoundingMode::Nearest;
-        assert_eq!(mul(huge, F80::from_f64(2.0), 64, m), F80::INFINITY);
         assert_eq!(
-            mul(huge, F80::from_f64(2.0), 64, RoundingMode::Zero),
+            mul(huge, F80::from_f64(2.0), &mut Rounding::new(64, m)),
+            F80::INFINITY
+        );
+        assert_eq!(
+            mul(
+                huge,
+                F80::from_f64(2.0),
+                &mut Rounding::new(64, RoundingMode::Zero)
+            ),
             F80::max_finite(false, 64)
         );
         let tiny = F80::new(false, 0, 1);
-        assert_eq!(div(tiny, F80::from_f64(4.0), 64, m), F80::ZERO);
         assert_eq!(
-            div(tiny, F80::from_f64(4.0), 64, RoundingMode::Up),
+            div(tiny, F80::from_f64(4.0), &mut Rounding::new(64, m)),
+            F80::ZERO
+        );
+        assert_eq!(
+            div(
+                tiny,
+                F80::from_f64(4.0),
+                &mut Rounding::new(64, RoundingMode::Up)
+            ),
             F80::new(false, 0, 1),
             "rounding up cannot flush a positive value to zero"
         );
@@ -1985,8 +2090,7 @@ mod tests {
         let quotient = div(
             smallest_normal,
             F80::from_f64(2.0),
-            64,
-            RoundingMode::Nearest,
+            &mut Rounding::new(64, RoundingMode::Nearest),
         );
         assert_eq!(quotient, F80::new(false, 0, 1 << 62));
         assert_eq!(quotient.class(), Class::Denormal);

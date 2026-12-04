@@ -75,8 +75,8 @@
 //! [`EmulatorError::FaultsInUserMode`], which is the `#GP` real hardware
 //! raises, rather than being restored three components' worth and called done.
 //! `XSAVEOPT`, `XSAVES` and `XRSTORS` have no arm and no CPUID bit;
-//! `FIP`/`FDP`/`FOP` are saved as zero, because the engine tracks no x87
-//! instruction or data pointer.
+//! `FDP`/`FOP` are saved as zero, because the engine tracks no x87 data pointer
+//! or opcode.
 //!
 //! **Real-mode segmentation.** [`EngineMode::Mode16`] decodes 16-bit code with a
 //! 2-byte stack slot and 16-bit addresses, on a **flat address space**. Loading

@@ -627,6 +627,35 @@ pub struct DescriptorTableRegister {
 }
 
 /// x87 FPU state
+///
+/// A client may load and read the whole state, at the registers' full 80 bits:
+///
+/// ```
+/// use remu64::{Engine, EngineMode, F80, OwnedMemory};
+///
+/// let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode64);
+/// let (control, status, tags) = (0x027fu16, 0x3000u16, 0x0fffu16);
+/// let mut st = [[0u8; 10]; 8];
+/// st[0] = F80::PI.to_bytes();
+/// st[1] = F80::ONE.to_bytes();
+///
+/// let fpu = &mut engine.cpu.fpu;
+/// fpu.control_word = control;
+/// // TOP lives in its own field: set it before any `ST(i)` is written.
+/// fpu.top = (status >> 11 & 7) as u8;
+/// fpu.status_word = status & !0x3800;
+/// for (i, bytes) in st.into_iter().enumerate() {
+///     fpu.write_st(i as u8, F80::from_bytes(bytes));
+/// }
+/// // As `FRSTOR` does: only "empty" is taken from the word, the rest follows
+/// // from the registers.
+/// fpu.load_tag_word(tags);
+///
+/// let fpu = &engine.cpu.fpu;
+/// assert_eq!(fpu.status_word_with_top(), status);
+/// assert_eq!(fpu.tag_word, tags);
+/// assert_eq!(fpu.read_st(0).to_bytes(), st[0]);
+/// ```
 #[derive(Debug, Clone)]
 pub struct FpuState {
     /// FPU register stack (ST0-ST7), in the hardware's own 80-bit double

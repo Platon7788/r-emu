@@ -3813,7 +3813,8 @@ fn hand_written_census() -> &'static HandWritten {
 /// Measured on f8d6fe21: all 162 binaries ran, including vmaskmovdqu_test.
 /// All 175 eligible binaries ran on the 9cdbf7f6-based complete census.
 /// Includes the new gather partial-state, x87 fault FIP, and fetch geometry suites.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 178;
+/// 179 with `tests/x87_host_matrix.rs`.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 179;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///

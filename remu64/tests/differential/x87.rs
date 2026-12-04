@@ -119,28 +119,19 @@
 //!   argument — do not write a case whose only possible verdict is a known
 //!   divergence; fix the engine or count the exemption — is the part worth
 //!   keeping.
-//! - **The status word after arithmetic.** The precision, overflow and underflow
-//!   flags are not modelled — precision alone is set by most
-//!   inexact results, so a case that read FNSTSW after an arithmetic operation
-//!   would diverge constantly and say nothing. The invalid-operation and
-//!   denormal flags *are* modelled and are compared after the loads, stores and
-//!   compares, which is where they can be read cleanly. Dedicated masked-division tests
-//!   also compare ZE directly, independently of the precision bit, and two
-//!   rosters at the end of this file read the status word after arithmetic
-//!   on fixed exact operands, where PE and round-up cannot arise.
+//! - **The status word after arithmetic, stack faults and most unmasked
+//!   exceptions.** `tests/x87_host_matrix.rs` compares the whole x87 state for
+//!   every encoding, those included. This file reads the status word mostly
+//!   after the loads, stores and compares.
 //! - Integer stores are tested separately from arithmetic: both PE and C1
 //!   are observed in [`integer_stores_through_the_status_word`].
-//! - **Unmasked FPU exceptions, mostly.** `FNINIT` masks all six, and most
+//! - **How this file avoids #MF.** `FNINIT` masks all six, and most
 //!   sequences never unmask them: #MF taken inside the stub would take the
 //!   test process down, the same reason DIV is excluded. The exception is
 //!   `unmasked_arithmetic_exceptions_leave_the_stack_and_set_the_summary`,
 //!   which unmasks IE or ZE and then touches only no-wait instructions, ending
 //!   in an `FNSAVE` that reinitialises the FPU, so the pending exception is
 //!   observed and never delivered.
-//! - **Stack overflow.** Pushing onto a full stack is an invalid operation whose
-//!   masked result — the QNaN indefinite, with C1 clear and the stack fault flag
-//!   set — remu64 does not model. It is a real gap, but one that needs the
-//!   emulator changed before a case for it could pass.
 //! - Control/environment loads canonicalize the guest control word and derive
 //!   ES/B from unmasked exception flags. See `x87_control_word_test`. This is
 //!   state-image fidelity, not delivery of deferred guest x87 exceptions.
@@ -233,10 +224,7 @@
 //!   x87's whenever at most one operand is a NaN — which for an integer-source
 //!   form is always. So it agreed with the hardware by inheriting the host's
 //!   SSE unit rather than by any rule written down, and this file cannot tell
-//!   the two apart. The IE difference it *can't* see either, for the reason
-//!   the "status word after arithmetic" entry above gives: PE is set by most
-//!   inexact results and is not modelled, so no case here may read FNSTSW
-//!   after an arithmetic operation. Sharing `x87_binary` is therefore a
+//!   the two apart. Sharing `x87_binary` is therefore a
 //!   one-encoding-of-the-rule choice, not something the oracle forced.
 //!
 //!   The `FWAIT`-prefixed aliases — `FSTENV`, `FSTCW`, `FCLEX`, `FINIT`,
@@ -511,8 +499,7 @@ fn store_then_status_word(
 ///
 /// `-32768.5` rounds in range to `-32768`, and `FISTTP` truncates `-32768.6`
 /// there too. Both are ordinary in-range conversions and the host raises no
-/// invalid operation for either — only the precision flag, which this engine
-/// does not model. An implementation that asks "did the value change?" instead
+/// invalid operation for either — only the precision flag. An implementation that asks "did the value change?" instead
 /// of "does the value fit?" sets IE on every one of them.
 ///
 /// The overflow rows underneath are what stop this from being satisfiable by an
@@ -1729,11 +1716,9 @@ fn fscale_and_fxch() {
 //
 // That sentinel is load-bearing rather than tidy. On an out-of-range draw those
 // two leave the stack *untouched*, so the sequence's second `FSTP` would pop a
-// register that was never written — a stack underflow, whose masked result
-// remu64 does not model and whose value therefore diverges for a reason that
+// register that was never written — a stack underflow, which
 // has nothing to do with the instruction under test. With the sentinel both
-// paths pop two real registers. (Stack underflow stays on this file's
-// "not covered" list, where it already was.)
+// paths pop two real registers.
 // ---------------------------------------------------------------------------
 
 type Trans = fn(&mut CodeAssembler) -> Result<(), IcedError>;
@@ -1879,9 +1864,7 @@ fn transcendentals() {
 //
 // `XOR EAX, EAX` closes each sequence so both engines finish on identical
 // flags whatever the loop did with them, and AF drops out of the comparison
-// because XOR leaves it undefined. Without it the comparison would be reading
-// `SAHF`'s image of a status word whose precision and underflow bits this
-// engine does not model.
+// because XOR leaves it undefined.
 // ---------------------------------------------------------------------------
 
 fn prem_case(name: &'static str, op: fn(&mut CodeAssembler) -> Result<(), IcedError>) -> Case {
@@ -3514,8 +3497,7 @@ fn obsolete_287_control_instructions() {
 fn undocumented_free_and_store_aliases() {
     let cases = vec![
         // FFREEP. ST(0) after the pop must be a register the free did not
-        // empty, or the FSTP below would read an empty one — a stack underflow
-        // this engine deliberately does not model.
+        // empty, or the FSTP below would read an empty one — a stack underflow.
         Case::x87(
             "ffreep st(0)",
             64,
@@ -4150,8 +4132,7 @@ fn erase_incomparable_fxsave_fields(a: &mut CodeAssembler, at: i32) -> Result<()
 // the pending exception before the stub returns to the test process.
 //
 // The operands are fixed (one, zero, a signalling NaN, an integer zero) rather
-// than drawn. A drawn pair would make most results inexact, and PE and the
-// round-up meaning of C1 after arithmetic are not modelled.
+// than drawn. Drawn states are in `tests/x87_host_matrix.rs`.
 // ---------------------------------------------------------------------------
 
 /// Sixteen bytes for the fixed operands, clear of every other slot this file
@@ -4355,24 +4336,11 @@ const ONE_AND_A_HALF_F64: i64 = 0x3FF8_0000_0000_0000;
 /// everything but C0, C2 and C3, which the SDM leaves undefined for most of
 /// them. C1 is bit 9 and stays in.
 const SW_BUT_C0_C2_C3: i32 = 0xBAFF;
-/// The overflow and underflow flags, for the one row that masks them out.
-const SW_OE: i32 = 0x0008;
-/// See [`SW_OE`].
-const SW_UE: i32 = 0x0010;
 
 /// `fld A; fld1; fld1; fld 1.5; fistp m16int` (C1 = 1, PE set, ST(0) and ST(1)
 /// both one so exact two-operand rows need no further load), then `op`, then
 /// the status word with the undefined condition codes masked off.
 fn c1_case(name: &'static str, op: fn(&mut CodeAssembler) -> Result<(), IcedError>) -> Case {
-    c1_case_masked(name, SW_BUT_C0_C2_C3, op)
-}
-
-/// [`c1_case`] with the status bits compared given explicitly.
-fn c1_case_masked(
-    name: &'static str,
-    compared: i32,
-    op: fn(&mut CodeAssembler) -> Result<(), IcedError>,
-) -> Case {
     Case::x87(
         name,
         64,
@@ -4388,7 +4356,7 @@ fn c1_case_masked(
             a.fistp(word_ptr(rsp + X87_DST))?;
             op(a)?;
             a.fnstsw(ax)?;
-            a.and(ax, compared)
+            a.and(ax, SW_BUT_C0_C2_C3)
         }),
     )
 }
@@ -4450,17 +4418,11 @@ fn c1_after_a_rounding_store() {
         }),
         // A drawn binary64 narrowed to binary32: C1 is the round-up indicator
         // and is computed, so this row compares it against the host's on
-        // values that round both ways. OE and UE are masked out of the
-        // comparison because this store does not model them; PE is already
-        // sticky from the FISTP in front.
-        c1_case_masked(
-            "fistp rounds up; fld m64fp; fst m32fp",
-            SW_BUT_C0_C2_C3 & !(SW_OE | SW_UE),
-            |a| {
-                a.fld(qword_ptr(rsp + X87_SRC_A))?;
-                a.fst(dword_ptr(rsp + X87_DST2))
-            },
-        ),
+        // values that round both ways.
+        c1_case("fistp rounds up; fld m64fp; fst m32fp", |a| {
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            a.fst(dword_ptr(rsp + X87_DST2))
+        }),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
