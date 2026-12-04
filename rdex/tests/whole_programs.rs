@@ -389,6 +389,11 @@ fn a_program_asks_for_smaller_facts_as_on_windows() {
 }
 
 #[test]
+fn a_program_breaks_as_on_windows() {
+    compare("breaks");
+}
+
+#[test]
 fn a_program_speaks_to_itself_over_pipes() {
     compare("pipes");
 }

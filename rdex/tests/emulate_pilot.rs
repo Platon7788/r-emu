@@ -1938,6 +1938,17 @@ fn a_world_counts_the_drive_in_clusters() {
 }
 
 #[test]
+fn a_program_steps_over_its_own_breakpoints() {
+    for run in builds().iter().filter(|b| b.name.starts_with("world")) {
+        let run = run.run("s_breaks");
+        assert_eq!(run.ending, ProbeEnding::Returned);
+        assert_eq!(numbers(&run), [1, 2]);
+        let called = |name: &str| run.calls.iter().any(|call| call.name == name);
+        assert!(called("DebugBreak") && called("DbgBreakPoint"));
+    }
+}
+
+#[test]
 fn texts_can_carry_their_length() {
     let apis = [
         "RtlInitAnsiString",

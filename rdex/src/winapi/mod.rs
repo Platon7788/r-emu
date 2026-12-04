@@ -2105,6 +2105,7 @@ impl WindowsEnvironment {
                 "ENUMSYSTEMLOCALESEX" => self.tell_languages(engine, rest, &call, true),
                 "ENUMSYSTEMLOCALESW" => self.tell_languages(engine, rest, &call, false),
                 "RAISEEXCEPTION" => self.raise_exception(engine, rest, &call),
+                "DBGBREAKPOINT" | "DEBUGBREAK" => self.debug_break(engine, rest, &call),
                 "UNHANDLEDEXCEPTIONFILTER" => self.unhandled_exception_filter(engine, rest, &call),
                 other => Err(EmulatorError::HookError(format!(
                     "`{other}` is listed as a reentrant shim but has no reentrant path"
@@ -2467,6 +2468,9 @@ impl WindowsEnvironment {
             ShimAbi::stdcall(4),
             exceptions::reentrant_placeholder,
         )?;
+        for name in ["DebugBreak", "DbgBreakPoint"] {
+            self.register(name, ShimAbi::stdcall(0), exceptions::reentrant_placeholder)?;
+        }
         self.register(
             "SetUnhandledExceptionFilter",
             ShimAbi::stdcall(1),

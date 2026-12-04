@@ -4353,6 +4353,34 @@ impl WindowsEnvironment {
         Ok(Invoked::Resumed)
     }
 
+    /// `void DebugBreak(void)` and `void DbgBreakPoint(void)`: an `int3` and a return. The
+    /// `int3` is taken for the last byte of the caller's `call`, so a handler that steps
+    /// over it lands after the call, as on Windows.
+    pub(super) fn debug_break(
+        &mut self,
+        engine: &mut GuestEngine,
+        rest: &mut GuestHooks<'_>,
+        call: &Reentrant,
+    ) -> Result<Invoked> {
+        let (after, rsp) = call.caller_rip_and_rsp(engine)?;
+        let at = after.wrapping_sub(1);
+        let mut record = ExceptionRecord::new(STATUS_BREAKPOINT, 0, at);
+        record.information.push(0);
+        let mut context = self.capture(engine)?;
+        context.rip = at;
+        context.gpr[4] = rsp;
+        let flags = if self.is_x86() {
+            EXCEPTION_CONTEXT32_FLAGS
+        } else {
+            HARDWARE_EXCEPTION_CONTEXT_FLAGS
+        };
+        self.dispatch_from_hook(engine, rest, record, context, flags)?;
+        if engine.reg_read(Register::RIP) == at {
+            return Err(call.fail("a handler goes on at the breakpoint itself, again and again"));
+        }
+        Ok(Invoked::Resumed)
+    }
+
     /// `VOID RtlUnwind(PVOID TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD ExceptionRecord, PVOID ReturnValue)`
     /// — the x86 unwind pass over the `FS:[0]` chain; see the module docs
     /// for what was measured. On x64 it is `RtlUnwindEx` with a context of
@@ -4711,7 +4739,9 @@ pub fn reentrant_placeholder(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// The names `invoke` routes to the environment rather than to the table,
 /// upper-cased as the table keys are.
-pub(super) const REENTRANT_NAMES: [&str; 8] = [
+pub(super) const REENTRANT_NAMES: [&str; 10] = [
+    "DBGBREAKPOINT",
+    "DEBUGBREAK",
     "ENUMSYSTEMLOCALESEX",
     "ENUMSYSTEMLOCALESW",
     "INITONCEEXECUTEONCE",

@@ -1501,3 +1501,30 @@ EXPORT s_counted(unsigned char *out) {
     n[7] = back.Buffer == NULL;
     return 1;
 }
+
+void NTAPI DbgBreakPoint(void);
+
+static LONG breaks;
+
+static LONG CALLBACK step_over(EXCEPTION_POINTERS *p) {
+    if (p->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) return EXCEPTION_CONTINUE_SEARCH;
+    breaks++;
+#ifdef _WIN64
+    p->ContextRecord->Rip++;
+#else
+    p->ContextRecord->Eip++;
+#endif
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+EXPORT s_breaks(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    void *handler = AddVectoredExceptionHandler(1, step_over);
+    breaks = 0;
+    DebugBreak();
+    n[0] = breaks;
+    DbgBreakPoint();
+    n[1] = breaks;
+    RemoveVectoredExceptionHandler(handler);
+    return 1;
+}
