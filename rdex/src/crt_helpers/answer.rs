@@ -98,7 +98,7 @@ pub(super) struct Inputs {
     pub(super) imports: Vec<NamedImport>,
     /// The x86 functions that take an operand in `ST0`, tried as x87
     /// helpers when no name decides.
-    pub(super) x87_takers: Vec<u32>,
+    pub(super) x87_takers: BTreeSet<u32>,
     /// The imports whose names are x87 roles.
     pub(super) x87_imports: Vec<X87Helper>,
     /// The anchor sites.
@@ -787,6 +787,10 @@ pub(super) fn assemble(
             }
             let (effect, steps) = env.certify_x87(rva, role)?;
             budget.spent = budget.spent.saturating_add(steps);
+            // Junk faults whatever it is tried as.
+            if matches!(effect, X87Effect::ByName { .. }) {
+                break;
+            }
             if matches!(effect, X87Effect::Observed(_)) {
                 out.x87.push(X87Helper {
                     body: HelperBody::InImage {

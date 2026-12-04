@@ -252,7 +252,7 @@ fn cases(role: X87Role) -> Vec<Case> {
     };
     match role {
         X87Role::ToInteger { bits, signed } => {
-            let mut values = vec![0.0, 0.75, 2.2, 2.7, 1e9 + 0.5];
+            let mut values = vec![0.75, 0.0, 2.2, 2.7, 1e9 + 0.5];
             if signed {
                 values.extend([-0.75, -2.2, -2.7, -2_147_483_648.0]);
             }
@@ -459,6 +459,28 @@ impl Runner<'_, '_, '_> {
 
 /// How many instructions [`takes_st0`] reads.
 const LOOK: usize = 40;
+
+/// What one look counts as in the image's code-scan budget, in bytes.
+pub(super) const LOOK_BYTES: u64 = 64;
+/// How much code [`branch_targets`] reads at once.
+pub(super) const SCAN_STEP: usize = 0x1000;
+
+/// Where the `call rel32`s and `jmp rel32`s that start in one step of the
+/// code from `at` go. Every byte that could be one is taken as one.
+pub(super) fn branch_targets(image: &PeImage, at: u32, end: u32) -> impl Iterator<Item = u32> {
+    let last = (u64::from(at) + SCAN_STEP as u64 + 4).min(u64::from(end)) as usize;
+    let code = crate::work_meter::image(image)
+        .get(at as usize..last)
+        .unwrap_or_default()
+        .into_owned();
+    (0..code.len().saturating_sub(4)).filter_map(move |i| {
+        let [0xe8 | 0xe9, a, b, c, d] = code[i..i + 5] else {
+            return None;
+        };
+        let next = at.wrapping_add(i as u32 + 5);
+        Some(next.wrapping_add(u32::from_le_bytes([a, b, c, d])))
+    })
+}
 
 /// Whether the body at `rva` uses `ST0` before it loads anything there: an
 /// operand its caller left. Read along its `jmp`s; a conditional one is

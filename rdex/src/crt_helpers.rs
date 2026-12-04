@@ -84,6 +84,7 @@ use crate::function_map::FunctionMap;
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::HandlerKind;
 use crate::pe_exports::PeExportTarget;
+use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, PeImport};
 
 mod anchors;
@@ -1034,15 +1035,35 @@ pub fn crt_helpers(
     };
     let mut starts: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
     starts.extend(map.candidates().iter().map(|c| c.start));
-    let mut x87_takers = Vec::new();
+    let mut x87_takers = std::collections::BTreeSet::new();
     if !wide {
+        // The function map may hold few of a dumped or packed module's
+        // functions, so every direct call's target is looked at too.
         let mut stride = checkpoint.stride(crate::cancel::PER_WALK);
         for &rva in &starts {
             if stride.tick() {
                 return Err(Cancelled);
             }
             if x87::takes_st0(image, rva) {
-                x87_takers.push(rva);
+                x87_takers.insert(rva);
+            }
+        }
+        let code = CodeRanges::executable(image);
+        'scan: for &(from, to) in &code.0 {
+            for at in (from..to).step_by(x87::SCAN_STEP) {
+                if stride.tick() {
+                    return Err(Cancelled);
+                }
+                for target in x87::branch_targets(image, at, to) {
+                    if scan.decoded >= crate::limits::MAX_CODE_SCAN_BYTES_PER_IMAGE {
+                        scan.capped = true;
+                        break 'scan;
+                    }
+                    scan.decoded += x87::LOOK_BYTES;
+                    if code.contains(target) && x87::takes_st0(image, target) {
+                        x87_takers.insert(target);
+                    }
+                }
             }
         }
     }
@@ -1063,17 +1084,7 @@ pub fn crt_helpers(
         // The executable sections are indexed once, as sorted disjoint
         // ranges, so each listed name costs one binary search rather than a
         // walk over every section a hostile image declares (review R1-M2).
-        let code = CodeRanges::of(
-            image
-                .sections()
-                .iter()
-                .filter(|s| {
-                    s.characteristics
-                        & (object::pe::IMAGE_SCN_MEM_EXECUTE.0 | object::pe::IMAGE_SCN_CNT_CODE.0)
-                        != 0
-                })
-                .map(|s| (s.rva, s.end_rva())),
-        );
+        let code = CodeRanges::executable(image);
         let iat = image.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_IAT);
         let slots: std::collections::HashSet<u32> =
             imports.iter().map(|import| import.iat_rva).collect();
@@ -1159,6 +1170,20 @@ pub fn crt_helpers(
 struct CodeRanges(Vec<(u32, u32)>);
 
 impl CodeRanges {
+    fn executable(image: &PeImage) -> Self {
+        Self::of(
+            image
+                .sections()
+                .iter()
+                .filter(|s| {
+                    s.characteristics
+                        & (object::pe::IMAGE_SCN_MEM_EXECUTE.0 | object::pe::IMAGE_SCN_CNT_CODE.0)
+                        != 0
+                })
+                .map(|s| (s.rva, s.end_rva())),
+        )
+    }
+
     fn of(ranges: impl Iterator<Item = (u32, u32)>) -> Self {
         let mut sorted: Vec<(u32, u32)> = ranges.filter(|&(from, to)| from < to).collect();
         sorted.sort_unstable();
