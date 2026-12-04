@@ -1049,7 +1049,12 @@ pub fn crt_helpers(
             }
         }
         let code = CodeRanges::executable(image);
-        'scan: for &(from, to) in &code.0 {
+        // Only the bytes the image holds: a section may declare gigabytes of zeros.
+        let held = code.0.iter().flat_map(|&(from, to)| {
+            let runs = image.image().held_ranges(from as usize..to as usize);
+            runs.map(|(from, to)| (from as u32, to as u32))
+        });
+        'scan: for (from, to) in held {
             for at in (from..to).step_by(x87::SCAN_STEP) {
                 if stride.tick() {
                     return Err(Cancelled);
