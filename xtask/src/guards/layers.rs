@@ -51,6 +51,7 @@ pub(super) const RDEX_LAYERS: &[(&str, usize)] = &[
     ("clr_metadata", 1),
     ("pe_anomalies", 1),
     ("pe_identity", 1),
+    ("pe_ordinals", 0),
     ("pe_inspect", 1),
     ("pe_certificates", 1),
     ("pe_resources", 1),

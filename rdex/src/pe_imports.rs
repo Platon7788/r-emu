@@ -118,6 +118,7 @@ use crate::limits::{
 use crate::module_source::{MappedModule, ModuleSource, read_rva};
 use crate::pe_exports::{TaintedRead, ZeroFilledRead, tainted_by_truncation};
 use crate::pe_image::{ImageSource, PeImage};
+use crate::pe_ordinals::name_of;
 
 /// How wide one entry of an import lookup table, and therefore one IAT slot,
 /// is.
@@ -271,8 +272,9 @@ impl PeImport {
     /// table is keyed by API name and that is what a shim is registered as and
     /// what `GetProcAddress` will be asked for.
     ///
-    /// For an **ordinal** import there is no name in the file, so the key is
-    /// `"LIBRARY#42"`. That is not a guess at what the API is called — it is a
+    /// For an **ordinal** import there is no name in the file. A few libraries have
+    /// kept their numbers in every Windows, so theirs have the name of the function;
+    /// for any other the key is `"LIBRARY#42"`. That is not a guess at what the API is called — it is a
     /// refusal to guess, spelled so that the eventual call-site failure names
     /// the library and the ordinal, which together are the only identification
     /// the image actually carries. Failing the *load* instead would refuse an
@@ -282,7 +284,10 @@ impl PeImport {
     pub fn trampoline_name(&self) -> String {
         match &self.name {
             ImportName::Named(name) => name.clone(),
-            ImportName::Ordinal(ordinal) => format!("{}#{}", self.library, ordinal),
+            ImportName::Ordinal(ordinal) => match name_of(&self.library, *ordinal) {
+                Some(name) => name.to_string(),
+                None => format!("{}#{}", self.library, ordinal),
+            },
         }
     }
 }
@@ -2342,7 +2347,7 @@ mod tests {
             name: ImportName::Ordinal(115),
             iat_rva: 0x2000,
         };
-        assert_eq!(import.trampoline_name(), "WS2_32.dll#115");
+        assert_eq!(import.trampoline_name(), "WSAStartup");
 
         let named = PeImport {
             library: "KERNEL32.dll".to_string(),

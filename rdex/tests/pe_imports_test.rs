@@ -219,7 +219,7 @@ fn every_import_gets_a_trampoline_including_the_ones_with_no_shim() {
 
     assert_eq!(
         binding.unimplemented_names(),
-        vec!["SomeApiNobodyHasWritten", "WS2_32.dll#115"],
+        vec!["SomeApiNobodyHasWritten", "WSAStartup"],
         "the two with no handler must be reported as such — this is the list a run may still \
          die on, one name at a time"
     );
@@ -770,7 +770,7 @@ fn binding_delay_imports_writes_the_delay_iat_and_leaves_the_ordinary_one_alone(
     assert_eq!(binding.len(), 3);
     assert_eq!(
         binding.unimplemented_names(),
-        vec!["SomeApiNobodyHasWritten", "WS2_32.dll#115"]
+        vec!["SomeApiNobodyHasWritten", "WSAStartup"]
     );
     for entry in binding.entries() {
         assert_ne!(

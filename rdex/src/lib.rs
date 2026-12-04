@@ -98,6 +98,7 @@ pub mod pe_clr;
 pub mod pe_dvrt;
 mod pe_file;
 pub mod pe_identity;
+mod pe_ordinals;
 pub mod pe_provenance;
 pub mod pe_rich;
 pub mod pe_security;
