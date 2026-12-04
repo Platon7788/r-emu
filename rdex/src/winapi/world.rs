@@ -29,6 +29,7 @@ mod addresses;
 mod disk;
 mod drives;
 mod environment;
+mod http;
 pub(super) mod languages;
 #[cfg(feature = "emulate")]
 mod libraries;
@@ -47,6 +48,7 @@ mod security;
 pub(super) mod sids;
 mod tree;
 mod versions;
+mod web;
 
 use disk::Disk;
 use environment::Variables;
@@ -55,6 +57,7 @@ use registry::Registry;
 use security::Security;
 
 use super::threads::{self, Threads};
+use http::Http;
 use network::Network;
 
 #[cfg(feature = "emulate")]
@@ -141,7 +144,7 @@ pub struct World {
     /// Libraries whose own code runs, by file name. Without them, only the
     /// functions rdex models can be called.
     pub libraries: BTreeMap<String, Vec<u8>>,
-    /// Servers it can reach, as `name:port`, and what each one sends. Without any, it
+    /// Servers it can reach, as `name:port` or `name:port/page`, and what each one sends. Without any, it
     /// has no network.
     pub servers: BTreeMap<String, Vec<u8>>,
 }
@@ -177,7 +180,8 @@ impl World {
     }
 
     /// Add a server to the network, such as `example.com:80`, and all it sends to
-    /// whoever connects.
+    /// whoever connects; or a page of one, such as `example.com:80/index.html`, with
+    /// its headers: `HTTP/1.1 200 OK` and so on. One of `https` (443) sends the same.
     pub fn with_server(mut self, place: impl Into<String>, sends: impl Into<Vec<u8>>) -> Self {
         self.servers.insert(place.into(), sends.into());
         self
@@ -226,6 +230,7 @@ pub(crate) struct WorldState {
     registry: Registry,
     processes: Processes,
     network: Network,
+    http: Http,
     security: Security,
     #[cfg(feature = "emulate")]
     libraries: Vec<WorldLibrary>,
@@ -261,6 +266,7 @@ impl WorldState {
         self.registry.closed(object);
         self.processes.closed(object);
         self.network.closed(object);
+        self.http.closed(object);
         self.security.closed(object);
     }
 
@@ -314,6 +320,8 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         processes::ROWS,
         network::ROWS,
         network::PAIRS,
+        http::ROWS,
+        http::PAIRS,
         threads::ROWS,
         machine::PAIRS,
         drives::ROWS,
@@ -431,6 +439,7 @@ pub(crate) fn install<'a>(
         registry,
         processes: Processes::default(),
         network,
+        http: Http::default(),
         security: Security::default(),
         libraries,
         exports,

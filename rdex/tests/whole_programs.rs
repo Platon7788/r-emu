@@ -6,8 +6,12 @@
 use rdex::PeProcess;
 use rdex::emulate::{Call, EmulateLimits, EmulateOptions, EmulationEnvironment, World};
 use rdex::function_probe::{ProbeAbi, ProbeEnding};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// `source`, built with the C runtime inside it (`/MT`) or in its DLLs (`/MD`), and
 /// the library it uses.
@@ -87,6 +91,48 @@ fn runtime_libraries(width: &str) -> impl Iterator<Item = (&'static str, Vec<u8>
     names.map(move |name| (name, std::fs::read(Path::new(folder).join(name)).unwrap()))
 }
 
+type Requests = Arc<Mutex<Vec<Vec<u8>>>>;
+
+/// A web server on this machine, which keeps what it was asked.
+fn serve(pages: &'static [(&str, &str)]) -> (u16, Requests) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Requests::default();
+    let kept = requests.clone();
+    if pages.is_empty() {
+        return (port, requests);
+    }
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (mut sent, mut chunk) = (Vec::new(), [0; 4096]);
+            // The whole head, and as much after it as it says.
+            let whole = |sent: &[u8]| {
+                let text = String::from_utf8_lossy(sent);
+                let (head, body) = text.split_once("\r\n\r\n")?;
+                let length = head.split_once("Content-Length: ");
+                let length = length.map_or("0", |(_, rest)| rest.lines().next().unwrap());
+                (body.len() >= length.parse().unwrap()).then_some(())
+            };
+            while whole(&sent).is_none() {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => sent.extend(&chunk[..count]),
+                }
+            }
+            let text = String::from_utf8_lossy(&sent).into_owned();
+            let path = text.split([' ', '?']).nth(1).unwrap_or_default();
+            let page = pages.iter().find(|(own, _)| *own == path);
+            kept.lock().unwrap().push(sent);
+            _ = stream.write_all(page.map_or("", |(_, page)| page).as_bytes());
+        }
+    });
+    (port, requests)
+}
+
 fn compare(source: &str) {
     for runtime in ["/MT", "/MD"] {
         compare_with(source, runtime, false);
@@ -94,6 +140,11 @@ fn compare(source: &str) {
 }
 
 fn compare_with(source: &str, runtime: &str, library: bool) {
+    compare_all(source, runtime, library, &[]);
+}
+
+/// The same for a program that asks for web pages. What it sent has to agree too.
+fn compare_all(source: &str, runtime: &str, library: bool, pages: &'static [(&str, &str)]) {
     for width in ["x64", "x86"] {
         let library = library.then(|| build("library", width, "/MT", None));
         let path = build(source, width, runtime, library.as_deref());
@@ -110,6 +161,14 @@ fn compare_with(source: &str, runtime: &str, library: bool) {
         if let Some(library) = &library {
             std::fs::copy(library, folder.join("library.dll")).unwrap();
             world = world.with_library("library.dll", std::fs::read(library).unwrap());
+        }
+        let (port, requests) = serve(pages);
+        if !pages.is_empty() {
+            std::fs::write(folder.join("port"), port.to_string()).unwrap();
+            world = world.with_file(r"C:\port", port.to_string());
+        }
+        for (path, page) in pages {
+            world = world.with_server(format!("127.0.0.1:{port}{path}"), *page);
         }
         let host = std::process::Command::new(&path)
             .current_dir(&folder)
@@ -140,6 +199,12 @@ fn compare_with(source: &str, runtime: &str, library: bool) {
             matches!(run.ending, ProbeEnding::Exited { code: c, .. } if c == code),
             "{stopped}, and {code} on the host"
         );
+        if !pages.is_empty() {
+            let host = requests.lock().unwrap();
+            let host = Vec::from_iter(host.iter().map(|sent| text(sent)));
+            let ours = run.connections.iter().map(|contact| text(&contact.sent));
+            assert_eq!(Vec::from_iter(ours), host, "{stopped}");
+        }
     }
 }
 
@@ -296,4 +361,32 @@ fn a_program_runs_as_somebody() {
 #[test]
 fn a_program_speaks_to_itself_over_the_network() {
     compare("network");
+}
+
+#[test]
+fn a_program_asks_web_servers_as_on_windows() {
+    const PAGES: &[(&str, &str)] = &[
+        (
+            "/plain",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Own: one\r\nContent-Length: 21\r\nConnection: close\r\n\r\nsome text of the page",
+        ),
+        (
+            "/chunks",
+            "HTTP/1.1 201 Made\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n7;a=b\r\n second\r\n0\r\n\r\n",
+        ),
+        (
+            "/moved",
+            "HTTP/1.1 302 Found\r\nLocation: /plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ),
+        (
+            "/missing",
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnone",
+        ),
+        (
+            "/many",
+            "HTTP/1.1 200 OK\r\nX-Own: one\r\nServer: s\r\nDate: Fri, 04 Dec 2026 10:00:00 GMT\r\nX-Own: two\r\nETag: \"e\"\r\nCache-Control: no-store\r\nVary: *\r\nLast-Modified: Fri, 04 Dec 2026 10:00:00 GMT\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+        ),
+        ("/wrong", "no web server\r\n"),
+    ];
+    compare_all("http", "/MT", false, PAGES);
 }

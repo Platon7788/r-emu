@@ -9,7 +9,7 @@ use remu64::Result;
 use super::addresses::{self, Address};
 use super::disk::answer;
 use super::tree::{Done, Failure, issue, plainly};
-use super::{Row, allocate, encode, grow, text, world_of};
+use super::{Row, allocate, encode, grow, text, web, world_of};
 use crate::winapi::object::{CloseOutcome, close_own, deadline, unsatisfied_wait};
 use crate::winapi::record::Record;
 use crate::winapi::threads::For;
@@ -106,11 +106,37 @@ struct Socket {
     options: BTreeMap<(u32, u32), Vec<u8>>,
 }
 
+/// What a server sends: the same to everybody, or a page by its path.
+#[derive(Clone, Default)]
+struct Server {
+    sends: Option<Vec<u8>>,
+    pages: BTreeMap<String, Vec<u8>>,
+}
+
+impl Server {
+    /// The answer to a web request.
+    fn answer(&self, request: &[u8]) -> Vec<u8> {
+        let line = request.split(|byte| *byte == b'\r').next();
+        let mut parts = line.unwrap_or_default().split(|byte| *byte == b' ');
+        let path = String::from_utf8_lossy(parts.nth(1).unwrap_or_default());
+        let page = self.pages.get(&*path);
+        let page = page.or_else(|| self.pages.get(path.split('?').next()?));
+        page.or(self.sends.as_ref()).cloned().unwrap_or_default()
+    }
+}
+
+/// What came of a web request.
+pub(super) enum Answer {
+    Data(Vec<u8>),
+    NoSuchName,
+    Nobody,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Network {
     started: u32,
-    /// What each server answers, by name and port.
-    servers: BTreeMap<(String, u16), Vec<u8>>,
+    /// By name and port.
+    servers: BTreeMap<(String, u16), Server>,
     sockets: BTreeMap<u32, Socket>,
     contacts: Vec<Contact>,
     ports: u16,
@@ -125,13 +151,24 @@ impl Network {
     pub fn new(servers: &BTreeMap<String, Vec<u8>>) -> std::result::Result<Self, String> {
         let mut own = Network::default();
         for (place, data) in servers {
+            let (place, path) = match place.find('/') {
+                Some(at) => (&place[..at], Some(&place[at..])),
+                None => (place.as_str(), None),
+            };
             let parts = place.rsplit_once(':');
             let parts = parts.and_then(|(host, port)| Some((host, port.parse().ok()?)));
             let Some((host, port)) = parts.filter(|(host, _)| !host.is_empty()) else {
                 return Err(format!("{place:?} is not a server's name and port"));
             };
-            let place = (host.to_ascii_lowercase(), port);
-            own.servers.insert(place, data.clone());
+            let host = match host.to_ascii_lowercase() {
+                own if own == "localhost" => addresses::written(LOOPBACK),
+                other => other,
+            };
+            let server = own.servers.entry((host, port)).or_default();
+            match path {
+                Some(path) => _ = server.pages.insert(path.into(), data.clone()),
+                None => server.sends = Some(data.clone()),
+            }
         }
         Ok(own)
     }
@@ -205,17 +242,57 @@ impl Network {
         found.map(|(id, _)| *id)
     }
 
-    /// Keep whom the program speaks to: its number, and what answers there.
-    fn contact(&mut self, to: Address) -> (usize, Option<Vec<u8>>) {
+    pub fn is_there(&self) -> bool {
+        !self.servers.is_empty()
+    }
+
+    /// Send a web request. The program's own servers do not answer it.
+    pub fn ask(&mut self, host: &str, port: u16, request: Vec<u8>) -> Answer {
+        let Some(address) = addresses::v4(host).or_else(|| self.address(host)) else {
+            self.contacts.push(Contact {
+                host: host.into(),
+                port: Some(port),
+                sent: request,
+                answered: false,
+            });
+            return Answer::NoSuchName;
+        };
+        let (number, there) = self.contact((address, port));
+        let contact = &mut self.contacts[number];
+        contact.sent = request;
+        match there {
+            true => {
+                let server = &self.servers[&(contact.host.clone(), port)];
+                Answer::Data(server.answer(&contact.sent))
+            }
+            false => Answer::Nobody,
+        }
+    }
+
+    /// Whether a web request can be sent there, and else its error.
+    pub fn reaches(&mut self, host: &str, port: u16) -> std::result::Result<(), u32> {
+        let address = addresses::v4(host).or_else(|| self.address(host));
+        let name = address.map(|address| self.name(address));
+        if name.is_some_and(|name| self.servers.contains_key(&(name, port))) {
+            return Ok(());
+        }
+        match self.ask(host, port, Vec::new()) {
+            Answer::NoSuchName => Err(web::NO_SUCH_NAME),
+            _ => Err(web::CANNOT_CONNECT),
+        }
+    }
+
+    /// Keep whom the program speaks to: its number, and whether somebody is there.
+    fn contact(&mut self, to: Address) -> (usize, bool) {
         let host = self.name(to.0);
-        let answer = self.servers.get(&(host.clone(), to.1)).cloned();
+        let answered = self.servers.contains_key(&(host.clone(), to.1));
         self.contacts.push(Contact {
             host,
             port: Some(to.1),
             sent: Vec::new(),
-            answered: answer.is_some(),
+            answered,
         });
-        (self.contacts.len() - 1, answer)
+        (self.contacts.len() - 1, answered)
     }
 
     /// Connect a stream to an address, or say why it cannot be.
@@ -242,17 +319,18 @@ impl Network {
             let listener = self.sockets.get_mut(&listener).expect("just found");
             listener.waiting.get_or_insert_default().push_back(other);
         } else {
-            let (number, answer) = self.contact(to);
+            let (number, answered) = self.contact(to);
             contact = Some(number);
-            let Some(answer) = answer else {
+            if !answered {
                 let known = own || self.hosts().any(|(_, address)| address == to.0);
                 return Err(match known {
                     true => REFUSED,
                     false if self.servers.is_empty() => UNREACHABLE,
                     false => TIMED_OUT,
                 });
-            };
-            incoming.push_back((to, answer.into()));
+            }
+            let server = &self.servers[&(self.name(to.0), to.1)];
+            incoming.extend(server.sends.clone().map(|data| (to, data.into())));
         }
         let socket = self.sockets.get_mut(&id).expect("it is the caller's");
         socket.local = Some(match socket.local {
@@ -263,7 +341,7 @@ impl Network {
         let local = socket.local;
         socket.remote = Some(to);
         (socket.contact, socket.incoming, socket.peer) = (contact, incoming, peer);
-        socket.ended = peer.is_none();
+        socket.ended = peer.is_none() && !socket.incoming.is_empty();
         if let Some(peer) = peer {
             self.sockets.get_mut(&peer).expect("just made").remote = local;
         }
@@ -619,7 +697,7 @@ fn parts(call: &mut ApiCall<'_>, many: bool) -> Done<Vec<(u64, u32)>> {
 }
 
 /// Read what a program sends.
-fn taken(call: &mut ApiCall<'_>, parts: &[(u64, u32)]) -> Done<Vec<u8>> {
+pub(super) fn taken(call: &mut ApiCall<'_>, parts: &[(u64, u32)]) -> Done<Vec<u8>> {
     let mut data = Vec::new();
     for &(at, size) in parts {
         grow(call, size.into())?;
@@ -643,7 +721,16 @@ fn deliver(call: &mut ApiCall<'_>, id: u32, to: Option<Address>, data: Vec<u8>) 
         let remote = own.remote.ok_or(Failure::Code(NOT_CONNECTED))?;
         let local = own.local.unwrap_or(remote);
         if let Some(contact) = own.contact {
-            network.contacts[contact].sent.extend(data);
+            let contact = &mut network.contacts[contact];
+            contact.sent.extend(data);
+            // A web server waits for the whole head.
+            if !own.ended && contact.sent.windows(4).any(|part| part == b"\r\n\r\n") {
+                let server = &network.servers[&(contact.host.clone(), remote.1)];
+                let answer = server.answer(&contact.sent);
+                let own = network.sockets.get_mut(&id).expect("just found");
+                own.incoming.push_back((remote, answer.into()));
+                own.ended = true;
+            }
         } else if let Some(peer) = own.peer.and_then(|peer| network.sockets.get_mut(&peer)) {
             peer.incoming.push_back((local, data.into()));
         }
@@ -664,11 +751,15 @@ fn deliver(call: &mut ApiCall<'_>, id: u32, to: Option<Address>, data: Vec<u8>) 
             let other = network.sockets.get_mut(&other).expect("just found");
             other.incoming.push_back(((seen, local.1), data.into()));
         } else {
-            let (number, answer) = network.contact(to);
-            network.contacts[number].sent = data;
-            let own = network.sockets.get_mut(&id).expect("just found");
-            let answer = answer.map(|answer| (to, answer.into()));
-            own.incoming.extend(answer);
+            let (number, answered) = network.contact(to);
+            let contact = &mut network.contacts[number];
+            contact.sent = data;
+            if answered {
+                let server = &network.servers[&(contact.host.clone(), to.1)];
+                let answer = server.sends.clone().map(|answer| (to, answer.into()));
+                let own = network.sockets.get_mut(&id).expect("just found");
+                own.incoming.extend(answer);
+            }
         }
     }
     stir(call);

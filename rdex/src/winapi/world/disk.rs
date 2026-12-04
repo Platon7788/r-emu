@@ -1235,6 +1235,19 @@ fn copy(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     })
 }
 
+/// Put `bytes` in the file at `text`, instead of what it had.
+pub(super) fn store(call: &mut ApiCall<'_>, text: &str, bytes: &[u8]) -> Done<()> {
+    let path = look(call, text)?;
+    grow(call, bytes.len() as u64)?;
+    let handle = open_path(call, path, 0x4000_0000, 0, 2, ARCHIVE)?;
+    let object = opened(call, handle).expect("just opened");
+    let disk = disk_of(call);
+    let node = disk.open[&object].node;
+    put(&mut disk.nodes[node], 0, bytes);
+    close_own(call.state_mut(), handle);
+    Ok(())
+}
+
 /// The next name a search finds, and what is there.
 fn found(disk: &Disk, find: &mut Find) -> Done<(String, usize)> {
     loop {

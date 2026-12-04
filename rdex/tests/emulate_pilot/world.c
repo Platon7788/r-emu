@@ -5,11 +5,15 @@
 #include <tlhelp32.h>
 #include <shellapi.h>
 #include <sddl.h>
+#include <wininet.h>
 #pragma comment(lib, "advapi32")
 #pragma comment(lib, "bcrypt")
 #pragma comment(lib, "ntdll")
 #pragma comment(lib, "shell32")
+#pragma comment(lib, "urlmon")
 #pragma comment(lib, "user32")
+#pragma comment(lib, "winhttp")
+#pragma comment(lib, "wininet")
 #pragma comment(lib, "ws2_32")
 
 #define EXPORT __declspec(dllexport) unsigned __cdecl
@@ -1074,5 +1078,90 @@ EXPORT s_hosts(unsigned char *out) {
     n[6] = GetNameInfoW((struct sockaddr *)&a, sizeof a, NULL, 0, name, 32, 0);
     n[7] = name[0];
     n[8] = (u_short)getservbyname("https", "tcp")->s_port;
+    return 1;
+}
+
+/* Web servers. winhttp.h and wininet.h do not go together. */
+#define WINHTTP(type) __declspec(dllimport) type WINAPI
+WINHTTP(HINTERNET) WinHttpOpen(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+WINHTTP(HINTERNET) WinHttpConnect(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
+WINHTTP(HINTERNET) WinHttpOpenRequest(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
+WINHTTP(BOOL) WinHttpAddRequestHeaders(HINTERNET, LPCWSTR, DWORD, DWORD);
+WINHTTP(BOOL) WinHttpSendRequest(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
+WINHTTP(BOOL) WinHttpWriteData(HINTERNET, LPCVOID, DWORD, LPDWORD);
+WINHTTP(BOOL) WinHttpReceiveResponse(HINTERNET, LPVOID);
+WINHTTP(BOOL) WinHttpQueryHeaders(HINTERNET, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
+WINHTTP(BOOL) WinHttpQueryDataAvailable(HINTERNET, LPDWORD);
+WINHTTP(BOOL) WinHttpReadData(HINTERNET, LPVOID, DWORD, LPDWORD);
+WINHTTP(BOOL) WinHttpCloseHandle(HINTERNET);
+WINHTTP(BOOL) WinHttpSetTimeouts(HINTERNET, int, int, int, int);
+WINHTTP(BOOL) WinHttpSetOption(HINTERNET, DWORD, LPVOID, DWORD);
+HRESULT WINAPI URLDownloadToFileA(void *, LPCSTR, LPCSTR, DWORD, void *);
+HRESULT WINAPI URLDownloadToFileW(void *, LPCWSTR, LPCWSTR, DWORD, void *);
+
+EXPORT s_web(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HINTERNET session = WinHttpOpen(L"Agent", 1, NULL, NULL, 0);
+    HINTERNET server = WinHttpConnect(session, L"example.com", 80, 0);
+    HINTERNET request = WinHttpOpenRequest(server, L"POST", L"page", NULL, NULL, NULL, 0);
+    n[0] = WinHttpAddRequestHeaders(request, L"X: 1", (DWORD)-1, 0);
+    n[1] = WinHttpSendRequest(request, NULL, 0, "ab", 2, 3, 0);
+    n[2] = WinHttpWriteData(request, "c", 1, &n[3]);
+    n[4] = WinHttpReceiveResponse(request, NULL);
+    n[5] = WinHttpReadData(request, out + 64, 32, &n[6]);
+    n[7] = WinHttpCloseHandle(request);
+    return 1;
+}
+
+EXPORT s_web_facts(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 4;
+    HINTERNET session = WinHttpOpen(NULL, 1, NULL, NULL, 0), server, request;
+    n[0] = WinHttpSetTimeouts(session, 1, 1, 1, 1);
+    n[1] = WinHttpSetOption(session, 3, &size, 4);
+    server = WinHttpConnect(session, L"example.com", 443, 0);
+    request = WinHttpOpenRequest(server, NULL, L"/", NULL, NULL, NULL, 0x800000);
+    n[2] = WinHttpSendRequest(request, NULL, 0, NULL, 0, 0, 0);
+    n[3] = WinHttpReceiveResponse(request, NULL);
+    n[4] = WinHttpQueryHeaders(request, 19 | 0x20000000, NULL, &n[5], &size, NULL);
+    n[6] = WinHttpQueryDataAvailable(request, &n[7]);
+    return 1;
+}
+
+EXPORT s_old_web(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 32;
+    HINTERNET session = InternetOpenA("Old", 1, NULL, NULL, 0);
+    HINTERNET server = InternetConnectA(session, "example.com", 80, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    HINTERNET request = HttpOpenRequestA(server, NULL, "/page", NULL, NULL, NULL, 0, 0);
+    n[0] = InternetSetOptionA(session, INTERNET_OPTION_CONNECT_TIMEOUT, &size, 4);
+    n[1] = HttpAddRequestHeadersA(request, "X: 1", (DWORD)-1, HTTP_ADDREQ_FLAG_ADD);
+    n[2] = HttpSendRequestA(request, NULL, 0, NULL, 0);
+    n[3] = HttpQueryInfoA(request, HTTP_QUERY_STATUS_TEXT, out + 64, &size, NULL);
+    n[4] = InternetQueryDataAvailable(request, &n[5], 0, 0);
+    n[6] = InternetReadFile(request, out + 80, 32, &n[7]);
+    n[8] = InternetCloseHandle(request);
+    return 1;
+}
+
+EXPORT s_old_web_wide(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 32;
+    HINTERNET session = InternetOpenW(L"Old", 1, NULL, NULL, 0);
+    HINTERNET server = InternetConnectW(session, L"example.com", 80, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    HINTERNET request = HttpOpenRequestW(server, NULL, L"/page", NULL, NULL, NULL, 0, 0);
+    n[0] = InternetSetOptionW(session, INTERNET_OPTION_CONNECT_TIMEOUT, &size, 4);
+    n[1] = HttpAddRequestHeadersW(request, L"X: 1", (DWORD)-1, HTTP_ADDREQ_FLAG_ADD);
+    n[2] = HttpSendRequestW(request, NULL, 0, NULL, 0);
+    n[3] = HttpQueryInfoW(request, HTTP_QUERY_STATUS_TEXT, out + 64, &size, NULL);
+    n[4] = size;
+    n[5] = InternetGetConnectedState(&n[6], 0);
+    return 1;
+}
+
+EXPORT s_downloads(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HINTERNET session = InternetOpenA("Old", 1, NULL, NULL, 0);
+    n[0] = InternetOpenUrlA(session, "http://example.com/page", NULL, 0, 0, 0) != NULL;
+    n[1] = InternetOpenUrlW(session, L"http://elsewhere.com/", NULL, 0, 0, 0) != NULL;
+    n[2] = URLDownloadToFileA(NULL, "http://example.com/page", "C:\\a.txt", 0, NULL);
+    n[3] = URLDownloadToFileW(NULL, L"http://elsewhere.com/", L"C:\\b.txt", 0, NULL);
     return 1;
 }

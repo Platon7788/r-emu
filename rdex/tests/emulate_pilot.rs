@@ -483,6 +483,8 @@ fn with_a_world(
         let world = World::default()
             .with_file(r"C:\given.txt", "given")
             .with_server("example.com:80", "page")
+            .with_server("example.com:80/page", "HTTP/1.1 200 OK\r\n\r\nthe page")
+            .with_server("example.com:443", "HTTP/1.1 201 Made\r\n\r\nsecret")
             .with_server("8.8.8.8:80", "answer")
             .with_registry_text(r"HKEY_CURRENT_USER\Software\Given", "text", "a");
         let call = call.world(world);
@@ -1522,6 +1524,101 @@ fn a_world_knows_the_addresses_of_names() {
         assert_eq!(text_at(&run, 64), "127.0.0.1");
         let called = |name: &str| run.calls.iter().any(|call| call.name == name);
         assert!(called("freeaddrinfo") && called("FreeAddrInfoW"));
+    }
+}
+
+#[test]
+fn a_world_answers_web_requests() {
+    let apis = [
+        "WinHttpOpen",
+        "WinHttpConnect",
+        "WinHttpOpenRequest",
+        "WinHttpAddRequestHeaders",
+        "WinHttpSendRequest",
+        "WinHttpWriteData",
+        "WinHttpReceiveResponse",
+        "WinHttpReadData",
+        "WinHttpCloseHandle",
+    ];
+    for (_, run) in with_a_world("s_web", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1, 1, 1, 8, 1]);
+        assert_eq!(text_at(&run, 64), "the page");
+        let sent = "POST /page HTTP/1.1\r\nConnection: Keep-Alive\r\nUser-Agent: Agent\r\nX: 1\r\nContent-Length: 3\r\nHost: example.com\r\n\r\nabc";
+        let wanted = [("example.com", Some(80), sent.as_bytes(), true)];
+        assert_eq!(contacts(&run), wanted);
+    }
+}
+
+#[test]
+fn a_world_says_what_a_web_server_answered() {
+    let apis = [
+        "WinHttpOpen",
+        "WinHttpSetTimeouts",
+        "WinHttpSetOption",
+        "WinHttpQueryHeaders",
+        "WinHttpQueryDataAvailable",
+    ];
+    for (_, run) in with_a_world("s_web_facts", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1, 1, 201, 1, 6]);
+    }
+}
+
+#[test]
+fn a_world_answers_older_web_requests() {
+    let apis = [
+        "InternetOpenA",
+        "InternetConnectA",
+        "HttpOpenRequestA",
+        "InternetSetOptionA",
+        "HttpAddRequestHeadersA",
+        "HttpSendRequestA",
+        "HttpQueryInfoA",
+        "InternetQueryDataAvailable",
+        "InternetReadFile",
+        "InternetCloseHandle",
+    ];
+    for (_, run) in with_a_world("s_old_web", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1, 1, 8, 1, 8, 1]);
+        assert_eq!([text_at(&run, 64), text_at(&run, 80)], ["OK", "the page"]);
+        let sent = &run.connections[0].sent;
+        let wanted = b"GET /page HTTP/1.1\r\nX: 1\r\nUser-Agent: Old\r\nHost: example.com\r\n\r\n";
+        assert_eq!(sent, wanted);
+    }
+}
+
+#[test]
+fn older_web_requests_have_wide_texts() {
+    let apis = [
+        "InternetOpenW",
+        "InternetConnectW",
+        "HttpOpenRequestW",
+        "InternetSetOptionW",
+        "HttpAddRequestHeadersW",
+        "HttpSendRequestW",
+        "HttpQueryInfoW",
+        "InternetGetConnectedState",
+    ];
+    for (_, run) in with_a_world("s_old_web_wide", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1, 4, 1, 0x42]);
+        assert_eq!(run.buffers[0][64..70], *b"O\0K\0\0\0");
+    }
+}
+
+#[test]
+fn a_world_downloads_files() {
+    let apis = [
+        "InternetOpenA",
+        "InternetOpenUrlA",
+        "InternetOpenUrlW",
+        "URLDownloadToFileA",
+        "URLDownloadToFileW",
+    ];
+    for (_, run) in with_a_world("s_downloads", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 0, 0, 0x800C_0005]);
+        assert_eq!(
+            file(&run, r"C:\a.txt").written.as_deref(),
+            Some(&b"the page"[..])
+        );
     }
 }
 
