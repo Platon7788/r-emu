@@ -1793,6 +1793,36 @@ fn a_world_has_no_console_to_color() {
 }
 
 #[test]
+fn memory_that_moves_has_to_be_locked() {
+    let apis = [
+        "GlobalAlloc",
+        "GlobalFlags",
+        "GlobalFree",
+        "GlobalHandle",
+        "GlobalLock",
+        "GlobalUnlock",
+    ];
+    for run in plain("s_movable", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 1, 0, 1]);
+    }
+}
+
+#[test]
+fn local_memory_that_moves_has_to_be_locked() {
+    let apis = [
+        "LocalAlloc",
+        "LocalFlags",
+        "LocalFree",
+        "LocalHandle",
+        "LocalLock",
+        "LocalUnlock",
+    ];
+    for run in plain("s_local_movable", &apis) {
+        assert_eq!(numbers(&run), [1, 1, 1, 0, 1]);
+    }
+}
+
+#[test]
 fn a_world_schedules_one_thread() {
     let apis = [
         "SetThreadPriority",

@@ -8845,9 +8845,7 @@ mod oracle {
     //
     // Why these cases exist: `LocalAlloc` and `GlobalAlloc` look like the same
     // function and are not — they validate *different flag masks*, which was
-    // found by walking every bit against both. And `LMEM_MOVEABLE` returns
-    // something that is not a pointer, which is the one place in this file
-    // where the shim deliberately fails where the host succeeds.
+    // found by walking every bit against both.
     // =======================================================================
 
     /// Every flag bit worth asking about, including the three the two families
@@ -8857,7 +8855,7 @@ mod oracle {
         0x0F00, 0x1000, 0x2000, 0x4000, 0x8000,
     ];
 
-    /// `LMEM_MOVEABLE`, the bit the shim refuses.
+    /// `LMEM_MOVEABLE`.
     const LMEM_MOVEABLE: u32 = 0x0002;
 
     #[test]
@@ -8897,23 +8895,6 @@ mod oracle {
                         ArgumentType::Integer(16),
                     ],
                 );
-
-                if flag & LMEM_MOVEABLE != 0 {
-                    // The deliberate divergence, asserted rather than glossed:
-                    // the host hands back a handle, and this shim stops instead
-                    // of pretending it is memory.
-                    assert!(
-                        !host_refused,
-                        "the host services LMEM_MOVEABLE, which is why the shim has to refuse it \
-                         rather than merely not implement it"
-                    );
-                    assert!(
-                        guest.is_err(),
-                        "{family}Alloc({flag:#06x}) must refuse LMEM_MOVEABLE loudly; a plain \
-                         pointer there is a handle the guest would dereference"
-                    );
-                    continue;
-                }
 
                 let block = guest.unwrap_or_else(|error| {
                     panic!("`{family}Alloc({flag:#06x})` failed on the emulated side: {error}")

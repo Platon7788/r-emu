@@ -44,21 +44,15 @@
 //! against both functions to find that, because a single shared mask would have
 //! been a plausible guess and wrong in one direction on three bits.
 //!
-//! # `LMEM_MOVEABLE` is refused rather than stubbed
+//! # `LMEM_MOVEABLE` answers a handle
 //!
 //! `LocalAlloc(LMEM_MOVEABLE, 32)` succeeds on the host and **does not return a
 //! pointer**: it returns a *handle* that only `LocalLock` turns into one. The
 //! probe that assumed otherwise proved it the hard way — passing that handle to
 //! `HeapSize` ended the process with `STATUS_HEAP_CORRUPTION` (`0xC0000374`).
+//! The same here: `super::movable` gives out such handles.
 //!
-//! A shim that handed back a plain pointer there would be the dangerous
-//! direction twice over: the guest would dereference a handle as memory, and
-//! its `LocalLock` would then never be called because it already had something
-//! that worked. `LocalLock`/`LocalUnlock`/`LocalHandle` are not in this tree, so
-//! the moveable family is **refused in full** — the run stops naming the flag,
-//! which is the same call `sync.rs` makes about the SList operations and the
-//! plan makes about the unwinder trio. A `LocalReAlloc` of a *fixed* block with
-//! `LMEM_MOVEABLE` is a different thing and is implemented: there the flag means
+//! A `LocalReAlloc` of a *fixed* block with `LMEM_MOVEABLE` is a different thing and is implemented: there the flag means
 //! only "you may move it", and the host was measured returning a usable pointer
 //! with the old contents intact.
 
@@ -79,8 +73,7 @@ pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 /// valid mask.
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 
-/// `LMEM_MOVEABLE` — the flag this module refuses, because the host answers it
-/// with a handle rather than a pointer.
+/// `LMEM_MOVEABLE` — the host answers it with a handle rather than a pointer.
 pub const LMEM_MOVEABLE: u64 = 0x0002;
 
 /// `LMEM_ZEROINIT` / `GMEM_ZEROINIT`. `LPTR` and `GPTR` are this OR'd with
@@ -145,7 +138,7 @@ pub enum AllocRequest {
         /// the last owner left in it, as on Windows.
         zero: bool,
     },
-    /// `LMEM_MOVEABLE` — a handle, which this module does not model.
+    /// `LMEM_MOVEABLE` — a handle.
     Moveable,
     /// A flag bit outside the family's mask: `NULL` and
     /// `ERROR_INVALID_PARAMETER`.
@@ -177,17 +170,7 @@ fn alloc(call: &mut ApiCall<'_>, family: Family) -> Result<u64> {
             call.set_last_error(ERROR_INVALID_PARAMETER)?;
             Ok(0)
         }
-        AllocRequest::Moveable => {
-            let prefix = family.prefix();
-            Err(call.fail(format!(
-                "LMEM_MOVEABLE ({LMEM_MOVEABLE:#06x}) asks for a movable block, and the host \
-                 answers that with a *handle* rather than a pointer — dereferencing one ends a \
-                 real process with STATUS_HEAP_CORRUPTION. {prefix}Lock, {prefix}Unlock and \
-                 {prefix}Handle are not implemented here, so there is nothing that could turn the \
-                 handle back into memory and a plain pointer would be a lie the guest cannot \
-                 detect"
-            )))
-        }
+        AllocRequest::Moveable => super::movable::allocate(call, flags, bytes),
         AllocRequest::Fixed { zero } => {
             let (engine, state) = call.split();
             // `bytes.max(1)` is *not* applied here: the host's `LocalAlloc(0)`
@@ -232,7 +215,7 @@ fn free(call: &mut ApiCall<'_>, family: Family) -> Result<u64> {
     if handle == 0 {
         return Ok(0);
     }
-    if call.state_mut().heap.free(handle) {
+    if super::movable::free(call, handle) || call.state_mut().heap.free(handle) {
         Ok(0)
     } else {
         Err(call.refuse(super::ShimRefusalReason::NotALiveBlock, format!(
@@ -264,6 +247,9 @@ fn size(call: &mut ApiCall<'_>, family: Family) -> Result<u64> {
     if handle == 0 {
         call.set_last_error(ERROR_INVALID_HANDLE)?;
         return Ok(0);
+    }
+    if let Some(size) = super::movable::size(call, handle) {
+        return Ok(size);
     }
     match call.state().heap.block_size(handle) {
         Some(size) => Ok(size),
@@ -315,8 +301,7 @@ fn reallocate(call: &mut ApiCall<'_>, family: Family) -> Result<u64> {
     if flags & LMEM_MODIFY != 0 {
         return Err(call.fail(format!(
             "LMEM_MODIFY ({:#06x}) asks {}ReAlloc to change the block's *type* rather than its \
-             size, which only means anything for the movable blocks this module refuses to hand \
-             out in the first place",
+             size, which is not modelled",
             LMEM_MODIFY,
             family.prefix()
         )));
@@ -327,6 +312,9 @@ fn reallocate(call: &mut ApiCall<'_>, family: Family) -> Result<u64> {
         // would hand the guest something it never asked for and will never free.
         call.set_last_error(ERROR_INVALID_PARAMETER)?;
         return Ok(0);
+    }
+    if let Some(answer) = super::movable::reallocate(call, handle, bytes, flags)? {
+        return Ok(answer);
     }
     if !call.state().heap.is_live(handle) {
         return Err(call.refuse(
@@ -417,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn moveable_is_refused_before_zeroinit_is_honoured() {
+    fn moveable_wins_over_zeroinit_and_an_invalid_bit_over_both() {
         // LPTR is LMEM_FIXED|LMEM_ZEROINIT and is the ordinary zeroed request.
         assert_eq!(
             alloc_request(Family::Local, LMEM_ZEROINIT),

@@ -1334,3 +1334,28 @@ EXPORT s_no_console(unsigned char *out) {
     n[2] = GetLastError();
     return 1;
 }
+
+/* Memory that has to be locked before use. */
+EXPORT s_movable(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, 20);
+    char *text = GlobalLock(memory);
+    n[0] = (void *)text != memory;
+    n[1] = GlobalFlags(memory);
+    n[2] = GlobalHandle(text) == memory;
+    n[3] = GlobalUnlock(memory);
+    n[4] = GlobalFree(memory) == NULL;
+    return 1;
+}
+
+EXPORT s_local_movable(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HLOCAL memory = LocalAlloc(LMEM_MOVEABLE, 20);
+    char *text = LocalLock(memory);
+    n[0] = (void *)text != memory;
+    n[1] = LocalFlags(memory);
+    n[2] = LocalHandle(text) == memory;
+    n[3] = LocalUnlock(memory);
+    n[4] = LocalFree(memory) == NULL;
+    return 1;
+}

@@ -180,8 +180,8 @@
 //!   points, and `CloseHandle`'s body exactly.
 //!
 //! //! The refusals the tree already carries stand: the x64 unwinder trio and
-//! `_CxxThrowException` (see the plan), the SList interlocked operations (see
-//! [`sync`]), and `LocalAlloc`'s `LMEM_MOVEABLE` (see [`local_heap`]).
+//! `_CxxThrowException` (see the plan), and the SList interlocked operations (see
+//! [`sync`]).
 //!
 //! # The wave that took the unwinder
 //!
@@ -235,6 +235,7 @@ pub mod last_error;
 pub mod loader;
 pub mod local_heap;
 pub mod memory;
+mod movable;
 pub mod ntstatus;
 pub mod object;
 mod plain;
@@ -256,7 +257,7 @@ pub mod virtual_memory;
 mod waits;
 pub(crate) mod world;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Context;
 use remu64::memory::MemoryTrait;
@@ -423,6 +424,8 @@ pub struct WinEnvState {
     pub trampolines: Trampolines,
     /// The process heap `GetProcessHeap` hands out.
     pub heap: HeapAllocator,
+    /// The blocks of it that have to be locked before use, by their handles.
+    pub(crate) movable: BTreeMap<u64, movable::Movable>,
     /// Which `TlsAlloc` indices are taken. The values live in the TEB.
     pub tls: TlsSlots,
     /// Fibre-local storage. Unlike TLS, the *values* live here rather than in
@@ -970,6 +973,7 @@ impl WindowsEnvironment {
             state: WinEnvState {
                 trampolines: Trampolines::new(DEFAULT_TRAMPOLINE_BASE),
                 heap: HeapAllocator::default(),
+                movable: BTreeMap::new(),
                 tls: TlsSlots::new(),
                 fls: FlsSlots::new(),
                 etw: EtwProviders::new(),
@@ -2181,6 +2185,7 @@ impl WindowsEnvironment {
             .chain(waits::HANDLERS)
             .chain(timers::HANDLERS)
             .chain(heaps::HANDLERS)
+            .chain(movable::HANDLERS)
             .chain(plain::HANDLERS)
             .chain(world::languages::HANDLERS)
             .chain(world::sids::HANDLERS)
