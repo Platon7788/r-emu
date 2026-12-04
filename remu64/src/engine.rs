@@ -1416,11 +1416,13 @@ const FETCH_CHUNK_SIZE: usize = 16;
 const MAX_INSTRUCTION_LEN: usize = 15;
 const DECODE_BUFFER_LEN: usize = MAX_INSTRUCTION_LEN + FETCH_CHUNK_SIZE;
 
-/// Whether the instruction reads its memory operand and then writes it.
+/// Whether the instruction asks for write access before it reads its memory
+/// operand. `ARPL` does not: it reads, and asks only when it has to write.
 fn changes_memory_in_place(inst: &Instruction) -> bool {
     use iced_x86::{InstructionInfoFactory, OpAccess, OpKind};
     inst.op_count() != 0
         && inst.op0_kind() == OpKind::Memory
+        && inst.mnemonic() != iced_x86::Mnemonic::Arpl
         && matches!(
             InstructionInfoFactory::new().info(inst).op0_access(),
             OpAccess::ReadWrite | OpAccess::ReadCondWrite
