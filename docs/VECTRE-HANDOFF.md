@@ -132,6 +132,11 @@ other code: it can wait for threads, a run can stop in it, and states saved ther
   message which nothing will send ends the run by name.
 - Windows' own controls (`BUTTON`, `EDIT` ...), dialogs and drawing (`gdi32`) end the run by name.
 
+## The clipboard, 2026-12-05
+
+`World::with_clipboard` puts a text on the clipboard. `Emulated::clipboard` is the text that the program left there, or
+`None` when it changed nothing.
+
 ## Programs that install services, 2026-12-05
 
 A service that the program installs is in `Emulated::registry`, under `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services`
