@@ -122,6 +122,16 @@ libraries in the world 0.6 to 0.8 ms a call, and 32 ms once to load them.
 - `Call::until(va)` stops before the instruction at `va` (`ProbeEnding::ReachedAddress { at }`): a breakpoint. `save` and
   `resume` go on from there.
 
+## Programs with windows, 2026-12-05
+
+In a world, programs can register classes, make windows and run their message loop: `CreateWindowEx`, `GetMessage`,
+`DispatchMessage`, `SendMessage`, `SetTimer`, `EnumWindows` and what belongs to them. A window's procedure runs as any
+other code: it can wait for threads, a run can stop in it, and states saved there go on.
+
+- Nothing is drawn and nobody uses the machine: there is no `WM_PAINT`, no key and no mouse. A loop that waits for a
+  message which nothing will send ends the run by name.
+- Windows' own controls (`BUTTON`, `EDIT` ...), dialogs and drawing (`gdi32`) end the run by name.
+
 ## What a program does to other processes, 2026-12-04 (FACTS 40)
 
 Malware often puts its real code into another process. In a world, `Emulated::processes` now says what was written to each

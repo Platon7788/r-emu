@@ -2814,3 +2814,150 @@ EXPORT s_version_values(unsigned char *out) {
     n[3] = VerQueryValueW(block, L"none", &found, &size);
     return 1;
 }
+
+/* Windows of a program. Every message is answered with 1. */
+static LRESULT CALLBACK w_answer(HWND window, UINT kind, WPARAM wide, LPARAM narrow) {
+    return kind < WM_USER ? 1 : wide + narrow;
+}
+
+#define W_DESKTOP ((HWND)0x10010)
+#define W_PROGRAMS ((HWND)0x10102)
+
+EXPORT w_classes(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static WNDCLASSA a = {0, w_answer, 0, 8, 0, 0, 0, 0, 0, "narrow"};
+    static WNDCLASSW w = {0, w_answer, 0, 8, 0, 0, 0, 0, 0, L"wide"};
+    static WNDCLASSEXA ax = {sizeof ax, 0, w_answer, 0, 4, 0, 0, 0, 0, 0, "more narrow"};
+    static WNDCLASSEXW wx = {sizeof wx, 0, w_answer, 0, 4, 0, 0, 0, 0, 0, L"more wide"};
+    n[0] = RegisterClassA(&a) != 0;
+    n[1] = RegisterClassW(&w) != 0;
+    n[2] = RegisterClassExA(&ax) != 0;
+    n[3] = RegisterClassExW(&wx) != 0;
+    a.cbWndExtra = w.cbWndExtra = ax.cbWndExtra = wx.cbWndExtra = 0;
+    GetClassInfoA(NULL, "Narrow", &a);
+    GetClassInfoW(NULL, L"Wide", &w);
+    GetClassInfoExA(NULL, "more narrow", &ax);
+    GetClassInfoExW(NULL, L"more wide", &wx);
+    n[4] = a.cbWndExtra + w.cbWndExtra + ax.cbWndExtra + wx.cbWndExtra;
+    n[5] = UnregisterClassA("narrow", NULL);
+    n[6] = UnregisterClassW(L"wide", NULL);
+    return 1;
+}
+
+EXPORT w_windows(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static WNDCLASSA a = {0, w_answer, 0, 8, 0, 0, 0, 0, 0, "narrow"};
+    static WNDCLASSW w = {0, w_answer, 0, 8, 0, 0, 0, 0, 0, L"wide"};
+    HWND one, two;
+    char name[20];
+    WCHAR wide[20];
+    RegisterClassA(&a);
+    RegisterClassW(&w);
+    one = CreateWindowExA(0, "narrow", "", WS_POPUP, 0, 0, 1, 1, 0, 0, 0, 0);
+    two = CreateWindowExW(0, L"wide", L"", WS_POPUP, 0, 0, 1, 1, 0, 0, 0, 0);
+    n[0] = GetClassNameA(one, name, 20);
+    n[1] = GetClassNameW(two, wide, 20);
+    SetWindowLongA(one, 4, 5);
+    SetWindowLongW(two, 4, 6);
+    n[2] = GetWindowLongA(one, 4);
+    n[3] = GetWindowLongW(two, 4);
+    return 1;
+}
+
+#ifdef _WIN64
+EXPORT w_pointers(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    SetWindowLongPtrA(W_DESKTOP, GWLP_USERDATA, 5);
+    n[0] = (DWORD)SetWindowLongPtrW(W_DESKTOP, GWLP_USERDATA, 6);
+    n[1] = (DWORD)GetWindowLongPtrA(W_DESKTOP, GWLP_USERDATA);
+    n[2] = (DWORD)GetWindowLongPtrW(W_DESKTOP, GWLP_USERDATA);
+    return 1;
+}
+#endif
+
+EXPORT w_places(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static WNDCLASSA a = {0, w_answer, 0, 8, 0, 0, 0, 0, 0, "narrow"};
+    HWND one, two;
+    RegisterClassA(&a);
+    one = CreateWindowExA(0, "narrow", "", WS_POPUP, 0, 0, 1, 1, 0, 0, 0, 0);
+    two = CreateWindowExA(0, "narrow", "", WS_CHILD, 0, 0, 1, 1, one, 0, 0, 0);
+    n[0] = ShowWindow(one, SW_SHOW);
+    n[1] = IsWindowVisible(one);
+    n[2] = MoveWindow(one, 1, 2, 3, 4, FALSE);
+    n[3] = SetWindowPos(one, NULL, 1, 2, 3, 4, 0);
+    n[4] = IsChild(one, two);
+    n[5] = GetParent(two) == one;
+    n[6] = IsWindowUnicode(one);
+    n[7] = DestroyWindow(one);
+    return 1;
+}
+
+static BOOL CALLBACK w_count(HWND window, LPARAM to) {
+    ++*(DWORD *)to;
+    return TRUE;
+}
+
+EXPORT w_each(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = n[1] = n[2] = 0;
+    EnumWindows(w_count, (LPARAM)&n[0]);
+    EnumChildWindows(W_DESKTOP, w_count, (LPARAM)&n[1]);
+    EnumThreadWindows(4044, w_count, (LPARAM)&n[2]);
+    n[3] = EnableWindow(W_PROGRAMS, FALSE);
+    n[4] = EnableWindow(W_PROGRAMS, TRUE);
+    n[5] = SetForegroundWindow(W_PROGRAMS);
+    n[6] = UpdateWindow(W_PROGRAMS);
+    n[7] = InvalidateRect(W_PROGRAMS, NULL, FALSE);
+    return 1;
+}
+
+EXPORT w_queue(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    MSG message;
+    PostMessageA(NULL, WM_USER, 5, 6);
+    PostMessageW(NULL, WM_USER, 7, 8);
+    PostQuitMessage(9);
+    n[0] = PeekMessageA(&message, NULL, 0, 0, PM_REMOVE);
+    n[1] = (DWORD)message.wParam;
+    n[2] = PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE);
+    n[3] = GetMessageA(&message, NULL, 0, 0);
+    n[4] = (DWORD)message.lParam;
+    n[5] = TranslateMessage(&message);
+    n[6] = (DWORD)DispatchMessageA(&message) + (DWORD)DispatchMessageW(&message);
+    n[7] = GetMessageW(&message, NULL, 0, 0) + (DWORD)message.wParam;
+    return 1;
+}
+
+static void CALLBACK w_ring(HWND window, UINT kind, UINT_PTR number, DWORD time) {
+}
+
+EXPORT w_calls(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    UINT_PTR timer;
+    n[0] = PostThreadMessageA(77777, 0, 0, 0);
+    n[1] = PostThreadMessageW(77777, 0, 0, 0);
+    n[2] = (DWORD)SendMessageA(W_PROGRAMS, WM_USER, 0, 0);
+    n[3] = (DWORD)SendMessageW(W_PROGRAMS, WM_USER, 0, 0);
+    n[4] = (DWORD)CallWindowProcA(w_answer, W_PROGRAMS, WM_USER, 5, 6);
+    n[5] = (DWORD)CallWindowProcW(w_answer, W_PROGRAMS, WM_USER, 7, 8);
+    n[6] = (DWORD)DefWindowProcA(W_PROGRAMS, WM_NCACTIVATE, 0, 0);
+    n[6] += (DWORD)DefWindowProcW(W_PROGRAMS, WM_NCACTIVATE, 0, 0);
+    timer = SetTimer(NULL, 0, 10, w_ring);
+    n[7] = KillTimer(NULL, timer);
+    return 1;
+}
+
+EXPORT w_texts(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static WNDCLASSA a = {0, w_answer, 0, 8, 0, 0, 0, 0, 0, "narrow"};
+    char text[20];
+    WCHAR wide[20];
+    n[0] = GetWindowTextA(W_PROGRAMS, text, 20);
+    n[1] = GetWindowTextW(W_PROGRAMS, wide, 20);
+    n[2] = GetWindowTextLengthA(W_PROGRAMS);
+    n[3] = GetWindowTextLengthW(W_PROGRAMS);
+    n[4] = SetWindowTextA(NULL, "") + SetWindowTextW(NULL, L"");
+    n[5] = text[3] == wide[3];
+    return 1;
+}

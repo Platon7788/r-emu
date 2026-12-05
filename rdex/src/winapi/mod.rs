@@ -1762,6 +1762,10 @@ impl WindowsEnvironment {
         rest: &mut GuestHooks<'_>,
     ) -> Result<()> {
         let name = self.state.trampolines.name_at(site)?.to_string();
+        if name == world::back_calls::RETURN {
+            let call = self.end_call_back(engine)?;
+            return self.answer(engine, call, rest);
+        }
         let shim_abi = self.state.trampolines.abi_at(site)?;
         // Registered services are admitted before reading guest arguments or
         // the return address. A merely declared import has no handler.
@@ -2017,12 +2021,16 @@ impl WindowsEnvironment {
             callee_pop,
         } = call.trap;
         let index = call.index;
+        if let Some(assist) = &mut self.state.run_records.assist {
+            assist.answers = index;
+        }
         let value = match self.invoke(engine, &call.name, call.abi, call.trap, rest)? {
             Invoked::Returned(value) => value,
             Invoked::Waits => {
                 self.state.keep_call(call);
                 return Ok(());
             }
+            Invoked::CallsBack => return self.begin_call_back(engine, call),
             // The handler loaded a context and the run continues there —
             // or stopped the engine with a landing for the loop of the run
             // it belongs to: RAX, RSP and RIP are the record's, and the
@@ -2170,6 +2178,10 @@ impl WindowsEnvironment {
         call.state.run_records.shim_refusal = None;
         if call.state.waits() {
             return Ok(Invoked::Waits);
+        }
+        let world = call.state.run_records.world.as_ref();
+        if world.is_some_and(|world| world.back_calls.has_asked()) {
+            return Ok(Invoked::CallsBack);
         }
         call.state.settle(call.engine);
         Ok(if call.resumed {
@@ -3173,9 +3185,11 @@ impl WindowsEnvironment {
             // of the four context-loading shims is a service, and binding
             // one to a number would be a mistake this names rather than
             // continues past.
-            Invoked::Waits | Invoked::Resumed => Err(EmulatorError::HookError(format!(
-                "syscall {number:#x} is bound to `{name}`, which loaded a context instead of returning a status; a context-loading API cannot be a system service"
-            ))),
+            Invoked::Waits | Invoked::CallsBack | Invoked::Resumed => {
+                Err(EmulatorError::HookError(format!(
+                    "syscall {number:#x} is bound to `{name}`, which loaded a context instead of returning a status; a context-loading API cannot be a system service"
+                )))
+            }
         }
     }
 }

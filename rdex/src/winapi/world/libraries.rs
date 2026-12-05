@@ -265,6 +265,9 @@ fn run_between(
             let block = threads.block();
             state.teb = block.unwrap_or(state.teb);
         }
+        if let Some(world) = &mut state.run_records.world {
+            world.back_calls.forget_calls();
+        }
     } else if let Some(world) = &mut environment.state_mut().run_records.world {
         let callbacks = |base| world.callbacks.get(&base).into_iter().flatten();
         for library in &world.libraries {

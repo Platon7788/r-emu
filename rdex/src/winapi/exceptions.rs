@@ -1591,7 +1591,7 @@ fn nested_frame_write_error(
     })
 }
 
-fn prepare_win32_nested_frame(
+pub(super) fn prepare_win32_nested_frame(
     engine: &mut GuestEngine,
     rsp_before: u64,
     sentinel: u32,
@@ -4631,6 +4631,8 @@ pub(super) enum Invoked {
     Returned(u64),
     /// The call waits for another thread, which is next.
     Waits,
+    /// It calls a function of the program first.
+    CallsBack,
     /// The engine already holds the state to continue from, or has been
     /// stopped with a landing for the loop of the run it belongs to (one
     /// depth up when a shim computed it, this depth when a hook did).

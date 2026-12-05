@@ -1076,6 +1076,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "a section without a file: `grow` counts its bytes against the run's write budget before this line",
     ),
     (
+        "winapi/world/back_calls.rs",
+        "RETURN, None",
+        1,
+        "Trampolines::reserve for one constant name, which has one slot; not a guest-sized buffer",
+    ),
+    (
         "winapi/world/libraries.rs",
         "&import.trampoline_name(), None",
         1,

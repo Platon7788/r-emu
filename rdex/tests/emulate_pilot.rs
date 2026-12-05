@@ -2773,6 +2773,154 @@ fn versions_have_parts() {
 }
 
 #[test]
+fn windows_have_classes() {
+    let apis = [
+        "RegisterClassA",
+        "RegisterClassW",
+        "RegisterClassExA",
+        "RegisterClassExW",
+        "GetClassInfoA",
+        "GetClassInfoW",
+        "GetClassInfoExA",
+        "GetClassInfoExW",
+        "UnregisterClassA",
+        "UnregisterClassW",
+    ];
+    for (_, run) in with_a_world("w_classes", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 1, 24, 1, 1]);
+    }
+}
+
+#[test]
+fn windows_keep_numbers() {
+    let apis = [
+        "RegisterClassA",
+        "RegisterClassW",
+        "CreateWindowExA",
+        "CreateWindowExW",
+        "GetClassNameA",
+        "GetClassNameW",
+        "SetWindowLongA",
+        "SetWindowLongW",
+        "GetWindowLongA",
+        "GetWindowLongW",
+    ];
+    for (_, run) in with_a_world("w_windows", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [6, 4, 5, 6]);
+    }
+}
+
+/// On x86 they are the functions without `Ptr`.
+#[test]
+fn windows_keep_pointers() {
+    let of_64_bits = |b: &&Build| b.x64 && b.name.starts_with("world");
+    for build in builds().iter().filter(of_64_bits) {
+        let process = build.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        let call = build.call(process.image(), "w_pointers");
+        let run = env.call(&call.world(World::default()), &options).unwrap();
+        assert_eq!(numbers(&run), [5, 6, 6], "{}", build.name);
+        let names = Vec::from_iter(run.calls.iter().map(|call| &*call.name));
+        let expected = [
+            "SetWindowLongPtrA",
+            "SetWindowLongPtrW",
+            "GetWindowLongPtrA",
+            "GetWindowLongPtrW",
+        ];
+        assert_eq!(names, expected, "{}", build.name);
+    }
+}
+
+#[test]
+fn windows_have_places() {
+    let apis = [
+        "RegisterClassA",
+        "CreateWindowExA",
+        "ShowWindow",
+        "IsWindowVisible",
+        "MoveWindow",
+        "SetWindowPos",
+        "IsChild",
+        "GetParent",
+        "IsWindowUnicode",
+        "DestroyWindow",
+    ];
+    for (_, run) in with_a_world("w_places", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 1, 1, 1, 1, 1, 0, 1]);
+    }
+}
+
+#[test]
+fn a_program_looks_at_every_window() {
+    let apis = [
+        "EnumWindows",
+        "EnumChildWindows",
+        "EnumThreadWindows",
+        "EnableWindow",
+        "SetForegroundWindow",
+        "UpdateWindow",
+        "InvalidateRect",
+    ];
+    for (_, run) in with_a_world("w_each", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [2, 2, 2, 0, 1, 1, 1, 1]);
+    }
+}
+
+#[test]
+fn messages_wait_in_a_queue() {
+    let apis = [
+        "PostMessageA",
+        "PostMessageW",
+        "PostQuitMessage",
+        "PeekMessageA",
+        "PeekMessageW",
+        "GetMessageA",
+        "TranslateMessage",
+        "DispatchMessageA",
+        "DispatchMessageW",
+        "GetMessageW",
+    ];
+    for (_, run) in with_a_world("w_queue", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 5, 1, 1, 8, 0, 0, 9]);
+    }
+}
+
+#[test]
+fn messages_are_sent() {
+    let apis = [
+        "PostThreadMessageA",
+        "PostThreadMessageW",
+        "SendMessageA",
+        "SendMessageW",
+        "CallWindowProcA",
+        "CallWindowProcW",
+        "DefWindowProcA",
+        "DefWindowProcW",
+        "SetTimer",
+        "KillTimer",
+    ];
+    for (_, run) in with_a_world("w_calls", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 0, 0, 11, 15, 2, 1]);
+    }
+}
+
+#[test]
+fn windows_have_texts() {
+    let apis = [
+        "GetWindowTextA",
+        "GetWindowTextW",
+        "GetWindowTextLengthA",
+        "GetWindowTextLengthW",
+        "SetWindowTextA",
+        "SetWindowTextW",
+    ];
+    for (_, run) in with_a_world("w_texts", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [15, 15, 15, 15, 0, 1]);
+    }
+}
+
+#[test]
 fn winrt_strings_have_owners() {
     let apis = [
         "WindowsCreateString",

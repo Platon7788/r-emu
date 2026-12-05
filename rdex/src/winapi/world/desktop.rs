@@ -7,12 +7,8 @@ use crate::pe_resources::ResourceId;
 use crate::winapi::units::{encoded, write};
 use crate::winapi::{ApiCall, ShimAbi, clock, probe_work, resources};
 
-const INVALID_WINDOW: u32 = 1400;
 const NO_RESOURCE_NAME: u32 = 1814;
 
-const DESKTOP: u64 = 0x10010;
-/// The process and the thread it is of: `csrss.exe`.
-const DESKTOP_OWNER: (u32, u64) = (640, 648);
 const SCREEN: [u32; 2] = [1920, 1080];
 /// `RT_STRING`.
 const STRINGS: u16 = 6;
@@ -47,41 +43,6 @@ fn looked_up(call: &mut ApiCall<'_>, table: &[u32]) -> Result<u64> {
 fn plain(call: &mut ApiCall<'_>, value: u64) -> Result<u64> {
     world_of(call);
     Ok(value)
-}
-
-/// Whether argument 0 is the desktop, the only window.
-fn is_desktop(call: &mut ApiCall<'_>) -> Result<bool> {
-    let window = call.arg(0)?;
-    world_of(call);
-    if window == DESKTOP {
-        return Ok(true);
-    }
-    call.set_last_error(INVALID_WINDOW)?;
-    Ok(false)
-}
-
-/// `BOOL GetWindowRect(HWND, LPRECT)`, and `GetClientRect`.
-fn place(call: &mut ApiCall<'_>) -> Result<u64> {
-    let to = call.arg(1)?;
-    if !is_desktop(call)? {
-        return Ok(0);
-    }
-    for (at, value) in [0, 0, SCREEN[0], SCREEN[1]].into_iter().enumerate() {
-        call.write_u32(to + 4 * at as u64, value)?;
-    }
-    Ok(1)
-}
-
-/// `DWORD GetWindowThreadProcessId(HWND, LPDWORD)`.
-fn owner(call: &mut ApiCall<'_>) -> Result<u64> {
-    let to = call.arg(1)?;
-    if !is_desktop(call)? {
-        return Ok(0);
-    }
-    if to != 0 {
-        call.write_u32(to, DESKTOP_OWNER.0)?;
-    }
-    Ok(DESKTOP_OWNER.1)
 }
 
 /// `BOOL GetCursorPos(LPPOINT)`: in the middle.
@@ -158,8 +119,6 @@ pub(in crate::winapi) const STRING: &[Row] = pairs! {
 
 #[rustfmt::skip]
 pub(super) const PAIRS: &[Row] = pairs! {
-    "FindWindowA" "FindWindowW" 2 |call, _| plain(call, 0);
-    "FindWindowExA" "FindWindowExW" 4 |call, _| plain(call, 0);
     "LoadCursorA" "LoadCursorW" 2 picture;
     "LoadIconA" "LoadIconW" 2 picture;
     "RegisterClipboardFormatA" "RegisterClipboardFormatW" 1 named;
@@ -170,17 +129,8 @@ pub(super) const PAIRS: &[Row] = pairs! {
 pub(super) const ROWS: &[Row] = &[
     ("GetSystemMetrics", ShimAbi::stdcall(1), |call| looked_up(call, &METRICS)),
     ("GetSysColor", ShimAbi::stdcall(1), |call| looked_up(call, &COLORS)),
-    ("GetDesktopWindow", ShimAbi::stdcall(0), |call| plain(call, DESKTOP)),
-    ("GetForegroundWindow", ShimAbi::stdcall(0), |call| plain(call, DESKTOP)),
-    ("GetActiveWindow", ShimAbi::stdcall(0), |call| plain(call, 0)),
-    ("GetFocus", ShimAbi::stdcall(0), |call| plain(call, 0)),
     ("GetAsyncKeyState", ShimAbi::stdcall(1), |call| plain(call, 0)),
     ("GetKeyState", ShimAbi::stdcall(1), |call| plain(call, 0)),
-    ("IsWindow", ShimAbi::stdcall(1), |call| Ok(is_desktop(call)?.into())),
-    ("ShowWindow", ShimAbi::stdcall(2), |call| Ok(is_desktop(call)?.into())),
-    ("GetWindowRect", ShimAbi::stdcall(2), place),
-    ("GetClientRect", ShimAbi::stdcall(2), place),
-    ("GetWindowThreadProcessId", ShimAbi::stdcall(2), owner),
     ("GetCursorPos", ShimAbi::stdcall(1), cursor),
     ("GetLastInputInfo", ShimAbi::stdcall(1), last_input),
 ];

@@ -422,6 +422,16 @@ fn a_program_reads_its_version() {
 }
 
 #[test]
+fn a_program_has_windows() {
+    compare("window_program");
+}
+
+#[test]
+fn exceptions_leave_a_window() {
+    compare("window_faults");
+}
+
+#[test]
 fn the_desktop_is_asked() {
     compare("desktop");
 }

@@ -523,6 +523,8 @@ pub(crate) struct TrampolineAssist {
     pub poison_base: u64,
     pub unbound: BTreeMap<u64, u64>,
     pub log: Vec<AssistEntry>,
+    /// The call in it that is answered now.
+    pub answers: Option<u64>,
     pub model_values: BTreeMap<u64, u64>,
     pub stop: Option<AssistStop>,
     pub continue_unchecked: bool,
@@ -564,6 +566,7 @@ impl TrampolineAssist {
             poison_base,
             unbound,
             log: Vec::new(),
+            answers: None,
             model_values: BTreeMap::new(),
             stop: None,
             continue_unchecked: false,

@@ -29,6 +29,7 @@ pub(super) use pairs;
 mod addresses;
 mod atoms;
 mod attributes;
+pub(super) mod back_calls;
 mod com;
 pub(super) mod crypto;
 pub(super) mod descriptors;
@@ -44,6 +45,7 @@ pub(super) mod languages;
 #[cfg(feature = "emulate")]
 mod libraries;
 mod machine;
+mod messages;
 mod modules;
 pub(super) mod network;
 mod pipes;
@@ -70,6 +72,7 @@ mod tree;
 mod ui_languages;
 mod versions;
 mod web;
+pub(in crate::winapi) mod windows;
 
 use disk::Disk;
 use environment::Variables;
@@ -307,6 +310,8 @@ pub(crate) struct WorldState {
     pub threads: Threads,
     apartments: com::Apartments,
     atoms: atoms::Atoms,
+    windows: windows::Windows,
+    pub back_calls: back_calls::BackCalls,
     /// Whether the libraries are told of it: `TerminateProcess` does not.
     ends_libraries: bool,
 }
@@ -417,6 +422,10 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         atoms::PAIRS,
         modules::ROWS,
         modules::PAIRS,
+        windows::ROWS,
+        windows::PAIRS,
+        messages::ROWS,
+        messages::PAIRS,
         file_versions::PAIRS,
         desktop::ROWS,
         desktop::PAIRS,
@@ -570,6 +579,8 @@ pub(crate) fn install<'a>(
         threads: Threads::default(),
         apartments: com::Apartments::default(),
         atoms: atoms::Atoms::default(),
+        windows: windows::Windows::default(),
+        back_calls: back_calls::BackCalls::default(),
         ends_libraries: false,
     };
     // A dump's own PEB has its own parameters.
@@ -667,7 +678,11 @@ pub(super) fn missing_module(call: &mut ApiCall<'_>, name: &str) -> Option<u64> 
 /// The run's world; the call is marked as one that rests on it.
 pub(super) fn world_of<'a>(call: &'a mut ApiCall<'_>) -> &'a mut WorldState {
     let records = &mut call.state_mut().run_records;
-    if let Some(entry) = records.assist.as_mut().and_then(|a| a.log.last_mut()) {
+    if let Some(entry) = records
+        .assist
+        .as_mut()
+        .and_then(|a| a.log.get_mut(a.answers? as usize))
+    {
         entry.world = true;
     }
     records.world.as_mut().expect("checked before the handler")

@@ -367,32 +367,35 @@ mod counts {
         }
     }
 
-    /// The presence half of the `X64Only` check: `GetProcAddress` on this
-    /// process's own 64-bit `ntdll.dll`, which is where every such export
-    /// lives (`kernel32`'s copy of `RtlLookupFunctionEntry` is a forwarder to
-    /// it). Declared here rather than pulled in as a dependency, as the
+    /// The presence half of the `X64Only` check: `GetProcAddress` on the host's
+    /// 64-bit `library`: `ntdll.dll` (`kernel32`'s copy of
+    /// `RtlLookupFunctionEntry` is a forwarder to it), or `user32.dll` for what
+    /// has `Window` in its name. Declared here rather than pulled in as a dependency, as the
     /// placement half does with its own three calls.
-    fn host_ntdll_exports(name: &str) -> bool {
+    fn host_exports(name: &str) -> bool {
+        let is_of_windows = name.contains("Window");
+        let library = if is_of_windows {
+            "user32.dll"
+        } else {
+            "ntdll.dll"
+        };
         #[allow(non_snake_case)]
         mod ntdll {
             unsafe extern "system" {
-                pub fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+                pub fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
                 pub fn GetProcAddress(
                     module: *mut core::ffi::c_void,
                     name: *const u8,
                 ) -> *const core::ffi::c_void;
             }
         }
-        let wide: Vec<u16> = "ntdll.dll"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide: Vec<u16> = library.encode_utf16().chain(std::iter::once(0)).collect();
         let narrow = std::ffi::CString::new(name).expect("an export name has no NUL");
-        // SAFETY: both strings are NUL-terminated by construction; ntdll is
-        // mapped in every Windows process and the handle is checked.
+        // SAFETY: both strings are NUL-terminated by construction, both
+        // libraries are Windows' own, and the handle is checked.
         unsafe {
-            let module = ntdll::GetModuleHandleW(wide.as_ptr());
-            assert!(!module.is_null(), "every Windows process has ntdll mapped");
+            let module = ntdll::LoadLibraryW(wide.as_ptr());
+            assert!(!module.is_null(), "{library} is not loaded");
             !ntdll::GetProcAddress(module, narrow.as_ptr() as *const u8).is_null()
         }
     }
@@ -533,9 +536,9 @@ mod counts {
                         wrong.push(format!(
                             "{name}: registered as a 64-bit-only export, but the host's x86 import libraries carry `_{name}` undecorated — it has a 32-bit __cdecl callee"
                         ));
-                    } else if !host_ntdll_exports(name) {
+                    } else if !host_exports(name) {
                         wrong.push(format!(
-                            "{name}: registered as a 64-bit-only export, and it is absent from the x86 import libraries — but this host's 64-bit ntdll.dll does not export it either, so the name is not a Windows export of any width"
+                            "{name}: registered as a 64-bit-only export, and it is absent from the x86 import libraries — but this host's 64-bit ntdll.dll or user32.dll does not export it either, so the name is not a Windows export of any width"
                         ));
                     } else {
                         confirmed_x64_only += 1;
@@ -595,9 +598,11 @@ mod counts {
         // is `_except_handler3`/`_except_handler4`, a different contract);
         // the other five names task 3 registered are in the x86 libraries
         // with the counts their rows carry and are confirmed above.
+        // **Eight** since 2026-12-05: `GetWindowLongPtr` and `SetWindowLongPtr`,
+        // narrow and wide, which are macros for `GetWindowLong` on x86.
         assert_eq!(
-            confirmed_x64_only, 4,
-            "{confirmed_x64_only} 64-bit-only registrations were confirmed absent from the x86 import libraries; the crate registers exactly four (RtlLookupFunctionEntry, RtlVirtualUnwind, RtlUnwindEx, __C_specific_handler)"
+            confirmed_x64_only, 8,
+            "{confirmed_x64_only} 64-bit-only registrations were confirmed absent from the x86 import libraries; the crate registers exactly eight (RtlLookupFunctionEntry, RtlVirtualUnwind, RtlUnwindEx, __C_specific_handler, GetWindowLongPtrA/W, SetWindowLongPtrA/W)"
         );
 
         eprintln!(
