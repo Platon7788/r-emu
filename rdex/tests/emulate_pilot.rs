@@ -2752,6 +2752,27 @@ fn a_library_without_texts_has_none() {
 }
 
 #[test]
+fn a_library_without_a_version_has_none() {
+    let apis = [
+        "GetFileVersionInfoSizeA",
+        "GetFileVersionInfoSizeW",
+        "GetFileVersionInfoA",
+        "GetFileVersionInfoW",
+    ];
+    for (_, run) in with_a_world("s_file_versions", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 2]);
+    }
+}
+
+#[test]
+fn versions_have_parts() {
+    let apis = ["VerQueryValueA", "VerQueryValueW"];
+    for run in plain("s_version_values", &apis) {
+        assert_eq!(numbers(&run), [1, 4, 5, 0]);
+    }
+}
+
+#[test]
 fn winrt_strings_have_owners() {
     let apis = [
         "WindowsCreateString",

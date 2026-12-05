@@ -57,10 +57,16 @@ fn build(source: &str, width: &str, runtime: &str, library: Option<&Path>) -> Pa
     }
     let manifest = sources.join("manifest.xml");
     let manifest = format!("/MANIFESTINPUT:{}", manifest.display());
-    let strings = dir.join(format!("{name}.res"));
-    if source == "desktop" {
-        std::fs::write(&strings, strings_resource()).unwrap();
-    }
+    let resource = match source {
+        "desktop" => Some(resource_file(6, &strings_resource())),
+        "file_versions" => Some(resource_file(16, &version_resource())),
+        _ => None,
+    };
+    let resource = resource.map(|bytes| {
+        let path = dir.join(format!("{name}.res"));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    });
     let output = tool
         .to_command()
         .current_dir(&dir)
@@ -69,7 +75,7 @@ fn build(source: &str, width: &str, runtime: &str, library: Option<&Path>) -> Pa
         .args([format!("/Fe{name}{extension}"), format!("/Fo{name}.obj")])
         .args(library.map(|path| path.with_extension("lib")))
         .args((source == "library").then_some("/LD"))
-        .args((source == "desktop").then_some(strings))
+        .args(resource)
         .args(
             (source == "manifest")
                 .then_some(["/link", "/MANIFEST:EMBED", &manifest])
@@ -83,31 +89,86 @@ fn build(source: &str, width: &str, runtime: &str, library: Option<&Path>) -> Pa
     dir.join(format!("{name}{extension}"))
 }
 
-/// A compiled resource file (`.res`) with the texts 1 and 2 in a table of texts.
+/// A table of texts that has the texts 1 and 2.
 fn strings_resource() -> Vec<u8> {
     let texts = ["", "first text", "the second"];
     let mut data = Vec::new();
     for n in 0..16 {
         let text = Vec::from_iter(texts.get(n).unwrap_or(&"").encode_utf16());
-        data.push(text.len() as u16);
-        data.extend(text);
+        data.extend((text.len() as u16).to_le_bytes());
+        data.extend(text.iter().flat_map(|unit| unit.to_le_bytes()));
     }
-    data.push(0);
+    data
+}
+
+/// A part of a version: `value` has `size` bytes or units.
+fn version_part(name: &str, value: &[u8], size: usize, inside: &[Vec<u8>]) -> Vec<u8> {
+    let is_text = u16::from(value.len() != size || value.is_empty());
+    let mut part = vec![0; 6];
+    part.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    for inner in [value].into_iter().chain(inside.iter().map(Vec::as_slice)) {
+        part.resize(part.len().next_multiple_of(4), 0);
+        part.extend(inner);
+    }
+    let head = [part.len() as u16, size as u16, is_text];
+    part[..6].copy_from_slice(&head.map(u16::to_le_bytes).concat());
+    part
+}
+
+/// The version of a program.
+fn version_resource() -> Vec<u8> {
+    let text = |name, text: &str| {
+        let units = Vec::from_iter(text.encode_utf16().chain([0]));
+        let units = if text.is_empty() { &[] } else { &units[..] };
+        let bytes = units.iter().flat_map(|unit| unit.to_le_bytes());
+        version_part(name, &Vec::from_iter(bytes), units.len(), &[])
+    };
+    let texts = [
+        text("CompanyName", "Some Company"),
+        text("FileDescription", "What it does"),
+        text("Empty", ""),
+    ];
+    let pair = version_part("Translation", &[9, 4, 0xB0, 4], 4, &[]);
+    let fixed = [
+        0xFEEF_04BD_u32,
+        0x10000,
+        0x10002,
+        0x30004,
+        0x10002,
+        0x30004,
+        0x3F,
+        0,
+        0x40004,
+        1,
+        0,
+        0,
+        0,
+    ];
+    let fixed = Vec::from_iter(fixed.iter().flat_map(|word| word.to_le_bytes()));
+    let inside = [
+        version_part(
+            "StringFileInfo",
+            &[],
+            0,
+            &[version_part("040904b0", &[], 0, &texts)],
+        ),
+        version_part("VarFileInfo", &[], 0, &[pair]),
+    ];
+    version_part("VS_VERSION_INFO", &fixed, fixed.len(), &inside)
+}
+
+/// A compiled resource file (`.res`) with one resource, which has the number 1.
+fn resource_file(kind: u32, data: &[u8]) -> Vec<u8> {
     // An empty resource says what kind of file it is.
     let mut file = Vec::new();
-    for (kind, size) in [(0, 0), (6, 2 * data.len() as u32)] {
-        for word in [size, 32, 0xFFFF | kind << 16] {
+    for (kind, name, language, data) in [(0, 0, 0, &[][..]), (kind, 1, 0x409, data)] {
+        let size = data.len() as u32;
+        let names = [0xFFFF | kind << 16, 0xFFFF | name << 16];
+        for word in [size, 32, names[0], names[1], 0, language << 16, 0, 0] {
             file.extend(word.to_le_bytes());
         }
-        let name = if kind == 0 { 0xFFFF } else { 0x1_FFFF_u32 };
-        let language = if kind == 0 { 0 } else { 0x409_0000 };
-        for word in [name, 0, language, 0, 0] {
-            file.extend(word.to_le_bytes());
-        }
-    }
-    file.extend(data.iter().flat_map(|unit| unit.to_le_bytes()));
-    while file.len() % 4 != 0 {
-        file.push(0);
+        file.extend(data);
+        file.resize(file.len().next_multiple_of(4), 0);
     }
     file
 }
@@ -353,6 +414,11 @@ fn paths_are_taken_apart() {
 #[test]
 fn folders_and_arguments_are_told() {
     compare("shells");
+}
+
+#[test]
+fn a_program_reads_its_version() {
+    compare("file_versions");
 }
 
 #[test]

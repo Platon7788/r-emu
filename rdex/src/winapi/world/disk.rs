@@ -548,6 +548,14 @@ pub(super) fn file_at(call: &mut ApiCall<'_>, text: &str) -> Done<Found> {
     )
 }
 
+/// Whether there is a file at `text`.
+pub(super) fn is_there(call: &mut ApiCall<'_>, text: &str) -> Result<bool> {
+    let found = answer(call, 0, |call| {
+        Ok(matches!(file_at(call, text)?, Found::Data(..)).into())
+    })?;
+    Ok(found == 1)
+}
+
 pub(super) fn current_folder(call: &mut ApiCall<'_>) -> String {
     let mut path = disk_of(call).current.clone();
     if path.len() == 2 {

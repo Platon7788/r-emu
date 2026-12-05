@@ -36,6 +36,7 @@ pub(super) mod desktop;
 mod disk;
 mod drives;
 mod environment;
+pub(super) mod file_versions;
 mod http;
 pub(super) mod injection;
 mod jobs;
@@ -416,6 +417,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         atoms::PAIRS,
         modules::ROWS,
         modules::PAIRS,
+        file_versions::PAIRS,
         desktop::ROWS,
         desktop::PAIRS,
         shell::ROWS,

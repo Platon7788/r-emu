@@ -2784,3 +2784,33 @@ EXPORT s_no_strings(unsigned char *out) {
     n[1] = LoadStringW(NULL, 1, wide, 20);
     return 1;
 }
+
+/* The version in a file: 77 if the widths differ. */
+#pragma comment(lib, "version")
+
+EXPORT s_file_versions(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    char own[260];
+    WCHAR wide[260];
+    unsigned char block[16];
+    GetModuleFileNameA(NULL, own, 260);
+    GetModuleFileNameW(NULL, wide, 260);
+    n[0] = GetFileVersionInfoSizeA(own, NULL);
+    n[0] += GetFileVersionInfoSizeW(wide, NULL);
+    n[1] = GetFileVersionInfoA("C:/none", 0, 16, block);
+    n[1] += GetFileVersionInfoW(L"C:/none", 0, 16, block);
+    n[2] = GetLastError();
+    return 1;
+}
+
+EXPORT s_version_values(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static const WORD block[] = {24, 4, 0, 'a', 'b', 0, 5, 6, 8, 0, 0, 0};
+    WORD *found = NULL;
+    UINT size = 0;
+    n[0] = VerQueryValueA(block, "/" + 1, &found, &size);
+    n[1] = size;
+    n[2] = found[0];
+    n[3] = VerQueryValueW(block, L"none", &found, &size);
+    return 1;
+}
