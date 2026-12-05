@@ -740,7 +740,16 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: 2a48da5cb84dec30 52
+engine-digest: b6cdafc2efc80c0d 52
+note: **Re-digested 2026-12-05 for EMU-2.** The installed Windows payload and
+note: restored snapshots share one host-byte budget. Nine runs of stock
+note: `cargo xtask bench`, with logical CPUs 0-15 held for the tool and its
+note: child, all completed successfully.
+note: The first out-of-band comparison in run 9 was not reproduced in the confirmation run.
+note: First-pass medians: decode_share 0.6319, straight_vs_hot 1.0657,
+note: cold_vs_hot 1.7283, modelled_share 1.2752; hot_loop 26.59 ns.
+note: This confirms the existing ratio bands on the measured engine, not a
+note: new absolute baseline; the figures, centres and 4% tolerances are unchanged.
 note: **Re-digested 2026-12-04 (third time) after a measurement that found
 note: nothing moved.** The engine reports a refused read of an in-place change
 note: as a write; the code is in the cold error path. Nine pinned runs of

@@ -468,6 +468,8 @@
 //!   exception data of an x86 function ([`x86_cxx_frame`]).
 //! * **Since version 41:** the mapped PE directory slot ([`mapped_data_directory`])
 //!   and the export reader's bounds ([`MAX_EXPORT_ENTRIES`], [`MAX_EXPORT_NAME_LENGTH`]).
+//! * **Since version 42:** the environment's cumulative [`Budget`] and the
+//!   [`BudgetResource`] named by a refusal or stop.
 //! * **What is not in it:** the test hooks `cancel::reaper_backlog`,
 //!   `cancel::stall_reaper` and `cancel::asked_by_a_wait` (`#[doc(hidden)]`, task R8 fix round 3: not
 //!   supported items, no facts version guards them), the two x86 discovery seams
@@ -527,8 +529,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 41);`.
-pub const FACTS_VERSION: u32 = 41;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 42);`.
+pub const FACTS_VERSION: u32 = 42;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -895,6 +897,8 @@ pub use crate::emulate::{
 };
 pub use crate::limits::{EMULATE_MAX_ORIGIN, EMULATE_MAX_RETURNED_CEILING, MAX_GUEST_COMMIT};
 pub use crate::pe_process::PeProcess;
+// The vocabulary of the cumulative engine budget is available in every shape.
+pub use remu64::budget::{Budget, BudgetResource};
 // Execution is opt-in; the vocabulary above is available in every shape.
 #[cfg(feature = "oracle")]
 pub use crate::function_probe::{probe_function, probe_function_with};

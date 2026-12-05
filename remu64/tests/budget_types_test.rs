@@ -163,116 +163,322 @@ fn a_budget_refusal_names_the_resource_the_limit_and_what_was_spent() {
     }
 }
 
-/// Pin the runtime constructors and the resources they refuse. Comments
-/// do not count. Forwarding patterns are allowed only at their audited sites.
+type BudgetSite = (&'static str, &'static str);
+
+// Only these four ledgers may originate the engine error. Pin the resource,
+// limit and spent expressions together, not just the error variant's name.
+const ORIGINS: &[BudgetSite] = &[
+    (
+        "remu64/src/engine/call_budget.rs",
+        "return Err(EmulatorError::BudgetExhausted {
+resource: BudgetResource::Calls,
+limit,
+spent: b.spent,
+});",
+    ),
+    (
+        "remu64/src/engine/instruction_budget.rs",
+        "return Err(EmulatorError::BudgetExhausted {
+resource: BudgetResource::Instructions,
+limit,
+spent: self.spent,
+});",
+    ),
+    (
+        "remu64/src/engine/wall_time_budget.rs",
+        "return Err(EmulatorError::BudgetExhausted {
+resource: BudgetResource::WallTime,
+limit: millis(limit),
+spent: millis(spent),
+});",
+    ),
+    (
+        "remu64/src/memory/host_payload.rs",
+        "Err(EmulatorError::BudgetExhausted {
+resource: BudgetResource::HostMemory,
+limit: self.ceiling,
+spent: self.used,
+})",
+    ),
+];
+
+// Declaration, observation, original-error forwarding, or projection into
+// a distinct rdex type. Each entry admits exactly one reviewed use in its
+// named file. No exception for an entire file, a match arm or a test module.
+const NON_ORIGINS: &[BudgetSite] = &[
+    (
+        "remu64/src/engine/host_refusal.rs",
+        "matches!(
+e,
+EmulatorError::BudgetExhausted {
+resource: crate::BudgetResource::HostMemory,
+..
+}
+)",
+    ),
+    (
+        "remu64/src/error.rs",
+        "BudgetExhausted {
+resource: crate::budget::BudgetResource,
+limit: u64,
+spent: u64,
+},",
+    ),
+    (
+        "remu64/src/error.rs",
+        "EmulatorError::BudgetExhausted {
+resource,
+limit,
+spent,
+} => {",
+    ),
+    (
+        "rdex/src/execution_controller.rs",
+        r#"e @ EmulatorError::BudgetExhausted { .. } => {
+let message = format!("Emulation error: {e}");
+anyhow::Error::new(e).context(message)
+}"#,
+    ),
+    (
+        "rdex/src/winapi/exceptions.rs",
+        "error @ EmulatorError::BudgetExhausted { .. } => error,",
+    ),
+    (
+        "rdex/src/winapi/thread_data.rs",
+        "Err(error @ EmulatorError::BudgetExhausted { .. }) => return Err(error),",
+    ),
+    (
+        "rdex/src/winapi/thread_data.rs",
+        "Err(error @ EmulatorError::BudgetExhausted { .. }) => Err(error),",
+    ),
+    (
+        "rdex/src/winapi/thread_data.rs",
+        "matches!(
+refused,
+Err(EmulatorError::BudgetExhausted {
+resource: BudgetResource::HostMemory,
+limit: 0,
+spent: 0,
+})
+),",
+    ),
+    (
+        "rdex/src/winapi/world/libraries.rs",
+        r#"if matches!(
+e.downcast_ref::<EmulatorError>(),
+Some(EmulatorError::BudgetExhausted { .. })
+) {
+e.downcast::<EmulatorError>()
+.unwrap_or_else(|e| refused(name, format!("{e:#}")))
+} else {
+refused(name, format!("{e:#}"))
+}"#,
+    ),
+    (
+        "rdex/src/emulate/tests.rs",
+        "matches!(declined, Err(EmulatorError::BudgetExhausted {
+resource: BudgetResource::HostMemory, limit: actual, spent,
+}) if actual == limit && spent == retained),",
+    ),
+    (
+        "rdex/src/emulate/tests.rs",
+        "matches!(&error, ProbeRefusal::BudgetExhausted {
+operation: where_, resource: crate::facts::BudgetResource::HostMemory,
+limit, spent, ..
+} if *where_ == operation && *limit == ceiling && *spent <= ceiling),",
+    ),
+    (
+        "rdex/src/function_probe.rs",
+        "#[non_exhaustive]
+BudgetExhausted {
+at: u64,
+resource: crate::BudgetResource,
+limit: u64,
+spent: u64,
+},",
+    ),
+    // The setup and frame-refusal enums each declare this shape.
+    ("rdex/src/function_probe.rs", OPERATION_REFUSAL_DECLARATION),
+    ("rdex/src/function_probe.rs", OPERATION_REFUSAL_DECLARATION),
+    (
+        "rdex/src/function_probe/run.rs",
+        "match error.downcast_ref::<remu64::EmulatorError>() {
+Some(remu64::EmulatorError::BudgetExhausted {
+resource,
+limit,
+spent,
+}) => Some((*resource, *limit, *spent)),
+_ => None,
+}",
+    ),
+    (
+        "rdex/src/function_probe/run.rs",
+        "let cause = match budget_refusal(&error) {
+Some((resource, limit, spent)) => EnvironmentCause::BudgetExhausted {
+operation: what,
+resource,
+limit,
+spent,
+},",
+    ),
+    (
+        "rdex/src/function_probe/run.rs",
+        "match budget_refusal(&error) {
+Some((resource, limit, spent)) => ProbeRefusal::BudgetExhausted {
+operation: what,
+resource,
+limit,
+spent,
+},",
+    ),
+    (
+        "rdex/src/function_probe/run.rs",
+        "let ending = if let Err(RunError::Engine(remu64::EmulatorError::BudgetExhausted {
+resource,
+limit,
+spent,
+})) = &outcome
+{
+ProbeEnding::BudgetExhausted {
+at: rip,
+resource: *resource,
+limit: *limit,
+spent: *spent,
+}",
+    ),
+    (
+        "rdex/src/function_probe/run.rs",
+        "ProbeEnding::BudgetExhausted { resource, limit, spent, at, .. } => findings.push(Refusal::degraded(",
+    ),
+];
+
+const OPERATION_REFUSAL_DECLARATION: &str = "#[non_exhaustive]
+BudgetExhausted {
+operation: &'static str,
+resource: crate::BudgetResource,
+limit: u64,
+spent: u64,
+},";
+
+/// Pin the budget refusal sites across the workspace. This is a conservative
+/// source audit, not a Rust parser: unfamiliar spellings fail for review.
 #[test]
 fn only_enforced_resources_construct_runtime_budget_refusals() {
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("remu64/ has a workspace root above it")
         .to_path_buf();
+    let sites: Vec<_> = ORIGINS.iter().chain(NON_ORIGINS).copied().collect();
+    let mut seen = vec![false; sites.len()];
+    let mut unexpected = Vec::new();
 
-    let mut found: Vec<String> = Vec::new();
     for tree in ["remu64/src", "rdex/src"] {
         let root = workspace.join(tree);
-        assert!(root.is_dir(), "{} is not a directory", root.display());
-        let mut files: Vec<PathBuf> = Vec::new();
+        let mut files = Vec::new();
         collect_rust_files(&root, &mut files);
-        assert!(
-            files.len() > 5,
-            "{tree}: the walk found only {} files, so it is not looking where it thinks it is",
-            files.len()
-        );
+        assert!(files.len() > 5, "{tree}: incomplete source walk");
         files.sort();
         for file in files {
             let text = fs::read_to_string(&file)
                 .unwrap_or_else(|e| panic!("could not read {}: {e}", file.display()));
             let relative = file
                 .strip_prefix(&workspace)
-                .unwrap_or(&file)
+                .expect("scanned path under the workspace")
                 .to_string_lossy()
                 .replace('\\', "/");
-            for (n, line) in text.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("//") {
-                    continue;
-                }
-                if trimmed.contains("BudgetExhausted") {
-                    if relative == "remu64/src/memory/host_payload.rs" {
-                        assert_eq!(
-                            text.lines().nth(n + 1).map(str::trim),
-                            Some("resource: BudgetResource::HostMemory,")
-                        );
-                    }
-                    if relative == "remu64/src/engine/wall_time_budget.rs" {
-                        assert_eq!(
-                            text.lines().nth(n + 1).map(str::trim),
-                            Some("resource: BudgetResource::WallTime,")
-                        );
-                    }
-                    if relative == "remu64/src/engine/call_budget.rs" {
-                        assert_eq!(
-                            text.lines().nth(n + 1).map(str::trim),
-                            Some("resource: BudgetResource::Calls,")
-                        );
-                    }
-                    if relative == "remu64/src/engine/instruction_budget.rs" {
-                        assert_eq!(
-                            text.lines().nth(n + 1).map(str::trim),
-                            Some("resource: BudgetResource::Instructions,")
-                        );
-                    }
-                    found.push(format!("{relative}:{}: {trimmed}", n + 1));
-                }
-            }
+            audit_budget_sites(&relative, &text, &sites, &mut seen, &mut unexpected);
         }
     }
 
-    let shapes: Vec<(&str, &str)> = found
+    let missing: Vec<_> = sites
         .iter()
-        .map(|line| {
-            let (location, shape) = line.split_once(": ").expect("a recorded source line");
-            let (path, _) = location.rsplit_once(':').expect("a source line number");
-            (path, shape)
-        })
+        .zip(seen)
+        .filter_map(|(site, seen)| (!seen).then_some(site))
         .collect();
-
-    assert_eq!(
-        shapes,
-        vec![
-            (
-                "remu64/src/engine/call_budget.rs",
-                "return Err(EmulatorError::BudgetExhausted {"
-            ),
-            (
-                "remu64/src/engine/host_refusal.rs",
-                "EmulatorError::BudgetExhausted {"
-            ),
-            (
-                "remu64/src/engine/instruction_budget.rs",
-                "return Err(EmulatorError::BudgetExhausted {"
-            ),
-            (
-                "remu64/src/engine/wall_time_budget.rs",
-                "return Err(EmulatorError::BudgetExhausted {"
-            ),
-            ("remu64/src/error.rs", "BudgetExhausted {"),
-            ("remu64/src/error.rs", "EmulatorError::BudgetExhausted {"),
-            (
-                "remu64/src/memory/host_payload.rs",
-                "Err(EmulatorError::BudgetExhausted {"
-            ),
-            (
-                "rdex/src/execution_controller.rs",
-                "e @ EmulatorError::BudgetExhausted { .. } => {",
-            ),
-            (
-                "rdex/src/winapi/exceptions.rs",
-                "error @ EmulatorError::BudgetExhausted { .. } => error,",
-            ),
-        ],
-        "Only the resource ledgers, declaration, Display and exact typed forwarding are allowed: {found:#?}"
+    assert!(
+        unexpected.is_empty() && missing.is_empty(),
+        "Unreviewed budget refusal sites: {unexpected:#?}; missing audited sites: {missing:#?}"
     );
+}
+
+fn audit_budget_sites(
+    path: &str,
+    text: &str,
+    sites: &[BudgetSite],
+    seen: &mut [bool],
+    unexpected: &mut Vec<String>,
+) {
+    let lines: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .enumerate()
+        .filter(|(_, line)| !line.starts_with("//"))
+        .collect();
+    let mut at = 0;
+    while let Some(&(number, line)) = lines.get(at) {
+        let approved = sites
+            .iter()
+            .zip(seen.iter_mut())
+            .find_map(|(&(file, code), seen)| {
+                if path != file || *seen {
+                    return None;
+                }
+                let len = code.lines().count();
+                let footprint = lines.get(at..at + len)?;
+                if footprint.iter().map(|(_, line)| *line).eq(code.lines()) {
+                    *seen = true;
+                    Some(len)
+                } else {
+                    None
+                }
+            });
+        if let Some(len) = approved {
+            at += len;
+        } else {
+            // Include the bare name so an imported/aliased or multi-line
+            // construction does not slip past a qualified-path test.
+            if line.contains("BudgetExhausted") {
+                unexpected.push(format!("{path}:{}: {line}", number + 1));
+            }
+            at += 1;
+        }
+    }
+}
+
+#[test]
+fn refusal_site_audit_does_not_confuse_origin_with_forwarding() {
+    fn check(path: &str, text: &str, sites: &[BudgetSite]) -> (Vec<bool>, Vec<String>) {
+        let mut seen = vec![false; sites.len()];
+        let mut unexpected = Vec::new();
+        audit_budget_sites(path, text, sites, &mut seen, &mut unexpected);
+        (seen, unexpected)
+    }
+
+    let (path, origin) = ORIGINS[0];
+    assert_eq!(check(path, origin, &ORIGINS[..1]), (vec![true], vec![]));
+    let wrong = origin.replace("BudgetResource::Calls", "BudgetResource::HostMemory");
+    assert_eq!(check(path, &wrong, &ORIGINS[..1]).0, [false]);
+    assert_eq!(check(path, &wrong, &ORIGINS[..1]).1.len(), 1);
+    let fake = "Ok(_) => E::BudgetExhausted { resource, limit, spent },";
+    let import = "use EmulatorError::BudgetExhausted as Fake;";
+    let (path, forwarding) = NON_ORIGINS
+        .iter()
+        .copied()
+        .find(|(path, code)| path.ends_with("exceptions.rs") && code.ends_with("=> error,"))
+        .expect("an owned forwarder to check");
+    let rule = [(path, forwarding)];
+    assert_eq!(check(path, forwarding, &rule), (vec![true], vec![]));
+    for impostor in [fake, import, forwarding] {
+        let near_forwarding = format!("{forwarding}\n{impostor}");
+        assert_eq!(check(path, &near_forwarding, &rule).1.len(), 1);
+    }
+    let reconstruction = forwarding.replace(
+        "=> error,",
+        "=> EmulatorError::BudgetExhausted { resource, limit, spent },",
+    );
+    assert_eq!(check(path, &reconstruction, &rule).0, [false]);
+    assert_eq!(check(path, &reconstruction, &rule).1.len(), 1);
+    assert_eq!(check("rdex/src/other.rs", forwarding, &rule).1.len(), 1);
 }
 
 /// Every `.rs` file under `root`, recursively, in no particular order.

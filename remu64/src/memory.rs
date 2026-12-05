@@ -1577,9 +1577,10 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
 /// # Ok::<(), remu64::EmulatorError>(())
 /// ```
 ///
-/// This layers memory only; it does not copy CPU state. A new overlay is not
-/// a member of the inner overlay's payload-budget family. If writers must
-/// share a ceiling, set it before forking and clone that family instead.
+/// This layers memory only; it does not copy CPU state. An overlay made with
+/// [`new`](Self::new) does not join the inner overlay's payload-budget family.
+/// To share a ceiling over both layers, set it before forking and use
+/// [`layer_with_shared_budget`](Self::layer_with_shared_budget).
 pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     base: T,
     /// The overlay's regions by start address. Shared between clones until one
@@ -1654,6 +1655,26 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
             page_filter: [0; FILTER_WORDS],
             last_hit: AtomicU64::new(NO_REGION),
         }
+    }
+
+    /// Freeze a clone of this checkpoint beneath a fresh, page-granular
+    /// overlay. `wrap_base` adapts the frozen checkpoint, for example to an
+    /// `Arc<dyn MemoryTrait>`; it should retain that checkpoint as the backing.
+    ///
+    /// An installed payload limit is shared by the new layer, the frozen
+    /// backing, and their clones. The frozen backing retains its own tickets;
+    /// the layer acquires tickets only for its own allocations. With no limit,
+    /// the layer behaves like [`Self::new`] over the same backing.
+    pub fn layer_with_shared_budget<B: MemoryTrait<PS>>(
+        &self,
+        wrap_base: impl FnOnce(Self) -> B,
+    ) -> CowMemory<B, PS>
+    where
+        T: Clone,
+    {
+        let mut layer = CowMemory::new(wrap_base(self.clone()));
+        layer.member = self.member.as_ref().map(cow_payload::Member::empty_layer);
+        layer
     }
 
     /// Reset the copy-on-write overlay, discarding all modifications

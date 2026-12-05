@@ -147,7 +147,18 @@ pub(super) fn install<'a>(
             return Err(refused(name, "its pointers have another size".into()));
         }
         let mapped = library.image.map_into(&mut engine.memory);
-        mapped.map_err(|e| refused(name, format!("{e:#}")))?;
+        mapped.map_err(|e| {
+            if matches!(
+                e.downcast_ref::<EmulatorError>(),
+                Some(EmulatorError::BudgetExhausted { .. })
+            ) {
+                // Forward the ledger's original error, not a reconstruction.
+                e.downcast::<EmulatorError>()
+                    .unwrap_or_else(|e| refused(name, format!("{e:#}")))
+            } else {
+                refused(name, format!("{e:#}"))
+            }
+        })?;
         if system {
             for (symbol, target) in &library.exports {
                 if !matches!(target, PeExportTarget::Address { .. }) && !symbol.starts_with('#') {

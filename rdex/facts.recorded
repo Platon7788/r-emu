@@ -1019,3 +1019,8 @@ baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 + limits::MAX_EXPORT_ENTRIES
 + limits::MAX_EXPORT_NAME_LENGTH
 + pe_image::mapped_data_directory
+
+version 42 additive 2026-12-05 (cumulative emulation budget and exhaustion resource)
+baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
++ remu64::budget::Budget
++ remu64::budget::BudgetResource

@@ -79,10 +79,11 @@ const MODULE_ALIGNMENT: u64 = 0x1_0000;
 #[derive(Clone, Default)]
 pub struct EmulateOptions {
     probe: ProbeOptions,
+    budget: Option<crate::Budget>,
 }
 
 impl EmulateOptions {
-    /// No cancel.
+    /// No cancel and no cumulative engine budget.
     pub fn new() -> Self {
         Self::default()
     }
@@ -90,6 +91,16 @@ impl EmulateOptions {
     /// Asked during the work; `true` ends it with [`ProbeRefusal::Cancelled`].
     pub fn with_cancel(mut self, cancel: CancelProbe) -> Self {
         self.probe = self.probe.with_cancel(cancel);
+        self
+    }
+
+    /// Set the engine's cumulative budget at environment creation, before
+    /// installing the Windows environment. The executor itself is built
+    /// first; its retained payload is charged when the budget is installed.
+    /// Passing these options to an existing environment's call or trace does
+    /// not reconfigure it. [`Call::limits`] still bounds each call separately.
+    pub fn with_budget(mut self, budget: crate::Budget) -> Self {
+        self.budget = Some(budget);
         self
     }
 }
@@ -546,7 +557,12 @@ impl<'p> EmulationEnvironment<'p> {
         image: &PeImage,
         options: &EmulateOptions,
     ) -> Result<Self, ProbeRefusal> {
-        let probe = ProbeEnvironment::new_with(process, image, &options.probe)?;
+        let probe = ProbeEnvironment::new_with_engine_budget(
+            process,
+            image,
+            &options.probe,
+            options.budget,
+        )?;
         Ok(Self {
             probe,
             saved: BTreeMap::new(),

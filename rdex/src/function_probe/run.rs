@@ -344,7 +344,9 @@ impl Snapshot {
         // page-granular overlay. Cloning the installed overlay directly
         // makes its first stack write copy the whole mapped stack region
         // (256 MiB on x64), even though only one page changed.
-        let mut memory = CowMemory::new(Arc::new(engine.memory.clone()) as VmMemory);
+        let mut memory = engine
+            .memory
+            .layer_with_shared_budget(|checkpoint| Arc::new(checkpoint) as VmMemory);
         // The overlay is a new one, and so is its record of what was stored in
         // the PEB: without one, a guest could not read back its own store.
         if let Some((base, _)) = peb {
@@ -421,15 +423,45 @@ impl Snapshot {
     }
 }
 
-fn not_ready(what: &str, error: impl std::fmt::Display) -> ProbeRefusal {
-    ProbeRefusal::EnvironmentNotReady(EnvironmentCause::Build {
-        message: format!("{what}: {error:#}"),
-    })
+fn budget_refusal(error: &anyhow::Error) -> Option<(crate::BudgetResource, u64, u64)> {
+    match error.downcast_ref::<remu64::EmulatorError>() {
+        Some(remu64::EmulatorError::BudgetExhausted {
+            resource,
+            limit,
+            spent,
+        }) => Some((*resource, *limit, *spent)),
+        _ => None,
+    }
 }
 
-fn frame_failure(what: &str, error: impl std::fmt::Display) -> ProbeRefusal {
-    ProbeRefusal::FrameSetup {
-        message: format!("{what}: {error:#}"),
+fn not_ready(what: &'static str, error: impl Into<anyhow::Error>) -> ProbeRefusal {
+    let error = error.into();
+    let cause = match budget_refusal(&error) {
+        Some((resource, limit, spent)) => EnvironmentCause::BudgetExhausted {
+            operation: what,
+            resource,
+            limit,
+            spent,
+        },
+        _ => EnvironmentCause::Build {
+            message: format!("{what}: {error:#}"),
+        },
+    };
+    ProbeRefusal::EnvironmentNotReady(cause)
+}
+
+fn frame_failure(what: &'static str, error: impl Into<anyhow::Error>) -> ProbeRefusal {
+    let error = error.into();
+    match budget_refusal(&error) {
+        Some((resource, limit, spent)) => ProbeRefusal::BudgetExhausted {
+            operation: what,
+            resource,
+            limit,
+            spent,
+        },
+        None => ProbeRefusal::FrameSetup {
+            message: format!("{what}: {error:#}"),
+        },
     }
 }
 
@@ -480,6 +512,15 @@ impl<'p> ProbeEnvironment<'p> {
         image: &PeImage,
         options: &ProbeOptions,
     ) -> Result<ProbeEnvironment<'p>, ProbeRefusal> {
+        Self::new_with_engine_budget(process, image, options, None)
+    }
+
+    pub(crate) fn new_with_engine_budget(
+        process: &'p dyn ProcessTrait,
+        image: &PeImage,
+        options: &ProbeOptions,
+        budget: Option<crate::Budget>,
+    ) -> Result<ProbeEnvironment<'p>, ProbeRefusal> {
         let checkpoint = Checkpoint::new(options.cancel());
         if checkpoint.poll() {
             return Err(ProbeRefusal::Cancelled);
@@ -495,6 +536,11 @@ impl<'p> ProbeEnvironment<'p> {
         };
         let mut executor =
             FunctionExecutor::new(process).map_err(|e| not_ready("building the executor", e))?;
+        if let Some(budget) = budget {
+            executor
+                .set_budget(budget)
+                .map_err(|e| not_ready("installing the engine budget", e))?;
+        }
         executor
             .install_windows_environment()
             .map_err(|e| not_ready("installing the Windows environment", e))?;
@@ -1389,7 +1435,21 @@ impl<'p> EnvState<'p> {
             .expect("installed")
             .state()
             .run_records;
-        let ending = if let Some(stop) = record.stop {
+        let ending = if let Err(RunError::Engine(remu64::EmulatorError::BudgetExhausted {
+            resource,
+            limit,
+            spent,
+        })) = &outcome
+        {
+            // Cancellation was handled above. A real refusal is not an
+            // earlier shim observation or a normal per-call stop.
+            ProbeEnding::BudgetExhausted {
+                at: rip,
+                resource: *resource,
+                limit: *limit,
+                spent: *spent,
+            }
+        } else if let Some(stop) = record.stop {
             match stop {
                 ProbeStop::Cancelled => return Err(ProbeRefusal::Cancelled),
                 ProbeStop::StepLimit => ProbeEnding::StepLimit {
@@ -1640,6 +1700,11 @@ impl<'p> EnvState<'p> {
             )),
             ProbeEnding::WorkLimit { bound, count, .. } => findings.push(Refusal::degraded(
                 subject, format!("the run reached the {bound:?} work bound at {count}: it was not seen to its end, and it is no verdict on the function"),
+                crate::diagnostics::PROBE_WORK_LIMIT,
+            )),
+            ProbeEnding::BudgetExhausted { resource, limit, spent, at, .. } => findings.push(Refusal::degraded(
+                subject,
+                format!("the environment's {resource:?} budget stopped at {at:#x}: {spent} against limit {limit} {}; no function result", resource.unit()),
                 crate::diagnostics::PROBE_WORK_LIMIT,
             )),
             ProbeEnding::EnvironmentRefused { what, .. } => findings.push(Refusal::note(

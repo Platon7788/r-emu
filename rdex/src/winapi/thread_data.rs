@@ -29,16 +29,23 @@ fn copy(
     let raw = module.raw_data_end - module.raw_data_start;
     for offset in (0..raw).step_by(page.len()) {
         let part = &mut page[..(raw - offset).min(0x1000) as usize];
-        if engine
-            .memory
-            .read(module.raw_data_start + offset, part)
-            .is_err()
-        {
-            return Ok(None);
+        match engine.memory.read(module.raw_data_start + offset, part) {
+            Ok(()) => {}
+            Err(error @ EmulatorError::BudgetExhausted { .. }) => return Err(error),
+            Err(_) => return Ok(None),
         }
         engine.memory.write(at + offset, part)?;
     }
     Ok(Some(at))
+}
+
+fn write_index(engine: &mut GuestEngine, address: u64, index: u32) -> Result<()> {
+    match engine.memory.write_code(address, &index.to_le_bytes()) {
+        Err(error @ EmulatorError::BudgetExhausted { .. }) => Err(error),
+        // A directory may name no usable index location. Keep tolerating
+        // that, but never treat running out of host payload as optional.
+        _ => Ok(()),
+    }
 }
 
 /// Give the thread at `teb` its copies for `modules`: their first addresses and
@@ -78,14 +85,51 @@ pub(crate) fn install(
         engine
             .memory
             .write(slot, &at.to_le_bytes()[..width as usize])?;
-        let written = engine
-            .memory
-            .write_code(module.index_address, &index.to_le_bytes());
-        // A directory may name no place for it, and then nothing reads it.
-        _ = written;
+        write_index(engine, module.index_address, index)?;
     }
     engine
         .memory
         .write_code(pointer, &array.to_le_bytes()[..width as usize])?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process_trait::VmMemory;
+    use remu64::{
+        BudgetResource, CowMemory, DEFAULT_PAGE_SIZE, EngineMode, OwnedMemory, Permission,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn optional_tls_index_keeps_budget_refusal_but_allows_an_absent_index() {
+        let index = DEFAULT_PAGE_SIZE;
+        let mut base = OwnedMemory::<DEFAULT_PAGE_SIZE>::new();
+        base.map(index, DEFAULT_PAGE_SIZE as usize, Permission::READ)
+            .unwrap();
+        let memory = CowMemory::new(Arc::new(base) as VmMemory);
+        let mut engine = GuestEngine::new_memory(EngineMode::Mode64, memory);
+        engine.memory.set_host_byte_limit(Some(0)).unwrap();
+        let refused = write_index(&mut engine, index, 7);
+        assert!(
+            matches!(
+                refused,
+                Err(EmulatorError::BudgetExhausted {
+                    resource: BudgetResource::HostMemory,
+                    limit: 0,
+                    spent: 0,
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(engine.memory.read_u32(index).unwrap(), 0);
+        engine
+            .memory
+            .set_host_byte_limit(Some(4 * DEFAULT_PAGE_SIZE))
+            .unwrap();
+        write_index(&mut engine, 3 * index, 7).unwrap();
+        write_index(&mut engine, index, 7).unwrap();
+        assert_eq!(engine.memory.read_u32(index).unwrap(), 7);
+    }
 }

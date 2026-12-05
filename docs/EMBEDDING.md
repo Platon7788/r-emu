@@ -318,12 +318,11 @@ the run wrote, freed memory included.
 
 ```rust
 # #[cfg(feature = "emulate")]
-# fn example() -> Result<(), rdex::function_probe::ProbeRefusal> {
-use rdex::emulate::{Arg, Call, EmulateOptions, EmulationEnvironment};
-use rdex::function_probe::{ProbeAbi, ProbeEnding};
+# fn example() -> Result<(), rdex::facts::ProbeRefusal> {
+use rdex::facts::{Arg, Call, EmulateOptions, EmulationEnvironment, ProbeAbi, ProbeEnding};
 # let (image, _, function) = rdex_downstream_smoke::example_image(false);
 // `image` is a PeProcess here; a MinidumpLoader and its module's PeImage work too.
-let options = EmulateOptions::new(); // `.with_cancel(probe)` to be able to stop it
+let options = EmulateOptions::new(); // optionally `.with_cancel(probe)`
 let mut env = EmulationEnvironment::new(&image, image.image(), &options)?;
 let run = env.call(&Call::new(function, ProbeAbi::Win64).arg(Arg::out(3)), &options)?;
 assert_eq!(run.ending, ProbeEnding::Returned);
@@ -333,6 +332,26 @@ assert_eq!(run.buffers[0], [7, 8, 9]);
 # #[cfg(feature = "emulate")]
 # example().unwrap();
 ```
+
+For an environment-wide ceiling, build an `rdex::facts::Budget` and pass
+`EmulateOptions::new().with_budget(budget)` to `EmulationEnvironment::new`.
+Match exhaustion resources with `rdex::facts::BudgetResource`.
+The constructor installs it after creating the executor but before installing
+Windows. The host-byte ceiling covers the installed payload and all live
+copy-on-write snapshots of this environment. Restoring a saved state does not
+reset cumulative instruction, API call or run-time usage; time spent building
+the environment is not charged to the engine's wall-time budget.
+
+This policy is not `Call::limits`, whose bounds and endings still apply to
+individual calls. If the engine exhausts its budget during execution, the
+report's `ProbeEnding::BudgetExhausted { at, resource, limit, spent, .. }`
+is not a return (`result` and `sp_delta` are `None`). A budget refusal while
+building the environment is `ProbeRefusal::EnvironmentNotReady` with an
+`EnvironmentCause::BudgetExhausted` cause. A budget refusal while preparing a
+call (frame, buffer, state write or TLS, for example) is
+`Err(ProbeRefusal::BudgetExhausted { operation, resource, limit, spent, .. })`
+and the call has not executed a guest instruction. Neither refusal yields a
+run report.
 
 - **Look at `ending` first.** `written`, `buffers` and `calls` are filled for every
   ending; `result` and `sp_delta` only for `Returned`. A decryptor that then calls an

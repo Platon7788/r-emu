@@ -928,6 +928,19 @@ pub enum ProbeEnding {
         /// The instruction.
         at: u64,
     },
+    /// The environment's cumulative engine budget stopped the run. This is
+    /// not a guest exception or a function return.
+    #[non_exhaustive]
+    BudgetExhausted {
+        /// The guest instruction pointer when the engine stopped.
+        at: u64,
+        /// The resource that refused further work.
+        resource: crate::BudgetResource,
+        /// The configured ceiling, in the resource's units.
+        limit: u64,
+        /// Observed usage when the engine stopped, in the same units.
+        spent: u64,
+    },
     /// `int 29h`, or a stepped-over cookie check's mismatch.
     #[non_exhaustive]
     FastFail {
@@ -1096,6 +1109,19 @@ pub enum ProbeRefusal {
         /// Why.
         reason: &'static str,
     },
+    /// The environment's budget refused call preparation, before any guest
+    /// instruction of this call. No run report or function result exists.
+    #[non_exhaustive]
+    BudgetExhausted {
+        /// The preparation operation that was refused.
+        operation: &'static str,
+        /// The resource that refused further work.
+        resource: crate::BudgetResource,
+        /// The configured ceiling, in the resource's units.
+        limit: u64,
+        /// Observed usage at refusal, in the same units.
+        spent: u64,
+    },
     /// This input's frame or sentinel words could not be laid out. The
     /// reusable environment itself is still valid.
     #[non_exhaustive]
@@ -1141,6 +1167,19 @@ pub enum EnvironmentCause {
     SentinelsMapped,
     /// No offset clears the poison range of every mapped address.
     PoisonMapped,
+    /// The cumulative budget refused an operation during environment build;
+    /// no guest call took place.
+    #[non_exhaustive]
+    BudgetExhausted {
+        /// The construction operation that was refused.
+        operation: &'static str,
+        /// The resource that refused further work.
+        resource: crate::BudgetResource,
+        /// The configured ceiling, in the resource's units.
+        limit: u64,
+        /// Observed usage at refusal, in the same units.
+        spent: u64,
+    },
     /// The executor, the Windows environment, the binding or the arena
     /// could not be built.
     #[non_exhaustive]

@@ -457,3 +457,42 @@ fn a_denied_second_page_leaves_the_writable_prefix_and_quota_untouched() {
     cow.read(62, &mut bytes).unwrap();
     assert_eq!(bytes, [1, 2, 3, 4]);
 }
+
+#[test]
+fn layered_checkpoint_and_all_its_writers_share_one_payload_ceiling() {
+    let mut source = empty();
+    source.set_host_byte_limit(Some(192)).unwrap();
+    source.map(0, P, Permission::ALL).unwrap();
+    let mut layer = source.layer_with_shared_budget(Arc::new);
+    assert_eq!(layer.host_byte_limit(), Some(192));
+    assert_eq!(layer.host_byte_usage(), Some(64));
+    assert_eq!(layer.overlay_regions().count(), 0);
+    assert!(layer.set_host_byte_limit(None).is_err());
+
+    layer.write_u8(0, 9).unwrap();
+    assert_eq!(source.read_u8(0).unwrap(), 0);
+    assert_eq!(source.host_byte_usage(), Some(128));
+    let saved = layer.clone();
+    layer.reset_to_base();
+    assert_eq!(layer.read_u8(0).unwrap(), 0);
+    assert_eq!(saved.read_u8(0).unwrap(), 9);
+    assert_eq!(layer.host_byte_usage(), Some(128));
+    refusal(layer.map(P as u64, 2 * P, Permission::ALL), 192);
+    assert!(!layer.is_mapped(P as u64));
+    drop(saved);
+    assert_eq!(source.host_byte_usage(), Some(64));
+    layer.map(P as u64, 2 * P, Permission::ALL).unwrap();
+    assert_eq!(source.host_byte_usage(), Some(192));
+}
+
+#[test]
+fn layering_an_unmetered_checkpoint_does_not_create_a_ceiling() {
+    let mut source = empty();
+    source.map(0, P, Permission::ALL).unwrap();
+    let mut layer = source.layer_with_shared_budget(Arc::new);
+    assert_eq!(layer.host_byte_limit(), None);
+    assert_eq!(layer.host_byte_usage(), Some(0));
+    layer.write_u8(1, 9).unwrap();
+    assert_eq!(source.read_u8(1).unwrap(), 0);
+    assert_eq!(layer.read_u8(1).unwrap(), 9);
+}

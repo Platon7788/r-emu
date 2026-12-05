@@ -21,8 +21,9 @@
 //! by building rustdoc itself, which takes minutes and is the gate's `api`
 //! step, not a unit test. Parsing `rdex/src/facts.rs` is milliseconds, and it
 //! is exact **because the parser accepts only what that file is allowed to
-//! contain**: comments, `pub use crate::<module>::{<names>};` (or
-//! `remu64::memory::…`), and one `pub const FACTS_VERSION: u32 = N;`.
+//! contain**: comments, `pub use crate::<module>::{<names>};` (or the
+//! allowed `remu64::memory` and `remu64::budget` items), and one
+//! `pub const FACTS_VERSION: u32 = N;`.
 //! Everything a looser parser would get wrong is refused by line number
 //! instead of guessed: a glob (`*`, whose set changes when the module
 //! changes, without this file changing), a name that is a `pub mod` of the
@@ -69,9 +70,11 @@ const XTASK_SOURCE: &str = include_str!("../../xtask/src/facts.rs");
 /// and one row per version.
 const HANDOFF: &str = include_str!("../../docs/VECTRE-HANDOFF.md");
 
-/// The one external module the facade may take items from: remu64's two
-/// memory types. Any wider prefix could re-export a module.
+/// The existing exception for remu64 memory items. A wider prefix could
+/// re-export a module.
 const EXTERNAL_PREFIX: &str = "remu64::memory::";
+/// Only the two policy/stop vocabulary types are allowed from this module.
+const BUDGET_PREFIX: &str = "remu64::budget::";
 
 /// What `facts.rs` re-exports, as record paths (`pe_image::PeImage`,
 /// `remu64::memory::Permission`), and the number it declares.
@@ -104,7 +107,7 @@ fn pub_mods_in(source: &str) -> BTreeSet<String> {
 }
 
 /// The real resolver: `a::b::` is `rdex/src/a/b.rs` or `rdex/src/a/b/mod.rs`,
-/// and `remu64::memory::` is `remu64/src/memory.rs`.
+/// and an allowed `remu64::<module>::` is in the remu64 crate instead.
 fn real_submodules(module: &str) -> Result<BTreeSet<String>, String> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let (root, relative) = match module.strip_prefix("remu64::") {
@@ -160,11 +163,11 @@ fn parse_use(statement: &str, line: usize, submodules: Submodules) -> Result<Vec
     };
     let module = if let Some(rest) = prefix.strip_prefix("crate::") {
         rest.to_string()
-    } else if prefix == EXTERNAL_PREFIX {
+    } else if prefix == EXTERNAL_PREFIX || prefix == BUDGET_PREFIX {
         prefix.to_string()
     } else {
         return Err(format!(
-            "line {line}: `{statement}` re-exports from `{prefix}`; the facade re-exports from `crate::<module>::` or `{EXTERNAL_PREFIX}` only"
+            "line {line}: `{statement}` re-exports from `{prefix}`, which is not an allowed facade source; use `crate::<module>::`, `{EXTERNAL_PREFIX}`, or the allowed `{BUDGET_PREFIX}` items"
         ));
     };
     let segments: Vec<&str> = module.trim_end_matches("::").split("::").collect();
@@ -182,6 +185,8 @@ fn parse_use(statement: &str, line: usize, submodules: Submodules) -> Result<Vec
         .map(|name| {
             if !is_identifier(name) {
                 Err(format!("line {line}: `{name}` in `{statement}` is not a plain item name; a glob, a rename or `self` would make the parsed set and the compiled set differ"))
+            } else if prefix == BUDGET_PREFIX && !matches!(name, "Budget" | "BudgetResource") {
+                Err(format!("line {line}: only `Budget` and `BudgetResource` may be re-exported from `{BUDGET_PREFIX}`, not `{name}`"))
             } else if modules.contains(name) {
                 Err(format!("line {line}: `{name}` in `{statement}` is a `pub mod` of `{module}`; a module re-exported under one name is a glob in effect, so its items are listed one by one"))
             } else {
@@ -754,6 +759,13 @@ fn the_root_path_items_vectre_names_are_the_facade_items() {
     let _: fn(remu64::Permission) -> rdex::facts::Permission = |x| x;
 }
 
+#[test]
+fn the_facade_budget_vocabulary_is_the_engine_vocabulary() {
+    // These are type assignments, independent of the pinned consumer-import list.
+    let _: rdex::facts::Budget = rdex::Budget::default();
+    let _: rdex::facts::BudgetResource = remu64::BudgetResource::Instructions;
+}
+
 // ── The checker, shown red on each change it exists to catch ──────────────
 
 const BASE: &str = "1111111111111111111111111111111111111111";
@@ -1009,18 +1021,9 @@ fn every_shape_the_parser_cannot_read_exactly_is_refused_by_line() {
         ("pub fn helper() {}", "is not a comment"),
         ("pub type Alias = u8;", "is not a comment"),
         ("pub mod inner {}", "is not a comment"),
-        (
-            "pub use super::a::Alpha;",
-            "`crate::<module>::` or `remu64::memory::` only",
-        ),
-        (
-            "pub use remu64::memory;",
-            "`crate::<module>::` or `remu64::memory::` only",
-        ),
-        (
-            "pub use remu64::Engine;",
-            "`crate::<module>::` or `remu64::memory::` only",
-        ),
+        ("pub use super::a::Alpha;", "not an allowed facade source"),
+        ("pub use remu64::memory;", "not an allowed facade source"),
+        ("pub use remu64::Engine;", "not an allowed facade source"),
         ("pub use crate::Frame;", "never from the crate root"),
         ("pub use crate::a::{b::{C}};", "nests braces"),
         ("pub use crate::other::Alpha;", "re-exported twice"),
@@ -1054,6 +1057,27 @@ fn the_real_resolver_sees_the_submodules_of_a_real_module() {
     );
     real_submodules("remu64::memory::").expect("remu64/src/memory.rs");
     assert!(real_submodules("no_such_module::").is_err());
+}
+
+#[test]
+fn only_the_named_engine_budget_items_can_enter_the_facade() {
+    let exported = parse_use(
+        "pub use remu64::budget::{Budget, BudgetResource};",
+        1,
+        &real_submodules,
+    )
+    .unwrap();
+    assert_eq!(
+        exported,
+        ["remu64::budget::Budget", "remu64::budget::BudgetResource"]
+    );
+    let error = parse_use("pub use remu64::budget::BudgetSpent;", 1, &real_submodules).unwrap_err();
+    assert!(
+        error.contains("only `Budget` and `BudgetResource`"),
+        "{error}"
+    );
+    assert!(parse_use("pub use remu64::budget::*;", 1, &real_submodules).is_err());
+    assert!(parse_use("pub use remu64::Budget;", 1, &real_submodules).is_err());
 }
 
 #[test]

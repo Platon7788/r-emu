@@ -36,6 +36,16 @@ pub(super) struct Member {
     tickets: Tickets,
 }
 impl Member {
+    /// A sibling with no payload of its own yet. Unlike a clone, it must not
+    /// keep the source overlay's tickets: its backing owns those tickets.
+    pub(super) fn empty_layer(&self) -> Self {
+        Self {
+            family: Arc::clone(&self.family),
+            members: Arc::clone(&self.members),
+            tickets: Arc::default(),
+        }
+    }
+
     pub(super) fn used(&self) -> u64 {
         self.family.used.load(Relaxed)
     }

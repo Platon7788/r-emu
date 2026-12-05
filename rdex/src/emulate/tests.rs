@@ -485,3 +485,199 @@ fn a_damaged_and_patched_image_runs_as_far_as_it_is_there() {
         assert!(last < base + 0x3000, "{last:#x}");
     }
 }
+
+#[test]
+fn saved_overlays_and_restored_origin_keep_the_installed_payload_in_one_family() {
+    use crate::{Budget, BudgetResource, EmulatorError};
+    use remu64::{Permission, memory::MemoryTrait};
+
+    // mov eax, 42; ret
+    let process = process(false, &[0xb8, 42, 0, 0, 0, 0xc3], None);
+    let entry = call(&process);
+    let default = EmulateOptions::new();
+    let installed = installed_payload(&process);
+    let limit = installed + 16 * PAGE;
+    let options = default.with_budget(Budget {
+        host_bytes: Some(limit),
+        ..Budget::default()
+    });
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    env.probe.state.restore();
+    let usage = |env: &mut EmulationEnvironment<'_>| {
+        let engine = env.probe.state.engine();
+        assert_eq!(engine.budget().host_bytes, Some(limit));
+        engine.budget_spent().unwrap().host_bytes
+    };
+    assert_eq!(usage(&mut env), installed);
+    let first = env.call(&entry, &options).unwrap();
+    assert_eq!(first.ending, ProbeEnding::Returned);
+    assert_eq!(first.result.unwrap().rax, 42);
+    let saved = env.save().unwrap();
+    let retained = usage(&mut env);
+    assert!(retained >= installed + PAGE);
+
+    env.probe.state.restore();
+    assert_eq!(usage(&mut env), retained);
+    let bytes = (limit - retained + PAGE) as usize;
+    let base = env.probe.state.place(&process, bytes as u64).unwrap();
+    let declined = env
+        .probe
+        .state
+        .engine()
+        .memory
+        .map(base, bytes, Permission::READ);
+    assert!(
+        matches!(declined, Err(EmulatorError::BudgetExhausted {
+        resource: BudgetResource::HostMemory, limit: actual, spent,
+    }) if actual == limit && spent == retained),
+        "{declined:?}"
+    );
+    assert_eq!(usage(&mut env), retained);
+
+    env.forget(saved);
+    assert_eq!(usage(&mut env), installed);
+    env.probe
+        .state
+        .engine()
+        .memory
+        .map(base, bytes, Permission::READ)
+        .unwrap();
+    assert_eq!(usage(&mut env), installed + bytes as u64);
+}
+
+fn installed_payload(process: &PeProcess) -> u64 {
+    let mut env =
+        EmulationEnvironment::new(process, process.image(), &EmulateOptions::new()).unwrap();
+    env.probe.state.engine().budget_spent().unwrap().host_bytes
+}
+
+fn payload_options(limit: u64) -> EmulateOptions {
+    EmulateOptions::new().with_budget(crate::facts::Budget {
+        host_bytes: Some(limit),
+        ..Default::default()
+    })
+}
+
+fn refused_before_guest(
+    env: &mut EmulationEnvironment<'_>,
+    input: &Call,
+    options: &EmulateOptions,
+    operation: &str,
+    ceiling: u64,
+) {
+    let error = env.call(input, options).unwrap_err();
+    assert!(
+        matches!(&error, ProbeRefusal::BudgetExhausted {
+        operation: where_, resource: crate::facts::BudgetResource::HostMemory,
+        limit, spent, ..
+    } if *where_ == operation && *limit == ceiling && *spent <= ceiling),
+        "{error:?}"
+    );
+    assert_eq!(
+        env.probe
+            .state
+            .engine()
+            .budget_spent()
+            .unwrap()
+            .instructions,
+        0
+    );
+    assert_eq!(env.save(), None);
+}
+
+#[test]
+fn frame_budget_refusal_is_distinct_from_install_and_runtime_in_both_guest_widths() {
+    let code = [0xB8, 42, 0, 0, 0, 0xC3]; // mov eax, 42; ret
+    for (wide, operation) in [
+        (false, "laying the 32-bit frame"),
+        (true, "laying the Win64 frame"),
+    ] {
+        let process = process(wide, &code, None);
+        let input = call(&process);
+        let installed = installed_payload(&process);
+        let options = payload_options(installed);
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        refused_before_guest(&mut env, &input, &options, operation, installed);
+        drop(env);
+
+        let roomy = payload_options(installed + 16 * PAGE);
+        let mut env = EmulationEnvironment::new(&process, process.image(), &roomy).unwrap();
+        let run = env.call(&input, &roomy).unwrap();
+        assert_eq!(run.ending, ProbeEnding::Returned);
+        assert_eq!(run.result.unwrap().rax, 42);
+    }
+}
+
+#[test]
+fn a_buffer_or_state_write_can_be_refused_before_any_guest_instruction() {
+    let process = process(false, &[0xB8, 42, 0, 0, 0, 0xC3], None);
+    let input = call(&process);
+    let limit = installed_payload(&process) + 16 * PAGE;
+    let options = payload_options(limit);
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    let stack = env.probe.state.engine().reg_read(remu64::Register::RSP);
+    let target = (stack & !(PAGE - 1)) - 64 * PAGE;
+    let bytes = (32 * PAGE) as usize;
+    let cases = [
+        (
+            input.clone().arg(Arg::out(bytes)),
+            "laying an argument buffer",
+        ),
+        (
+            input.clone().write(target, vec![1; bytes]),
+            "writing into the state",
+        ),
+    ];
+    for (test, operation) in cases {
+        refused_before_guest(&mut env, &test, &options, operation, limit);
+    }
+    let run = env.call(&input, &options).unwrap();
+    assert_eq!(run.ending, ProbeEnding::Returned);
+    assert_eq!(run.result.unwrap().rax, 42);
+}
+
+#[test]
+fn tls_payload_refusal_is_typed_before_guest_entry() {
+    let data_base = fixture::PREFERRED_BASE_32 as u32 + fixture::DATA_RVA;
+    let raw = data_base + 0x100;
+    let raw_len = 32 * PAGE as u32;
+    let index = data_base + 0x40;
+    let mut data = vec![0; (raw_len + 0x100) as usize];
+    // IMAGE_TLS_DIRECTORY32: raw start/end, index, no callbacks or zero fill.
+    for (slot, word) in data
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([raw, raw + raw_len, index])
+    {
+        *slot = word.to_le_bytes();
+    }
+    let bytes = Fixture::x86()
+        .section(Section::text(vec![0xB8, 42, 0, 0, 0, 0xC3]))
+        .section(Section::data(data))
+        .size_of_image(0x40000)
+        .directory(9, fixture::DATA_RVA, 24)
+        .build();
+    let process = PeProcess::from_bytes("tls-budget.dll", &bytes).unwrap();
+    let tls = process.image().tls_directory().unwrap().unwrap();
+    assert_eq!(tls.template_size(), Some(u64::from(raw_len)));
+    let input = call(&process);
+    let installed = installed_payload(&process);
+    let limit = installed + 16 * PAGE;
+    let options = payload_options(limit);
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    refused_before_guest(
+        &mut env,
+        &input,
+        &options,
+        "laying out thread-local data",
+        limit,
+    );
+    drop(env);
+
+    let roomy = payload_options(installed + 128 * PAGE);
+    let mut env = EmulationEnvironment::new(&process, process.image(), &roomy).unwrap();
+    let run = env.call(&input, &roomy).unwrap();
+    assert_eq!(run.ending, ProbeEnding::Returned);
+    assert_eq!(run.result.unwrap().rax, 42);
+}
