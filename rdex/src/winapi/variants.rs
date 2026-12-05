@@ -2,7 +2,7 @@
 
 use remu64::Result;
 
-use super::units::{encoded, read};
+use super::units::read;
 use super::world::Row;
 use super::{ApiCall, ShimAbi, probe_work};
 
@@ -18,20 +18,43 @@ const ARRAY: u16 = 0x2000;
 /// The content is someone else's.
 const BY_REFERENCE: u16 = 0x4000;
 
-/// Make a text of `bytes`. Its length is before it.
-fn make(call: &mut ApiCall<'_>, bytes: &[u8]) -> Result<u64> {
+/// Make a text of `size` bytes from `from`, or of zeros. Its length is before it.
+fn make(call: &mut ApiCall<'_>, mut from: u64, size: u64) -> Result<u64> {
     let before = call.teb_layout().pointer_bytes();
     let (engine, state) = call.split();
-    let size = before + bytes.len() as u64 + 2;
-    let Some(block) = state.heap.allocate(engine, size, false)? else {
+    let Some(block) = state.heap.allocate(engine, before + size + 2, true)? else {
         return Ok(0);
     };
     let at = block + before;
-    call.write_u32(at - 4, bytes.len() as u32)?;
-    let mut all = bytes.to_vec();
-    all.extend_from_slice(&[0; 2]);
-    probe_work::write(call.engine(), at, &all)?;
+    call.write_u32(at - 4, size as u32)?;
+    let (mut to, end) = (at, at + size);
+    let mut part = [0; 4096];
+    while from != 0 && to < end {
+        let part = &mut part[..(end - to).min(4096) as usize];
+        probe_work::read(call.engine_ref(), from, part)?;
+        probe_work::write(call.engine(), to, part)?;
+        from += part.len() as u64;
+        to += part.len() as u64;
+    }
     Ok(at)
+}
+
+/// Make a copy of the text at `from`, which ends with a zero.
+fn make_from(call: &mut ApiCall<'_>, from: u64) -> Result<u64> {
+    let size = read(call, from, true)?.len() as u64 * 2;
+    make(call, from, size)
+}
+
+/// Make a text whose length in units of `width` is in argument `index + 1`.
+fn make_sized(call: &mut ApiCall<'_>, index: usize, width: u64) -> Result<u64> {
+    let (from, size) = (
+        call.arg(index)?,
+        u64::from(call.arg_u32(index + 1)?) * width,
+    );
+    match u32::try_from(size) {
+        Ok(_) => make(call, from, size),
+        Err(_) => Ok(0),
+    }
 }
 
 fn forget(call: &mut ApiCall<'_>, at: u64) -> Result<()> {
@@ -46,44 +69,21 @@ fn forget(call: &mut ApiCall<'_>, at: u64) -> Result<()> {
 fn allocate(call: &mut ApiCall<'_>) -> Result<u64> {
     match call.arg(0)? {
         0 => Ok(0),
-        at => {
-            let text = read(call, at, true)?;
-            make(call, &encoded(&text, true))
-        }
+        at => make_from(call, at),
     }
-}
-
-/// The text of argument `index`, whose length in units of `width` is in the next one.
-/// Without one, zeros.
-fn sized(call: &mut ApiCall<'_>, index: usize, width: usize) -> Result<Vec<u8>> {
-    let (mut at, size) = (call.arg(index)?, call.arg_u32(index + 1)? as usize * width);
-    let (mut bytes, mut part) = (Vec::new(), [0; 4096]);
-    while bytes.len() < size {
-        let part = &mut part[..(size - bytes.len()).min(4096)];
-        if at != 0 {
-            probe_work::read(call.engine_ref(), at, part)?;
-            at += part.len() as u64;
-        } else {
-            probe_work::access(part.len() as u64 / 8)?;
-        }
-        bytes.extend_from_slice(part);
-    }
-    Ok(bytes)
 }
 
 /// `INT SysReAllocString(BSTR *, const OLECHAR *)`, and with a length.
 fn replace(call: &mut ApiCall<'_>, has_length: bool) -> Result<u64> {
     let place = call.arg(0)?;
     let before = call.read_pointer(place)?;
-    let bytes = match has_length {
-        true => sized(call, 1, 2)?,
+    let made = match has_length {
+        true => make_sized(call, 1, 2)?,
         false => {
-            let at = call.arg(1)?;
-            let text = read(call, at, true)?;
-            encoded(&text, true)
+            let from = call.arg(1)?;
+            make_from(call, from)?
         }
     };
-    let made = make(call, &bytes)?;
     if made == 0 {
         return Ok(0);
     }
@@ -159,12 +159,8 @@ fn copy(call: &mut ApiCall<'_>) -> Result<u64> {
     if kind == TEXT {
         let text = call.read_pointer(from + CONTENT)?;
         if text != 0 {
-            let mut own = Vec::new();
-            let length = u64::from(call.read_u32(text - 4)?);
-            for at in (0..length).map(|n| text + n) {
-                own.push(probe_work::read_u8(call.engine_ref(), at)?);
-            }
-            let copy = make(call, &own)?;
+            let length = call.read_u32(text - 4)?;
+            let copy = make(call, text, length.into())?;
             if copy == 0 {
                 return Ok(OUT_OF_MEMORY);
             }
@@ -182,12 +178,10 @@ fn copy(call: &mut ApiCall<'_>) -> Result<u64> {
 pub(super) const HANDLERS: &[Row] = &[
     ("SysAllocString", ShimAbi::stdcall(1), allocate),
     ("SysAllocStringLen", ShimAbi::stdcall(2), |call| {
-        let bytes = sized(call, 0, 2)?;
-        make(call, &bytes)
+        make_sized(call, 0, 2)
     }),
     ("SysAllocStringByteLen", ShimAbi::stdcall(2), |call| {
-        let bytes = sized(call, 0, 1)?;
-        make(call, &bytes)
+        make_sized(call, 0, 1)
     }),
     ("SysReAllocString", ShimAbi::stdcall(2), |call| {
         replace(call, false)
