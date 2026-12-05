@@ -30,6 +30,7 @@ mod addresses;
 mod atoms;
 mod attributes;
 pub(super) mod back_calls;
+mod clipboard;
 mod com;
 pub(super) mod crypto;
 pub(super) mod descriptors;
@@ -38,9 +39,11 @@ mod disk;
 mod drives;
 mod environment;
 pub(super) mod file_versions;
+mod hooks;
 mod http;
 pub(super) mod injection;
 mod jobs;
+mod keyboard;
 pub(super) mod languages;
 #[cfg(feature = "emulate")]
 mod libraries;
@@ -181,6 +184,8 @@ pub struct World {
     /// Servers it can reach, as `name:port` or `name:port/page`, and what each one sends. Without any, it
     /// has no network.
     pub servers: BTreeMap<String, Vec<u8>>,
+    /// The text on its clipboard.
+    pub clipboard: Option<String>,
 }
 
 /// Where a library given to a [`World`] was in memory.
@@ -235,6 +240,12 @@ impl World {
     /// its headers: `HTTP/1.1 200 OK` and so on. One of `https` (443) sends the same.
     pub fn with_server(mut self, place: impl Into<String>, sends: impl Into<Vec<u8>>) -> Self {
         self.servers.insert(place.into(), sends.into());
+        self
+    }
+
+    /// Put a text on the clipboard.
+    pub fn with_clipboard(mut self, text: impl Into<String>) -> Self {
+        self.clipboard = Some(text.into());
         self
     }
 
@@ -312,6 +323,8 @@ pub(crate) struct WorldState {
     atoms: atoms::Atoms,
     services: services::Services,
     windows: windows::Windows,
+    clipboard: clipboard::Clipboard,
+    hooks: hooks::Hooks,
     pub back_calls: back_calls::BackCalls,
     /// Whether the libraries are told of it: `TerminateProcess` does not.
     ends_libraries: bool,
@@ -366,6 +379,7 @@ impl WorldState {
             registry: self.registry.named(),
             processes: self.processes.named(),
             connections: self.network.named(),
+            clipboard: self.clipboard.left(),
             libraries: self.libraries,
         }
     }
@@ -380,6 +394,7 @@ pub struct Left {
     pub registry: Vec<WorldRegistry>,
     pub processes: Vec<WorldProcess>,
     pub connections: Vec<WorldConnection>,
+    pub clipboard: Option<String>,
     pub libraries: Vec<WorldLibrary>,
 }
 
@@ -406,6 +421,11 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         pipes::ROWS,
         transfers::ROWS,
         attributes::ROWS,
+        keyboard::ROWS,
+        keyboard::PAIRS,
+        clipboard::ROWS,
+        hooks::ROWS,
+        hooks::PAIRS,
         services::ROWS,
         services::PAIRS,
         disk::links::ROWS,
@@ -588,6 +608,8 @@ pub(crate) fn install<'a>(
         atoms: atoms::Atoms::default(),
         services: services::Services::default(),
         windows: windows::Windows::default(),
+        clipboard: clipboard::Clipboard::new(own.clipboard.clone()),
+        hooks: hooks::Hooks::default(),
         back_calls: back_calls::BackCalls::default(),
         ends_libraries: false,
     };

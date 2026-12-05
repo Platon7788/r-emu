@@ -482,6 +482,7 @@ fn with_a_world(
         );
         let world = World::default()
             .with_file(r"C:\given.txt", "given")
+            .with_clipboard("copied")
             .with_server("example.com:80", "page")
             .with_server("example.com:80/page", "HTTP/1.1 200 OK\r\n\r\nthe page")
             .with_server("example.com:443", "HTTP/1.1 201 Made\r\n\r\nsecret")
@@ -3796,5 +3797,98 @@ fn a_program_opens_others_as_a_click_does() {
     for (_, run) in with_a_world("y_opens", &apis, ProbeEnding::Returned) {
         assert_eq!(numbers(&run), [1, 1, 1, 0, 2, 2]);
         assert_eq!(run.processes[0].command, "given.txt");
+    }
+}
+
+#[test]
+fn a_program_changes_the_clipboard() {
+    let apis = [
+        "OpenClipboard",
+        "GetClipboardData",
+        "EmptyClipboard",
+        "SetClipboardData",
+        "CloseClipboard",
+    ];
+    for (build, run) in with_a_world("z_pastes", &apis, ProbeEnding::Returned) {
+        let copied = u32::from_le_bytes(*b"copi");
+        assert_eq!(numbers(&run), [1, copied, 1, 1], "{}", build.name);
+        assert_eq!(run.clipboard.as_deref(), Some("other"), "{}", build.name);
+    }
+    let apis = [
+        "OpenClipboard",
+        "EnumClipboardFormats",
+        "CountClipboardFormats",
+        "IsClipboardFormatAvailable",
+        "GetClipboardOwner",
+        "GetClipboardSequenceNumber",
+        "AddClipboardFormatListener",
+        "RemoveClipboardFormatListener",
+    ];
+    for (_, run) in with_a_world("z_formats", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 0xD10, 4, 1, 0, 1, 0, 0]);
+        assert_eq!(run.clipboard, None);
+    }
+}
+
+#[test]
+fn a_program_listens_to_keys_and_presses_them() {
+    let listens = [
+        "SetWindowsHookExA",
+        "SetWindowsHookExW",
+        "CallNextHookEx",
+        "UnhookWindowsHookEx",
+        "RegisterRawInputDevices",
+        "GetRawInputData",
+    ];
+    for (_, run) in with_a_world("z_listens", &listens, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 0, 1, 0, 1404, 1, u32::MAX]);
+    }
+    let presses = ["SendInput", "keybd_event", "mouse_event", "BlockInput"];
+    for (_, run) in with_a_world("z_presses", &presses, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [2, 0, 1]);
+    }
+}
+
+#[test]
+fn a_program_knows_what_keys_mean() {
+    let names = [
+        "GetKeyboardState",
+        "MapVirtualKeyA",
+        "MapVirtualKeyW",
+        "GetKeyNameTextA",
+        "GetKeyNameTextW",
+        "VkKeyScanA",
+        "VkKeyScanW",
+    ];
+    for (_, run) in with_a_world("z_names_keys", &names, ProbeEnding::Returned) {
+        let enter = u32::from_le_bytes(*b"Ente");
+        assert_eq!(
+            numbers(&run),
+            [0x1F, 0x41, 5, enter, 4, u32::from(b' '), 0x141, 0x131]
+        );
+    }
+    let types = [
+        "GetKeyboardLayout",
+        "ToUnicode",
+        "ToAscii",
+        "GetKeyboardLayoutList",
+        "GetKeyboardLayoutNameA",
+        "GetKeyboardLayoutNameW",
+    ];
+    let (a, mark, four) = (u32::from(b'A'), u32::from(b'!'), u32::from(b'4') + 1);
+    for (_, run) in with_a_world("z_types", &types, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, a, 1, mark, 1, 1, four, four]);
+    }
+    let so = [
+        "GetKeyboardLayout",
+        "ToUnicodeEx",
+        "ToAsciiEx",
+        "MapVirtualKeyExA",
+        "MapVirtualKeyExW",
+        "VkKeyScanExA",
+        "VkKeyScanExW",
+    ];
+    for (_, run) in with_a_world("z_types_so", &so, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, a + 32, 1, 0x31, 0x1E, a, 0x141, 0x41]);
     }
 }

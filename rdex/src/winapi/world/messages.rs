@@ -7,7 +7,7 @@ use remu64::Result;
 use super::windows::{
     self, End, INVALID_WINDOW, SCREEN, Step, known, talk, tell, thread_of, window,
 };
-use super::{Row, encode, grow, text_at, world_of};
+use super::{Row, encode, grow, hooks, text_at, world_of};
 use crate::winapi::clock::{self, TICKS_PER_MILLISECOND};
 use crate::winapi::record::Record;
 use crate::winapi::threads::For;
@@ -157,20 +157,25 @@ fn post(call: &mut ApiCall<'_>, _: bool) -> Result<u64> {
     if message[0] == EVERYONE {
         return Err(call.fail("a message for every window is not modelled"));
     }
-    let thread = match message[0] {
-        0 => thread_of(call)?,
-        _ => {
-            let Some(window) = known(call, 0)? else {
-                return Ok(0);
-            };
-            let own = &world_of(call).windows.all[&window];
-            if own.procedure == 0 {
-                return Ok(1);
-            }
-            own.owner.1
+    if message[0] == 0 {
+        let thread = thread_of(call)?;
+        return post_to(call, thread, message);
+    }
+    if known(call, 0)?.is_none() {
+        return Ok(0);
+    }
+    post_to_window(call, message)
+}
+
+/// Post to a window, if it is there and the program's.
+pub(super) fn post_to_window(call: &mut ApiCall<'_>, message: [u64; 4]) -> Result<u64> {
+    match world_of(call).windows.all.get(&message[0]) {
+        Some(own) if own.procedure != 0 => {
+            let thread = own.owner.1;
+            post_to(call, thread, message)
         }
-    };
-    post_to(call, thread, message)
+        _ => Ok(1),
+    }
 }
 
 /// `BOOL PostThreadMessage(DWORD, UINT, WPARAM, LPARAM)`.
@@ -229,6 +234,7 @@ fn next(call: &mut ApiCall<'_>, waits: bool) -> Result<u64> {
         };
         call.engine().cpu.tsc = due;
     };
+    hooks::refuse(call, &[hooks::TAKEN])?;
     let mut record = Record::new(&call.teb_layout());
     record.pointers(&[found.window]);
     record.numbers(&[found.kind]);

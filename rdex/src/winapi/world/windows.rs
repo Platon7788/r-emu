@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use remu64::Result;
 
+use super::hooks;
 use super::messages::Queues;
 use super::{Row, allocate, grow, text_at, world_of};
 use crate::winapi::record::Record;
@@ -137,7 +138,7 @@ pub(super) struct Windows {
     classes: Vec<Class>,
     pub all: BTreeMap<u64, Window>,
     made: u64,
-    active: u64,
+    pub active: u64,
     pub queues: Queues,
 }
 
@@ -210,6 +211,11 @@ impl Windows {
             next = own.is_child().then_some(own.parent);
         }
         corner
+    }
+
+    /// Whether a thread of others has windows.
+    pub fn has_thread(&self, thread: u64) -> bool {
+        self.all.values().any(|own| own.owner.1 == thread)
     }
 
     fn message(&self, window: u64, kind: u32, wide: u64, long: u64) -> Step {
@@ -316,6 +322,7 @@ pub(super) fn tell(
     steps: impl Into<VecDeque<Step>>,
     end: End,
 ) -> Result<u64> {
+    hooks::refuse(call, &hooks::TOLD)?;
     let memory = if let End::Made(_, memory) = end {
         memory
     } else {

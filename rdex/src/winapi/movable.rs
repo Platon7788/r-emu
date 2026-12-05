@@ -76,6 +76,11 @@ pub(super) fn free(call: &mut ApiCall<'_>, handle: u64) -> bool {
     state.heap.free(handle - width)
 }
 
+/// Where a movable block is.
+pub(super) fn block(call: &ApiCall<'_>, handle: u64) -> Option<u64> {
+    Some(call.state().movable.get(&handle)?.block)
+}
+
 /// How many bytes a movable block has.
 pub(super) fn size(call: &ApiCall<'_>, handle: u64) -> Option<u64> {
     let state = call.state();

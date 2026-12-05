@@ -487,6 +487,11 @@ fn files_are_asked_for_through_ntdll() {
 }
 
 #[test]
+fn programs_know_the_keyboard() {
+    compare("keyboard");
+}
+
+#[test]
 fn programs_see_services() {
     compare("services");
 }

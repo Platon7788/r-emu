@@ -345,6 +345,8 @@ pub struct Emulated {
     pub processes: Vec<WorldProcess>,
     /// Who the program connected to or asked the address of, in order.
     pub connections: Vec<WorldConnection>,
+    /// The text it left on the clipboard, if it changed it.
+    pub clipboard: Option<String>,
     /// The libraries the world gave it. Their own work, starting included, is in
     /// the lists of this result too; these addresses tell it apart.
     pub libraries: Vec<WorldLibrary>,
@@ -913,6 +915,7 @@ impl<'p> EmulationEnvironment<'p> {
             registry: Vec::new(),
             processes: Vec::new(),
             connections: Vec::new(),
+            clipboard: None,
             libraries: Vec::new(),
             result,
             sp_delta: report.callee_pop(),
@@ -947,6 +950,7 @@ impl<'p> EmulationEnvironment<'p> {
             emulated.registry = left.registry;
             emulated.processes = left.processes;
             emulated.connections = left.connections;
+            emulated.clipboard = left.clipboard;
             emulated.libraries = left.libraries;
         }
         let watched = Watched {

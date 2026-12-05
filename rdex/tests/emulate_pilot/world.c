@@ -3182,3 +3182,111 @@ EXPORT y_opens(unsigned char *out) {
     n[5] = (DWORD)(ULONG_PTR)w.hInstApp;
     return 1;
 }
+
+/* The clipboard: what is there, and something else instead. */
+EXPORT z_pastes(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HGLOBAL own = GlobalAlloc(GMEM_MOVEABLE, 8);
+    const char *text;
+    n[0] = OpenClipboard(NULL);
+    text = GlobalLock(GetClipboardData(CF_TEXT));
+    n[1] = text == NULL ? 0 : *(DWORD *)text;
+    EmptyClipboard();
+    lstrcpyA(GlobalLock(own), "other");
+    GlobalUnlock(own);
+    n[2] = SetClipboardData(CF_TEXT, own) == own;
+    n[3] = CloseClipboard();
+    return 1;
+}
+
+EXPORT z_formats(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = OpenClipboard(NULL);
+    n[1] = EnumClipboardFormats(0);
+    n[1] = n[1] << 8 | EnumClipboardFormats(n[1]);
+    n[2] = CountClipboardFormats();
+    n[3] = IsClipboardFormatAvailable(CF_TEXT);
+    n[4] = GetClipboardOwner() != NULL;
+    n[5] = GetClipboardSequenceNumber() != 0;
+    n[6] = AddClipboardFormatListener(NULL);
+    n[7] = RemoveClipboardFormatListener(NULL);
+    return 1;
+}
+
+/* What writes keys down, and what presses them. */
+static LRESULT CALLBACK z_hook(int code, WPARAM wide, LPARAM about) {
+    return CallNextHookEx(NULL, code, wide, about);
+}
+
+EXPORT z_listens(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HHOOK own = SetWindowsHookExA(WH_KEYBOARD_LL, z_hook, NULL, 0);
+    HHOOK wide = SetWindowsHookExW(WH_MOUSE, z_hook, NULL, GetCurrentThreadId());
+    RAWINPUTDEVICE device = {1, 6, 0, NULL};
+    UINT size = 0;
+    n[0] = own != NULL && wide != NULL && own != wide;
+    n[1] = (DWORD)z_hook(0, 0, 0);
+    n[2] = UnhookWindowsHookEx(own);
+    n[3] = UnhookWindowsHookEx(own);
+    n[4] = GetLastError();
+    n[5] = RegisterRawInputDevices(&device, 1, sizeof device);
+    n[6] = GetRawInputData(NULL, RID_INPUT, NULL, &size, sizeof(RAWINPUTHEADER));
+    return 1;
+}
+
+EXPORT z_presses(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static INPUT key[2] = {{INPUT_KEYBOARD}, {INPUT_KEYBOARD}};
+    n[0] = SendInput(2, key, sizeof *key);
+    n[1] = SendInput(2, key, 3);
+    keybd_event('A', 0, 0, 0);
+    mouse_event(MOUSEEVENTF_MOVE, 1, 1, 0, 0);
+    n[2] = BlockInput(TRUE);
+    return 1;
+}
+
+EXPORT z_names_keys(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static BYTE keys[256];
+    char name[16];
+    WCHAR wide[16];
+    n[0] = GetKeyboardState(keys);
+    n[0] += MapVirtualKeyA('A', MAPVK_VK_TO_VSC);
+    n[1] = MapVirtualKeyW(0x1E, MAPVK_VSC_TO_VK);
+    n[2] = GetKeyNameTextA(0x1C0000, name, 16);
+    n[3] = *(DWORD *)name;
+    n[4] = GetKeyNameTextW(0x11C0000, wide, 5);
+    n[5] = wide[3];
+    n[6] = (WORD)VkKeyScanA('A');
+    n[7] = (WORD)VkKeyScanW(L'!');
+    return 1;
+}
+
+EXPORT z_types(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static BYTE keys[256];
+    HKL own = GetKeyboardLayout(0), all[2];
+    char name[KL_NAMELENGTH];
+    WCHAR wide[KL_NAMELENGTH];
+    keys[VK_SHIFT] = 0x80;
+    n[0] = ToUnicode('A', 0x1E, keys, (WCHAR *)&n[1], 2, 0);
+    n[2] = ToAscii('1', 2, keys, (WORD *)&n[3], 0);
+    n[4] = GetKeyboardLayoutList(2, all);
+    n[5] = all[0] == own;
+    n[6] = GetKeyboardLayoutNameA(name) + name[5];
+    n[7] = GetKeyboardLayoutNameW(wide) + wide[5];
+    return 1;
+}
+
+EXPORT z_types_so(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static BYTE keys[256];
+    HKL own = GetKeyboardLayout(0);
+    n[0] = ToUnicodeEx('A', 0x1E, keys, (WCHAR *)&n[1], 2, 0, own);
+    n[2] = ToAsciiEx('1', 2, keys, (WORD *)&n[3], 0, own);
+    n[4] = MapVirtualKeyExA('A', MAPVK_VK_TO_VSC, own);
+    n[5] = MapVirtualKeyExW('A', MAPVK_VK_TO_CHAR, own);
+    n[6] = (WORD)VkKeyScanExA('A', own);
+    n[7] = (WORD)VkKeyScanExW(L'a', own);
+    return 1;
+}
