@@ -360,7 +360,7 @@ fn get_proc_address_returns_a_trampoline_and_calling_it_dispatches() {
 fn get_proc_address_fails_loudly_for_a_name_nothing_is_registered_under() {
     let mut executor = executor();
     let get_proc_address = trampoline(&mut executor, "GetProcAddress");
-    write_c_string(&mut executor, DATA, "CreateRemoteThreadEx");
+    write_c_string(&mut executor, DATA, "NoSuchFunction");
 
     let body = assemble(|a| {
         a.sub(rsp, 0x28)?;
@@ -374,7 +374,7 @@ fn get_proc_address_fails_loudly_for_a_name_nothing_is_registered_under() {
 
     let error = run(&mut executor, &body).unwrap_err().to_string();
     assert!(
-        error.contains("CreateRemoteThreadEx"),
+        error.contains("NoSuchFunction"),
         "an unresolvable export must be named in the failure, not turned into a null the guest \
          silently branches on, but the error said: {}",
         error

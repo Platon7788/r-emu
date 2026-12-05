@@ -87,7 +87,7 @@ API unsigned __int64 probe_heap(unsigned char* out) {
 API void* probe_heap_pointer(void) {return HeapAlloc(GetProcessHeap(),0,8);}
 /* Fixed unmodelled name: the Rust oracle asserts it is absent from
  * implemented_names(), by name, rather than picking a current gap. */
-API unsigned int probe_unmodelled(void) {return GetCurrentProcessorNumber();}
+API unsigned int probe_unmodelled(void) {return GetSystemRegistryQuota(0,0);}
 API unsigned int probe_div0(volatile unsigned int* p) {return 123u / *p;}
 API unsigned int probe_native_fault(void) {
     volatile unsigned int zero=0;

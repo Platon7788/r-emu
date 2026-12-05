@@ -581,8 +581,8 @@ mod comparison {
             !WindowsEnvironment::new(0)
                 .implemented_names()
                 .iter()
-                .any(|n| n.eq_ignore_ascii_case("GetCurrentProcessorNumber")),
-            "fixed probe_unmodelled import GetCurrentProcessorNumber acquired a shim; replace the fixture's fixed source deliberately"
+                .any(|n| n.eq_ignore_ascii_case("GetSystemRegistryQuota")),
+            "fixed probe_unmodelled import GetSystemRegistryQuota acquired a shim; replace the fixture's fixed source deliberately"
         );
         for wide in [true, false] {
             let child = if wide {
@@ -693,7 +693,7 @@ mod comparison {
                     );
                     match case.check {
                         Check::Unmodelled => assert!(
-                            matches!(&r.ending,ProbeEnding::StoppedAtUnmodelledImport{name,..} if name=="GetCurrentProcessorNumber")
+                            matches!(&r.ending,ProbeEnding::StoppedAtUnmodelledImport{name,..} if name=="GetSystemRegistryQuota")
                         ),
                         Check::Fault => assert!(
                             matches!(r.ending,ProbeEnding::GuestException{code,..} if u64::from(code)==n.after.gpr[0])
