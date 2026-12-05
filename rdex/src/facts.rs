@@ -466,6 +466,8 @@
 //! * **Since version 38:** the x86 functions that set up or take down their
 //!   caller's exception frame ([`FrameHelper`] in [`CrtHelpers`]), and the C++
 //!   exception data of an x86 function ([`x86_cxx_frame`]).
+//! * **Since version 41:** the mapped PE directory slot ([`mapped_data_directory`])
+//!   and the export reader's bounds ([`MAX_EXPORT_ENTRIES`], [`MAX_EXPORT_NAME_LENGTH`]).
 //! * **What is not in it:** the test hooks `cancel::reaper_backlog`,
 //!   `cancel::stall_reaper` and `cancel::asked_by_a_wait` (`#[doc(hidden)]`, task R8 fix round 3: not
 //!   supported items, no facts version guards them), the two x86 discovery seams
@@ -525,13 +527,14 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 33);`.
-pub const FACTS_VERSION: u32 = 40;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 41);`.
+pub const FACTS_VERSION: u32 = 41;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
 pub use crate::pe_image::{
-    ImageMemory, ImageSource, MappedHeaders, MappedSection, PeImage, PeLoadError, mapped_headers,
+    ImageMemory, ImageSource, MappedHeaders, MappedSection, PeImage, PeLoadError,
+    mapped_data_directory, mapped_headers,
 };
 pub use crate::pe_inspect::PeInspect;
 pub use crate::sparse_image::SparseImage;
@@ -541,6 +544,7 @@ pub use crate::byte_source::{
 };
 
 // ── Exports: of a file, of a module mapped in a dump ───────────────────────
+pub use crate::limits::{MAX_EXPORT_ENTRIES, MAX_EXPORT_NAME_LENGTH};
 pub use crate::pe_exports::{
     PeExport, PeExportTarget, PeExportsError, read_pe_exports, read_pe_exports_from_memory,
     read_pe_exports_from_memory_typed, read_pe_exports_typed,
