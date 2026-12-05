@@ -310,6 +310,7 @@ pub(crate) struct WorldState {
     pub threads: Threads,
     apartments: com::Apartments,
     atoms: atoms::Atoms,
+    services: services::Services,
     windows: windows::Windows,
     pub back_calls: back_calls::BackCalls,
     /// Whether the libraries are told of it: `TerminateProcess` does not.
@@ -337,6 +338,7 @@ impl WorldState {
         let unlocked = self.disk.unlocked(object);
         self.disk.closed(object);
         self.registry.closed(object);
+        self.services.closed(object);
         self.processes.closed(object);
         self.jobs.closed(object);
         if self.pipes.closed(object) | self.ports.closed(object) | unlocked {
@@ -584,6 +586,7 @@ pub(crate) fn install<'a>(
         threads: Threads::default(),
         apartments: com::Apartments::default(),
         atoms: atoms::Atoms::default(),
+        services: services::Services::default(),
         windows: windows::Windows::default(),
         back_calls: back_calls::BackCalls::default(),
         ends_libraries: false,

@@ -788,6 +788,44 @@ fn set(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     })
 }
 
+/// Keep a value, as Windows does for the program.
+pub(super) fn store(
+    call: &mut ApiCall<'_>,
+    path: &str,
+    name: &str,
+    kind: u32,
+    data: Vec<u8>,
+) -> Result<()> {
+    note(call, path, None)?;
+    note(call, path, Some(name))?;
+    grow(call, (path.len() + data.len()) as u64 + NAME_COST)?;
+    let registry = registry_of(call);
+    let node = registry.create(path);
+    registry.keys[node].set(Value {
+        name: name.into(),
+        kind,
+        data,
+        changed: true,
+    });
+    Ok(())
+}
+
+/// Take a key away, with all that is below it.
+pub(super) fn forget(call: &mut ApiCall<'_>, path: &str) -> Result<()> {
+    note(call, path, None)?;
+    remove_tree(call, &key(path))
+}
+
+fn remove_tree(call: &mut ApiCall<'_>, path: &[u16]) -> Result<()> {
+    let start = inside(path);
+    let registry = registry_of(call);
+    probe_work::access(registry.paths.len() as u64)?;
+    registry
+        .paths
+        .retain(|own, _| own != path && !own.starts_with(&start));
+    Ok(())
+}
+
 /// `LSTATUS RegDeleteValue(HKEY, LPCTSTR)`.
 fn delete_value(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     status(call, |call| {
@@ -832,12 +870,7 @@ fn delete_tree(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
             return Err(call.fail("emptying a key itself is not modelled").into());
         }
         let path = doomed(call, wide)?;
-        let start = inside(&path);
-        let registry = registry_of(call);
-        probe_work::access(registry.paths.len() as u64)?;
-        registry
-            .paths
-            .retain(|own, _| *own != path && !own.starts_with(&start));
+        remove_tree(call, &path)?;
         Ok(())
     })
 }

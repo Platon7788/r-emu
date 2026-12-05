@@ -3072,3 +3072,113 @@ EXPORT x_shares(unsigned char *out) {
     n[7] = CreateRemoteThread(info.hProcess, NULL, 0, (LPTHREAD_START_ROUTINE)other, NULL, 0, NULL) != NULL;
     return 1;
 }
+
+/* Services, installed and looked at. */
+EXPORT y_installs(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    SERVICE_STATUS about;
+    SERVICE_DESCRIPTIONA what = {"looks useful"};
+    SC_HANDLE all = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE own = CreateServiceA(all, "own", "Own service", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, 0, "notepad.exe -k", NULL, NULL, NULL, NULL, NULL);
+    n[0] = ChangeServiceConfig2A(own, SERVICE_CONFIG_DESCRIPTION, &what);
+    n[1] = StartServiceA(own, 0, NULL);
+    n[2] = QueryServiceStatus(own, &about);
+    n[2] = about.dwCurrentState;
+    n[3] = ControlService(own, SERVICE_CONTROL_STOP, &about);
+    n[4] = about.dwCurrentState;
+    n[5] = DeleteService(own);
+    n[6] = CloseServiceHandle(own);
+    n[7] = OpenServiceA(all, "own", SERVICE_QUERY_STATUS) != NULL;
+    return 1;
+}
+
+EXPORT y_changes(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size;
+    static union {
+        QUERY_SERVICE_CONFIGA a;
+        QUERY_SERVICE_CONFIGW w;
+        BYTE room[1000];
+    } about;
+    static SERVICE_STATUS_PROCESS status;
+    SERVICE_DESCRIPTIONW what = {L"looks useful"};
+    SC_HANDLE all = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE own = CreateServiceW(all, L"own", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, 0, L"notepad.exe", NULL, NULL, NULL, NULL, NULL);
+    n[0] = ChangeServiceConfig2W(own, SERVICE_CONFIG_DESCRIPTION, &what);
+    n[1] = ChangeServiceConfigA(own, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, "shown");
+    n[2] = ChangeServiceConfigW(own, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, L"notepad.exe x", NULL, NULL, NULL, NULL, NULL, NULL);
+    n[3] = StartServiceW(own, 0, NULL);
+    QueryServiceStatusEx(own, SC_STATUS_PROCESS_INFO, (BYTE *)&status, sizeof status, &size);
+    n[4] = status.dwProcessId != 0;
+    QueryServiceConfigA(own, &about.a, sizeof about, &size);
+    n[5] = about.a.dwStartType + about.a.lpDisplayName[0];
+    QueryServiceConfigW(own, &about.w, sizeof about, &size);
+    n[6] = about.w.lpBinaryPathName[12];
+    return 1;
+}
+
+EXPORT y_lists(unsigned char *out) {
+    DWORD *n = (DWORD *)out, size = 0, next = 0;
+    char text[20];
+    WCHAR wide[20];
+    SC_HANDLE all = OpenSCManagerA(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE);
+    n[0] = EnumServicesStatusExA(all, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, NULL, 0, &size, &n[1], &next, NULL);
+    n[2] = EnumServicesStatusExW(all, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_ACTIVE, NULL, 0, &size, &n[1], &next, NULL);
+    size = 20;
+    n[3] = GetServiceKeyNameA(all, "Security Center", text, &size);
+    n[4] = GetServiceKeyNameW(all, L"Security Center", wide, &size);
+    n[5] = GetServiceDisplayNameA(all, "vss", text, &size);
+    size = 20;
+    n[6] = GetServiceDisplayNameW(all, L"vss", wide, &size);
+    n[7] = wide[0];
+    return 1;
+}
+
+static void WINAPI y_narrow(DWORD count, char **texts) {
+}
+
+static void WINAPI y_wide(DWORD count, WCHAR **texts) {
+}
+
+static void WINAPI y_control(DWORD what) {
+}
+
+static DWORD WINAPI y_control_ex(DWORD what, DWORD kind, void *data, void *context) {
+    return 0;
+}
+
+EXPORT y_is_none(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    SERVICE_TABLE_ENTRYA a[2] = {{"own", y_narrow}};
+    SERVICE_TABLE_ENTRYW w[2] = {{L"own", y_wide}};
+    SERVICE_STATUS about = {SERVICE_WIN32_OWN_PROCESS, SERVICE_RUNNING};
+    n[0] = StartServiceCtrlDispatcherA(a);
+    n[0] += StartServiceCtrlDispatcherW(w);
+    n[1] = GetLastError();
+    n[2] = RegisterServiceCtrlHandlerA("own", y_control) != NULL;
+    n[3] = RegisterServiceCtrlHandlerW(L"own", y_control) != NULL;
+    n[4] = RegisterServiceCtrlHandlerExA("own", y_control_ex, NULL) != NULL;
+    n[5] = RegisterServiceCtrlHandlerExW(L"own", y_control_ex, NULL) != NULL;
+    n[6] = SetServiceStatus(NULL, &about);
+    n[7] = GetLastError();
+    return 1;
+}
+
+/* Programs opened as a click on them does. */
+EXPORT y_opens(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static SHELLEXECUTEINFOA a;
+    static SHELLEXECUTEINFOW w;
+    a.cbSize = sizeof a;
+    a.fMask = SEE_MASK_NOCLOSEPROCESS;
+    a.lpFile = "notepad.exe";
+    a.lpParameters = "given.txt";
+    w.cbSize = sizeof w;
+    w.lpFile = L"missing.exe";
+    n[0] = ShellExecuteExA(&a);
+    n[1] = a.hProcess != NULL;
+    n[2] = (DWORD)(ULONG_PTR)a.hInstApp > 32;
+    n[3] = ShellExecuteExW(&w);
+    n[4] = GetLastError();
+    n[5] = (DWORD)(ULONG_PTR)w.hInstApp;
+    return 1;
+}

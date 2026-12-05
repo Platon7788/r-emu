@@ -12,7 +12,7 @@ mod synth_dump;
 
 use rdex::emulate::{
     Arg, Author, Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment, OriginWriter,
-    Place, Reg, Trace, World, WorldFile,
+    Place, Reg, Trace, World, WorldFile, WorldRegistry,
 };
 use rdex::function_probe::{CallModel, ProbeAbi, ProbeEnding, ProbeRefusal, WriteRegion};
 use rdex::pe_exports::{PeExportTarget, read_pe_exports};
@@ -3720,5 +3720,81 @@ fn memory_is_shared_with_another_process() {
         };
         assert!(bytes.starts_with(b"payment\0"), "{}", build.name);
         assert_eq!(process.threads[0].va, *at, "{}", build.name);
+    }
+}
+
+#[test]
+fn a_program_installs_a_service() {
+    let narrow = [
+        "OpenSCManagerA",
+        "CreateServiceA",
+        "ChangeServiceConfig2A",
+        "StartServiceA",
+        "QueryServiceStatus",
+        "ControlService",
+        "DeleteService",
+    ];
+    for (_, run) in with_a_world("y_installs", &narrow, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 4, 1, 3, 1, 1]);
+        assert_eq!(run.processes[0].command, "notepad.exe -k");
+        let mut own = run.registry.iter().filter(|own| own.key.ends_with("\\own"));
+        assert!(own.any(|own| own.name.as_deref() == Some("ImagePath") && !own.exists));
+    }
+    let wide = [
+        "OpenSCManagerW",
+        "CreateServiceW",
+        "ChangeServiceConfig2W",
+        "ChangeServiceConfigA",
+        "ChangeServiceConfigW",
+        "StartServiceW",
+        "QueryServiceStatusEx",
+        "QueryServiceConfigA",
+        "QueryServiceConfigW",
+    ];
+    for (_, run) in with_a_world("y_changes", &wide, ProbeEnding::Returned) {
+        let (s, x) = (u32::from(b's'), u32::from(b'x'));
+        assert_eq!(numbers(&run), [1, 1, 1, 1, 1, 2 + s, x]);
+        let path = |own: &&WorldRegistry| own.name.as_deref() == Some("ImagePath");
+        let path = run.registry.iter().find(path).unwrap();
+        let written = path.written.as_ref().unwrap();
+        assert_eq!((written.0, written.1.len()), (2, 28));
+    }
+}
+
+#[test]
+fn a_program_looks_at_services() {
+    let lists = [
+        "OpenSCManagerA",
+        "EnumServicesStatusExA",
+        "EnumServicesStatusExW",
+        "GetServiceKeyNameA",
+        "GetServiceKeyNameW",
+        "GetServiceDisplayNameA",
+        "GetServiceDisplayNameW",
+    ];
+    for (_, run) in with_a_world("y_lists", &lists, ProbeEnding::Returned) {
+        let v = u32::from(b'V');
+        assert_eq!(numbers(&run), [0, 0, 1, 1, 0, 0, 1, v]);
+    }
+    let is_none = [
+        "StartServiceCtrlDispatcherA",
+        "StartServiceCtrlDispatcherW",
+        "RegisterServiceCtrlHandlerA",
+        "RegisterServiceCtrlHandlerW",
+        "RegisterServiceCtrlHandlerExA",
+        "RegisterServiceCtrlHandlerExW",
+        "SetServiceStatus",
+    ];
+    for (_, run) in with_a_world("y_is_none", &is_none, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 1063, 0, 0, 0, 0, 0, 6]);
+    }
+}
+
+#[test]
+fn a_program_opens_others_as_a_click_does() {
+    let apis = ["ShellExecuteExA", "ShellExecuteExW"];
+    for (_, run) in with_a_world("y_opens", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 1, 0, 2, 2]);
+        assert_eq!(run.processes[0].command, "given.txt");
     }
 }

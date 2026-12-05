@@ -26,6 +26,9 @@ const DIRECTORY: u32 = 267;
 
 const STILL_ACTIVE: u32 = 259;
 const CREATE_SUSPENDED: u32 = 4;
+/// `SEE_MASK_INVOKEIDLIST`, `SEE_MASK_NOCLOSEPROCESS`.
+const SHELL_BY_ITEM: u32 = 0xC;
+const SHELL_GIVES_PROCESS: u32 = 0x40;
 const SNAP_PROCESS: u32 = 2;
 /// With and without those of 32 bits.
 const SNAP_MODULE: u32 = 8;
@@ -310,6 +313,13 @@ fn create(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     })
 }
 
+/// Start what a command line says, and say its id.
+pub(super) fn start(call: &mut ApiCall<'_>, line: &str) -> Done<u32> {
+    let path = program_of(call, line)?;
+    let number = keep(call, path, line.into(), None, 0)?;
+    Ok(world_of(call).processes.all[number].id)
+}
+
 /// `UINT WinExec(LPCSTR, UINT)`: an error's code is its answer.
 fn exec(call: &mut ApiCall<'_>) -> Result<u64> {
     let line = text(call, 0, false)?;
@@ -326,22 +336,74 @@ fn exec(call: &mut ApiCall<'_>) -> Result<u64> {
 /// folder, INT)`: open a program, a document or an address, as a click on it does.
 fn shell(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     answer(call, FILE_NOT_FOUND.into(), |call| {
-        let file = maybe(call, 2, wide)?.unwrap_or_default();
-        let parameters = maybe(call, 3, wide)?.unwrap_or_default();
+        let file = maybe(call, 2, wide)?;
+        let parameters = maybe(call, 3, wide)?;
         let folder = maybe(call, 4, wide)?;
-        let path = match file.contains("://") {
-            true => file,
-            false => match search(call, &file) {
-                Err(Failure::Code(_)) => match disk::file_at(call, &file)? {
-                    Found::Missing => return Err(Failure::Code(FILE_NOT_FOUND)),
-                    Found::Folder(full) | Found::Data(full, _) => full,
-                },
-                found => found?,
-            },
-        };
-        keep(call, path, parameters, folder, 0)?;
+        launch(call, file, parameters, folder)?;
         Ok(SHELL_WORKED)
     })
+}
+
+/// `BOOL ShellExecuteEx(LPSHELLEXECUTEINFO)`.
+fn shell_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    answer(call, 0, |call| {
+        let own = call.arg(0)?;
+        let width = call.teb_layout().pointer_bytes();
+        let flags = call.read_u32(own + 4)?;
+        // After the size and the flags: a window, the verb, and these three.
+        let mut texts = [None, None, None];
+        for (n, text) in (2..).zip(&mut texts) {
+            let at = call.read_pointer(own + 8 + n * width)?;
+            if at != 0 {
+                *text = Some(super::text_at(call, at, wide)?);
+            }
+        }
+        let [file, parameters, folder] = texts;
+        if file.is_none() || flags & SHELL_BY_ITEM == SHELL_BY_ITEM {
+            return Err(call
+                .fail("opening an item of the shell is not modelled")
+                .into());
+        }
+        // Then how it is shown, the answer, four others and an icon.
+        let (instance, process) = (own + 8 + 6 * width, own + 8 + 12 * width);
+        match launch(call, file, parameters, folder) {
+            Ok(number) => {
+                call.write_pointer(instance, SHELL_WORKED)?;
+                let handle = match flags & SHELL_GIVES_PROCESS {
+                    0 => 0,
+                    _ => handle_to(call, number, Object::Process(number))?,
+                };
+                call.write_pointer(process, handle)?;
+                Ok(1)
+            }
+            Err(Failure::Code(code)) => {
+                call.write_pointer(instance, code.into())?;
+                Err(Failure::Code(code))
+            }
+            Err(error) => Err(error),
+        }
+    })
+}
+
+/// Open `file` as a click on it does.
+fn launch(
+    call: &mut ApiCall<'_>,
+    file: Option<String>,
+    parameters: Option<String>,
+    folder: Option<String>,
+) -> Done<usize> {
+    let file = file.unwrap_or_default();
+    let path = match file.contains("://") {
+        true => file,
+        false => match search(call, &file) {
+            Err(Failure::Code(_)) => match disk::file_at(call, &file)? {
+                Found::Missing => return Err(Failure::Code(FILE_NOT_FOUND)),
+                Found::Folder(full) | Found::Data(full, _) => full,
+            },
+            found => found?,
+        },
+    };
+    keep(call, path, parameters.unwrap_or_default(), folder, 0)
 }
 
 fn object<'a>(call: &'a mut ApiCall<'_>, handle: u64) -> Option<&'a mut Object> {
@@ -551,6 +613,12 @@ pub(super) const ROWS: &[Row] = &[
         create(call, true)
     }),
     ("WinExec", ShimAbi::stdcall(2), exec),
+    ("ShellExecuteExA", ShimAbi::stdcall(1), |call| {
+        shell_ex(call, false)
+    }),
+    ("ShellExecuteExW", ShimAbi::stdcall(1), |call| {
+        shell_ex(call, true)
+    }),
     ("ShellExecuteA", ShimAbi::stdcall(6), |call| {
         shell(call, false)
     }),

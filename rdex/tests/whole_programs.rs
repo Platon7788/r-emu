@@ -487,6 +487,11 @@ fn files_are_asked_for_through_ntdll() {
 }
 
 #[test]
+fn programs_see_services() {
+    compare("services");
+}
+
+#[test]
 fn a_librarys_own_code_runs() {
     compare_with("library_user", "/MT", true);
 }

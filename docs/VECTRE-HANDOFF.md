@@ -132,6 +132,12 @@ other code: it can wait for threads, a run can stop in it, and states saved ther
   message which nothing will send ends the run by name.
 - Windows' own controls (`BUTTON`, `EDIT` ...), dialogs and drawing (`gdi32`) end the run by name.
 
+## Programs that install services, 2026-12-05
+
+A service that the program installs is in `Emulated::registry`, under `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services`
+(`ImagePath`, `Start` ...), and one that it starts is in `Emulated::processes`. The program itself was not started as a
+service: `StartServiceCtrlDispatcher` says so. To run its service function, call that function.
+
 ## What a program does to other processes, 2026-12-04 (FACTS 40)
 
 Malware often puts its real code into another process. In a world, `Emulated::processes` now says what was written to each
