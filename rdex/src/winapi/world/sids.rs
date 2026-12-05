@@ -114,7 +114,7 @@ pub(super) fn sid_at(call: &ApiCall<'_>, at: u64) -> Done<Sid> {
     read(call, at)?.ok_or(Failure::Code(INVALID_SID))
 }
 
-fn written((grants, parts): &Sid) -> String {
+pub(super) fn written((grants, parts): &Sid) -> String {
     let mut text = match *grants {
         small if small <= u32::MAX.into() => format!("S-1-{small}"),
         big => format!("S-1-{big:#x}"),

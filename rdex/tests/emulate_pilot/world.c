@@ -2961,3 +2961,114 @@ EXPORT w_texts(unsigned char *out) {
     n[5] = text[3] == wide[3];
     return 1;
 }
+
+/* The registry, files and memory, asked of ntdll itself. */
+CALL NtOpenKey(HANDLE *, ULONG, Object *);
+CALL NtOpenKeyEx(HANDLE *, ULONG, Object *, ULONG);
+CALL NtCreateKey(HANDLE *, ULONG, Object *, ULONG, Text *, ULONG, ULONG *);
+CALL NtQueryKey(HANDLE, ULONG, void *, ULONG, ULONG *);
+CALL NtEnumerateKey(HANDLE, ULONG, ULONG, void *, ULONG, ULONG *);
+CALL NtFlushKey(HANDLE);
+CALL NtDeleteKey(HANDLE);
+CALL NtSetValueKey(HANDLE, Text *, ULONG, ULONG, void *, ULONG);
+CALL NtQueryValueKey(HANDLE, Text *, ULONG, void *, ULONG, ULONG *);
+CALL NtEnumerateValueKey(HANDLE, ULONG, ULONG, void *, ULONG, ULONG *);
+CALL NtDeleteValueKey(HANDLE, Text *);
+CALL RtlFormatCurrentUserKeyPath(Text *);
+CALL NtCreateFile(HANDLE *, ULONG, Object *, Block *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+CALL NtQueryInformationFile(HANDLE, Block *, void *, ULONG, ULONG);
+CALL NtSetInformationFile(HANDLE, Block *, void *, ULONG, ULONG);
+CALL NtQueryAttributesFile(Object *, void *);
+CALL NtQueryFullAttributesFile(Object *, void *);
+CALL NtFlushBuffersFile(HANDLE, Block *);
+CALL NtDeleteFile(Object *);
+CALL NtCreateSection(HANDLE *, ULONG, Object *, LARGE_INTEGER *, ULONG, ULONG, HANDLE);
+CALL NtMapViewOfSection(HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, LARGE_INTEGER *, SIZE_T *, ULONG, ULONG, ULONG);
+__declspec(dllimport) BOOLEAN NTAPI RtlDosPathNameToNtPathName_U(const WCHAR *, Text *, WCHAR **, void *);
+
+static Text x_text = {6, 6, L"own"};
+
+EXPORT x_keys(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static DWORD about[64];
+    Text user;
+    Object object = {sizeof object, NULL, &user};
+    HANDLE key = NULL;
+    ULONG size;
+    RtlFormatCurrentUserKeyPath(&user);
+    n[0] = NtOpenKey(&key, KEY_ALL_ACCESS, &object);
+    object.root = key;
+    object.name = &x_text;
+    n[1] = NtCreateKey(&key, KEY_ALL_ACCESS, &object, 0, NULL, 0, &n[2]);
+    n[3] = NtOpenKeyEx(&key, KEY_ALL_ACCESS, &object, 0);
+    n[4] = NtQueryKey(key, 3, about, sizeof about, &size);
+    n[4] += size == about[0] + 4 && about[0] == user.length + 8u;
+    n[5] = NtEnumerateKey(key, 0, 0, about, sizeof about, &size);
+    n[6] = NtFlushKey(key);
+    n[7] = NtDeleteKey(key);
+    return 1;
+}
+
+EXPORT x_values(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static DWORD about[64];
+    Text path;
+    Object object = {sizeof object, NULL, &path};
+    HANDLE key = NULL;
+    ULONG size;
+    RtlFormatCurrentUserKeyPath(&path);
+    n[0] = NtOpenKey(&key, KEY_ALL_ACCESS, &object);
+    n[1] = NtSetValueKey(key, &x_text, 0, REG_BINARY, "four", 4);
+    n[2] = NtQueryValueKey(key, &x_text, 2, about, sizeof about, &size);
+    n[3] = about[3];
+    n[4] = NtEnumerateValueKey(key, 0, 0, about, sizeof about, &size);
+    n[5] = size;
+    n[6] = NtDeleteValueKey(key, &x_text);
+    n[7] = NtDeleteValueKey(key, &x_text);
+    return 1;
+}
+
+EXPORT x_files(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    static LARGE_INTEGER about[8];
+    Text path;
+    Object object = {sizeof object, NULL, &path};
+    Block block;
+    HANDLE file = NULL;
+    RtlDosPathNameToNtPathName_U(L"given.txt", &path, NULL, NULL);
+    n[0] = NtCreateFile(&file, GENERIC_READ | GENERIC_WRITE, &object, &block, NULL, 0x80, 7, 1, 0x60, NULL, 0);
+    n[1] = NtQueryInformationFile(file, &block, about, sizeof about, 5);
+    n[2] = about[1].LowPart;
+    about[0].LowPart = 3;
+    n[3] = NtSetInformationFile(file, &block, about, 8, 20);
+    n[4] = NtQueryAttributesFile(&object, about);
+    n[4] += about[4].LowPart;
+    n[5] = NtQueryFullAttributesFile(&object, about);
+    n[5] += about[5].LowPart;
+    n[6] = NtFlushBuffersFile(file, &block);
+    n[7] = NtDeleteFile(&object);
+    return 1;
+}
+
+/* Code for another process, in memory that both have. */
+EXPORT x_shares(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    STARTUPINFOA start = {sizeof start};
+    PROCESS_INFORMATION info;
+    LARGE_INTEGER room = {0x1800};
+    HANDLE section = NULL;
+    void *own = NULL, *other = NULL;
+    SIZE_T size = 0;
+    CreateProcessA(NULL, "notepad.exe", NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &start, &info);
+    n[0] = NtCreateSection(&section, SECTION_ALL_ACCESS, NULL, &room, PAGE_EXECUTE_READWRITE, SEC_COMMIT, NULL);
+    n[1] = NtMapViewOfSection(section, GetCurrentProcess(), &own, 0, 0, NULL, &size, 2, 0, PAGE_READWRITE);
+    n[2] = (DWORD)size;
+    size = 0;
+    n[3] = NtMapViewOfSection(section, info.hProcess, &other, 0, 0, NULL, &size, 2, 0, PAGE_EXECUTE_READ);
+    lstrcpyA(own, "payload");
+    n[4] = NtReadVirtualMemory(info.hProcess, other, &n[5], 4, NULL);
+    lstrcpyA((char *)own + 3, "ment");
+    n[6] = NtUnmapViewOfSection(GetCurrentProcess(), own);
+    n[7] = CreateRemoteThread(info.hProcess, NULL, 0, (LPTHREAD_START_ROUTINE)other, NULL, 0, NULL) != NULL;
+    return 1;
+}

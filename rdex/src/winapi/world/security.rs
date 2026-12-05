@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use remu64::Result;
 
 use super::disk::answer;
-use super::sids::{Sid, bytes_of, sid_at};
+use super::sids::{Sid, bytes_of, sid_at, written};
 use super::tree::{Done, Failure, issue};
 use super::{Row, give, text, world_of};
 use crate::winapi::record::Record;
@@ -26,6 +26,11 @@ const REMOVED: u32 = 4;
 
 /// The user: the machine's identifier and the user's number on it.
 const USER: [u32; 5] = [21, 1_004_336_348, 1_177_238_915, 682_003_330, 1001];
+
+/// The user's identifier, as text.
+pub(super) fn user() -> String {
+    written(&(5, USER.to_vec()))
+}
 
 /// The user's groups, and how it belongs to them. The last is what it is trusted with.
 const GROUPS: [(u64, &[u32], u32); 7] = [

@@ -118,6 +118,13 @@ impl Processes {
     }
 
     #[cfg(feature = "emulate")]
+    pub fn put(&mut self, n: usize, base: u64, bytes: &[u8]) {
+        if let Some(memory) = &mut self.all[n].memory {
+            memory.put(base, bytes);
+        }
+    }
+
+    #[cfg(feature = "emulate")]
     pub fn named(self) -> Vec<WorldProcess> {
         let all = self.all.into_iter().map(|process| {
             let (written, threads) = process.memory.map(Memory::told).unwrap_or_default();

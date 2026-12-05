@@ -40,7 +40,32 @@ pub(super) fn text(call: &mut ApiCall<'_>, from: u64, wide: bool) -> Result<Stri
     if !wide && units.iter().any(|unit| *unit >= 0x80) {
         return Err(call.fail("letters beyond ASCII depend on the machine"));
     }
-    Ok(String::from_utf16_lossy(&units))
+    String::from_utf16(&units).map_err(|_| call.fail("a lone surrogate is not modelled"))
+}
+
+/// The folder or key, and the name below it, that `OBJECT_ATTRIBUTES` at `at` say.
+pub(super) fn object(call: &mut ApiCall<'_>, at: u64) -> Result<(u64, String)> {
+    let width = call.teb_layout().pointer_bytes();
+    let root = call.read_pointer(at + width)?;
+    let name = match call.read_pointer(at + 2 * width)? {
+        0 => String::new(),
+        name => text(call, name, true)?,
+    };
+    Ok((root, name))
+}
+
+/// Describe a copy of `text` at `to`, which `RtlFreeUnicodeString` frees.
+pub(super) fn allocate(call: &mut ApiCall<'_>, to: u64, text: &str) -> Result<u64> {
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let bytes: Vec<u8> = text.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    let size = bytes.len() as u32;
+    let (engine, state) = call.split();
+    let Some(at) = state.heap.allocate(engine, size.into(), false)? else {
+        return Ok(NO_MEMORY);
+    };
+    probe_work::write(call.engine(), at, &bytes)?;
+    describe(call, to, size - 2, size, at)?;
+    Ok(0)
 }
 
 /// Describe the text at argument 1, whose letters have `width` bytes. A longer text than

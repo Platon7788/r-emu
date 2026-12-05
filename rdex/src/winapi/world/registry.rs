@@ -10,8 +10,12 @@ use remu64::Result;
 
 use super::environment::expand;
 use super::tree::{Done, Failure, Paths, inside, issue, key, last_part, next_in};
-use super::{ApiCall, Row, ShimAbi, WorldState, encode, grow, probe_work, text, world_of};
+use super::{
+    ApiCall, Row, ShimAbi, WorldState, encode, grow, probe_work, security, text, world_of,
+};
 use crate::winapi::object::{HandleStatus, INVALID_HANDLE_VALUE, close_own};
+
+pub(super) mod native;
 
 const NOT_FOUND: u32 = 2;
 const ACCESS_DENIED: u32 = 5;
@@ -32,7 +36,9 @@ const REG_MULTI_SZ: u32 = 7;
 const QUERY: u32 = 1;
 const SET: u32 = 2;
 const ENUMERATE: u32 = 8;
-const ALL: u32 = 0x3F;
+const ALL: u32 = 0x3F | REMOVE;
+/// `DELETE`, which only `ntdll` asks for.
+const REMOVE: u32 = 0x1_0000;
 
 const LONGEST_NAME: usize = 256;
 /// What keeping a name costs a run, beside its letters.
@@ -334,6 +340,11 @@ fn root(call: &mut ApiCall<'_>, handle: u64) -> Result<Option<&'static str>> {
 /// The key at argument 0, which must allow `access`.
 fn own(call: &mut ApiCall<'_>, access: u32) -> Done<Open> {
     let handle = call.arg_handle(0)?;
+    opened(call, handle, access)
+}
+
+/// The key behind a handle, which must allow `access`.
+fn opened(call: &mut ApiCall<'_>, handle: u64, access: u32) -> Done<Open> {
     if let Some(path) = root(call, handle)? {
         let node = registry_of(call).create(path);
         return Ok(Open {
@@ -378,7 +389,16 @@ fn below(path: &str, sub: &str) -> Done<String> {
         full.push('\\');
         full.push_str(part);
     }
-    Ok(full)
+    // The user's keys are among all users' keys too.
+    let user = format!(r"{USERS}\{}", security::user());
+    match full.split_at_checked(user.len()) {
+        Some((start, rest))
+            if start.eq_ignore_ascii_case(&user) && (rest.is_empty() || rest.starts_with('\\')) =>
+        {
+            Ok(format!("{USER}{rest}"))
+        }
+        _ => Ok(full),
+    }
 }
 
 /// The text at argument `index`, or none for a null pointer.
@@ -711,6 +731,20 @@ fn get(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     Ok(code)
 }
 
+/// `size` of the program's bytes, to be kept.
+fn bytes_at(call: &mut ApiCall<'_>, from: u64, size: u64) -> Result<Vec<u8>> {
+    grow(call, size + NAME_COST)?;
+    let mut data = Vec::new();
+    let mut block = [0; BLOCK as usize];
+    while (data.len() as u64) < size {
+        let at = data.len() as u64;
+        let block = &mut block[..(size - at).min(BLOCK) as usize];
+        probe_work::read(call.engine_ref(), from.wrapping_add(at), block)?;
+        data.extend_from_slice(block);
+    }
+    Ok(data)
+}
+
 /// `LSTATUS RegSetValueEx(HKEY, LPCTSTR, DWORD, DWORD kind, const BYTE *, DWORD)`.
 fn set(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     status(call, |call| {
@@ -721,15 +755,7 @@ fn set(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         if from == 0 && size != 0 {
             return Err(Failure::Code(NO_ACCESS));
         }
-        grow(call, size + NAME_COST)?;
-        let mut data = Vec::new();
-        let mut block = [0; BLOCK as usize];
-        while (data.len() as u64) < size {
-            let at = data.len() as u64;
-            let block = &mut block[..(size - at).min(BLOCK) as usize];
-            probe_work::read(call.engine_ref(), from.wrapping_add(at), block)?;
-            data.extend_from_slice(block);
-        }
+        let mut data = bytes_at(call, from, size)?;
         if is_text(kind) {
             // A zero right behind the text goes with it.
             let unit = if wide { 2 } else { 1 };

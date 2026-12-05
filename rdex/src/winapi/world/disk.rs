@@ -22,6 +22,7 @@ pub(super) mod links;
 pub(super) mod locks;
 pub(super) mod mapped;
 pub(super) mod names;
+pub(super) mod native;
 pub(super) mod settings;
 
 use locks::{LOCKED, Lock};
@@ -58,6 +59,7 @@ const TIMES: u32 = 16;
 const EXECUTE: u32 = 32;
 /// Folders can be opened too.
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const DELETE_WHEN_CLOSED: u32 = 0x0400_0000;
 
 /// A path that starts so is taken as it is.
 const VERBATIM: &str = r"\\?\";
@@ -187,6 +189,8 @@ struct Open {
     share: u32,
     at: u64,
     delete_on_close: bool,
+    /// The program said so after it opened it.
+    dying: bool,
 }
 
 /// A search: the folder, what names must match, and the last path looked at.
@@ -740,7 +744,8 @@ fn open_path(
         access,
         share,
         at: 0,
-        delete_on_close: flags & 0x0400_0000 != 0,
+        delete_on_close: flags & DELETE_WHEN_CLOSED != 0,
+        dying: false,
     };
     let disk = disk_of(call);
     disk.open.insert(object, open);
@@ -764,6 +769,9 @@ pub(super) fn status_of(code: u32) -> u32 {
         INVALID_NAME => 0xC000_0033,
         NOT_A_FOLDER => 0xC000_0103,
         IS_A_FOLDER => 0xC000_00BA,
+        FILE_EXISTS => 0xC000_0035,
+        BAD_LENGTH => 0xC000_0004,
+        DIR_NOT_EMPTY => 0xC000_0101,
         // The pipe is broken.
         109 => 0xC000_014B,
         _ => 0xC000_000D,
@@ -1164,16 +1172,21 @@ fn temp_name(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
 fn delete(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     answer(call, 0, |call| {
         let path = path(call, 0, wide)?;
-        let disk = disk_of(call);
-        let node = path.node(disk)?;
-        let held = &disk.nodes[node];
-        if held.data.is_none() || held.attributes & READ_ONLY != 0 {
-            return Err(Failure::Code(ACCESS_DENIED));
-        }
-        disk.shared(node, DELETE, 7)?;
-        disk.paths.remove(&path.key);
+        remove(call, &path)?;
         Ok(1)
     })
+}
+
+fn remove(call: &mut ApiCall<'_>, path: &Path) -> Done<()> {
+    let disk = disk_of(call);
+    let node = path.node(disk)?;
+    let held = &disk.nodes[node];
+    if held.data.is_none() || held.attributes & READ_ONLY != 0 {
+        return Err(Failure::Code(ACCESS_DENIED));
+    }
+    disk.shared(node, DELETE, 7)?;
+    disk.paths.remove(&path.key);
+    Ok(())
 }
 
 /// `BOOL CreateDirectory(LPCTSTR, LPSECURITY_ATTRIBUTES)`.

@@ -355,6 +355,9 @@ impl WorldState {
     ) -> Left {
         self.disk
             .settle(|at, bytes| super::probe_trail::read_any(memory, at, bytes));
+        for (n, base, bytes) in self.disk.given() {
+            self.processes.put(n, base, bytes);
+        }
         Left {
             written: self.written,
             files: self.disk.named(),
@@ -388,6 +391,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         disk::ROWS,
         disk::PAIRS,
         disk::by_handle::ROWS,
+        disk::native::ROWS,
         disk::by_handle::PAIRS,
         disk::mapped::ROWS,
         disk::mapped::PAIRS,
@@ -443,6 +447,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         environment::PAIRS,
         registry::ROWS,
         registry::PAIRS,
+        registry::native::ROWS,
         security::ROWS,
         security::PAIRS,
         versions::ROWS,

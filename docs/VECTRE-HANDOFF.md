@@ -140,6 +140,8 @@ process the program started (or opened: `explorer.exe`, `ran_before`), and which
 name of a function of Windows: `LoadLibraryA` with the address of a path loads that library). None of it runs. To analyse a
 written PE file, load its bytes as any other.
 
+Memory that both processes have (`NtCreateSection`, `NtMapViewOfSection`) is in `written` too, as it is when the run ends.
+
 Give a program its own file too, if it may read itself or start itself: `World::with_file(r"C:\<its name>", bytes)`.
 
 ## Unpack a program, 2026-12-04 (FACTS 39)

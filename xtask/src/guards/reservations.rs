@@ -1058,12 +1058,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "the trampoline region's size, the table's own configuration",
     ),
     (
-        "winapi/world/disk/by_handle.rs",
-        "usize::from(u16::from_le_bytes(length))",
-        1,
-        "a UNICODE_STRING's length: 65,535 bytes at most",
-    ),
-    (
         "winapi/world/disk/mapped.rs",
         "view.size as usize",
         2,

@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use remu64::{CpuState, Register, Result};
 
-use super::processes::{self, Object, process_of, thread_of};
+use super::disk::mapped;
+use super::processes::{self, Object, thread_of};
 use super::{Row, grow, world_of};
 use crate::thread_context::GPR_ENCODING_ORDER;
 use crate::winapi::object::CreateOutcome;
@@ -15,7 +16,6 @@ const PARTIAL_COPY: u32 = 299;
 const INVALID_ADDRESS: u32 = 487;
 const INVALID_PARAMETER: u32 = 87;
 const NO_ACCESS: u32 = 998;
-const NOT_MAPPED: u64 = 0xc000_0019;
 const MEM_RELEASE: u32 = 0x8000;
 const CREATE_SUSPENDED: u32 = 4;
 
@@ -129,6 +129,13 @@ impl Memory {
         self.written.insert(start, own);
     }
 
+    /// Bytes of a section, if anything is in them.
+    pub fn put(&mut self, base: u64, bytes: &[u8]) {
+        if self.areas.contains_key(&base) && bytes.iter().any(|byte| *byte != 0) {
+            self.write(base, bytes, base);
+        }
+    }
+
     fn release(&mut self, base: u64) -> bool {
         let Some(area) = self.areas.remove(&base) else {
             return false;
@@ -212,20 +219,17 @@ pub(in crate::winapi) fn free(
     Ok(free.into())
 }
 
-/// `NTSTATUS NtUnmapViewOfSection(HANDLE, PVOID)`: of another process.
-fn unmap(call: &mut ApiCall<'_>) -> Result<u64> {
-    let (process, at) = (call.arg_handle(0)?, call.arg(1)?);
-    let Some(n) = process_of(call, process) else {
-        return Err(call.fail("only another process's program is taken away"));
-    };
+/// Take the area of process `n` that has `at` away, and say where it began.
+pub(super) fn take_away(call: &mut ApiCall<'_>, n: usize, at: u64) -> Option<u64> {
     let memory = memory(call, n);
-    match memory.area(at).map(|(start, _)| start) {
-        Some(start) => {
-            memory.release(start);
-            Ok(0)
-        }
-        None => Ok(NOT_MAPPED),
-    }
+    let (start, _) = memory.area(at)?;
+    memory.release(start);
+    Some(start)
+}
+
+/// Put what a section has into the view of it at `base`.
+pub(super) fn put(call: &mut ApiCall<'_>, n: usize, base: u64, bytes: &[u8]) {
+    memory(call, n).put(base, bytes);
 }
 
 /// Change the protection of memory of process `n`: the one it had.
@@ -260,6 +264,10 @@ pub(in crate::winapi) fn copy(
     writes: bool,
 ) -> Result<u64> {
     let (size, count_at) = (call.arg(3)?, call.arg(4)?);
+    mapped::share(call, n)?;
+    if writes && mapped::is_view(call, n, at, size) {
+        return Err(call.fail("writing to a section in another process is not modelled"));
+    }
     let width = call.teb_layout().pointer_bytes();
     let mut done = 0;
     let mut page = [0; PAGE as usize];
@@ -420,7 +428,6 @@ pub(in crate::winapi) fn with_registers(
 }
 
 pub(super) const ROWS: &[Row] = &[
-    ("NtUnmapViewOfSection", ShimAbi::stdcall(2), unmap),
     ("QueueUserAPC", ShimAbi::stdcall(3), queue),
     ("NtQueueApcThread", ShimAbi::stdcall(5), queue_itself),
 ];

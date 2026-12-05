@@ -3657,3 +3657,68 @@ fn steps_fit_together(builds: impl Iterator<Item = &'static Build>) -> (usize, u
     println!("{steps} steps, {by_api} ranges written by an API");
     (steps, by_api)
 }
+
+#[test]
+fn the_registry_is_asked_of_the_system_itself() {
+    let keys = [
+        "RtlFormatCurrentUserKeyPath",
+        "NtOpenKey",
+        "NtCreateKey",
+        "NtOpenKeyEx",
+        "NtQueryKey",
+        "NtEnumerateKey",
+        "NtFlushKey",
+        "NtDeleteKey",
+    ];
+    for (_, run) in with_a_world("x_keys", &keys, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 1, 0, 1, 0x8000_001A]);
+    }
+    let values = [
+        "RtlFormatCurrentUserKeyPath",
+        "NtSetValueKey",
+        "NtQueryValueKey",
+        "NtEnumerateValueKey",
+        "NtDeleteValueKey",
+    ];
+    for (_, run) in with_a_world("x_values", &values, ProbeEnding::Returned) {
+        let four = u32::from_le_bytes(*b"four");
+        assert_eq!(numbers(&run), [0, 0, 0, four, 0, 18, 0, 0xC000_0034]);
+    }
+}
+
+#[test]
+fn a_file_is_asked_of_the_system_itself() {
+    let apis = [
+        "RtlDosPathNameToNtPathName_U",
+        "NtCreateFile",
+        "NtQueryInformationFile",
+        "NtSetInformationFile",
+        "NtQueryAttributesFile",
+        "NtQueryFullAttributesFile",
+        "NtFlushBuffersFile",
+        "NtDeleteFile",
+    ];
+    for (_, run) in with_a_world("x_files", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [0, 0, 5, 0, 0x20, 3]);
+    }
+}
+
+#[test]
+fn memory_is_shared_with_another_process() {
+    let apis = [
+        "CreateProcessA",
+        "NtCreateSection",
+        "NtMapViewOfSection",
+        "NtUnmapViewOfSection",
+    ];
+    for (build, run) in with_a_world("x_shares", &apis, ProbeEnding::Returned) {
+        let pay = u32::from_le_bytes(*b"payl");
+        assert_eq!(numbers(&run), [0, 0, 0x2000, 0, 0, pay, 0, 1]);
+        let process = &run.processes[0];
+        let [(at, bytes)] = &process.written[..] else {
+            panic!("{}: {:?}", build.name, process.written);
+        };
+        assert!(bytes.starts_with(b"payment\0"), "{}", build.name);
+        assert_eq!(process.threads[0].va, *at, "{}", build.name);
+    }
+}

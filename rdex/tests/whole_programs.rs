@@ -477,6 +477,16 @@ fn the_registry_behaves_as_on_windows() {
 }
 
 #[test]
+fn the_registry_is_asked_through_ntdll() {
+    compare("native_registry");
+}
+
+#[test]
+fn files_are_asked_for_through_ntdll() {
+    compare("native_files");
+}
+
+#[test]
 fn a_librarys_own_code_runs() {
     compare_with("library_user", "/MT", true);
 }

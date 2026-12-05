@@ -7,37 +7,30 @@ const INSUFFICIENT_BUFFER: u32 = 122;
 const MORE_DATA: u32 = 234;
 
 /// `FILE_INFO_BY_HANDLE_CLASS`.
-const BASIC: u32 = 0;
-const STANDARD: u32 = 1;
-const NAME: u32 = 2;
-const DISPOSITION: u32 = 4;
-const END_OF_FILE: u32 = 6;
-const ATTRIBUTE_TAG: u32 = 9;
+pub(super) const BASIC: u32 = 0;
+pub(super) const STANDARD: u32 = 1;
+pub(super) const NAME: u32 = 2;
+pub(super) const DISPOSITION: u32 = 4;
+pub(super) const END_OF_FILE: u32 = 6;
+pub(super) const ATTRIBUTE_TAG: u32 = 9;
 const ID_BOTH_DIRECTORY: u32 = 10;
 const ID_BOTH_DIRECTORY_RESTART: u32 = 11;
 const ID: u32 = 18;
-const DISPOSITION_EX: u32 = 21;
-
-/// `NtOpenFile`'s options.
-const ONLY_FOLDERS: u32 = 1;
-const ONLY_FILES: u32 = 0x40;
-/// How it is cached and waited for, `FILE_OPEN_FOR_BACKUP_INTENT` and
-/// `FILE_OPEN_REPARSE_POINT` change nothing here.
-const HARMLESS: u32 = ONLY_FOLDERS | ONLY_FILES | 0x0020_4836;
+pub(super) const DISPOSITION_EX: u32 = 21;
 
 /// A directory entry's size before its name.
 const ENTRY: usize = 104;
 
 impl Disk {
     /// Where `node` is, in upper case; `None` when it was deleted.
-    fn place(&self, node: usize) -> Result<Option<Vec<u16>>> {
+    pub(super) fn place(&self, node: usize) -> Result<Option<Vec<u16>>> {
         probe_work::access(self.paths.len() as u64)?;
         let found = self.paths.iter().find(|(_, own)| **own == node);
         Ok(found.map(|(path, _)| path.clone()))
     }
 
     /// The path with its letters as they were written.
-    fn shown(&self, path: &[u16]) -> String {
+    pub(super) fn shown(&self, path: &[u16]) -> String {
         let ends = (0..path.len()).filter(|&at| path[at] == u16::from(b'\\'));
         let parts = ends
             .chain([path.len()])
@@ -53,49 +46,56 @@ fn node(call: &mut ApiCall<'_>) -> Done<(u32, usize)> {
     Ok((object, disk_of(call).open[&object].node))
 }
 
+/// What a class of `GetFileInformationByHandleEx` tells of an open file.
+pub(super) fn about(call: &mut ApiCall<'_>, object: u32, class: u32) -> Done<Vec<u8>> {
+    let number = disk_of(call).open[&object].node;
+    let disk = disk_of(call);
+    let node = &disk.nodes[number];
+    let mut bytes = Vec::new();
+    let mut add = |values: &[u64]| bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+    match class {
+        BASIC => {
+            add(&node.times);
+            add(&[node.times[2], shown(node.attributes).into()]);
+        }
+        STANDARD => {
+            let folder = u64::from(node.data.is_none());
+            let room = node.size().next_multiple_of(4096);
+            let dying = u64::from(disk.open[&object].dying);
+            let links = u64::from(disk.links(number));
+            add(&[room, node.size(), links | dying << 32 | folder << 40]);
+        }
+        ATTRIBUTE_TAG => add(&[shown(node.attributes).into()]),
+        ID => add(&[SERIAL.into(), number as u64 + 1, 0]),
+        NAME => {
+            let path = disk.place(number)?.ok_or(Failure::Code(ACCESS_DENIED))?;
+            // Without the drive.
+            let name = encode(&disk.shown(&path)[2..], true);
+            let name = if name.is_empty() {
+                encode("\\", true)
+            } else {
+                name
+            };
+            bytes.extend((name.len() as u32).to_le_bytes());
+            bytes.extend(name);
+        }
+        _ => {
+            let error = call.fail(format!("class {class} of it is not modelled"));
+            return Err(error.into());
+        }
+    }
+    Ok(bytes)
+}
+
 /// `BOOL GetFileInformationByHandleEx(HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD)`.
 fn get_information_ex(call: &mut ApiCall<'_>) -> Result<u64> {
     answer(call, 0, |call| {
         let (class, to, size) = (call.arg_u32(1)?, call.arg(2)?, call.arg_u32(3)? as usize);
-        let (object, number) = node(call)?;
+        let (object, _) = node(call)?;
         if let ID_BOTH_DIRECTORY | ID_BOTH_DIRECTORY_RESTART = class {
             return list(call, object, class == ID_BOTH_DIRECTORY_RESTART);
         }
-        let disk = disk_of(call);
-        let node = &disk.nodes[number];
-        let mut bytes = Vec::new();
-        let mut add = |values: &[u64]| bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
-        match class {
-            BASIC => {
-                add(&node.times);
-                add(&[node.times[2], shown(node.attributes).into()]);
-            }
-            STANDARD => {
-                let folder = u64::from(node.data.is_none());
-                let room = node.size().next_multiple_of(4096);
-                let dying = u64::from(disk.open[&object].delete_on_close);
-                let links = u64::from(disk.links(number));
-                add(&[room, node.size(), links | dying << 32 | folder << 40]);
-            }
-            ATTRIBUTE_TAG => add(&[shown(node.attributes).into()]),
-            ID => add(&[SERIAL.into(), number as u64 + 1, 0]),
-            NAME => {
-                let path = disk.place(number)?.ok_or(Failure::Code(ACCESS_DENIED))?;
-                // Without the drive.
-                let name = encode(&disk.shown(&path)[2..], true);
-                let name = if name.is_empty() {
-                    encode("\\", true)
-                } else {
-                    name
-                };
-                bytes.extend((name.len() as u32).to_le_bytes());
-                bytes.extend(name);
-            }
-            _ => {
-                let error = call.fail(format!("class {class} of it is not modelled"));
-                return Err(error.into());
-            }
-        }
+        let bytes = about(call, object, class)?;
         let fits = bytes.len() <= size;
         if !fits && (class != NAME || size < 8) {
             return Err(Failure::Code(BAD_LENGTH));
@@ -178,57 +178,63 @@ fn list(call: &mut ApiCall<'_>, object: u32, restart: bool) -> Done<u64> {
 /// `BOOL SetFileInformationByHandle(HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD)`.
 fn set_information(call: &mut ApiCall<'_>) -> Result<u64> {
     answer(call, 0, |call| {
-        let (class, from, size) = (call.arg_u32(1)?, call.arg(2)?, call.arg_u32(3)? as usize);
-        let (object, number) = node(call)?;
-        let wanted = match class {
-            BASIC => 40,
-            DISPOSITION => 1,
-            END_OF_FILE => 8,
-            DISPOSITION_EX => 4,
-            _ => {
-                let error = call.fail(format!("class {class} of it is not modelled"));
-                return Err(error.into());
-            }
-        };
-        if size < wanted {
-            return Err(Failure::Code(BAD_LENGTH));
-        }
-        let mut bytes = [0; 40];
-        probe_work::read(call.engine(), from, &mut bytes[..wanted])?;
-        let word = |n: usize| u64::from_le_bytes(*bytes[8 * n..].first_chunk().expect("in it"));
-        let open = disk_of(call).open[&object];
-        match class {
-            BASIC => {
-                set_times(call, object, [word(0), word(1), word(2)])?;
-                let node = &mut disk_of(call).nodes[number];
-                let attributes = word(4) as u32 & 0x3127;
-                if word(4) as u32 != 0 {
-                    node.attributes = attributes | node.attributes & FOLDER;
-                }
-            }
-            END_OF_FILE => set_length(call, object, word(0))?,
-            _ => {
-                if open.access & DELETE == 0 {
-                    return Err(Failure::Code(ACCESS_DENIED));
-                }
-                let ignores_read_only = class == DISPOSITION_EX && bytes[0] & 0x10 != 0;
-                let disk = disk_of(call);
-                let delete = bytes[0] & 1 != 0;
-                if delete && disk.nodes[number].attributes & READ_ONLY != 0 && !ignores_read_only {
-                    return Err(Failure::Code(ACCESS_DENIED));
-                }
-                if delete
-                    && let Some(place) = disk.place(number)?
-                    && next_in(&disk.paths, &place, &inside(&place))?.is_some()
-                {
-                    return Err(Failure::Code(DIR_NOT_EMPTY));
-                }
-                let open = disk.open.get_mut(&object).expect("it is open");
-                open.delete_on_close = delete;
-            }
-        }
+        let (class, from, size) = (call.arg_u32(1)?, call.arg(2)?, call.arg_u32(3)?);
+        change(call, class, from, size)?;
         Ok(1)
     })
+}
+
+/// Change the open file at argument 0 by a class of `SetFileInformationByHandle`.
+pub(super) fn change(call: &mut ApiCall<'_>, class: u32, from: u64, size: u32) -> Done<()> {
+    let (object, number) = node(call)?;
+    let wanted = match class {
+        BASIC => 40,
+        DISPOSITION => 1,
+        END_OF_FILE => 8,
+        DISPOSITION_EX => 4,
+        _ => {
+            let error = call.fail(format!("class {class} of it is not modelled"));
+            return Err(error.into());
+        }
+    };
+    if (size as usize) < wanted {
+        return Err(Failure::Code(BAD_LENGTH));
+    }
+    let mut bytes = [0; 40];
+    probe_work::read(call.engine(), from, &mut bytes[..wanted])?;
+    let word = |n: usize| u64::from_le_bytes(*bytes[8 * n..].first_chunk().expect("in it"));
+    let open = disk_of(call).open[&object];
+    match class {
+        BASIC => {
+            set_times(call, object, [word(0), word(1), word(2)])?;
+            let node = &mut disk_of(call).nodes[number];
+            let attributes = word(4) as u32 & 0x3127;
+            if word(4) as u32 != 0 {
+                node.attributes = attributes | node.attributes & FOLDER;
+            }
+        }
+        END_OF_FILE => set_length(call, object, word(0))?,
+        _ => {
+            if open.access & DELETE == 0 {
+                return Err(Failure::Code(ACCESS_DENIED));
+            }
+            let ignores_read_only = class == DISPOSITION_EX && bytes[0] & 0x10 != 0;
+            let disk = disk_of(call);
+            let delete = bytes[0] & 1 != 0;
+            if delete && disk.nodes[number].attributes & READ_ONLY != 0 && !ignores_read_only {
+                return Err(Failure::Code(ACCESS_DENIED));
+            }
+            if delete
+                && let Some(place) = disk.place(number)?
+                && next_in(&disk.paths, &place, &inside(&place))?.is_some()
+            {
+                return Err(Failure::Code(DIR_NOT_EMPTY));
+            }
+            let open = disk.open.get_mut(&object).expect("it is open");
+            (open.delete_on_close, open.dying) = (delete, delete);
+        }
+    }
+    Ok(())
 }
 
 /// Set when a file was made, read and written; 0 and -1 leave one as it is.
@@ -307,68 +313,6 @@ fn final_path(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
     })
 }
 
-/// `NTSTATUS NtOpenFile(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
-/// ULONG share, ULONG options)`.
-fn nt_open_file(call: &mut ApiCall<'_>) -> Result<u64> {
-    let (handle, asked, object) = (call.arg(0)?, call.arg_u32(1)?, call.arg(2)?);
-    let (status, share, options) = (call.arg(3)?, call.arg_u32(4)? & 7, call.arg_u32(5)?);
-    if options & !HARMLESS != 0 {
-        return Err(call.fail(format!("options {options:#x} are not modelled")));
-    }
-    let width = call.teb_layout().pointer_bytes();
-    let root = call.read_pointer(object + width)?;
-    let text = call.read_pointer(object + 2 * width)?;
-    let mut length = [0; 2];
-    probe_work::read(call.engine(), text, &mut length)?;
-    let buffer = call.read_pointer(text + width)?;
-    let mut name = vec![0; usize::from(u16::from_le_bytes(length))];
-    probe_work::read(call.engine(), buffer, &mut name)?;
-    let name = name.as_chunks::<2>().0.iter();
-    let name: Vec<u16> = name.map(|unit| u16::from_le_bytes(*unit)).collect();
-    let Ok(name) = String::from_utf16(&name) else {
-        return Err(call.fail("a name with a lone surrogate is not modelled"));
-    };
-    let opened = (|| {
-        let path = if root == 0 {
-            match name.strip_prefix(r"\??\") {
-                Some(path) => path.to_string(),
-                None => return Err(call.fail(format!("{name:?} is not modelled")).into()),
-            }
-        } else {
-            let root = call.handle(root);
-            let object = super::opened(call, root).ok_or(Failure::Code(INVALID_HANDLE))?;
-            let disk = disk_of(call);
-            let folder = disk.place(disk.open[&object].node)?;
-            let folder = disk.shown(&folder.ok_or(Failure::Code(NOT_FOUND))?);
-            match &name[..] {
-                "" => folder,
-                name => format!("{folder}\\{name}"),
-            }
-        };
-        let path = look(call, &format!("{VERBATIM}{path}"))?;
-        let disk = disk_of(call);
-        let is_file = disk.nodes[path.node(disk)?].data.is_some();
-        if options & ONLY_FILES != 0 && !is_file {
-            return Err(Failure::Code(IS_A_FOLDER));
-        }
-        if options & ONLY_FOLDERS != 0 && is_file {
-            return Err(Failure::Code(NOT_A_FOLDER));
-        }
-        open_path(call, path, asked, share, 3, BACKUP_SEMANTICS)
-    })();
-    let (opened, code) = match opened {
-        Ok(opened) => (opened, 0),
-        Err(Failure::Code(code)) => (0, status_of(code)),
-        Err(Failure::Stop(error)) => return Err(error),
-    };
-    if code == 0 {
-        call.write_pointer(handle, opened)?;
-        call.write_pointer(status, 0)?;
-        call.write_pointer(status + width, 1)?;
-    }
-    Ok(code.into())
-}
-
 pub(in crate::winapi::world) const PAIRS: &[Row] = pairs! {
     "GetFinalPathNameByHandleA" "GetFinalPathNameByHandleW" 4 final_path;
 };
@@ -386,5 +330,4 @@ pub(in crate::winapi::world) const ROWS: &[Row] = &[
     ),
     ("SetFileTime", ShimAbi::stdcall(4), set_file_time),
     ("GetFileTime", ShimAbi::stdcall(4), get_file_time),
-    ("NtOpenFile", ShimAbi::stdcall(6), nt_open_file),
 ];
