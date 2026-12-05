@@ -3,8 +3,8 @@
 > DEMANGLE-UNDNAME made `rdex-undname` (`vendor/undname`), a hard fork of
 > undname 2.1.2, rdex's MSVC demangler, and removed `msvc-demangler`. What the
 > fork measures, and how to re-run it, is in the addendum at the end. The raw
-> data of this evaluation is in `D:\wdem` (corpus, harness, outputs); the
-> fork's is in `D:\wund`. Neither is in the repository.
+> data of this evaluation is in `<evaluation-dir>` (corpus, harness, outputs); the
+> fork's is in `<fork-work-dir>`. Neither is in the repository.
 
 # Which MSVC demangler should `rdex::demangle` use? Measured 2026-09-28
 
@@ -67,7 +67,7 @@ Task DEMANGLE-EVAL (wave 6). This task measures and recommends. It changes no pr
 - **Licence.** `cargo deny` needs one new allow line for the `Apache-2.0 WITH LLVM-exception` licence.
 - **Maintenance.** Upstream has not released since 2024-10-07.
 
-## The corpus (built once, offline; manifest at `D:\wdem\corpus\manifest.tsv`, FNV-1a-64 per source)
+## The corpus (built once, offline; manifest at `<evaluation-dir>/corpus/manifest.tsv`, FNV-1a-64 per source)
 
 | source | files | names (sum of per-source distinct) | distinct |
 |---|---|---|---|
@@ -82,7 +82,7 @@ Task DEMANGLE-EVAL (wave 6). This task measures and recommends. It changes no pr
 Notes on the corpus:
 
 - **The 38 modules.** The 12 `SAMPLE_MODULES` are the ten System32 DLLs plus `mfc140u.dll` at both widths. The 26 added DLLs are mshtml, edgehtml, d3d12, d3d12core, dxgi, d2d1, DWrite, dcomp, twinapi.appcore, ExplorerFrame, shell32, ole32, WindowsCodecs, msxml6, jscript9, Chakra, mfcore, dwmcore, msctf, gdiplus, Windows.UI.Xaml.Controls, cdp, Windows.CloudStore, msvcp140, CoreMessaging and wininet. msedge is not installed on this host.
-- **Where the PDBs came from.** 6 PDBs were read from `D:\remu64-symbols`, read-only. The other 32 were fetched with `symchk` into `D:\wdem\symbols`, 664 MB in all. Each PDB is matched by its image's RSDS GUID and age.
+- **Where the PDBs came from.** 6 PDBs were read from `<local-symbol-store>`, read-only. The other 32 were fetched with `symchk` into `<evaluation-dir>/symbols`, 664 MB in all. Each PDB is matched by its image's RSDS GUID and age.
 - **The H1 and FUZZ corpus** is `combase.pdb`, GUID `CED1F2D3…1`, the same file as the `pdb-combase` source here. It yields 19,600 distinct `?` names from publics, globals and module symbols. FUZZ counted 20,657. The difference is type-stream `?$…` template names: 53 of the 1,094-name extract are such names. They come in through the `upstream-equivalence` source.
 - **Names dbghelp does not demangle.** There are 5,684. They are excluded from every accuracy rate, and each demangler's answers on them are counted separately. Most are 3,707 type-stream unique names that carry a `` `hash `` suffix. dbghelp and both crates refuse those, and they are not RTTI strings.
 
@@ -319,7 +319,7 @@ The mechanism has three parts:
 
 ### undname: a 30-minute `cargo fuzz` run in the rdex oracle shape
 
-**The target** is `D:\wdem\fuzz\fuzz_targets\undname.rs`. It uses the same shape and bounds as `rdex/tests/fuzz_oracles/secondary.rs::demangle`:
+**The target** is `<evaluation-dir>/fuzz/fuzz_targets/undname.rs`. It uses the same shape and bounds as `rdex/tests/fuzz_oracles/secondary.rs::demangle`:
 
 - the input, lossy UTF-8, goes to the demangler only when it is `?…` or `.?A…`;
 - rdex's wrapper runs first: the 4,096-byte cap, the `??_R0`/`?rdex_rtti_type` descriptor wrapping, and a 128 MiB own thread;
@@ -428,7 +428,7 @@ The seven new crates: `undname` 2.1.2, `arrayvec` 0.7.8, `bumpalo` 3.20.3, `nonm
 
 ## What task DEMANGLE-UNDNAME should carry (the patch, sized)
 
-1. **Bounds**, each pinned by the fuzz artifacts in `D:\wdem\fuzz\artifacts`:
+1. **Bounds**, each pinned by the fuzz artifacts in `<evaluation-dir>/fuzz/artifacts`:
    - a depth counter, like the H1 counter;
    - an **output limit inside the writer**, so the 404× back-reference expansion stops at `MAX_DEMANGLED_LEN` before it is built;
    - an **arena byte budget or a node cap scaled to the name**, so peak memory falls under 256·n + 1 MiB. Today one 783-byte name holds 4.2 MB.
@@ -450,19 +450,19 @@ The seven new crates: `undname` 2.1.2, `arrayvec` 0.7.8, `bumpalo` 3.20.3, `nonm
 
 ## Reproducing
 
-The harness lives outside the repository for now: `D:\wdem\eval` (a standalone crate) and `D:\wdem\fuzz` (cargo-fuzz).
+The harness lives outside the repository for now: `<evaluation-dir>/eval` (a standalone crate) and `<evaluation-dir>/fuzz` (cargo-fuzz).
 
 | step | command | output |
 |---|---|---|
-| corpus | `corpus.exe D:\wdem\corpus` | reads the PDBs from the stores, or fetches them with `symchk`; writes one `.names` file per source, `manifest.tsv` and `modules.log` |
-| compare | `compare.exe D:\wdem\corpus D:\wdem\out` | `summary.md`, the per-demangler `*-wrong-meaning.tsv` (every row, with its cause), `*-refusals.tsv`, and spelling samples |
+| corpus | `corpus.exe <evaluation-dir>/corpus` | reads the PDBs from the stores, or fetches them with `symchk`; writes one `.names` file per source, `manifest.tsv` and `modules.log` |
+| compare | `compare.exe <evaluation-dir>/corpus <evaluation-dir>/out` | `summary.md`, the per-demangler `*-wrong-meaning.tsv` (every row, with its cause), `*-refusals.tsv`, and spelling samples |
 | second reference | `llvmref.exe` | `llvm-ref.md`, `llvm-vs-host.txt` |
 | reclassify | `reclassify.exe <wrong.tsv> [--show <cause> N]` | re-runs the cause recognisers without demangling again |
 | probes | `robust.exe scale out.tsv`; `robust.exe hostile out.tsv <dirs>` | child processes |
 | inspect | `probe.exe <name>…` | the three answers side by side |
-| fuzz | `cargo +nightly fuzz run --fuzz-dir D:\wdem\fuzz -a -s none undname <corpus> D:\wdem\fuzz\seeds -- -fork=2 -max_len=4200 -max_total_time=1800 …` | |
+| fuzz | `cargo +nightly fuzz run --fuzz-dir <evaluation-dir>/fuzz -a -s none undname <corpus> <evaluation-dir>/fuzz/seeds -- -fork=2 -max_len=4200 -max_total_time=1800 …` | |
 
-Every build and run uses TEMP=TMP=`D:\wdem\tmp`, `CARGO_INCREMENTAL=0` and target `D:\wdem\target`.
+Every build and run uses TEMP=TMP=`<evaluation-dir>/tmp`, `CARGO_INCREMENTAL=0` and target `<evaluation-dir>/target`.
 
 ## Appendix: per source
 
@@ -573,29 +573,29 @@ Measured through `rdex::demangle::msvc` as rdex ships it (a `.?A` descriptor rea
 Against undname 2.1.2 in the headline above: 750 wrong in meaning become 366 (the 335 `G`/`H` thunks and the 46 vftable paths are fixed, the 3 garbled bare template names render), and 180 refusals become 144 (the 36 bare `?$Name@args` type-stream names render). What is left is named, cause by cause, in `wrong-meaning.tsv`; the largest classes are dbghelp's cv-qualifier and layout quirks (270 names) and refusals of LLVM's own invalid inputs.
 
 - **Equivalence to the release.** Over the whole corpus the fork differs from undname 2.1.2 on 423 names, every one in a named class; `vendor/undname/tests/upstream_equivalence.rs` is the standing subset (12,638 names, each class's count pinned).
-- **Speed.** About 3.7% slower than 2.1.2 over the corpus, the price of the bounds (`D:\wund\evidence\fix1-speed-abab.txt`); accepted.
-- **Fuzz.** 19.1 million inputs in the rdex oracle shape, 0 findings (`D:\wund\fuzz`); the 25 memory-bound findings of this evaluation's run are regressions in `vendor/undname/tests/hostile/` and `rdex/tests/fuzz_regressions/demangle/`.
+- **Speed.** About 3.7% slower than 2.1.2 over the corpus, the price of the bounds (`<fork-work-dir>/evidence/fix1-speed-abab.txt`); accepted.
+- **Fuzz.** 19.1 million inputs in the rdex oracle shape, 0 findings (`<fork-work-dir>/fuzz`); the 25 memory-bound findings of this evaluation's run are regressions in `vendor/undname/tests/hostile/` and `rdex/tests/fuzz_regressions/demangle/`.
 
 ### Re-running
 
-The harness is in the repository now: `rdex/examples/demangle_eval.rs`, behind `cargo xtask demangle-eval`. The corpus is not; it is built by `D:\wdem\eval`'s `corpus.exe` (table above) from PDBs a symbol store serves.
+The harness is in the repository now: `rdex/examples/demangle_eval.rs`, behind `cargo xtask demangle-eval`. The corpus is not; it is built by `<evaluation-dir>/eval`'s `corpus.exe` (table above) from PDBs a symbol store serves.
 
 | step | command | output |
 |---|---|---|
-| full run | `cargo xtask demangle-eval --corpus D:\wdem\corpus --out <dir>` | the table above (with the phase C exact-text column), printed and in `<dir>\summary.md`; `residual.tsv` with every row that is not exact, its kind and who is right; `wrong-meaning.tsv` and `refusals.tsv` by meaning |
-| the gate's sample | `cargo xtask demangle-eval --corpus D:\wdem\corpus --write-sample rdex\tests\demangle_oracle` | `sample.names` (49,992 names, stratified: every row that differs from dbghelp's text or that rdex refuses, up to 300 per label of the others, the exact rows spread over their constructs) and `known.tsv` (`kind \t label \t digest \t name` for each name that is not exact; the label says who is right); prints the FNV-1a digest the gate leg pins |
+| full run | `cargo xtask demangle-eval --corpus <evaluation-dir>/corpus --out <dir>` | the table above (with the phase C exact-text column), printed and in `<dir>\summary.md`; `residual.tsv` with every row that is not exact, its kind and who is right; `wrong-meaning.tsv` and `refusals.tsv` by meaning |
+| the gate's sample | `cargo xtask demangle-eval --corpus <evaluation-dir>/corpus --write-sample rdex\tests\demangle_oracle` | `sample.names` (49,992 names, stratified: every row that differs from dbghelp's text or that rdex refuses, up to 300 per label of the others, the exact rows spread over their constructs) and `known.tsv` (`kind \t label \t digest \t name` for each name that is not exact; the label says who is right); prints the FNV-1a digest the gate leg pins |
 | the gate's leg | `RDEX_REQUIRE_DEMANGLE_ORACLE=1 cargo test -p rdex --test demangle_host_oracle` | `compare::msvc_eval_sample_agrees_with_undecoratesymbolname`, about 8 s: a disagreement the sample does not name, or a named one that no longer happens, is red |
 
 A different dbghelp is chosen with `RDEX_DBGHELP`, as for the oracle. The run exits non-zero without the corpus or without dbghelp.
 
 ### Coverage: what real names reach (llvm-cov, 2026-09-28)
 
-`-C instrument-coverage` build of the fork (`D:\wund\cov`), driven over the corpus's 1,220,460 real names (the `pdb-`, `rtti-` and `tpi-` sources; the LLVM and upstream test inputs left out) the way `rdex::demangle::msvc` calls it, then over `cargo test -p rdex-undname`.
+`-C instrument-coverage` build of the fork (`<fork-work-dir>/cov`), driven over the corpus's 1,220,460 real names (the `pdb-`, `rtti-` and `tpi-` sources; the LLVM and upstream test inputs left out) the way `rdex::demangle::msvc` calls it, then over `cargo test -p rdex-undname`.
 
 - Real names run 2,870 of the crate's 3,406 instrumented lines (84.3%). Of the 536 they do not, the crate's tests ran 306 before phase B and 337 after it.
 - The grammar paths neither reached were given tests (`vendor/undname/tests/unreached_paths.rs`, each name checked against dbghelp): the far vtordisp thunks `$1`/`$3`/`$5`; `__clrcall` (`M`/`N`) and `__eabi` (`O`/`P`), and the Swift conventions, in both spellings; `__restrict`/`__unaligned` under `NO_LEADING_UNDERSCORES`; the `?__A`, `?__B`, `?__D`, `?__H`, `?__I` intrinsics; a hidden local static guard (`4IA`); string literals with a control byte, no bytes, two zero bytes, and a wide one. Every function class letter is pinned in `dbghelp_fixes.rs`.
 - It found one defect: `?__I` rendered `managed vector vbase copy constructor iterator` (LLVM's table), where dbghelp has `managed vector copy constructor iterator` (the vbase one is `?__H`). Fixed, red first. It found one kept difference: dbghelp prints a hidden guard's type (`unsigned int`), LLVM never does.
-- The 199 lines still unrun: 120 in functions nothing calls (generic downcasts and trait impls the output walk never dispatches to, kept from upstream), 19 refusals of malformed input and 6 allocation-failure propagations, and 54 others that are defensive branches, trait impls (`Default`, `From`), or the thunk arms of the signature output (a thunk is never a nested type). `D:\wund\cov\gaps2-classified.tsv` lists each line.
+- The 199 lines still unrun: 120 in functions nothing calls (generic downcasts and trait impls the output walk never dispatches to, kept from upstream), 19 refusals of malformed input and 6 allocation-failure propagations, and 54 others that are defensive branches, trait impls (`Default`, `From`), or the thunk arms of the signature output (a thunk is never a nested type). `<fork-work-dir>/cov/gaps2-classified.tsv` lists each line.
 
 ### Mutation (cargo-mutants, 2026-09-28/29)
 
@@ -629,7 +629,7 @@ What is left, 427 names, each in the gate's `known.tsv` with who is right (`resi
 | rdex refuses | dbghelp: `$$CF` qualifiers, `?Q` COM interface names and the like | 87 |
 | rdex refuses | rdex: LLVM's own invalid-manglings.test inputs | 57 |
 
-**How much changes for a consumer**, against the msvc-demangler era's rendering (main `66b6f2f`'s vendored crate through the rdex wrapper of that time, mirrored from DEMANGLE-EVAL's harness; `D:\wund\churn`):
+**How much changes for a consumer**, against the msvc-demangler era's rendering (main `66b6f2f`'s vendored crate through the rdex wrapper of that time, mirrored from DEMANGLE-EVAL's harness; `<fork-work-dir>/churn`):
 
 | population | Dbghelp style (phase C) | Llvm style (phase B) |
 |---|---|---|
@@ -639,9 +639,9 @@ What is left, 427 names, each in the gate's `known.tsv` with who is right (`resi
 
 The Dbghelp-style changes are mostly the names msvc-demangler rendered wrong or refused (20% of the corpus, above) and its `uint64_t` and `destructor` spellings of a few constructs; a class name changes where msvc-demangler was wrong or wrote a different blank.
 
-**The cost of the style**, one release build, the corpus's 1,221,711 names, the fork before phase C (`base`), and after it in each style, interleaved in rotating order, 15 rounds (`D:\wund\style\speed-phaseC.txt`): median per-round ratio to `base`, **Dbghelp +2.4%, Llvm +0.4%** (medians 3.022 s base, 3.126 s Dbghelp, 3.040 s Llvm). The host was not idle; single rounds moved by up to 40%. The existing criterion bench (`vendor/undname/benches/comparison.rs`, now with an Llvm-style group) is not interleaved and on this host put the two styles within its own noise (`D:\wund\style\bench-phaseC.txt`).
+**The cost of the style**, one release build, the corpus's 1,221,711 names, the fork before phase C (`base`), and after it in each style, interleaved in rotating order, 15 rounds (`<fork-work-dir>/style/speed-phaseC.txt`): median per-round ratio to `base`, **Dbghelp +2.4%, Llvm +0.4%** (medians 3.022 s base, 3.126 s Dbghelp, 3.040 s Llvm). The host was not idle; single rounds moved by up to 40%. The existing criterion bench (`vendor/undname/benches/comparison.rs`, now with an Llvm-style group) is not interleaved and on this host put the two styles within its own noise (`<fork-work-dir>/style/bench-phaseC.txt`).
 
-`OutputStyle::Llvm` against phase B's output, over the whole corpus with no flag and with each of the ten output flags alone: 13,438,821 of 13,438,821 renderings identical (`D:\wund\style`, `llvmdiff`, after review round 2's fix; `llvmdiff-flags.txt`). The first claim here, "1,221,711 of 1,221,711", came from the same harness with no flag only, and missed a difference under `NO_MS_KEYWORDS` (98 of 1,199,120 of the reviewer's checks) that the fix removes. The equivalence test now holds the Llvm style to undname 2.1.2 under every flag and every pair of flags (`the_llvm_style_is_the_release_under_every_flag`, 70,545 checks).
+`OutputStyle::Llvm` against phase B's output, over the whole corpus with no flag and with each of the ten output flags alone: 13,438,821 of 13,438,821 renderings identical (`<fork-work-dir>/style`, `llvmdiff`, after review round 2's fix; `llvmdiff-flags.txt`). The first claim here, "1,221,711 of 1,221,711", came from the same harness with no flag only, and missed a difference under `NO_MS_KEYWORDS` (98 of 1,199,120 of the reviewer's checks) that the fix removes. The equivalence test now holds the Llvm style to undname 2.1.2 under every flag and every pair of flags (`the_llvm_style_is_the_release_under_every_flag`, 70,545 checks).
 
 **What judges what (controller ruling, review round 2).** A meaning verdict comes from a compiler witness: cl.exe's mangling of a declaration whose meaning is known (`cargo xtask demangle-witness`, `vendor/undname/tests/witness/`). dbghelp judges spelling only. The 243-name class above was labelled "dbghelp right" in phase C on dbghelp's word; cl.exe says the opposite, and the label is now "rdex right". So rdex agrees with dbghelp on meaning except where dbghelp is wrong (272 names, compiler-witnessed where tested: `compiler_witness.rs` holds 21 cl.exe manglings, covering the 243-name class and the return-value and template-argument shapes of the 29).
 

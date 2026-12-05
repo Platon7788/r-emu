@@ -409,8 +409,9 @@ api step, and Python with `pefile` (`pip install pefile==2024.8.26`) for the imp
 legs of `rdex/tests/pe_provenance_host_oracle.rs`, both named by `preflight` with their install line.
 It also needs a **local symbol store** holding the Microsoft public PDBs the PDB legs of three
 `rdex` oracles compare against (`function_map_host_oracle.rs`, `pe_seh_host_oracle.rs`,
-`pointer_tables_host_oracle.rs`): `RDEX_SYMBOL_STORE` (`;`-separated roots), else
-`D:\remu64-symbols` then `C:\Symbols`, in `symstore` layout. The list is `GATE_IMAGES` in
+`pointer_tables_host_oracle.rs`): set `RDEX_SYMBOL_STORE` to `;`-separated roots in `symstore`
+layout. If unset, the gate uses the default roots in `rdex/tests/symbol_store/mod.rs`.
+The list is `GATE_IMAGES` in
 `rdex/tests/symbol_store/mod.rs` — the images, not the PDB names, because `System32` and `SysWOW64`
 `combase.dll` both name `combase.pdb` with different keys — and that file gives the `symchk` loop
 that rebuilds the store from the Microsoft public symbol server (about 260 MB for this host's
@@ -431,8 +432,8 @@ accident* is what it exists to prevent.
 
 Additional preflight requirements:
 
-- The pinned Windows metadata store: `RDEX_WIN32_METADATA`, otherwise
-  `D:\remu64-metadata`. The required packages, licence terms, hashes and rebuild
+- Set `RDEX_WIN32_METADATA` to your pinned Windows metadata store. The default root,
+  required packages, licence terms, hashes and rebuild
   instructions are in [`rdex/tests/win32_metadata/mod.rs`](rdex/tests/win32_metadata/mod.rs).
 - Disk space: the build drive needs 37 GiB minus the build directory's existing
   size, with an 11 GiB minimum; the temporary drive needs another 3 GiB. When both

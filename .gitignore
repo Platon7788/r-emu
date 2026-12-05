@@ -18,9 +18,17 @@ StringEncryptionFun_x64.dmp
 
 # Local AI-assistant tooling and context (not part of the published project)
 /.claude/
+/.agents/
+/.codex/
 /.mcp.json
+/.mcp.json.bak*
 /.xflow/
+/AGENTS.md
+/AGENTS.md.bak*
 /CLAUDE.md
+/.n5/
+/.q/
+.env*
 
 # SDD workspace for in-repo plan execution (scratch, not part of the project)
 /.superpowers/
@@ -32,4 +40,6 @@ StringEncryptionFun_x64.dmp
 # Opaque evidence archives are never tracked (CLAUDE.md "Never track"); guarded by xtask.
 *.zip
 # Agent checkpoints of openspec changes stay local for the same reason.
+/openspec/mini/
+/openspec/checkpoints/
 openspec/changes/*/checkpoints/

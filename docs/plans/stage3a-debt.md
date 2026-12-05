@@ -452,13 +452,13 @@ existing call writes inside one region. Eight real survivors live in that walk â
   pass against unmodified source. They are coverage, not a bug fix; if one fails, a real bug
   has been found and it is reported and fixed here with its own note.
 
-- [ ] **Step 3: prove the mutants die.** With `TMP=TEMP=TMPDIR=D:/mutants-tmp` (the H3 report
+- [ ] **Step 3: prove the mutants die.** With `TMP=TEMP=TMPDIR=<mutants-scratch-dir>` (the H3 report
   section 1.3 notes `%TEMP%` is on a small volume and that `cargo-mutants` does not honour
   `.gitignore` when copying the tree):
 
   ```bash
   cargo mutants --package remu64 --file remu64/src/memory.rs \
-    --gitignore true --jobs 6 --timeout 120 --output D:/mutants-tmp/out-3a \
+    --gitignore true --jobs 6 --timeout 120 --output "<mutants-scratch-dir>/out-3a" \
     -C --test -C memory_region_split_test -C --test -C memory_model_test \
     -C --test -C mem_fault_test -C --test -C memory_adapters_test
   ```

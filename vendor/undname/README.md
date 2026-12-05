@@ -116,7 +116,7 @@ Every change is its own commit in the fork's history, each with its
 measurement. Rendering differs from 2.1.2 only in the classes below (in
 `OutputStyle::Llvm`; the default style is above); over
 DEMANGLE-EVAL's 1,221,711 real names that is 422 names, every one in a named
-class (the equivalence harness, `D:\wund\eval` in phase A). The standing
+class (the equivalence harness, `<fork-work-dir>/eval` in phase A). The standing
 subset is `tests/upstream_equivalence.rs`: 12,638 of those names, the 422 and
 every 100th of the rest, run through this crate and through the pristine
 release (the dev-dependency `undname_upstream`, `=2.1.2`), each class's count

@@ -4,8 +4,8 @@ A matrix of dumps of the same frozen process, each with a truth beside it.
 It shows what each dump writer loses and where rdex's heap walk differs,
 before K2 (objects) reads it.
 
-The dumps live outside the repository, in `D:\rdex-corpus\` (about 12 GB
-on 2026-10-03), with their manifest: each dump's path, SHA-256, size,
+The dumps live in a local corpus directory outside the repository (about
+12 GB on 2026-10-03), with their manifest: each dump's path, SHA-256, size,
 writer, flags, process, architecture and view, moment, and truth file. The
 manifest is never committed, because its hashes change on every run.
 
@@ -33,7 +33,7 @@ Neither command is a gate step. They need:
 - MSVC, found through `vswhere`, or set `VCVARSALL`;
 - cdb, at `C:\Program Files (x86)\Windows Kits\10\Debuggers\{x64,x86}`,
   or set `RDEX_CDB_DIR`. The symbol path is
-  `D:\remu64-symbols;C:\Symbols;srv*<corpus>\sym*https://msdl.microsoft.com/download/symbols`,
+  `<local-symbol-store>;srv*<corpus>\sym*https://msdl.microsoft.com/download/symbols`,
   or set `RDEX_CDB_SYMBOL_PATH`;
 - gigabytes of disk.
 

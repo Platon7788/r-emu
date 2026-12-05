@@ -1,6 +1,6 @@
 # remu64: turning "every instruction a modern compiler emits" into a number
 
-Measured 2026-09-02 against the working tree at `D:\GitHub\Rust_Projects\remu64`.
+Measured 2026-09-02 against a local Remu64 working tree.
 **Read-only on the repository. Nothing here was written into the repo.**
 
 Artefacts, all in this scratchpad directory:

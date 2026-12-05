@@ -353,8 +353,9 @@ git config core.hooksPath .githooks
 `rdex/tests/pe_provenance_host_oracle.rs`; `preflight` называет оба вместе с командой установки.
 Ещё гейту нужно **локальное хранилище символов** с публичными PDB Microsoft, с которыми сравнивают
 PDB-ветки трёх оракулов `rdex` (`function_map_host_oracle.rs`, `pe_seh_host_oracle.rs`,
-`pointer_tables_host_oracle.rs`): `RDEX_SYMBOL_STORE` (корни через `;`), иначе
-`D:\remu64-symbols`, затем `C:\Symbols`, в раскладке `symstore`. Список — `GATE_IMAGES` в
+`pointer_tables_host_oracle.rs`): укажите корни в раскладке `symstore` через `;` в
+`RDEX_SYMBOL_STORE`. Если переменная не задана, гейт берёт корни по умолчанию из
+`rdex/tests/symbol_store/mod.rs`. Список — `GATE_IMAGES` в
 `rdex/tests/symbol_store/mod.rs`: это образы, а не имена PDB, потому что `combase.dll` из `System32`
 и из `SysWOW64` ссылаются на один `combase.pdb` с разными ключами. В том же файле приведён цикл
 `symchk`, которым хранилище пересобирается с публичного сервера символов Microsoft (около 260 МБ
@@ -377,8 +378,8 @@ PDB-ветки трёх оракулов `rdex` (`function_map_host_oracle.rs`, 
 
 Дополнительные требования preflight:
 
-- Хранилище закреплённых Windows-метаданных: `RDEX_WIN32_METADATA`, иначе
-  `D:\remu64-metadata`. Нужные пакеты, условия лицензирования, хеши и инструкции
+- Укажите своё хранилище закреплённых Windows-метаданных в `RDEX_WIN32_METADATA`.
+  Путь по умолчанию, нужные пакеты, условия лицензирования, хеши и инструкции
   восстановления — в [`rdex/tests/win32_metadata/mod.rs`](rdex/tests/win32_metadata/mod.rs).
 - Свободное место: диску сборки нужно 37 GiB минус текущий размер каталога сборки,
   но не менее 11 GiB; диску временных файлов — ещё 3 GiB. Если это один диск,

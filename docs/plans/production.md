@@ -2074,7 +2074,7 @@ the tree rather than by taste, and written down so the question is not re-opened
 
 ## An outside document set, surveyed 2026-09-11 — two usable claims, both unverified
 
-`D:\GitHub\V\docs`: 16 Markdown files, 421 KB, in Russian, on VMProtect 3.5.1 internals and how
+`<local-reference-notes>`: 16 Markdown files, 421 KB, in Russian, on VMProtect 3.5.1 internals and how
 to undo them. Surveyed by a read-only reconnaissance agent; nothing was copied into this
 repository.
 
@@ -3564,7 +3564,7 @@ Counted in the merged tree: `Executes` **4672 → 4687**, `NoArm` **1283 → 126
 
 ## Task 114 — the CODE32 residue: 74 measured, 58 left, and two of the three "cannot" arguments were untested — 2026-09-13
 
-Branch `task-114-code32-residue` from `8f8f232`, worktree `D:\claude-tmp\task-114-code32-residue`.
+Branch `task-114-code32-residue` from `8f8f232`, worktree `<local-worktree>`.
 
 **The 74 was right, and it was right for the wrong reasons.** Re-measured before anything was read
 out of a document, and it came back 74 with the recorded class breakdown exactly — 59 no-twin, 6

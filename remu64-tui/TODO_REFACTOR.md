@@ -37,7 +37,7 @@ runs, so none of the three can be outstanding.
   old list is a state the run no longer passes through.
 - **The header names the dump and the function**
   (`minidump_provider::format_display_name`): `fixture.dmp @ 0x140001000`
-  rather than `D:\dumps\fixture.dmp`. The directory is dropped because the
+  rather than `<dump-directory>/fixture.dmp`. The directory is dropped because the
   header is one line shared with the trace timing and any status message; the
   address is added because without it two windows on two functions of one dump
   are indistinguishable. Rebuilt on every hot reload, since both halves come out

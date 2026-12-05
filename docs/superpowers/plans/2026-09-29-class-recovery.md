@@ -49,11 +49,11 @@ The ranking below puts first the sources where the binary already states the ans
 
 ## Targets and the boundary with VectRE (agreed with VectRE on 2026-09-29)
 
-**Targets.** The owner's main targets are **Unreal Engine 2.x** (UE2/UE2.5 era), **x86 dumps built with `/GR-`**. `D:\vt` is not a target location: it holds VectRE's sigcorpus data and must not be censused. RTTI is absent there; for example, Engine.dll carries a `.ncg0` section. So the RTTI-less path (EH `ThrowInfo`, constructor vptr writes, the dump heap, engine reflection) carries the most weight. **Corrected by P0's own measurement:** AdenLand's Core, Engine, NWindow and Window carry RTTI on every vftable (772/772). P2 then found 2,600 vtables in NWindow.dll that carry no RTTI, beside 1,157 that do. So both paths carry weight on the owner's targets. Images that are fully RTTI-less (msxml6, Xaml) are the other targets. Both MiniDumpNormal and full-memory dumps occur, and P0 counts how many of each.
+**Targets.** The owner's main targets are **Unreal Engine 2.x** (UE2/UE2.5 era), **x86 dumps built with `/GR-`**. `<local-signature-corpus>` is not a target location: it holds VectRE's sigcorpus data and must not be censused. RTTI is absent there; for example, Engine.dll carries a `.ncg0` section. So the RTTI-less path (EH `ThrowInfo`, constructor vptr writes, the dump heap, engine reflection) carries the most weight. **Corrected by P0's own measurement:** AdenLand's Core, Engine, NWindow and Window carry RTTI on every vftable (772/772). P2 then found 2,600 vtables in NWindow.dll that carry no RTTI, beside 1,157 that do. So both paths carry weight on the owner's targets. Images that are fully RTTI-less (msxml6, Xaml) are the other targets. Both MiniDumpNormal and full-memory dumps occur, and P0 counts how many of each.
 
 **Second instance (owner, 2026-10-01): L2Reborn.**
 - **Files:**
-  - `D:\Dll_DUMP\L2Reborn\L2.bin_2268_state.dmp`: a full-memory WOW64 x86 dump, 166 modules, 124 threads, 99.8% of committed memory captured.
+  - `<local-wow64-dump>`: a full-memory WOW64 x86 dump, 166 modules, 124 threads, 99.8% of committed memory captured.
   - The module dumps `L2.bin_dump_30-09-2026_*` in the same folder.
 - **Rules:** the same as AdenLand. Read-only, counts only, no data or addresses committed, the file held open only briefly.
 - **Use:** a second UE2.5 build to check that results hold across builds, and a cross-version identity test (kit K7).
@@ -75,7 +75,7 @@ Each phase is its own task: brief, reviews, gate, push, VectRE row. Each phase m
 
 ### P0 CLASS-EVAL: the measurement harness (first; nothing else starts without it)
 - **Corpus.**
-  - (a) The PDBs with types on this host (`D:\wdem\symbols`: mfc140u x64/x86, msvcp140, msxml6, Windows.UI.Xaml) and the FuncPEval corpus.
+  - (a) The PDBs with types on this host (`<local-symbol-store>`: mfc140u x64/x86, msvcp140, msxml6, Windows.UI.Xaml) and the FuncPEval corpus.
   - (b) A **compiler-witness corpus**: a C++ test suite in the repository, covering single, multiple and virtual inheritance, pure virtuals, templates, ICF-prone identical classes, COM-style interfaces, `final`, and devirtualizable calls. It is compiled locally with cl.exe **both `/GR` and `/GR-`**, with full PDB, at x86 and x64, at `/Od` and `/O2`. The result is labelled RTTI-less binaries with exact truth. This is the same method as `demangle-witness`.
 - **Truth extraction from PDB:** `LF_CLASS`/`LF_STRUCTURE`, `LF_VTSHAPE`, `LF_VFUNCTAB`, `LF_BCLASS`/`LF_VBCLASS`, `LF_MEMBER` (offsets and types), `LF_MFUNCTION`/`LF_ONEMETHOD` (virtual slots and prototypes), and `??_7` vtable publics.
 - **Metrics, each reported as precision and recall per tier:**
@@ -167,7 +167,7 @@ Every phase above feeds one per-module catalogue of classes, each keyed by conte
 ## Order and falsifier
 **Order:** P0, then P1, then (P2 ∥ P6), then P3, then P4, then P5. P7 (objects) follows P2 and P4 and feeds P5.
 
-**Reorder rule.** If P0 shows that RTTI covers more than 95% of the classes in VectRE's real targets (D:\vt), and RTTI-less binaries are rare there, move P4 (devirtualization) ahead of P2/P3. Its value does not depend on RTTI.
+**Reorder rule.** If P0 shows that RTTI covers more than 95% of the classes in VectRE's real targets (<local-signature-corpus>), and RTTI-less binaries are rare there, move P4 (devirtualization) ahead of P2/P3. Its value does not depend on RTTI.
 
 **Kill rule.** If a phase cannot beat the baseline on its metric by more than measurement noise, it does not merge.
 

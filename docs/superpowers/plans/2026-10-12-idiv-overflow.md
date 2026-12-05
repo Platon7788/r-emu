@@ -3,7 +3,7 @@
 ## Contract and scope
 
 Baseline: `99ff51efa9f9f02e55bcdc7eab213ca3d57dfe3b`. Worktree:
-`D:/tmp/vectre-remu-idiv-20261012`, branch
+`<benchmark-worktree>`, branch
 `fix/idiv-signed-overflow-20261012`. The owner authorized a local main merge
 only after quality checks and independent review. No push is requested.
 
@@ -57,8 +57,8 @@ host JIT, where an unhandled exception would terminate the harness.
 ## Validation
 
 Builds and test scratch stay on D: (`CARGO_TARGET_DIR` is absolute,
-`D:/tmp/vectre-remu-idiv-20261012-target`; TMP/TEMP is
-`D:/tmp/remu-idiv-tmp`). Checks after the benchmark use four build jobs.
+`<benchmark-target-dir>`; TMP/TEMP is
+`<benchmark-scratch-dir>`). Checks after the benchmark use four build jobs.
 
 `cargo fmt --all --check` and `git diff --check`: passed.
 
@@ -83,7 +83,7 @@ variable from xtask's ORACLE_STRICT_ENV exported and BLESS absent, passed:
 1877 unit/integration tests and one doctest (1878 total passed). Two ignored
 tests are separate and are not included in that total. This run includes the
 strengthened upper-bit controls and the hardware differential oracle.
-Log: `D:/tmp/remu-idiv-tmp/remu64-let-else-final.log`.
+Log: `<benchmark-scratch-dir>/remu64-let-else-final.log`.
 
 The intermediate form's xtask guard caught eager error construction/drop
 through `ok_or` (289 guards passed, one failed). The final source uses
@@ -91,12 +91,12 @@ through `ok_or` (289 guards passed, one failed). The final source uses
 and constructs the divide error only on failure; the guard is not relaxed.
 Both strict clippy variants passed again on the final source:
 `--workspace --all-targets` and `-p remu64 --lib`, each with `-D warnings`.
-Logs: `D:/tmp/remu-idiv-tmp/clippy-{workspace,lib}-final.log`.
+Logs: `<benchmark-scratch-dir>/clippy-{workspace,lib}-final.log`.
 
 Final `cargo test --offline -p xtask`: all 290 guards passed, none failed or
 ignored, including eager errors, performance digest, census/README authority,
 file-size and API breakage injection controls. Log:
-`D:/tmp/remu-idiv-tmp/xtask-guards-final.log`.
+`<benchmark-scratch-dir>/xtask-guards-final.log`.
 
 Strict rustdoc is a **pre-existing failure**, not a pass. With
 RUSTDOCFLAGS=`-D warnings`, public docs have 13 actual diagnostics (six
@@ -107,7 +107,7 @@ were re-run on a clean detached baseline 99ff51ef worktree with the same
 toolchain/environment and a separate D: target. The complete diagnostic
 blocks from the first error through EOF match the final source tree byte for byte:
 **no new documentation diagnostics**. Unrelated baseline docs were not fixed.
-Logs: `D:/tmp/remu-idiv-tmp/doc-{public,private}-{final,baseline}.log`.
+Logs: `<benchmark-scratch-dir>/doc-{public,private}-{final,baseline}.log`.
 
 Independent source, test, performance and authority review approved the scope.
 All relevant final tests, strict lints, guards and the benchmark passed;

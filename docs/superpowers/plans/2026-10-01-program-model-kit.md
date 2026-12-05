@@ -30,7 +30,7 @@ Status: **proposed 2026-10-01** (owner asked for "the full combat kit": objects,
     - Notepad++ x64;
     - 7-Zip x64;
     - Windows 11 Notepad and Calculator (the segment heap);
-    - UT2004 at `E:\UnrealTournament2004`. Its `System` is the OldUnreal 64-bit build: Core, Engine, UT2004 and 23 more modules are x64, plus 10 legacy x86 modules. That gives the same UE2.5 generation as L2 at the other width. Its 35 `.u` packages state the engine's classes, which is the truth for the UE2 pack (P1b).
+    - UT2004 at `<ut2004-install>`. Its `System` is the OldUnreal 64-bit build: Core, Engine, UT2004 and 23 more modules are x64, plus 10 legacy x86 modules. That gives the same UE2.5 generation as L2 at the other width. Its 35 `.u` packages state the engine's classes, which is the truth for the UE2 pack (P1b).
 - **Writer:**
   - `MiniDumpWriteDump` with the flag variants Normal, WithFullMemory, PrivateReadWrite and FilterMemory;
   - cdb `.dump /ma` and `/mf`, installed at `C:\Program Files (x86)\Windows Kits\10\Debuggers\{x64,x86}`;
