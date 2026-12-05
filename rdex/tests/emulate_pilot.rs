@@ -3674,6 +3674,10 @@ fn the_registry_is_asked_of_the_system_itself() {
     for (_, run) in with_a_world("x_keys", &keys, ProbeEnding::Returned) {
         assert_eq!(numbers(&run), [0, 0, 1, 0, 1, 0x8000_001A]);
     }
+}
+
+#[test]
+fn values_are_asked_of_the_system_itself() {
     let values = [
         "RtlFormatCurrentUserKeyPath",
         "NtSetValueKey",
@@ -3741,6 +3745,10 @@ fn a_program_installs_a_service() {
         let mut own = run.registry.iter().filter(|own| own.key.ends_with("\\own"));
         assert!(own.any(|own| own.name.as_deref() == Some("ImagePath") && !own.exists));
     }
+}
+
+#[test]
+fn a_program_changes_its_service() {
     let wide = [
         "OpenSCManagerW",
         "CreateServiceW",
@@ -3777,6 +3785,10 @@ fn a_program_looks_at_services() {
         let v = u32::from(b'V');
         assert_eq!(numbers(&run), [0, 0, 1, 1, 0, 0, 1, v]);
     }
+}
+
+#[test]
+fn a_program_is_no_service() {
     let is_none = [
         "StartServiceCtrlDispatcherA",
         "StartServiceCtrlDispatcherW",
@@ -3814,6 +3826,10 @@ fn a_program_changes_the_clipboard() {
         assert_eq!(numbers(&run), [1, copied, 1, 1], "{}", build.name);
         assert_eq!(run.clipboard.as_deref(), Some("other"), "{}", build.name);
     }
+}
+
+#[test]
+fn a_program_asks_what_the_clipboard_has() {
     let apis = [
         "OpenClipboard",
         "EnumClipboardFormats",
@@ -3831,7 +3847,7 @@ fn a_program_changes_the_clipboard() {
 }
 
 #[test]
-fn a_program_listens_to_keys_and_presses_them() {
+fn a_program_listens_to_keys() {
     let listens = [
         "SetWindowsHookExA",
         "SetWindowsHookExW",
@@ -3843,6 +3859,10 @@ fn a_program_listens_to_keys_and_presses_them() {
     for (_, run) in with_a_world("z_listens", &listens, ProbeEnding::Returned) {
         assert_eq!(numbers(&run), [1, 0, 1, 0, 1404, 1, u32::MAX]);
     }
+}
+
+#[test]
+fn a_program_presses_keys() {
     let presses = ["SendInput", "keybd_event", "mouse_event", "BlockInput"];
     for (_, run) in with_a_world("z_presses", &presses, ProbeEnding::Returned) {
         assert_eq!(numbers(&run), [2, 0, 1]);
@@ -3867,6 +3887,10 @@ fn a_program_knows_what_keys_mean() {
             [0x1F, 0x41, 5, enter, 4, u32::from(b' '), 0x141, 0x131]
         );
     }
+}
+
+#[test]
+fn a_program_asks_what_keys_type() {
     let types = [
         "GetKeyboardLayout",
         "ToUnicode",
@@ -3879,6 +3903,10 @@ fn a_program_knows_what_keys_mean() {
     for (_, run) in with_a_world("z_types", &types, ProbeEnding::Returned) {
         assert_eq!(numbers(&run), [1, a, 1, mark, 1, 1, four, four]);
     }
+}
+
+#[test]
+fn a_program_asks_what_keys_type_with_a_layout() {
     let so = [
         "GetKeyboardLayout",
         "ToUnicodeEx",
@@ -3889,6 +3917,6 @@ fn a_program_knows_what_keys_mean() {
         "VkKeyScanExW",
     ];
     for (_, run) in with_a_world("z_types_so", &so, ProbeEnding::Returned) {
-        assert_eq!(numbers(&run), [1, a + 32, 1, 0x31, 0x1E, a, 0x141, 0x41]);
+        assert_eq!(numbers(&run), [1, 0x61, 1, 0x31, 0x1E, 0x41, 0x141, 0x41]);
     }
 }
