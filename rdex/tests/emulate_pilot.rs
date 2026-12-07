@@ -2906,6 +2906,58 @@ fn messages_are_sent() {
     }
 }
 
+/// The answers were taken from Windows 11 26300, x64 and x86, one thread for each function.
+#[test]
+fn a_wait_takes_a_message() {
+    let apis = [
+        "MsgWaitForMultipleObjects",
+        "PostMessageW",
+        "GetQueueStatus",
+        "PeekMessageW",
+        "MsgWaitForMultipleObjectsEx",
+    ];
+    for (_, run) in with_a_world("w_msg_wait", &apis, ProbeEnding::Returned) {
+        let failed = u32::MAX;
+        let wanted = [
+            0x102, 0x8_0008, 0x8_0000, 0, 0x102, 1, 0, 0, 0, failed, 87, failed, 0, 1004, 0x102, 1,
+        ];
+        assert_eq!(numbers(&run), wanted);
+    }
+}
+
+#[test]
+fn a_timer_and_a_quit_are_news() {
+    let apis = [
+        "SetTimer",
+        "MsgWaitForMultipleObjects",
+        "GetQueueStatus",
+        "MsgWaitForMultipleObjectsEx",
+        "PeekMessageW",
+        "KillTimer",
+        "PostQuitMessage",
+        "GetMessageW",
+    ];
+    for (_, run) in with_a_world("w_msg_timer", &apis, ProbeEnding::Returned) {
+        let wanted = [
+            0x102, 0, 0x10_0010, 0x102, 0, 1, 0x113, 0x8_0008, 0, 0x108_0000, 0x102, 0, 0, 0,
+        ];
+        assert_eq!(numbers(&run), wanted);
+    }
+}
+
+#[test]
+fn a_message_of_another_thread_ends_a_wait() {
+    let apis = [
+        "PeekMessageW",
+        "CreateThread",
+        "MsgWaitForMultipleObjects",
+        "PostThreadMessageW",
+    ];
+    for (_, run) in with_a_world("w_msg_woken", &apis, ProbeEnding::Returned) {
+        assert_eq!(numbers(&run), [1, 1, 5, 0, 0]);
+    }
+}
+
 #[test]
 fn windows_have_texts() {
     let apis = [

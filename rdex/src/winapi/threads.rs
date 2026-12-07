@@ -58,6 +58,15 @@ pub(super) enum For {
     Change(u64, u64),
     /// A call that wakes who waits at an address.
     Wake(u64),
+    /// A message for a thread, which comes first, or one of the objects.
+    Input {
+        handles: Vec<u64>,
+        thread: u64,
+        /// The `QS_` kinds of message.
+        mask: u32,
+        /// Whether a message counts that was there before, not only a new one.
+        available: bool,
+    },
 }
 
 /// How a wait ended: with a value, or because its time was over.
@@ -238,12 +247,30 @@ impl WinEnvState {
         let Some(world) = &mut self.run_records.world else {
             return;
         };
+        let now = engine.cpu.tsc;
+        let inputs = world
+            .threads
+            .all
+            .iter()
+            .map(|thread| match thread.wait.as_ref() {
+                Some(Wait {
+                    on:
+                        For::Input {
+                            thread,
+                            mask,
+                            available,
+                            ..
+                        },
+                    ..
+                }) => world.has_input(*thread, now, *mask, *available),
+                _ => false,
+            });
+        let inputs = Vec::from_iter(inputs);
         let all = &mut world.threads.all;
         let waiting = all.iter().zip(0..);
         let waiting = waiting.filter_map(|(thread, n)| Some((thread.wait.as_ref()?.order, n)));
         let mut waiting = Vec::from_iter(waiting);
         waiting.sort_unstable();
-        let now = engine.cpu.tsc;
         for (_, n) in waiting {
             let wait = all[n].wait.as_ref().expect("it waits");
             let end = match &wait.on {
@@ -252,6 +279,8 @@ impl WinEnvState {
                     let found = teb::read_pointer(engine, &self.teb_layout, *at);
                     (found.ok() != Some(*value)).then_some(0)
                 }
+                For::Input { handles, .. } if inputs[n] => Some(handles.len() as u64),
+                For::Input { handles, .. } => self.objects.take(handles, false, n, now),
                 For::Time | For::Wake(_) => None,
             };
             if end.is_some() || wait.until <= now {
@@ -777,6 +806,19 @@ impl WindowsEnvironment {
                     let wait = thread.wait.as_ref()?;
                     let timer = match &wait.on {
                         For::Objects(handles, _) => self.state.objects.next_due(handles),
+                        For::Input {
+                            handles,
+                            thread,
+                            mask,
+                            available,
+                        } => {
+                            let world = self.state.run_records.world.as_ref();
+                            let message = world.and_then(|world| {
+                                world.next_input(*thread, engine.cpu.tsc, *mask, *available)
+                            });
+                            let object = self.state.objects.next_due(handles);
+                            message.into_iter().chain(object).min()
+                        }
                         _ => None,
                     };
                     Some(timer.unwrap_or(u64::MAX).min(wait.until))
@@ -932,6 +974,9 @@ impl WindowsEnvironment {
                 Some(For::Objects(handles, _)) => format!("waits for the objects {handles:#x?}"),
                 Some(For::Change(at, _)) => format!("waits for the lock at {at:#x}"),
                 Some(For::Wake(at)) => format!("waits for a call that wakes {at:#x}"),
+                Some(For::Input { handles, .. }) => {
+                    format!("waits for a message or the objects {handles:#x?}")
+                }
             };
             format!("thread {} {what}", thread.id)
         });

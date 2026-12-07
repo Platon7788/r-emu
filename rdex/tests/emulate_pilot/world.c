@@ -2962,6 +2962,83 @@ EXPORT w_texts(unsigned char *out) {
     return 1;
 }
 
+/* Waits for messages and objects at once. */
+EXPORT w_msg_wait(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    MSG message;
+    HANDLE on = CreateEventW(NULL, TRUE, TRUE, NULL), off = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE many[64];
+    DWORD i, start;
+    for (i = 0; i < 64; i++) many[i] = off;
+    n[0] = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_ALLINPUT);
+    PostMessageW(NULL, WM_USER, 1, 2);
+    n[1] = GetQueueStatus(QS_ALLINPUT);
+    n[2] = GetQueueStatus(QS_ALLINPUT);
+    PostMessageW(NULL, WM_USER + 1, 3, 4);
+    n[3] = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_ALLINPUT);
+    n[4] = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_TIMER);
+    n[5] = MsgWaitForMultipleObjects(1, &on, FALSE, 0, QS_ALLINPUT);
+    PeekMessageW(&message, NULL, 0x500, 0x500, PM_NOREMOVE);
+    n[6] = MsgWaitForMultipleObjects(1, &on, FALSE, 0, QS_POSTMESSAGE);
+    n[7] = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_ALLPOSTMESSAGE);
+    n[8] = MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_POSTMESSAGE, MWMO_INPUTAVAILABLE);
+    n[9] = MsgWaitForMultipleObjectsEx(1, &off, 0, QS_ALLINPUT, 0x20);
+    n[10] = GetLastError();
+    n[11] = MsgWaitForMultipleObjects(64, many, FALSE, 0, QS_ALLINPUT);
+    n[12] = GetQueueStatus(0x10000);
+    n[13] = GetLastError();
+    start = GetTickCount();
+    n[14] = MsgWaitForMultipleObjects(1, &off, FALSE, 30, QS_ALLINPUT);
+    n[15] = GetTickCount() - start >= 30;
+    return 1;
+}
+
+/* A timer's message, and what WM_QUIT leaves behind. */
+EXPORT w_msg_timer(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    MSG message;
+    UINT_PTR timer = SetTimer(NULL, 0, 10, NULL);
+    n[0] = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_TIMER);
+    n[1] = MsgWaitForMultipleObjects(0, NULL, FALSE, 200, QS_TIMER);
+    n[2] = GetQueueStatus(QS_ALLINPUT);
+    n[3] = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_TIMER);
+    n[4] = MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_TIMER, MWMO_INPUTAVAILABLE);
+    n[5] = PeekMessageW(&message, NULL, 0, 0, PM_REMOVE);
+    n[6] = message.message;
+    KillTimer(NULL, timer);
+    PostQuitMessage(3);
+    n[7] = GetQueueStatus(QS_ALLINPUT);
+    n[8] = GetMessageW(&message, NULL, 0, 0);
+    n[9] = GetQueueStatus(QS_ALLINPUT | QS_ALLPOSTMESSAGE);
+    n[10] = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_POSTMESSAGE);
+    n[11] = MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_POSTMESSAGE, MWMO_INPUTAVAILABLE);
+    n[12] = PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE);
+    n[13] = GetQueueStatus(QS_ALLINPUT);
+    return 1;
+}
+
+static DWORD WINAPI w_poster(void *to) {
+    Sleep(20);
+    PostThreadMessageW((DWORD)(ULONG_PTR)to, WM_USER, 5, 6);
+    return 0;
+}
+
+/* Another thread's message ends a wait. */
+EXPORT w_msg_woken(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    MSG message;
+    HANDLE off = CreateEventW(NULL, TRUE, FALSE, NULL), thread;
+    PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE);
+    thread = CreateThread(NULL, 0, w_poster, (void *)(ULONG_PTR)GetCurrentThreadId(), 0, NULL);
+    n[0] = MsgWaitForMultipleObjects(1, &off, FALSE, INFINITE, QS_POSTMESSAGE);
+    n[1] = PeekMessageW(&message, NULL, 0, 0, PM_REMOVE);
+    n[2] = (DWORD)message.wParam;
+    n[3] = WaitForSingleObject(thread, INFINITE);
+    n[4] = MsgWaitForMultipleObjects(1, &thread, FALSE, 1000, QS_POSTMESSAGE);
+    CloseHandle(thread);
+    return 1;
+}
+
 /* The registry, files and memory, asked of ntdll itself. */
 CALL NtOpenKey(HANDLE *, ULONG, Object *);
 CALL NtOpenKeyEx(HANDLE *, ULONG, Object *, ULONG);

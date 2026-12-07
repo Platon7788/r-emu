@@ -2089,7 +2089,7 @@ pub(super) fn unsatisfied_wait(call: &mut ApiCall<'_>, timeout: u32, what: &str)
 /// [`foreign_wait`], which names the type itself, before any wait is
 /// unsatisfied. So there is no arm for it here, and `label()`'s generic
 /// wording is what such a handle would get if that ever changed.
-fn describe(call: &ApiCall<'_>, handle: u64) -> String {
+pub(super) fn describe(call: &ApiCall<'_>, handle: u64) -> String {
     if handle == CURRENT_PROCESS_HANDLE {
         return "the current process (which has not exited)".to_string();
     }
@@ -2138,13 +2138,51 @@ pub(super) fn deadline(call: &mut ApiCall<'_>, timeout: u32) -> u64 {
 }
 
 /// Go to when the next timer among `handles` is due, unless the wait ends first.
-fn let_timer_ring(call: &mut ApiCall<'_>, handles: &[u64], until: u64) -> bool {
+pub(super) fn let_timer_ring(call: &mut ApiCall<'_>, handles: &[u64], until: u64) -> bool {
     let Some(due) = call.state_mut().objects.ring(handles, until) else {
         return false;
     };
     let now = &mut call.engine().cpu.tsc;
     *now = due.max(*now);
     true
+}
+
+/// Whether the handles of a wait can be waited on: `Some` is the answer that ends the
+/// wait at once, `WAIT_FAILED` for a handle that was closed.
+pub(super) fn check_wait(call: &mut ApiCall<'_>, handles: &[u64]) -> Result<Option<u64>> {
+    for &handle in handles {
+        if HandleTable::is_pseudo_handle(handle) {
+            continue;
+        }
+        match call.state().objects.status(handle) {
+            HandleStatus::Live(ObjectKind::Foreign) => return Err(foreign_wait(call, handle)),
+            HandleStatus::Live(_) => {}
+            HandleStatus::Closed => {
+                call.set_last_error(ERROR_INVALID_HANDLE)?;
+                return Ok(Some(u64::from(WAIT_FAILED)));
+            }
+            HandleStatus::Unknown => return Err(unknown_handle(call, handle)),
+        }
+    }
+    Ok(None)
+}
+
+/// Take one of `handles`, or all, if they are signalled now.
+pub(super) fn take_now(call: &mut ApiCall<'_>, handles: &[u64], every: bool) -> Option<u64> {
+    let (engine, state) = call.split();
+    let thread = state.objects.thread;
+    state.objects.take(handles, every, thread, engine.cpu.tsc)
+}
+
+/// Read the `count` handles of a guest's array, at its pointer width.
+pub(super) fn read_handles(call: &mut ApiCall<'_>, count: u32, array: u64) -> Result<Vec<u64>> {
+    let stride = call.teb_layout().pointer_bytes();
+    let mut handles = Vec::with_capacity(count as usize);
+    for index in 0..u64::from(count) {
+        let handle = call.read_pointer(array + index * stride)?;
+        handles.push(call.handle(handle));
+    }
+    Ok(handles)
 }
 
 /// The body both single-object waits share.
@@ -2162,26 +2200,12 @@ fn wait_on(call: &mut ApiCall<'_>, handles: &[u64], every: bool, timeout: u32) -
     if let Some(woken) = call.woken() {
         return Ok(woken.unwrap_or(u64::from(WAIT_TIMEOUT)));
     }
-    for &handle in handles {
-        if HandleTable::is_pseudo_handle(handle) {
-            continue;
-        }
-        match call.state().objects.status(handle) {
-            HandleStatus::Live(ObjectKind::Foreign) => return Err(foreign_wait(call, handle)),
-            HandleStatus::Live(_) => {}
-            HandleStatus::Closed => {
-                call.set_last_error(ERROR_INVALID_HANDLE)?;
-                return Ok(u64::from(WAIT_FAILED));
-            }
-            HandleStatus::Unknown => return Err(unknown_handle(call, handle)),
-        }
+    if let Some(failed) = check_wait(call, handles)? {
+        return Ok(failed);
     }
     let until = deadline(call, timeout);
     loop {
-        let (engine, state) = call.split();
-        let thread = state.objects.thread;
-        let taken = state.objects.take(handles, every, thread, engine.cpu.tsc);
-        if let Some(answer) = taken {
+        if let Some(answer) = take_now(call, handles, every) {
             return Ok(answer);
         }
         if timeout != 0 && call.has_company() {
@@ -2249,13 +2273,7 @@ fn wait_many(
     // too, where Windows would, instead of turning an access violation into a
     // documented error code the real call never returns.
 
-    let stride = call.teb_layout().pointer_bytes();
-    let mut handles = Vec::with_capacity(count as usize);
-    for index in 0..u64::from(count) {
-        let handle = call.read_pointer(array + index * stride)?;
-        handles.push(call.handle(handle));
-    }
-
+    let handles = read_handles(call, count, array)?;
     wait_on(call, &handles, wait_all, timeout)
 }
 

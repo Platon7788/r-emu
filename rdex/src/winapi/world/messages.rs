@@ -7,8 +7,12 @@ use remu64::Result;
 use super::windows::{
     self, End, INVALID_WINDOW, SCREEN, Step, known, talk, tell, thread_of, window,
 };
-use super::{Row, encode, grow, hooks, text_at, world_of};
+use super::{Row, WorldState, encode, grow, hooks, text_at, world_of};
 use crate::winapi::clock::{self, TICKS_PER_MILLISECOND};
+use crate::winapi::object::{
+    ERROR_INVALID_PARAMETER, MAXIMUM_WAIT_OBJECTS, WAIT_FAILED, WAIT_TIMEOUT, check_wait, deadline,
+    describe, let_timer_ring, read_handles, take_now, unsatisfied_wait,
+};
 use crate::winapi::record::Record;
 use crate::winapi::threads::For;
 use crate::winapi::{ApiCall, ShimAbi, probe_work};
@@ -29,6 +33,23 @@ const EVERYONE: u64 = 0xFFFF;
 const NO_WINDOW: u64 = 0xFFFF_FFFF;
 /// Timers are never faster.
 const SHORTEST: u32 = 10;
+const INVALID_FLAGS: u32 = 1004;
+
+/// The kinds of message (`QS_`) that the world has: posted ones, of either filter,
+/// and timers. No key, mouse, paint or sent message ever waits in a queue here.
+const QS_POSTMESSAGE: u32 = 0x8;
+const QS_TIMER: u32 = 0x10;
+const QS_ALLPOSTMESSAGE: u32 = 0x100;
+const POSTED: u32 = QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
+/// The kinds `GetQueueStatus` takes; another is `ERROR_INVALID_FLAGS` (measured).
+const QS_KNOWN: u32 = 0x1DFF;
+/// `MWMO_WAITALL`, `MWMO_ALERTABLE`, `MWMO_INPUTAVAILABLE`, and two more Windows takes
+/// without saying what they are; a higher one is `ERROR_INVALID_PARAMETER` (measured).
+const MWMO_KNOWN: u32 = 0x1F;
+const MWMO_WAITALL: u32 = 0x1;
+const MWMO_INPUTAVAILABLE: u32 = 0x4;
+/// A wait for messages has one handle fewer than a wait for objects alone.
+const MOST_OBJECTS: u32 = MAXIMUM_WAIT_OBJECTS - 1;
 
 #[derive(Clone, Copy)]
 struct Message {
@@ -47,6 +68,30 @@ struct Timer {
     function: u64,
     ticks: u64,
     due: u64,
+    /// A timer a peek saw and left is new again one period later, not at once.
+    again: u64,
+}
+
+impl Timer {
+    /// When it becomes new.
+    fn news_at(&self) -> u64 {
+        self.due.max(self.again)
+    }
+}
+
+/// What a thread was not told of yet. Windows keeps it apart from what is in the queue:
+/// `GetQueueStatus` clears the kinds it was asked for, `PeekMessage` and `GetMessage`
+/// the posted kind always, all posted when nothing filters, and timers when the filter
+/// takes `WM_TIMER`. `MsgWaitForMultipleObjects` clears nothing.
+#[derive(Clone, Copy, Default)]
+struct News {
+    /// New posted kinds.
+    posted: u32,
+    /// When timers were last asked for: one is new if it became due after it.
+    timers_seen: u64,
+    /// `WM_QUIT` was taken: the queue still says it has a posted message until the
+    /// next peek (measured).
+    quit_taken: bool,
 }
 
 #[derive(Clone, Default)]
@@ -57,6 +102,7 @@ pub(super) struct Queues {
     timers: VecDeque<Timer>,
     /// How many timers without a window there were.
     made: u64,
+    news: BTreeMap<u64, News>,
 }
 
 impl Queues {
@@ -74,10 +120,14 @@ impl Queues {
         thread: u64,
         now: u64,
         removes: bool,
+        kinds: u32,
         is_wanted: impl Fn(u64, u32) -> bool,
     ) -> Option<Message> {
         let time = (now / TICKS_PER_MILLISECOND) as u32;
-        if let Some(queue) = self.posted.get_mut(&thread)
+        let (posts, times) = (kinds & QS_POSTMESSAGE != 0, kinds & QS_TIMER != 0);
+        if !posts {
+            // `PM_QS_` without posted messages: only a timer can come.
+        } else if let Some(queue) = self.posted.get_mut(&thread)
             && let Some(at) = queue.iter().position(|own| is_wanted(own.window, own.kind))
         {
             return if removes {
@@ -86,10 +136,11 @@ impl Queues {
                 queue.get(at).copied()
             };
         }
-        let quit = self.quits.get(&thread).copied();
+        let quit = self.quits.get(&thread).copied().filter(|_| posts);
         if let Some(code) = quit {
             if removes {
                 self.quits.remove(&thread);
+                self.news.entry(thread).or_default().quit_taken = true;
             }
             return Some(Message {
                 window: 0,
@@ -99,11 +150,16 @@ impl Queues {
                 time,
             });
         }
+        if !times {
+            return None;
+        }
         let mut timers = self.timers.iter_mut();
         let timer = timers
             .find(|own| own.thread == thread && own.due <= now && is_wanted(own.window, TIMER))?;
         if removes {
             timer.due = now + timer.ticks;
+        } else {
+            timer.again = now + timer.ticks;
         }
         Some(Message {
             window: timer.window,
@@ -112,6 +168,92 @@ impl Queues {
             long: timer.function,
             time,
         })
+    }
+
+    /// The kinds of message in the queue of `thread`: `GetQueueStatus`'s high word.
+    fn present(&self, thread: u64, now: u64) -> u32 {
+        let news = self.news.get(&thread).copied().unwrap_or_default();
+        let posted = self
+            .posted
+            .get(&thread)
+            .is_some_and(|queue| !queue.is_empty())
+            || self.quits.contains_key(&thread)
+            || news.quit_taken;
+        let mut timers = self.timers.iter();
+        let timer = timers.any(|own| own.thread == thread && own.due <= now);
+        (if posted { POSTED } else { 0 }) | (if timer { QS_TIMER } else { 0 })
+    }
+
+    /// The kinds that came since `thread` was last told: the low word.
+    fn changed(&self, thread: u64, now: u64) -> u32 {
+        let news = self.news.get(&thread).copied().unwrap_or_default();
+        let mut timers = self.timers.iter();
+        let timer = timers.any(|own| {
+            let at = own.news_at();
+            own.thread == thread && at <= now && at > news.timers_seen
+        });
+        news.posted | if timer { QS_TIMER } else { 0 }
+    }
+
+    /// What a peek with this filter tells the thread of.
+    fn told(&mut self, thread: u64, now: u64, kinds: u32, range: (u32, u32)) {
+        let news = self.news.entry(thread).or_default();
+        news.quit_taken = false;
+        if kinds & QS_POSTMESSAGE != 0 {
+            news.posted &= !QS_POSTMESSAGE;
+            if range == (0, 0) {
+                news.posted &= !QS_ALLPOSTMESSAGE;
+            }
+        }
+        let has_timer = range == (0, 0) || (range.0..=range.1).contains(&TIMER);
+        if kinds & QS_TIMER != 0 && has_timer {
+            news.timers_seen = now;
+        }
+    }
+
+    /// Whether a wait for the `mask` kinds of message ends.
+    fn has_input(&self, thread: u64, now: u64, mask: u32, available: bool) -> bool {
+        let kinds = if available {
+            self.present(thread, now)
+        } else {
+            self.changed(thread, now)
+        };
+        kinds & mask != 0
+    }
+
+    /// When a timer makes such a wait end, if one will.
+    fn next_input(&self, thread: u64, now: u64, mask: u32, available: bool) -> Option<u64> {
+        if mask & QS_TIMER == 0 {
+            return None;
+        }
+        let seen = self.news.get(&thread).map_or(0, |news| news.timers_seen);
+        let timers = self.timers.iter().filter(|own| own.thread == thread);
+        let at = timers.map(|own| if available { own.due } else { own.news_at() });
+        at.filter(|at| *at > now && (available || *at > seen)).min()
+    }
+}
+
+impl WorldState {
+    /// Whether a thread waiting for messages has one; see [`Queues::has_input`].
+    pub(in crate::winapi) fn has_input(
+        &self,
+        thread: u64,
+        now: u64,
+        mask: u32,
+        available: bool,
+    ) -> bool {
+        self.windows.queues.has_input(thread, now, mask, available)
+    }
+
+    /// When a timer gives such a thread a message.
+    pub(in crate::winapi) fn next_input(
+        &self,
+        thread: u64,
+        now: u64,
+        mask: u32,
+        available: bool,
+    ) -> Option<u64> {
+        self.windows.queues.next_input(thread, now, mask, available)
     }
 }
 
@@ -137,6 +279,8 @@ fn post_to(call: &mut ApiCall<'_>, thread: u64, message: [u64; 4]) -> Result<u64
         long,
         time,
     });
+    let news = world_of(call).windows.queues.news.entry(thread);
+    news.or_default().posted |= POSTED;
     call.wake(thread, true);
     Ok(1)
 }
@@ -193,7 +337,9 @@ fn post_thread(call: &mut ApiCall<'_>, _: bool) -> Result<u64> {
 fn quit(call: &mut ApiCall<'_>) -> Result<u64> {
     let code = call.arg_u32(0)?;
     let thread = thread_of(call)?;
-    world_of(call).windows.queues.quits.insert(thread, code);
+    let queues = &mut world_of(call).windows.queues;
+    queues.quits.insert(thread, code);
+    queues.news.entry(thread).or_default().posted |= POSTED;
     Ok(0)
 }
 
@@ -202,7 +348,13 @@ fn quit(call: &mut ApiCall<'_>) -> Result<u64> {
 fn next(call: &mut ApiCall<'_>, waits: bool) -> Result<u64> {
     let (to, of) = (call.arg(0)?, window(call, 1)?);
     let (first, last) = (call.arg_u32(2)?, call.arg_u32(3)?);
-    let removes = waits || call.arg_u32(4)? & 1 != 0;
+    let flags = if waits { 0 } else { call.arg_u32(4)? };
+    let removes = waits || flags & 1 != 0;
+    // `PM_QS_`: which kinds a peek looks at; none named is all.
+    let kinds = match flags >> 16 {
+        0 => u32::MAX,
+        kinds => kinds,
+    };
     call.woken();
     if of != 0 && of != NO_WINDOW && known(call, 1)?.is_none() {
         return Ok(if waits { u64::from(u32::MAX) } else { 0 });
@@ -215,7 +367,8 @@ fn next(call: &mut ApiCall<'_>, waits: bool) -> Result<u64> {
     let found = loop {
         let now = call.engine().cpu.tsc;
         let queues = &mut world_of(call).windows.queues;
-        if let Some(found) = queues.next(thread, now, removes, is_wanted) {
+        queues.told(thread, now, kinds, (first, last));
+        if let Some(found) = queues.next(thread, now, removes, kinds, is_wanted) {
             break found;
         }
         if !waits {
@@ -242,6 +395,113 @@ fn next(call: &mut ApiCall<'_>, waits: bool) -> Result<u64> {
     record.numbers(&[found.time, SCREEN[0] as u32 / 2, SCREEN[1] as u32 / 2]);
     probe_work::write(call.engine(), to, &record.bytes)?;
     Ok(u64::from(!waits || found.kind != QUIT))
+}
+
+/// `DWORD GetQueueStatus(UINT flags)`: the kinds in the queue, and the kinds that are new;
+/// it tells the thread of the new ones it asked for.
+fn queue_status(call: &mut ApiCall<'_>) -> Result<u64> {
+    let flags = call.arg_u32(0)?;
+    if flags & !QS_KNOWN != 0 {
+        call.set_last_error(INVALID_FLAGS)?;
+        return Ok(0);
+    }
+    let thread = thread_of(call)?;
+    let now = call.engine().cpu.tsc;
+    let queues = &mut world_of(call).windows.queues;
+    let (present, changed) = (queues.present(thread, now), queues.changed(thread, now));
+    let news = queues.news.entry(thread).or_default();
+    news.posted &= !flags;
+    if flags & QS_TIMER != 0 {
+        news.timers_seen = now;
+    }
+    Ok(u64::from((present & flags) << 16 | changed & flags))
+}
+
+/// `DWORD MsgWaitForMultipleObjects(DWORD, const HANDLE *, BOOL all, DWORD, DWORD mask)`.
+fn msg_wait(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (count, array) = (call.arg_u32(0)?, call.arg(1)?);
+    let flags = if call.arg_u32(2)? != 0 {
+        MWMO_WAITALL
+    } else {
+        0
+    };
+    let (timeout, mask) = (call.arg_u32(3)?, call.arg_u32(4)?);
+    wait_for_input(call, count, array, timeout, mask, flags)
+}
+
+/// `DWORD MsgWaitForMultipleObjectsEx(DWORD, const HANDLE *, DWORD, DWORD mask, DWORD flags)`.
+fn msg_wait_ex(call: &mut ApiCall<'_>) -> Result<u64> {
+    let (count, array) = (call.arg_u32(0)?, call.arg(1)?);
+    let (timeout, mask, flags) = (call.arg_u32(2)?, call.arg_u32(3)?, call.arg_u32(4)?);
+    wait_for_input(call, count, array, timeout, mask, flags)
+}
+
+/// Wait for a message of the `mask` kinds, which answers `WAIT_OBJECT_0 + count` and comes
+/// before a signalled object, or for one of the objects. A message counts when it is
+/// new (see [`News`]), or with `MWMO_INPUTAVAILABLE` when it is in the queue at all.
+/// `MWMO_ALERTABLE` is let be, as `WaitForMultipleObjectsEx` lets it be.
+fn wait_for_input(
+    call: &mut ApiCall<'_>,
+    count: u32,
+    array: u64,
+    timeout: u32,
+    mask: u32,
+    flags: u32,
+) -> Result<u64> {
+    if let Some(woken) = call.woken() {
+        return Ok(woken.unwrap_or(u64::from(WAIT_TIMEOUT)));
+    }
+    if flags & !MWMO_KNOWN != 0 || count > MOST_OBJECTS {
+        call.set_last_error(ERROR_INVALID_PARAMETER)?;
+        return Ok(u64::from(WAIT_FAILED));
+    }
+    if flags & MWMO_WAITALL != 0 {
+        // Measured, and not one rule: with no object it ends at once without a message.
+        return Err(call.fail("a wait for every object and a message is not modelled"));
+    }
+    let handles = read_handles(call, count, array)?;
+    if let Some(failed) = check_wait(call, &handles)? {
+        return Ok(failed);
+    }
+    let available = flags & MWMO_INPUTAVAILABLE != 0;
+    let thread = thread_of(call)?;
+    let until = deadline(call, timeout);
+    loop {
+        let now = call.engine().cpu.tsc;
+        if world_of(call).has_input(thread, now, mask, available) {
+            return Ok(count.into());
+        }
+        if let Some(answer) = take_now(call, &handles, false) {
+            return Ok(answer);
+        }
+        if timeout != 0 && call.has_company() {
+            let on = For::Input {
+                handles,
+                thread,
+                mask,
+                available,
+            };
+            return call.wait(on, until, None);
+        }
+        let message = world_of(call).next_input(thread, now, mask, available);
+        let message = message.filter(|at| *at <= until);
+        if let_timer_ring(call, &handles, message.unwrap_or(until)) {
+            continue;
+        }
+        let Some(at) = message else {
+            break;
+        };
+        call.engine().cpu.tsc = at;
+    }
+    let what = match handles[..] {
+        [] => "a message".to_string(),
+        [handle] => format!("a message or {}", describe(call, handle)),
+        _ => format!(
+            "a message or any of the {} objects waited on",
+            handles.len()
+        ),
+    };
+    unsatisfied_wait(call, timeout, &what)
 }
 
 /// `BOOL TranslateMessage(const MSG *)`: whether it is of a key.
@@ -447,6 +707,7 @@ fn set_timer(call: &mut ApiCall<'_>) -> Result<u64> {
         function,
         ticks,
         due: now + ticks,
+        again: 0,
     });
     Ok(number.max(1))
 }
@@ -483,4 +744,11 @@ pub(super) const ROWS: &[Row] = &[
     ("PostQuitMessage", ShimAbi::stdcall(1), quit),
     ("SetTimer", ShimAbi::stdcall(4), set_timer),
     ("KillTimer", ShimAbi::stdcall(2), end_timer),
+    ("GetQueueStatus", ShimAbi::stdcall(1), queue_status),
+    ("MsgWaitForMultipleObjects", ShimAbi::stdcall(5), msg_wait),
+    (
+        "MsgWaitForMultipleObjectsEx",
+        ShimAbi::stdcall(5),
+        msg_wait_ex,
+    ),
 ];
