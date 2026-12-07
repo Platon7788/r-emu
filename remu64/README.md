@@ -23,6 +23,6 @@ remu64 = { path = "../remu64" }
 
 The example uses only the public `remu64` dependency. A bounded call returning `Ok` is not by itself evidence of completion: inspect `RunStop` before consuming the final state. `Until` means the requested address was reached, not that an arbitrary function returned.
 
-The [embedding guide](https://github.com/Platon7788/r-emu/blob/main/docs/EMBEDDING.md) describes the workspace adapters and their separate contracts. No adapter or change to the host application is required to run this example.
+No adapter or change to the host application is required to run this example.
 
 License: [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

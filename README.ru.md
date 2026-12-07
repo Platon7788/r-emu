@@ -114,7 +114,7 @@ PE-образы, восстанавливает функции и типы бе�
 
 ```toml
 [dependencies]
-remu64 = { git = "https://github.com/Platon7788/r-emu" }
+remu64 = { git = "https://github.com/Platon7788/rs-emu" }
 ```
 
 ### Исполнить код

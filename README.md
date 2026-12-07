@@ -111,7 +111,7 @@ Add the core crate to your `Cargo.toml` (path/git dependency for now):
 
 ```toml
 [dependencies]
-remu64 = { git = "https://github.com/Platon7788/r-emu" }
+remu64 = { git = "https://github.com/Platon7788/rs-emu" }
 ```
 
 ### Execute some code
