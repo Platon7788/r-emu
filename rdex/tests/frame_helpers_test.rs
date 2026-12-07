@@ -6,15 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rdex::crt_helpers::{
-    CrtHelperOptions, FrameEffect, FrameHandler, crt_helpers, x86_cxx_frame_with,
+    CrtHelperOptions, FrameEffect, FrameHandler, X86CxxContext, crt_helpers, x86_cxx_frame_in,
+    x86_cxx_frame_with,
 };
 use rdex::function_map::FunctionMap;
 use rdex::parsed_image::ParsedImage;
 use rdex::pe_cxx_eh::{
-    Continuations, EH_MAGIC_NUMBER3, FI_EHS_FLAG, PrologForm, RecordAt, RecordGap, RecordPlace,
-    UnwindAction, x86_cxx_frame,
+    Continuations, EH_MAGIC_NUMBER3, FI_EHS_FLAG, HandlerTargetKind, PrologForm, RecordAt,
+    RecordGap, RecordPlace, TargetGap, UnwindAction, x86_cxx_frame,
 };
 use rdex::pe_image::PeImage;
+use rdex::pe_imports::ImportName;
 
 /// The program, and its symbols by name.
 fn program(name: &str, options: &[&str], link: &[&str]) -> (PeImage, BTreeMap<String, u32>) {
@@ -214,6 +216,151 @@ fn a_frame_says_where_its_record_is() {
         }
     }
     assert_eq!(forms.len(), 2, "both forms are seen");
+}
+
+/// The handler's thunk jumps to the C runtime's frame handler: its forwarder body in a
+/// static program, followed through an incremental link's hops, and its import in one
+/// that takes the runtime from a library.
+#[test]
+fn a_frame_says_what_its_handler_jumps_to() {
+    let catches = "?catches@@YAHPBD@Z";
+    let builds: [(&str, &[&str], &[&str]); 5] = [
+        ("targetO1", &["/O1"], &[]),
+        ("targetO2", &["/O2"], &[]),
+        ("targetOd", &["/Od"], &[]),
+        ("targetO2GS-Oy-", &["/O2", "/GS-", "/Oy-"], &[]),
+        ("targetInc", &["/Od"], &["/INCREMENTAL"]),
+    ];
+    for (name, options, link) in builds {
+        let (image, symbols) = program(name, options, link);
+        let context = X86CxxContext::new(&image, None);
+        let frame = x86_cxx_frame_in(&image, symbols[catches], &context)
+            .unwrap()
+            .unwrap();
+        let target = &frame.handler_target;
+        let wrapper = symbols
+            .iter()
+            .find(|(symbol, _)| {
+                symbol.starts_with("??$__InternalCxxFrameHandlerWrapper@V__FrameHandler3@@")
+            })
+            .map(|(_, rva)| *rva);
+        let HandlerTargetKind::Forwarder {
+            body_rva,
+            inner_rva,
+            ..
+        } = target.via
+        else {
+            panic!("{name}: {target:x?}");
+        };
+        assert_eq!(
+            body_rva, symbols["___CxxFrameHandler3"],
+            "{name}: {target:x?}"
+        );
+        assert_eq!(Some(inner_rva), wrapper, "{name}: {target:x?}");
+        assert!(target.is_cxx_frame_handler());
+        // The thunk's own jump is the body, or a hop to it when the link is incremental.
+        assert_eq!(
+            target.rva == body_rva,
+            link.is_empty(),
+            "{name}: {target:x?}"
+        );
+        let alone = x86_cxx_frame(&image, symbols[catches]).unwrap().unwrap();
+        assert_eq!(alone.handler_target, *target);
+    }
+
+    let (image, symbols) = program("targetMD", &["/O2", "/MD"], &[]);
+    let rva = symbols[catches];
+    let slot = symbols["__imp____CxxFrameHandler3"];
+    let alone = x86_cxx_frame(&image, rva).unwrap().unwrap();
+    let not_joined = matches!(
+        alone.handler_target.via,
+        HandlerTargetKind::Unknown { reason: TargetGap::ImportsNotJoined, iat_rva: Some(at), .. } if at == slot
+    );
+    assert!(not_joined, "{:x?}", alone.handler_target);
+    let frame = x86_cxx_frame_in(&image, rva, &X86CxxContext::new(&image, None))
+        .unwrap()
+        .unwrap();
+    let target = &frame.handler_target;
+    let HandlerTargetKind::Import {
+        iat_rva,
+        library,
+        name,
+        ..
+    } = &target.via
+    else {
+        panic!("{target:x?}");
+    };
+    assert_eq!(*iat_rva, slot);
+    assert!(
+        library.eq_ignore_ascii_case("VCRUNTIME140.dll"),
+        "{library}"
+    );
+    assert_eq!(*name, ImportName::Named("__CxxFrameHandler3".into()));
+    assert!(target.is_cxx_frame_handler());
+}
+
+/// `bytes` with the one run equal to `from` changed to `to`.
+fn patched(bytes: &[u8], from: &[u8], to: &[u8]) -> PeImage {
+    let at: Vec<_> = (0..=bytes.len() - from.len())
+        .filter(|&i| &bytes[i..i + from.len()] == from)
+        .collect();
+    let [at] = at[..] else {
+        panic!("{} runs of {from:02x?}", at.len());
+    };
+    let mut bytes = bytes.to_vec();
+    bytes[at..at + to.len()].copy_from_slice(to);
+    PeImage::load(&bytes).unwrap()
+}
+
+/// A body that is not the forwarder's shape, and a slot no import descriptor owns, are
+/// not the frame handler, and say why.
+#[test]
+fn a_handler_target_that_is_not_measured_says_why() {
+    let catches = "?catches@@YAHPBD@Z";
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-helpers");
+    let (_, symbols) = program("missO2", &["/O2"], &[]);
+    let bytes = std::fs::read(dir.join("missO2.exe")).unwrap();
+    // The third zero the forwarder pushes is a one.
+    let keep = [
+        0x89, 0x45, 0xFC, 0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00, 0xFF, 0x75, 0xFC,
+    ];
+    let mut one = keep;
+    one[8] = 1;
+    let image = patched(&bytes, &keep, &one);
+    let context = X86CxxContext::new(&image, None);
+    let frame = x86_cxx_frame_in(&image, symbols[catches], &context)
+        .unwrap()
+        .unwrap();
+    let target = &frame.handler_target;
+    let refused = matches!(
+        target.via,
+        HandlerTargetKind::Unknown {
+            reason: TargetGap::NotForwarder,
+            iat_rva: None,
+            ..
+        }
+    );
+    assert!(refused, "{target:x?}");
+    assert!(!target.is_cxx_frame_handler());
+
+    let (_, symbols) = program("missMD", &["/O2", "/MD"], &[]);
+    let bytes = std::fs::read(dir.join("missMD.exe")).unwrap();
+    let slot = symbols["__imp____CxxFrameHandler3"];
+    // The stub jumps through the function's own first bytes, which no descriptor owns.
+    let elsewhere = symbols[catches];
+    let jump = |rva: u32| [&[0xFF, 0x25][..], &(0x40_0000 + rva).to_le_bytes()].concat();
+    let image = patched(&bytes, &jump(slot), &jump(elsewhere));
+    let context = X86CxxContext::new(&image, None);
+    let frame = x86_cxx_frame_in(&image, symbols[catches], &context)
+        .unwrap()
+        .unwrap();
+    let target = &frame.handler_target;
+    let refused = matches!(
+        target.via,
+        HandlerTargetKind::Unknown { reason: TargetGap::SlotNotOwned, iat_rva: Some(at), .. } if at == elsewhere
+    );
+    assert!(refused, "{target:x?}");
+    assert!(!target.is_cxx_frame_handler());
 }
 
 /// `/EHa` leaves `FI_EHS_FLAG` clear: a structured exception is caught too.

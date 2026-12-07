@@ -9,13 +9,17 @@
 use remu64::Register;
 use remu64::cpu::FpuState;
 
+use std::collections::BTreeMap;
+
 use super::{CrtHelpers, GprSet};
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint};
 use crate::parsed_image::ParsedImage;
 use crate::pe_cxx_eh::{
-    PeCxxEhError, PrologForm, RecordAt, RecordGap, RecordPlace, X86CxxFrame, x86_cxx_frame,
+    HandlerTargetKind, PeCxxEhError, PrologForm, RecordAt, RecordGap, RecordPlace, TargetGap,
+    X86CxxFrame, x86_cxx_frame,
 };
 use crate::pe_image::PeImage;
+use crate::pe_imports::{ImportName, read_pe_imports_typed};
 use crate::sandbox::{Ending, GPRS, Run, Sandbox, SandboxError, Spec};
 
 /// An x86 function that sets up or takes down its caller's exception frame.
@@ -112,6 +116,65 @@ pub fn x86_cxx_frame_with(
             Some(entry) => RecordAt::Known(RecordPlace::starting_at(entry.record)),
             None => RecordAt::Unknown {
                 reason: RecordGap::HelperNotMeasured,
+            },
+        };
+    }
+    Ok(Some(frame))
+}
+
+/// What [`x86_cxx_frame_in`] joins a frame with, read once per image.
+pub struct X86CxxContext<'a> {
+    helpers: Option<&'a CrtHelpers>,
+    /// The library and name of each import slot, or `None` when the imports could not
+    /// be read.
+    imports: Option<BTreeMap<u32, (String, ImportName)>>,
+}
+
+impl<'a> X86CxxContext<'a> {
+    /// The context of `image`: its imports, read here, and the frame helpers rdex
+    /// measured in it, when given.
+    pub fn new(image: &PeImage, helpers: Option<&'a CrtHelpers>) -> Self {
+        let imports = read_pe_imports_typed(image).ok().map(|imports| {
+            imports
+                .into_iter()
+                .map(|import| (import.iat_rva, (import.library, import.name)))
+                .collect()
+        });
+        X86CxxContext { helpers, imports }
+    }
+}
+
+/// [`x86_cxx_frame_with`] with the context's helpers, and the handler's target named
+/// when it jumps through an import slot that a descriptor of the image owns.
+pub fn x86_cxx_frame_in(
+    image: &PeImage,
+    function_rva: u32,
+    context: &X86CxxContext<'_>,
+) -> Result<Option<X86CxxFrame>, PeCxxEhError> {
+    let Some(mut frame) = x86_cxx_frame_with(image, function_rva, context.helpers)? else {
+        return Ok(None);
+    };
+    let target = &mut frame.handler_target;
+    if let HandlerTargetKind::Unknown {
+        reason: TargetGap::ImportsNotJoined,
+        iat_rva: Some(slot),
+    } = target.via
+    {
+        target.via = match &context.imports {
+            None => HandlerTargetKind::Unknown {
+                reason: TargetGap::ImportsUnreadable,
+                iat_rva: Some(slot),
+            },
+            Some(imports) => match imports.get(&slot) {
+                Some((library, name)) => HandlerTargetKind::Import {
+                    iat_rva: slot,
+                    library: library.clone(),
+                    name: name.clone(),
+                },
+                None => HandlerTargetKind::Unknown {
+                    reason: TargetGap::SlotNotOwned,
+                    iat_rva: Some(slot),
+                },
             },
         };
     }

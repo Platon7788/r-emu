@@ -12,6 +12,7 @@ use super::{
     read_func_info3_typed, x86_eh_thunk,
 };
 use crate::pe_image::PeImage;
+use crate::pe_imports::ImportName;
 
 /// An x86 function's C++ exception data ([`x86_cxx_frame`]).
 #[non_exhaustive]
@@ -36,6 +37,9 @@ pub struct X86CxxFrame {
     pub es_type_list_rva: Option<u32>,
     /// How the prologue registers the frame's exception record, and where the record is.
     pub prolog: X86EhProlog,
+    /// What the handler's thunk jumps to: the language's frame handler, read from its
+    /// code or its import.
+    pub handler_target: X86HandlerTarget,
     /// What unwinding each state runs, by state.
     pub unwind_map: Vec<UnwindEntry>,
     /// The `try` blocks and their `catch` clauses. The continuations of a clause
@@ -125,6 +129,213 @@ pub enum RecordGap {
     HelperNotMeasured,
     /// The prologue is not one this reader knows.
     Unrecognized,
+}
+
+/// What an x86 handler thunk jumps to ([`X86CxxFrame::handler_target`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct X86HandlerTarget {
+    /// The thunk's own `jmp` target, before any hop.
+    pub rva: u32,
+    /// What it turned out to be.
+    pub via: HandlerTargetKind,
+}
+
+impl X86HandlerTarget {
+    /// Whether it is the C++ frame handler: an import whose name starts with
+    /// `__CxxFrameHandler`, or a body of the C runtime's forwarder shape. Which
+    /// version is the `FuncInfo` magic's to say, never the name's.
+    pub fn is_cxx_frame_handler(&self) -> bool {
+        match &self.via {
+            HandlerTargetKind::Import {
+                name: ImportName::Named(name),
+                ..
+            } => name.starts_with("__CxxFrameHandler"),
+            HandlerTargetKind::Import { .. } => false,
+            HandlerTargetKind::Forwarder { .. } => true,
+            HandlerTargetKind::Unknown { .. } => false,
+        }
+    }
+}
+
+/// What a handler thunk's target is.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum HandlerTargetKind {
+    /// A `jmp [slot]` through an import slot that an import descriptor owns.
+    #[non_exhaustive]
+    Import {
+        /// The slot, in the import address table.
+        iat_rva: u32,
+        /// The library as the descriptor spells it.
+        library: String,
+        /// The function as the image names it.
+        name: ImportName,
+    },
+    /// A body of the shape every C runtime's `__CxxFrameHandler`, `2` and `3` have:
+    /// it keeps `eax` (the `FuncInfo`), pushes three zeros, that `eax` and its own
+    /// four arguments, and calls one function, which does the work.
+    #[non_exhaustive]
+    Forwarder {
+        /// The body, after any `jmp rel32` hop.
+        body_rva: u32,
+        /// The function it calls, after any `jmp rel32` hop.
+        inner_rva: u32,
+    },
+    /// Not known, and why.
+    #[non_exhaustive]
+    Unknown {
+        /// What kept it from being known.
+        reason: TargetGap,
+        /// The import slot jumped through, when there is one.
+        iat_rva: Option<u32>,
+    },
+}
+
+/// Why a [`HandlerTargetKind`] is [`HandlerTargetKind::Unknown`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TargetGap {
+    /// It jumps through an import slot, and the imports were not read
+    /// ([`crate::crt_helpers::X86CxxContext`] reads them once).
+    ImportsNotJoined,
+    /// The imports could not be read.
+    ImportsUnreadable,
+    /// No import descriptor owns the slot.
+    SlotNotOwned,
+    /// The body is not the forwarder's shape.
+    NotForwarder,
+    /// Bytes on the way do not decode.
+    Undecodable,
+    /// More `jmp rel32` hops than [`HOPS`] in a row.
+    TooManyHops,
+}
+
+/// How many `jmp rel32` hops (an incremental link's) are followed to a body.
+pub const HOPS: usize = 4;
+
+/// Where a run of `jmp rel32` from `rva` ends.
+fn follow(image: &PeImage, mut rva: u32) -> Result<u32, TargetGap> {
+    for _ in 0..=HOPS {
+        let instruction = decode(image, rva).ok_or(TargetGap::Undecodable)?;
+        if instruction.code() != Code::Jmp_rel32_32 {
+            return Ok(rva);
+        }
+        rva = instruction.near_branch_target() as u32;
+    }
+    Err(TargetGap::TooManyHops)
+}
+
+/// What the thunk's `jmp` at `rva` reaches, with an import slot left unnamed.
+pub(crate) fn handler_target(image: &PeImage, rva: u32) -> X86HandlerTarget {
+    let unknown = |reason, iat_rva| X86HandlerTarget {
+        rva,
+        via: HandlerTargetKind::Unknown { reason, iat_rva },
+    };
+    let body = match follow(image, rva) {
+        Ok(body) => body,
+        Err(reason) => return unknown(reason, None),
+    };
+    let Some(first) = decode(image, body) else {
+        return unknown(TargetGap::Undecodable, None);
+    };
+    if first.code() == Code::Jmp_rm32
+        && first.memory_base() == Register::None
+        && first.memory_index() == Register::None
+    {
+        let slot = u64::from(first.memory_displacement32()).checked_sub(image.base());
+        let slot = slot.and_then(|slot| u32::try_from(slot).ok());
+        return match slot {
+            Some(slot) => unknown(TargetGap::ImportsNotJoined, Some(slot)),
+            None => unknown(TargetGap::SlotNotOwned, None),
+        };
+    }
+    match forwarder(image, body) {
+        Ok(inner_rva) => X86HandlerTarget {
+            rva,
+            via: HandlerTargetKind::Forwarder {
+                body_rva: body,
+                inner_rva,
+            },
+        },
+        Err(reason) => unknown(reason, None),
+    }
+}
+
+/// How many instructions of a body come before it keeps `eax`.
+const FORWARDER_PROLOGUE: usize = 8;
+
+/// The function the forwarder at `body` calls: `push ebp; mov ebp, esp`, then, with
+/// nothing that writes `eax` between, `mov [ebp - n], eax`, then `push 0` three
+/// times, `push [ebp - n]`, `push [ebp + 14h]`, `[ebp + 10h]`, `[ebp + 0Ch]`,
+/// `[ebp + 8]` and a `call rel32`.
+fn forwarder(image: &PeImage, body: u32) -> Result<u32, TargetGap> {
+    let mut at = body;
+    let mut next = || {
+        let instruction = decode(image, at).ok_or(TargetGap::Undecodable)?;
+        at = instruction.next_ip() as u32;
+        Ok::<_, TargetGap>(instruction)
+    };
+    let pushes = |instruction: &Instruction, register| {
+        instruction.code() == Code::Push_r32 && instruction.op0_register() == register
+    };
+    if !pushes(&next()?, Register::EBP) {
+        return Err(TargetGap::NotForwarder);
+    }
+    let frame = next()?;
+    if !(matches!(frame.code(), Code::Mov_r32_rm32 | Code::Mov_rm32_r32)
+        && frame.op0_register() == Register::EBP
+        && frame.op1_register() == Register::ESP)
+    {
+        return Err(TargetGap::NotForwarder);
+    }
+    let on_frame = |instruction: &Instruction, disp: i32| {
+        instruction.memory_base() == Register::EBP
+            && instruction.memory_index() == Register::None
+            && instruction.memory_displacement32() as i32 == disp
+    };
+    let mut kept = None;
+    for _ in 0..FORWARDER_PROLOGUE {
+        let instruction = next()?;
+        if instruction.code() == Code::Mov_rm32_r32
+            && instruction.op1_register() == Register::EAX
+            && instruction.memory_base() == Register::EBP
+            && instruction.memory_index() == Register::None
+            && (instruction.memory_displacement32() as i32) < 0
+        {
+            kept = Some(instruction.memory_displacement32() as i32);
+            break;
+        }
+        let mut info = InstructionInfoFactory::new();
+        let writes_eax = info.info(&instruction).used_registers().iter().any(|used| {
+            used.register().full_register32() == Register::EAX
+                && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+        });
+        if writes_eax || instruction.flow_control() != FlowControl::Next {
+            return Err(TargetGap::NotForwarder);
+        }
+    }
+    let kept = kept.ok_or(TargetGap::NotForwarder)?;
+    for _ in 0..3 {
+        let zero = next()?;
+        if !(zero.code() == Code::Pushd_imm8 && zero.immediate(0) == 0) {
+            return Err(TargetGap::NotForwarder);
+        }
+    }
+    for disp in [kept, 0x14, 0x10, 0xC, 8] {
+        let push = next()?;
+        if !(push.code() == Code::Push_rm32 && on_frame(&push, disp)) {
+            return Err(TargetGap::NotForwarder);
+        }
+    }
+    let call = next()?;
+    if call.code() != Code::Call_rel32_32 {
+        return Err(TargetGap::NotForwarder);
+    }
+    follow(image, call.near_branch_target() as u32)
 }
 
 /// How many instructions of a function are looked at for its handler.
@@ -218,6 +429,7 @@ pub fn x86_cxx_frame(
             bbt_flags: func_info.bbt_flags,
             flags: func_info.flags,
             es_type_list_rva: func_info.es_type_list_rva,
+            handler_target: handler_target(image, thunk.jump_target_rva),
             prolog,
             unwind_map: func_info.unwind_map,
             try_blocks,

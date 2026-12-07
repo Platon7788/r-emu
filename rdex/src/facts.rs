@@ -529,8 +529,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 44);`.
-pub const FACTS_VERSION: u32 = 44;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 45);`.
+pub const FACTS_VERSION: u32 = 45;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -849,15 +849,16 @@ pub use crate::crt_helpers::{
     CrtHelperOptions, CrtHelpers, CrtHelpersPartialReason, Effect, FailureReport, FrameEffect,
     FrameEntry, FrameHandler, FrameHelper, GprSet, HelperAbi, HelperBody, HelperExit, Identity,
     IdentitySource, MismatchPath, ObservedAbi, RunEnding, RunInputs, RunLimit, ShapeEvidence,
-    SpEffect, StackTouch, X87Effect, X87Function, X87Helper, X87Observed, X87Role, crt_helpers,
-    x86_cxx_frame_with,
+    SpEffect, StackTouch, X86CxxContext, X87Effect, X87Function, X87Helper, X87Observed, X87Role,
+    crt_helpers, x86_cxx_frame_in, x86_cxx_frame_with,
 };
 pub use crate::limits::{MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEPS_PER_IMAGE};
 
 // ── The C++ exception data of an x86 function ───────────────────────────────────────
 pub use crate::pe_cxx_eh::{
-    CatchHandler, ContinuationGap, Continuations, PeCxxEhError, PrologForm, RecordAt, RecordGap,
-    RecordPlace, TryBlock, UnwindAction, UnwindEntry, X86CxxFrame, X86EhProlog, x86_cxx_frame,
+    CatchHandler, ContinuationGap, Continuations, HOPS, HandlerTargetKind, PeCxxEhError,
+    PrologForm, RecordAt, RecordGap, RecordPlace, TargetGap, TryBlock, UnwindAction, UnwindEntry,
+    X86CxxFrame, X86EhProlog, X86HandlerTarget, x86_cxx_frame,
 };
 
 // One function on explicit synthetic inputs (R21).

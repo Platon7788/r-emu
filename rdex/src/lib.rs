@@ -328,12 +328,13 @@ pub use pe_resources::{
 // Wave 6 task 3: C++ EH handler data.
 pub use pe_cxx_eh::{
     CatchHandler, ContinuationGap, Continuations, CxxFuncInfo, CxxHandlerKind, FuncInfo3,
-    FuncInfo4, IpToState, Layout, MAX_CXX_EH_HANDLERS, MAX_CXX_EH_IP_ENTRIES, MAX_CXX_EH_SEGMENTS,
-    MAX_CXX_EH_STATES, MAX_CXX_EH_TRY_BLOCKS, PeCxxEhError, PrologForm, RecordAt, RecordGap,
-    RecordPlace, SeparatedSegment, TryBlock, UnwindAction, UnwindEntry, X86CxxFrame, X86EhProlog,
-    X86EhThunk, cxx_func_info_of, cxx_func_info_of_typed, read_cxx_func_info,
-    read_cxx_func_info_typed, read_func_info3, read_func_info3_typed, read_func_info4,
-    read_func_info4_typed, x86_cxx_frame, x86_eh_thunk,
+    FuncInfo4, HOPS, HandlerTargetKind, IpToState, Layout, MAX_CXX_EH_HANDLERS,
+    MAX_CXX_EH_IP_ENTRIES, MAX_CXX_EH_SEGMENTS, MAX_CXX_EH_STATES, MAX_CXX_EH_TRY_BLOCKS,
+    PeCxxEhError, PrologForm, RecordAt, RecordGap, RecordPlace, SeparatedSegment, TargetGap,
+    TryBlock, UnwindAction, UnwindEntry, X86CxxFrame, X86EhProlog, X86EhThunk, X86HandlerTarget,
+    cxx_func_info_of, cxx_func_info_of_typed, read_cxx_func_info, read_cxx_func_info_typed,
+    read_func_info3, read_func_info3_typed, read_func_info4, read_func_info4_typed, x86_cxx_frame,
+    x86_eh_thunk,
 };
 pub use pe_exception::{
     identify_handler_by_code, resolve_handler_kind, resolve_handler_kind_with_evidence,

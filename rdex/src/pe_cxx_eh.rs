@@ -172,7 +172,8 @@ use crate::pe_exception::{HandlerKind, UnwindInfo};
 mod x86;
 
 pub use x86::{
-    PrologForm, RecordAt, RecordGap, RecordPlace, X86CxxFrame, X86EhProlog, x86_cxx_frame,
+    HOPS, HandlerTargetKind, PrologForm, RecordAt, RecordGap, RecordPlace, TargetGap, X86CxxFrame,
+    X86EhProlog, X86HandlerTarget, x86_cxx_frame,
 };
 // `Continuations` and `ContinuationGap` are defined below, beside `CatchHandler`.
 

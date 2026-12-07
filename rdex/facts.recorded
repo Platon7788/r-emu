@@ -1040,3 +1040,12 @@ baseline: 4ab2928c4ddfbc4dd4b25fc541f5ec27428727ae
 + pe_cxx_eh::RecordGap
 + pe_cxx_eh::RecordPlace
 + pe_cxx_eh::X86EhProlog
+
+version 45 additive 2026-12-07 (EH-FLOW E.4, VectRE request E.4: what an x86 handler thunk jumps to)
+baseline: 4ab2928c4ddfbc4dd4b25fc541f5ec27428727ae
++ crt_helpers::X86CxxContext
++ crt_helpers::x86_cxx_frame_in
++ pe_cxx_eh::HOPS
++ pe_cxx_eh::HandlerTargetKind
++ pe_cxx_eh::TargetGap
++ pe_cxx_eh::X86HandlerTarget
