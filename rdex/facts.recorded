@@ -1068,3 +1068,15 @@ baseline: 4ab2928c4ddfbc4dd4b25fc541f5ec27428727ae
 + pe_cxx_eh::Layout
 + pe_cxx_eh::read_cxx_func_info_typed
 + pe_cxx_eh::SeparatedSegment
+
+version 48 breaking: 2026-12-07 (EH-FLOW E.6, VectRE request E.6, part B; rename agreed with vectre-15 2026-12-07) the C++ funclet vocabulary is no longer x86's alone: crt_helpers::X86CxxContext is crt_helpers::CxxContext (same new(image, helpers), now also the x64 RUNTIME_FUNCTIONs and exports), pe_cxx_eh::CatchHandler.x86_funclet is CatchHandler.funclet, pe_cxx_eh::FuncletExit::Return { at, eax } is Return { at, value } (an RVA, or an x64 v4 index into the recorded continuations), CatchFunclet gains unreached (x64 v4: recorded continuations no path returns to; a diagnostic), FuncletExit gains PastEnd { at } and ContinuationGap gains IndexOutOfRange, PeCxxEhError gains UnwindInfo; pe_cxx_eh::RecordPlace gains base: RecordBase (Ebp, or EntryEsp for a function without a frame pointer, asked by vectre-15 for 23 Engine.dll functions) and RecordPlace::starting_at takes it; new door crt_helpers::x64_cxx_func_info_in walks each x64 catch clause within its own .pdata range. VectRE names them at vect-db/src/crt_query.rs:36,58,64,75, vect-db/src/exception_query.rs:226, vect-db/tests/cxx_exception_view_test/eh_flow.rs:117 and a comment at vect-image/src/lib.rs:161 (grep 2026-12-07 at 00cc32c5); VectRE has its own vect_db CxxContext at crt_query.rs, so it imports rdex's under another name
+baseline: a66af227d1349bd04413115ceb151c720090a762
+- crt_helpers::X86CxxContext
++ crt_helpers::CxxContext
++ crt_helpers::x64_cxx_func_info_in
+~ crt_helpers::x86_cxx_frame_in
+~ pe_cxx_eh::CatchFunclet
+~ pe_cxx_eh::CatchHandler
+~ pe_cxx_eh::FuncletExit
++ pe_cxx_eh::RecordBase
+~ pe_cxx_eh::RecordPlace

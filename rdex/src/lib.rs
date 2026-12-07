@@ -330,7 +330,7 @@ pub use pe_cxx_eh::{
     CatchFunclet, CatchHandler, ContinuationGap, Continuations, CxxFuncInfo, CxxHandlerKind,
     FuncInfo3, FuncInfo4, FuncletExit, HOPS, HandlerTargetKind, IpToState, Layout,
     MAX_CXX_EH_HANDLERS, MAX_CXX_EH_IP_ENTRIES, MAX_CXX_EH_SEGMENTS, MAX_CXX_EH_STATES,
-    MAX_CXX_EH_TRY_BLOCKS, PeCxxEhError, PrologForm, RecordAt, RecordGap, RecordPlace,
+    MAX_CXX_EH_TRY_BLOCKS, PeCxxEhError, PrologForm, RecordAt, RecordBase, RecordGap, RecordPlace,
     SeparatedSegment, TargetGap, TryBlock, UnwindAction, UnwindEntry, UnwindFunclet,
     UnwindFuncletKind, X86CxxFrame, X86EhProlog, X86EhThunk, X86HandlerTarget, cxx_func_info_of,
     cxx_func_info_of_typed, read_cxx_func_info, read_cxx_func_info_typed, read_func_info3,

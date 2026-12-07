@@ -15,9 +15,15 @@ use super::{CrtHelpers, GprSet};
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint};
 use crate::parsed_image::ParsedImage;
 use crate::pe_cxx_eh::{
-    HandlerTargetKind, PeCxxEhError, PrologForm, RecordAt, RecordGap, RecordPlace, TargetGap,
-    X86CxxFrame, find_continuations, x86_cxx_frame,
+    CxxFuncInfo, HandlerTargetKind, PeCxxEhError, PrologForm, RecordAt, RecordBase, RecordGap,
+    RecordPlace, TargetGap, X86CxxFrame, cxx_func_info_of_typed, find_continuations,
+    find_x64_continuations, x86_cxx_frame,
 };
+use crate::pe_exception::{
+    PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
+    read_pe_exception_directory, read_unwind_info_typed, resolve_handler_kind,
+};
+use crate::pe_exports::{PeExportTarget, read_pe_exports};
 use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, read_pe_imports_typed};
 use crate::sandbox::{Ending, GPRS, Run, Sandbox, SandboxError, Spec};
@@ -113,7 +119,7 @@ pub fn x86_cxx_frame_with(
                 _ => None,
             });
         frame.prolog.record = match entry {
-            Some(entry) => RecordAt::Known(RecordPlace::starting_at(entry.record)),
+            Some(entry) => RecordAt::Known(RecordPlace::starting_at(RecordBase::Ebp, entry.record)),
             None => RecordAt::Unknown {
                 reason: RecordGap::HelperNotMeasured,
             },
@@ -122,19 +128,28 @@ pub fn x86_cxx_frame_with(
     Ok(Some(frame))
 }
 
-/// What [`x86_cxx_frame_in`] joins a frame with, read once per image.
-pub struct X86CxxContext<'a> {
+/// What [`x86_cxx_frame_in`] and [`x64_cxx_func_info_in`] join a function's C++
+/// exception data with, read once per image.
+pub struct CxxContext<'a> {
     helpers: Option<&'a CrtHelpers>,
     /// The import slots of `_CxxThrowException`, which does not return.
     throws: BTreeSet<u32>,
     /// The library and name of each import slot, or `None` when the imports could not
     /// be read.
     imports: Option<BTreeMap<u32, (String, ImportName)>>,
+    /// The named exports by RVA, which name a handler the image defines.
+    exports: BTreeMap<u32, String>,
+    /// x64: each `RUNTIME_FUNCTION` by its first byte. Empty for x86.
+    functions: BTreeMap<u32, PeRuntimeFunction>,
+    /// x64: the bytes of each function, by its first byte: its own range and its
+    /// chained parts'.
+    parts: BTreeMap<u32, Vec<(u32, u32)>>,
 }
 
-impl<'a> X86CxxContext<'a> {
-    /// The context of `image`: its imports, read here, and the frame helpers rdex
-    /// measured in it, when given.
+impl<'a> CxxContext<'a> {
+    /// The context of `image`: its imports, exports and, for x64, its
+    /// `RUNTIME_FUNCTION`s, read here, and the frame helpers rdex measured in it, when
+    /// given. What cannot be read is left out.
     pub fn new(image: &PeImage, helpers: Option<&'a CrtHelpers>) -> Self {
         let imports: Option<BTreeMap<u32, (String, ImportName)>> =
             read_pe_imports_typed(image).ok().map(|imports| {
@@ -149,12 +164,148 @@ impl<'a> X86CxxContext<'a> {
             .filter(|(_, (_, name))| matches!(name, ImportName::Named(name) if name == "_CxxThrowException"))
             .map(|(slot, _)| *slot)
             .collect();
-        X86CxxContext {
+        let exports = read_pe_exports(image)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|export| match (export.name, export.target) {
+                (Some(name), PeExportTarget::Address { rva }) => Some((rva, name)),
+                _ => None,
+            })
+            .collect();
+        let (functions, parts) = match image.is_64_bit() {
+            true => functions_of(image),
+            false => Default::default(),
+        };
+        CxxContext {
             helpers,
             throws,
             imports,
+            exports,
+            functions,
+            parts,
         }
     }
+
+    /// The name of the function at `va`: an export at that RVA, or the import an
+    /// `FF 25` thunk there jumps through.
+    fn name_at(&self, image: &PeImage, va: u64) -> Option<String> {
+        let rva = u32::try_from(va.checked_sub(image.base())?).ok()?;
+        if let Some(name) = self.exports.get(&rva) {
+            return Some(name.clone());
+        }
+        let start = rva as usize;
+        let thunk = image.image().get(start..start.checked_add(6)?)?;
+        if thunk[0] != 0xFF || thunk[1] != 0x25 {
+            return None;
+        }
+        let disp = i32::from_le_bytes(thunk[2..6].try_into().ok()?);
+        let slot = match image.is_64_bit() {
+            true => u32::try_from(i64::from(rva) + 6 + i64::from(disp)).ok()?,
+            false => u32::try_from(u64::from(disp as u32).checked_sub(image.base())?).ok()?,
+        };
+        let (library, name) = self.imports.as_ref()?.get(&slot)?;
+        Some(match name {
+            ImportName::Named(name) => name.clone(),
+            ImportName::Ordinal(ordinal) => format!("{library}#{ordinal}"),
+        })
+    }
+}
+
+/// [`functions_of`]: the `RUNTIME_FUNCTION`s by first byte, and the bytes of each
+/// primary one.
+type Functions = (
+    BTreeMap<u32, PeRuntimeFunction>,
+    BTreeMap<u32, Vec<(u32, u32)>>,
+);
+
+/// An x64 image's `RUNTIME_FUNCTION`s by first byte, and the bytes of each primary
+/// one: its range and those of the parts chained to it. A table that cannot be read
+/// gives none, and a part whose primary cannot be told is left out.
+fn functions_of(image: &PeImage) -> Functions {
+    let table = read_pe_exception_directory(image).unwrap_or_default();
+    let memory = image.as_memory();
+    let mut parts: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+    for (index, entry) in table.iter().enumerate() {
+        let primary = match chain_parent(&table, &memory, image.base(), index) {
+            Ok(Some(primary)) => table.get(primary).map(|primary| primary.begin),
+            Ok(None) => Some(entry.begin),
+            Err(_) => None,
+        };
+        if let Some(primary) = primary {
+            parts
+                .entry(primary)
+                .or_default()
+                .push((entry.begin, entry.end));
+        }
+    }
+    let functions = table
+        .into_iter()
+        .map(|entry| (entry.begin, entry))
+        .collect();
+    (functions, parts)
+}
+
+/// The C++ exception data of the x64 function that starts at `function_rva`, with each
+/// `catch` clause's code walked: its [`CatchHandler::funclet`](crate::pe_cxx_eh::CatchHandler::funclet)
+/// and the continuations the walk reads.
+///
+/// The function is found by its `RUNTIME_FUNCTION`, its handler is told by name
+/// (an export, or the import its thunk jumps through) or by code shape
+/// ([`resolve_handler_kind`]), and its FuncInfo is read as
+/// [`cxx_func_info_of_typed`] reads it. Each clause is then walked within its own
+/// `.pdata` range and its chained parts; a call to the import `_CxxThrowException`
+/// ends a path, and a path that runs past the clause's end after a call ends there
+/// ([`FuncletExit::PastEnd`](crate::pe_cxx_eh::FuncletExit::PastEnd)).
+///
+/// * **v3** and **v4 without recorded continuations:** the clause returns the address
+///   in `rax` (`lea rax, [rip+label]`), and the continuations are the addresses its
+///   `ret`s hand back.
+/// * **v4 with recorded continuations:** the clause returns an index into them, and
+///   the continuations are the recorded ones some path reaches, in the recorded order;
+///   the others are [`CatchFunclet::unreached`](crate::pe_cxx_eh::CatchFunclet::unreached).
+///   A walk that stops short leaves the recorded ones as they are.
+///
+/// `None` when no `RUNTIME_FUNCTION` starts at `function_rva`, its unwind data is
+/// indirect or chained, its handler is not a C++ one, or the image is not x64. A
+/// refused `UNWIND_INFO` or FuncInfo is an error.
+pub fn x64_cxx_func_info_in(
+    image: &PeImage,
+    function_rva: u32,
+    context: &CxxContext<'_>,
+) -> Result<Option<CxxFuncInfo>, PeCxxEhError> {
+    let Some(entry) = context.functions.get(&function_rva) else {
+        return Ok(None);
+    };
+    if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
+        return Ok(None);
+    }
+    let memory = image.as_memory();
+    let base = image.base();
+    let info = read_unwind_info_typed(&memory, base, entry.unwind_info).map_err(|error| {
+        PeCxxEhError::UnwindInfo {
+            function_rva,
+            error,
+        }
+    })?;
+    if info.flags & UNW_FLAG_CHAININFO != 0 {
+        return Ok(None);
+    }
+    let names = |va: u64| context.name_at(image, va);
+    let kind = |va: u64| {
+        let rva = u32::try_from(va.checked_sub(base)?).ok()?;
+        resolve_handler_kind(&memory, base, rva, &names)
+    };
+    let Some(mut func_info) = cxx_func_info_of_typed(&memory, base, &info, function_rva, &kind)?
+    else {
+        return Ok(None);
+    };
+    let try_blocks = match &mut func_info {
+        CxxFuncInfo::V3(info) => &mut info.try_blocks,
+        CxxFuncInfo::V4(info) => &mut info.try_blocks,
+    };
+    let bound = |rva: u32| context.parts.get(&rva).cloned();
+    find_x64_continuations(image, try_blocks, &context.throws, &bound);
+    Ok(Some(func_info))
 }
 
 /// [`x86_cxx_frame_with`] with the context's helpers, and the handler's target named
@@ -162,7 +313,7 @@ impl<'a> X86CxxContext<'a> {
 pub fn x86_cxx_frame_in(
     image: &PeImage,
     function_rva: u32,
-    context: &X86CxxContext<'_>,
+    context: &CxxContext<'_>,
 ) -> Result<Option<X86CxxFrame>, PeCxxEhError> {
     let Some(mut frame) = x86_cxx_frame_with(image, function_rva, context.helpers)? else {
         return Ok(None);

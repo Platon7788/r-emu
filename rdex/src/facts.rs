@@ -476,6 +476,9 @@
 //!   [`FuncInfo3`] or [`FuncInfo4`], with its [`IpToState`] map and, for v4, its
 //!   [`SeparatedSegment`]s. Read alone, a v3 clause's continuations are
 //!   [`Continuations::Unknown`] ([`ContinuationGap::NotRead`]).
+//! * **Since version 48:** [`x64_cxx_func_info_in`], which walks each `catch` clause
+//!   of an x64 function within its own `.pdata` range, through a [`CxxContext`] (the
+//!   context [`x86_cxx_frame_in`] takes too, once `X86CxxContext`).
 //! * **What is not in it:** the test hooks `cancel::reaper_backlog`,
 //!   `cancel::stall_reaper` and `cancel::asked_by_a_wait` (`#[doc(hidden)]`, task R8 fix round 3: not
 //!   supported items, no facts version guards them), the two x86 discovery seams
@@ -535,8 +538,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 47);`.
-pub const FACTS_VERSION: u32 = 47;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 48);`.
+pub const FACTS_VERSION: u32 = 48;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -852,19 +855,19 @@ pub use crate::pe_imports_rebuild::{
 // ── The CRT helpers by role and behaviour (R22) ─────────────────────────────────────
 pub use crate::crt_helpers::{
     AnchorShape, CertificateRun, CrtHelper, CrtHelperCandidate, CrtHelperKind, CrtHelperNameSource,
-    CrtHelperOptions, CrtHelpers, CrtHelpersPartialReason, Effect, FailureReport, FrameEffect,
-    FrameEntry, FrameHandler, FrameHelper, GprSet, HelperAbi, HelperBody, HelperExit, Identity,
-    IdentitySource, MismatchPath, ObservedAbi, RunEnding, RunInputs, RunLimit, ShapeEvidence,
-    SpEffect, StackTouch, X86CxxContext, X87Effect, X87Function, X87Helper, X87Observed, X87Role,
-    crt_helpers, x86_cxx_frame_in, x86_cxx_frame_with,
+    CrtHelperOptions, CrtHelpers, CrtHelpersPartialReason, CxxContext, Effect, FailureReport,
+    FrameEffect, FrameEntry, FrameHandler, FrameHelper, GprSet, HelperAbi, HelperBody, HelperExit,
+    Identity, IdentitySource, MismatchPath, ObservedAbi, RunEnding, RunInputs, RunLimit,
+    ShapeEvidence, SpEffect, StackTouch, X87Effect, X87Function, X87Helper, X87Observed, X87Role,
+    crt_helpers, x64_cxx_func_info_in, x86_cxx_frame_in, x86_cxx_frame_with,
 };
 pub use crate::limits::{MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEPS_PER_IMAGE};
 
 // ── The C++ exception data of an x86 function ───────────────────────────────────────
 pub use crate::pe_cxx_eh::{
     CatchFunclet, CatchHandler, ContinuationGap, Continuations, FuncletExit, HOPS,
-    HandlerTargetKind, PeCxxEhError, PrologForm, RecordAt, RecordGap, RecordPlace, TargetGap,
-    TryBlock, UnwindAction, UnwindEntry, UnwindFunclet, UnwindFuncletKind, X86CxxFrame,
+    HandlerTargetKind, PeCxxEhError, PrologForm, RecordAt, RecordBase, RecordGap, RecordPlace,
+    TargetGap, TryBlock, UnwindAction, UnwindEntry, UnwindFunclet, UnwindFuncletKind, X86CxxFrame,
     X86EhProlog, X86HandlerTarget, x86_cxx_frame,
 };
 

@@ -95,11 +95,25 @@ pub enum RecordAt {
     },
 }
 
-/// The fields of an x86 C++ exception record, as displacements from `EBP`.
+/// What the displacements of a [`RecordPlace`] are from.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum RecordBase {
+    /// `EBP`, as the function's prologue set it from `ESP`.
+    Ebp,
+    /// `ESP` as it was when the function was entered, pointing at the return address:
+    /// a function that keeps no frame pointer and builds its record with pushes.
+    EntryEsp,
+}
+
+/// The fields of an x86 C++ exception record, as displacements from `base`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RecordPlace {
+    /// What the displacements are from.
+    pub base: RecordBase,
     /// The previous record, `fs:[0]` as it was: the record's start.
     pub next_disp: i32,
     /// The handler.
@@ -109,9 +123,10 @@ pub struct RecordPlace {
 }
 
 impl RecordPlace {
-    /// The place of a record whose start is `next_disp` from `EBP`.
-    pub fn starting_at(next_disp: i32) -> Self {
+    /// The place of a record whose start is `next_disp` from `base`.
+    pub fn starting_at(base: RecordBase, next_disp: i32) -> Self {
         RecordPlace {
+            base,
             next_disp,
             handler_disp: next_disp + 4,
             state_disp: next_disp + 8,
@@ -203,7 +218,7 @@ pub enum HandlerTargetKind {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TargetGap {
     /// It jumps through an import slot, and the imports were not read
-    /// ([`crate::crt_helpers::X86CxxContext`] reads them once).
+    /// ([`crate::crt_helpers::CxxContext`] reads them once).
     ImportsNotJoined,
     /// The imports could not be read.
     ImportsUnreadable,
@@ -290,10 +305,19 @@ fn unwind_funclet(image: &PeImage, action_rva: u32) -> UnwindFunclet {
 pub const HOPS: usize = 4;
 
 /// Where a run of `jmp rel32` from `rva` ends.
-fn follow(image: &PeImage, mut rva: u32) -> Result<u32, TargetGap> {
+fn follow(image: &PeImage, rva: u32) -> Result<u32, TargetGap> {
+    follow_in(image, rva, 32)
+}
+
+/// [`follow`] in code of `bits`.
+fn follow_in(image: &PeImage, mut rva: u32, bits: u32) -> Result<u32, TargetGap> {
+    let hop = match bits {
+        64 => Code::Jmp_rel32_64,
+        _ => Code::Jmp_rel32_32,
+    };
     for _ in 0..=HOPS {
-        let instruction = decode(image, rva).ok_or(TargetGap::Undecodable)?;
-        if instruction.code() != Code::Jmp_rel32_32 {
+        let instruction = decode_in(image, rva, bits).ok_or(TargetGap::Undecodable)?;
+        if instruction.code() != hop {
             return Ok(rva);
         }
         rva = instruction.near_branch_target() as u32;
@@ -430,11 +454,16 @@ const PROLOGUE: usize = 40;
 const CATCHES: usize = 1 << 14;
 
 fn decode(image: &PeImage, rva: u32) -> Option<Instruction> {
+    decode_in(image, rva, 32)
+}
+
+/// [`decode`] in code of `bits`.
+fn decode_in(image: &PeImage, rva: u32, bits: u32) -> Option<Instruction> {
     let memory = crate::work_meter::image(image);
     let at = rva as usize;
     let end = at.checked_add(15)?;
     let code = memory.get(at..end.min(image.image().len()))?;
-    let mut decoder = Decoder::with_ip(32, &code, rva.into(), DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(bits, &code, rva.into(), DecoderOptions::NONE);
     let instruction = crate::work_meter::decode(&mut decoder);
     (!instruction.is_invalid()).then_some(instruction)
 }
@@ -537,8 +566,10 @@ pub fn x86_cxx_frame(
 const AFTER: usize = 6;
 
 /// The record a function builds itself: `seen` ends with the push of the handler, and
-/// the code goes on at `at`. `EBP` must have been set from `ESP` before it, and the
-/// push before it must be the state, -1, and the one after it the old `fs:[0]`.
+/// the code goes on at `at`. The push before it must be the state, -1, and the one after
+/// it the old `fs:[0]`. Its place is counted from `EBP` when the function set `EBP` from
+/// `ESP` before it, and otherwise from `ESP` at entry, through every push and
+/// `sub esp, n` of the way there; anything else that moves `ESP` first leaves it unknown.
 fn inline(image: &PeImage, seen: &[Instruction], at: u32) -> X86EhProlog {
     let unrecognized = X86EhProlog {
         form: PrologForm::Inline,
@@ -549,7 +580,9 @@ fn inline(image: &PeImage, seen: &[Instruction], at: u32) -> X86EhProlog {
     let Some((_, before)) = seen.split_last() else {
         return unrecognized;
     };
-    let mut below: Option<i32> = None;
+    // Counted from `ESP` at entry until `EBP` is set from it.
+    let mut base = RecordBase::EntryEsp;
+    let mut below: Option<i32> = Some(0);
     let mut state = None;
     // The register `fs:[0]` was read into, which may be before the pushes.
     let mut from_list = Register::None;
@@ -570,7 +603,7 @@ fn inline(image: &PeImage, seen: &[Instruction], at: u32) -> X86EhProlog {
                 if instruction.op0_register() == Register::EBP
                     && instruction.op1_register() == Register::ESP =>
             {
-                below = Some(0);
+                (base, below) = (RecordBase::Ebp, Some(0));
             }
             (_, None) => {}
             (Code::Sub_rm32_imm8 | Code::Sub_rm32_imm32, Some(depth))
@@ -580,12 +613,18 @@ fn inline(image: &PeImage, seen: &[Instruction], at: u32) -> X86EhProlog {
                 below = Some(depth - instruction.immediate(1) as u32 as i32);
             }
             (_, Some(depth)) if pushes => {
-                state = (instruction.immediate(0) as u32 == u32::MAX
-                    && matches!(instruction.code(), Code::Pushd_imm8 | Code::Pushd_imm32))
-                .then_some(depth - 4);
+                // The form first: only an immediate push has an immediate to read.
+                state = (matches!(instruction.code(), Code::Pushd_imm8 | Code::Pushd_imm32)
+                    && instruction.immediate(0) as u32 == u32::MAX)
+                    .then_some(depth - 4);
                 below = Some(depth - 4);
             }
-            (_, Some(_)) if writes_esp(instruction) => return unrecognized,
+            // From `EBP`, nothing else may move `ESP`; from entry, a frame set later
+            // may still give the place.
+            (_, Some(_)) if writes_esp(instruction) => match base {
+                RecordBase::Ebp => return unrecognized,
+                RecordBase::EntryEsp => below = None,
+            },
             _ => {}
         }
     }
@@ -605,13 +644,13 @@ fn inline(image: &PeImage, seen: &[Instruction], at: u32) -> X86EhProlog {
         at = instruction.next_ip() as u32;
         let reads_list = reads_list(&instruction);
         match instruction.code() {
-            Code::Push_rm32 if reads_list => return known(handler_disp - 4),
+            Code::Push_rm32 if reads_list => return known(base, handler_disp - 4),
             // `mov eax, fs:[0]` is usually `A1` with an absolute offset.
             Code::Mov_r32_rm32 | Code::Mov_EAX_moffs32 if reads_list => {
                 from_list = instruction.op0_register();
             }
             Code::Push_r32 if instruction.op0_register() == from_list => {
-                return known(handler_disp - 4);
+                return known(base, handler_disp - 4);
             }
             _ if instruction.mnemonic() == Mnemonic::Push || writes_esp(&instruction) => break,
             _ if writes(&instruction, from_list) => from_list = Register::None,
@@ -642,10 +681,10 @@ fn writes(instruction: &Instruction, register: Register) -> bool {
 }
 
 /// A record the function's own code builds at `next_disp`.
-fn known(next_disp: i32) -> X86EhProlog {
+fn known(base: RecordBase, next_disp: i32) -> X86EhProlog {
     X86EhProlog {
         form: PrologForm::Inline,
-        record: RecordAt::Known(RecordPlace::starting_at(next_disp)),
+        record: RecordAt::Known(RecordPlace::starting_at(base, next_disp)),
     }
 }
 
@@ -687,8 +726,9 @@ fn helper(image: &PeImage, mut at: u32) -> X86EhProlog {
     }
 }
 
-/// The code of an x86 `catch` clause, as [`x86_cxx_frame`] walked it
-/// ([`CatchHandler::x86_funclet`](super::CatchHandler::x86_funclet)).
+/// The code of a `catch` clause, as [`x86_cxx_frame`] or
+/// [`crate::crt_helpers::x64_cxx_func_info_in`] walked it
+/// ([`CatchHandler::funclet`](super::CatchHandler::funclet)).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -697,6 +737,10 @@ pub struct CatchFunclet {
     pub extent: Vec<(u32, u32)>,
     /// Where each path of it ends, ascending by address.
     pub exits: Vec<FuncletExit>,
+    /// The continuations an x64 v4 clause's metadata records that no path of the walk
+    /// returns to, ascending. A diagnostic: the clause's continuations are what the walk
+    /// reached, and this never widens them. Empty for every other clause.
+    pub unreached: Vec<u32>,
 }
 
 /// Where a path through a `catch` clause ends ([`CatchFunclet::exits`]).
@@ -704,17 +748,21 @@ pub struct CatchFunclet {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FuncletExit {
-    /// A `ret`, handing back `eax`: where normal flow goes on, when it is known.
+    /// A `ret`, handing back `eax` or `rax`: where normal flow goes on, when it is known.
     #[non_exhaustive]
     Return {
         /// The `ret`.
         at: u32,
-        /// The address in `eax`, when the path set it to one.
-        eax: Option<u32>,
+        /// What the path set the register to: an address of the image as an RVA (x86,
+        /// x64 v3, and x64 v4 without recorded continuations), or an index into the
+        /// continuations an x64 v4 clause's metadata records. `None` when the path did
+        /// not set it to a constant.
+        value: Option<u32>,
     },
     /// A call that is known not to return. Today that is a call to the import
-    /// `_CxxThrowException`, which only [`crate::crt_helpers::x86_cxx_frame_in`] names;
-    /// any other call is taken to return.
+    /// `_CxxThrowException`, which only [`crate::crt_helpers::x86_cxx_frame_in`] and
+    /// [`crate::crt_helpers::x64_cxx_func_info_in`] name; any other call is taken to
+    /// return.
     #[non_exhaustive]
     NoReturnCall {
         /// The call.
@@ -737,6 +785,14 @@ pub enum FuncletExit {
         /// The other clause.
         at: u32,
     },
+    /// The path runs on past a call out of the bytes the x64 clause's own `.pdata`
+    /// gives it (into padding or the next funclet): the call is taken to throw, as the
+    /// compiler lays nothing of the clause there.
+    #[non_exhaustive]
+    PastEnd {
+        /// The first address outside the clause.
+        at: u32,
+    },
     /// The walk could not follow the path past here.
     #[non_exhaustive]
     Unknown {
@@ -755,6 +811,7 @@ impl FuncletExit {
             | FuncletExit::NoReturnCall { at, .. }
             | FuncletExit::Trap { at }
             | FuncletExit::IntoClause { at }
+            | FuncletExit::PastEnd { at }
             | FuncletExit::Unknown { at, .. } => at,
         }
     }
@@ -767,19 +824,169 @@ pub(crate) fn find_continuations(
     try_blocks: &mut [TryBlock],
     throws: &BTreeSet<u32>,
 ) {
-    let starts: BTreeSet<u32> = try_blocks
-        .iter()
-        .flat_map(|block| &block.handlers)
-        .map(|handler| handler.handler_rva)
-        .collect();
+    let starts = clause_starts(try_blocks);
+    let mut left = CATCHES;
+    let code = ClauseCode {
+        bits: 32,
+        bound: None,
+    };
+    let handlers = try_blocks.iter_mut().flat_map(|block| &mut block.handlers);
+    for handler in handlers {
+        let walk = walk_clause(
+            image,
+            handler.handler_rva,
+            &starts,
+            &mut left,
+            throws,
+            &code,
+        );
+        let (continuations, _) = continuations_of(&walk, None);
+        handler.continuations = continuations;
+        handler.funclet = Some(walk.funclet);
+    }
+}
+
+/// [`find_continuations`] for an x64 function's clauses. Each is read within the bytes
+/// `bound` gives it, its own `.pdata` range and its chained parts, or, when it has
+/// none, as an x86 clause is. A v4 clause whose metadata records its continuations
+/// returns an index into them; any other returns the address.
+pub(crate) fn find_x64_continuations(
+    image: &PeImage,
+    try_blocks: &mut [TryBlock],
+    throws: &BTreeSet<u32>,
+    bound: &dyn Fn(u32) -> Option<Vec<(u32, u32)>>,
+) {
+    let starts = clause_starts(try_blocks);
     let mut left = CATCHES;
     let handlers = try_blocks.iter_mut().flat_map(|block| &mut block.handlers);
     for handler in handlers {
-        let (continuations, funclet) =
-            walk_clause(image, handler.handler_rva, &starts, &mut left, throws);
+        let ranges = bound(handler.handler_rva);
+        let code = ClauseCode {
+            bits: 64,
+            bound: ranges.as_deref(),
+        };
+        let walk = walk_clause(
+            image,
+            handler.handler_rva,
+            &starts,
+            &mut left,
+            throws,
+            &code,
+        );
+        let recorded = handler
+            .continuations
+            .exact()
+            .filter(|recorded| !recorded.is_empty())
+            .map(<[u32]>::to_vec);
+        let (continuations, unreached) = continuations_of(&walk, recorded.as_deref());
+        let mut funclet = walk.funclet;
+        funclet.unreached = unreached;
         handler.continuations = continuations;
-        handler.x86_funclet = Some(funclet);
+        handler.funclet = Some(funclet);
     }
+}
+
+/// The first byte of every clause of a function.
+fn clause_starts(try_blocks: &[TryBlock]) -> BTreeSet<u32> {
+    try_blocks
+        .iter()
+        .flat_map(|block| &block.handlers)
+        .map(|handler| handler.handler_rva)
+        .collect()
+}
+
+/// How a clause's code is read: its width, and on x64 the bytes its `.pdata` gives it.
+struct ClauseCode<'a> {
+    bits: u32,
+    bound: Option<&'a [(u32, u32)]>,
+}
+
+impl ClauseCode<'_> {
+    /// Whether `rva` lies outside the bytes the clause is given.
+    fn outside(&self, rva: u32) -> bool {
+        self.bound
+            .is_some_and(|ranges| !ranges.iter().any(|&(from, to)| from <= rva && rva < to))
+    }
+}
+
+/// What a path leaves in `eax` or `rax`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    /// An address of the image's code, as an RVA.
+    Address(u32),
+    /// A number: what an x64 v4 clause returns, an index into its recorded continuations.
+    Number(u32),
+}
+
+impl Held {
+    fn raw(self) -> u32 {
+        match self {
+            Held::Address(value) | Held::Number(value) => value,
+        }
+    }
+}
+
+/// What [`walk_clause`] found: why it stopped short, what the `ret`s hand back, and the
+/// clause's extent and exits.
+struct Walk {
+    gap: Option<ContinuationGap>,
+    found: BTreeSet<Held>,
+    funclet: CatchFunclet,
+}
+
+/// A clause's continuations from its walk, and the recorded ones it did not reach.
+/// With `recorded` (an x64 v4 clause's metadata), each `ret` must hand back an index
+/// into it, and the continuations are the ones reached, in the recorded order; a walk
+/// that stopped short leaves the recorded ones, which the compiler wrote whole. Without
+/// it, each must hand back an address.
+fn continuations_of(walk: &Walk, recorded: Option<&[u32]>) -> (Continuations, Vec<u32>) {
+    let Some(recorded) = recorded else {
+        let mut gap = walk.gap;
+        let mut addresses = Vec::new();
+        for held in &walk.found {
+            match *held {
+                Held::Address(address) => addresses.push(address),
+                Held::Number(_) => gap = gap.or(Some(ContinuationGap::Computed)),
+            }
+        }
+        let continuations = match (gap, addresses.is_empty()) {
+            (Some(reason), _) => Continuations::unknown_after(reason, addresses),
+            (None, true) => Continuations::NeverReturns,
+            (None, false) => Continuations::Exact(addresses),
+        };
+        return (continuations, Vec::new());
+    };
+    if walk.gap.is_some() {
+        return (Continuations::Exact(recorded.to_vec()), Vec::new());
+    }
+    let mut gap = None;
+    let mut reached = BTreeSet::new();
+    for held in &walk.found {
+        match *held {
+            Held::Number(index) if (index as usize) < recorded.len() => {
+                reached.insert(index as usize);
+            }
+            Held::Number(_) => gap = gap.or(Some(ContinuationGap::IndexOutOfRange)),
+            Held::Address(_) => gap = gap.or(Some(ContinuationGap::Computed)),
+        }
+    }
+    let addresses: Vec<u32> = reached.iter().map(|&index| recorded[index]).collect();
+    if let Some(reason) = gap {
+        return (Continuations::unknown_after(reason, addresses), Vec::new());
+    }
+    let mut unreached: Vec<u32> = recorded
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !reached.contains(index))
+        .map(|(_, &address)| address)
+        .collect();
+    unreached.sort_unstable();
+    unreached.dedup();
+    let continuations = match addresses.is_empty() {
+        true => Continuations::NeverReturns,
+        false => Continuations::Exact(addresses),
+    };
+    (continuations, unreached)
 }
 
 /// The import slot a call goes through, and its target, when the slot is in `throws`.
@@ -787,92 +994,153 @@ fn throwing_call(
     image: &PeImage,
     call: &Instruction,
     throws: &BTreeSet<u32>,
+    bits: u32,
 ) -> Option<(u32, u32)> {
     if throws.is_empty() {
         return None;
     }
-    let slot_of = |instruction: &Instruction| {
-        (instruction.memory_base() == Register::None
+    let slot_of = |instruction: &Instruction| match bits {
+        64 => instruction
+            .is_ip_rel_memory_operand()
+            .then(|| u32::try_from(instruction.ip_rel_memory_address()).ok())
+            .flatten(),
+        _ => (instruction.memory_base() == Register::None
             && instruction.memory_index() == Register::None)
             .then(|| u64::from(instruction.memory_displacement32()).checked_sub(image.base()))
             .flatten()
-            .and_then(|slot| u32::try_from(slot).ok())
+            .and_then(|slot| u32::try_from(slot).ok()),
     };
-    match call.code() {
-        Code::Call_rm32 => {
-            let slot = slot_of(call)?;
-            throws.contains(&slot).then_some((slot, slot))
-        }
-        Code::Call_rel32_32 => {
-            let body = follow(image, call.near_branch_target() as u32).ok()?;
-            let stub = decode(image, body)?;
-            let slot = (stub.code() == Code::Jmp_rm32)
-                .then(|| slot_of(&stub))
-                .flatten()?;
-            throws.contains(&slot).then_some((body, slot))
-        }
-        _ => None,
+    let (through, near, stub) = match bits {
+        64 => (Code::Call_rm64, Code::Call_rel32_64, Code::Jmp_rm64),
+        _ => (Code::Call_rm32, Code::Call_rel32_32, Code::Jmp_rm32),
+    };
+    let code = call.code();
+    if code == through {
+        let slot = slot_of(call)?;
+        return throws.contains(&slot).then_some((slot, slot));
     }
+    if code != near {
+        return None;
+    }
+    let body = follow_in(image, call.near_branch_target() as u32, bits).ok()?;
+    let jump = decode_in(image, body, bits)?;
+    let slot = (jump.code() == stub).then(|| slot_of(&jump)).flatten()?;
+    throws.contains(&slot).then_some((body, slot))
 }
 
-/// The walk of the clause at `start`, every path followed to its end. A clause has no
-/// prologue, and the next one can follow a call that throws, so another clause's start
-/// reached by running on past a call ends a path, as a trap and a call known not to
-/// return do; any other call is taken to return. Another clause's start reached by a
-/// jump is code the two share (`throw;` in both, say), and is followed. The continuations are the addresses its `ret`s hand back:
-/// [`Continuations::NeverReturns`] when no path reaches a `ret`, and
-/// [`Continuations::Unknown`] when a path's end cannot be vouched for, or a `ret` hands
-/// back no address the walk saw set.
+/// What `instruction` leaves in `eax` (`rax` in 64-bit code), given `held` before it.
+fn held_after(
+    image: &PeImage,
+    instruction: &Instruction,
+    held: Option<Held>,
+    bits: u32,
+    info: &mut InstructionInfoFactory,
+) -> Option<Held> {
+    let (eax, rax) = (Register::EAX, Register::RAX);
+    let to = instruction.op0_register();
+    let set = match (bits, instruction.code()) {
+        (32, Code::Mov_r32_imm32) if to == eax => {
+            return code_immediate(image, instruction).map(Held::Address);
+        }
+        (64, Code::Lea_r64_m) if to == rax && instruction.is_ip_rel_memory_operand() => {
+            let rva = u32::try_from(instruction.ip_rel_memory_address()).ok();
+            return rva.filter(|&rva| image.is_code_rva(rva)).map(Held::Address);
+        }
+        (64, Code::Mov_r64_imm64) if to == rax => u32::try_from(instruction.immediate64()).ok(),
+        (64, Code::Mov_rm64_imm32) if to == rax => {
+            u32::try_from(instruction.immediate32to64()).ok()
+        }
+        (64, Code::Mov_r32_imm32) if to == eax => Some(instruction.immediate32()),
+        (64, Code::Xor_r32_rm32 | Code::Xor_rm32_r32)
+            if to == eax && instruction.op1_register() == eax =>
+        {
+            Some(0)
+        }
+        _ => {
+            let mut writes = || {
+                info.info(instruction).used_registers().iter().any(|used| {
+                    used.register().full_register32() == eax
+                        && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
+                })
+            };
+            return match instruction.mnemonic() != Mnemonic::Nop && writes() {
+                true => None,
+                false => held,
+            };
+        }
+    };
+    set.map(Held::Number)
+}
+
+/// The walk of the clause at `start`, every path followed to its end. An x86 clause has
+/// no bounds, and the next one can follow a call that throws, so another clause's start
+/// reached by running on past a call ends a path; an x64 clause is bounded by its
+/// `.pdata`, and running out of it past a call (and the `nop` after it) ends one. A trap and a call known not to
+/// return end a path too; any other call is taken to return. Another clause's start
+/// reached by a jump is code the two share (`throw;` in both, say), and is followed. What
+/// the `ret`s hand back is [`Walk::found`]; a `ret` that hands back nothing the walk saw
+/// set, or a path whose end cannot be vouched for, is [`Walk::gap`].
 fn walk_clause(
     image: &PeImage,
     start: u32,
     starts: &BTreeSet<u32>,
     left: &mut usize,
     throws: &BTreeSet<u32>,
-) -> (Continuations, CatchFunclet) {
+    code: &ClauseCode<'_>,
+) -> Walk {
     let mut info = InstructionInfoFactory::new();
     let mut found = BTreeSet::new();
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<(u32, Option<Held>)> = BTreeSet::new();
     let mut reached = BTreeSet::new();
     let mut exits = BTreeSet::new();
     let mut paths = vec![(start, None, false)];
     let gap = loop {
-        let Some((at, eax, after_call)) = paths.pop() else {
+        let Some((at, held, after_call)) = paths.pop() else {
             break None;
         };
-        if after_call && starts.contains(&at) {
+        if code.outside(at) {
+            if after_call {
+                exits.insert(ExitKey(FuncletExit::PastEnd { at }));
+                continue;
+            }
+            break Some((at, ContinuationGap::Unfollowed));
+        }
+        if after_call && code.bound.is_none() && starts.contains(&at) {
             exits.insert(ExitKey(FuncletExit::IntoClause { at }));
             continue;
         }
-        if !seen.insert((at, eax)) {
+        if !seen.insert((at, held)) {
             continue;
         }
         if *left == 0 {
             break Some((at, ContinuationGap::Budget));
         }
         *left -= 1;
-        let Some(instruction) = decode(image, at) else {
+        let Some(instruction) = decode_in(image, at, code.bits) else {
             break Some((at, ContinuationGap::Undecodable));
         };
         let next = instruction.next_ip() as u32;
         reached.insert((at, next));
         match instruction.flow_control() {
-            FlowControl::Return => match eax {
-                Some(address) => {
-                    exits.insert(ExitKey(FuncletExit::Return { at, eax }));
-                    found.insert(address);
+            FlowControl::Return => match held {
+                Some(value) => {
+                    exits.insert(ExitKey(FuncletExit::Return {
+                        at,
+                        value: Some(value.raw()),
+                    }));
+                    found.insert(value);
                 }
                 None => break Some((at, ContinuationGap::Computed)),
             },
             FlowControl::UnconditionalBranch => {
-                paths.push((instruction.near_branch_target() as u32, eax, false));
+                paths.push((instruction.near_branch_target() as u32, held, false));
             }
             FlowControl::ConditionalBranch => {
-                paths.push((instruction.near_branch_target() as u32, eax, false));
-                paths.push((next, eax, false));
+                paths.push((instruction.near_branch_target() as u32, held, false));
+                paths.push((next, held, false));
             }
             FlowControl::Call | FlowControl::IndirectCall => {
-                match throwing_call(image, &instruction, throws) {
+                match throwing_call(image, &instruction, throws, code.bits) {
                     Some((target, slot)) => {
                         exits.insert(ExitKey(FuncletExit::NoReturnCall {
                             at,
@@ -884,20 +1152,11 @@ fn walk_clause(
                 }
             }
             FlowControl::Next => {
-                let mut writes = || {
-                    info.info(&instruction).used_registers().iter().any(|used| {
-                        used.register().full_register32() == Register::EAX
-                            && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead)
-                    })
-                };
-                let eax = match instruction.code() {
-                    Code::Mov_r32_imm32 if instruction.op0_register() == Register::EAX => {
-                        code_immediate(image, &instruction)
-                    }
-                    _ if instruction.mnemonic() != Mnemonic::Nop && writes() => None,
-                    _ => eax,
-                };
-                paths.push((next, eax, false));
+                // The `nop` a compiler lays after a call that does not return keeps the
+                // path past that call.
+                let still_after_call = after_call && instruction.mnemonic() == Mnemonic::Nop;
+                let held = held_after(image, &instruction, held, code.bits, &mut info);
+                paths.push((next, held, still_after_call));
             }
             FlowControl::Interrupt | FlowControl::Exception => {
                 exits.insert(ExitKey(FuncletExit::Trap { at }));
@@ -917,16 +1176,15 @@ fn walk_clause(
             _ => extent.push((from, to)),
         }
     }
-    let funclet = CatchFunclet {
-        extent,
-        exits: exits.into_iter().map(|key| key.0).collect(),
-    };
-    let continuations = match (gap, found.is_empty()) {
-        (Some((_, reason)), _) => Continuations::unknown_after(reason, found.into_iter().collect()),
-        (None, true) => Continuations::NeverReturns,
-        (None, false) => Continuations::Exact(found.into_iter().collect()),
-    };
-    (continuations, funclet)
+    Walk {
+        gap: gap.map(|(_, reason)| reason),
+        found,
+        funclet: CatchFunclet {
+            extent,
+            exits: exits.into_iter().map(|key| key.0).collect(),
+            unreached: Vec::new(),
+        },
+    }
 }
 
 /// A [`FuncletExit`] ordered by its address, then by what it is.
@@ -936,11 +1194,12 @@ struct ExitKey(FuncletExit);
 impl ExitKey {
     fn order(&self) -> (u32, u8, Option<u32>) {
         match self.0 {
-            FuncletExit::Return { at, eax } => (at, 0, eax),
+            FuncletExit::Return { at, value } => (at, 0, value),
             FuncletExit::NoReturnCall { at, .. } => (at, 1, None),
             FuncletExit::Trap { at } => (at, 2, None),
             FuncletExit::IntoClause { at } => (at, 3, None),
-            FuncletExit::Unknown { at, .. } => (at, 4, None),
+            FuncletExit::PastEnd { at } => (at, 4, None),
+            FuncletExit::Unknown { at, .. } => (at, 5, None),
         }
     }
 }

@@ -171,12 +171,12 @@ use crate::pe_exception::{HandlerKind, UnwindInfo};
 
 mod x86;
 
-pub(crate) use x86::find_continuations;
 pub use x86::{
-    CatchFunclet, FuncletExit, HOPS, HandlerTargetKind, PrologForm, RecordAt, RecordGap,
-    RecordPlace, TargetGap, UnwindFunclet, UnwindFuncletKind, X86CxxFrame, X86EhProlog,
+    CatchFunclet, FuncletExit, HOPS, HandlerTargetKind, PrologForm, RecordAt, RecordBase,
+    RecordGap, RecordPlace, TargetGap, UnwindFunclet, UnwindFuncletKind, X86CxxFrame, X86EhProlog,
     X86HandlerTarget, x86_cxx_frame,
 };
+pub(crate) use x86::{find_continuations, find_x64_continuations};
 // `Continuations` and `ContinuationGap` are defined below, beside `CatchHandler`.
 
 /// `EH_MAGIC_NUMBER1`: the original `FuncInfo`.
@@ -347,12 +347,14 @@ pub struct CatchHandler {
     /// own FuncInfo) and for x86.
     pub frame_disp: Option<i32>,
     /// Where normal flow resumes after the clause, and whether that is all of it:
-    /// v4's recorded addresses, or what [`x86_cxx_frame`] reads from the code of an
-    /// x86 clause. [`Continuations::Unknown`] when neither says.
+    /// v4's recorded addresses, or what [`x86_cxx_frame`] and
+    /// [`crate::crt_helpers::x64_cxx_func_info_in`] read from the clause's code.
+    /// [`Continuations::Unknown`] when neither says.
     pub continuations: Continuations,
-    /// The clause's code as [`x86_cxx_frame`] walked it: its extent and exits, from
-    /// the same walk as its continuations. `None` from any other reader.
-    pub x86_funclet: Option<CatchFunclet>,
+    /// The clause's code as [`x86_cxx_frame`] or
+    /// [`crate::crt_helpers::x64_cxx_func_info_in`] walked it: its extent and exits,
+    /// from the same walk as its continuations. `None` from any other reader.
+    pub funclet: Option<CatchFunclet>,
 }
 
 /// Where normal flow resumes after a `catch` clause ([`CatchHandler::continuations`]).
@@ -400,6 +402,8 @@ pub enum ContinuationGap {
     Undecodable,
     /// The instructions a function's clauses may be read for ran out first.
     Budget,
+    /// An x64 v4 clause returns an index past the continuations its metadata records.
+    IndexOutOfRange,
 }
 
 impl Continuations {
@@ -443,7 +447,7 @@ impl CatchHandler {
             handler_rva,
             frame_disp,
             continuations,
-            x86_funclet: None,
+            funclet: None,
         }
     }
 
@@ -805,6 +809,14 @@ pub enum PeCxxEhError {
         /// The module's base.
         base: u64,
     },
+    /// The `UNWIND_INFO` of an x64 function was refused, so its FuncInfo could not be
+    /// reached.
+    UnwindInfo {
+        /// The function's first byte, as an RVA.
+        function_rva: u32,
+        /// Why.
+        error: crate::pe_exception::UnwindInfoError,
+    },
 }
 
 impl fmt::Display for PeCxxEhError {
@@ -896,6 +908,13 @@ impl fmt::Display for PeCxxEhError {
             } => write!(
                 f,
                 "the FuncInfo at RVA {func_info_rva:#x}: {what} {pointer:#x} does not lie above the module at {base:#x}"
+            ),
+            PeCxxEhError::UnwindInfo {
+                function_rva,
+                error,
+            } => write!(
+                f,
+                "the UNWIND_INFO of the function at RVA {function_rva:#x} was refused: {error}"
             ),
         }
     }

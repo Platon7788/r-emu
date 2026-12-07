@@ -98,8 +98,8 @@ mod names;
 mod x87;
 
 pub use frames::{
-    FrameEffect, FrameEntry, FrameHandler, FrameHelper, X86CxxContext, x86_cxx_frame_in,
-    x86_cxx_frame_with,
+    CxxContext, FrameEffect, FrameEntry, FrameHandler, FrameHelper, x64_cxx_func_info_in,
+    x86_cxx_frame_in, x86_cxx_frame_with,
 };
 pub use x87::{X87Effect, X87Function, X87Helper, X87Observed, X87Role};
 

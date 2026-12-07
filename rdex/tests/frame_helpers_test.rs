@@ -6,15 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rdex::crt_helpers::{
-    CrtHelperOptions, FrameEffect, FrameHandler, X86CxxContext, crt_helpers, x86_cxx_frame_in,
-    x86_cxx_frame_with,
+    CrtHelperOptions, CxxContext, FrameEffect, FrameHandler, crt_helpers, x64_cxx_func_info_in,
+    x86_cxx_frame_in, x86_cxx_frame_with,
 };
 use rdex::function_map::FunctionMap;
 use rdex::parsed_image::ParsedImage;
 use rdex::pe_cxx_eh::{
-    Continuations, EH_MAGIC_NUMBER3, FI_EHS_FLAG, FuncletExit, HandlerTargetKind, PrologForm,
-    RecordAt, RecordGap, RecordPlace, TargetGap, UnwindAction, UnwindFuncletKind, x86_cxx_frame,
+    Continuations, CxxFuncInfo, EH_MAGIC_NUMBER3, FI_EHS_FLAG, FuncletExit, HandlerTargetKind,
+    PrologForm, RecordAt, RecordBase, RecordGap, RecordPlace, TargetGap, UnwindAction,
+    UnwindFuncletKind, x86_cxx_frame,
 };
+use rdex::pe_exception::{chain_parent, read_pe_exception_directory};
 use rdex::pe_image::PeImage;
 use rdex::pe_imports::ImportName;
 
@@ -198,7 +200,11 @@ fn a_frame_says_where_its_record_is() {
             match joined.prolog.form {
                 PrologForm::Inline => {
                     assert_eq!(alone, joined, "{what}");
-                    assert_eq!(place, RecordPlace::starting_at(-0xC), "{what}");
+                    assert_eq!(
+                        place,
+                        RecordPlace::starting_at(RecordBase::Ebp, -0xC),
+                        "{what}"
+                    );
                 }
                 PrologForm::Helper { rva: helper, .. } => {
                     assert!(helpers.frames.iter().any(|h| h.rva == helper), "{what}");
@@ -224,6 +230,65 @@ fn a_frame_says_where_its_record_is() {
 /// The handler's thunk jumps to the C runtime's frame handler: its forwarder body in a
 /// static program, followed through an incremental link's hops, and its import in one
 /// that takes the runtime from a library.
+/// A function that keeps no frame pointer builds its record with pushes, and says where
+/// it is from `ESP` at entry: the shapes of a protected game module's, written over this
+/// compiler's `push ebp; mov ebp, esp` prologue.
+#[test]
+fn a_frame_without_a_frame_pointer_says_where_its_record_is() {
+    let catches = "?catches@@YAHPBD@Z";
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-helpers");
+    let (image, symbols) = program("fpoO2", &["/O2"], &[]);
+    let bytes = std::fs::read(dir.join("fpoO2.exe")).unwrap();
+    let rva = symbols[catches];
+    let own: Vec<u8> = image
+        .image()
+        .get(rva as usize..rva as usize + 17)
+        .unwrap()
+        .to_vec();
+    // push ebp; mov ebp, esp; push -1; push handler; mov eax, fs:[0]; push eax
+    assert_eq!(own[..5], [0x55, 0x8B, 0xEC, 0x6A, 0xFF], "{own:02x?}");
+    assert_eq!(own[10..], [0x64, 0xA1, 0, 0, 0, 0, 0x50], "{own:02x?}");
+    let handler = &own[5..10];
+    let place = |code: Vec<u8>| {
+        assert_eq!(code.len(), own.len());
+        let image = patched(&bytes, &own, &code);
+        x86_cxx_frame(&image, rva).unwrap().unwrap().prolog
+    };
+    let entry = RecordAt::Known(RecordPlace::starting_at(RecordBase::EntryEsp, -0xC));
+
+    // push -1; push handler; mov eax, fs:[0]; push eax
+    let pushes_first = [&[0x90, 0x90, 0x90, 0x6A, 0xFF][..], handler, &own[10..]].concat();
+    let prolog = place(pushes_first);
+    assert_eq!(prolog.form, PrologForm::Inline);
+    assert_eq!(prolog.record, entry, "{prolog:x?}");
+
+    // mov eax, fs:[0]; push -1; push handler; push eax
+    let list_first = [
+        &[0x64, 0xA1, 0, 0, 0, 0, 0x6A, 0xFF][..],
+        handler,
+        &[0x50, 0x90, 0x90, 0x90],
+    ]
+    .concat();
+    assert_eq!(place(list_first).record, entry);
+
+    // A pushed register before the record moves it four bytes down.
+    let saved = [&[0x56, 0x90, 0x90, 0x6A, 0xFF][..], handler, &own[10..]].concat();
+    let moved = RecordAt::Known(RecordPlace::starting_at(RecordBase::EntryEsp, -0x10));
+    assert_eq!(place(saved).record, moved);
+
+    // `and esp, -8` moves `ESP` by what the code cannot tell.
+    let aligned = [&[0x83, 0xE4, 0xF8, 0x6A, 0xFF][..], handler, &own[10..]].concat();
+    let record = place(aligned).record;
+    let unknown = matches!(
+        record,
+        RecordAt::Unknown {
+            reason: RecordGap::Unrecognized,
+            ..
+        }
+    );
+    assert!(unknown, "{record:x?}");
+}
+
 #[test]
 fn a_frame_says_what_its_handler_jumps_to() {
     let catches = "?catches@@YAHPBD@Z";
@@ -236,7 +301,7 @@ fn a_frame_says_what_its_handler_jumps_to() {
     ];
     for (name, options, link) in builds {
         let (image, symbols) = program(name, options, link);
-        let context = X86CxxContext::new(&image, None);
+        let context = CxxContext::new(&image, None);
         let frame = x86_cxx_frame_in(&image, symbols[catches], &context)
             .unwrap()
             .unwrap();
@@ -280,7 +345,7 @@ fn a_frame_says_what_its_handler_jumps_to() {
         HandlerTargetKind::Unknown { reason: TargetGap::ImportsNotJoined, iat_rva: Some(at), .. } if at == slot
     );
     assert!(not_joined, "{:x?}", alone.handler_target);
-    let frame = x86_cxx_frame_in(&image, rva, &X86CxxContext::new(&image, None))
+    let frame = x86_cxx_frame_in(&image, rva, &CxxContext::new(&image, None))
         .unwrap()
         .unwrap();
     let target = &frame.handler_target;
@@ -330,7 +395,7 @@ fn a_handler_target_that_is_not_measured_says_why() {
     let mut one = keep;
     one[8] = 1;
     let image = patched(&bytes, &keep, &one);
-    let context = X86CxxContext::new(&image, None);
+    let context = CxxContext::new(&image, None);
     let frame = x86_cxx_frame_in(&image, symbols[catches], &context)
         .unwrap()
         .unwrap();
@@ -353,7 +418,7 @@ fn a_handler_target_that_is_not_measured_says_why() {
     let elsewhere = symbols[catches];
     let jump = |rva: u32| [&[0xFF, 0x25][..], &(0x40_0000 + rva).to_le_bytes()].concat();
     let image = patched(&bytes, &jump(slot), &jump(elsewhere));
-    let context = X86CxxContext::new(&image, None);
+    let context = CxxContext::new(&image, None);
     let frame = x86_cxx_frame_in(&image, symbols[catches], &context)
         .unwrap()
         .unwrap();
@@ -460,7 +525,7 @@ fn a_frames_funclets_say_what_they_do() {
     for options in [&["/O1"][..], &["/O2"], &["/Od"], &["/O2", "/GS-", "/Oy-"]] {
         let name = format!("funclet{}", options.concat().replace('/', ""));
         let (image, symbols) = program(&name, options, &[]);
-        let context = X86CxxContext::new(&image, None);
+        let context = CxxContext::new(&image, None);
         let of = |function: &str| {
             x86_cxx_frame_in(&image, symbols[function], &context)
                 .unwrap()
@@ -493,12 +558,9 @@ fn a_frames_funclets_say_what_they_do() {
         for handler in &block.handlers {
             let what = format!(
                 "{options:?} {:x}: {:x?}",
-                handler.handler_rva, handler.x86_funclet
+                handler.handler_rva, handler.funclet
             );
-            let funclet = handler
-                .x86_funclet
-                .as_ref()
-                .expect("an x86 clause is walked");
+            let funclet = handler.funclet.as_ref().expect("an x86 clause is walked");
             assert_eq!(funclet.extent[0].0, handler.handler_rva, "{what}");
             assert!(funclet.extent.windows(2).all(|w| w[0].1 < w[1].0), "{what}");
             // No clause's bytes hold another clause's start.
@@ -514,7 +576,7 @@ fn a_frames_funclets_say_what_they_do() {
                 .iter()
                 .map(|exit| match *exit {
                     FuncletExit::Return {
-                        eax: Some(go_on), ..
+                        value: Some(go_on), ..
                     } => go_on,
                     _ => panic!("{what}"),
                 })
@@ -530,19 +592,160 @@ fn a_frames_funclets_say_what_they_do() {
         let (image, symbols) = program(&name, options, &[]);
         let rva = symbols["?rethrows@@YAHPBD@Z"];
         let throw = symbols["__imp___CxxThrowException@8"];
-        let frame = x86_cxx_frame_in(&image, rva, &X86CxxContext::new(&image, None))
+        let frame = x86_cxx_frame_in(&image, rva, &CxxContext::new(&image, None))
             .unwrap()
             .unwrap();
         for handler in frame.try_blocks.iter().flat_map(|block| &block.handlers) {
             let what = format!("{options:?}: {handler:x?}");
             assert_eq!(handler.continuations, Continuations::NeverReturns, "{what}");
-            let exits = &handler.x86_funclet.as_ref().unwrap().exits;
+            let exits = &handler.funclet.as_ref().unwrap().exits;
             assert!(!exits.is_empty(), "{what}");
             for exit in exits {
                 let ends = matches!(
                     exit,
                     FuncletExit::NoReturnCall { iat_rva: Some(slot), .. } if *slot == throw
                 ) || matches!(exit, FuncletExit::Trap { .. });
+                assert!(ends, "{what}");
+            }
+        }
+    }
+}
+
+/// The x64 program, and its symbols by name.
+fn program64(name: &str, options: &[&str]) -> (PeImage, BTreeMap<String, u32>) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-helpers");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frame_helpers/frames.cpp");
+    let output = cc::windows_registry::find_tool("x86_64-pc-windows-msvc", "cl.exe")
+        .expect("cl.exe")
+        .to_command()
+        .current_dir(&dir)
+        .args(["/nologo", "/W3", "/EHsc"])
+        .args(options)
+        .args([format!("/Fe{name}.exe"), format!("/Fo{name}.obj")])
+        .arg(source)
+        .args(["/link", &format!("/MAP:{name}.map"), "/INCREMENTAL:NO"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+    let map = std::fs::read_to_string(dir.join(format!("{name}.map"))).unwrap();
+    let symbols = map
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace().skip(1);
+            let name = words.next()?.to_string();
+            let va = u64::from_str_radix(words.next()?, 16).ok()?;
+            Some((name, u32::try_from(va.checked_sub(0x1_4000_0000)?).ok()?))
+        })
+        .collect();
+    let file = std::fs::read(dir.join(format!("{name}.exe"))).unwrap();
+    (PeImage::load(&file).unwrap(), symbols)
+}
+
+/// The first byte of the function whose bytes hold `rva`: its primary
+/// `RUNTIME_FUNCTION`'s.
+fn function_holding(image: &PeImage, rva: u32) -> Option<u32> {
+    let table = read_pe_exception_directory(image).unwrap();
+    let index = table.iter().position(|e| e.begin <= rva && rva < e.end)?;
+    let memory = image.as_memory();
+    let primary = chain_parent(&table, &memory, image.base(), index)
+        .unwrap()
+        .unwrap_or(index);
+    Some(table[primary].begin)
+}
+
+#[test]
+fn an_x64_frames_catch_clauses_say_where_they_go_on() {
+    // FH4 is the default; `/d2FH4-` asks for v3. v3 clauses return the address
+    // (`lea rax, [rip+label]`), v4 ones an index into the addresses the metadata
+    // records, or the address when it records none.
+    let builds: [(&[&str], bool); 5] = [
+        (&["/O2", "/MD", "/d2FH4-"], false),
+        (&["/Od", "/MD", "/d2FH4-"], false),
+        (&["/O2", "/MD"], true),
+        (&["/Od", "/MD"], true),
+        (&["/O2", "/MT"], true),
+    ];
+    for (options, v4) in builds {
+        let name = format!("x64{}", options.concat().replace(['/', '-'], ""));
+        let (image, symbols) = program64(&name, options);
+        let context = CxxContext::new(&image, None);
+        let of = |function: &str| {
+            let rva = symbols[function];
+            let info = x64_cxx_func_info_in(&image, rva, &context)
+                .unwrap()
+                .unwrap();
+            assert_eq!(matches!(info, CxxFuncInfo::V4(_)), v4, "{options:?}");
+            (rva, info)
+        };
+
+        // Every clause goes on in its own function, at what its `ret`s hand back.
+        for function in ["?catches@@YAHPEBD@Z", "?forks@@YAHPEBD@Z"] {
+            let (rva, info) = of(function);
+            for handler in info.catch_handlers() {
+                let what = format!("{options:?} {function} {handler:x?}");
+                let funclet = handler.funclet.as_ref().expect("an x64 clause is walked");
+                assert_eq!(funclet.extent[0].0, handler.handler_rva, "{what}");
+                assert!(funclet.unreached.is_empty(), "{what}");
+                let Some(go_on) = handler.continuations.exact().filter(|a| !a.is_empty()) else {
+                    panic!("{what}");
+                };
+                for &address in go_on {
+                    assert_eq!(function_holding(&image, address), Some(rva), "{what}");
+                }
+                let returned: Vec<u32> = funclet
+                    .exits
+                    .iter()
+                    .map(|exit| match *exit {
+                        FuncletExit::Return {
+                            value: Some(value), ..
+                        } => match v4 && (value as usize) < go_on.len() {
+                            // An index into the recorded addresses (`/O2`); an
+                            // address when none are recorded (`/Od`).
+                            true => go_on[value as usize],
+                            false => value,
+                        },
+                        _ => panic!("{what}"),
+                    })
+                    .collect();
+                let mut said = go_on.to_vec();
+                said.sort_unstable();
+                let mut returned = returned;
+                returned.sort_unstable();
+                returned.dedup();
+                assert_eq!(returned, said, "{what}");
+            }
+        }
+        let (_, forks) = of("?forks@@YAHPEBD@Z");
+        let [handler] = forks.catch_handlers().collect::<Vec<_>>()[..] else {
+            panic!("{options:?}: {forks:x?}");
+        };
+        assert_eq!(
+            handler.continuations.exact().map(<[u32]>::len),
+            Some(2),
+            "{options:?}"
+        );
+
+        // A clause that only throws never returns: through the import the call that
+        // throws ends each path; at `/MT` the call runs out of the clause's bytes.
+        let throw = symbols.get("__imp__CxxThrowException").copied();
+        let (_, rethrows) = of("?rethrows@@YAHPEBD@Z");
+        for handler in rethrows.catch_handlers() {
+            let what = format!("{options:?}: {handler:x?}");
+            assert_eq!(handler.continuations, Continuations::NeverReturns, "{what}");
+            let exits = &handler.funclet.as_ref().unwrap().exits;
+            assert!(!exits.is_empty(), "{what}");
+            for exit in exits {
+                let ends = match exit {
+                    FuncletExit::NoReturnCall {
+                        iat_rva: Some(slot),
+                        ..
+                    } => Some(*slot) == throw,
+                    FuncletExit::Trap { .. } => true,
+                    FuncletExit::PastEnd { .. } => throw.is_none(),
+                    _ => false,
+                };
                 assert!(ends, "{what}");
             }
         }
