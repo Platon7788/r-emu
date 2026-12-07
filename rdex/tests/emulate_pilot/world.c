@@ -3079,6 +3079,150 @@ EXPORT w_msg_never(unsigned char *out) {
     return 1;
 }
 
+/* ntdll's own events. */
+#define NT_TEXT(s) {sizeof s - 2, sizeof s - 2, s}
+CALL NtCreateEvent(HANDLE *, ULONG, Object *, ULONG, BOOLEAN);
+CALL NtOpenEvent(HANDLE *, ULONG, Object *);
+CALL NtSetEvent(HANDLE, LONG *);
+CALL NtResetEvent(HANDLE, LONG *);
+CALL NtClearEvent(HANDLE);
+CALL NtQueryEvent(HANDLE, ULONG, void *, ULONG, ULONG *);
+CALL NtCreateMutant(HANDLE *, ULONG, Object *, BOOLEAN);
+CALL NtOpenMutant(HANDLE *, ULONG, Object *);
+CALL NtReleaseMutant(HANDLE, LONG *);
+CALL NtQueryMutant(HANDLE, ULONG, void *, ULONG, ULONG *);
+CALL NtCreateSemaphore(HANDLE *, ULONG, Object *, LONG, LONG);
+CALL NtOpenSemaphore(HANDLE *, ULONG, Object *);
+CALL NtReleaseSemaphore(HANDLE, LONG, LONG *);
+CALL NtQuerySemaphore(HANDLE, ULONG, void *, ULONG, ULONG *);
+CALL NtWaitForSingleObject(HANDLE, BOOLEAN, LARGE_INTEGER *);
+CALL NtWaitForMultipleObjects(ULONG, HANDLE *, ULONG, BOOLEAN, LARGE_INTEGER *);
+CALL NtDuplicateObject(HANDLE, HANDLE, HANDLE, HANDLE *, ULONG, ULONG, ULONG);
+
+EXPORT s_nt_events(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    Text global = NT_TEXT(L"\\BaseNamedObjects\\ntA"), mixed = NT_TEXT(L"\\BaseNamedObjects\\NTA");
+    Text local = NT_TEXT(L"\\Sessions\\1\\BaseNamedObjects\\ntB"), relative = NT_TEXT(L"ntC");
+    Object named = {sizeof named, NULL, &global, 0, NULL, NULL};
+    HANDLE event, other = (HANDLE)0x77;
+    LONG before = 99, words[2];
+    ULONG size = 0;
+    n[0] = sizeof(void *);
+    n[1] = NtCreateEvent(&event, EVENT_ALL_ACCESS, NULL, 1, FALSE);
+    n[2] = NtSetEvent(event, &before) + before;
+    n[3] = NtSetEvent(event, &before) + before;
+    n[4] = NtQueryEvent(event, 0, words, 8, &size);
+    n[5] = words[0] * 16 + words[1] * 4 + size / 4;
+    n[6] = NtQueryEvent(event, 0, words, 7, &size);
+    n[7] = NtQueryEvent(event, 1, words, 8, &size);
+    n[8] = NtResetEvent(event, &before) + before;
+    n[9] = NtSetEvent(event, NULL) + NtClearEvent(event);
+    n[10] = NtCreateEvent(&event, EVENT_ALL_ACCESS, NULL, 2, FALSE);
+    n[11] = NtCreateEvent(&event, EVENT_ALL_ACCESS, &named, 0, TRUE);
+    n[12] = NtCreateEvent(&other, EVENT_ALL_ACCESS, &named, 0, FALSE);
+    n[13] = (DWORD)(ULONG_PTR)other;
+    named.attributes = 0x80 /* OBJ_OPENIF */;
+    n[14] = NtCreateEvent(&other, EVENT_ALL_ACCESS, &named, 1, FALSE);
+    n[15] = NtQueryEvent(other, 0, words, 8, NULL) + words[0] * 2 + words[1];
+    named.name = &mixed;
+    named.attributes = 0;
+    other = (HANDLE)0x77;
+    n[16] = NtOpenEvent(&other, EVENT_ALL_ACCESS, &named);
+    n[17] = (DWORD)(ULONG_PTR)other;
+    named.attributes = 0x40 /* OBJ_CASE_INSENSITIVE */;
+    n[18] = NtOpenEvent(&other, EVENT_ALL_ACCESS, &named);
+    named.attributes = 0;
+    named.name = &local;
+    n[19] = NtCreateEvent(&other, EVENT_ALL_ACCESS, &named, 0, FALSE);
+    n[20] = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"ntB") != NULL;
+    n[21] = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"Global\\ntA") != NULL;
+    named.name = &relative;
+    n[22] = NtCreateEvent(&other, EVENT_ALL_ACCESS, &named, 0, FALSE);
+    n[23] = NtOpenEvent(&other, EVENT_ALL_ACCESS, NULL);
+    n[24] = NtSetEvent(NULL, NULL);
+    return 1;
+}
+
+/* ntdll's own mutants. */
+EXPORT s_nt_mutants(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    Text global = NT_TEXT(L"\\BaseNamedObjects\\ntM");
+    Object named = {sizeof named, NULL, &global, 0, NULL, NULL};
+    HANDLE mutant, event = (HANDLE)0x77, other = (HANDLE)0x77;
+    LONG before = 99, words[2];
+    LARGE_INTEGER now = {0};
+    n[0] = sizeof(void *);
+    n[1] = NtCreateMutant(&mutant, MUTANT_ALL_ACCESS, &named, TRUE);
+    n[2] = NtQueryMutant(mutant, 0, words, 8, NULL);
+    n[3] = (DWORD)words[0] + 16 * (DWORD)words[1];
+    n[4] = NtWaitForSingleObject(mutant, FALSE, &now);
+    n[5] = NtQueryMutant(mutant, 0, words, 8, NULL) + (DWORD)words[0];
+    n[6] = NtReleaseMutant(mutant, &before) + (DWORD)before;
+    n[7] = NtReleaseMutant(mutant, &before) + (DWORD)before;
+    before = 99;
+    n[8] = NtReleaseMutant(mutant, &before) + (DWORD)before;
+    n[9] = NtQueryMutant(mutant, 0, words, 8, NULL) + (DWORD)words[0] + 16 * (DWORD)words[1];
+    n[10] = NtOpenMutant(&other, MUTANT_ALL_ACCESS, &named);
+    n[11] = NtCreateEvent(&event, EVENT_ALL_ACCESS, &named, 0, FALSE);
+    n[12] = (DWORD)(ULONG_PTR)event;
+    n[13] = NtOpenEvent(&event, EVENT_ALL_ACCESS, &named);
+    n[14] = NtReleaseMutant(other, NULL) + 0;
+    n[15] = NtCreateEvent(&event, EVENT_ALL_ACCESS, NULL, 0, FALSE);
+    n[16] = NtReleaseMutant(event, NULL);
+    n[17] = NtSetEvent(mutant, NULL);
+    return 1;
+}
+
+/* ntdll's own semaphores, and waits for many. */
+EXPORT s_nt_semaphores(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    Text global = NT_TEXT(L"\\BaseNamedObjects\\ntS");
+    Object named = {sizeof named, NULL, &global, 0, NULL, NULL};
+    HANDLE semaphore, other, two[2];
+    LONG before = 99, words[2];
+    LARGE_INTEGER now = {0};
+    n[0] = NtCreateSemaphore(&semaphore, SEMAPHORE_ALL_ACCESS, &named, 1, 2);
+    n[1] = NtReleaseSemaphore(semaphore, 1, &before) + (DWORD)before;
+    before = 99;
+    n[2] = NtReleaseSemaphore(semaphore, 1, &before) + (DWORD)before;
+    n[3] = NtReleaseSemaphore(semaphore, 0, &before);
+    n[4] = NtOpenSemaphore(&other, SEMAPHORE_ALL_ACCESS, &named);
+    n[5] = NtQuerySemaphore(other, 0, words, 8, NULL) + (DWORD)words[0] * 16 + (DWORD)words[1];
+    n[6] = NtCreateSemaphore(&other, SEMAPHORE_ALL_ACCESS, NULL, 3, 2);
+    n[7] = NtCreateSemaphore(&other, SEMAPHORE_ALL_ACCESS, NULL, 0, 0);
+    NtCreateEvent(&two[0], EVENT_ALL_ACCESS, NULL, 1, FALSE);
+    NtCreateEvent(&two[1], EVENT_ALL_ACCESS, NULL, 0, TRUE);
+    n[8] = NtWaitForMultipleObjects(2, two, 1, FALSE, &now);
+    n[9] = NtWaitForMultipleObjects(2, two, 0, FALSE, &now);
+    NtSetEvent(two[0], NULL);
+    n[10] = NtWaitForMultipleObjects(2, two, 0, FALSE, &now);
+    n[11] = NtWaitForMultipleObjects(2, two, 0, FALSE, &now);
+    n[12] = NtWaitForMultipleObjects(0, two, 1, FALSE, &now);
+    n[13] = NtWaitForMultipleObjects(65, two, 1, FALSE, &now);
+    n[14] = NtWaitForMultipleObjects(2, two, 2, FALSE, &now);
+    two[1] = semaphore;
+    n[15] = NtWaitForMultipleObjects(2, two, 1, FALSE, NULL);
+    return 1;
+}
+
+/* ntdll's own copies of handles. */
+EXPORT s_nt_duplicates(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HANDLE event, copy = NULL, again = NULL;
+    LONG before = 99;
+    NtCreateEvent(&event, EVENT_ALL_ACCESS, NULL, 0, FALSE);
+    n[0] = NtDuplicateObject(GetCurrentProcess(), event, GetCurrentProcess(), &copy, 0, 0, DUPLICATE_SAME_ACCESS);
+    n[1] = copy != NULL && copy != event;
+    n[2] = NtSetEvent(copy, &before) + before;
+    n[3] = NtSetEvent(event, &before) + before;
+    n[4] = NtDuplicateObject(GetCurrentProcess(), copy, GetCurrentProcess(), &again, 0, 0, DUPLICATE_CLOSE_SOURCE);
+    n[5] = again != NULL;
+    n[6] = NtDuplicateObject(GetCurrentProcess(), again, NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE);
+    n[7] = NtSetEvent(again, NULL);
+    n[8] = NtDuplicateObject(GetCurrentProcess(), NULL, GetCurrentProcess(), &copy, 0, 0, 0);
+    return 1;
+}
+
 /* The registry, files and memory, asked of ntdll itself. */
 CALL NtOpenKey(HANDLE *, ULONG, Object *);
 CALL NtOpenKeyEx(HANDLE *, ULONG, Object *, ULONG);

@@ -1173,6 +1173,147 @@ fn plain(function: &str, all: &[&str]) -> Vec<Emulated> {
     worlds.map(run).collect()
 }
 
+/// What a failed `ntdll` call leaves where the handle goes: the guest's own value at x64, 0
+/// at x86, where the 32-bit layer writes its own back. The first number is the width.
+fn left(run: &Emulated) -> u32 {
+    if numbers::<1>(run)[0] == 8 { 0x77 } else { 0 }
+}
+
+/// The answers were taken from Windows 11 26300, x64 and x86, here and in the three after.
+#[test]
+fn ntdll_has_events_of_its_own() {
+    let apis = [
+        "NtCreateEvent",
+        "NtSetEvent",
+        "NtQueryEvent",
+        "NtResetEvent",
+        "NtClearEvent",
+        "NtOpenEvent",
+        "OpenEventW",
+    ];
+    for run in plain("s_nt_events", &apis) {
+        let [width, left] = [numbers::<1>(&run)[0], left(&run)];
+        let wanted = [
+            width,
+            0,
+            0,
+            1,
+            0,
+            0x16,
+            0xC000_0004,
+            0xC000_0003,
+            1,
+            0,
+            0xC000_000D,
+            0,
+            0xC000_0035,
+            left,
+            0x4000_0000,
+            1,
+            0xC000_0034,
+            left,
+            0,
+            0,
+            1,
+            1,
+            0xC000_003B,
+            0xC000_000D,
+            0xC000_0008,
+        ];
+        assert_eq!(numbers(&run), wanted);
+    }
+}
+
+#[test]
+fn ntdll_has_mutants_of_its_own() {
+    let apis = [
+        "NtCreateMutant",
+        "NtQueryMutant",
+        "NtWaitForSingleObject",
+        "NtReleaseMutant",
+        "NtOpenMutant",
+        "NtCreateEvent",
+        "NtOpenEvent",
+        "NtSetEvent",
+    ];
+    for run in plain("s_nt_mutants", &apis) {
+        let [width, left] = [numbers::<1>(&run)[0], left(&run)];
+        let (minus, mismatch) = (u32::MAX, 0xC000_0024);
+        let wanted = [
+            width,
+            0,
+            0,
+            0x10,
+            0,
+            minus,
+            minus,
+            0,
+            0xC000_00A9,
+            1,
+            0,
+            mismatch,
+            left,
+            mismatch,
+            0xC000_0046,
+            0,
+            mismatch,
+            mismatch,
+        ];
+        assert_eq!(numbers(&run), wanted);
+    }
+}
+
+#[test]
+fn ntdll_has_semaphores_and_waits_for_many() {
+    let apis = [
+        "NtCreateSemaphore",
+        "NtReleaseSemaphore",
+        "NtOpenSemaphore",
+        "NtQuerySemaphore",
+        "NtCreateEvent",
+        "NtWaitForMultipleObjects",
+        "NtSetEvent",
+    ];
+    for run in plain("s_nt_semaphores", &apis) {
+        let invalid = 0xC000_000D;
+        let wanted = [
+            0,
+            1,
+            0xC000_00AA,
+            invalid,
+            0,
+            0x22,
+            invalid,
+            invalid,
+            1,
+            0x102,
+            0,
+            0x102,
+            0xC000_00EF,
+            0xC000_00EF,
+            0xC000_00F1,
+            1,
+        ];
+        assert_eq!(numbers(&run), wanted);
+    }
+}
+
+#[test]
+fn ntdll_copies_handles() {
+    let apis = [
+        "NtCreateEvent",
+        "NtDuplicateObject",
+        "NtSetEvent",
+        "GetCurrentProcess",
+    ];
+    for run in plain("s_nt_duplicates", &apis) {
+        assert_eq!(
+            numbers(&run),
+            [0, 1, 0, 1, 0, 1, 0, 0xC000_0008, 0xC000_0008]
+        );
+    }
+}
+
 #[test]
 fn a_program_can_have_heaps_of_its_own() {
     let apis = [

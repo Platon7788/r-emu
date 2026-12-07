@@ -15,7 +15,7 @@ const NO_MEMORY: u64 = 0xc000_0017;
 const NO_YIELD: u64 = 0x4000_0024;
 
 /// The answer of `body`, and the last error it set, which is taken back.
-fn quietly(
+pub(in crate::winapi) fn quietly(
     call: &mut ApiCall<'_>,
     body: impl FnOnce(&mut ApiCall<'_>) -> Result<u64>,
 ) -> Result<(u64, u32)> {
@@ -108,20 +108,26 @@ fn registers(call: &mut ApiCall<'_>, body: fn(&mut ApiCall<'_>) -> Result<u64>) 
     Ok(if good == 0 { INVALID_HANDLE } else { 0 })
 }
 
+/// A native wait's `PLARGE_INTEGER` in milliseconds: none is `INFINITE`, a negative one is
+/// a time from now in 100 ns.
+pub(in crate::winapi) fn timeout(call: &mut ApiCall<'_>, at: u64) -> Result<u32> {
+    if at == 0 {
+        return Ok(u32::MAX);
+    }
+    let time = u64::from(call.read_u32(at)?) | u64::from(call.read_u32(at + 4)?) << 32;
+    if time as i64 > 0 {
+        return Err(call.fail("a wait until a time of the day is not modelled"));
+    }
+    let time = (time as i64).unsigned_abs();
+    let time = time.div_ceil(clock::TICKS_PER_MILLISECOND);
+    Ok(time.min(u64::from(u32::MAX) - 1) as u32)
+}
+
 /// `NTSTATUS NtWaitForSingleObject(HANDLE, BOOLEAN, PLARGE_INTEGER)`: how long, negative,
 /// in 100 ns.
 fn wait(call: &mut ApiCall<'_>) -> Result<u64> {
     let (handle, at) = (call.arg_handle(0)?, call.arg(2)?);
-    let mut timeout = u32::MAX;
-    if at != 0 {
-        let time = u64::from(call.read_u32(at)?) | u64::from(call.read_u32(at + 4)?) << 32;
-        if time as i64 > 0 {
-            return Err(call.fail("a wait until a time of the day is not modelled"));
-        }
-        let time = (time as i64).unsigned_abs();
-        let time = time.div_ceil(clock::TICKS_PER_MILLISECOND);
-        timeout = time.min(u64::from(u32::MAX) - 1) as u32;
-    }
+    let timeout = timeout(call, at)?;
     let (answer, _) = quietly(call, |call| wait_one(call, handle, timeout))?;
     Ok(match answer {
         0xffff_ffff => INVALID_HANDLE,

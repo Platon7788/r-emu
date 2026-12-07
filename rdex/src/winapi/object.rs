@@ -1326,6 +1326,50 @@ impl HandleTable {
         self.issue(id).map(Some)
     }
 
+    /// What `NtQueryEvent`, `NtQueryMutant` and `NtQuerySemaphore` say of `handle`'s
+    /// object, as two 32-bit words: an event's type (0 by hand, 1 by itself) and state; a
+    /// mutant's count (1 free, 0 taken once, -1 twice …) and, in bytes, whether this
+    /// thread holds it and whether it was abandoned; a semaphore's count and maximum.
+    pub(super) fn basic_information(&self, handle: u64) -> Option<(ObjectKind, [u32; 2])> {
+        let state = &self.object(handle)?.state;
+        let words = match *state {
+            ObjectState::Event {
+                manual_reset,
+                signalled,
+            } => [u32::from(!manual_reset), u32::from(signalled)],
+            ObjectState::Mutex {
+                recursion,
+                owner,
+                abandoned,
+            } => {
+                let held = recursion > 0 && owner == self.thread;
+                let count = 1 - i64::from(recursion);
+                [count as u32, u32::from(held) | u32::from(abandoned) << 8]
+            }
+            ObjectState::Semaphore { count, maximum } => [count as u32, maximum as u32],
+            ObjectState::Foreign { .. } => return None,
+        };
+        Some((state.kind(), words))
+    }
+
+    /// The kind of the object that holds `name`, if one does.
+    pub(super) fn kind_named(&self, name: &str) -> Option<ObjectKind> {
+        let mut names = self.names.keys();
+        names.find(|(_, own)| own == name).map(|(kind, _)| *kind)
+    }
+
+    /// The name an object holds that is `name` but for the case of its letters
+    /// (`OBJ_CASE_INSENSITIVE`); the same name first.
+    pub(super) fn name_like(&self, name: &str) -> Option<String> {
+        if self.kind_named(name).is_some() {
+            return Some(name.to_string());
+        }
+        let upper = name.to_uppercase();
+        let mut names = self.names.keys();
+        let found = names.find(|(_, own)| own.to_uppercase() == upper);
+        found.map(|(_, own)| own.clone())
+    }
+
     /// A second handle to whatever `handle` names, which is `DuplicateHandle`:
     /// `Ok(None)` when `handle` is not live.
     ///
@@ -2257,7 +2301,7 @@ pub fn wait_for_multiple_objects_ex(call: &mut ApiCall<'_>) -> Result<u64> {
 /// a wait that cannot be satisfied leaves every object exactly as it found
 /// them. Taking three of four and then timing out would consume signals the
 /// guest was never told it had.
-fn wait_many(
+pub(super) fn wait_many(
     call: &mut ApiCall<'_>,
     count: u32,
     array: u64,
@@ -2378,6 +2422,16 @@ pub fn duplicate_handle(call: &mut ApiCall<'_>) -> Result<u64> {
         }
     }
 
+    duplicate_own(call, source, target_out, options)
+}
+
+/// `DuplicateHandle` within this process: `TRUE`, or `FALSE` with the last error.
+pub(super) fn duplicate_own(
+    call: &mut ApiCall<'_>,
+    source: u64,
+    target_out: u64,
+    options: u32,
+) -> Result<u64> {
     if HandleTable::is_pseudo_handle(source) {
         return Err(call.fail(format!(
             "cannot duplicate the pseudo-handle {:#x}: on Windows the duplicate is a real handle \
