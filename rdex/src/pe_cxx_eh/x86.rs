@@ -19,6 +19,18 @@ pub struct X86CxxFrame {
     pub handler_rva: u32,
     /// The `FuncInfo` that handler names.
     pub func_info_rva: u32,
+    /// Its `magicNumber`, one of the three `EH_MAGIC_NUMBER*`: what the fields after
+    /// the try map mean.
+    pub magic: u32,
+    /// Its `bbtFlags`, the top three bits of the first word.
+    pub bbt_flags: u32,
+    /// Its `EHFlags` when the magic has them (`EH_MAGIC_NUMBER3`), else 0:
+    /// [`FI_EHS_FLAG`](super::FI_EHS_FLAG) is `/EHs` (clear is `/EHa`),
+    /// [`FI_DYNSTKALIGN_FLAG`](super::FI_DYNSTKALIGN_FLAG) and
+    /// [`FI_EHNOEXCEPT_FLAG`](super::FI_EHNOEXCEPT_FLAG).
+    pub flags: u32,
+    /// Its `pESTypeList` as an RVA, when the magic has it and it is not null.
+    pub es_type_list_rva: Option<u32>,
     /// What unwinding each state runs, by state.
     pub unwind_map: Vec<UnwindEntry>,
     /// The `try` blocks and their `catch` clauses. The continuation addresses
@@ -108,6 +120,10 @@ pub fn x86_cxx_frame(
         return Ok(Some(X86CxxFrame {
             handler_rva,
             func_info_rva: thunk.func_info_rva,
+            magic: func_info.magic,
+            bbt_flags: func_info.bbt_flags,
+            flags: func_info.flags,
+            es_type_list_rva: func_info.es_type_list_rva,
             unwind_map: func_info.unwind_map,
             try_blocks,
         }));

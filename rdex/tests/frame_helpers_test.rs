@@ -8,7 +8,7 @@ use std::path::Path;
 use rdex::crt_helpers::{CrtHelperOptions, FrameEffect, FrameHandler, crt_helpers};
 use rdex::function_map::FunctionMap;
 use rdex::parsed_image::ParsedImage;
-use rdex::pe_cxx_eh::{UnwindAction, x86_cxx_frame};
+use rdex::pe_cxx_eh::{EH_MAGIC_NUMBER3, FI_EHS_FLAG, UnwindAction, x86_cxx_frame};
 use rdex::pe_image::PeImage;
 
 /// The program, and its symbols by name.
@@ -135,6 +135,17 @@ fn check(name: &str, link: &[&str]) {
     assert!(others.is_empty(), "{others:x?}");
 }
 
+/// `/EHa` leaves `FI_EHS_FLAG` clear: a structured exception is caught too.
+#[test]
+fn a_frame_says_how_it_was_compiled() {
+    let (image, symbols) = program("data-eha", &["/O2", "/EHa"], &[]);
+    let frame = x86_cxx_frame(&image, symbols["?catches@@YAHPBD@Z"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.magic, EH_MAGIC_NUMBER3, "{frame:x?}");
+    assert_eq!(frame.flags & FI_EHS_FLAG, 0, "{frame:x?}");
+}
+
 #[test]
 fn a_functions_exception_data_is_found_from_its_start() {
     for options in [&["/O1"][..], &["/O2"], &["/Od"], &["/O2", "/GS-", "/Oy-"]] {
@@ -144,6 +155,10 @@ fn a_functions_exception_data_is_found_from_its_start() {
 
         let frame = of("?catches@@YAHPBD@Z").unwrap();
         assert_eq!(frame.handler_rva, symbols["__ehhandler$?catches@@YAHPBD@Z"]);
+        // `/EHsc`: the newest layout, which says so.
+        assert_eq!(frame.magic, EH_MAGIC_NUMBER3, "{frame:x?}");
+        assert_eq!(frame.flags, FI_EHS_FLAG, "{frame:x?}");
+        assert_eq!((frame.bbt_flags, frame.es_type_list_rva), (0, None));
         let [block] = &frame.try_blocks[..] else {
             panic!("{frame:?}");
         };
