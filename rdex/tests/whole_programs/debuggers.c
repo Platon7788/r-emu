@@ -85,7 +85,10 @@ static void object(void) {
     printf("%lx\n", NtClose(event));
 }
 
+static volatile LONG started;
+
 static DWORD WINAPI sleeper(LPVOID unused) {
+    started = 1;
     Sleep(INFINITE);
     return 1;
 }
@@ -99,6 +102,8 @@ static void threads(void) {
     volatile LONG counter = 0;
     CONTEXT context = {0};
     HANDLE one = CreateThread(NULL, 0, sleeper, NULL, 0, &id), same, two;
+    /* A thread ended while the loader still starts it leaves the loader's locks held. */
+    while (!started) Sleep(1);
     same = OpenThread(THREAD_ALL_ACCESS, FALSE, id);
     printf("same %d\n", GetThreadId(same) == id);
     printf("end %d\n", TerminateThread(same, 7));
