@@ -1056,3 +1056,15 @@ baseline: 4ab2928c4ddfbc4dd4b25fc541f5ec27428727ae
 + pe_cxx_eh::FuncletExit
 + pe_cxx_eh::UnwindFunclet
 + pe_cxx_eh::UnwindFuncletKind
+
+version 47 additive 2026-12-07 (EH-FLOW E.6, VectRE request E.6: the x64 C++ exception doors in the facade)
+baseline: 4ab2928c4ddfbc4dd4b25fc541f5ec27428727ae
++ pe_cxx_eh::cxx_func_info_of_typed
++ pe_cxx_eh::CxxFuncInfo
++ pe_cxx_eh::CxxHandlerKind
++ pe_cxx_eh::FuncInfo3
++ pe_cxx_eh::FuncInfo4
++ pe_cxx_eh::IpToState
++ pe_cxx_eh::Layout
++ pe_cxx_eh::read_cxx_func_info_typed
++ pe_cxx_eh::SeparatedSegment

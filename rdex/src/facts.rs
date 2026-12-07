@@ -470,6 +470,12 @@
 //!   and the export reader's bounds ([`MAX_EXPORT_ENTRIES`], [`MAX_EXPORT_NAME_LENGTH`]).
 //! * **Since version 42:** the environment's cumulative [`Budget`] and the
 //!   [`BudgetResource`] named by a refusal or stop.
+//! * **Since version 47:** the C++ exception data of an x64 function as its metadata
+//!   records it: [`cxx_func_info_of_typed`] (from a function's [`UnwindInfo`] and a
+//!   [`resolve_handler_kind`]) and [`read_cxx_func_info_typed`] give a [`CxxFuncInfo`],
+//!   [`FuncInfo3`] or [`FuncInfo4`], with its [`IpToState`] map and, for v4, its
+//!   [`SeparatedSegment`]s. Read alone, a v3 clause's continuations are
+//!   [`Continuations::Unknown`] ([`ContinuationGap::NotRead`]).
 //! * **What is not in it:** the test hooks `cancel::reaper_backlog`,
 //!   `cancel::stall_reaper` and `cancel::asked_by_a_wait` (`#[doc(hidden)]`, task R8 fix round 3: not
 //!   supported items, no facts version guards them), the two x86 discovery seams
@@ -529,8 +535,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 46);`.
-pub const FACTS_VERSION: u32 = 46;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 47);`.
+pub const FACTS_VERSION: u32 = 47;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -860,6 +866,12 @@ pub use crate::pe_cxx_eh::{
     HandlerTargetKind, PeCxxEhError, PrologForm, RecordAt, RecordGap, RecordPlace, TargetGap,
     TryBlock, UnwindAction, UnwindEntry, UnwindFunclet, UnwindFuncletKind, X86CxxFrame,
     X86EhProlog, X86HandlerTarget, x86_cxx_frame,
+};
+
+// ── The C++ exception data of an x64 function, as its metadata records it ─────────────
+pub use crate::pe_cxx_eh::{
+    CxxFuncInfo, CxxHandlerKind, FuncInfo3, FuncInfo4, IpToState, Layout, SeparatedSegment,
+    cxx_func_info_of_typed, read_cxx_func_info_typed,
 };
 
 // One function on explicit synthetic inputs (R21).
