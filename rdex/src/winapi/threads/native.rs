@@ -238,5 +238,8 @@ pub(in crate::winapi) const ROWS: &[Row] = &[
     ("NtTerminateThread", ShimAbi::stdcall(2), terminate),
     ("NtQueryInformationThread", ShimAbi::stdcall(5), query),
     ("NtSetInformationThread", ShimAbi::stdcall(4), set),
-    ("NtCurrentTeb", ShimAbi::stdcall(0), current_teb),
 ];
+
+/// What needs no simulated world.
+pub(in crate::winapi) const HANDLERS: &[Row] =
+    &[("NtCurrentTeb", ShimAbi::stdcall(0), current_teb)];

@@ -2237,6 +2237,7 @@ impl WindowsEnvironment {
             .chain(formatted::HANDLERS)
             .chain(back_trace::HANDLERS)
             .chain(threads::itself::HANDLERS)
+            .chain(threads::native::HANDLERS)
             .chain(object::HANDLERS)
             .chain(world::languages::HANDLERS)
             .chain(world::sids::HANDLERS)

@@ -4494,6 +4494,14 @@ fn a_wait_that_nothing_ends_takes_its_time() {
     call("WakeByAddressAll", &[DATA]);
 }
 
+/// `NtCurrentTeb`, which only the 32-bit `ntdll` exports and the 32-bit compiler reads
+/// inline, so no pilot reaches it: the TEB of the calling thread.
+#[test]
+fn ntdll_names_the_teb_of_the_caller() {
+    let mut e = executor();
+    assert_eq!(call_api(&mut e, "NtCurrentTeb", vec![]).unwrap(), TEB);
+}
+
 /// As above.
 #[test]
 fn what_is_done_once_is_done_once() {
