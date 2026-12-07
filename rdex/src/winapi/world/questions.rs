@@ -96,18 +96,6 @@ fn remote_debugger(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(1)
 }
 
-/// `NTSTATUS NtSetInformationThread(HANDLE, THREADINFOCLASS, PVOID, ULONG)`. A thread can
-/// hide from a debugger.
-fn set_thread(call: &mut ApiCall<'_>) -> Result<u64> {
-    let (class, size) = (call.arg_u32(1)?, call.arg_u32(3)?);
-    world_of(call);
-    match (class, size) {
-        (17, 0) => Ok(0),
-        (17, _) => Ok(BAD_LENGTH),
-        _ => Err(call.fail(format!("class {class} is not modelled"))),
-    }
-}
-
 /// `NTSTATUS NtQuerySystemInformation(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG)`.
 fn system(call: &mut ApiCall<'_>) -> Result<u64> {
     let class = call.arg_u32(0)?;
@@ -212,7 +200,6 @@ pub(super) const ROWS: &[Row] = &[
         ShimAbi::stdcall(2),
         remote_debugger,
     ),
-    ("NtSetInformationThread", ShimAbi::stdcall(4), set_thread),
     ("NtQuerySystemInformation", ShimAbi::stdcall(4), system),
     ("NtQueryObject", ShimAbi::stdcall(5), object),
 ];

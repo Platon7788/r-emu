@@ -4753,12 +4753,13 @@ pub fn reentrant_placeholder(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// The names `invoke` routes to the environment rather than to the table,
 /// upper-cased as the table keys are.
-pub(super) const REENTRANT_NAMES: [&str; 10] = [
+pub(super) const REENTRANT_NAMES: [&str; 11] = [
     "DBGBREAKPOINT",
     "DEBUGBREAK",
     "ENUMSYSTEMLOCALESEX",
     "ENUMSYSTEMLOCALESW",
     "INITONCEEXECUTEONCE",
+    "RTLRUNONCEEXECUTEONCE",
     "__C_SPECIFIC_HANDLER",
     "RTLUNWINDEX",
     "RTLUNWIND",

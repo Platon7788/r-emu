@@ -3109,21 +3109,26 @@ EXPORT s_nt_events(unsigned char *out) {
     ULONG size = 0;
     n[0] = sizeof(void *);
     n[1] = NtCreateEvent(&event, EVENT_ALL_ACCESS, NULL, 1, FALSE);
-    n[2] = NtSetEvent(event, &before) + before;
-    n[3] = NtSetEvent(event, &before) + before;
+    n[2] = NtSetEvent(event, &before);
+    n[2] += before;
+    n[3] = NtSetEvent(event, &before);
+    n[3] += before;
     n[4] = NtQueryEvent(event, 0, words, 8, &size);
     n[5] = words[0] * 16 + words[1] * 4 + size / 4;
     n[6] = NtQueryEvent(event, 0, words, 7, &size);
     n[7] = NtQueryEvent(event, 1, words, 8, &size);
-    n[8] = NtResetEvent(event, &before) + before;
-    n[9] = NtSetEvent(event, NULL) + NtClearEvent(event);
+    n[8] = NtResetEvent(event, &before);
+    n[8] += before;
+    n[9] = NtSetEvent(event, NULL);
+    n[9] += NtClearEvent(event);
     n[10] = NtCreateEvent(&event, EVENT_ALL_ACCESS, NULL, 2, FALSE);
     n[11] = NtCreateEvent(&event, EVENT_ALL_ACCESS, &named, 0, TRUE);
     n[12] = NtCreateEvent(&other, EVENT_ALL_ACCESS, &named, 0, FALSE);
     n[13] = (DWORD)(ULONG_PTR)other;
     named.attributes = 0x80 /* OBJ_OPENIF */;
     n[14] = NtCreateEvent(&other, EVENT_ALL_ACCESS, &named, 1, FALSE);
-    n[15] = NtQueryEvent(other, 0, words, 8, NULL) + words[0] * 2 + words[1];
+    n[15] = NtQueryEvent(other, 0, words, 8, NULL);
+    n[15] += words[0] * 2 + words[1];
     named.name = &mixed;
     named.attributes = 0;
     other = (HANDLE)0x77;
@@ -3156,17 +3161,22 @@ EXPORT s_nt_mutants(unsigned char *out) {
     n[2] = NtQueryMutant(mutant, 0, words, 8, NULL);
     n[3] = (DWORD)words[0] + 16 * (DWORD)words[1];
     n[4] = NtWaitForSingleObject(mutant, FALSE, &now);
-    n[5] = NtQueryMutant(mutant, 0, words, 8, NULL) + (DWORD)words[0];
-    n[6] = NtReleaseMutant(mutant, &before) + (DWORD)before;
-    n[7] = NtReleaseMutant(mutant, &before) + (DWORD)before;
+    n[5] = NtQueryMutant(mutant, 0, words, 8, NULL);
+    n[5] += (DWORD)words[0];
+    n[6] = NtReleaseMutant(mutant, &before);
+    n[6] += (DWORD)before;
+    n[7] = NtReleaseMutant(mutant, &before);
+    n[7] += (DWORD)before;
     before = 99;
-    n[8] = NtReleaseMutant(mutant, &before) + (DWORD)before;
-    n[9] = NtQueryMutant(mutant, 0, words, 8, NULL) + (DWORD)words[0] + 16 * (DWORD)words[1];
+    n[8] = NtReleaseMutant(mutant, &before);
+    n[8] += (DWORD)before;
+    n[9] = NtQueryMutant(mutant, 0, words, 8, NULL);
+    n[9] += (DWORD)words[0] + 16 * (DWORD)words[1];
     n[10] = NtOpenMutant(&other, MUTANT_ALL_ACCESS, &named);
     n[11] = NtCreateEvent(&event, EVENT_ALL_ACCESS, &named, 0, FALSE);
     n[12] = (DWORD)(ULONG_PTR)event;
     n[13] = NtOpenEvent(&event, EVENT_ALL_ACCESS, &named);
-    n[14] = NtReleaseMutant(other, NULL) + 0;
+    n[14] = NtReleaseMutant(other, NULL);
     n[15] = NtCreateEvent(&event, EVENT_ALL_ACCESS, NULL, 0, FALSE);
     n[16] = NtReleaseMutant(event, NULL);
     n[17] = NtSetEvent(mutant, NULL);
@@ -3182,12 +3192,15 @@ EXPORT s_nt_semaphores(unsigned char *out) {
     LONG before = 99, words[2];
     LARGE_INTEGER now = {0};
     n[0] = NtCreateSemaphore(&semaphore, SEMAPHORE_ALL_ACCESS, &named, 1, 2);
-    n[1] = NtReleaseSemaphore(semaphore, 1, &before) + (DWORD)before;
+    n[1] = NtReleaseSemaphore(semaphore, 1, &before);
+    n[1] += (DWORD)before;
     before = 99;
-    n[2] = NtReleaseSemaphore(semaphore, 1, &before) + (DWORD)before;
+    n[2] = NtReleaseSemaphore(semaphore, 1, &before);
+    n[2] += (DWORD)before;
     n[3] = NtReleaseSemaphore(semaphore, 0, &before);
     n[4] = NtOpenSemaphore(&other, SEMAPHORE_ALL_ACCESS, &named);
-    n[5] = NtQuerySemaphore(other, 0, words, 8, NULL) + (DWORD)words[0] * 16 + (DWORD)words[1];
+    n[5] = NtQuerySemaphore(other, 0, words, 8, NULL);
+    n[5] += (DWORD)words[0] * 16 + (DWORD)words[1];
     n[6] = NtCreateSemaphore(&other, SEMAPHORE_ALL_ACCESS, NULL, 3, 2);
     n[7] = NtCreateSemaphore(&other, SEMAPHORE_ALL_ACCESS, NULL, 0, 0);
     NtCreateEvent(&two[0], EVENT_ALL_ACCESS, NULL, 1, FALSE);
@@ -3213,13 +3226,145 @@ EXPORT s_nt_duplicates(unsigned char *out) {
     NtCreateEvent(&event, EVENT_ALL_ACCESS, NULL, 0, FALSE);
     n[0] = NtDuplicateObject(GetCurrentProcess(), event, GetCurrentProcess(), &copy, 0, 0, DUPLICATE_SAME_ACCESS);
     n[1] = copy != NULL && copy != event;
-    n[2] = NtSetEvent(copy, &before) + before;
-    n[3] = NtSetEvent(event, &before) + before;
+    n[2] = NtSetEvent(copy, &before);
+    n[2] += before;
+    n[3] = NtSetEvent(event, &before);
+    n[3] += before;
     n[4] = NtDuplicateObject(GetCurrentProcess(), copy, GetCurrentProcess(), &again, 0, 0, DUPLICATE_CLOSE_SOURCE);
     n[5] = again != NULL;
     n[6] = NtDuplicateObject(GetCurrentProcess(), again, NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE);
     n[7] = NtSetEvent(again, NULL);
     n[8] = NtDuplicateObject(GetCurrentProcess(), NULL, GetCurrentProcess(), &copy, 0, 0, 0);
+    return 1;
+}
+
+/* ntdll's own threads, and what it does once. */
+typedef struct {
+    HANDLE process, thread;
+} Cid;
+CALL NtOpenThread(HANDLE *, ULONG, Object *, Cid *);
+CALL NtTerminateThread(HANDLE, LONG);
+CALL NtQueryInformationThread(HANDLE, ULONG, void *, ULONG, ULONG *);
+CALL RtlRunOnceInitialize(void *);
+CALL RtlRunOnceExecuteOnce(void *, ULONG(NTAPI *)(void *, void *, void **), void *, void **);
+CALL RtlRunOnceBeginInitialize(void *, ULONG, void **);
+CALL RtlRunOnceComplete(void *, ULONG, void *);
+
+/* Past its start, where the loader is not held, it waits for good. */
+static DWORD WINAPI w_nt_idle(void *events) {
+    SetEvent(((HANDLE *)events)[0]);
+    WaitForSingleObject(((HANDLE *)events)[1], INFINITE);
+    return 0;
+}
+
+static DWORD WINAPI w_nt_quick(void *nothing) {
+    return 5;
+}
+
+/* Threads opened by id, asked about and ended. */
+EXPORT w_nt_threads(unsigned char *out) {
+    DWORD *n = (DWORD *)out, id;
+    HANDLE events[2] = {CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL)};
+    HANDLE never = events[1], worker, done, opened = NULL, t = (HANDLE)0x77;
+    HANDLE own = (HANDLE)(LONG_PTR)-2;
+    Cid cid = {0};
+    Object object = {sizeof object, NULL, NULL, 0, NULL, NULL};
+    ULONG_PTR p[8];
+    ULONG length = 0, basic = sizeof(void *) == 8 ? 48 : 28;
+    BYTE *b = (BYTE *)p;
+    ULONG_PTR *teb = (ULONG_PTR *)NtCurrentTeb() + 8; /* its ClientId */
+    worker = CreateThread(NULL, 0, w_nt_idle, events, 0, &id);
+    WaitForSingleObject(events[0], INFINITE);
+    n[0] = sizeof(void *);
+    cid.thread = (HANDLE)(ULONG_PTR)id;
+    n[1] = NtOpenThread(&opened, THREAD_ALL_ACCESS, &object, &cid);
+    n[2] = NtQueryInformationThread(opened, 9, p, sizeof(void *), &length);
+    n[2] += (p[0] == (ULONG_PTR)w_nt_idle) * 16 + length * 256;
+    n[3] = NtQueryInformationThread(opened, 20, p, 4, &length);
+    n[3] += *(ULONG *)p * 16;
+    cid.thread = (HANDLE)(ULONG_PTR)0x7ffff0;
+    n[4] = NtOpenThread(&t, THREAD_ALL_ACCESS, &object, &cid);
+    n[5] = (DWORD)(ULONG_PTR)t;
+    cid.thread = (HANDLE)(ULONG_PTR)id;
+    cid.process = (HANDLE)(ULONG_PTR)4;
+    n[6] = NtOpenThread(&t, THREAD_ALL_ACCESS, &object, &cid);
+    n[7] = NtOpenThread(&t, THREAD_ALL_ACCESS, NULL, &cid);
+    n[8] = NtOpenThread(&t, THREAD_ALL_ACCESS, &object, NULL);
+    length = 0;
+    n[9] = NtQueryInformationThread(own, 0, p, 64, &length);
+    n[10] = length;
+    n[11] = NtQueryInformationThread(own, 0, p, basic, &length);
+    n[11] += length * 256;
+    n[12] = (DWORD)p[0] + (p[2] == teb[0]) * 0x1000 + (p[3] == teb[1]) * 0x2000;
+    n[13] = NtQueryInformationThread(own, 17, p, 1, &length);
+    n[13] += b[0] * 16;
+    n[14] = NtSetInformationThread(own, 17, NULL, 0);
+    n[15] = NtQueryInformationThread(own, 17, p, 1, &length);
+    n[15] += b[0] * 16;
+    n[16] = NtSetInformationThread(own, 17, p, 1);
+    n[17] = NtQueryInformationThread(own, 99, p, 4, &length);
+    n[18] = NtTerminateThread(worker, 7);
+    WaitForSingleObject(worker, INFINITE);
+    n[19] = NtQueryInformationThread(opened, 0, p, basic, &length);
+    n[19] += (DWORD)p[0] * 16;
+    n[20] = NtTerminateThread(worker, 8);
+    n[21] = NtQueryInformationThread(worker, 20, p, 4, &length);
+    n[21] += *(ULONG *)p * 16;
+    done = CreateThread(NULL, 0, w_nt_quick, NULL, 0, NULL);
+    WaitForSingleObject(done, INFINITE);
+    n[22] = NtQueryInformationThread(done, 0, p, basic, &length);
+    n[22] += (DWORD)p[0] * 16;
+    n[23] = NtQueryInformationThread(never, 0, p, basic, &length);
+    n[24] = NtQueryInformationThread(NULL, 0, p, basic, &length);
+    CloseHandle(done);
+    n[25] = NtQueryInformationThread(done, 0, p, basic, &length);
+    return 1;
+}
+
+static ULONG NTAPI s_once_body(void *once, void *parameter, void **context) {
+    *context = (void *)0x1230;
+    return (ULONG)(ULONG_PTR)parameter;
+}
+
+/* What is done once, as ntdll says it. */
+EXPORT s_run_once(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    ULONG_PTR run = 5;
+    void *context = NULL;
+    RtlRunOnceInitialize(&run);
+    n[0] = (DWORD)run;
+    n[1] = RtlRunOnceExecuteOnce(&run, s_once_body, (void *)0, &context);
+    n[2] = (DWORD)run + (DWORD)(ULONG_PTR)context * 16;
+    n[3] = RtlRunOnceExecuteOnce(&run, s_once_body, (void *)1, &context);
+    n[4] = (DWORD)run;
+    context = NULL;
+    n[5] = RtlRunOnceExecuteOnce(&run, s_once_body, (void *)0, &context);
+    n[6] = (DWORD)(ULONG_PTR)context;
+    run = 0;
+    n[7] = RtlRunOnceBeginInitialize(&run, 0, &context);
+    n[8] = (DWORD)run;
+    n[9] = RtlRunOnceComplete(&run, 0, (void *)0x40);
+    n[10] = (DWORD)run;
+    context = NULL;
+    n[11] = RtlRunOnceBeginInitialize(&run, 0, &context);
+    n[12] = (DWORD)(ULONG_PTR)context;
+    run = 0;
+    n[13] = RtlRunOnceBeginInitialize(&run, 1, &context);
+    n[14] = RtlRunOnceBeginInitialize(&run, 2, &context);
+    n[15] = RtlRunOnceBeginInitialize(&run, 2, &context);
+    n[16] = RtlRunOnceBeginInitialize(&run, 0, &context);
+    n[17] = RtlRunOnceComplete(&run, 0, (void *)0x41);
+    n[18] = RtlRunOnceComplete(&run, 0, (void *)0x40);
+    n[19] = RtlRunOnceComplete(&run, 6, NULL);
+    n[20] = RtlRunOnceComplete(&run, 2, (void *)0x40);
+    n[21] = (DWORD)run;
+    n[22] = RtlRunOnceComplete(&run, 2, (void *)0x50);
+    run = 0;
+    RtlRunOnceBeginInitialize(&run, 0, &context);
+    n[23] = RtlRunOnceComplete(&run, 4, (void *)0x40);
+    n[24] = RtlRunOnceComplete(&run, 4, NULL);
+    n[25] = (DWORD)run;
+    n[26] = RtlRunOnceBeginInitialize(&run, 4, &context);
     return 1;
 }
 

@@ -1315,6 +1315,69 @@ fn ntdll_copies_handles() {
 }
 
 #[test]
+fn ntdll_opens_asks_about_and_ends_threads() {
+    let apis = [
+        "CreateThread",
+        "NtOpenThread",
+        "NtQueryInformationThread",
+        "NtSetInformationThread",
+        "NtTerminateThread",
+    ];
+    for (_, run) in with_a_world("w_nt_threads", &apis, ProbeEnding::Returned) {
+        let [width, left] = [numbers::<1>(&run)[0], left(&run)];
+        let (basic, told) = if width == 8 { (48, 0) } else { (28, 28) };
+        let (cid, mismatch) = (0xC000_000B, 0xC000_0004);
+        let wanted = [
+            width,
+            0,
+            0x10 + width * 0x100,
+            0,
+            cid,
+            left,
+            cid,
+            0xC000_0005,
+            0xC000_0030,
+            mismatch,
+            told,
+            basic * 0x100,
+            0x3103,
+            0,
+            0,
+            0x10,
+            mismatch,
+            0xC000_0003,
+            0,
+            0x70,
+            0,
+            0x10,
+            0x50,
+            0xC000_0024,
+            0xC000_0008,
+            0xC000_0008,
+        ];
+        assert_eq!(numbers(&run), wanted);
+    }
+}
+
+#[test]
+fn ntdll_does_things_once() {
+    let apis = [
+        "RtlRunOnceInitialize",
+        "RtlRunOnceExecuteOnce",
+        "RtlRunOnceBeginInitialize",
+        "RtlRunOnceComplete",
+    ];
+    let (failed, second, third) = (0xC000_0001, 0xC000_00F0, 0xC000_00F1);
+    for run in plain("s_run_once", &apis) {
+        let wanted = [
+            0, failed, 0x1_2300, 0, 0x1232, 0, 0x1230, 0x103, 1, 0, 0x42, 0, 0x40, failed, 0x103,
+            0x103, second, third, second, second, 0, 0x42, failed, third, 0, 0, second,
+        ];
+        assert_eq!(numbers(&run), wanted);
+    }
+}
+
+#[test]
 fn a_program_can_have_heaps_of_its_own() {
     let apis = [
         "GetSystemTimePreciseAsFileTime",

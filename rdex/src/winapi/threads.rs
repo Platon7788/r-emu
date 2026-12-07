@@ -4,7 +4,7 @@
 //! A call that waits does not return. Its thread's next turn starts with the same
 //! function, which learns from [`ApiCall::woken`] how the wait ended.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZero;
 
 use remu64::memory::MemoryTrait;
@@ -24,6 +24,7 @@ use crate::pe_image::TlsDirectory;
 
 pub(super) mod control;
 pub(super) mod itself;
+pub(super) mod native;
 pub(super) mod pool;
 
 use pool::Later;
@@ -92,6 +93,8 @@ struct Thread {
     slots: HashMap<u32, u64>,
     /// The function to start with, and its arguments.
     start: Option<(u64, [u64; 3])>,
+    /// The function it started with; not known for the first.
+    entry: Option<u64>,
     /// The thread pool's work it does.
     work: u64,
     /// What it does for the pool at some time.
@@ -132,6 +135,8 @@ pub(crate) struct Threads {
     quiet: Vec<u64>,
     /// `None` in a captured process, whose modules' data is not known.
     pub data: Option<Vec<(u64, TlsDirectory)>>,
+    /// The ids of the threads a debugger is not told of.
+    hidden: BTreeSet<u64>,
 }
 
 impl Threads {
@@ -398,6 +403,7 @@ fn start(
             cpu: cpu.clone(),
             slots: HashMap::new(),
             start: None,
+            entry: None,
             work: 0,
             later: None,
             suspended: 0,
@@ -456,6 +462,7 @@ fn start(
         cpu,
         slots: HashMap::new(),
         start: Some((function, args)),
+        entry: Some(function),
         work,
         later: None,
         suspended: 0,

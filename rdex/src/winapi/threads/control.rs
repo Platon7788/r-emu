@@ -18,27 +18,41 @@ const DEBUG_AT: (u64, u64) = (0x48, 0x04);
 /// `HANDLE OpenThread(DWORD, BOOL, DWORD id)`.
 fn open(call: &mut ApiCall<'_>) -> Result<u64> {
     let id = u64::from(call.arg_u32(2)?);
+    match by_id(call, id)? {
+        Some(Ok(handle)) => Ok(handle),
+        Some(Err(made)) => finish_create(call, made),
+        None => {
+            call.set_last_error(INVALID_PARAMETER)?;
+            Ok(0)
+        }
+    }
+}
+
+/// A new handle to the thread `id`, `None` when there is none, or why there is no room.
+pub(super) fn by_id(
+    call: &mut ApiCall<'_>,
+    id: u64,
+) -> Result<Option<std::result::Result<u64, CreateOutcome>>> {
     world_of(call);
     let all = &call.state().threads().expect("a world's").all;
     let known = all.iter().position(|thread| thread.id == id);
     let Some(n) = known else {
         if super::super::environment::get_current_thread_id(call)? == id {
-            return Ok(CURRENT_THREAD_HANDLE);
+            return Ok(Some(Ok(CURRENT_THREAD_HANDLE)));
         }
-        call.set_last_error(INVALID_PARAMETER)?;
-        return Ok(0);
+        return Ok(None);
     };
     let ended = all[n].exit.is_some();
     let made = call.state_mut().objects.create_event(true, ended, None);
     let CreateOutcome::Created(handle) = made else {
-        return finish_create(call, made);
+        return Ok(Some(Err(made)));
     };
     call.state_mut().objects.make_thread(handle, n);
-    Ok(handle)
+    Ok(Some(Ok(handle)))
 }
 
 /// The number of the thread at argument 0; `None` is the one that asks.
-fn other(call: &mut ApiCall<'_>) -> Result<std::result::Result<Option<usize>, u32>> {
+pub(super) fn other(call: &mut ApiCall<'_>) -> Result<std::result::Result<Option<usize>, u32>> {
     let handle = call.arg_handle(0)?;
     world_of(call);
     if handle == CURRENT_THREAD_HANDLE {
@@ -61,7 +75,12 @@ fn terminate(call: &mut ApiCall<'_>) -> Result<u64> {
             return Ok(0);
         }
     };
-    let code = call.arg_u32(1)?;
+    end(call, n, 1)
+}
+
+/// End thread `n`, another one, with the code at argument `code`.
+pub(super) fn end(call: &mut ApiCall<'_>, n: usize, code: usize) -> Result<u64> {
+    let code = call.arg_u32(code)?;
     let thread = &mut call.state_mut().threads_mut().expect("a world's").all[n];
     if thread.exit.is_some() {
         return Ok(1);

@@ -434,6 +434,7 @@ pub(super) fn handlers() -> impl Iterator<Item = &'static Row> {
         super::threads::pool::ROWS,
         super::threads::control::ROWS,
         super::threads::itself::ROWS,
+        super::threads::native::ROWS,
         questions::ROWS,
         pipes::PAIRS,
         jobs::PAIRS,
@@ -706,6 +707,13 @@ pub(super) fn missing_module(call: &mut ApiCall<'_>, name: &str) -> Option<u64> 
 }
 
 /// The run's world; the call is marked as one that rests on it.
+impl WorldState {
+    /// What `GetThreadPriority` says, which is the same for every thread.
+    pub(in crate::winapi) fn thread_priority(&self) -> i32 {
+        self.priority as i32
+    }
+}
+
 pub(super) fn world_of<'a>(call: &'a mut ApiCall<'_>) -> &'a mut WorldState {
     let records = &mut call.state_mut().run_records;
     if let Some(entry) = records

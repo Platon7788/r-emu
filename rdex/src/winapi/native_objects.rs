@@ -109,7 +109,7 @@ fn in_session(path: &str) -> Option<&str> {
 }
 
 /// A failed call's status, with the handle's place as the guest's width leaves it.
-fn failed(call: &mut ApiCall<'_>, to: u64, status: u64) -> Result<u64> {
+pub(in crate::winapi) fn failed(call: &mut ApiCall<'_>, to: u64, status: u64) -> Result<u64> {
     if to != 0 && call.teb_layout().pointer_bytes() == 4 {
         call.write_pointer(to, 0)?;
     }
