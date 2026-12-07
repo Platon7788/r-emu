@@ -3039,6 +3039,46 @@ EXPORT w_msg_woken(unsigned char *out) {
     return 1;
 }
 
+/* What a peek looks at, and when a timer it left is new again. */
+EXPORT w_msg_kinds(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    MSG message;
+    UINT_PTR timer;
+    PostMessageW(NULL, WM_USER, 1, 2);
+    n[0] = PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE | PM_QS_INPUT);
+    n[1] = GetQueueStatus(QS_ALLPOSTMESSAGE | QS_POSTMESSAGE);
+    n[2] = PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE | PM_QS_POSTMESSAGE);
+    n[3] = GetQueueStatus(QS_ALLPOSTMESSAGE | QS_POSTMESSAGE);
+    PeekMessageW(&message, NULL, 0, 0, PM_REMOVE);
+    timer = SetTimer(NULL, 0, 10, NULL);
+    Sleep(50);
+    n[4] = PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE);
+    n[5] = message.message;
+    n[6] = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_TIMER);
+    Sleep(50);
+    n[7] = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_TIMER);
+    SetLastError(77);
+    n[8] = GetQueueStatus(0x4000);
+    n[9] = GetLastError();
+    KillTimer(NULL, timer);
+    return 1;
+}
+
+/* Every object and a message. */
+EXPORT w_msg_all(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    HANDLE on = CreateEventW(NULL, TRUE, TRUE, NULL);
+    n[0] = MsgWaitForMultipleObjects(1, &on, TRUE, 0, QS_ALLINPUT);
+    return 1;
+}
+
+/* A message that nobody sends. */
+EXPORT w_msg_never(unsigned char *out) {
+    DWORD *n = (DWORD *)out;
+    n[0] = MsgWaitForMultipleObjects(0, NULL, FALSE, INFINITE, QS_ALLINPUT);
+    return 1;
+}
+
 /* The registry, files and memory, asked of ntdll itself. */
 CALL NtOpenKey(HANDLE *, ULONG, Object *);
 CALL NtOpenKeyEx(HANDLE *, ULONG, Object *, ULONG);

@@ -2958,6 +2958,48 @@ fn a_message_of_another_thread_ends_a_wait() {
     }
 }
 
+/// On the host the seventh answer is 0x102 in 14 runs of 16: a timer of ten
+/// milliseconds can tick between the peek and the wait. Here time moves only with the
+/// program.
+#[test]
+fn a_peek_looks_at_some_kinds() {
+    let apis = [
+        "PostMessageW",
+        "PeekMessageW",
+        "GetQueueStatus",
+        "SetTimer",
+        "MsgWaitForMultipleObjects",
+        "KillTimer",
+    ];
+    for (_, run) in with_a_world("w_msg_kinds", &apis, ProbeEnding::Returned) {
+        let wanted = [0, 0x108_0108, 1, 0x108_0000, 1, 0x113, 0x102, 0, 0, 77];
+        assert_eq!(numbers(&run), wanted);
+    }
+}
+
+#[test]
+fn a_wait_for_a_message_refuses_what_it_cannot_answer() {
+    for build in builds().iter().filter(|b| b.name.starts_with("world")) {
+        let process = build.process();
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        for (function, stop) in [
+            ("w_msg_all", "a wait for every object and a message"),
+            ("w_msg_never", "an INFINITE wait on a message that"),
+        ] {
+            let call = build
+                .call(process.image(), function)
+                .world(World::default());
+            let ending = env.call(&call, &options).unwrap().ending;
+            let what = format!("{} {function}: {ending:?}", build.name);
+            assert!(
+                matches!(&ending, ProbeEnding::EngineStopped { reason, .. } if reason.message.contains(&format!("MsgWaitForMultipleObjects: {stop}"))),
+                "{what}"
+            );
+        }
+    }
+}
+
 #[test]
 fn windows_have_texts() {
     let apis = [

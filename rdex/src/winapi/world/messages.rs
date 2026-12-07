@@ -42,7 +42,7 @@ const QS_TIMER: u32 = 0x10;
 const QS_ALLPOSTMESSAGE: u32 = 0x100;
 const POSTED: u32 = QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
 /// The kinds `GetQueueStatus` takes; another is `ERROR_INVALID_FLAGS` (measured).
-const QS_KNOWN: u32 = 0x1DFF;
+const QS_KNOWN: u32 = 0x5DFF;
 /// `MWMO_WAITALL`, `MWMO_ALERTABLE`, `MWMO_INPUTAVAILABLE`, and two more Windows takes
 /// without saying what they are; a higher one is `ERROR_INVALID_PARAMETER` (measured).
 const MWMO_KNOWN: u32 = 0x1F;

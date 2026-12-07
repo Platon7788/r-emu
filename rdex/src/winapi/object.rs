@@ -2177,6 +2177,7 @@ pub(super) fn take_now(call: &mut ApiCall<'_>, handles: &[u64], every: bool) -> 
 /// Read the `count` handles of a guest's array, at its pointer width.
 pub(super) fn read_handles(call: &mut ApiCall<'_>, count: u32, array: u64) -> Result<Vec<u64>> {
     let stride = call.teb_layout().pointer_bytes();
+    // Both callers bound `count` first: 64 objects, 63 with messages.
     let mut handles = Vec::with_capacity(count as usize);
     for index in 0..u64::from(count) {
         let handle = call.read_pointer(array + index * stride)?;
