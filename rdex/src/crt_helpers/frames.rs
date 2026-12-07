@@ -9,14 +9,14 @@
 use remu64::Register;
 use remu64::cpu::FpuState;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{CrtHelpers, GprSet};
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint};
 use crate::parsed_image::ParsedImage;
 use crate::pe_cxx_eh::{
     HandlerTargetKind, PeCxxEhError, PrologForm, RecordAt, RecordGap, RecordPlace, TargetGap,
-    X86CxxFrame, x86_cxx_frame,
+    X86CxxFrame, find_continuations, x86_cxx_frame,
 };
 use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, read_pe_imports_typed};
@@ -125,6 +125,8 @@ pub fn x86_cxx_frame_with(
 /// What [`x86_cxx_frame_in`] joins a frame with, read once per image.
 pub struct X86CxxContext<'a> {
     helpers: Option<&'a CrtHelpers>,
+    /// The import slots of `_CxxThrowException`, which does not return.
+    throws: BTreeSet<u32>,
     /// The library and name of each import slot, or `None` when the imports could not
     /// be read.
     imports: Option<BTreeMap<u32, (String, ImportName)>>,
@@ -134,13 +136,24 @@ impl<'a> X86CxxContext<'a> {
     /// The context of `image`: its imports, read here, and the frame helpers rdex
     /// measured in it, when given.
     pub fn new(image: &PeImage, helpers: Option<&'a CrtHelpers>) -> Self {
-        let imports = read_pe_imports_typed(image).ok().map(|imports| {
-            imports
-                .into_iter()
-                .map(|import| (import.iat_rva, (import.library, import.name)))
-                .collect()
-        });
-        X86CxxContext { helpers, imports }
+        let imports: Option<BTreeMap<u32, (String, ImportName)>> =
+            read_pe_imports_typed(image).ok().map(|imports| {
+                imports
+                    .into_iter()
+                    .map(|import| (import.iat_rva, (import.library, import.name)))
+                    .collect()
+            });
+        let throws = imports
+            .iter()
+            .flatten()
+            .filter(|(_, (_, name))| matches!(name, ImportName::Named(name) if name == "_CxxThrowException"))
+            .map(|(slot, _)| *slot)
+            .collect();
+        X86CxxContext {
+            helpers,
+            throws,
+            imports,
+        }
     }
 }
 
@@ -154,6 +167,9 @@ pub fn x86_cxx_frame_in(
     let Some(mut frame) = x86_cxx_frame_with(image, function_rva, context.helpers)? else {
         return Ok(None);
     };
+    if !context.throws.is_empty() {
+        find_continuations(image, &mut frame.try_blocks, &context.throws);
+    }
     let target = &mut frame.handler_target;
     if let HandlerTargetKind::Unknown {
         reason: TargetGap::ImportsNotJoined,

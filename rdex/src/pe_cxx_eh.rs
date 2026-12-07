@@ -171,9 +171,11 @@ use crate::pe_exception::{HandlerKind, UnwindInfo};
 
 mod x86;
 
+pub(crate) use x86::find_continuations;
 pub use x86::{
-    HOPS, HandlerTargetKind, PrologForm, RecordAt, RecordGap, RecordPlace, TargetGap, X86CxxFrame,
-    X86EhProlog, X86HandlerTarget, x86_cxx_frame,
+    CatchFunclet, FuncletExit, HOPS, HandlerTargetKind, PrologForm, RecordAt, RecordGap,
+    RecordPlace, TargetGap, UnwindFunclet, UnwindFuncletKind, X86CxxFrame, X86EhProlog,
+    X86HandlerTarget, x86_cxx_frame,
 };
 // `Continuations` and `ContinuationGap` are defined below, beside `CatchHandler`.
 
@@ -348,6 +350,9 @@ pub struct CatchHandler {
     /// v4's recorded addresses, or what [`x86_cxx_frame`] reads from the code of an
     /// x86 clause. [`Continuations::Unknown`] when neither says.
     pub continuations: Continuations,
+    /// The clause's code as [`x86_cxx_frame`] walked it: its extent and exits, from
+    /// the same walk as its continuations. `None` from any other reader.
+    pub x86_funclet: Option<CatchFunclet>,
 }
 
 /// Where normal flow resumes after a `catch` clause ([`CatchHandler::continuations`]).
@@ -438,6 +443,7 @@ impl CatchHandler {
             handler_rva,
             frame_disp,
             continuations,
+            x86_funclet: None,
         }
     }
 

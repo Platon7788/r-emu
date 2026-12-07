@@ -12,8 +12,8 @@ use rdex::crt_helpers::{
 use rdex::function_map::FunctionMap;
 use rdex::parsed_image::ParsedImage;
 use rdex::pe_cxx_eh::{
-    Continuations, EH_MAGIC_NUMBER3, FI_EHS_FLAG, HandlerTargetKind, PrologForm, RecordAt,
-    RecordGap, RecordPlace, TargetGap, UnwindAction, x86_cxx_frame,
+    Continuations, EH_MAGIC_NUMBER3, FI_EHS_FLAG, FuncletExit, HandlerTargetKind, PrologForm,
+    RecordAt, RecordGap, RecordPlace, TargetGap, UnwindAction, UnwindFuncletKind, x86_cxx_frame,
 };
 use rdex::pe_image::PeImage;
 use rdex::pe_imports::ImportName;
@@ -168,6 +168,9 @@ fn a_frame_says_where_its_record_is() {
         "?catches@@YAHPBD@Z",
         "?destroys@@YAHPBD@Z",
         "?forks@@YAHPBD@Z",
+        // These two read `fs:[0]` before the record's pushes at `/O2`.
+        "?branch_state@@YAHPBDH@Z",
+        "?loops@@YAHPBDH@Z",
     ];
     let mut forms = BTreeSet::new();
     for options in [&["/O1"][..], &["/O2"], &["/Od"], &["/O2", "/GS-", "/Oy-"]] {
@@ -361,6 +364,102 @@ fn a_handler_target_that_is_not_measured_says_why() {
     );
     assert!(refused, "{target:x?}");
     assert!(!target.is_cxx_frame_handler());
+}
+
+/// An unwind funclet that destroys an object of the frame says which and with what, and
+/// each `catch` clause says what bytes it is and where each path through it ends.
+#[test]
+fn a_frames_funclets_say_what_they_do() {
+    for options in [&["/O1"][..], &["/O2"], &["/Od"], &["/O2", "/GS-", "/Oy-"]] {
+        let name = format!("funclet{}", options.concat().replace('/', ""));
+        let (image, symbols) = program(&name, options, &[]);
+        let context = X86CxxContext::new(&image, None);
+        let of = |function: &str| {
+            x86_cxx_frame_in(&image, symbols[function], &context)
+                .unwrap()
+                .unwrap()
+        };
+
+        let frame = of("?destroys@@YAHPBD@Z");
+        assert_eq!(frame.unwind_funclets.len(), frame.unwind_map.len());
+        let funclet = symbols["__unwindfunclet$?destroys@@YAHPBD@Z$0"];
+        let [Some(unwind)] = &frame.unwind_funclets[..] else {
+            panic!("{options:?}: {:x?}", frame.unwind_funclets);
+        };
+        assert_eq!(unwind.action_rva, funclet);
+        let UnwindFuncletKind::TailToDtor {
+            object_disp,
+            dtor_rva,
+            ..
+        } = unwind.kind
+        else {
+            panic!("{options:?}: {unwind:x?}");
+        };
+        assert_eq!(dtor_rva, symbols["??1Name@@QAE@XZ"], "{options:?}");
+        assert!(object_disp < 0, "{options:?}: {unwind:x?}");
+
+        let frame = of("?catches@@YAHPBD@Z");
+        let [block] = &frame.try_blocks[..] else {
+            panic!("{frame:?}");
+        };
+        let starts: Vec<u32> = block.handlers.iter().map(|h| h.handler_rva).collect();
+        for handler in &block.handlers {
+            let what = format!(
+                "{options:?} {:x}: {:x?}",
+                handler.handler_rva, handler.x86_funclet
+            );
+            let funclet = handler
+                .x86_funclet
+                .as_ref()
+                .expect("an x86 clause is walked");
+            assert_eq!(funclet.extent[0].0, handler.handler_rva, "{what}");
+            assert!(funclet.extent.windows(2).all(|w| w[0].1 < w[1].0), "{what}");
+            // No clause's bytes hold another clause's start.
+            for start in starts.iter().filter(|&&s| s != handler.handler_rva) {
+                assert!(
+                    !funclet.extent.iter().any(|&(a, b)| (a..b).contains(start)),
+                    "{what}"
+                );
+            }
+            // Each `ret` hands back what the continuations say, and nothing else ends it.
+            let returned: Vec<u32> = funclet
+                .exits
+                .iter()
+                .map(|exit| match *exit {
+                    FuncletExit::Return {
+                        eax: Some(go_on), ..
+                    } => go_on,
+                    _ => panic!("{what}"),
+                })
+                .collect();
+            assert_eq!(handler.continuations.exact(), Some(&returned[..]), "{what}");
+        }
+    }
+
+    // Through the import, the call that throws ends each path: no `ret` of `/Od`
+    // after it is reached, and the clauses never return.
+    for options in [&["/Od", "/MD"][..], &["/O2", "/MD"]] {
+        let name = format!("funclet{}", options.concat().replace('/', ""));
+        let (image, symbols) = program(&name, options, &[]);
+        let rva = symbols["?rethrows@@YAHPBD@Z"];
+        let throw = symbols["__imp___CxxThrowException@8"];
+        let frame = x86_cxx_frame_in(&image, rva, &X86CxxContext::new(&image, None))
+            .unwrap()
+            .unwrap();
+        for handler in frame.try_blocks.iter().flat_map(|block| &block.handlers) {
+            let what = format!("{options:?}: {handler:x?}");
+            assert_eq!(handler.continuations, Continuations::NeverReturns, "{what}");
+            let exits = &handler.x86_funclet.as_ref().unwrap().exits;
+            assert!(!exits.is_empty(), "{what}");
+            for exit in exits {
+                let ends = matches!(
+                    exit,
+                    FuncletExit::NoReturnCall { iat_rva: Some(slot), .. } if *slot == throw
+                ) || matches!(exit, FuncletExit::Trap { .. });
+                assert!(ends, "{what}");
+            }
+        }
+    }
 }
 
 /// `/EHa` leaves `FI_EHS_FLAG` clear: a structured exception is caught too.

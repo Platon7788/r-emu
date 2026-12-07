@@ -529,8 +529,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 45);`.
-pub const FACTS_VERSION: u32 = 45;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 46);`.
+pub const FACTS_VERSION: u32 = 46;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -856,9 +856,10 @@ pub use crate::limits::{MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEP
 
 // ── The C++ exception data of an x86 function ───────────────────────────────────────
 pub use crate::pe_cxx_eh::{
-    CatchHandler, ContinuationGap, Continuations, HOPS, HandlerTargetKind, PeCxxEhError,
-    PrologForm, RecordAt, RecordGap, RecordPlace, TargetGap, TryBlock, UnwindAction, UnwindEntry,
-    X86CxxFrame, X86EhProlog, X86HandlerTarget, x86_cxx_frame,
+    CatchFunclet, CatchHandler, ContinuationGap, Continuations, FuncletExit, HOPS,
+    HandlerTargetKind, PeCxxEhError, PrologForm, RecordAt, RecordGap, RecordPlace, TargetGap,
+    TryBlock, UnwindAction, UnwindEntry, UnwindFunclet, UnwindFuncletKind, X86CxxFrame,
+    X86EhProlog, X86HandlerTarget, x86_cxx_frame,
 };
 
 // One function on explicit synthetic inputs (R21).

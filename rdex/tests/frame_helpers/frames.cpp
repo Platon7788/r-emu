@@ -74,8 +74,31 @@ __declspec(noinline) int structured(const char *text) {
     }
 }
 
+/* At /O2 these read fs:[0] before the pushes of the record, the others after. */
+__declspec(noinline) int branch_state(const char *text, int n) {
+    int r = 0;
+    if (n > 3) {
+        Name a(text);
+        r = number(a.text) + n;
+    } else {
+        Name b(text);
+        r = number(b.text) - n;
+    }
+    return r;
+}
+
+__declspec(noinline) int loops(const char *text, int n) {
+    int r = 0;
+    for (int i = 0; i < n; i++) {
+        Name a(text);
+        r += number(a.text);
+    }
+    return r;
+}
+
 int main(int argc, char **argv) {
     printf("%d %d %d\n", catches(argv[argc - 1]), guarded(argv[0]), structured(argv[argc]));
     printf("%d %d\n", rethrows(argv[0]), forks(argv[0]));
+    printf("%d %d\n", branch_state(argv[0], argc), loops(argv[0], argc));
     return 0;
 }

@@ -1049,3 +1049,10 @@ baseline: 4ab2928c4ddfbc4dd4b25fc541f5ec27428727ae
 + pe_cxx_eh::HandlerTargetKind
 + pe_cxx_eh::TargetGap
 + pe_cxx_eh::X86HandlerTarget
+
+version 46 additive 2026-12-07 (EH-FLOW E.5, VectRE request E.5: what an x86 frame's funclets do)
+baseline: 4ab2928c4ddfbc4dd4b25fc541f5ec27428727ae
++ pe_cxx_eh::CatchFunclet
++ pe_cxx_eh::FuncletExit
++ pe_cxx_eh::UnwindFunclet
++ pe_cxx_eh::UnwindFuncletKind
