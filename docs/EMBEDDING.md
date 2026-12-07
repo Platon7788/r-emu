@@ -1,7 +1,7 @@
 # Embedding remu64 and rdex
 
 For an external client with an empty Cargo home, build the [offline integration
-kit](../README.md#offline-integration-kit). It contains the packaged core, its
+kit](DEVELOPMENT.md#offline-integration-kit). It contains the packaged core, its
 locked runtime dependencies and a standalone caller; it does not modify VectRE.
 From the extracted kit's `host/` directory, run the same cumulative-budget
 example offline, without adding any source files:

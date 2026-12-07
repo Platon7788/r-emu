@@ -1,7 +1,7 @@
 # Remu64 / rdex: статус прямой интеграции
 
 > **Устарело: история, зафиксированная на 2026-12-02.** Текущее состояние — в
-> [README.md](../README.md), [EMBEDDING.md](EMBEDDING.md) и
+> [DEVELOPMENT.md](DEVELOPMENT.md), [EMBEDDING.md](EMBEDDING.md) и
 > [VECTRE-HANDOFF.md](VECTRE-HANDOFF.md). С тех пор правки ниже отправлены в
 > `origin/main`, строгий gate на `main` зелёный (маркер `refs/facts/published`, который
 > двигает только зелёный gate на `main`, на 2026-12-07 стоит на `002cf276` = `origin/main`), а эталон

@@ -2,7 +2,7 @@
 
 > **History, frozen: last updated 2026-11-16, with rows last added on 2026-10-24.** The
 > current state is in [docs/VECTRE-HANDOFF.md](VECTRE-HANDOFF.md) and
-> [README.md](../README.md). Rows marked queued below may have landed since: R34
+> [DEVELOPMENT.md](DEVELOPMENT.md). Rows marked queued below may have landed since: R34
 > (item 64) is `rdex::emulate`, FACTS 32, and R16 (item 66), unpacking by emulation,
 > is FACTS 39. One table is still kept: the demangler gaps, which
 > `rdex/tests/demangle_host_oracle.rs` tells maintainers to update.

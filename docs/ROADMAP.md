@@ -2,7 +2,7 @@
 
 > **History, frozen at its last reconciliation against the tree, 2026-09-18** (later edits
 > only kept its pointers true). The current state is in
-> [README.md](../README.md) and [docs/VECTRE-HANDOFF.md](VECTRE-HANDOFF.md); the order of
+> [DEVELOPMENT.md](DEVELOPMENT.md) and [docs/VECTRE-HANDOFF.md](VECTRE-HANDOFF.md); the order of
 > current work is kept by the maintainers' plan, not by this file.
 
 A staged plan to take remu64 from a correct-but-partial functional interpreter to a
@@ -681,7 +681,7 @@ editing, not just linear trace scrubbing.
 
 **Superseded.** The gate that exists is `cargo xtask gate`, six steps: preflight, `fmt --check`,
 `clippy -D warnings`, `clippy-no-pdb`, the suite with every strict-mode variable set, and `api`
-(see [README.md](../README.md#build--test)). The table below is the 2026-08 target, kept as history.
+(see [DEVELOPMENT.md](DEVELOPMENT.md#build--test)). The table below is the 2026-08 target, kept as history.
 
 | Check | Stage introduced | Command |
 |-------|------------------|---------|
