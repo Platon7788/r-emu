@@ -19,8 +19,8 @@ Use **rdex** to call a Windows function from a PE or a captured process. Use
 This is the contract of the emulator checkout, not validation of an external
 application. The [detailed handoff](VECTRE-HANDOFF.md) records individual APIs
 and migrations; [CLAIMS.md](CLAIMS.md) gives the limits of the ISA and oracle evidence.
-See [integration status](REMU64-INTEGRATION-STATUS.md) for recent qualified
-changes, remaining checks, and the difference between direct embedding and release.
+The [integration status](REMU64-INTEGRATION-STATUS.md) is a superseded record of
+the changes qualified up to 2026-12-02.
 
 ## Distinguish a scheduling slice from a cumulative limit
 
@@ -364,7 +364,31 @@ run report.
 - **Pass every pointer argument** as `Arg::buffer` or `Arg::out`. One you leave out faults.
 - **`executed` says which instructions ran.** `env.origin` finds the instruction that wrote a
   byte or a register, and `env.trace` lists what chosen instructions read and changed.
-- **Nothing is kept between two calls**, and the same call gives the same answer.
+- **Each call starts from the state the environment was built with**, and the same call
+  gives the same answer, unless it names a saved state. `env.save()` keeps what the last
+  run left (`None` after an ending that leaves no usable state; its documentation lists them);
+  `Call::after(state)` calls a function in that state, and `Call::resume(state)` goes on
+  with the run that left it, for example after its step limit. `env.forget(state)` drops it.
+- **Stopping early.** `Call::until(va)` stops before the instruction at `va`
+  (`ProbeEnding::ReachedAddress`). After `ProbeEnding::StoppedAtUnmodelledImport`,
+  `call.resume(state).answer(value, arguments)` goes on as if that function had returned
+  `value`.
+- **A whole program.** `Call::world(World::default())` gives the run a simulated machine:
+  files and a registry in memory, processes and threads it starts, network and web
+  servers you give (`World::with_server`), services, windows and messages, a keyboard on
+  which nobody types, the clipboard (`World::with_clipboard`) and input hooks. Libraries
+  given with `World::with_library` run their own code, their start function first; Windows'
+  own `ntdll.dll`, `kernel32.dll` and `KernelBase.dll` given with
+  `World::with_system_library` are found in memory, and rdex answers their functions.
+  Call the program's entry point with no arguments; its exit is
+  `ProbeEnding::Exited { code }`, and `Emulated` lists what it printed and which files,
+  registry keys, processes, connections and libraries it touched. Nothing is read from or
+  written to the host.
+- **Unpacking.** `Call::until_written_code()` stops before the first instruction the run
+  wrote (`ProbeEnding::WrittenCode { at }`); save the state, then
+  `env.program_file(state, at, &options)` gives the unpacked program as a PE file with its
+  imports (`ProgramFile`). If `at` is only the next layer, resume with
+  `until_written_code()` again.
 - The environment is not `Send`: one per thread. A run may hold about three times the
   memory the guest touched.
 
@@ -587,7 +611,7 @@ bytes a completed iteration addresses, or the address width in other modes.
 For REPE/REPNE CMPS and SCAS, the default restores instruction-entry flags
 when a guest operand read returns `UnmappedMemory` or `PermissionDenied`.
 This follows the [Intel SDM, Vol. 2, REP prefixes](https://cdrdv2-public.intel.com/835757/325383-sdm-vol-2abcd.pdf).
-A Windows x64 capture on a Ryzen 9 9950X3D instead showed arithmetic flags
+A Windows x64 capture on an AMD processor instead showed arithmetic flags
 `0x44` after four equal byte comparisons in REPE SCASB; the incoming bits
 were `0x891`. That observation is not a rule for every AMD processor or form.
 

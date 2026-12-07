@@ -1,5 +1,9 @@
 # Lost functionality — checked against the code, 2026-09-11 (task 93)
 
+> **A record of 2026-09-11, not open work.** Every row below was resolved then; the
+> file name is historical. The TUI work still open is H5 in
+> [docs/plans/hardening.md](../docs/plans/hardening.md).
+
 This file used to list five pieces of functionality as lost. **Three of them had
 already been restored** and the document had not noticed; the other two were
 real and are now fixed. Every row below records what was found when it was

@@ -7,7 +7,7 @@ performance comparison, or a full release qualification.
 |---|---|---|
 | Win32 / Win64 call completion | Use the typed `FunctionExecutor` methods to distinguish reaching the return sentinel from a clean early stop. The shorter methods run the same path and refuse an incomplete call with `FunctionStoppedEarly`. A stopped call supplies an observed guest IP, not a return value. | The sentinel alone cannot identify the opcode that reached it. Registers and guest writes are diagnostic state, not a transaction that rolls back on stop. |
 | AVX2 gather | Paired actual Win64 silicon and direct Remu64: 64 cases per side for VEX.L=1 `VPGATHERDD`, `VPGATHERDQ` and `VPGATHERQD`; an additional 192 cases per side for `VPGATHERQQ` and all four floating gather families at VEX.L=1. The extension covers both aligned and straddling elements. Required lanes, YMM masks, the first inaccessible byte and same-RIP resume after data changes were checked. | Optional progress above the faulting lane need not match hardware order. These particular Win64 receipts are narrower than the separate width and Win32 matrices below; no cross-vendor hardware qualification is implied. |
-| x87 FIP | Native Win64 Ryzen observation: two forms, `FISTP m32int` to a read-only page and `FLD m64fp` from a no-access page, preserve the prior FIP on access failure and record their own on success. A deferred arithmetic exception is recorded by its producer; an instruction that merely encounters an already-pending `#MF` does not replace that producer's FIP. | The native data-access result is not a PE32 or cross-vendor hardware qualification. It does not claim support for x87 FDP/FOP and their selectors, a synthesized Windows x87 exception frame, or stronger snapshot guarantees from `FXSAVE`/XSAVE. |
+| x87 FIP | Native Win64 observation: two forms, `FISTP m32int` to a read-only page and `FLD m64fp` from a no-access page, preserve the prior FIP on access failure and record their own on success. A deferred arithmetic exception is recorded by its producer; an instruction that merely encounters an already-pending `#MF` does not replace that producer's FIP. | The native data-access result is not a PE32 or cross-vendor hardware qualification. It does not claim support for x87 FDP/FOP and their selectors: the engine tracks no data pointer and saves FDP/FOP as zero. Since 2026-12-04, `FXSAVE`/XSAVE carry FIP (`733f2397`), and in guest code run by `rdex` a pending x87 exception reaches the guest's handlers, x64 and x86, with a `STATUS_FLOAT_*` code (`251a4286`); a bare `remu64::Engine` still returns `FaultsInUserMode`. |
 
 For Remu64, a non-control x87 operation records its IP after its handler
 succeeds. The fix is only to FIP commit: it does not change the generic RIP
@@ -76,24 +76,25 @@ performance comparison.
 
 ## Reproducible receipts
 
-- [AVX2 gather: native and direct comparison](evidence/avx2-gather-fault-9f07dbf0.zip).
-  Extract to a scratch directory; the script validates the two raw JSONL streams
-  against the pinned case manifest, without requiring identical higher-lane
-  ordering. The archive has the C/assembly sources, direct Rust client, run
-  receipt and verifier. It is not a distributable library.
-- [AVX2 gather extension: QQ, floating and straddling elements](evidence/avx2-gather-extended-82ae3afe.zip).
-  Includes the native and Remu64 raw observations plus the verifier and
-  exact five-form manifest (192 cases per side).
-- [Additional VEX.128 native and direct matrix](evidence/avx2-gather-vex128-34e381d0.zip).
-  SHA-256 85ae97e7b060a554c204f7c44e1e9d9c2ed208f41c29f0be680de0bffe9db398. Extract and run python -B verify.py
-  to recheck the complete saved observations.
-- [All 16 AVX2 gather forms: native PE32 and Remu64 Mode32](evidence/avx2-gather-win32-a5203fde.zip).
-  SHA-256 09a907e911d97bf60a38685ce679734aeab3271191c2c76728f49058a4f26018. Extract and run `python -B verify.py`
-  to check the pinned inputs, both raw streams, and verifier controls.
-- [x87: native experiment](evidence/x87-fip-fault-9f07dbf0.zip). Includes the
-  observer, independent checker, raw runs for each optimization, the
-  observer-loss control, and the original run ledger. The permanent
-  emulator regression is `cargo test -p remu64 --test x87_fault_fip_test`.
+The receipt archives named below were kept outside the repository and are not in
+it; each is named by the commit it was taken at.
+
+- AVX2 gather, native and direct comparison, at `9f07dbf0`: C/assembly sources,
+  direct Rust client, run receipt and a verifier that checks the two raw JSONL
+  streams against the pinned case manifest without requiring identical
+  higher-lane ordering.
+- AVX2 gather extension (QQ, floating and straddling elements), at `82ae3afe`:
+  native and Remu64 raw observations, the verifier and the exact five-form
+  manifest (192 cases per side).
+- Additional VEX.128 native and direct matrix, at `34e381d0`; archive SHA-256
+  85ae97e7b060a554c204f7c44e1e9d9c2ed208f41c29f0be680de0bffe9db398.
+- All 16 AVX2 gather forms, native PE32 and Remu64 Mode32, at `a5203fde`; archive
+  SHA-256 09a907e911d97bf60a38685ce679734aeab3271191c2c76728f49058a4f26018.
+- x87 native experiment, at `9f07dbf0`: observer, independent checker, raw runs for
+  each optimization, the observer-loss control and the original run ledger. The
+  permanent emulator regression is `cargo test -p remu64 --test x87_fault_fip_test`,
+  and `remu64/tests/x87_host_matrix.rs` compares every x87 encoding's state with the
+  host.
 - `cargo test -p rdex --test function_outcome_test` tests the public contract
   as a direct Rust client, including strict handling of opt-in clean stops and
   the absence of a stale result after a stopped call.

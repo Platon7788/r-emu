@@ -1,5 +1,10 @@
 # remu64 Roadmap
 
+> **History, frozen at its last reconciliation against the tree, 2026-09-18** (later edits
+> only kept its pointers true). The current state is in
+> [README.md](../README.md) and [docs/VECTRE-HANDOFF.md](VECTRE-HANDOFF.md); the order of
+> current work is kept by the maintainers' plan, not by this file.
+
 A staged plan to take remu64 from a correct-but-partial functional interpreter to a
 high-quality, capable, and fast x86-64 emulator. Derived from a grounded 5-axis code
 audit (ISA coverage, performance, API-vs-Unicorn, robustness/CI, rdex/TUI), 2026-08.
@@ -7,7 +12,7 @@ audit (ISA coverage, performance, API-vs-Unicorn, robustness/CI, rdex/TUI), 2026
 ## How to read this
 
 **This file is the ISA and performance *detail*. It is not the dispatch order and it is not the
-authority on what is left.** The authority now is the open openspec changes (`openspec/changes/`)
+authority on what is left.** At its last reconciliation the authority was the open openspec changes (`openspec/changes/`)
 plus the wave-6 plan,
 [`docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`](superpowers/plans/2026-09-18-vectre-requests-wave-6.md),
 whose "Stop point 2026-09-23" names what resumes first; [`docs/plans/hardening.md`](plans/hardening.md)
@@ -206,6 +211,9 @@ with the oracle. Ordered by real-world hit probability (from the coverage audit)
   separate future tier, not Tier 1. Revisit alongside that work.
 
 ### 1F — Coverage-guided fuzzing (deferred; the seeded differential oracle already fuzzes)
+- Since wave 6, `cargo-fuzz` exists for `rdex`'s hostile-input readers, driven by
+  `cargo xtask fuzz <target>` (`rdex/fuzz/`; off-line, not a gate step). It does not fuzz
+  the engine's instruction encodings, which is what the item below is about.
 - `[~]` Deferred with rationale. The differential oracle is already a deterministic, seeded
   differential fuzzer over generated machine states (`REMU64_DIFF_ITERS`/`REMU64_DIFF_SEED`),
   which is the high-value part. A `cargo-fuzz` target that also mutates the instruction
@@ -652,10 +660,11 @@ editing, not just linear trace scrubbing.
 - `[x]` Crate-level `//!` overviews + `#![warn(missing_docs)]` — **done as P5.2**: the
   attribute is set on all four library crates (`remu64`, `rdex`, `remu64-tui`,
   `remu64-protocol`; `grep -rn missing_docs --include=*.rs` names each `lib.rs`), and the
-  README's readiness table counts zero undocumented public items. The workspace is seven members,
+  README's readiness table counts zero undocumented public items. The workspace is eight members,
   not four — `remu64-coverage` and `xtask` are binaries with `//!` overviews of their own (the
-  method, and what the gate is for), and the vendored library (`vendor/msvc-demangler` then,
-  `vendor/undname` since wave 6 task DEMANGLE-UNDNAME) has a README that says what changed from upstream. *(gate: `cargo rustc -p <crate> --lib -- -W missing_docs`
+  method, and what the gate is for), and the two vendored libraries (`vendor/cpp_demangle`, and
+  `vendor/msvc-demangler` then, `vendor/undname` since wave 6 task DEMANGLE-UNDNAME) each have a
+  README that says what changed from upstream. *(gate: `cargo rustc -p <crate> --lib -- -W missing_docs`
   clean.)*
 - `[~]` `rustfmt.toml` / `clippy.toml` — **decided against as P5.3**; the gate runs
   `fmt --all --check` and `clippy -D warnings` with the defaults, and the condition this item
@@ -669,6 +678,10 @@ editing, not just linear trace scrubbing.
 ---
 
 ## CI gate matrix (target end state)
+
+**Superseded.** The gate that exists is `cargo xtask gate`, six steps: preflight, `fmt --check`,
+`clippy -D warnings`, `clippy-no-pdb`, the suite with every strict-mode variable set, and `api`
+(see [README.md](../README.md#build--test)). The table below is the 2026-08 target, kept as history.
 
 | Check | Stage introduced | Command |
 |-------|------------------|---------|

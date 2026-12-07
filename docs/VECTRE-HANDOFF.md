@@ -5,8 +5,8 @@ dependency, feature and guest-mode matrix, call/return examples, error handling
 and acceptance commands. This longer document also contains historical results
 from several revisions. Dated counts and performance observations describe the
 named run, not necessarily the checkout you are using.
-The [integration status](REMU64-INTEGRATION-STATUS.md) records recent validated
-changes and what still blocks release of the source crates.
+The [integration status](REMU64-INTEGRATION-STATUS.md) is a superseded record of
+the changes validated up to 2026-12-02; the sections below are the current state.
 
 ## Security, 2026-12-03: opening a dump no longer reads your disk or the network
 
@@ -128,8 +128,13 @@ In a world, programs can register classes, make windows and run their message lo
 `DispatchMessage`, `SendMessage`, `SetTimer`, `EnumWindows` and what belongs to them. A window's procedure runs as any
 other code: it can wait for threads, a run can stop in it, and states saved there go on.
 
-- Nothing is drawn and nobody uses the machine: there is no `WM_PAINT`, no key and no mouse. A loop that waits for a
-  message which nothing will send ends the run by name.
+- Nothing is drawn and nobody uses the machine: there is no `WM_PAINT`, and nobody types or moves the mouse. A loop
+  that waits for a message which nothing will send ends the run by name.
+- Since 2026-12-05 (`64a9ef32`) a world has a keyboard, an American one on which nobody types:
+  `GetKeyboardState`, `GetKeyboardLayout`, `ToUnicode(Ex)`, `ToAscii(Ex)` and `MapVirtualKey(Ex)` answer. A program can
+  install hooks (`SetWindowsHookEx`), register for raw input (`RegisterRawInputDevices`; there is never any) and send
+  input with `SendInput`, `keybd_event` and `mouse_event`. Input it sends to a window of its own, or that a keyboard or
+  mouse hook would have to see, ends the run by name: hook procedures are not called.
 - Windows' own controls (`BUTTON`, `EDIT` ...), dialogs and drawing (`gdi32`) end the run by name.
 
 ## The clipboard, 2026-12-05
@@ -2493,7 +2498,9 @@ mismatch" is false for that body. That is the `ByName` caveat above.
   per padding variant sit at a ground-truth function start. That corpus has no names, so roles are not
   checked there.
 
-**R22b, separate and announced now.** x86 `_SEH_prolog4`, `_SEH_prolog4_GS`, `_SEH_epilog4`,
+**R22b has shipped, as FACTS 38 (`c7ab52c8`, 2026-12-04):** `CrtHelpers::frames` names these helpers and
+`x86_cxx_frame` reads a function's C++ exception data; see "x86 exception frames (FACTS 38)" near the end of this
+document. What follows is the announcement as it was written. **R22b, separate and announced now.** x86 `_SEH_prolog4`, `_SEH_prolog4_GS`, `_SEH_epilog4`,
 `_SEH_epilog4_GS`, `_EH_prolog3*` and `_EH_epilog3*` build or tear down the **caller's** frame (they move
 `esp` and `ebp`). R22 does not identify them; task R22b covers them. Until then, the x86 frame of a function
 that calls one (`__try`, `/GS` with EH, C++ EH under `/O1`/`/O2`) is unknown after the call, and summaries
@@ -2523,7 +2530,7 @@ status flags are unchanged; at exactly 16 its destination word becomes
 the source word, with CF taken from the old destination. Do not rely on
 the result for counts 17..31, or on AF/OF at count 16. The [public
 single-step tests](../remu64/tests/shift_zero_count_test.rs) run without a
-hypervisor; WHP is only used by the separate [hardware qualification](../openspec/changes/harden-emulator-for-vectre/checkpoints/664e6f07-mode32-shift-counts.md).
+hypervisor; WHP is only used by the separate hardware qualification, recorded at `664e6f07` outside the repository.
 
 **x87 compares that publish integer flags (both guest modes).** For
 `FCOMI`, `FCOMIP`, `FUCOMI` and `FUCOMIP`, an empty logical operand with
@@ -2535,7 +2542,7 @@ or as delivery of a guest #MF. Valid comparisons with the mask clear
 remain supported. Ordinary C1 behavior in the
 [PE32 captures](../remu64/tests/fixtures/x87_compare32/README.md)
 was measured on AMD, not on Intel. The
-[qualification record](../openspec/changes/harden-emulator-for-vectre/checkpoints/aaac7e84-x87-compare-state.md) does not extend to other x87 instructions.
+qualification record (taken at `aaac7e84`, outside the repository) does not extend to other x87 instructions.
 
 **x87 conditional moves (`FCMOVcc`).** A false predicate does not suppress
 an empty-operand stack fault. With invalid-operation masked, an empty
@@ -2543,7 +2550,7 @@ ST(0) or ST(i) writes the x87 indefinite value to ST(0), sets IE/SF and
 clears C1; TOP and integer flags do not change. With invalid-operation
 unmasked the engine reports `UnsupportedInstruction` instead of simulating
 pending #MF delivery. When both operands are occupied the predicate selects
-the full 80-bit value. See the [native observation and reproduction](../openspec/changes/harden-emulator-for-vectre/checkpoints/2f423dc6-fcmov-tags.md).
+the full 80-bit value. The native observation and its reproduction were recorded at `2f423dc6`.
 
 **Mode32 ARPL memory destination.** A selector that needs no adjustment
 only requires read permission, even on a read-only page. When an adjustment
@@ -2553,7 +2560,7 @@ the selector before ZF. The ordinary data-fault convention still applies:
 save the instruction address to retry; RIP is the decoded fall-through.
 From the unpacked SDK's `host/` directory, run
 `cargo +stable test --offline --locked --test arpl_store`.
-[Native evidence and limits](../openspec/changes/harden-emulator-for-vectre/checkpoints/0b7302db-scalar-mode32.md).
+The native evidence and its limits were recorded at `0b7302db`.
 
 **x87 partial remainder (FPREM/FPREM1).** A masked zero divisor or infinite
 dividend produces the indefinite result and sets invalid, unless NaN handling
@@ -2564,7 +2571,7 @@ FNSTSW/FXSAVE can observe the status before the next waiting instruction
 reports #MF. Inspect status and data, not just the numerical output.
 From the unpacked SDK's `host/` directory, run
 `cargo +stable test --offline --locked --test x87_remainder_status`.
-[Scope, CPU capture and exact-rational checker](../openspec/changes/harden-emulator-for-vectre/checkpoints/17b8aaff-x87-remainder.md).
+The scope, CPU capture and exact-rational checker were recorded at `17b8aaff`.
 Do not assume bit-identical intermediate results for partially reduced inputs.
 
 **x87 exceptions in guest code run by `rdex`.** A pending #MF now reaches the
@@ -2589,20 +2596,23 @@ the store. From the offline ZIP's `host/` directory, run
 uses only guest instructions, mapped bytes, the public error and RIP.
 A suppressed store never materializes a COW page or calls the data-write
 hook; mapping or protection faults can still invoke the repair hook.
-See the [hardware matrices and fault/repair checks](../openspec/changes/harden-emulator-for-vectre/checkpoints/8802c18b-x87-store-completion.md).
-This is not a guest exception dispatcher or a policy for all x87 arithmetic.
+The hardware matrices and fault/repair checks were recorded at `8802c18b`.
+This is not a guest exception dispatcher or a policy for all x87 arithmetic: `remu64`
+has none, and the dispatcher that delivers a pending #MF to the guest's handlers is
+`rdex`'s (above).
 
 **x87 restored state and retry.** Guest control-word and state-image loads
 canonicalize FCW; raw CPU-context interchange does not. After a restore,
 FNSTSW reflects unmasked pending exceptions in ES/B. FNSTENV saves that
 status before masking. Waiting x87 operations report a guest `#MF` as
 `FaultsInUserMode` at the waiting instruction; FNSTCW, FNSTSW and FNCLEX
-remain usable without waiting. There is no guest exception dispatcher.
-See [hardware observations, scope and regression tests](../openspec/changes/harden-emulator-for-vectre/checkpoints/2d940da5-x87-control-environment.md).
+remain usable without waiting. `remu64` itself has no guest exception dispatcher;
+under `rdex` the #MF reaches the guest's handlers (above). The hardware observations,
+scope and regression tests were recorded at `2d940da5`.
 
 **x87 stack rotations.** FDECSTP and FINCSTP clear C1 and rotate TOP modulo
 eight; they do not erase the sticky precision flag. FNOP leaves C1 alone.
-The [ordinary PE32 hardware witness](../openspec/changes/harden-emulator-for-vectre/checkpoints/2d940da5-x87-rotate-reachable.c)
+An ordinary PE32 hardware witness (recorded at `2d940da5`, outside the repository)
 reaches C1 through FIST without importing a synthetic CPU state.
 
 The historical ISA coverage census records CODE64
@@ -2628,7 +2638,8 @@ Known weak spots in 32-bit code, as of the same date:
   - FXSAVE and XSAVE carry the address of the last x87 instruction;
   - the x87 state is `engine.cpu.fpu`; its doc comment shows how to load and read all of it.
 - **MMX is refused**, by design.
-- A read-modify-write of an absent page is reported as a read; the processor reports a write.
+- **A read-modify-write of an absent page: fixed 2026-12-04 (`f8c7209d`).** A refused in-place change of memory
+  (`add [mem], eax`) is reported as a write, as the processor reports it; it used to be reported as a read.
 
 Errors worth matching on: `EmulatorError::{UnmappedMemory{address,size,kind},
 PermissionDenied{address,size,kind}, FaultsInUserMode(String), UnsupportedInstruction(String),
@@ -3370,8 +3381,7 @@ the engine.
 
 Wave 4 (`docs/superpowers/plans/2026-09-18-hardening-wave-4.md`) is closed — everything
 it listed is in §1 above. Of the wave-5 plan
-(`docs/superpowers/plans/2026-09-18-hardening-wave-5.md`; `DOREALIZATSIYA.md`, entry
-"2026-09-18 — волна 4", `next:`), **the unwinder, the unwind shims and the
+(`docs/superpowers/plans/2026-09-18-hardening-wave-5.md`), **the unwinder, the unwind shims and the
 exception dispatcher are in §1 now** (T1–T3: `RtlVirtualUnwind` compared with the
 host on a synthetic stack; `RtlUnwindEx`/`RtlCaptureContext`/`RtlRestoreContext`;
 VEH, `__C_specific_handler` scope tables, `RaiseException`, the unhandled-exception
@@ -3381,8 +3391,10 @@ x86 dispatcher walks the chain with bounds, cycle and depth refusals, `RtlUnwind
 is a shim, and an i686 child process runs the same bytes under real Windows for
 every compared case — §1.3 says what the host answered). `census.recorded` is the
 README's number authority (T5). What the queue still carries: a night mutation
-sweep of the engine's cheap half. Not there and not queued: C++ exceptions
-(`_CxxThrowException`, `__CxxFrameHandler*`), collided/nested unwinds across a
+sweep of the engine's cheap half. **C++ exceptions, since 2026-12-04 (`aa8465c9`):** a
+program with the C runtime inside it, run by `rdex::emulate`, handles C and C++ exceptions
+with its own copies of the runtime's handlers; `_CxxThrowException` as an rdex shim is
+still refused by name. Not there and not queued: collided/nested unwinds across a
 handler's own frames, x86 `RtlCaptureContext`/`RtlRestoreContext` for a 32-bit
 caller (the capture is measured by the child's probe; lifting the refusal is a
 small follow-up) — each refused by name. If VectRE needs one of these first, say
@@ -3391,9 +3403,10 @@ which — the order is by what a guest asks for.
 **Task R22 (CRT helpers by role and behaviour) is in §1.4** ("CRT helpers by role and
 behaviour", facts version 28), with its two corrections to what your R22 request assumed:
 x64 `__security_check_cookie` changes `rcx` (`rol(K, 16)`), and an x86 alloca probe writes
-its own scratch below the stack pointer it was called with. **Task R22b is separate:** the
-x86 SEH/EH prolog and epilog helpers (`_SEH_prolog4*`, `_SEH_epilog4*`, `_EH_prolog3*`,
-`_EH_epilog3*`), which move the caller's `esp` and `ebp`; §1.4 says what to do until then.
+its own scratch below the stack pointer it was called with. **Task R22b has shipped as FACTS 38**
+(`c7ab52c8`): the x86 SEH/EH prolog and epilog helpers (`_SEH_prolog4*`, `_SEH_epilog4*`,
+`_EH_prolog3*`, `_EH_epilog3*`), which move the caller's `esp` and `ebp`, are in
+`CrtHelpers::frames`; see "x86 exception frames (FACTS 38)" near the end of this document.
 
 ## HOST-26300 servicing identities and shim evidence (FACTS 30)
 
@@ -3636,6 +3649,14 @@ outside the facade that you may still want to read about.
 | a dumper's folder as one process snapshot, its key, both WoW64 worlds (task ARCH-AUDIT-2a2, version 24, published; your 2026-10-19 acceptance, vectre-41, A1-A5) | `dump_folder::{DumpFolder, DumpFolderRefusal, FolderPassport, FolderDialect, FolderModule, FolderRegion, FolderRegionKind, SkippedModule, DumperInfo, ProcessInfo}` — `DumpFolder::load(path, &ro)?.into_snapshot(&files)?` (the folder or either manifest path; `PE0280`/`PE0281` refuse it whole, every finding in `diagnostics()`), `snap.folder_passport()`; `process_snapshot::{SnapshotKey, SnapshotKeyVersion, KeyMismatch, KeyRefusal}` — `snap.key(&ro)` (selects the version this capture needs) and `snap.key_with(SnapshotKeyVersion::V1, &ro)` (your 182338d7 key, equal on all 21 corpus folders), `None` for minidump and pieces snapshots; `process_snapshot::{ProcessWorlds, ContextGroups}` — `snap.worlds()`, `snap.modules_in(TebWidth::Bits32)`, `snap.memory_in(TebWidth::Bits32, set)` (the old 32-bit view), `module.world`, `thread.context_groups`; `limits::{MAX_DUMP_MANIFEST_BYTES, MAX_DUMP_REGION_ROWS, MAX_DUMP_HOLES, MAX_DUMP_ARTIFACTS, MAX_DUMP_OBSERVATIONS, MAX_DUMP_PRODUCER_WARNING_CODES, MAX_PRODUCER_APPENDIX_BYTES}` |
 | the digest of the code that produced this rdex (task R39 Phase A, version 25, published; your request for the cache epoch) | `producer::PRODUCER_DIGEST: [u8; 32]` — SHA-256, computed by `rdex/build.rs`, over every file under `src/` and `build/` and the `Cargo.toml` and `build.rs` of rdex, `remu64`, `vendor/cpp_demangle` and `vendor/undname` (each named below its crate's root, CRLF read as LF, sorted: two checkouts of one commit give one digest, as long as neither holds extra files — every file under those directories counts, tracked or not, so a stray backup under `src/` moves it), the enabled features, `rustc -vV`, the target and the compiler flags (`CARGO_ENCODED_RUSTFLAGS`). A compiler that does not answer `-vV`, or a value cargo did not set, fails the build by name. **Not covered:** the exact versions of rdex's crates.io dependencies, which your `Cargo.lock` fixes and you key beside it; the workspace root's `Cargo.toml` (profiles, the inherited `[workspace.package]` fields); the rest of `.cargo/config.toml`. **Outside this workspace** (rdex without `../remu64` and `../vendor/*` beside it) the build warns naming each missing crate, and the digest records each as absent, so it covers rdex's files and those absences, not the missing sources. `cargo package -p rdex` fails today for an unrelated reason (`rdex-cpp-demangle` is not on crates.io), so a path dependency on this workspace is the one layout you can have, and in it every crate is present. Any edit to a covered file moves it, comments included. An xtask guard holds the hashed roots to the path packages `cargo metadata` resolves rdex to build from (a literal `path`, `workspace = true` or a `[patch]` alike), so a new vendored crate cannot fall outside it, and refuses a path dependency with a `build.rs` or `build/`; `rdex/tests/producer_digest.rs` holds it to LF/CRLF equality, to an absent crate recorded by name and to the compiled-in value. Use it in place of hashing `../remu64/rdex`, `../remu64/remu64` and `vendor/*` yourself |
 | an image's language from its resources (task R40, version 26, your R40, published) | `pe_resources::{resource_facts, resource_facts_from}` — a `PeImage`, or any bytes through a read closure; `pe_resources::{ResourceFacts, LanguageCount, TypeCount, ResourceId, VersionInfoState, VersionInfo, Translations, Translation}` — the languages with their leaves per type, and the `VS_VERSIONINFO` absent, read or refused with its `Translation` pairs; `pe_resources::{PeResourceError, ResourcePart, ResourceCeiling}` — the refusal, `PE0290`..`PE0304`; `limits::{MAX_RESOURCE_ENTRIES, MAX_RESOURCE_NAME_UNITS}` (§1.4) |
+| x86 function discovery (task X86-RECALL, version 30, published) | `function_map::{CandidateReason, DiscoveryBound, X86DiscoveryTrace}`; `diagnostics::{X86_DISCOVERY_NO_RELOCATIONS, X86_DISCOVERY_SUMMARY, X86_JUMP_TABLE_CEILING, X86_PROMOTION_DEMOTED, X86_PROMOTION_ROUNDS_CEILING, X86_SCOPE_TABLE_READ, X86_SCOPE_TABLE_REFUSED}`; `limits::{MAX_X86_JUMP_TABLE_ENTRIES, MAX_X86_PROMOTION_ROUNDS, MAX_X86_SCOPE_RECORDS, MAX_X86_WORK_SCALE}`; version 30 also changed `pointer_tables::{TableShape, PtrTable}` (`ExtentRanges`) and `dump_heap::HeapRefusalReason` |
+| shim DLLs and rebuilt imports (HOST-26300, version 30) | `pe_imports_rebuild::{ImportRebuildContext, ShimRedirect, rebuild_imports_from_memory_with_context_typed}`; `peb::LDR_FLAG_SHIM_DLL` |
+| the C runtime's x87 helpers (version 31) | `crt_helpers::{X87Helper, X87Function, X87Role, X87Effect, X87Observed}` — what `CrtHelpers::x87` lists |
+| run one function (R34, version 32; feature `emulate` except `PeProcess` and the limits) | `pe_process::PeProcess`; `limits::{EMULATE_MAX_ORIGIN, EMULATE_MAX_RETURNED_CEILING, MAX_GUEST_COMMIT}`; `emulate::{EmulationEnvironment, EmulateOptions, EmulateLimits, Call, Arg, Emulated, ReturnRegisters, Written, ApiCalled, Truncated, Author, Trace, Traced, StepRecord, Reg, RegisterValue, Place, TracedOrigin, OriginWriter, F80}` |
+| the simulated world (versions 33 to 37, 39 and 40; feature `emulate`) | `emulate::{World, WorldFile, RegistryValue, WorldRegistry}` (33); `emulate::WorldLibrary` (34); `emulate::WorldProcess` (35); `emulate::WorldConnection` (36); `emulate::SavedState` (37, what `EmulationEnvironment::save` answers); `emulate::ProgramFile` (39, the unpacked program as a PE file); `emulate::WorldThread` (40) |
+| x86 exception frames (task R22b, version 38) | `crt_helpers::{FrameHelper, FrameEffect, FrameEntry, FrameHandler}` — what `CrtHelpers::frames` lists; `pe_cxx_eh::{x86_cxx_frame, X86CxxFrame, TryBlock, CatchHandler, UnwindEntry, UnwindAction, PeCxxEhError}` |
+| a mapped module's data directories and the export reader's bounds (version 41) | `pe_image::mapped_data_directory`; `limits::{MAX_EXPORT_ENTRIES, MAX_EXPORT_NAME_LENGTH}` |
+| the cumulative emulation budget (version 42) | `remu64::budget::{Budget, BudgetResource}` — what `EmulateOptions::with_budget` takes and what a budget refusal names |
 
 **What decided the list.** Every item your sources name from rdex: 41 items,
 taken from `VectRE` `stage-quality-hardening` at `65807ea` (working tree of

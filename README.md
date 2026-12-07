@@ -57,10 +57,13 @@ the build and relocation with `python xtask/test_package_core.py`.
 **Claims vocabulary.** What a green command proves is spelled out in
 [`docs/CLAIMS.md`](docs/CLAIMS.md). Project status was reviewed against `main` on
 **2026-10-07**: H10's heap and trampoline placement is complete; H5's TUI work remains
-open. The current development plans cover [C++ class recovery](docs/superpowers/plans/2026-09-29-class-recovery.md)
+open. The development plans of that review cover [C++ class recovery](docs/superpowers/plans/2026-09-29-class-recovery.md)
 and the [program-model kit](docs/superpowers/plans/2026-10-01-program-model-kit.md).
+Since then (checked against `main` on **2026-12-07**): `rdex::emulate` runs a function or a
+whole program in a simulated Windows world, and unpacking by emulation is in `main`.
 Planned work and changes in unmerged worktrees are not delivered capabilities;
-[`docs/VECTRE-REQUESTS-STATUS.md`](docs/VECTRE-REQUESTS-STATUS.md) records the implemented consumer API.
+[`docs/VECTRE-HANDOFF.md`](docs/VECTRE-HANDOFF.md) records the implemented consumer API, and
+[`docs/VECTRE-REQUESTS-STATUS.md`](docs/VECTRE-REQUESTS-STATUS.md) is the request ledger as it stood on 2026-11-16.
 
 remu64 decodes and executes x86-64 and 32-bit x86 machine code in Rust, including
 **AVX / AVX2**, behind a trait-based API. The core library uses `iced-x86` for decoding
@@ -78,8 +81,9 @@ have additional compiler, SDK and reference-data requirements (see [Build & test
 - **Modern ISA, and the list is generated rather than written.** A family is *claimed* when
   remu64's own CPUID — executed in the engine, not read off a table — advertises it: SSE, SSE2,
   SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2, F16C, FMA, BMI1, BMI2, ADX, AES-NI, VAES, SHA-NI,
-  PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, MOVBE, CMOV, CMPXCHG16B, FXSR and the full x87.
-  `grep '^FEATURE .* claimed' remu64/tests/isa_surface.expected` is the current answer;
+  PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, MOVBE, CMOV, CMPXCHG16B, FXSR and the full x87, plus
+  base features such as CX8, TSC, RDTSCP, SYSCALL, CLFSH, CLFLUSHOPT and PREFETCHW. This list is
+  a summary; `grep '^FEATURE .* claimed' remu64/tests/isa_surface.expected` is the current answer;
   MMX, RDRAND, RDSEED, SEP and every AVX-512 bit are deliberately clear (XSAVE/XSAVEC
   are claimed since P1.14 and oracle-covered by `differential/xsave.rs`).
 - **Measured against real shipped code, not against an argument about compilers.**
@@ -142,7 +146,9 @@ have additional compiler, SDK and reference-data requirements (see [Build & test
   behind, and floors every number so it cannot shrink quietly.
 - **Batteries included.** `rdex`, the Windows machine layer: minidump and PE readers at both
   widths, function and type recovery without a PDB, a symbolizer, and a function caller over a
-  synthetic TEB/PEB and an emulated Windows API. Also a trace/inspection **TUI** (`remu64-tui`,
+  synthetic TEB/PEB and an emulated Windows API. Behind the `emulate` feature, `rdex::emulate`
+  runs a function, or a whole program from its entry point, in a simulated Windows world, and can
+  stop at code the program wrote and save the unpacked program as a PE file. Also a trace/inspection **TUI** (`remu64-tui`,
   built on ratatui), a remote-memory protocol (`remu64-protocol`), and a real-binary coverage
   measurer (`remu64-coverage`, driven by `cargo xtask coverage`).
 
@@ -154,7 +160,10 @@ dependency (dotted: `cargo` invocations), pointing from the user to what it uses
 module in the other. Inside `rdex` the arrows are the principal ones — the module
 graph has cycles (`function_map` uses `rtti`, which uses `pe_symbolizer`, which uses
 `function_map`), and drawing every edge would hide the shape. Re-derive it with
-`grep -oE 'crate::[a-z_0-9]+' rdex/src/<module>.rs`. Reviewed against `main` on 2026-10-07.
+`grep -oE 'crate::[a-z_0-9]+' rdex/src/<module>.rs`. Each box names its main modules, not all of
+them; `rdex/src/lib.rs` is the full list. Reviewed against `main` on 2026-10-07; re-checked on
+2026-12-07 for the rdex module lists, the `emulate` box and its arrows, the two file counts and
+the `xtask` commands.
 
 ```mermaid
 flowchart TB
@@ -163,7 +172,7 @@ flowchart TB
         DEC["iced-x86 decoder<br/>+ engine/decode_cache.rs"]
         ENG["engine.rs · Engine&lt;M, const PS&gt;<br/>EngineMode: Mode64 · Mode32 · Mode16"]
         EVEX["engine/evex.rs<br/>EVEX guard: AVX-512 refused by feature"]
-        INSTR["engine/instructions/<br/>27 family modules"]
+        INSTR["engine/instructions/<br/>28 family modules"]
         CPU["cpu.rs · CpuState<br/>GPR · XMM/YMM · k0-k7 · RFLAGS · MXCSR · x87"]
         F80["f80.rs · soft 80-bit float"]
         MEM["memory.rs · MemoryTrait<br/>OwnedMemory · CowMemory"]
@@ -174,13 +183,14 @@ flowchart TB
 
     subgraph RDEX["rdex · the Windows machine layer + the rdex CLI"]
         direction TB
+        EMU["running untrusted code<br/>emulate (feature emulate) · function_probe · sandbox<br/>winapi/world: the simulated Windows world"]
         RUN["running code<br/>vm_context · executor · execution_controller<br/>fastcall · win32_call · tracer"]
-        WIN["emulated Windows<br/>winapi/ (24 files: shims, exception dispatch,<br/>heap, TLS, sync, loader …) · syscall"]
+        WIN["emulated Windows<br/>winapi/ (111 files: shims, exception dispatch,<br/>heap, TLS, sync, loader, the world …) · syscall"]
         PROC["process model<br/>process_trait (VmMemory) · pe_process<br/>address_space · peb · teb_worlds · unwind"]
-        MD["minidumps and captured heaps<br/>minidump_loader · minidump_memory · minidump_streams<br/>minidump_modules · thread_context · call_stack · dump_heap"]
-        PEF["PE readers<br/>pe_file · pe_inspect · pe_image · pe_relocations<br/>pe_imports · pe_exports · pe_exception · pe_debug<br/>pe_load_config · pe_resources · pe_certificates · pe_load_note"]
+        MD["minidumps, dumper folders and captured heaps<br/>minidump_loader · minidump_memory · minidump_streams<br/>minidump_modules · thread_context · wow64_context · call_stack<br/>dump_heap · process_snapshot · dump_folder · piece_memory"]
+        PEF["PE readers<br/>pe_file · pe_inspect · pe_image · sparse_image · pe_relocations<br/>pe_imports · pe_exports · pe_exception · pe_debug<br/>pe_load_config · pe_resources · pe_certificates · pe_load_note"]
         PROV["provenance, identity, .NET<br/>pe_provenance · pe_identity · pe_rich · pe_security<br/>pe_dvrt · pe_anomalies · pe_clr · clr_metadata"]
-        FUNC["functions and types without a PDB<br/>function_map · pe_seeds · pe_seh · pe_cxx_eh<br/>rtti · pointer_tables · evidence · virtual_calls"]
+        FUNC["functions, types and data without a PDB<br/>function_map · pe_seeds · pe_seh · pe_cxx_eh · frame_facts<br/>rtti · pointer_tables · evidence · virtual_calls<br/>crt_helpers · objects · data_map"]
         SYM["names<br/>pe_symbolizer · symbolizer · demangle<br/>apiset · pe_imports_rebuild"]
         XC["shared analysis inputs and contracts<br/>parsed_image · cancel · diagnostics · limits · api_census"]
         FAC["facts<br/>versioned consumer facade"]
@@ -190,7 +200,7 @@ flowchart TB
     TUI["remu64-tui<br/>ratatui trace debugger + protocol server"]
     PROTO["remu64-protocol<br/>wire format + RemoteMemory client"]
     COV["remu64-coverage<br/>real-binary sweep"]
-    XT["xtask<br/>gate · coverage · funcpeval · mutants · bench<br/>fuzz · class-eval · corpus-check · worktrees"]
+    XT["xtask<br/>gate · gate-host · coverage · funcpeval · probe-reach · mutants · bench<br/>fuzz · demangle-eval · demangle-witness · class-witness · class-eval<br/>dump-corpus · corpus-check · host-lock · worktrees"]
 
     ENG --> DEC
     ENG --> EVEX
@@ -202,6 +212,10 @@ flowchart TB
     ENG --> HOOK
     TRACE -->|"implements"| HOOK
 
+    EMU --> RUN
+    EMU --> WIN
+    EMU --> PROC
+    EMU --> FUNC
     RUN -->|"drives"| ENG
     RUN --> WIN
     RUN --> PROC
@@ -248,19 +262,22 @@ The workspace has eight members (`Cargo.toml`); `remu64-coverage` and `xtask` ar
 
 | Crate | Role |
 |-------|------|
-| [`remu64`](remu64) | The engine: `Engine` over a `MemoryTrait`, `CpuState`, hooks, the EVEX guard, a per-instruction trace recorder, and instruction semantics split into 27 family modules under `src/engine/instructions/`. |
-| [`rdex`](rdex) | The Windows machine layer. Reads minidumps (threads, modules, streams, call stacks, hidden modules) and PE images at both widths (relocations by the Windows loader's rule, imports and exports with API-set resolution, exception and unwind data, debug, load config, resources, certificates, Rich header, import hash and Authenticode digest, mitigations, anomalies, the .NET CLR header and metadata tables). Recovers functions and types without a PDB (`function_map`, RTTI for MSVC, Itanium and Rust, pointer and jump tables). Symbolizes addresses, from a PDB when the `pdb-symbols` feature is on and from the image's own tables otherwise. The `rdex` command-line binary is behind the `cli` feature (on by default, the only user of `clap`), so a library consumer that sets `default-features = false` compiles no clap. An x64 function whose `.pdata` begin sits in `int3` alignment filler starts at its first instruction, and the filler resolves as `<function>$filler_<VA>` (`PE0116`). Calls a function inside either kind of process under the Win64 ABI or one of four 32-bit conventions, on a stack placed clear of the process's own memory (preferred top `0x7000_0000_0000` at 64 bits), over a synthetic TEB/PEB and an emulated Windows API with an x64 and an x86 exception dispatcher. The default loader refuses the **native 64-bit view of a WoW64 process**; an explicit analysis API opens that view without inventing 32-bit registers (see below). |
+| [`remu64`](remu64) | The engine: `Engine` over a `MemoryTrait`, `CpuState`, hooks, the EVEX guard, a per-instruction trace recorder, and instruction semantics split into 28 family modules under `src/engine/instructions/`. |
+| [`rdex`](rdex) | The Windows machine layer. Reads minidumps (threads, modules, streams, call stacks, hidden modules) and PE images at both widths (relocations by the Windows loader's rule, imports and exports with API-set resolution, exception and unwind data, debug, load config, resources, certificates, Rich header, import hash and Authenticode digest, mitigations, anomalies, the .NET CLR header and metadata tables). Recovers functions and types without a PDB (`function_map`, RTTI for MSVC, Itanium and Rust, pointer and jump tables). Symbolizes addresses, from a PDB when the `pdb-symbols` feature is on and from the image's own tables otherwise. The `rdex` command-line binary is behind the `cli` feature (on by default, the only user of `clap`), so a library consumer that sets `default-features = false` compiles no clap. An x64 function whose `.pdata` begin sits in `int3` alignment filler starts at its first instruction, and the filler resolves as `<function>$filler_<VA>` (`PE0116`). Calls a function inside either kind of process under the Win64 ABI or one of four 32-bit conventions, on a stack placed clear of the process's own memory (preferred top `0x7000_0000_0000` at 64 bits), over a synthetic TEB/PEB and an emulated Windows API with an x64 and an x86 exception dispatcher. Behind the `emulate` feature, `rdex::emulate` runs a function, or a whole program from its entry point, in a simulated Windows world: files, registry, processes and threads, network and web requests, services, windows and messages, keyboard, clipboard and input hooks, with the libraries the caller gives running their own code, `DllMain` included. A run can be traced, saved and resumed, stopped at code it wrote (the unpacked program, which can be saved as a PE file), and held to budgets and cancellation. The default loader refuses the **native 64-bit view of a WoW64 process**; an explicit analysis API opens that view without inventing 32-bit registers (see below). |
 | [`remu64-tui`](remu64-tui) | Terminal UI for stepping traces and inspecting CPU/memory at any point in time; serves `remu64-protocol`. |
 | [`remu64-protocol`](remu64-protocol) | Small binary protocol for remote memory access: the messages and a `RemoteMemory` client that is itself a `MemoryTrait`. |
 | [`remu64-coverage`](remu64-coverage) | Disassembles real shipped binaries and executes every distinct encoding in the engine. Not published; run it through `cargo xtask coverage`. |
-| [`xtask`](xtask) | The gate runner (`cargo xtask gate` / `coverage` / `funcpeval` / `mutants` / `bench`). Dependency-free, not published. |
-| [`vendor/cpp_demangle`](vendor/cpp_demangle) | `cpp_demangle` 0.5.1 plus the committed `rdex.patch`: bounded parsing and printing for Itanium C++ names. The gate checks the fork against the upstream release and its patch; standing equivalence tests check its output. |
+| [`xtask`](xtask) | The gate runner and the project's off-line tools: `cargo xtask gate`, `gate-host` (host prerequisites only), `coverage`, `funcpeval`, `probe-reach`, `mutants`, `bench`, `fuzz`, `demangle-eval`, `demangle-witness`, `class-witness`, `class-eval`, `dump-corpus`, `corpus-check`, `host-lock` (run a command under the host lock) and `worktrees`. Dependency-free, not published. |
+| [`vendor/cpp_demangle`](vendor/cpp_demangle) | `cpp_demangle` 0.6.0 plus the committed `rdex.patch`: bounded parsing and printing for Itanium C++ names. The gate checks the fork against the upstream release and its patch; standing equivalence tests check its output. |
 | [`vendor/undname`](vendor/undname) | `rdex-undname` 0.1.0, the MSVC demangler behind `rdex::demangle::msvc`: a hard fork of undname 2.1.2 (a port of LLVM's `MicrosoftDemangle`), synced to LLVM `llvmorg-23.1.2`, with every resource of a call bounded (depth, stack, output, arena, work, nodes) and the corrections dbghelp showed. Held to `UnDecorateSymbolName` by a 50k-name gate sample and to the pristine release by a standing equivalence test; its README says what changed and how to sync LLVM. Replaced the vendored `msvc-demangler` 0.11.0 in wave 6 task DEMANGLE-UNDNAME. |
 
 For analysis consumers, `rdex::facts` is the versioned facade: its exports and
 `FACTS_VERSION` are recorded in `rdex/facts.recorded`. It includes parsed-image
 readers, cancellation options, function and type evidence, virtual-call queries,
-captured-heap analysis and TEB/PEB views with their evidence and diagnostics. See
+captured-heap analysis and TEB/PEB views with their evidence and diagnostics, the object
+census, the data map, process snapshots and dumper folders, CRT helpers and x86 exception
+frames, and under the `emulate` feature everything in `rdex::emulate`. At FACTS version 42
+the facade holds 684 items; `rdex/facts.recorded` is the authority for both numbers. See
 [`docs/VECTRE-HANDOFF.md`](docs/VECTRE-HANDOFF.md) for the API contract and declared changes.
 
 `MinidumpLoader::load` refuses the native 64-bit view of a WoW64 process, which
@@ -435,8 +452,8 @@ Additional preflight requirements:
 - Set `RDEX_WIN32_METADATA` to your pinned Windows metadata store. The default root,
   required packages, licence terms, hashes and rebuild
   instructions are in [`rdex/tests/win32_metadata/mod.rs`](rdex/tests/win32_metadata/mod.rs).
-- Disk space: the build drive needs 37 GiB minus the build directory's existing
-  size, with an 11 GiB minimum; the temporary drive needs another 3 GiB. When both
+- Disk space (decimal GB): the build drive needs 37 GB minus the build directory's existing
+  size, with an 11 GB minimum; the temporary drive needs another 3 GB. When both
   use one drive, the requirements are added. `TMP`/`TEMP` must resolve to a path
   no longer than 40 characters. These measured limits are in
   [`xtask/src/gate/room.rs`](xtask/src/gate/room.rs).
@@ -446,8 +463,11 @@ Its `--clean --merged` option removes build artifacts from unlocked, merged work
 refusing directories with a held build lock.
 
 Fuzzing uses the separate `rdex/fuzz` workspace and requires `cargo-fuzz` and nightly.
-`cargo xtask fuzz <target> --time <seconds>` runs one of `clr_metadata`,
-`pointer_tables`, `pe_relocations`, `minidump_streams`, `demangle` or `pe_image`.
+`cargo xtask fuzz <target> --time <seconds>` runs one target. The targets are the
+`[[bin]]` entries of `rdex/fuzz/Cargo.toml`: `clr_metadata`, `pointer_tables`,
+`pe_relocations`, `minidump_streams`, `demangle`, `pe_image`, `data_map`,
+`dump_folder_manifest`, `pe_resources`, `frame_facts`, `mapped_sections`,
+`crt_helpers` and `x86_discovery`.
 Fuzzing is off-line; the stable gate replays committed findings and seeds from
 `rdex/tests/fuzz_regressions/` and `rdex/tests/fuzz_seeds/`.
 
@@ -512,8 +532,8 @@ a formality: this engine's floating-point handlers are compared against silicon 
 single contracted multiply-add would be a defect wearing a speedup's clothes.
 
 These are the results of the 2026-09-13 comparison, including its test and case counts.
-The flag comparison has not been re-run for the Rust 1.99 dependency refresh; re-measure
-with an idle host before applying its percentages to a current build.
+The flag comparison has not been re-run since, and the toolchain has moved to Rust 1.100
+(`4657ff17`); re-measure with an idle host before applying its percentages to a current build.
 
 ## How the differential oracle works
 
@@ -686,10 +706,12 @@ and the tool disagree, the tool is right. That rule is not decoration — a stal
 a document is the specific defect this project has been bitten by more than once.
 
 The phases come from `docs/plans/production.md`; wave 6 is the subsequent `rdex` work for
-VectRE. Development status below was reviewed against `main` on **2026-10-07**; each
-measurement in the table retains its own date. The Rust 1.99 dependency refresh passed
-all six gate steps: 4812 tests passed, 0 failed and 41 ignored. All six fuzz targets
-also built as instrumented release binaries on nightly.
+VectRE. Development status below was reviewed against `main` on **2026-10-07**, and the
+wave 6 and program-model boxes again on 2026-12-07; each measurement in the table retains its
+own date. The test count here is that of the Rust 1.99 dependency refresh (`4f710dff`,
+2026-10-07): all six gate steps passed, 4812 tests passed, 0 failed and 41 ignored, and the six
+fuzz targets of that day built as instrumented release binaries on nightly. It is not a count
+of the current tree; the Rust 1.100 refresh (`4657ff17`) records none.
 
 ```mermaid
 flowchart LR
@@ -698,9 +720,9 @@ flowchart LR
     P3["Phase 3 · 32-bit process layer<br/>done"]
     P4["Phase 4 · performance<br/>P4.0-P4.3 done, and H9<br/>open: basic-block translation, long-term"]
     P5["Phase 5 · product<br/>P5.2, P5.5, P5.6 done · P5.1, P5.3 decided against<br/>open: P5.4, TUI breakpoints and state editing"]
-    W6["Wave 6 · rdex for VectRE<br/>H10 placement, sparse images, reader hardening, facts facade and resource budgets delivered<br/>open: remaining audits, unpacking by emulation"]
+    W6["Wave 6 · rdex for VectRE<br/>H10 placement, sparse images, reader hardening, facts facade, resource budgets,<br/>emulation of functions and whole programs, unpacking by emulation delivered<br/>open: remaining audits"]
     CL["Class recovery<br/>evidence tiers and virtual-call queries delivered<br/>remaining work: see the class-recovery plan"]
-    KIT["Program-model kit<br/>captured-heap walker delivered<br/>object census and further work: see plans and merge status"]
+    KIT["Program-model kit<br/>captured-heap walker, object census and data map delivered<br/>further work: see the plans"]
     P1 --> P2 --> P3 --> P4 --> P5
     P3 -.-> W6
     W6 --> CL --> KIT
@@ -716,9 +738,9 @@ flowchart LR
 | **Public API documented** | 0 undocumented public items in the 2026-10-07 gate in the project's own four library crates (`remu64`, `rdex`, `remu64-protocol`, `remu64-tui`; plus the vendored `rdex-undname`, which carries `#![warn(missing_docs)]` too), and in `rdex` built in its publishable shape (`--no-default-features --features serde`); held by `#![warn(missing_docs)]` under the gate's `clippy -D warnings` and `clippy-no-pdb` steps | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted — taken 2026-09-07, **not re-measured since** | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
 | **Function starts vs. PDB ground truth** | FuncPEval, measured 2026-09-23 **before task PAD's filler rule** and not re-measured since: x64 (543,564 starts) precision **0.970**, recall **0.993** · x86 (549,256): precision 0.942, recall 0.347 as starts, plus a 232,663-offer candidate tier at 0.998 precision | `█████████░` see note | `cargo xtask funcpeval --corpus <FuncPEval>` — dated, off-line, **not a gate step**; figures in `rdex/tests/funcpeval.recorded` |
-| **Hostile input, fuzzed** | Snapshot from 2026-09-27: `clr_metadata` ~173 M inputs and 3,301 saved inputs compared with System.Reflection.Metadata, 0 unnamed disagreements; `pointer_tables` ~1.1 M inputs after its generator fixes; `demangle` 6.2 M inputs; `pe_relocations` and `minidump_streams` 30 min each. Ten findings in rdex and its vendored demanglers were fixed with committed regressions. Target resource oracles bound work relative to input; mapped-image readers are bounded relative to the mapped address space, capped at 1 GiB. This dated run is not a fresh measurement of all six current targets. | `██████░░░░` see note | `cargo xtask fuzz <target> --time <s>` — off-line, **not a gate step**; the gate replays `rdex/tests/fuzz_regressions/`; details in [the consumer ledger](docs/VECTRE-REQUESTS-STATUS.md) |
+| **Hostile input, fuzzed** | Snapshot from 2026-09-27: `clr_metadata` ~173 M inputs and 3,301 saved inputs compared with System.Reflection.Metadata, 0 unnamed disagreements; `pointer_tables` ~1.1 M inputs after its generator fixes; `demangle` 6.2 M inputs; `pe_relocations` and `minidump_streams` 30 min each. Ten findings in rdex and its vendored demanglers were fixed with committed regressions. Target resource oracles bound work relative to input; mapped-image readers are bounded relative to the mapped address space, capped at 1 GiB. This dated run is not a measurement of the 13 current targets; runs from 2026-10-19 on are dated in `rdex/fuzz/README.md`. | `██████░░░░` see note | `cargo xtask fuzz <target> --time <s>` — off-line, **not a gate step**; the gate replays `rdex/tests/fuzz_regressions/`; details in [the consumer ledger](docs/VECTRE-REQUESTS-STATUS.md) |
 | **Instruments audited** | probed by injection in tasks 64, 86 and 91 (2026-09-06 to 2026-09-11); **not re-counted since**, and every oracle added after that is unprobed unless its own task says otherwise | not re-measured | `docs/plans/production.md`, "The instruments, probed rather than trusted — 2026-09-11" |
-| **Mutation coverage** | `remu64`: all 8 files in the sweep's scope measured (2026-09-03 to 2026-09-13) · 2615 mutants · 426 survivors, every one named and argued; the other 32 of the engine's 40 files are outside the scope, listed with the price of each. `rdex`: 2 files outside that sweep (`pe_relocations.rs`, `pe_exports.rs`, 2026-09-19) · 202 mutants · 21 survivors | `██░░░░░░░░` 8 of 40 engine files | `cargo xtask mutants --recheck` (the 8-file scope, `remu64/tests/mutants.recorded`); `rdex/tests/mutants.recorded` |
+| **Mutation coverage** | `remu64`: all 8 files in the sweep's scope measured (2026-09-03 to 2026-09-13) · 2615 mutants · 426 survivors, every one named and argued; the other 44 of the engine's 52 files are outside the scope, each on a `not-measured:` line. `rdex`: 28 files measured by hand outside that sweep, several only on the lines a task changed (2026-09-19 to 2026-10-24) · 5,148 mutants · 921 survivors, each named | `██░░░░░░░░` 8 of 52 engine files | `cargo xtask mutants --recheck` (the 8-file scope, `remu64/tests/mutants.recorded`); `rdex/tests/mutants.recorded` |
 | **Hand-written checks** | <!-- census:handwritten_unchecked -->1634<!-- /census --> of <!-- census:handwritten_population -->2279<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->179<!-- /census --> binaries, <!-- census:handwritten_encodings -->1740<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->28.3<!-- /census -->% | the census command above |
 
 **Read the last three rows as the honest ones.** The rows above them say what has been proven;
@@ -736,8 +758,9 @@ particular:
   nobody has re-counted it, so this row carries no number rather than an old one.
 - **Mutation coverage is the strongest available test of "can these tests fail at all"**, and every
   file in scope has now been run — `packed_misc.rs` alone took 11 h 11 m for its 587
-  mutants. What the row does *not* say is that the scope is the whole engine: it is eight of 40
-  files, and `remu64/tests/mutants.recorded` names all 40 with the price of each unmeasured one.
+  mutants. What the row does *not* say is that the scope is the whole engine: it is eight of 52
+  files, and `remu64/tests/mutants.recorded` names all 52, the unmeasured ones on `not-measured:`
+  lines.
 - **The shipped-binary row has a different denominator from every other row** and is not
   comparable to them: it counts encodings that appear in 101 real binaries, not encodings the
   engine claims. Conflating the two has produced a wrong claim here before.
@@ -772,18 +795,21 @@ Correctness-first, with a test gate for each completed integration. Read the pla
 as dated development records; a proposed task or an unmerged worktree does not
 establish a delivered API.
 
-- [docs/VECTRE-REQUESTS-STATUS.md](docs/VECTRE-REQUESTS-STATUS.md) — implemented consumer
-  requests; [docs/VECTRE-HANDOFF.md](docs/VECTRE-HANDOFF.md) — the API contract and declared changes.
+- [docs/VECTRE-HANDOFF.md](docs/VECTRE-HANDOFF.md) — the API contract and declared changes;
+  [docs/VECTRE-REQUESTS-STATUS.md](docs/VECTRE-REQUESTS-STATUS.md) — the consumer's requests,
+  a ledger frozen on 2026-11-16.
 - [C++ class-recovery plan](docs/superpowers/plans/2026-09-29-class-recovery.md) —
   evidence, hierarchy, virtual calls and object-layout recovery.
 - [Program-model kit](docs/superpowers/plans/2026-10-01-program-model-kit.md) and
   [K2 object-census method](docs/superpowers/plans/2026-10-02-k2-objects-method.md) —
   captured heaps, objects, stacks, globals and the subsequent model. The captured-heap
-  walker is in `main`; consult the plans and merge status for later pieces.
+  walker, the object census (`rdex::objects`) and the data map (`rdex::data_map`) are in
+  `main`; consult the plans for later pieces.
 - [Wave-6 plan](docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md) — reader
   hardening and VectRE integration, including its 2026-09-28 addendum. Its September
-  stop point is historical; cumulative resource budgets are implemented. Unpacking by
-  emulation remains open.
+  stop point is historical; cumulative resource budgets are implemented, and so is
+  unpacking by emulation (`Call::until_written_code` and `ProgramFile` in `rdex::emulate`,
+  `fdedc55b` and `620c05e8`).
 - [docs/plans/hardening.md](docs/plans/hardening.md) — H1–H4 and H7–H10 are complete;
   H5 (TUI) remains open.
 - [docs/plans/production.md](docs/plans/production.md) — completed production phases,
