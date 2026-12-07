@@ -366,6 +366,93 @@ fn a_handler_target_that_is_not_measured_says_why() {
     assert!(!target.is_cxx_frame_handler());
 }
 
+/// An older CRT's `__CxxFrameHandler3` (as statically linked into a protected game
+/// module): it keeps `eax` after saving registers, clears it, and pushes it for the
+/// three zeros. Written over this compiler's body, calling the same function.
+fn older_body(body: u32, inner: u32, third: u8) -> Vec<u8> {
+    let mut code = vec![
+        0x55, // push ebp
+        0x8B, 0xEC, // mov ebp, esp
+        0x83, 0xEC, 0x08, // sub esp, 8
+        0x53, 0x56, 0x57, // push ebx; push esi; push edi
+        0xFC, // cld
+        0x89, 0x45, 0xFC, // mov [ebp-4], eax
+        0x33, 0xC0, // xor eax, eax
+        0x50, 0x50, third, // push eax (x3)
+        0xFF, 0x75, 0xFC, // push [ebp-4]
+        0xFF, 0x75, 0x14, // push [ebp+14h]
+        0xFF, 0x75, 0x10, // push [ebp+10h]
+        0xFF, 0x75, 0x0C, // push [ebp+0Ch]
+        0xFF, 0x75, 0x08, // push [ebp+8]
+        0xE8, // call inner
+    ];
+    let after = body + code.len() as u32 + 4;
+    code.extend_from_slice(&inner.wrapping_sub(after).to_le_bytes());
+    code.extend_from_slice(&[
+        0x83, 0xC4, 0x20, // add esp, 20h
+        0x89, 0x45, 0xF8, // mov [ebp-8], eax
+        0x5F, 0x5E, 0x5B, // pop edi; pop esi; pop ebx
+        0x8B, 0x45, 0xF8, // mov eax, [ebp-8]
+        0x8B, 0xE5, // mov esp, ebp
+        0x5D, // pop ebp
+        0xC3, // ret
+    ]);
+    code
+}
+
+#[test]
+fn an_older_crts_frame_handler_is_a_forwarder_too() {
+    let catches = "?catches@@YAHPBD@Z";
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-helpers");
+    let (image, symbols) = program("olderO2", &["/O2"], &[]);
+    let bytes = std::fs::read(dir.join("olderO2.exe")).unwrap();
+    let body = symbols["___CxxFrameHandler3"];
+    let HandlerTargetKind::Forwarder { inner_rva, .. } = x86_cxx_frame(&image, symbols[catches])
+        .unwrap()
+        .unwrap()
+        .handler_target
+        .via
+    else {
+        panic!("this compiler's body is a forwarder");
+    };
+    let length = older_body(body, inner_rva, 0x50).len();
+    let own = image
+        .image()
+        .get(body as usize..body as usize + length)
+        .unwrap()
+        .to_vec();
+    let older = |third| {
+        let image = patched(&bytes, &own, &older_body(body, inner_rva, third));
+        x86_cxx_frame(&image, symbols[catches])
+            .unwrap()
+            .unwrap()
+            .handler_target
+    };
+
+    let target = older(0x50);
+    let HandlerTargetKind::Forwarder {
+        body_rva,
+        inner_rva: called,
+        ..
+    } = target.via
+    else {
+        panic!("{target:x?}");
+    };
+    assert_eq!((body_rva, called), (body, inner_rva), "{target:x?}");
+    assert!(target.is_cxx_frame_handler());
+
+    // The third zero is `ecx`, which the body never cleared.
+    let target = older(0x51);
+    let refused = matches!(
+        target.via,
+        HandlerTargetKind::Unknown {
+            reason: TargetGap::NotForwarder,
+            ..
+        }
+    );
+    assert!(refused, "{target:x?}");
+}
+
 /// An unwind funclet that destroys an object of the frame says which and with what, and
 /// each `catch` clause says what bytes it is and where each path through it ends.
 #[test]

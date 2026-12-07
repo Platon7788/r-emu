@@ -341,9 +341,11 @@ pub(crate) fn handler_target(image: &PeImage, rva: u32) -> X86HandlerTarget {
 const FORWARDER_PROLOGUE: usize = 8;
 
 /// The function the forwarder at `body` calls: `push ebp; mov ebp, esp`, then, with
-/// nothing that writes `eax` between, `mov [ebp - n], eax`, then `push 0` three
-/// times, `push [ebp - n]`, `push [ebp + 14h]`, `[ebp + 10h]`, `[ebp + 0Ch]`,
-/// `[ebp + 8]` and a `call rel32`.
+/// nothing that writes `eax` between, `mov [ebp - n], eax`, then three zeros, `push
+/// [ebp - n]`, `push [ebp + 14h]`, `[ebp + 10h]`, `[ebp + 0Ch]`, `[ebp + 8]` and a
+/// `call rel32`. The zeros are `push 0` three times, or, in an older CRT's body
+/// (`sub esp, 8; push ebx; push esi; push edi; cld` before `eax` is kept, which the
+/// prologue allows), `xor eax, eax` and `push eax` three times.
 fn forwarder(image: &PeImage, body: u32) -> Result<u32, TargetGap> {
     let mut at = body;
     let mut next = || {
@@ -391,11 +393,23 @@ fn forwarder(image: &PeImage, body: u32) -> Result<u32, TargetGap> {
         }
     }
     let kept = kept.ok_or(TargetGap::NotForwarder)?;
-    for _ in 0..3 {
-        let zero = next()?;
-        if !(zero.code() == Code::Pushd_imm8 && zero.immediate(0) == 0) {
+    let first = next()?;
+    let cleared = matches!(first.code(), Code::Xor_r32_rm32 | Code::Xor_rm32_r32)
+        && first.op0_register() == Register::EAX
+        && first.op1_register() == Register::EAX;
+    let zero = |instruction: &Instruction| match cleared {
+        true => pushes(instruction, Register::EAX),
+        false => instruction.code() == Code::Pushd_imm8 && instruction.immediate(0) == 0,
+    };
+    let mut zeros = usize::from(!cleared && zero(&first));
+    if !cleared && zeros == 0 {
+        return Err(TargetGap::NotForwarder);
+    }
+    while zeros < 3 {
+        if !zero(&next()?) {
             return Err(TargetGap::NotForwarder);
         }
+        zeros += 1;
     }
     for disp in [kept, 0x14, 0x10, 0xC, 8] {
         let push = next()?;
