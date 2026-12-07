@@ -2,13 +2,18 @@
 //! frame, in programs of this host's compiler.
 #![cfg(windows)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rdex::crt_helpers::{CrtHelperOptions, FrameEffect, FrameHandler, crt_helpers};
+use rdex::crt_helpers::{
+    CrtHelperOptions, FrameEffect, FrameHandler, crt_helpers, x86_cxx_frame_with,
+};
 use rdex::function_map::FunctionMap;
 use rdex::parsed_image::ParsedImage;
-use rdex::pe_cxx_eh::{Continuations, EH_MAGIC_NUMBER3, FI_EHS_FLAG, UnwindAction, x86_cxx_frame};
+use rdex::pe_cxx_eh::{
+    Continuations, EH_MAGIC_NUMBER3, FI_EHS_FLAG, PrologForm, RecordAt, RecordGap, RecordPlace,
+    UnwindAction, x86_cxx_frame,
+};
 use rdex::pe_image::PeImage;
 
 /// The program, and its symbols by name.
@@ -133,6 +138,82 @@ fn check(name: &str, link: &[&str]) {
         })
         .collect();
     assert!(others.is_empty(), "{others:x?}");
+}
+
+/// Whether the function at `rva` stores a state at `[ebp + disp]` within its first
+/// instructions: what the record's place says, seen from the code that keeps it.
+fn stores_state(image: &PeImage, rva: u32, disp: i32) -> bool {
+    use iced_x86::{Code, Decoder, DecoderOptions, Register};
+    let at = rva as usize;
+    let code = image
+        .image()
+        .get(at..at + 0x800)
+        .expect("the function is in the image");
+    let mut decoder = Decoder::with_ip(32, &code, rva.into(), DecoderOptions::NONE);
+    decoder.iter().take(200).any(|instruction| {
+        matches!(instruction.code(), Code::Mov_rm32_imm32)
+            && instruction.memory_base() == Register::EBP
+            && instruction.memory_index() == Register::None
+            && instruction.memory_displacement32() as i32 == disp
+    })
+}
+
+/// Where each function's exception record is: read from an inline prologue, or from
+/// the helper that builds it as rdex measured that helper, and never guessed.
+#[test]
+fn a_frame_says_where_its_record_is() {
+    let functions = [
+        "?catches@@YAHPBD@Z",
+        "?destroys@@YAHPBD@Z",
+        "?forks@@YAHPBD@Z",
+    ];
+    let mut forms = BTreeSet::new();
+    for options in [&["/O1"][..], &["/O2"], &["/Od"], &["/O2", "/GS-", "/Oy-"]] {
+        let name = format!("record{}", options.concat().replace('/', ""));
+        let (image, symbols) = program(&name, options, &[]);
+        let parsed = ParsedImage::new(&image);
+        let map = FunctionMap::of_parsed(&parsed, None);
+        let helper_options = CrtHelperOptions::new().ignore_image_names(true);
+        let helpers = crt_helpers(&parsed, &map, &helper_options).unwrap();
+        for function in functions {
+            let rva = symbols[function];
+            let alone = x86_cxx_frame(&image, rva).unwrap().unwrap();
+            let joined = x86_cxx_frame_with(&image, rva, Some(&helpers))
+                .unwrap()
+                .unwrap();
+            let what = format!("{options:?} {function}: {:x?}", joined.prolog);
+            let RecordAt::Known(place) = joined.prolog.record else {
+                panic!("{what}");
+            };
+            assert!(stores_state(&image, rva, place.state_disp), "{what}");
+            assert_eq!(
+                (place.handler_disp, place.state_disp),
+                (place.next_disp + 4, place.next_disp + 8)
+            );
+            match joined.prolog.form {
+                PrologForm::Inline => {
+                    assert_eq!(alone, joined, "{what}");
+                    assert_eq!(place, RecordPlace::starting_at(-0xC), "{what}");
+                }
+                PrologForm::Helper { rva: helper, .. } => {
+                    assert!(helpers.frames.iter().any(|h| h.rva == helper), "{what}");
+                    let not_joined = matches!(
+                        alone.prolog.record,
+                        RecordAt::Unknown {
+                            reason: RecordGap::HelperNotJoined,
+                            ..
+                        }
+                    );
+                    assert!(not_joined, "{what}");
+                    let without = x86_cxx_frame_with(&image, rva, None).unwrap().unwrap();
+                    assert_eq!(without, alone);
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+            forms.insert(matches!(joined.prolog.form, PrologForm::Inline));
+        }
+    }
+    assert_eq!(forms.len(), 2, "both forms are seen");
 }
 
 /// `/EHa` leaves `FI_EHS_FLAG` clear: a structured exception is caught too.

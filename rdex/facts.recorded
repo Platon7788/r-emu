@@ -1031,3 +1031,12 @@ baseline: 4ab2928c4ddfbc4dd4b25fc541f5ec27428727ae
 ~ pe_cxx_eh::CatchHandler
 + pe_cxx_eh::ContinuationGap
 + pe_cxx_eh::Continuations
+
+version 44 additive 2026-12-07 (EH-FLOW E.3, VectRE request E.3: where an x86 C++ frame keeps its exception record)
+baseline: 4ab2928c4ddfbc4dd4b25fc541f5ec27428727ae
++ crt_helpers::x86_cxx_frame_with
++ pe_cxx_eh::PrologForm
++ pe_cxx_eh::RecordAt
++ pe_cxx_eh::RecordGap
++ pe_cxx_eh::RecordPlace
++ pe_cxx_eh::X86EhProlog

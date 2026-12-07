@@ -97,7 +97,7 @@ mod host_checked;
 mod names;
 mod x87;
 
-pub use frames::{FrameEffect, FrameEntry, FrameHandler, FrameHelper};
+pub use frames::{FrameEffect, FrameEntry, FrameHandler, FrameHelper, x86_cxx_frame_with};
 pub use x87::{X87Effect, X87Function, X87Helper, X87Observed, X87Role};
 
 /// The role a CRT helper plays. The names each role is known by (MSVC,

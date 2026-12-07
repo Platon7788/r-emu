@@ -9,9 +9,12 @@
 use remu64::Register;
 use remu64::cpu::FpuState;
 
-use super::GprSet;
+use super::{CrtHelpers, GprSet};
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint};
 use crate::parsed_image::ParsedImage;
+use crate::pe_cxx_eh::{
+    PeCxxEhError, PrologForm, RecordAt, RecordGap, RecordPlace, X86CxxFrame, x86_cxx_frame,
+};
 use crate::pe_image::PeImage;
 use crate::sandbox::{Ending, GPRS, Run, Sandbox, SandboxError, Spec};
 
@@ -82,6 +85,37 @@ pub enum FrameHandler {
         /// Its first instruction.
         rva: u32,
     },
+}
+
+/// [`x86_cxx_frame`], with the record of a frame that a helper builds placed where
+/// the helper, as `helpers` measured it, puts it ([`FrameEntry::record`]). A helper
+/// `helpers` does not have as one that sets a frame up leaves the record
+/// [`RecordGap::HelperNotMeasured`]; with no `helpers`, it stays
+/// [`RecordGap::HelperNotJoined`].
+pub fn x86_cxx_frame_with(
+    image: &PeImage,
+    function_rva: u32,
+    helpers: Option<&CrtHelpers>,
+) -> Result<Option<X86CxxFrame>, PeCxxEhError> {
+    let Some(mut frame) = x86_cxx_frame(image, function_rva)? else {
+        return Ok(None);
+    };
+    if let (PrologForm::Helper { rva }, Some(helpers)) = (frame.prolog.form, helpers) {
+        let entry = helpers
+            .frames
+            .iter()
+            .find_map(|helper| match &helper.effect {
+                FrameEffect::Enter(entry) if helper.rva == rva => Some(entry),
+                _ => None,
+            });
+        frame.prolog.record = match entry {
+            Some(entry) => RecordAt::Known(RecordPlace::starting_at(entry.record)),
+            None => RecordAt::Unknown {
+                reason: RecordGap::HelperNotMeasured,
+            },
+        };
+    }
+    Ok(Some(frame))
 }
 
 /// How many instructions [`links_a_record`] reads.

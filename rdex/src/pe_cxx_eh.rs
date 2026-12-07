@@ -171,7 +171,9 @@ use crate::pe_exception::{HandlerKind, UnwindInfo};
 
 mod x86;
 
-pub use x86::{X86CxxFrame, x86_cxx_frame};
+pub use x86::{
+    PrologForm, RecordAt, RecordGap, RecordPlace, X86CxxFrame, X86EhProlog, x86_cxx_frame,
+};
 // `Continuations` and `ContinuationGap` are defined below, beside `CatchHandler`.
 
 /// `EH_MAGIC_NUMBER1`: the original `FuncInfo`.
