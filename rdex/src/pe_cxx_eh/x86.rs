@@ -7,7 +7,10 @@ use iced_x86::{
     OpAccess, Register,
 };
 
-use super::{Layout, PeCxxEhError, TryBlock, UnwindEntry, read_func_info3_typed, x86_eh_thunk};
+use super::{
+    ContinuationGap, Continuations, Layout, PeCxxEhError, TryBlock, UnwindEntry,
+    read_func_info3_typed, x86_eh_thunk,
+};
 use crate::pe_image::PeImage;
 
 /// An x86 function's C++ exception data ([`x86_cxx_frame`]).
@@ -33,9 +36,8 @@ pub struct X86CxxFrame {
     pub es_type_list_rva: Option<u32>,
     /// What unwinding each state runs, by state.
     pub unwind_map: Vec<UnwindEntry>,
-    /// The `try` blocks and their `catch` clauses. The continuation addresses
-    /// of a clause are read from its code, which returns the address to go on
-    /// at: none when it always throws, or computes the address.
+    /// The `try` blocks and their `catch` clauses. The continuations of a clause
+    /// are read from its code, which returns the address to go on at.
     pub try_blocks: Vec<TryBlock>,
 }
 
@@ -145,33 +147,45 @@ fn find_continuations(image: &PeImage, try_blocks: &mut [TryBlock]) {
     }
 }
 
-/// The code addresses the clause at `start` can return, ascending. A clause
-/// has no prologue and the next one can follow a `throw`, so the code of
-/// another clause ends a path.
+/// Not known, with what was seen.
+fn gap(reason: ContinuationGap, found: BTreeSet<u32>) -> Continuations {
+    Continuations::unknown_after(reason, found.into_iter().collect())
+}
+
+/// The code addresses the clause at `start` can return, when every path is followed to
+/// its end. A clause has no prologue, and the next one can follow a call that throws,
+/// so the code of another clause ends a path, as `int3` and `ud2` do; a call is taken
+/// to return. Any path whose end is not one of those, or a `ret` with an address
+/// named, leaves the answer [`Continuations::Unknown`].
 fn returned_addresses(
     image: &PeImage,
     start: u32,
     starts: &BTreeSet<u32>,
     left: &mut usize,
-) -> Vec<u32> {
+) -> Continuations {
     let mut info = InstructionInfoFactory::new();
     let mut found = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut paths = vec![(start, None)];
     while let Some((at, eax)) = paths.pop() {
-        if *left == 0 {
-            break;
-        }
         if !seen.insert((at, eax)) || (at != start && starts.contains(&at)) {
             continue;
         }
+        if *left == 0 {
+            return gap(ContinuationGap::Budget, found);
+        }
         *left -= 1;
         let Some(instruction) = decode(image, at) else {
-            continue;
+            return gap(ContinuationGap::Undecodable, found);
         };
         let next = instruction.next_ip() as u32;
         match instruction.flow_control() {
-            FlowControl::Return => found.extend(eax),
+            FlowControl::Return => match eax {
+                Some(address) => {
+                    found.insert(address);
+                }
+                None => return gap(ContinuationGap::Computed, found),
+            },
             FlowControl::UnconditionalBranch => {
                 paths.push((instruction.near_branch_target() as u32, eax));
             }
@@ -196,8 +210,15 @@ fn returned_addresses(
                 };
                 paths.push((next, eax));
             }
-            _ => {}
+            // A dead end.
+            FlowControl::Interrupt | FlowControl::Exception => {}
+            FlowControl::IndirectBranch | FlowControl::XbeginXabortXend => {
+                return gap(ContinuationGap::Unfollowed, found);
+            }
         }
     }
-    found.into_iter().collect()
+    match found.is_empty() {
+        true => Continuations::NeverReturns,
+        false => Continuations::Exact(found.into_iter().collect()),
+    }
 }

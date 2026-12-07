@@ -172,6 +172,7 @@ use crate::pe_exception::{HandlerKind, UnwindInfo};
 mod x86;
 
 pub use x86::{X86CxxFrame, x86_cxx_frame};
+// `Continuations` and `ContinuationGap` are defined below, beside `CatchHandler`.
 
 /// `EH_MAGIC_NUMBER1`: the original `FuncInfo`.
 pub const EH_MAGIC_NUMBER1: u32 = 0x1993_0520;
@@ -340,11 +341,81 @@ pub struct CatchHandler {
     /// establisher frame. `None` for v4 (which carries it on the funclet's
     /// own FuncInfo) and for x86.
     pub frame_disp: Option<i32>,
-    /// v4 continuation addresses, as RVAs: where normal flow resumes after
-    /// the catch (0, 1 or 2 of them; function-relative ones are resolved
-    /// against the function begin). Empty for v3, but for what
-    /// [`x86_cxx_frame`] reads from the code of the clause.
-    pub continuations: Vec<u32>,
+    /// Where normal flow resumes after the clause, and whether that is all of it:
+    /// v4's recorded addresses, or what [`x86_cxx_frame`] reads from the code of an
+    /// x86 clause. [`Continuations::Unknown`] when neither says.
+    pub continuations: Continuations,
+}
+
+/// Where normal flow resumes after a `catch` clause ([`CatchHandler::continuations`]).
+///
+/// What the code of an x86 clause gives is read taking every call to return, unless it
+/// is known not to; nothing is known not to yet. So [`NeverReturns`](Self::NeverReturns)
+/// is sound whenever it is given, [`Exact`](Self::Exact) is an upper bound (every place
+/// the clause goes on at is in it, and one may lie after a call that never returns:
+/// unoptimised code keeps `mov eax, label; ret` after the call that throws), and
+/// [`Unknown`](Self::Unknown) can come of a walk that ran on past such a call. Knowing
+/// which calls do not return tightens these answers without changing their kinds.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Continuations {
+    /// Every address the clause can resume at, as RVAs; never empty. In v4's order,
+    /// which its funclet returns an index into; ascending for x86, where it is an upper
+    /// bound (see above).
+    Exact(Vec<u32>),
+    /// No path of the clause resumes: each throws, or ends at a dead end.
+    NeverReturns,
+    /// Not known, and why.
+    #[non_exhaustive]
+    Unknown {
+        /// What kept the addresses from being known.
+        reason: ContinuationGap,
+        /// The addresses seen before that, ascending: seen, not complete.
+        found: Vec<u32>,
+    },
+}
+
+/// Why a clause's continuations are [`Continuations::Unknown`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ContinuationGap {
+    /// The metadata does not record them and the clause's code was not read: v3 data
+    /// read alone, and v4 with no addresses, whose funclet returns the address itself.
+    NotRead,
+    /// A path of the clause returns an address it computes rather than names.
+    Computed,
+    /// A path leaves by an indirect jump, or a transaction, that the walk does not follow.
+    Unfollowed,
+    /// A path runs into bytes that do not decode.
+    Undecodable,
+    /// The instructions a function's clauses may be read for ran out first.
+    Budget,
+}
+
+impl Continuations {
+    /// Not known: `reason`, with nothing seen.
+    pub fn unknown(reason: ContinuationGap) -> Self {
+        Continuations::Unknown {
+            reason,
+            found: Vec::new(),
+        }
+    }
+
+    /// Not known: `reason`, after `found` was seen.
+    pub fn unknown_after(reason: ContinuationGap, found: Vec<u32>) -> Self {
+        Continuations::Unknown { reason, found }
+    }
+
+    /// The addresses, when they are all known: empty when the clause never resumes.
+    pub fn exact(&self) -> Option<&[u32]> {
+        match self {
+            Continuations::Exact(addresses) => Some(addresses),
+            Continuations::NeverReturns => Some(&[]),
+            Continuations::Unknown { .. } => None,
+        }
+    }
 }
 
 impl CatchHandler {
@@ -355,7 +426,7 @@ impl CatchHandler {
         catch_object_disp: i32,
         handler_rva: u32,
         frame_disp: Option<i32>,
-        continuations: Vec<u32>,
+        continuations: Continuations,
     ) -> Self {
         CatchHandler {
             adjectives,
@@ -1204,7 +1275,7 @@ pub fn read_func_info3_typed(
                         catch_object_disp,
                         handler_rva,
                         frame_disp,
-                        Vec::new(),
+                        Continuations::unknown(ContinuationGap::NotRead),
                     ));
                 }
             }
@@ -1471,7 +1542,11 @@ pub fn read_func_info4_typed(
                         catch_object_disp,
                         handler_rva,
                         None,
-                        continuations,
+                        match continuations.is_empty() {
+                            // The funclet returns the address itself.
+                            true => Continuations::unknown(ContinuationGap::NotRead),
+                            false => Continuations::Exact(continuations),
+                        },
                     ));
                 }
             }

@@ -35,6 +35,30 @@ __declspec(noinline) int catches(const char *text) {
     return result + 1;
 }
 
+/* Every clause throws again: no path goes on. */
+__declspec(noinline) int rethrows(const char *text) {
+    try {
+        return destroys(text);
+    } catch (int &n) {
+        if (n < -5) throw;
+        throw n * 2;
+    } catch (...) {
+        throw;
+    }
+}
+
+/* One clause, two places to go on. */
+__declspec(noinline) int forks(const char *text) {
+    int result = 3;
+    try {
+        result = destroys(text);
+    } catch (int &n) {
+        if (n == -7) return 7;
+        result = n;
+    }
+    return result * 5;
+}
+
 __declspec(noinline) int guarded(const char *text) {
     char copy[40];
     Name name(text);
@@ -52,5 +76,6 @@ __declspec(noinline) int structured(const char *text) {
 
 int main(int argc, char **argv) {
     printf("%d %d %d\n", catches(argv[argc - 1]), guarded(argv[0]), structured(argv[argc]));
+    printf("%d %d\n", rethrows(argv[0]), forks(argv[0]));
     return 0;
 }

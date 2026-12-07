@@ -529,8 +529,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 42);`.
-pub const FACTS_VERSION: u32 = 42;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 43);`.
+pub const FACTS_VERSION: u32 = 43;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -855,7 +855,8 @@ pub use crate::limits::{MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEP
 
 // ── The C++ exception data of an x86 function ───────────────────────────────────────
 pub use crate::pe_cxx_eh::{
-    CatchHandler, PeCxxEhError, TryBlock, UnwindAction, UnwindEntry, X86CxxFrame, x86_cxx_frame,
+    CatchHandler, ContinuationGap, Continuations, PeCxxEhError, TryBlock, UnwindAction,
+    UnwindEntry, X86CxxFrame, x86_cxx_frame,
 };
 
 // One function on explicit synthetic inputs (R21).

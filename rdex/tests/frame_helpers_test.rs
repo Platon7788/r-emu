@@ -8,7 +8,7 @@ use std::path::Path;
 use rdex::crt_helpers::{CrtHelperOptions, FrameEffect, FrameHandler, crt_helpers};
 use rdex::function_map::FunctionMap;
 use rdex::parsed_image::ParsedImage;
-use rdex::pe_cxx_eh::{EH_MAGIC_NUMBER3, FI_EHS_FLAG, UnwindAction, x86_cxx_frame};
+use rdex::pe_cxx_eh::{Continuations, EH_MAGIC_NUMBER3, FI_EHS_FLAG, UnwindAction, x86_cxx_frame};
 use rdex::pe_image::PeImage;
 
 /// The program, and its symbols by name.
@@ -167,14 +167,44 @@ fn a_functions_exception_data_is_found_from_its_start() {
             let clause = symbols[&format!("__catch$?catches@@YAHPBD@Z${i}")];
             assert_eq!(handler.handler_rva, clause);
             assert_eq!(handler.is_catch_all(), i == 2);
-            let [go_on] = handler.continuations[..] else {
+            let Continuations::Exact(found) = &handler.continuations else {
+                panic!("{options:?}: {block:x?}");
+            };
+            let [go_on] = found[..] else {
                 panic!("{options:?}: {block:x?}");
             };
             // In the function, after the clauses.
             assert!(go_on > clause && go_on < clause + 0x100, "{go_on:#x}");
         }
-        let go_on = |i: usize| block.handlers[i].continuations[0];
+        let go_on = |i: usize| block.handlers[i].continuations.exact().unwrap()[0];
         assert_ne!(go_on(0), go_on(1), "one of them returns");
+
+        let frame = of("?rethrows@@YAHPBD@Z").unwrap();
+        let clauses = frame.try_blocks.iter().flat_map(|block| &block.handlers);
+        let all: Vec<_> = clauses.map(|handler| &handler.continuations).collect();
+        if options == ["/Od"] {
+            // An open gap, for EH-FLOW E.5: unoptimised code goes on to `mov eax, label;
+            // ret` after the call that throws, and a call is taken to return, so each
+            // clause names a place it never reaches. An upper bound, as documented.
+            let named = |found: &&Continuations| found.exact().is_some_and(|at| at.len() == 1);
+            assert!(all.iter().all(named), "{frame:x?}");
+        } else {
+            assert_eq!(
+                all,
+                [&Continuations::NeverReturns; 2],
+                "{options:?}: {frame:x?}"
+            );
+        }
+
+        let frame = of("?forks@@YAHPBD@Z").unwrap();
+        let [block] = &frame.try_blocks[..] else {
+            panic!("{frame:?}");
+        };
+        let [handler] = &block.handlers[..] else {
+            panic!("{block:?}");
+        };
+        let found = handler.continuations.exact().unwrap_or_default();
+        assert_eq!(found.len(), 2, "{options:?}: {handler:x?}");
 
         let frame = of("?destroys@@YAHPBD@Z").unwrap();
         let actions: Vec<_> = frame.unwind_map.iter().map(|e| e.action).collect();

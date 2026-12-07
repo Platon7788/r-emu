@@ -11,11 +11,12 @@
 //! the format says.
 
 use rdex::pe_cxx_eh::{
-    CxxFuncInfo, CxxHandlerKind, EH_MAGIC_NUMBER1, EH_MAGIC_NUMBER2, EH_MAGIC_NUMBER3,
-    FI_EHNOEXCEPT_FLAG, HT_IS_REFERENCE, Layout, MAX_CXX_EH_HANDLERS, MAX_CXX_EH_HANDLERS_TOTAL,
-    MAX_CXX_EH_IP_ENTRIES, MAX_CXX_EH_IP_ENTRIES_TOTAL, MAX_CXX_EH_TRY_BLOCKS, PeCxxEhError,
-    UnwindAction, read_cxx_func_info, read_cxx_func_info_typed, read_func_info3,
-    read_func_info3_typed, read_func_info4, read_func_info4_typed, x86_eh_thunk,
+    ContinuationGap, Continuations, CxxFuncInfo, CxxHandlerKind, EH_MAGIC_NUMBER1,
+    EH_MAGIC_NUMBER2, EH_MAGIC_NUMBER3, FI_EHNOEXCEPT_FLAG, HT_IS_REFERENCE, Layout,
+    MAX_CXX_EH_HANDLERS, MAX_CXX_EH_HANDLERS_TOTAL, MAX_CXX_EH_IP_ENTRIES,
+    MAX_CXX_EH_IP_ENTRIES_TOTAL, MAX_CXX_EH_TRY_BLOCKS, PeCxxEhError, UnwindAction,
+    read_cxx_func_info, read_cxx_func_info_typed, read_func_info3, read_func_info3_typed,
+    read_func_info4, read_func_info4_typed, x86_eh_thunk,
 };
 use rdex::pe_exception::{HandlerKind, identify_handler_by_code};
 use remu64::memory::{MemoryTrait, OwnedMemory, Permission};
@@ -426,10 +427,15 @@ fn a_v4_func_info_decodes_the_compressed_form_field_for_field() {
     assert_eq!(t.handlers[0].catch_object_disp, 0x28);
     assert_eq!(t.handlers[0].handler_rva, 0x2100);
     assert_eq!(t.handlers[0].frame_disp, None);
-    assert_eq!(t.handlers[0].continuations, vec![0x1020]);
+    assert_eq!(
+        t.handlers[0].continuations,
+        Continuations::Exact(vec![0x1020])
+    );
     assert!(t.handlers[1].is_catch_all());
     assert_eq!(t.handlers[1].adjectives, 0x40);
-    assert!(t.handlers[1].continuations.is_empty());
+    // No address recorded: the funclet returns it.
+    let returned = Continuations::unknown(ContinuationGap::NotRead);
+    assert_eq!(t.handlers[1].continuations, returned);
     let ips: Vec<(u32, i32)> = v4.ip_to_state.iter().map(|e| (e.ip_rva, e.state)).collect();
     assert_eq!(ips, [(0x1000, -1), (0x1008, 0), (0x1010, 1), (0x1012, -1)]);
     assert!(v4.separated_segments.is_empty());
@@ -551,7 +557,8 @@ fn a_v4_continuation_as_rva_is_taken_verbatim() {
     image.u32(at, 0x2200);
     let memory = memory_with(&image.0);
     let v4 = read_func_info4(&memory, BASE, 0x100, 0x1000).unwrap();
-    assert_eq!(v4.try_blocks[0].handlers[0].continuations, vec![0x7000]);
+    let exact = Continuations::Exact(vec![0x7000]);
+    assert_eq!(v4.try_blocks[0].handlers[0].continuations, exact);
     assert!(v4.try_blocks[0].handlers[1].is_catch_all());
 }
 

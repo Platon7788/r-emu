@@ -880,7 +880,7 @@ mod host {
                             handler.adjectives
                         );
                     }
-                    for continuation in &handler.continuations {
+                    for continuation in handler.continuations.exact().unwrap_or_default() {
                         assert!(
                             image.is_code_rva(*continuation),
                             "{where_}: continuation {continuation:#x} is not in code"

@@ -1024,3 +1024,10 @@ version 42 additive 2026-12-05 (cumulative emulation budget and exhaustion resou
 baseline: 7b5485bb57f66f2ece41f6f3f3b6f00c8a21f4c2
 + remu64::budget::Budget
 + remu64::budget::BudgetResource
+
+version 43 breaking: 2026-12-07 (EH-FLOW E.2, VectRE request E.2) pe_cxx_eh::CatchHandler.continuations is a pe_cxx_eh::Continuations, not Vec<u32>: Exact(addresses), NeverReturns, or Unknown { reason: ContinuationGap, found }, where an empty Vec meant always throws, computed and budget out alike; CatchHandler::new takes a Continuations. On x86 Exact is an upper bound (a call is taken to return unless known not to; /Od keeps mov eax,label; ret after the throw call), NeverReturns is sound, x64 v3 and v4 without recorded addresses are Unknown(NotRead). VectRE reads the field at vect-db/src/exception_query.rs:181-187 and vect-db/tests/cxx_exception_view_test/eh_flow.rs:59 (grep 2026-12-07 at f09b6dea) and adapts both by agreement (vectre-15, 2026-12-07); no struct literal or CatchHandler::new in VectRE
+baseline: 4ab2928c4ddfbc4dd4b25fc541f5ec27428727ae
+# A catch clause says whether its continuations are all of them
+~ pe_cxx_eh::CatchHandler
++ pe_cxx_eh::ContinuationGap
++ pe_cxx_eh::Continuations
