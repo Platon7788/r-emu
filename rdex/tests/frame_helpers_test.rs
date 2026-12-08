@@ -13,12 +13,16 @@ use rdex::function_map::FunctionMap;
 use rdex::parsed_image::ParsedImage;
 use rdex::pe_cxx_eh::{
     CaughtType, CaughtTypeGap, Continuations, CxxFuncInfo, EH_MAGIC_NUMBER3, FI_EHS_FLAG,
-    FuncletExit, HandlerTargetKind, PrologForm, RecordAt, RecordBase, RecordGap, RecordPlace,
-    TargetGap, UnwindAction, UnwindFuncletKind, x86_cxx_frame,
+    FuncletExit, HandlerTargetKind, NoReturnBasis, PrologForm, RecordAt, RecordBase, RecordGap,
+    RecordPlace, TargetGap, UnwindAction, UnwindFuncletKind, x86_cxx_frame,
 };
 use rdex::pe_exception::{chain_parent, read_pe_exception_directory};
+use rdex::pe_exports::{PeExportTarget, read_pe_exports};
 use rdex::pe_image::PeImage;
 use rdex::pe_imports::ImportName;
+use rdex::pe_relocations::relocation_blocks_typed;
+use rdex::process_trait::ModuleInfo;
+use remu64::memory::Permission;
 
 /// The program, and its symbols by name.
 fn program(name: &str, options: &[&str], link: &[&str]) -> (PeImage, BTreeMap<String, u32>) {
@@ -587,11 +591,13 @@ fn a_frames_funclets_say_what_they_do() {
 
     // Through the import, the call that throws ends each path: no `ret` of `/Od`
     // after it is reached, and the clauses never return.
-    for options in [&["/Od", "/MD"][..], &["/O2", "/MD"]] {
+    // At `/MT` the image has its own `_CxxThrowException`, judged by what it does.
+    for options in [&["/Od", "/MD"][..], &["/O2", "/MD"], &["/O2"], &["/Od"]] {
         let name = format!("funclet{}", options.concat().replace('/', ""));
         let (image, symbols) = program(&name, options, &[]);
         let rva = symbols["?rethrows@@YAHPBD@Z"];
-        let throw = symbols["__imp___CxxThrowException@8"];
+        let throw = symbols.get("__imp___CxxThrowException@8").copied();
+        let own = symbols.get("__CxxThrowException@8").copied();
         let frame = x86_cxx_frame_in(&image, rva, &CxxContext::new(&image, None))
             .unwrap()
             .unwrap();
@@ -601,10 +607,22 @@ fn a_frames_funclets_say_what_they_do() {
             let exits = &handler.funclet.as_ref().unwrap().exits;
             assert!(!exits.is_empty(), "{what}");
             for exit in exits {
-                let ends = matches!(
-                    exit,
-                    FuncletExit::NoReturnCall { iat_rva: Some(slot), .. } if *slot == throw
-                ) || matches!(exit, FuncletExit::Trap { .. });
+                let ends = match exit {
+                    FuncletExit::NoReturnCall {
+                        iat_rva: Some(slot),
+                        basis: NoReturnBasis::ImportedThrow,
+                        ..
+                    } => Some(*slot) == throw,
+                    FuncletExit::NoReturnCall {
+                        iat_rva: None,
+                        target,
+                        basis:
+                            NoReturnBasis::RaisesCxx | NoReturnBasis::RaisesCxxAssumingEspBelowFrame,
+                        ..
+                    } => throw.is_none() && Some(*target) == own,
+                    FuncletExit::Trap { .. } => true,
+                    _ => false,
+                };
                 assert!(ends, "{what}");
             }
         }
@@ -727,9 +745,10 @@ fn an_x64_frames_catch_clauses_say_where_they_go_on() {
             "{options:?}"
         );
 
-        // A clause that only throws never returns: through the import the call that
-        // throws ends each path; at `/MT` the call runs out of the clause's bytes.
+        // A clause that only throws never returns: the call that throws ends each path,
+        // through the import, or at `/MT` into the image's own `_CxxThrowException`.
         let throw = symbols.get("__imp__CxxThrowException").copied();
+        let own = symbols.get("_CxxThrowException").copied();
         let (_, rethrows) = of("?rethrows@@YAHPEBD@Z");
         for handler in rethrows.catch_handlers() {
             let what = format!("{options:?}: {handler:x?}");
@@ -742,8 +761,13 @@ fn an_x64_frames_catch_clauses_say_where_they_go_on() {
                         iat_rva: Some(slot),
                         ..
                     } => Some(*slot) == throw,
+                    FuncletExit::NoReturnCall {
+                        iat_rva: None,
+                        target,
+                        basis: NoReturnBasis::RaisesCxx,
+                        ..
+                    } => throw.is_none() && Some(*target) == own,
                     FuncletExit::Trap { .. } => true,
-                    FuncletExit::PastEnd { .. } => throw.is_none(),
                     _ => false,
                 };
                 assert!(ends, "{what}");
@@ -1017,4 +1041,466 @@ fn a_tail_jump_is_not_a_frame_and_an_entry_hop_is() {
     let direct = x86_cxx_frame(&image, symbols[catches]).unwrap().unwrap();
     assert_eq!(through.func_info_rva, direct.func_info_rva);
     assert_eq!(through.try_blocks.len(), direct.try_blocks.len());
+}
+
+/// `bytes` with the one run `from` in it replaced by `to`, of the same length.
+fn with(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let at: Vec<usize> = (0..=bytes.len() - from.len())
+        .filter(|&at| bytes[at..at + from.len()] == *from)
+        .collect();
+    assert_eq!(at.len(), 1, "{from:02x?} in {bytes:02x?}");
+    [&bytes[..at[0]], to, &bytes[at[0] + from.len()..]].concat()
+}
+
+/// A statically linked `_CxxThrowException` is known by what it does, and each way of
+/// not doing it is refused: the clause that rethrows then reaches no call known not to
+/// return.
+#[test]
+fn a_static_throw_is_known_by_what_it_does() {
+    let (image, symbols) = program("staticO2", &["/O2"], &[]);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-helpers");
+    let file = std::fs::read(dir.join("staticO2.exe")).unwrap();
+    let own = symbols["__CxxThrowException@8"];
+    let rethrows = symbols["?rethrows@@YAHPBD@Z"];
+    let body: Vec<u8> = image
+        .image()
+        .get(own as usize..own as usize + 0x70)
+        .unwrap()
+        .to_vec();
+    let end = body
+        .windows(8)
+        .position(|w| w == [0x5F, 0x5B, 0x8B, 0xE5, 0x5D, 0xC2, 0x08, 0x00]);
+    let end = end.expect("the body ends `pop edi; pop ebx; mov esp, ebp; pop ebp; ret 8`");
+    let body = body[..end + 8].to_vec();
+    let raise = body[end - 6..end].to_vec();
+    assert_eq!(
+        raise[..2],
+        [0xFF, 0x15],
+        "the raise is `call [slot]`: {body:02x?}"
+    );
+    let guard = body
+        .windows(8)
+        .find(|w| w[..2] == [0xFF, 0x15] && w[6..] == [0xFF, 0xD6]);
+    let guard = guard
+        .expect("the WinRT path calls through a slot, then `call esi`")
+        .to_vec();
+    let exits = |body: &[u8]| {
+        let image = patched(&file, &image_body(&image, own, body.len()), body);
+        let frame = x86_cxx_frame_in(&image, rethrows, &CxxContext::new(&image, None))
+            .unwrap()
+            .unwrap();
+        let exits: Vec<FuncletExit> = frame
+            .try_blocks
+            .iter()
+            .flat_map(|block| &block.handlers)
+            .flat_map(|handler| handler.funclet.clone().unwrap().exits)
+            .collect();
+        exits
+    };
+    let statically = |exits: &[FuncletExit]| {
+        exits
+            .iter()
+            .filter(|exit| matches!(exit, FuncletExit::NoReturnCall { iat_rva: None, .. }))
+            .count()
+    };
+    assert!(statically(&exits(&body)) > 0, "{:x?}", exits(&body));
+
+    let push = [0x6A, 0x03, 0x6A, 0x01, 0x68, 0x63, 0x73, 0x6D, 0xE0];
+    let stores = [0x89, 0x5D, 0xF8, 0x89, 0x7D, 0xFC];
+    let number = symbols["?number@@YAHPBD@Z"];
+    let call_at = own + (end - 6 - stores.len()) as u32;
+    let mut call = vec![0xE8];
+    call.extend_from_slice(&number.wrapping_sub(call_at + 5).to_le_bytes());
+    call.push(0x90);
+    let mut elsewhere = raise.clone();
+    elsewhere[2..].copy_from_slice(&guard[2..6]);
+    let refused: [(&str, Vec<u8>); 9] = [
+        // Not a C++ exception's code.
+        (
+            "code",
+            with(
+                &body,
+                &push,
+                &[0x6A, 0x03, 0x6A, 0x01, 0x68, 0x64, 0x73, 0x6D, 0xE0],
+            ),
+        ),
+        // Continuable.
+        (
+            "flags 0",
+            with(
+                &body,
+                &push,
+                &[0x6A, 0x03, 0x6A, 0x00, 0x68, 0x63, 0x73, 0x6D, 0xE0],
+            ),
+        ),
+        // The flags from an argument: push eax; push [ebp+8]; push code.
+        (
+            "flags from an argument",
+            with(
+                &body,
+                &push,
+                &[0x50, 0xFF, 0x75, 0x08, 0x68, 0x63, 0x73, 0x6D, 0xE0],
+            ),
+        ),
+        // The WinRT path returns after its call.
+        (
+            "a ret",
+            with(&body, &[0xFF, 0xD6, 0x5E], &[0xFF, 0xD6, 0xC3]),
+        ),
+        // The WinRT path jumps where it cannot be followed.
+        (
+            "an indirect jmp",
+            with(&body, &[0xFF, 0xD6, 0x5E], &[0xFF, 0xE6, 0x5E]),
+        ),
+        // The raise goes through another import slot.
+        ("another slot", with(&body, &raise, &elsewhere)),
+        // A call between the pushes and the raise leaves them unknown.
+        ("a call after the pushes", with(&body, &stores, &call)),
+        // A store through another register may land on them.
+        (
+            "a store through eax",
+            with(&body, &stores, &[0x89, 0x18, 0x90, 0x89, 0x7D, 0xFC]),
+        ),
+        // `EBP` written: the frame is no longer the prologue's.
+        (
+            "ebp written",
+            with(&body, &stores, &[0x8B, 0xEB, 0x90, 0x89, 0x7D, 0xFC]),
+        ),
+    ];
+    for (what, body) in refused {
+        let exits = exits(&body);
+        assert_eq!(statically(&exits), 0, "{what}: {exits:x?}");
+    }
+}
+
+/// The bytes of the image at `rva`.
+fn image_body(image: &PeImage, rva: u32, length: usize) -> Vec<u8> {
+    image
+        .image()
+        .get(rva as usize..rva as usize + length)
+        .unwrap()
+        .to_vec()
+}
+
+/// x64: the code and flags are proven in `ecx` and `edx` at the raise, and a call
+/// between their writes and the raise, or a flags register not set to 1, refuses.
+#[test]
+fn an_x64_static_throw_is_known_by_what_it_does() {
+    let (image, symbols) = program64("staticx64", &["/O2", "/MT"]);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-helpers");
+    let file = std::fs::read(dir.join("staticx64.exe")).unwrap();
+    let own = symbols["_CxxThrowException"];
+    let rethrows = symbols["?rethrows@@YAHPEBD@Z"];
+    let body = image_body(&image, own, 0xB0);
+    let exits = |body: &[u8]| {
+        let image = patched(&file, &image_body(&image, own, body.len()), body);
+        let context = CxxContext::new(&image, None);
+        let info = x64_cxx_func_info_in(&image, rethrows, &context)
+            .unwrap()
+            .unwrap();
+        let exits: Vec<FuncletExit> = info
+            .catch_handlers()
+            .flat_map(|handler| handler.funclet.clone().unwrap().exits)
+            .collect();
+        exits
+    };
+    let proven = |exits: &[FuncletExit]| {
+        exits
+            .iter()
+            .filter(|exit| {
+                matches!(
+                    exit,
+                    FuncletExit::NoReturnCall {
+                        iat_rva: None,
+                        basis: NoReturnBasis::RaisesCxx,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    assert!(proven(&exits(&body)) > 0, "{:x?}", exits(&body));
+
+    let flags = [0xBA, 0x01, 0x00, 0x00, 0x00];
+    let store = [0x48, 0x89, 0x5C, 0x24, 0x38];
+    let at = body
+        .windows(5)
+        .position(|w| w == store)
+        .expect("mov [rsp+38h], rbx") as u32;
+    let number = symbols["?number@@YAHPEBD@Z"];
+    let mut call = vec![0xE8];
+    call.extend_from_slice(&number.wrapping_sub(own + at + 5).to_le_bytes());
+    let refused: [(&str, Vec<u8>); 3] = [
+        (
+            "flags 0",
+            with(&body, &flags, &[0xBA, 0x00, 0x00, 0x00, 0x00]),
+        ),
+        (
+            "flags from a register",
+            with(&body, &flags, &[0x8B, 0xD7, 0x90, 0x90, 0x90]),
+        ),
+        ("a call after the arguments", with(&body, &store, &call)),
+    ];
+    for (what, body) in refused {
+        let exits = exits(&body);
+        let statically = exits
+            .iter()
+            .filter(|exit| matches!(exit, FuncletExit::NoReturnCall { iat_rva: None, .. }))
+            .count();
+        assert_eq!(statically, 0, "{what}: {exits:x?}");
+    }
+}
+
+/// The static `_CxxThrowException` of a protected game module's Engine.dll, as dumped:
+/// it copies an `EXCEPTION_RECORD` template from its code section into its frame, pushes
+/// the template's code and flags from there, and calls `RaiseException` directly at its
+/// address in the process, the dump having bound its import calls. `TEMPLATE` is where
+/// the `mov esi, imm32` names the template, `HELPER` a call it steps over, `RAISE` the
+/// raise.
+const ENGINE_THROW: [u8; 0x6E] = [
+    0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x20, 0x53, 0x8B, 0x5D, 0x08, 0x56, 0x57, 0x6A, 0x08, 0x59, 0xBE,
+    0xA0, 0xCA, 0xBA, 0x20, 0x8D, 0x7D, 0xE0, 0xF3, 0xA5, 0x8B, 0x7D, 0x0C, 0x85, 0xFF, 0x74, 0x1C,
+    0xF6, 0x07, 0x10, 0x74, 0x17, 0x8B, 0x0B, 0x83, 0xE9, 0x04, 0x51, 0x8B, 0x01, 0x8B, 0x70, 0x20,
+    0x8B, 0xCE, 0x8B, 0x78, 0x18, 0xE8, 0x0A, 0x4D, 0xFF, 0xFF, 0xFF, 0xD6, 0x89, 0x5D, 0xF8, 0x89,
+    0x7D, 0xFC, 0x85, 0xFF, 0x74, 0x0C, 0xF6, 0x07, 0x08, 0x74, 0x07, 0xC7, 0x45, 0xF4, 0x00, 0x40,
+    0x99, 0x01, 0x8D, 0x45, 0xF4, 0x50, 0xFF, 0x75, 0xF0, 0xFF, 0x75, 0xE4, 0xFF, 0x75, 0xE0, 0xE8,
+    0x41, 0x29, 0x4C, 0x55, 0x90, 0x5F, 0x5E, 0x5B, 0x8B, 0xE5, 0x5D, 0xC2, 0x08, 0x00,
+];
+const TEMPLATE: usize = 0x10;
+const HELPER: usize = 0x35;
+const RAISE: usize = 0x5F;
+/// The template at `0x20BACAA0`: code, flags, record, address, three parameters, magic.
+const ENGINE_RECORD: [u8; 32] = [
+    0x63, 0x73, 0x6D, 0xE0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x20, 0x05, 0x93, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// `bytes` with `to` written at file offset `at`.
+fn written(bytes: &[u8], at: usize, to: &[u8]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    bytes[at..at + to.len()].copy_from_slice(to);
+    bytes
+}
+
+/// Engine.dll's throw, written over this compiler's own in an `/MT` program, with its
+/// template in the code section and `RaiseException` at its address in a process whose
+/// `kernel32.dll` is this host's: the clause that rethrows ends at it, proven; and each
+/// condition the proof rests on, broken, refuses it.
+#[test]
+fn a_dumped_static_throw_with_a_bound_raise_is_known() {
+    let (image, symbols) = program("engineO2", &["/O2"], &[]);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-helpers");
+    let file = std::fs::read(dir.join("engineO2.exe")).unwrap();
+    let base = image.base() as u32;
+    let own = symbols["__CxxThrowException@8"];
+    let rethrows = symbols["?rethrows@@YAHPBD@Z"];
+    let next = *symbols.values().filter(|&&rva| rva > own).min().unwrap();
+    assert!(
+        (next - own) as usize >= ENGINE_THROW.len(),
+        "room for the body"
+    );
+    let offset_of = |rva: u32| {
+        let section = image
+            .sections()
+            .iter()
+            .find(|s| s.rva <= rva && rva < s.rva + s.mapped_size)
+            .unwrap();
+        let headers = std::fs::read(dir.join("engineO2.exe")).unwrap();
+        let pe = u32::from_le_bytes(headers[0x3C..0x40].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(headers[pe + 6..pe + 8].try_into().unwrap()) as usize;
+        let optional = u16::from_le_bytes(headers[pe + 20..pe + 22].try_into().unwrap()) as usize;
+        let table = pe + 24 + optional;
+        let raw = (0..count)
+            .map(|i| table + 40 * i)
+            .find(|&at| {
+                u32::from_le_bytes(headers[at + 12..at + 16].try_into().unwrap()) == section.rva
+            })
+            .map(|at| u32::from_le_bytes(headers[at + 20..at + 24].try_into().unwrap()))
+            .unwrap();
+        (rva - section.rva + raw) as usize
+    };
+    // A window of `kinds`, in the code section, that no relocation touches.
+    let kinds = symbols["?kinds@@YAHPBD@Z"];
+    // The sites the relocation directory names; the image is loaded at its own base,
+    // so the loader records none.
+    let (blocks, _) = relocation_blocks_typed(&image).unwrap();
+    let sites: Vec<(u16, u32)> = blocks
+        .iter()
+        .flat_map(|block| {
+            let page = block.page_rva;
+            block
+                .entries
+                .iter()
+                .map(move |&(kind, offset)| (kind, page + u32::from(offset)))
+        })
+        .filter(|&(kind, _)| kind != 0)
+        .collect();
+    let relocated =
+        |from: u32, to: u32| sites.iter().any(|&(_, site)| site < to && from < site + 8);
+    let clean = (kinds..kinds + 0x80)
+        .find(|&at| !relocated(at, at + 32))
+        .unwrap();
+    let touched = sites
+        .iter()
+        .filter(|&&(kind, site)| kind == 3 && image.is_code_rva(site))
+        .map(|&(_, site)| site - 4)
+        .find(|&at| {
+            let clear_of = |from: u32, to: u32| at + 40 < from || at > to;
+            clear_of(own, next + 8) && clear_of(rethrows, rethrows + 0x100)
+        })
+        .expect("the code holds an address the loader relocates");
+    let writable = image
+        .sections()
+        .iter()
+        .find(|s| s.permission.contains(Permission::WRITE))
+        .map(|s| s.rva)
+        .unwrap();
+    let writable = (writable..writable + 0x100)
+        .find(|&at| !relocated(at, at + 32))
+        .unwrap();
+
+    // This host's kernel32, at a base of the process's choosing.
+    let kernel = std::fs::read(r"C:\Windows\SysWOW64\kernel32.dll").unwrap();
+    let kernel = PeImage::load(&kernel).unwrap();
+    let exports = read_pe_exports(&kernel).unwrap();
+    let raise = exports
+        .iter()
+        .find_map(|export| match export.target {
+            PeExportTarget::Address { rva } if export.is_named("RaiseException") => Some(rva),
+            _ => None,
+        })
+        .expect("kernel32 exports RaiseException");
+    let kernel_base = 0x7700_0000u64;
+    let module = |name: &str| ModuleInfo {
+        name: name.into(),
+        base_address: kernel_base,
+        size: 0x10_0000,
+        path: None,
+    };
+    let exports_of = move |at: u64| (at == kernel_base).then(|| exports.clone());
+
+    let body = |template: u32, raise_to: u64| {
+        let mut body = ENGINE_THROW.to_vec();
+        body[TEMPLATE..TEMPLATE + 4].copy_from_slice(&(base + template).to_le_bytes());
+        let number = symbols["?number@@YAHPBD@Z"];
+        let helper = number.wrapping_sub(own + HELPER as u32 + 5);
+        body[HELPER + 1..HELPER + 5].copy_from_slice(&helper.to_le_bytes());
+        let after = u64::from(base + own) + RAISE as u64 + 5;
+        let rel = (raise_to.wrapping_sub(after)) as u32;
+        body[RAISE + 1..RAISE + 5].copy_from_slice(&rel.to_le_bytes());
+        body
+    };
+    let raise_at = kernel_base + u64::from(raise);
+    let ends = |body: &[u8], template_at: u32, record: &[u8], kernel: &str| {
+        let bytes = written(&file, offset_of(own), body);
+        let bytes = written(&bytes, offset_of(template_at), record);
+        let image = PeImage::load(&bytes).unwrap();
+        let modules = [module(kernel)];
+        let context = CxxContext::new(&image, None).with_process(&modules, &exports_of);
+        let frame = x86_cxx_frame_in(&image, rethrows, &context)
+            .unwrap()
+            .unwrap();
+        let exits: Vec<FuncletExit> = frame
+            .try_blocks
+            .iter()
+            .flat_map(|block| &block.handlers)
+            .flat_map(|handler| handler.funclet.clone().unwrap().exits)
+            .collect();
+        exits
+            .iter()
+            .filter_map(|exit| match exit {
+                FuncletExit::NoReturnCall {
+                    iat_rva: None,
+                    target,
+                    basis,
+                    ..
+                } if *target == own => Some(*basis),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let proven = BTreeSet::from([NoReturnBasis::RaisesCxx]);
+    let engine = body(clean, raise_at);
+    assert_eq!(ends(&engine, clean, &ENGINE_RECORD, "KERNEL32.DLL"), proven);
+    assert_eq!(
+        ends(
+            &engine,
+            clean,
+            &ENGINE_RECORD,
+            r"C:\Windows\SysWOW64\kernel32.dll"
+        ),
+        proven
+    );
+
+    let none = BTreeSet::new();
+    let mut not_cxx = ENGINE_RECORD;
+    not_cxx[0] = 0x64;
+    let mut continuable = ENGINE_RECORD;
+    continuable[4] = 0;
+    // What is broken, the body, where its template is, the template, kernel32's name.
+    type Case<'a> = (&'a str, Vec<u8>, u32, &'a [u8], &'a str);
+    let refused: [Case<'_>; 8] = [
+        (
+            "the raise in another module",
+            engine.clone(),
+            clean,
+            &ENGINE_RECORD,
+            "evil.dll",
+        ),
+        (
+            "a call elsewhere in kernel32",
+            body(clean, raise_at + 0x10),
+            clean,
+            &ENGINE_RECORD,
+            "kernel32.dll",
+        ),
+        (
+            "another code in the template",
+            engine.clone(),
+            clean,
+            &not_cxx,
+            "kernel32.dll",
+        ),
+        (
+            "flags 0 in the template",
+            engine.clone(),
+            clean,
+            &continuable,
+            "kernel32.dll",
+        ),
+        (
+            "the template in a writable section",
+            body(writable, raise_at),
+            writable,
+            &ENGINE_RECORD,
+            "kernel32.dll",
+        ),
+        (
+            "a relocation in the template",
+            body(touched, raise_at),
+            touched,
+            &ENGINE_RECORD,
+            "kernel32.dll",
+        ),
+        // mov ecx, [ebp+8]: a count that is not constant.
+        (
+            "a count from an argument",
+            with(&engine, &[0x6A, 0x08, 0x59], &[0x8B, 0x4D, 0x08]),
+            clean,
+            &ENGINE_RECORD,
+            "kernel32.dll",
+        ),
+        // mov [ebp-1Ch], ebx: the flags overwritten between the copy and the push.
+        (
+            "the flags overwritten",
+            with(&engine, &[0x89, 0x5D, 0xF8], &[0x89, 0x5D, 0xE4]),
+            clean,
+            &ENGINE_RECORD,
+            "kernel32.dll",
+        ),
+    ];
+    for (what, body, template, record, kernel) in refused {
+        assert_eq!(ends(&body, template, record, kernel), none, "{what}");
+    }
 }

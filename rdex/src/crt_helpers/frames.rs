@@ -10,14 +10,15 @@ use remu64::Register;
 use remu64::cpu::FpuState;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, OnceLock};
 
 use super::{CrtHelpers, GprSet};
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint};
 use crate::parsed_image::ParsedImage;
 use crate::pe_cxx_eh::{
-    CxxFuncInfo, HandlerTargetKind, PeCxxEhError, PrologForm, RecordAt, RecordBase, RecordGap,
-    RecordPlace, TargetGap, X86CxxFrame, cxx_func_info_of_typed, find_continuations,
-    find_x64_continuations, x86_cxx_frame,
+    CxxFuncInfo, HandlerTargetKind, NoReturnBasis, PeCxxEhError, PrologForm, RecordAt, RecordBase,
+    RecordGap, RecordPlace, TargetGap, ThrowSites, X86CxxFrame, cxx_func_info_of_typed,
+    find_continuations, find_x64_continuations, x86_cxx_frame,
 };
 use crate::pe_exception::{
     PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
@@ -26,6 +27,8 @@ use crate::pe_exception::{
 use crate::pe_exports::{PeExportTarget, read_pe_exports};
 use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, read_pe_imports_typed};
+use crate::pe_imports_rebuild::ExportsOf;
+use crate::process_trait::ModuleInfo;
 use crate::sandbox::{Ending, GPRS, Run, Sandbox, SandboxError, Spec};
 
 /// An x86 function that sets up or takes down its caller's exception frame.
@@ -128,12 +131,30 @@ pub fn x86_cxx_frame_with(
     Ok(Some(frame))
 }
 
+/// Whether `library` is where `RaiseException` lives: `kernel32`, `kernelbase`, or the
+/// api-set contract that hosts it (`api-ms-win-core-errorhandling-*`).
+fn raises_from(library: &str) -> bool {
+    let library = library.to_ascii_lowercase();
+    matches!(library.as_str(), "kernel32.dll" | "kernelbase.dll")
+        || library.starts_with("api-ms-win-core-errorhandling-")
+}
+
 /// What [`x86_cxx_frame_in`] and [`x64_cxx_func_info_in`] join a function's C++
 /// exception data with, read once per image.
 pub struct CxxContext<'a> {
     helpers: Option<&'a CrtHelpers>,
     /// The import slots of `_CxxThrowException`, which does not return.
     throws: BTreeSet<u32>,
+    /// The import slots of `kernel32!RaiseException`, through which a body of the image
+    /// may throw a C++ exception (a statically linked `_CxxThrowException`).
+    raises: BTreeSet<u32>,
+    /// `kernel32!RaiseException`'s addresses in the process a dump was taken of
+    /// ([`CxxContext::with_process`]).
+    raise_addresses: BTreeSet<u64>,
+    /// The bodies already judged, by RVA: why each does not return, or `None`.
+    bodies: Mutex<BTreeMap<u32, Option<NoReturnBasis>>>,
+    /// The image's relocation sites, read once when a body's template is judged.
+    relocations: OnceLock<Option<Vec<u32>>>,
     /// The library and name of each import slot, or `None` when the imports could not
     /// be read.
     imports: Option<BTreeMap<u32, (String, ImportName)>>,
@@ -164,6 +185,15 @@ impl<'a> CxxContext<'a> {
             .filter(|(_, (_, name))| matches!(name, ImportName::Named(name) if name == "_CxxThrowException"))
             .map(|(slot, _)| *slot)
             .collect();
+        let raises = imports
+            .iter()
+            .flatten()
+            .filter(|(_, (library, name))| {
+                matches!(name, ImportName::Named(name) if name == "RaiseException")
+                    && raises_from(library)
+            })
+            .map(|(slot, _)| *slot)
+            .collect();
         let exports = read_pe_exports(image)
             .unwrap_or_default()
             .into_iter()
@@ -179,6 +209,10 @@ impl<'a> CxxContext<'a> {
         CxxContext {
             helpers,
             throws,
+            raises,
+            raise_addresses: BTreeSet::new(),
+            bodies: Mutex::new(BTreeMap::new()),
+            relocations: OnceLock::new(),
             imports,
             exports,
             functions,
@@ -188,6 +222,50 @@ impl<'a> CxxContext<'a> {
 
     /// The name of the function at `va`: an export at that RVA, or the import an
     /// `FF 25` thunk there jumps through.
+    /// The context of an image taken from a process, whose calls into other modules may
+    /// have been bound to direct calls (a dump of a protected module): a direct call to
+    /// the address `kernel32!RaiseException` has in the process is a raise too.
+    /// `modules` are the process's modules, and `exports_of` gives a module's exports by
+    /// its base, as for the import rebuild; only the modules named `kernel32.dll` and
+    /// `kernelbase.dll` are asked.
+    pub fn with_process(mut self, modules: &[ModuleInfo], exports_of: &ExportsOf<'_>) -> Self {
+        for module in modules {
+            let name = module
+                .name
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&module.name);
+            if !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "kernel32.dll" | "kernelbase.dll"
+            ) {
+                continue;
+            }
+            for export in exports_of(module.base_address).unwrap_or_default() {
+                let named = export.name.as_deref() == Some("RaiseException")
+                    || export.aliases.iter().any(|alias| alias == "RaiseException");
+                if let (true, PeExportTarget::Address { rva }) = (named, export.target)
+                    && let Some(address) = module.base_address.checked_add(u64::from(rva))
+                {
+                    self.raise_addresses.insert(address);
+                }
+            }
+        }
+        self.bodies = Mutex::new(BTreeMap::new());
+        self
+    }
+
+    /// What a clause walk learns which calls throw from.
+    fn throw_sites(&self) -> ThrowSites<'_> {
+        ThrowSites {
+            imports: &self.throws,
+            raises: &self.raises,
+            raise_addresses: &self.raise_addresses,
+            bodies: &self.bodies,
+            relocations: &self.relocations,
+        }
+    }
+
     fn name_at(&self, image: &PeImage, va: u64) -> Option<String> {
         let rva = u32::try_from(va.checked_sub(image.base())?).ok()?;
         if let Some(name) = self.exports.get(&rva) {
@@ -304,7 +382,7 @@ pub fn x64_cxx_func_info_in(
         CxxFuncInfo::V4(info) => &mut info.try_blocks,
     };
     let bound = |rva: u32| context.parts.get(&rva).cloned();
-    find_x64_continuations(image, try_blocks, &context.throws, &bound);
+    find_x64_continuations(image, try_blocks, &context.throw_sites(), &bound);
     Ok(Some(func_info))
 }
 
@@ -318,8 +396,9 @@ pub fn x86_cxx_frame_in(
     let Some(mut frame) = x86_cxx_frame_with(image, function_rva, context.helpers)? else {
         return Ok(None);
     };
-    if !context.throws.is_empty() {
-        find_continuations(image, &mut frame.try_blocks, &context.throws);
+    let throws = context.throw_sites();
+    if !throws.is_empty() {
+        find_continuations(image, &mut frame.try_blocks, &throws);
     }
     let target = &mut frame.handler_target;
     if let HandlerTargetKind::Unknown {
@@ -639,5 +718,33 @@ pub(super) fn observe(
         Ok(effect) => Ok((effect, runner.spent)),
         Err(Stop::Cancelled) => Err(Cancelled),
         Err(Stop::NotRun) => Ok((None, runner.spent)),
+    }
+}
+
+#[cfg(test)]
+mod raise_tests {
+    use super::raises_from;
+
+    /// Only the libraries `RaiseException` lives in give a slot a body may throw
+    /// through; a same-named import from anywhere else is not one.
+    #[test]
+    fn raise_exception_counts_only_from_where_it_lives() {
+        for library in [
+            "KERNEL32.dll",
+            "kernel32.dll",
+            "KernelBase.dll",
+            "api-ms-win-core-errorhandling-l1-1-0.dll",
+            "API-MS-WIN-CORE-ERRORHANDLING-L1-1-3.DLL",
+        ] {
+            assert!(raises_from(library), "{library}");
+        }
+        for library in [
+            "ntdll.dll",
+            "evil.dll",
+            "kernel32.dll.bak",
+            "api-ms-win-core-heap-l1-1-0.dll",
+        ] {
+            assert!(!raises_from(library), "{library}");
+        }
     }
 }

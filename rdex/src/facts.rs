@@ -482,6 +482,9 @@
 //! * **Since version 49:** [`CatchHandler::caught`], what a `catch` clause catches as its
 //!   descriptor names it ([`CaughtType`], [`CaughtTypeGap`]), and its adjectives one by one
 //!   ([`CatchAdjectives`], `CatchHandler::adjectives_decoded`).
+//! * **Since version 50:** [`NoReturnBasis`], why a call a clause walk ends at does not
+//!   return: the import `_CxxThrowException`, or a body of the image that raises a C++
+//!   exception non-continuably (a statically linked `_CxxThrowException`).
 //! * **What is not in it:** the test hooks `cancel::reaper_backlog`,
 //!   `cancel::stall_reaper` and `cancel::asked_by_a_wait` (`#[doc(hidden)]`, task R8 fix round 3: not
 //!   supported items, no facts version guards them), the two x86 discovery seams
@@ -541,8 +544,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 49);`.
-pub const FACTS_VERSION: u32 = 49;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 50);`.
+pub const FACTS_VERSION: u32 = 50;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -869,8 +872,8 @@ pub use crate::limits::{MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEP
 // ── The C++ exception data of an x86 function ───────────────────────────────────────
 pub use crate::pe_cxx_eh::{
     CatchAdjectives, CatchFunclet, CatchHandler, CaughtType, CaughtTypeGap, ContinuationGap,
-    Continuations, FuncletExit, HOPS, HandlerTargetKind, PeCxxEhError, PrologForm, RecordAt,
-    RecordBase, RecordGap, RecordPlace, TargetGap, TryBlock, UnwindAction, UnwindEntry,
+    Continuations, FuncletExit, HOPS, HandlerTargetKind, NoReturnBasis, PeCxxEhError, PrologForm,
+    RecordAt, RecordBase, RecordGap, RecordPlace, TargetGap, TryBlock, UnwindAction, UnwindEntry,
     UnwindFunclet, UnwindFuncletKind, X86CxxFrame, X86EhProlog, X86HandlerTarget, x86_cxx_frame,
 };
 

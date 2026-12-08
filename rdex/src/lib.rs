@@ -330,12 +330,12 @@ pub use pe_cxx_eh::{
     CatchAdjectives, CatchFunclet, CatchHandler, CaughtType, CaughtTypeGap, ContinuationGap,
     Continuations, CxxFuncInfo, CxxHandlerKind, FuncInfo3, FuncInfo4, FuncletExit, HOPS,
     HandlerTargetKind, IpToState, Layout, MAX_CXX_EH_HANDLERS, MAX_CXX_EH_IP_ENTRIES,
-    MAX_CXX_EH_SEGMENTS, MAX_CXX_EH_STATES, MAX_CXX_EH_TRY_BLOCKS, PeCxxEhError, PrologForm,
-    RecordAt, RecordBase, RecordGap, RecordPlace, SeparatedSegment, TargetGap, TryBlock,
-    UnwindAction, UnwindEntry, UnwindFunclet, UnwindFuncletKind, X86CxxFrame, X86EhProlog,
-    X86EhThunk, X86HandlerTarget, cxx_func_info_of, cxx_func_info_of_typed, read_cxx_func_info,
-    read_cxx_func_info_typed, read_func_info3, read_func_info3_typed, read_func_info4,
-    read_func_info4_typed, x86_cxx_frame, x86_eh_thunk,
+    MAX_CXX_EH_SEGMENTS, MAX_CXX_EH_STATES, MAX_CXX_EH_TRY_BLOCKS, NoReturnBasis, PeCxxEhError,
+    PrologForm, RecordAt, RecordBase, RecordGap, RecordPlace, SeparatedSegment, TargetGap,
+    TryBlock, UnwindAction, UnwindEntry, UnwindFunclet, UnwindFuncletKind, X86CxxFrame,
+    X86EhProlog, X86EhThunk, X86HandlerTarget, cxx_func_info_of, cxx_func_info_of_typed,
+    read_cxx_func_info, read_cxx_func_info_typed, read_func_info3, read_func_info3_typed,
+    read_func_info4, read_func_info4_typed, x86_cxx_frame, x86_eh_thunk,
 };
 pub use pe_exception::{
     identify_handler_by_code, resolve_handler_kind, resolve_handler_kind_with_evidence,

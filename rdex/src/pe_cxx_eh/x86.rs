@@ -1,6 +1,7 @@
 //! The C++ exception data of an x86 function, found from the function.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
@@ -13,6 +14,8 @@ use super::{
 };
 use crate::pe_image::PeImage;
 use crate::pe_imports::ImportName;
+
+mod static_throw;
 
 /// An x86 function's C++ exception data ([`x86_cxx_frame`]).
 #[non_exhaustive]
@@ -537,7 +540,7 @@ pub fn x86_cxx_frame(
             Err(error) => return Err(error),
         };
         let mut try_blocks = func_info.try_blocks;
-        find_continuations(image, &mut try_blocks, &BTreeSet::new());
+        find_continuations(image, &mut try_blocks, &NO_THROWS);
         let prolog = match instruction.code() {
             Code::Pushd_imm32 => inline(image, &seen, at),
             _ => helper(image, at),
@@ -764,18 +767,21 @@ pub enum FuncletExit {
         /// not set it to a constant.
         value: Option<u32>,
     },
-    /// A call that is known not to return. Today that is a call to the import
-    /// `_CxxThrowException`, which only [`crate::crt_helpers::x86_cxx_frame_in`] and
-    /// [`crate::crt_helpers::x64_cxx_func_info_in`] name; any other call is taken to
-    /// return.
+    /// A call that is known not to return: to the import `_CxxThrowException`, or to a
+    /// body of the image that raises a C++ exception non-continuably (a statically linked
+    /// `_CxxThrowException`). Only [`crate::crt_helpers::x86_cxx_frame_in`] and
+    /// [`crate::crt_helpers::x64_cxx_func_info_in`] name them; any other call is taken
+    /// to return.
     #[non_exhaustive]
     NoReturnCall {
         /// The call.
         at: u32,
         /// What it calls: the body after any hop, or the slot of a `call [slot]`.
         target: u32,
-        /// The import slot it goes through.
+        /// The import slot it goes through; `None` for a body of the image.
         iat_rva: Option<u32>,
+        /// Why it does not return.
+        basis: NoReturnBasis,
     },
     /// `int3`, `ud2` or another trap.
     #[non_exhaustive]
@@ -822,12 +828,90 @@ impl FuncletExit {
     }
 }
 
+/// Why a call does not return ([`FuncletExit::NoReturnCall`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum NoReturnBasis {
+    /// It calls the import `_CxxThrowException`.
+    ImportedThrow,
+    /// It calls a body of the image every path of which, before any `ret`, calls
+    /// `kernel32!RaiseException` with the proven constants `0xE06D7363` (a C++
+    /// exception) and `EXCEPTION_NONCONTINUABLE`: a statically linked
+    /// `_CxxThrowException`. A non-continuable raise never returns normally.
+    RaisesCxx,
+    /// The same, where a store through `EBP` between the pushes of the raise's
+    /// arguments and the raise was taken to miss them because it lies in the frame the
+    /// body's prologue reserved (`push ebp; mov ebp, esp; sub esp, L`, `EBP` never
+    /// written since): an assumption that `ESP` stays at or below `EBP - L`, made
+    /// where a call of unknown stack effect left `ESP` unknown.
+    RaisesCxxAssumingEspBelowFrame,
+}
+
+/// Where a clause walk learns which calls throw: the import slots of
+/// `_CxxThrowException`, the import slots of `kernel32!RaiseException` a body of the
+/// image may throw through, and the bodies already judged.
+pub(crate) struct ThrowSites<'a> {
+    pub(crate) imports: &'a BTreeSet<u32>,
+    pub(crate) raises: &'a BTreeSet<u32>,
+    /// `kernel32!RaiseException`'s addresses in the process a dump was taken of, for a
+    /// call bound directly to it.
+    pub(crate) raise_addresses: &'a BTreeSet<u64>,
+    pub(crate) bodies: &'a Mutex<BTreeMap<u32, Option<NoReturnBasis>>>,
+    /// The image's relocation sites, read once when a body's template is judged.
+    pub(crate) relocations: &'a OnceLock<Option<Vec<u32>>>,
+}
+
+impl ThrowSites<'_> {
+    /// Whether no call can be known to throw.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.imports.is_empty() && self.raises.is_empty() && self.raise_addresses.is_empty()
+    }
+
+    /// Why the body at `body` does not return, judged once.
+    fn body(&self, image: &PeImage, body: u32, bits: u32) -> Option<NoReturnBasis> {
+        if let Some(known) = self
+            .bodies
+            .lock()
+            .ok()
+            .and_then(|bodies| bodies.get(&body).copied())
+        {
+            return known;
+        }
+        let raise = static_throw::Raise {
+            slots: self.raises,
+            addresses: self.raise_addresses,
+            relocations: self.relocations,
+        };
+        let basis = static_throw::raises_cxx(image, body, &raise, bits);
+        if let Ok(mut bodies) = self.bodies.lock() {
+            bodies.insert(body, basis);
+        }
+        basis
+    }
+}
+
+static NO_SLOTS: BTreeSet<u32> = BTreeSet::new();
+static NO_ADDRESSES: BTreeSet<u64> = BTreeSet::new();
+// Never read: with no raise known, no body is judged.
+static NO_RELOCATIONS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+static NO_BODIES: Mutex<BTreeMap<u32, Option<NoReturnBasis>>> = Mutex::new(BTreeMap::new());
+
+/// Sites that know no throw.
+pub(crate) const NO_THROWS: ThrowSites<'static> = ThrowSites {
+    imports: &NO_SLOTS,
+    raises: &NO_SLOTS,
+    raise_addresses: &NO_ADDRESSES,
+    bodies: &NO_BODIES,
+    relocations: &NO_RELOCATIONS,
+};
+
 /// Give each `catch` clause its walk: the addresses its code returns in `eax`, and
-/// its extent and exits. A call into an import slot in `throws` does not return.
+/// its extent and exits. A call that `throws` knows to throw does not return.
 pub(crate) fn find_continuations(
     image: &PeImage,
     try_blocks: &mut [TryBlock],
-    throws: &BTreeSet<u32>,
+    throws: &ThrowSites<'_>,
 ) {
     let starts = clause_starts(try_blocks);
     let mut left = CATCHES;
@@ -858,7 +942,7 @@ pub(crate) fn find_continuations(
 pub(crate) fn find_x64_continuations(
     image: &PeImage,
     try_blocks: &mut [TryBlock],
-    throws: &BTreeSet<u32>,
+    throws: &ThrowSites<'_>,
     bound: &dyn Fn(u32) -> Option<Vec<(u32, u32)>>,
 ) {
     let starts = clause_starts(try_blocks);
@@ -994,13 +1078,14 @@ fn continuations_of(walk: &Walk, recorded: Option<&[u32]>) -> (Continuations, Ve
     (continuations, unreached)
 }
 
-/// The import slot a call goes through, and its target, when the slot is in `throws`.
+/// What a call that does not return calls, the import slot it goes through, and why
+/// it does not return; `None` for a call `throws` does not know to throw.
 fn throwing_call(
     image: &PeImage,
     call: &Instruction,
-    throws: &BTreeSet<u32>,
+    throws: &ThrowSites<'_>,
     bits: u32,
-) -> Option<(u32, u32)> {
+) -> Option<(u32, Option<u32>, NoReturnBasis)> {
     if throws.is_empty() {
         return None;
     }
@@ -1022,15 +1107,22 @@ fn throwing_call(
     let code = call.code();
     if code == through {
         let slot = slot_of(call)?;
-        return throws.contains(&slot).then_some((slot, slot));
+        let imported = throws.imports.contains(&slot);
+        return imported.then_some((slot, Some(slot), NoReturnBasis::ImportedThrow));
     }
     if code != near {
         return None;
     }
     let body = follow_in(image, call.near_branch_target() as u32, bits).ok()?;
     let jump = decode_in(image, body, bits)?;
-    let slot = (jump.code() == stub).then(|| slot_of(&jump)).flatten()?;
-    throws.contains(&slot).then_some((body, slot))
+    if jump.code() == stub {
+        let slot = slot_of(&jump)?;
+        let imported = throws.imports.contains(&slot);
+        return imported.then_some((body, Some(slot), NoReturnBasis::ImportedThrow));
+    }
+    throws
+        .body(image, body, bits)
+        .map(|basis| (body, None, basis))
 }
 
 /// What `instruction` leaves in `eax` (`rax` in 64-bit code), given `held` before it.
@@ -1090,7 +1182,7 @@ fn walk_clause(
     start: u32,
     starts: &BTreeSet<u32>,
     left: &mut usize,
-    throws: &BTreeSet<u32>,
+    throws: &ThrowSites<'_>,
     code: &ClauseCode<'_>,
 ) -> Walk {
     let mut info = InstructionInfoFactory::new();
@@ -1146,11 +1238,12 @@ fn walk_clause(
             }
             FlowControl::Call | FlowControl::IndirectCall => {
                 match throwing_call(image, &instruction, throws, code.bits) {
-                    Some((target, slot)) => {
+                    Some((target, iat_rva, basis)) => {
                         exits.insert(ExitKey(FuncletExit::NoReturnCall {
                             at,
                             target,
-                            iat_rva: Some(slot),
+                            iat_rva,
+                            basis,
                         }));
                     }
                     None => paths.push((next, None, true)),
