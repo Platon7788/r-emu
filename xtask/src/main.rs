@@ -54,6 +54,7 @@ mod job;
 mod mutants;
 mod probe_reach;
 mod test_support;
+mod testfloat_witness;
 mod util;
 mod worktrees;
 
@@ -139,6 +140,15 @@ fn usage() {
          \x20           the compiler witness tests/compiler_witness.rs reads.\n\
          \x20           Deliberately NOT part of `gate`: it needs Visual Studio;\n\
          \x20           the gate reads the committed cl.tsv.\n\
+         \x20 testfloat-witness\n\
+         \x20           build Berkeley TestFloat's testfloat_gen with cl.exe from\n\
+         \x20           `--clones <dir>` (berkeley-softfloat-3, berkeley-testfloat-3)\n\
+         \x20           and write remu64/tests/testfloat/extF80.witness, the cases\n\
+         \x20           tests/x87_testfloat_test.rs drives through the engine.\n\
+         \x20           `--stride 1 --out <file>` writes the whole level-1 set for\n\
+         \x20           an off-line run (REMU64_TESTFLOAT_WITNESS=<file>).\n\
+         \x20           Deliberately NOT part of `gate`: it needs Visual Studio;\n\
+         \x20           the gate replays the committed witness.\n\
          \x20 dump-corpus\n\
          \x20           park the heap witnesses (x64, WOW64 x86, x64 segment heap)\n\
          \x20           with their known object set, dump each with every writer\n\
@@ -291,6 +301,7 @@ fn main() -> ExitCode {
         Some("demangle-eval") => run_demangle_eval(&args[1..]),
         // No arguments; cl.exe from CL_EXE or vswhere. Task DEMANGLE-UNDNAME.
         Some("demangle-witness") => run_demangle_witness(&args[1..]),
+        Some("testfloat-witness") => testfloat_witness::run_testfloat_witness(&args[1..]),
         // No arguments; cl.exe through vcvarsall. Task CLASS-EVAL.
         Some("class-witness") => run_class_witness(&args[1..]),
         // Forwards `--witness`, `--corpus`, `--census`, `--record`,

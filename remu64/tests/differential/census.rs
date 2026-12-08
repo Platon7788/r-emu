@@ -3814,7 +3814,8 @@ fn hand_written_census() -> &'static HandWritten {
 /// All 175 eligible binaries ran on the 9cdbf7f6-based complete census.
 /// Includes the new gather partial-state, x87 fault FIP, and fetch geometry suites.
 /// 179 with `tests/x87_host_matrix.rs`.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 179;
+/// 180 with `tests/x87_testfloat_test.rs` (task x87 4.2), raised in the commit that adds it.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 180;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///

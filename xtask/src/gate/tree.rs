@@ -81,6 +81,9 @@ const DIGESTED_EXTENSIONS: &[&str] = &[
     // CLASS-EVAL). The witness binaries are `bin`, their truth and the
     // manifest `tsv`, the pinned figures `expected`, all above.
     "csv",
+    // `remu64/tests/testfloat/extF80.witness`: Berkeley TestFloat's cases, which
+    // `tests/x87_testfloat_test.rs` reads at run time (task x87 4.2).
+    "witness",
 ];
 
 /// The inputs that decide the result and sit **outside** [`DIGESTED_ROOTS`], as
