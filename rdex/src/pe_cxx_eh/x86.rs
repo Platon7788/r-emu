@@ -477,7 +477,9 @@ fn code_immediate(image: &PeImage, instruction: &Instruction) -> Option<u32> {
 
 /// The C++ exception data of the x86 function that starts at `function_rva`:
 /// its prologue names its handler, and the handler names the data. `None`
-/// when the prologue names no such handler, or the image is not x86.
+/// when the prologue names no such handler, or the image is not x86. A jump is
+/// followed only as the function's first instruction, so a function that ends in a
+/// jump to another one is not given that one's frame.
 pub fn x86_cxx_frame(
     image: &PeImage,
     function_rva: u32,
@@ -496,7 +498,10 @@ pub fn x86_cxx_frame(
         at = instruction.next_ip() as u32;
         match instruction.flow_control() {
             FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {}
-            FlowControl::UnconditionalBranch => {
+            // Only a function that begins with a jump (an incremental linker's hop) is
+            // followed: a jump after other work is a tail call, and the frame it lands
+            // in is its target's, not this function's.
+            FlowControl::UnconditionalBranch if seen.len() == 1 => {
                 at = instruction.near_branch_target() as u32;
             }
             _ => break,

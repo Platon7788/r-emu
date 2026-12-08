@@ -119,10 +119,22 @@ __declspec(noinline) int kinds(const char *text) {
     }
 }
 
+/* Two functions that end in a jump to `catches`: neither builds a frame. */
+__declspec(noinline) int tail_bare(const char *text) {
+    return catches(text + 1);
+}
+
+__declspec(noinline) int tail_framed(const char *text) {
+    volatile char local[8];
+    local[0] = *text;
+    return catches(text + local[0] % 2);
+}
+
 int main(int argc, char **argv) {
     printf("%d %d %d\n", catches(argv[argc - 1]), guarded(argv[0]), structured(argv[argc]));
     printf("%d %d\n", rethrows(argv[0]), forks(argv[0]));
     printf("%d %d\n", branch_state(argv[0], argc), loops(argv[0], argc));
     printf("%d\n", kinds(argv[0]));
+    printf("%d %d\n", tail_bare(argv[0]), tail_framed(argv[0]));
     return 0;
 }

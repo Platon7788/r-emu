@@ -944,3 +944,77 @@ fn a_clause_says_what_it_catches() {
     );
     assert!(not_one, "{by_value:x?}");
 }
+
+/// The `jmp rel32` in the first `limit` bytes at `rva` that goes to `target`.
+fn jumps_to(image: &PeImage, rva: u32, limit: u32, target: u32) -> bool {
+    let code = image
+        .image()
+        .get(rva as usize..(rva + limit) as usize)
+        .unwrap()
+        .to_vec();
+    (0..code.len().saturating_sub(4)).any(|at| {
+        let rel = i32::from_le_bytes(code[at + 1..at + 5].try_into().unwrap());
+        code[at] == 0xE9 && (rva + at as u32 + 5).wrapping_add(rel as u32) == target
+    })
+}
+
+/// A function that ends in a jump to a frame is not that frame; an incremental
+/// linker's hop, a jump as a function's first instruction, is followed to it.
+#[test]
+fn a_tail_jump_is_not_a_frame_and_an_entry_hop_is() {
+    let catches = "?catches@@YAHPBD@Z";
+    let (image, symbols) = program("tailO2", &["/O2"], &[]);
+    let target = symbols[catches];
+    x86_cxx_frame(&image, target)
+        .unwrap()
+        .expect("catches is a frame");
+    for function in ["?tail_bare@@YAHPBD@Z", "?tail_framed@@YAHPBD@Z"] {
+        let rva = symbols[function];
+        assert!(
+            jumps_to(&image, rva, 64, target),
+            "{function} tail-calls {catches}"
+        );
+        let frame = x86_cxx_frame(&image, rva).unwrap();
+        assert!(frame.is_none(), "{function}: {frame:x?}");
+    }
+
+    // The shape of a protected game module's thunk, written over `tail_framed`:
+    // push ebp; mov ebp, esp; mov edx, [ebp+0Ch]; mov ecx, [ebp+8]; pop ebp; jmp catches
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-helpers");
+    let bytes = std::fs::read(dir.join("tailO2.exe")).unwrap();
+    let rva = symbols["?tail_framed@@YAHPBD@Z"];
+    let own: Vec<u8> = image
+        .image()
+        .get(rva as usize..rva as usize + 40)
+        .unwrap()
+        .to_vec();
+    let rel = target.wrapping_sub(rva + 15).to_le_bytes();
+    let mut thunk = vec![
+        0x55, 0x8B, 0xEC, 0x8B, 0x55, 0x0C, 0x8B, 0x4D, 0x08, 0x5D, 0xE9,
+    ];
+    thunk.extend_from_slice(&rel);
+    thunk.resize(own.len(), 0xCC);
+    let image = patched(&bytes, &own, &thunk);
+    assert!(jumps_to(&image, rva, 16, target));
+    let frame = x86_cxx_frame(&image, rva).unwrap();
+    assert!(frame.is_none(), "pop ebp; jmp: {frame:x?}");
+
+    let (image, symbols) = program("tailILT", &["/O2"], &["/INCREMENTAL"]);
+    // The map does not name the hops; the linker lays them as a table of `jmp rel32`
+    // at the start of the code, before every function.
+    let target = symbols[catches];
+    let first = *symbols
+        .values()
+        .filter(|&&rva| rva >= 0x1000)
+        .min()
+        .unwrap();
+    let hop = (0x1000..first.min(target))
+        .find(|&rva| jumps_to(&image, rva, 5, target))
+        .expect("an incremental link lays a hop for catches");
+    let through = x86_cxx_frame(&image, hop)
+        .unwrap()
+        .expect("the hop is followed");
+    let direct = x86_cxx_frame(&image, symbols[catches]).unwrap().unwrap();
+    assert_eq!(through.func_info_rva, direct.func_info_rva);
+    assert_eq!(through.try_blocks.len(), direct.try_blocks.len());
+}
