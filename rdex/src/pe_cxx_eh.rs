@@ -355,6 +355,186 @@ pub struct CatchHandler {
     /// [`crate::crt_helpers::x64_cxx_func_info_in`] walked it: its extent and exits,
     /// from the same walk as its continuations. `None` from any other reader.
     pub funclet: Option<CatchFunclet>,
+    /// What the clause catches, as its `TypeDescriptor` names it. Every FuncInfo reader
+    /// gives it; `None` only from [`CatchHandler::new`].
+    pub caught: Option<CaughtType>,
+}
+
+/// What a `catch` clause catches ([`CatchHandler::caught`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CaughtType {
+    /// `catch(...)`: the clause names no type descriptor.
+    Any,
+    /// The type its descriptor names.
+    #[non_exhaustive]
+    Type {
+        /// The descriptor, as an RVA.
+        descriptor_rva: u32,
+        /// The descriptor's name bytes: `.?AVexception@std@@`, `.H`, `.PAD`.
+        raw_name: String,
+        /// The name demangled as rdex names a descriptor (`class std::exception`,
+        /// `int`, `char *`): the keyword or the `*` says what kind of type it is.
+        /// `None` when the demangler refuses it.
+        name: Option<String>,
+    },
+    /// The descriptor could not be read as one, and why.
+    #[non_exhaustive]
+    Unknown {
+        /// The descriptor, as an RVA.
+        descriptor_rva: u32,
+        /// Why.
+        reason: CaughtTypeGap,
+    },
+}
+
+/// Why a [`CaughtType`] is [`CaughtType::Unknown`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CaughtTypeGap {
+    /// The memory does not hold the descriptor's name.
+    Unreadable,
+    /// The bytes there are not a descriptor's name: it begins with `.` and is text.
+    NotADescriptor,
+    /// No terminating zero within [`crate::limits::MAX_MSVC_MANGLED_LENGTH`] bytes.
+    NameTooLong,
+}
+
+/// A clause's `HT_*` adjectives, one by one ([`CatchHandler::adjectives_decoded`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CatchAdjectives {
+    /// `HT_IsConst`.
+    pub is_const: bool,
+    /// `HT_IsVolatile`.
+    pub is_volatile: bool,
+    /// `HT_IsUnaligned`.
+    pub is_unaligned: bool,
+    /// `HT_IsReference`: the object is caught by reference.
+    pub is_reference: bool,
+    /// `HT_IsResumable`.
+    pub is_resumable: bool,
+    /// `HT_IsStdDotDot`: a standard `catch(...)`, which catches C++ exceptions only.
+    pub is_std_dot_dot: bool,
+    /// `HT_IsBadAllocCompat`.
+    pub is_bad_alloc_compat: bool,
+    /// `HT_IsComplusEh`.
+    pub is_complus: bool,
+    /// The bits no `HT_*` names.
+    pub other: u32,
+}
+
+impl CatchAdjectives {
+    /// The adjectives `bits` hold.
+    pub fn of(bits: u32) -> Self {
+        let named = HT_IS_CONST
+            | HT_IS_VOLATILE
+            | HT_IS_UNALIGNED
+            | HT_IS_REFERENCE
+            | HT_IS_RESUMABLE
+            | HT_IS_STD_DOT_DOT
+            | HT_IS_BAD_ALLOC_COMPAT
+            | HT_IS_COMPLUS_EH;
+        CatchAdjectives {
+            is_const: bits & HT_IS_CONST != 0,
+            is_volatile: bits & HT_IS_VOLATILE != 0,
+            is_unaligned: bits & HT_IS_UNALIGNED != 0,
+            is_reference: bits & HT_IS_REFERENCE != 0,
+            is_resumable: bits & HT_IS_RESUMABLE != 0,
+            is_std_dot_dot: bits & HT_IS_STD_DOT_DOT != 0,
+            is_bad_alloc_compat: bits & HT_IS_BAD_ALLOC_COMPAT != 0,
+            is_complus: bits & HT_IS_COMPLUS_EH != 0,
+            other: bits & !named,
+        }
+    }
+}
+
+/// What the clause whose descriptor is at `descriptor_rva` catches: the name after
+/// the descriptor's two pointers (`pVFTable`, `spare`), `pointer_bytes` wide each.
+fn caught_type(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    descriptor_rva: u32,
+    pointer_bytes: u64,
+) -> CaughtType {
+    if descriptor_rva == 0 {
+        return CaughtType::Any;
+    }
+    let unknown = |reason| CaughtType::Unknown {
+        descriptor_rva,
+        reason,
+    };
+    let Some(start) = base
+        .checked_add(u64::from(descriptor_rva))
+        .and_then(|address| address.checked_add(2 * pointer_bytes))
+    else {
+        return unknown(CaughtTypeGap::Unreadable);
+    };
+    // Read in pieces, so a short name near the end of a region is still read.
+    const PIECE: usize = 64;
+    let mut name = Vec::new();
+    loop {
+        if name.len() > crate::limits::MAX_MSVC_MANGLED_LENGTH {
+            return unknown(CaughtTypeGap::NameTooLong);
+        }
+        let Some(at) = start.checked_add(name.len() as u64) else {
+            return unknown(CaughtTypeGap::Unreadable);
+        };
+        let mut piece = [0u8; PIECE];
+        let read = match memory.read(at, &mut piece) {
+            Ok(()) => &piece[..],
+            Err(_) => {
+                let mut byte = [0u8; 1];
+                if memory.read(at, &mut byte).is_err() {
+                    return unknown(CaughtTypeGap::Unreadable);
+                }
+                piece[0] = byte[0];
+                &piece[..1]
+            }
+        };
+        match read.iter().position(|&byte| byte == 0) {
+            Some(end) => {
+                name.extend_from_slice(&read[..end]);
+                break;
+            }
+            None => name.extend_from_slice(read),
+        }
+    }
+    if name.len() > crate::limits::MAX_MSVC_MANGLED_LENGTH {
+        return unknown(CaughtTypeGap::NameTooLong);
+    }
+    let text = match String::from_utf8(name) {
+        Ok(text) if text.starts_with('.') && text.bytes().all(|b| b.is_ascii_graphic()) => text,
+        _ => return unknown(CaughtTypeGap::NotADescriptor),
+    };
+    let name = crate::demangle::msvc(&text)
+        .ok()
+        .filter(|name| name.len() <= crate::limits::MAX_DEMANGLED_LEN);
+    CaughtType::Type {
+        descriptor_rva,
+        raw_name: text,
+        name,
+    }
+}
+
+/// Give each clause of `try_blocks` what it catches.
+fn name_the_caught(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    pointer_bytes: u64,
+    try_blocks: &mut [TryBlock],
+) {
+    for handler in try_blocks.iter_mut().flat_map(|block| &mut block.handlers) {
+        handler.caught = Some(caught_type(
+            memory,
+            base,
+            handler.type_descriptor_rva,
+            pointer_bytes,
+        ));
+    }
 }
 
 /// Where normal flow resumes after a `catch` clause ([`CatchHandler::continuations`]).
@@ -448,7 +628,13 @@ impl CatchHandler {
             frame_disp,
             continuations,
             funclet: None,
+            caught: None,
         }
+    }
+
+    /// The adjectives, one by one.
+    pub fn adjectives_decoded(&self) -> CatchAdjectives {
+        CatchAdjectives::of(self.adjectives)
     }
 
     /// Whether this is a `catch(...)`: no type descriptor.
@@ -1328,6 +1514,11 @@ pub fn read_func_info3_typed(
         }
     }
 
+    let pointer_bytes = match layout {
+        Layout::X86Absolute => 4,
+        Layout::X64Relative => 8,
+    };
+    name_the_caught(memory, base, pointer_bytes, &mut try_blocks);
     Ok(FuncInfo3 {
         rva: func_info_rva,
         layout,
@@ -1665,6 +1856,7 @@ pub fn read_func_info4_typed(
         read_ip_map(ip_to_state_rva, function_begin_rva)?;
     }
 
+    name_the_caught(memory, base, 8, &mut try_blocks);
     Ok(FuncInfo4 {
         rva: func_info_rva,
         header,
@@ -1809,6 +2001,127 @@ mod tests {
             .expect("map");
         memory.write(base, bytes).expect("write");
         memory
+    }
+
+    /// A descriptor's name is read after its two pointers, and only a `.`-led text name
+    /// ending in a zero within the cap is one; the rest say why not.
+    #[test]
+    fn a_caught_type_is_read_from_its_descriptor_or_says_why_not() {
+        let base = 0x10_000;
+        let descriptor = |name: &[u8], pointer: usize| {
+            let mut bytes = vec![0u8; 0x100 + 2 * pointer];
+            bytes.extend_from_slice(name);
+            memory_with(base, &bytes)
+        };
+        let named = |memory: &OwnedMemory, pointer: u64| caught_type(memory, base, 0x100, pointer);
+
+        assert_eq!(
+            named(&descriptor(b"", 4), 4),
+            CaughtType::Unknown {
+                descriptor_rva: 0x100,
+                reason: CaughtTypeGap::NotADescriptor,
+            }
+        );
+        assert_eq!(
+            caught_type(&descriptor(b"", 4), base, 0, 4),
+            CaughtType::Any
+        );
+        for pointer in [4, 8] {
+            let memory = descriptor(b".?AVexception@std@@\0", pointer as usize);
+            assert_eq!(
+                named(&memory, pointer),
+                CaughtType::Type {
+                    descriptor_rva: 0x100,
+                    raw_name: ".?AVexception@std@@".into(),
+                    name: Some("class std::exception".into()),
+                }
+            );
+        }
+        // Read at the wrong width, the name begins inside `spare`.
+        let wrong = named(&descriptor(b".H\0", 8), 4);
+        assert_eq!(
+            wrong,
+            CaughtType::Unknown {
+                descriptor_rva: 0x100,
+                reason: CaughtTypeGap::NotADescriptor,
+            }
+        );
+        for name in [&b"H\0"[..], b".H\x01\0", b". \0", b".\xC3\xA9\0"] {
+            let reason = match named(&descriptor(name, 4), 4) {
+                CaughtType::Unknown { reason, .. } => reason,
+                other => panic!("{name:x?}: {other:?}"),
+            };
+            assert_eq!(reason, CaughtTypeGap::NotADescriptor, "{name:x?}");
+        }
+        // A name the demangler refuses keeps its bytes.
+        let refused = named(&descriptor(b".?AV\0", 4), 4);
+        assert!(
+            matches!(&refused, CaughtType::Type { raw_name, name: None, .. } if raw_name == ".?AV"),
+            "{refused:?}"
+        );
+
+        // Short of the end of the mapping, read byte by byte.
+        let mut tail = vec![0u8; 0x2000];
+        tail[0x2000 - 3..].copy_from_slice(b".H\0");
+        let memory = memory_with(base, &tail);
+        let at_end = caught_type(&memory, base, 0x2000 - 3 - 8, 4);
+        assert!(
+            matches!(at_end, CaughtType::Type { ref raw_name, .. } if raw_name == ".H"),
+            "{at_end:?}"
+        );
+        // No zero before the mapping ends.
+        tail[0x2000 - 1] = b'X';
+        let memory = memory_with(base, &tail);
+        assert_eq!(
+            caught_type(&memory, base, 0x2000 - 3 - 8, 4),
+            CaughtType::Unknown {
+                descriptor_rva: 0x2000 - 3 - 8,
+                reason: CaughtTypeGap::Unreadable,
+            }
+        );
+        // No zero within the cap.
+        let mut long = vec![b'.'];
+        long.resize(crate::limits::MAX_MSVC_MANGLED_LENGTH + 10, b'A');
+        long.push(0);
+        let mut memory = OwnedMemory::new();
+        memory
+            .map(base, 0x2000, Permission::READ | Permission::WRITE)
+            .expect("map");
+        memory.write(base + 0x108, &long).expect("write");
+        assert_eq!(
+            caught_type(&memory, base, 0x100, 4),
+            CaughtType::Unknown {
+                descriptor_rva: 0x100,
+                reason: CaughtTypeGap::NameTooLong,
+            }
+        );
+        // A name exactly at the cap is read.
+        let mut at_cap = vec![b'.'];
+        at_cap.resize(crate::limits::MAX_MSVC_MANGLED_LENGTH, b'A');
+        at_cap.push(0);
+        memory.write(base + 0x108, &at_cap).expect("write");
+        assert!(matches!(
+            caught_type(&memory, base, 0x100, 4),
+            CaughtType::Type { .. }
+        ));
+    }
+
+    #[test]
+    fn the_adjectives_are_decoded_one_by_one() {
+        let all = CatchAdjectives::of(u32::MAX);
+        assert!(all.is_const && all.is_volatile && all.is_unaligned && all.is_reference);
+        assert!(
+            all.is_resumable && all.is_std_dot_dot && all.is_bad_alloc_compat && all.is_complus
+        );
+        assert_eq!(
+            all.other,
+            !(0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x40 | 0x80 | 0x8000_0000)
+        );
+        assert_eq!(CatchAdjectives::of(0), CatchAdjectives::default());
+        assert_eq!(CatchAdjectives::of(0x20).other, 0x20);
+        let reference = CatchAdjectives::of(HT_IS_REFERENCE | HT_IS_CONST);
+        assert!(reference.is_reference && reference.is_const && !reference.is_volatile);
+        assert_eq!(reference.other, 0);
     }
 
     // `getNETencoded` is **not** transcribed here: the copy that matters

@@ -12,9 +12,9 @@ use rdex::crt_helpers::{
 use rdex::function_map::FunctionMap;
 use rdex::parsed_image::ParsedImage;
 use rdex::pe_cxx_eh::{
-    Continuations, CxxFuncInfo, EH_MAGIC_NUMBER3, FI_EHS_FLAG, FuncletExit, HandlerTargetKind,
-    PrologForm, RecordAt, RecordBase, RecordGap, RecordPlace, TargetGap, UnwindAction,
-    UnwindFuncletKind, x86_cxx_frame,
+    CaughtType, CaughtTypeGap, Continuations, CxxFuncInfo, EH_MAGIC_NUMBER3, FI_EHS_FLAG,
+    FuncletExit, HandlerTargetKind, PrologForm, RecordAt, RecordBase, RecordGap, RecordPlace,
+    TargetGap, UnwindAction, UnwindFuncletKind, x86_cxx_frame,
 };
 use rdex::pe_exception::{chain_parent, read_pe_exception_directory};
 use rdex::pe_image::PeImage;
@@ -832,4 +832,115 @@ fn a_functions_exception_data_is_found_from_its_start() {
         assert_eq!(of("_main"), None);
         assert_eq!(of("?structured@@YAHPBD@Z"), None);
     }
+}
+
+/// Every clause says what it catches, by its descriptor's name, and its adjectives one
+/// by one: x86, and x64 under both FuncInfo versions.
+#[test]
+fn a_clause_says_what_it_catches() {
+    let mut seen = Vec::new();
+    let (image, symbols) = program("kindsO2", &["/O2"], &[]);
+    let x86_symbols = symbols.clone();
+    let frame = x86_cxx_frame(&image, symbols["?kinds@@YAHPBD@Z"])
+        .unwrap()
+        .unwrap();
+    let handlers: Vec<_> = frame
+        .try_blocks
+        .iter()
+        .flat_map(|b| b.handlers.clone())
+        .collect();
+    seen.push(("x86", handlers));
+    for (tag, options) in [
+        ("x64v3", &["/O2", "/MD", "/d2FH4-"][..]),
+        ("x64v4", &["/O2", "/MD"]),
+    ] {
+        let (image, symbols) = program64(&format!("kinds{tag}"), options);
+        let context = CxxContext::new(&image, None);
+        let info = x64_cxx_func_info_in(&image, symbols["?kinds@@YAHPEBD@Z"], &context)
+            .unwrap()
+            .unwrap();
+        seen.push((tag, info.catch_handlers().cloned().collect()));
+    }
+    // `kinds`, clause by clause: what it catches, and whether by reference, const, volatile.
+    let x86 = [
+        ".?AVexception@std@@",
+        ".?AUName@@",
+        ".PAUName@@",
+        ".H",
+        ".PAD",
+    ];
+    let x64 = [
+        ".?AVexception@std@@",
+        ".?AUName@@",
+        ".PEAUName@@",
+        ".H",
+        ".PEAD",
+    ];
+    let names = [
+        "class std::exception",
+        "struct Name",
+        "struct Name *",
+        "int",
+        "char *",
+    ];
+    let flags = [
+        (true, true, false),
+        (false, false, false),
+        (false, false, false),
+        (true, false, true),
+        (false, false, false),
+    ];
+    for (tag, handlers) in seen {
+        let raw = if tag == "x86" { x86 } else { x64 };
+        assert_eq!(handlers.len(), 6, "{tag}");
+        for (index, handler) in handlers.iter().enumerate() {
+            let what = format!("{tag} clause {index}: {handler:x?}");
+            let adjectives = handler.adjectives_decoded();
+            assert_eq!(adjectives.other, 0, "{what}");
+            let Some(caught) = &handler.caught else {
+                panic!("{what}");
+            };
+            if index == 5 {
+                assert_eq!(*caught, CaughtType::Any, "{what}");
+                assert!(
+                    adjectives.is_std_dot_dot && !adjectives.is_reference,
+                    "{what}"
+                );
+                continue;
+            }
+            let CaughtType::Type {
+                descriptor_rva,
+                raw_name,
+                name,
+                ..
+            } = caught
+            else {
+                panic!("{what}");
+            };
+            assert_eq!(*descriptor_rva, handler.type_descriptor_rva, "{what}");
+            assert_eq!(raw_name, raw[index], "{what}");
+            assert_eq!(name.as_deref(), Some(names[index]), "{what}");
+            let (reference, constant, volatile) = flags[index];
+            assert_eq!(adjectives.is_reference, reference, "{what}");
+            assert_eq!(adjectives.is_reference, handler.is_by_reference(), "{what}");
+            assert_eq!(adjectives.is_const, constant, "{what}");
+            assert_eq!(adjectives.is_volatile, volatile, "{what}");
+            assert!(!adjectives.is_std_dot_dot, "{what}");
+        }
+    }
+
+    // A descriptor whose name is not one: the `.` of `.?AUName@@` overwritten.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-helpers");
+    let bytes = std::fs::read(dir.join("kindsO2.exe")).unwrap();
+    let image = patched(&bytes, b".?AUName@@\0", b"!?AUName@@\0");
+    let frame = x86_cxx_frame(&image, x86_symbols["?kinds@@YAHPBD@Z"])
+        .unwrap()
+        .unwrap();
+    let by_value = &frame.try_blocks[0].handlers[1];
+    let not_one = matches!(
+        by_value.caught,
+        Some(CaughtType::Unknown { descriptor_rva, reason: CaughtTypeGap::NotADescriptor, .. })
+            if descriptor_rva == by_value.type_descriptor_rva
+    );
+    assert!(not_one, "{by_value:x?}");
 }

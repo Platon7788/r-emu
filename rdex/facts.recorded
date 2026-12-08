@@ -1080,3 +1080,9 @@ baseline: a66af227d1349bd04413115ceb151c720090a762
 ~ pe_cxx_eh::FuncletExit
 + pe_cxx_eh::RecordBase
 ~ pe_cxx_eh::RecordPlace
+
+version 49 additive 2026-12-08 (EH-FLOW E.7, VectRE request E.7: what a catch clause catches)
+baseline: a66af227d1349bd04413115ceb151c720090a762
++ pe_cxx_eh::CatchAdjectives
++ pe_cxx_eh::CaughtType
++ pe_cxx_eh::CaughtTypeGap

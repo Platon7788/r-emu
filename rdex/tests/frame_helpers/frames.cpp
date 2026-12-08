@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdexcept>
 #include <windows.h>
 
 struct Name {
@@ -96,9 +97,32 @@ __declspec(noinline) int loops(const char *text, int n) {
     return r;
 }
 
+/* Each kind of thing a clause can catch, for the names its descriptors give. Nothing
+   here is thrown on a run: the program is read, not run. */
+__declspec(noinline) int kinds(const char *text) {
+    try {
+        if (*text == 'e') throw std::runtime_error(text);
+        if (*text == 'v') throw 7;
+        return number(text);
+    } catch (const std::exception &) {
+        return 1;
+    } catch (Name) {
+        return 2;
+    } catch (Name *) {
+        return 3;
+    } catch (volatile int &) {
+        return 4;
+    } catch (char *) {
+        return 5;
+    } catch (...) {
+        return 6;
+    }
+}
+
 int main(int argc, char **argv) {
     printf("%d %d %d\n", catches(argv[argc - 1]), guarded(argv[0]), structured(argv[argc]));
     printf("%d %d\n", rethrows(argv[0]), forks(argv[0]));
     printf("%d %d\n", branch_state(argv[0], argc), loops(argv[0], argc));
+    printf("%d\n", kinds(argv[0]));
     return 0;
 }
