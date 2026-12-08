@@ -317,6 +317,79 @@ pub enum UnwindFuncletKind {
         /// Where the call leads.
         target: FuncletTarget,
     },
+    /// Registers set and arguments pushed from constants, the frame and globals, then
+    /// one `call` followed by words popped and `ret`, or, with no argument, one `jmp`.
+    /// Given where no kind above is. What the target is is not claimed.
+    #[non_exhaustive]
+    Call {
+        /// What `ecx` holds at the transfer, when the funclet set it.
+        this: Option<FuncletThis>,
+        /// The arguments, the first one first (the last pushed).
+        args: Vec<FuncletArg>,
+        /// Where the call or jump leads.
+        target: FuncletTarget,
+        /// How the funclet ends.
+        ends: CallEnd,
+    },
+}
+
+/// An argument an unwind funclet pushes ([`UnwindFuncletKind::Call`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FuncletArg {
+    /// A constant. An address in the image pushed as a constant is this too.
+    Imm(u32),
+    /// The word at `[ebp + disp]`.
+    #[non_exhaustive]
+    FrameWord {
+        /// From `EBP`.
+        disp: i32,
+    },
+    /// The address `ebp + disp`.
+    #[non_exhaustive]
+    FrameAddress {
+        /// From `EBP`.
+        disp: i32,
+    },
+    /// The word at `[ebp + disp]`, plus `offset` (an `imm8` sign-extended).
+    #[non_exhaustive]
+    FrameWordPlus {
+        /// From `EBP`.
+        disp: i32,
+        /// Added to the word.
+        offset: i32,
+    },
+    /// The word at this address (a global).
+    GlobalWord(u64),
+}
+
+/// What an unwind funclet puts in `ecx` before its call or jump.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FuncletThis {
+    /// From the frame.
+    Frame(FrameThis),
+    /// A constant (the address of a global object, as a rule).
+    Imm(u32),
+}
+
+/// How an [`UnwindFuncletKind::Call`] ends.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CallEnd {
+    /// After the call it removes `popped` words (`pop`, `add esp`) and returns. Equal to
+    /// the arguments' count is the caller-cleans shape; any other count is given as it
+    /// is, since whether the callee pops is not seen here.
+    #[non_exhaustive]
+    Return {
+        /// Words removed after the call.
+        popped: u8,
+    },
+    /// A `jmp` with nothing pushed.
+    TailJump,
 }
 
 /// What an unwind funclet puts in `ecx` from its frame ([`UnwindFuncletKind::TailCall`]).
