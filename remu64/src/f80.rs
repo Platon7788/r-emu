@@ -1893,6 +1893,10 @@ pub(crate) fn sqrt(a: F80, r: &mut Rounding) -> F80 {
 }
 
 #[cfg(test)]
+#[path = "f80/apfloat_tests.rs"]
+mod apfloat_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -1671,6 +1671,7 @@ not-measured: remu64/src/engine/wall_time_budget.rs -- No file-level mutation ru
 not-measured: remu64/src/memory/cow_payload.rs -- No file-level mutation run for copy-on-write payloads is recorded; do not inherit a score from the surrounding module.
 not-measured: remu64/src/memory/cow_payload/cpu_undo.rs -- No file-level mutation run for the CPU undo log is recorded; do not inherit a score from the surrounding module.
 not-measured: remu64/src/memory/host_payload.rs -- No file-level mutation run for retained host memory is recorded; do not inherit a score from the surrounding module.
+not-measured: remu64/src/f80/apfloat_tests.rs -- Test module, not a shipped implementation: the x87 arithmetic held to rustc_apfloat (task x87 4.1); a mutation of it changes a test, not the engine.
 not-measured: remu64/src/memory/overlap_index_tests.rs -- Test module, not a shipped implementation; no standalone mutation score is recorded for these tests.
 not-measured: remu64/src/memory/write_watch.rs -- No file-level mutation run for memory write notifications is recorded; do not inherit a score from the surrounding module.
 not-measured: remu64/src/engine/instructions/half_conversion.rs -- No file-level mutation run has been recorded for binary16 conversion; the numeric oracle is not a mutation score.

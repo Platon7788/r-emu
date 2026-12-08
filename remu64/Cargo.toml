@@ -38,6 +38,9 @@ iced-x86 = { version = "1.22.0", default-features = false, features = [
 # stub that runs it on the host CPU. Same crate the emulator already decodes
 # with, so this adds a feature rather than a dependency.
 iced-x86 = { version = "1.22.0", features = ["code_asm"] }
+# `src/f80/apfloat_tests.rs` holds the x87 80-bit arithmetic to LLVM's APFloat, ported to
+# Rust: an independent implementation of the same IEEE rules, on no host (task x87 4.1).
+rustc_apfloat = "0.2.3"
 # `tests/memory_model_test.rs` runs the memory model against a reference model.
 # `default-features = false` drops `fork` and `timeout`, which exist to isolate
 # a test that may abort the process; nothing here can, and dropping them keeps

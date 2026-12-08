@@ -740,7 +740,11 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: b6cdafc2efc80c0d 52
+engine-digest: 7903f684da9d2769 53
+note: **Re-digested 2026-12-08 for x87 4.1, NOT re-taken.** The one new file,
+note: `remu64/src/f80/apfloat_tests.rs`, and the one new line in `f80.rs` that
+note: declares it are under `#[cfg(test)]`: no build the bench measures compiles
+note: either, so no number here can have moved.
 note: **Re-digested 2026-12-05 for EMU-2.** The installed Windows payload and
 note: restored snapshots share one host-byte budget. Nine runs of stock
 note: `cargo xtask bench`, with logical CPUs 0-15 held for the tool and its
