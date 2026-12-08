@@ -16,6 +16,7 @@ use crate::pe_image::PeImage;
 use crate::pe_imports::ImportName;
 
 mod static_throw;
+mod unwind_shapes;
 
 /// An x86 function's C++ exception data ([`x86_cxx_frame`]).
 #[non_exhaustive]
@@ -270,37 +271,98 @@ pub enum UnwindFuncletKind {
     },
     /// Any other code; what it does is not claimed.
     Body,
+    /// `ecx` set from the frame (`lea`, `mov`, or `mov` then `add ecx, imm`), an
+    /// optional no-op, then `jmp`: a tail call with `this` in `ecx`. Given where
+    /// [`TailToDtor`](Self::TailToDtor) and [`TailToDtorByPointer`](Self::TailToDtorByPointer)
+    /// are not: for a member (`FrameThis::Member`), or a target outside the image. What
+    /// the target is (a destructor, as a rule) is not claimed.
+    #[non_exhaustive]
+    TailCall {
+        /// What `ecx` is.
+        this: FrameThis,
+        /// Where the jump leads.
+        target: FuncletTarget,
+    },
+    /// `[push size;] mov r, [ebp + pointer_disp]; push r` (or `push [ebp + pointer_disp]`),
+    /// `call`, the arguments popped by the caller, `ret`: a pointer in the frame (and a
+    /// size) handed to one function, `operator delete` as a rule, which is not claimed.
+    #[non_exhaustive]
+    Delete {
+        /// The pointer, from `EBP`.
+        pointer_disp: i32,
+        /// The size pushed first, when one is.
+        size: Option<u32>,
+        /// Where the call leads.
+        target: FuncletTarget,
+    },
+    /// `mov r, [ebp + flag_disp]; and r, mask` (or `test`), `je` to a `ret`,
+    /// `and [ebp + flag_disp], ~mask`, then what [`TailCall`](Self::TailCall) is: the
+    /// tail call made only when the flag's bits are set, which it clears first (a
+    /// temporary's "constructed" flag, as a rule).
+    #[non_exhaustive]
+    ConditionalTailCall {
+        /// The flags, from `EBP`.
+        flag_disp: i32,
+        /// The bits tested and cleared.
+        mask: u32,
+        /// What `ecx` is.
+        this: FrameThis,
+        /// Where the jump leads.
+        target: FuncletTarget,
+    },
+    /// `call; ret`: one call, then back. Whether the callee returns is not claimed;
+    /// either way the funclet is the call.
+    #[non_exhaustive]
+    CallThenReturn {
+        /// Where the call leads.
+        target: FuncletTarget,
+    },
+}
+
+/// What an unwind funclet puts in `ecx` from its frame ([`UnwindFuncletKind::TailCall`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FrameThis {
+    /// `lea ecx, [ebp + object_disp]`: an object in the frame.
+    #[non_exhaustive]
+    At {
+        /// The object, from `EBP`.
+        object_disp: i32,
+    },
+    /// `mov ecx, [ebp + pointer_disp]`: the object a pointer in the frame points at.
+    #[non_exhaustive]
+    ByPointer {
+        /// The pointer, from `EBP`.
+        pointer_disp: i32,
+    },
+    /// `mov ecx, [ebp + pointer_disp]; add ecx, offset`: a member of that object.
+    #[non_exhaustive]
+    Member {
+        /// The pointer, from `EBP`.
+        pointer_disp: i32,
+        /// The member's offset (an `imm8` sign-extended).
+        offset: i32,
+    },
+}
+
+/// Where an unwind funclet's call or jump leads.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FuncletTarget {
+    /// Into the image, at this RVA after any `jmp rel32` hops.
+    Rva(u32),
+    /// Outside the image, at this address from the image's base: in a dump, another
+    /// module's code. Which module is the caller's to say.
+    Outside(u64),
 }
 
 /// What the funclet at `rva` does.
 fn unwind_funclet(image: &PeImage, action_rva: u32) -> UnwindFunclet {
-    let kind = (|| {
-        let load = decode(image, action_rva)?;
-        let jump = decode(image, load.next_ip() as u32)?;
-        let on_frame = load.op0_register() == Register::ECX
-            && load.memory_base() == Register::EBP
-            && load.memory_index() == Register::None
-            && load.memory_segment() == Register::SS;
-        if !on_frame || jump.code() != Code::Jmp_rel32_32 {
-            return None;
-        }
-        let disp = load.memory_displacement32() as i32;
-        let dtor_rva = follow(image, jump.near_branch_target() as u32).ok()?;
-        match load.code() {
-            Code::Lea_r32_m => Some(UnwindFuncletKind::TailToDtor {
-                object_disp: disp,
-                dtor_rva,
-            }),
-            Code::Mov_r32_rm32 => Some(UnwindFuncletKind::TailToDtorByPointer {
-                pointer_disp: disp,
-                dtor_rva,
-            }),
-            _ => None,
-        }
-    })();
     UnwindFunclet {
         action_rva,
-        kind: kind.unwrap_or(UnwindFuncletKind::Body),
+        kind: unwind_shapes::kind(image, action_rva).unwrap_or(UnwindFuncletKind::Body),
     }
 }
 

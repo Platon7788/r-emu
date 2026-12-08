@@ -1090,3 +1090,8 @@ baseline: a66af227d1349bd04413115ceb151c720090a762
 version 50 additive 2026-12-08 (EH-FLOW E.9, VectRE request E.9: a statically linked _CxxThrowException does not return)
 baseline: a66af227d1349bd04413115ceb151c720090a762
 + pe_cxx_eh::NoReturnBasis
+
+version 51 additive 2026-12-08 (EH-FLOW E.10, VectRE request E.10: the unwind funclet shapes of a dumped module)
+baseline: a66af227d1349bd04413115ceb151c720090a762
++ pe_cxx_eh::FrameThis
++ pe_cxx_eh::FuncletTarget

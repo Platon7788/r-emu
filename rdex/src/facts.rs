@@ -485,6 +485,10 @@
 //! * **Since version 50:** [`NoReturnBasis`], why a call a clause walk ends at does not
 //!   return: the import `_CxxThrowException`, or a body of the image that raises a C++
 //!   exception non-continuably (a statically linked `_CxxThrowException`).
+//! * **Since version 51:** the unwind funclet kinds `TailCall`, `Delete`,
+//!   `ConditionalTailCall` and `CallThenReturn` ([`UnwindFuncletKind`]), with what `ecx`
+//!   is ([`FrameThis`]) and where a call or jump leads, in the image or outside it
+//!   ([`FuncletTarget`]).
 //! * **What is not in it:** the test hooks `cancel::reaper_backlog`,
 //!   `cancel::stall_reaper` and `cancel::asked_by_a_wait` (`#[doc(hidden)]`, task R8 fix round 3: not
 //!   supported items, no facts version guards them), the two x86 discovery seams
@@ -544,8 +548,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 50);`.
-pub const FACTS_VERSION: u32 = 50;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 51);`.
+pub const FACTS_VERSION: u32 = 51;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -872,9 +876,10 @@ pub use crate::limits::{MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEP
 // ── The C++ exception data of an x86 function ───────────────────────────────────────
 pub use crate::pe_cxx_eh::{
     CatchAdjectives, CatchFunclet, CatchHandler, CaughtType, CaughtTypeGap, ContinuationGap,
-    Continuations, FuncletExit, HOPS, HandlerTargetKind, NoReturnBasis, PeCxxEhError, PrologForm,
-    RecordAt, RecordBase, RecordGap, RecordPlace, TargetGap, TryBlock, UnwindAction, UnwindEntry,
-    UnwindFunclet, UnwindFuncletKind, X86CxxFrame, X86EhProlog, X86HandlerTarget, x86_cxx_frame,
+    Continuations, FrameThis, FuncletExit, FuncletTarget, HOPS, HandlerTargetKind, NoReturnBasis,
+    PeCxxEhError, PrologForm, RecordAt, RecordBase, RecordGap, RecordPlace, TargetGap, TryBlock,
+    UnwindAction, UnwindEntry, UnwindFunclet, UnwindFuncletKind, X86CxxFrame, X86EhProlog,
+    X86HandlerTarget, x86_cxx_frame,
 };
 
 // ── The C++ exception data of an x64 function, as its metadata records it ─────────────

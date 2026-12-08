@@ -1252,26 +1252,65 @@ fn an_x64_static_throw_is_known_by_what_it_does() {
     }
 }
 
-/// The static `_CxxThrowException` of a protected game module's Engine.dll, as dumped:
-/// it copies an `EXCEPTION_RECORD` template from its code section into its frame, pushes
-/// the template's code and flags from there, and calls `RaiseException` directly at its
-/// address in the process, the dump having bound its import calls. `TEMPLATE` is where
-/// the `mov esi, imm32` names the template, `HELPER` a call it steps over, `RAISE` the
-/// raise.
-const ENGINE_THROW: [u8; 0x6E] = [
-    0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x20, 0x53, 0x8B, 0x5D, 0x08, 0x56, 0x57, 0x6A, 0x08, 0x59, 0xBE,
-    0xA0, 0xCA, 0xBA, 0x20, 0x8D, 0x7D, 0xE0, 0xF3, 0xA5, 0x8B, 0x7D, 0x0C, 0x85, 0xFF, 0x74, 0x1C,
-    0xF6, 0x07, 0x10, 0x74, 0x17, 0x8B, 0x0B, 0x83, 0xE9, 0x04, 0x51, 0x8B, 0x01, 0x8B, 0x70, 0x20,
-    0x8B, 0xCE, 0x8B, 0x78, 0x18, 0xE8, 0x0A, 0x4D, 0xFF, 0xFF, 0xFF, 0xD6, 0x89, 0x5D, 0xF8, 0x89,
-    0x7D, 0xFC, 0x85, 0xFF, 0x74, 0x0C, 0xF6, 0x07, 0x08, 0x74, 0x07, 0xC7, 0x45, 0xF4, 0x00, 0x40,
-    0x99, 0x01, 0x8D, 0x45, 0xF4, 0x50, 0xFF, 0x75, 0xF0, 0xFF, 0x75, 0xE4, 0xFF, 0x75, 0xE0, 0xE8,
-    0x41, 0x29, 0x4C, 0x55, 0x90, 0x5F, 0x5E, 0x5B, 0x8B, 0xE5, 0x5D, 0xC2, 0x08, 0x00,
+/// A static `_CxxThrowException` of the shape an older runtime has, laid out by hand
+/// (the shape VectRE reported for a dumped module on 2026-12-08; no byte of the dump is
+/// here): it copies an `EXCEPTION_RECORD` template from its code section into its
+/// frame, pushes the template's code and flags from there, and calls `RaiseException`
+/// directly at its address in the process, as a dump whose import calls were bound has
+/// it. `TEMPLATE` is where the `mov esi, imm32` names the template, `HELPER` a call it
+/// steps over, `RAISE` the raise; each `rel32` is written by the test.
+const BOUND_THROW: [u8; 0x6E] = [
+    0x55, // 00 push ebp
+    0x8B, 0xEC, // 01 mov ebp, esp
+    0x83, 0xEC, 0x24, // 03 sub esp, 24h
+    0x53, // 06 push ebx
+    0x8B, 0x5D, 0x08, // 07 mov ebx, [ebp+8]
+    0x56, // 0A push esi
+    0x57, // 0B push edi
+    0x6A, 0x08, // 0C push 8
+    0x59, // 0E pop ecx
+    0xBE, 0, 0, 0, 0, // 0F mov esi, template
+    0x8D, 0x7D, 0xDC, // 14 lea edi, [ebp-24h]
+    0xF3, 0xA5, // 17 rep movsd
+    0x8B, 0x7D, 0x0C, // 19 mov edi, [ebp+0Ch]
+    0x85, 0xFF, // 1C test edi, edi
+    0x74, 0x1C, // 1E je 3Ch
+    0xF6, 0x07, 0x10, // 20 test byte [edi], 10h
+    0x74, 0x17, // 23 je 3Ch
+    0x8B, 0x0B, // 25 mov ecx, [ebx]
+    0x83, 0xE9, 0x04, // 27 sub ecx, 4
+    0x51, // 2A push ecx
+    0x8B, 0x01, // 2B mov eax, [ecx]
+    0x8B, 0x70, 0x20, // 2D mov esi, [eax+20h]
+    0x8B, 0xCE, // 30 mov ecx, esi
+    0x8B, 0x78, 0x18, // 32 mov edi, [eax+18h]
+    0xE8, 0, 0, 0, 0, // 35 call helper
+    0xFF, 0xD6, // 3A call esi
+    0x89, 0x5D, 0xF4, // 3C mov [ebp-0Ch], ebx
+    0x89, 0x7D, 0xF8, // 3F mov [ebp-8], edi
+    0x85, 0xFF, // 42 test edi, edi
+    0x74, 0x0C, // 44 je 52h
+    0xF6, 0x07, 0x08, // 46 test byte [edi], 8
+    0x74, 0x07, // 49 je 52h
+    0xC7, 0x45, 0xF0, 0x00, 0x40, 0x99, 0x01, // 4B mov [ebp-10h], 1994000h
+    0x8D, 0x45, 0xF0, // 52 lea eax, [ebp-10h]
+    0x50, // 55 push eax
+    0xFF, 0x75, 0xEC, // 56 push [ebp-14h]: the parameter count
+    0xFF, 0x75, 0xE0, // 59 push [ebp-20h]: the flags
+    0xFF, 0x75, 0xDC, // 5C push [ebp-24h]: the code
+    0xE8, 0, 0, 0, 0,    // 5F call RaiseException
+    0xCC, // 64 int3
+    0x5F, 0x5E, 0x5B, // 65 pop edi, esi, ebx
+    0x8B, 0xE5, // 68 mov esp, ebp
+    0x5D, // 6A pop ebp
+    0xC2, 0x08, 0x00, // 6B ret 8
 ];
 const TEMPLATE: usize = 0x10;
 const HELPER: usize = 0x35;
 const RAISE: usize = 0x5F;
-/// The template at `0x20BACAA0`: code, flags, record, address, three parameters, magic.
-const ENGINE_RECORD: [u8; 32] = [
+/// The template: code `0xE06D7363`, flags `EXCEPTION_NONCONTINUABLE`, no record, no
+/// address, three parameters, the first the magic `0x19930520`.
+const BOUND_RECORD: [u8; 32] = [
     0x63, 0x73, 0x6D, 0xE0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x03, 0x00, 0x00, 0x00, 0x20, 0x05, 0x93, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
@@ -1283,21 +1322,21 @@ fn written(bytes: &[u8], at: usize, to: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// Engine.dll's throw, written over this compiler's own in an `/MT` program, with its
+/// [`BOUND_THROW`], written over this compiler's own in an `/MT` program, with its
 /// template in the code section and `RaiseException` at its address in a process whose
 /// `kernel32.dll` is this host's: the clause that rethrows ends at it, proven; and each
 /// condition the proof rests on, broken, refuses it.
 #[test]
-fn a_dumped_static_throw_with_a_bound_raise_is_known() {
-    let (image, symbols) = program("engineO2", &["/O2"], &[]);
+fn a_static_throw_with_a_bound_raise_is_known() {
+    let (image, symbols) = program("boundO2", &["/O2"], &[]);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-helpers");
-    let file = std::fs::read(dir.join("engineO2.exe")).unwrap();
+    let file = std::fs::read(dir.join("boundO2.exe")).unwrap();
     let base = image.base() as u32;
     let own = symbols["__CxxThrowException@8"];
     let rethrows = symbols["?rethrows@@YAHPBD@Z"];
     let next = *symbols.values().filter(|&&rva| rva > own).min().unwrap();
     assert!(
-        (next - own) as usize >= ENGINE_THROW.len(),
+        (next - own) as usize >= BOUND_THROW.len(),
         "room for the body"
     );
     let offset_of = |rva: u32| {
@@ -1306,7 +1345,7 @@ fn a_dumped_static_throw_with_a_bound_raise_is_known() {
             .iter()
             .find(|s| s.rva <= rva && rva < s.rva + s.mapped_size)
             .unwrap();
-        let headers = std::fs::read(dir.join("engineO2.exe")).unwrap();
+        let headers = std::fs::read(dir.join("boundO2.exe")).unwrap();
         let pe = u32::from_le_bytes(headers[0x3C..0x40].try_into().unwrap()) as usize;
         let count = u16::from_le_bytes(headers[pe + 6..pe + 8].try_into().unwrap()) as usize;
         let optional = u16::from_le_bytes(headers[pe + 20..pe + 22].try_into().unwrap()) as usize;
@@ -1381,7 +1420,7 @@ fn a_dumped_static_throw_with_a_bound_raise_is_known() {
     let exports_of = move |at: u64| (at == kernel_base).then(|| exports.clone());
 
     let body = |template: u32, raise_to: u64| {
-        let mut body = ENGINE_THROW.to_vec();
+        let mut body = BOUND_THROW.to_vec();
         body[TEMPLATE..TEMPLATE + 4].copy_from_slice(&(base + template).to_le_bytes());
         let number = symbols["?number@@YAHPBD@Z"];
         let helper = number.wrapping_sub(own + HELPER as u32 + 5);
@@ -1421,50 +1460,50 @@ fn a_dumped_static_throw_with_a_bound_raise_is_known() {
             .collect::<BTreeSet<_>>()
     };
     let proven = BTreeSet::from([NoReturnBasis::RaisesCxx]);
-    let engine = body(clean, raise_at);
-    assert_eq!(ends(&engine, clean, &ENGINE_RECORD, "KERNEL32.DLL"), proven);
+    let bound = body(clean, raise_at);
+    assert_eq!(ends(&bound, clean, &BOUND_RECORD, "KERNEL32.DLL"), proven);
     assert_eq!(
         ends(
-            &engine,
+            &bound,
             clean,
-            &ENGINE_RECORD,
+            &BOUND_RECORD,
             r"C:\Windows\SysWOW64\kernel32.dll"
         ),
         proven
     );
 
     let none = BTreeSet::new();
-    let mut not_cxx = ENGINE_RECORD;
+    let mut not_cxx = BOUND_RECORD;
     not_cxx[0] = 0x64;
-    let mut continuable = ENGINE_RECORD;
+    let mut continuable = BOUND_RECORD;
     continuable[4] = 0;
     // What is broken, the body, where its template is, the template, kernel32's name.
     type Case<'a> = (&'a str, Vec<u8>, u32, &'a [u8], &'a str);
     let refused: [Case<'_>; 8] = [
         (
             "the raise in another module",
-            engine.clone(),
+            bound.clone(),
             clean,
-            &ENGINE_RECORD,
+            &BOUND_RECORD,
             "evil.dll",
         ),
         (
             "a call elsewhere in kernel32",
             body(clean, raise_at + 0x10),
             clean,
-            &ENGINE_RECORD,
+            &BOUND_RECORD,
             "kernel32.dll",
         ),
         (
             "another code in the template",
-            engine.clone(),
+            bound.clone(),
             clean,
             &not_cxx,
             "kernel32.dll",
         ),
         (
             "flags 0 in the template",
-            engine.clone(),
+            bound.clone(),
             clean,
             &continuable,
             "kernel32.dll",
@@ -1473,30 +1512,30 @@ fn a_dumped_static_throw_with_a_bound_raise_is_known() {
             "the template in a writable section",
             body(writable, raise_at),
             writable,
-            &ENGINE_RECORD,
+            &BOUND_RECORD,
             "kernel32.dll",
         ),
         (
             "a relocation in the template",
             body(touched, raise_at),
             touched,
-            &ENGINE_RECORD,
+            &BOUND_RECORD,
             "kernel32.dll",
         ),
         // mov ecx, [ebp+8]: a count that is not constant.
         (
             "a count from an argument",
-            with(&engine, &[0x6A, 0x08, 0x59], &[0x8B, 0x4D, 0x08]),
+            with(&bound, &[0x6A, 0x08, 0x59], &[0x8B, 0x4D, 0x08]),
             clean,
-            &ENGINE_RECORD,
+            &BOUND_RECORD,
             "kernel32.dll",
         ),
-        // mov [ebp-1Ch], ebx: the flags overwritten between the copy and the push.
+        // mov [ebp-20h], ebx: the flags overwritten between the copy and the push.
         (
             "the flags overwritten",
-            with(&engine, &[0x89, 0x5D, 0xF8], &[0x89, 0x5D, 0xE4]),
+            with(&bound, &[0x89, 0x5D, 0xF4], &[0x89, 0x5D, 0xE0]),
             clean,
-            &ENGINE_RECORD,
+            &BOUND_RECORD,
             "kernel32.dll",
         ),
     ];
