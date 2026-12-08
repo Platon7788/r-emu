@@ -740,7 +740,17 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: 7903f684da9d2769 53
+engine-digest: ca3887191fa88e34 55
+note: **Re-digested 2026-12-08 for the MMX groundwork (task MMX 2.1-2.2) after a
+note: measurement that found nothing moved.** The change puts a mnemonic check
+note: ahead of every instruction's dispatch (`engine/instructions/mmx.rs`,
+note: `is_mmx`). One pinned run of `cargo xtask bench`, all four ratios inside
+note: their bands: decode_share 0.6298, straight_vs_hot 1.0617, cold_vs_hot
+note: 1.7480, modelled_share 1.2659; hot_loop 26.82 ns against the recorded 27.01.
+note: That run measured digest e0513d481396498c, whose `execute_mmx` refused at
+note: once; the committed one hands the instruction back to the old dispatch so
+note: every MMX refusal keeps its text. The two differ only after `is_mmx` has
+note: said yes, which no benchmark workload reaches, so the record was not re-taken.
 note: **Re-digested 2026-12-08 for x87 4.1, NOT re-taken.** The one new file,
 note: `remu64/src/f80/apfloat_tests.rs`, and the one new line in `f80.rs` that
 note: declares it are under `#[cfg(test)]`: no build the bench measures compiles

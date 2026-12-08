@@ -14,6 +14,7 @@ pub(crate) mod fp_exceptions;
 mod half_conversion;
 mod legacy;
 mod misc;
+pub(crate) mod mmx;
 mod packed_conversion;
 mod packed_integer;
 mod packed_misc;

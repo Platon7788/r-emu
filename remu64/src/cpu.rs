@@ -875,6 +875,49 @@ impl FpuState {
         self.tag_word |= FPU_TAG_EMPTY << tag_shift;
         self.top = (self.top + 1) & 7;
     }
+
+    /// `MMi`: the low 64 bits (the significand) of **physical** register `Ri`,
+    /// whatever TOP is.
+    ///
+    /// MMX has no register file of its own; its eight registers are the x87
+    /// registers' significands (Intel SDM Vol. 3A §12.2, Table 12-2). Measured on
+    /// the host: with TOP 6, `movq mm3, m64` writes physical register 3. Reading
+    /// changes nothing here; the state change every MMX instruction makes is
+    /// [`FpuState::enter_mmx`].
+    #[inline]
+    pub fn mm_read(&self, i: u8) -> u64 {
+        let bytes = self.st_regs[usize::from(i & 7)].to_bytes();
+        u64::from_le_bytes(bytes[..8].try_into().expect("eight of ten bytes"))
+    }
+
+    /// Write `MMi`: `value` into the significand of physical register `Ri`, and
+    /// bits 79:64 (sign and exponent) set to all ones, as an MMX write does
+    /// (SDM Vol. 3A Table 12-2; measured on the host). The register's tag is
+    /// re-derived from its new contents, which is what the hardware reports.
+    pub fn mm_write(&mut self, i: u8, value: u64) {
+        let index = usize::from(i & 7);
+        let register = F80::new(true, 0x7FFF, value);
+        self.st_regs[index] = register;
+        self.set_tag(index, Self::tag_for(register));
+    }
+
+    /// What every MMX instruction except `EMMS` does to the x87 state, reading
+    /// or writing: TOP to 0 and every register not empty (SDM Vol. 3A Table
+    /// 12-2). The tags are then derived from the contents, as the hardware
+    /// reports them: the probe's `fninit; fld1; fldz; movq mm3, m64; fnstenv`
+    /// gives `0x1595`. The rest of the status word, the control word and the
+    /// instruction and data pointers are untouched.
+    pub fn enter_mmx(&mut self) {
+        self.top = 0;
+        self.load_tag_word(0);
+    }
+
+    /// `EMMS`: every tag empty and TOP to 0 (SDM Vol. 3A Table 12-2, and the
+    /// host from TOP 6); the registers keep their contents.
+    pub fn emms(&mut self) {
+        self.top = 0;
+        self.tag_word = 0xFFFF;
+    }
 }
 
 /// The six segment registers.
@@ -1667,3 +1710,7 @@ impl fmt::Display for CpuState {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "cpu/mmx_tests.rs"]
+mod mmx_tests;

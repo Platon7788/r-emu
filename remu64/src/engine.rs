@@ -2745,6 +2745,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // from silently widening the AVX-512 exposure.
         evex::guard(inst)?;
 
+        // MMX shares its mnemonics with SSE, so it is told apart by its operands
+        // before the mnemonic dispatch (`engine/instructions/mmx.rs`).
+        if instructions::mmx::is_mmx(inst) {
+            return self.execute_mmx(inst);
+        }
+
         if !updates_fpu_instruction_pointer(inst.mnemonic()) {
             return self.dispatch_instruction(inst);
         }
@@ -2759,7 +2765,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    fn dispatch_instruction(&mut self, inst: &Instruction) -> Result<()> {
+    pub(crate) fn dispatch_instruction(&mut self, inst: &Instruction) -> Result<()> {
         match inst.mnemonic() {
             Mnemonic::Mov => self.execute_mov(inst),
             Mnemonic::Movbe => self.execute_movbe(inst),
