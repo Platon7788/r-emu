@@ -1252,9 +1252,10 @@ fn an_x64_static_throw_is_known_by_what_it_does() {
     }
 }
 
-/// A static `_CxxThrowException` of the shape an older runtime has, laid out by hand
-/// (the shape VectRE reported for a dumped module on 2026-12-08; no byte of the dump is
-/// here): it copies an `EXCEPTION_RECORD` template from its code section into its
+/// A static `_CxxThrowException` of the shape an older runtime has, laid out by hand:
+/// the instruction sequence VectRE reported for a dumped module on 2026-12-08, with
+/// the frame moved down by four bytes, the byte after the raise an `int3`, and every
+/// address left for the test to write. It copies an `EXCEPTION_RECORD` template from its code section into its
 /// frame, pushes the template's code and flags from there, and calls `RaiseException`
 /// directly at its address in the process, as a dump whose import calls were bound has
 /// it. `TEMPLATE` is where the `mov esi, imm32` names the template, `HELPER` a call it
