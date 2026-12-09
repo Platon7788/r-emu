@@ -905,6 +905,8 @@ fn probe<M: MemoryTrait<PS>>(mem: &M, model: &Model) -> Result<(), String> {
             }
         }
 
+        fetch_windows(mem, model, page)?;
+
         let mut buf = vec![0u8; PS as usize];
         let real = mem.read(addr, &mut buf).map(|()| Some(buf));
         let want = model.read(addr, PS);
@@ -915,6 +917,49 @@ fn probe<M: MemoryTrait<PS>>(mem: &M, model: &Model) -> Result<(), String> {
                 describe(&want),
                 first_difference(&real, &want),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// The fetch window (`try_read_execute_window`, tasks B1 and B1b) against the
+/// model, near both edges of `page`: a window that fires holds only bytes the
+/// model says may be read and run, and they are the bytes `read` gives; a
+/// window inside one page that may be read and run fires, since one page is
+/// always one region of one source. A window across pages may decline either
+/// way: declining only sends the engine to the slow fetch.
+fn fetch_windows<M: MemoryTrait<PS>>(mem: &M, model: &Model, page: usize) -> Result<(), String> {
+    let runnable = Permission::READ | Permission::EXEC;
+    let start = page_addr(page);
+    for offset in [0, 1, PS / 2, PS - 16, PS - 8, PS - 1] {
+        for len in [1u64, 2, 8, 15, 16] {
+            let at = start + offset;
+            let last = at + len - 1;
+            if page_index(last) >= NPAGES {
+                continue;
+            }
+            let mut window = vec![0xEEu8; len as usize];
+            let fired = mem.try_read_execute_window(at, &mut window);
+            let all_runnable = (page_index(at)..=page_index(last))
+                .all(|p| model.permissions(p).is_ok_and(|r| r.contains(runnable)));
+            if fired {
+                if !all_runnable {
+                    return Err(format!(
+                        "try_read_execute_window({at:#x}, {len}) fired over a byte the model may not read and run"
+                    ));
+                }
+                let want = model.read(at, len);
+                if !agree(&Ok(Some(window.clone())), &want) {
+                    return Err(format!(
+                        "try_read_execute_window({at:#x}, {len}) gave {window:02x?}, read gives {}",
+                        describe(&want)
+                    ));
+                }
+            } else if all_runnable && page_index(at) == page_index(last) {
+                return Err(format!(
+                    "try_read_execute_window({at:#x}, {len}) declined inside one page the model may read and run"
+                ));
+            }
         }
     }
     Ok(())
