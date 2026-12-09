@@ -52,3 +52,17 @@
 # VectRE's step went from about 189 to 147 ns (-22%), the memory loop from 240
 # to 195 ns (-19%). Across the day (V.2 and C5), 269 -> 147 ns (-45%) and
 # 311 -> 195 ns (-37%).
+#
+# 2026-12-09, same host and pinning. Task B1, after a profile with stacks (V.4:
+# ETW sampling, line tables): about 38% of the step was the fetch on
+# copy-on-write memory, a read through the overlay and the backing, an execute
+# check and a permission span, because CowMemory and the Arc wrapper did not
+# answer try_read_execute_window. They do now. after / before / after:
+#   after   jmp_self  with wall_time 132.9 | without 107.1
+#           mem_loop  with wall_time 169.3 | without 142.2
+#   before  jmp_self  with wall_time 154.1 | without 129.9
+#           mem_loop  with wall_time 197.5 | without 176.0
+#   after   jmp_self  with wall_time 133.9 | without 107.4
+#           mem_loop  with wall_time 169.3 | without 142.9
+# -14% on both. Across the day (V.2, C5, B1): 269 -> 133 ns (-51%) and
+# 311 -> 169 ns (-46%).

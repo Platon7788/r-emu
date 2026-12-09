@@ -740,7 +740,13 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: e99cb4b2f736c40e 56
+engine-digest: 6bc2105329dfbfe0 56
+note: **Re-digested 2026-12-09 for B1 (a copy-on-write fetch window) after a
+note: measurement.** CowMemory and the Arc/Box/Rc wrappers now answer
+note: try_read_execute_window; the plain engine runs on OwnedMemory, whose
+note: path is unchanged. One pinned run: decode_share 0.6152, straight_vs_hot
+note: 1.0664, cold_vs_hot 1.6880, modelled_share 1.2360, all ok; hot_loop
+note: 27.41 ns against the recorded 27.01.
 note: **Re-digested 2026-12-09 for C5 (Engine::instruction_bytes) after a
 note: measurement.** The step now keeps a copy of the dispatched instruction's
 note: bytes for hooks. Its first form copied `len` bytes and moved hot_loop to

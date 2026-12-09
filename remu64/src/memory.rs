@@ -2248,6 +2248,50 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         Some(Arc::make_mut(region).as_mut())
     }
 
+    /// The window answers exactly as [`read`](MemoryTrait::read) would,
+    /// branch for branch (task B1, `openspec/changes/engine-speed-tiers`):
+    /// an overlay region that holds `addr` proves the window itself, as
+    /// [`OwnedMemory`] does; a window no overlay region reaches is the base's
+    /// to prove; anything else (a window that runs into an overlay region)
+    /// declines and the engine fetches normally. Before this a fetch on
+    /// copy-on-write memory always took the slow road, a read, an execute
+    /// check and a permission span: about a third of rdex's emulate step
+    /// (`rdex/benches/emulate_step.recorded`).
+    #[inline]
+    fn try_read_execute_window(&self, addr: u64, buf: &mut [u8]) -> bool {
+        let Some(last) = (buf.len() as u64)
+            .checked_sub(1)
+            .and_then(|n| addr.checked_add(n))
+        else {
+            return false;
+        };
+        if let Some(region) = self.find_region(addr) {
+            if !region
+                .permissions
+                .contains(Permission::READ | Permission::EXEC)
+            {
+                return false;
+            }
+            let offset = region.offset(addr);
+            let Some(bytes) = region.data[offset..].get(..buf.len()) else {
+                return false;
+            };
+            buf.copy_from_slice(bytes);
+            return true;
+        }
+        // An overlay region that starts inside the window marks the page it
+        // starts on, so two clear pages mean none does. Wider, or marked,
+        // asks the map, as `read` does for its base chunk.
+        let (first_page, last_page) = (addr & !(PS - 1), last & !(PS - 1));
+        let clear = last_page - first_page <= PS
+            && !self.bloom_might_contain(first_page)
+            && !self.bloom_might_contain(last_page);
+        if !clear && self.overlay.range(addr..=last).next().is_some() {
+            return false;
+        }
+        self.base.try_read_execute_window(addr, buf)
+    }
+
     fn permissions(&self, addr: u64) -> Result<Permission> {
         // First check overlay regions
         if let Some(region) = self.find_region(addr) {
@@ -2577,6 +2621,11 @@ impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + '_> {
         (**self).read(addr, buf)
     }
 
+    #[inline]
+    fn try_read_execute_window(&self, addr: u64, buf: &mut [u8]) -> bool {
+        (**self).try_read_execute_window(addr, buf)
+    }
+
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         (**self).write(addr, data)
     }
@@ -2671,6 +2720,11 @@ impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::rc::Rc<M> {
         (**self).read(addr, buf)
     }
 
+    #[inline]
+    fn try_read_execute_window(&self, addr: u64, buf: &mut [u8]) -> bool {
+        (**self).try_read_execute_window(addr, buf)
+    }
+
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         if std::rc::Rc::strong_count(self) > 1 {
             panic!("Cannot write to Rc with multiple references");
@@ -2748,6 +2802,11 @@ impl<const PS: u64> MemoryTrait<PS> for std::rc::Rc<dyn MemoryTrait<PS> + '_> {
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         (**self).read(addr, buf)
+    }
+
+    #[inline]
+    fn try_read_execute_window(&self, addr: u64, buf: &mut [u8]) -> bool {
+        (**self).try_read_execute_window(addr, buf)
     }
 
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
@@ -2842,6 +2901,11 @@ impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::sync::Arc<M> {
         (**self).read(addr, buf)
     }
 
+    #[inline]
+    fn try_read_execute_window(&self, addr: u64, buf: &mut [u8]) -> bool {
+        (**self).try_read_execute_window(addr, buf)
+    }
+
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         if std::sync::Arc::strong_count(self) > 1 {
             panic!("Cannot write to Arc with multiple references");
@@ -2923,6 +2987,11 @@ impl<const PS: u64> MemoryTrait<PS> for std::sync::Arc<dyn MemoryTrait<PS> + Sen
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         (**self).read(addr, buf)
+    }
+
+    #[inline]
+    fn try_read_execute_window(&self, addr: u64, buf: &mut [u8]) -> bool {
+        (**self).try_read_execute_window(addr, buf)
     }
 
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {

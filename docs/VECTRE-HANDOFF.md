@@ -4643,3 +4643,41 @@ unwinding each state runs, the `try` blocks, and each `catch` with its type
 descriptor, code and the addresses it goes on at. Those addresses are read from
 the code of the clause: an empty list means that it always throws, or computes
 the address. `None` means that the function's start names no such handler.
+
+## Release window 1, 2026-12-09: the emulate step (V.2, C5, B1)
+
+The first window under the release-window protocol agreed on 2026-12-09:
+remu64 writes this entry, says "WINDOW OPEN at <sha>", and pushes nothing to
+main until VectRE says "WINDOW CLOSED". Commits in it: 306ce7a5 and 7320bc75
+(V.2), 2c6255a1 (C5), and B1.
+
+**What it buys.** `rdex::emulate` with four budgets on a `PeProcess`
+(`rdex/benches/emulate_step.recorded`, pinned, same host): a `jmp $` step
+269 -> 133 ns (-51%), a memory loop 311 -> 169 ns (-46%). The plain engine's
+figures in `remu64/benches/perf.recorded` are unchanged within their bands.
+
+**API.** One addition, nothing removed or changed:
+- `Engine::instruction_bytes(address) -> Option<&[u8]>`: the bytes of the
+  instruction being dispatched, as the engine fetched them. `Some` from just
+  before `on_code` for that address until the next step begins; `None` at
+  other times, after a nested run, and in a clone. They are the bytes that
+  ran: an `on_fetch`-supplied fetch or a 16/32-bit IP wrap is answered as
+  executed, where a read of memory would differ. A hook that re-read the
+  instruction from memory can use this instead.
+
+**What can be observed differently.**
+- A wall-time deadline is read once per step, before dispatch, and once when
+  an outermost run starts. An allowance already spent still refuses before any
+  hook. A deadline that passes inside a step lets that step's fetch and its
+  `on_pre_code`/`on_fetch`/`on_code` hooks run; the instruction does not.
+- At a `WallTime` ending of `rdex::emulate`/`function_probe`, the instruction
+  at `at` is counted in `steps` and did not run (documented on
+  `ProbeEnding::BudgetExhausted`).
+- A fetch fault in a step whose deadline has already passed is reported as the
+  fault, not as `WallTime`: a guest error is not hidden by a deadline.
+- rdex decodes the fetched bytes: an x86 instruction whose IP wraps at
+  `0xFFFF_FFFF` is now decoded from the bytes that ran (before, from the bytes
+  after it in the 64-bit address space).
+- B1 is internal: a fetch on copy-on-write memory proves its window in one
+  lookup where `read` would have agreed, and declines (falling back to the
+  ordinary fetch, with its faults and hooks) everywhere else.
