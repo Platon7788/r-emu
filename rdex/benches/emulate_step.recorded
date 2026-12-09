@@ -1,0 +1,22 @@
+# rdex's emulate step record: task V.0 (openspec engine-speed-tiers).
+#
+#   cargo xtask host-lock -- cargo bench -p rdex --features emulate --bench emulate_step
+#
+# THIS IS NOT A GATE STEP, AND NOTHING COMPARES AGAINST IT AUTOMATICALLY.
+# It is a dated measurement for the next one to be put beside, like
+# `region_lookup.recorded`. What is measured is in `emulate_step.rs`'s header.
+#
+# Claims: the wall share (1 - without/with) is a ratio taken in one interleaved
+# run of one build. The nanoseconds are dated and are not a number to quote
+# elsewhere: they belong to this host on this day.
+#
+# 2026-12-09, Ryzen 9 9950X3D, pinned to CCD 0 (affinity FFFF), host lock held,
+# release build of 2411c097 plus this file.
+#   jmp_self  with wall_time 269.0 ns/step | without 162.3 ns/step | wall share 0.40
+#   mem_loop  with wall_time 310.9 ns/step | without 219.8 ns/step | wall share 0.29
+#
+# For scale on the same day: the plain engine's hot loop (`cargo xtask bench`)
+# is about 27 ns per instruction. The other gap, rdex re-reading and
+# re-decoding every instruction in `on_code`, was about 75 ns per step, found by
+# ablation (hard cycle 2026-12-09). It is not split out here because the
+# shipped code has no switch for it.

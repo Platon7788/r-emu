@@ -7,8 +7,9 @@
 //! sequence converge on that address, so it is the one stop condition that means
 //! the same thing for a single instruction and for a branch.
 
-use remu64::memory::MemoryTrait as _;
-use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register};
+use remu64::memory::{CowMemory, MemoryTrait};
+use remu64::{Budget, Engine, EngineMode, HookManager, OwnedMemory, Permission, Register};
+use std::sync::Arc;
 
 use super::oracle::{STACK_HI, STACK_LO};
 use super::state::{GPR_REGS, X86State, XMM_REGS, YMM_REGS};
@@ -48,8 +49,38 @@ pub(super) fn run_with_rep_profile(
         "oracle data page collided with the emulated code page"
     );
 
-    let mut engine: Engine<OwnedMemory> =
-        Engine::new(EngineMode::Mode64).with_rep_entry_writeback(policy);
+    let plain = run64(
+        Engine::new(EngineMode::Mode64).with_rep_entry_writeback(policy),
+        false,
+        insn,
+        state,
+        data_base,
+        stack,
+        wide,
+    );
+    let hooked = run64(
+        hooked_engine(EngineMode::Mode64).with_rep_entry_writeback(policy),
+        true,
+        insn,
+        state,
+        data_base,
+        stack,
+        wide,
+    );
+    shadow_agrees(insn, "Mode64", &plain, &hooked);
+    plain
+}
+
+/// One 64-bit run of the case, on any memory, plain or through hooks.
+fn run64<M: MemoryTrait>(
+    mut engine: Engine<M>,
+    hooked: bool,
+    insn: &[u8],
+    state: &X86State,
+    data_base: u64,
+    stack: &[u8],
+    wide: bool,
+) -> remu64::Result<(X86State, Vec<u8>, u64)> {
     engine.memory.map(CODE_BASE, 0x1000, Permission::ALL)?;
     engine
         .memory
@@ -104,7 +135,7 @@ pub(super) fn run_with_rep_profile(
     }
 
     let end = CODE_BASE + insn.len() as u64;
-    engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)?;
+    start(&mut engine, hooked, end)?;
 
     let mut out = X86State::zeroed();
     for (i, reg) in GPR_REGS.iter().enumerate() {
@@ -161,9 +192,41 @@ pub(super) fn run_mode32_with_selectors(
     stack: &[u8],
     selectors: [u16; 6],
 ) -> remu64::Result<(X86State, Vec<u8>, u64)> {
-    let mut engine = prepare_mode32(insn, state, data_base, stack, selectors)?;
+    let plain = run32(
+        Engine::new(EngineMode::Mode32),
+        false,
+        insn,
+        state,
+        data_base,
+        stack,
+        selectors,
+    );
+    let hooked = run32(
+        hooked_engine(EngineMode::Mode32),
+        true,
+        insn,
+        state,
+        data_base,
+        stack,
+        selectors,
+    );
+    shadow_agrees(insn, "Mode32", &plain, &hooked);
+    plain
+}
+
+/// One 32-bit run of the case, on any memory, plain or through hooks.
+fn run32<M: MemoryTrait>(
+    engine: Engine<M>,
+    hooked: bool,
+    insn: &[u8],
+    state: &X86State,
+    data_base: u64,
+    stack: &[u8],
+    selectors: [u16; 6],
+) -> remu64::Result<(X86State, Vec<u8>, u64)> {
+    let mut engine = prepare_mode32_on(engine, insn, state, data_base, stack, selectors)?;
     let end = CODE_BASE + insn.len() as u64;
-    engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)?;
+    start(&mut engine, hooked, end)?;
 
     let mut out = X86State::zeroed();
     for (i, reg) in GPR_REGS.iter().enumerate() {
@@ -440,12 +503,29 @@ fn prepare_mode32(
     stack: &[u8],
     selectors: [u16; 6],
 ) -> remu64::Result<Engine<OwnedMemory>> {
+    prepare_mode32_on(
+        Engine::new(EngineMode::Mode32),
+        insn,
+        state,
+        data_base,
+        stack,
+        selectors,
+    )
+}
+
+fn prepare_mode32_on<M: MemoryTrait>(
+    mut engine: Engine<M>,
+    insn: &[u8],
+    state: &X86State,
+    data_base: u64,
+    stack: &[u8],
+    selectors: [u16; 6],
+) -> remu64::Result<Engine<M>> {
     assert!(
         !(CODE_BASE..CODE_BASE + 0x1000).contains(&data_base),
         "oracle data page collided with the emulated code page"
     );
 
-    let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode32);
     engine.memory.map(CODE_BASE, 0x1000, Permission::ALL)?;
     engine
         .memory
@@ -588,5 +668,69 @@ pub(super) mod rep_profile {
         e.emu_start(0x1000, 0x1003, 0, 1).unwrap();
         assert_eq!(regs.map(|r| e.reg_read(r)), [c, s, d]);
         assert_eq!(e.reg_read(Register::RIP), 0x1003);
+    }
+}
+
+/// The hooked shadow (task V.1, `openspec/changes/engine-speed-tiers`).
+///
+/// The single-instruction oracle holds the plain path to the host CPU. Every
+/// rdex run, and so every VectRE emulation, takes the other path: hooks on
+/// every event, a copy-on-write memory over a shared `dyn` base, and all four
+/// budget limits armed. Nothing compared that path against anything until
+/// this. So every case also runs that way, and must end exactly as the plain
+/// run ended: the same registers, flags, MXCSR, stack bytes, stop address, or
+/// the same error. The plain run is the reference because it is the one the
+/// host checked.
+struct PassThrough;
+impl<M: MemoryTrait> HookManager<M> for PassThrough {}
+
+fn hooked_engine(mode: EngineMode) -> Engine<CowMemory<Arc<dyn MemoryTrait + Send + Sync>>> {
+    let base: Arc<dyn MemoryTrait + Send + Sync> = Arc::new(OwnedMemory::new());
+    let mut engine = Engine::new_memory(mode, CowMemory::new(base));
+    // VectRE's shape: every limit armed, none reachable by one case.
+    let budget = Budget {
+        instructions: Some(1 << 40),
+        wall_time: Some(std::time::Duration::from_secs(24 * 3600)),
+        calls: Some(1 << 40),
+        host_bytes: Some(1 << 40),
+    };
+    engine
+        .set_budget(budget)
+        .expect("the shadow's budget is accepted");
+    engine
+}
+
+fn start<M: MemoryTrait>(engine: &mut Engine<M>, hooked: bool, end: u64) -> remu64::Result<()> {
+    if hooked {
+        engine.emu_start_with_hooks(CODE_BASE, end, 0, MAX_STEPS, &mut PassThrough)
+    } else {
+        engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)
+    }
+}
+
+fn shadow_agrees(
+    insn: &[u8],
+    mode: &str,
+    plain: &remu64::Result<(X86State, Vec<u8>, u64)>,
+    hooked: &remu64::Result<(X86State, Vec<u8>, u64)>,
+) {
+    let same = match (plain, hooked) {
+        (Ok(p), Ok(h)) => p == h,
+        (Err(p), Err(h)) => format!("{p:?}") == format!("{h:?}"),
+        _ => false,
+    };
+    if !same {
+        let show = |r: &remu64::Result<(X86State, Vec<u8>, u64)>| match r {
+            Ok((s, stack, rip)) => format!(
+                "Ok(rip {rip:#x}, gpr {:x?}, xmm {:x?}, ymm_hi {:x?}, rflags {:#x}, mxcsr {:#x}, stack {:02x?})",
+                s.gpr, s.xmm, s.ymm_hi, s.rflags, s.mxcsr, stack
+            ),
+            Err(e) => format!("Err({e:?})"),
+        };
+        panic!(
+            "{mode} {insn:02x?}: the hooked, budgeted, copy-on-write run disagrees with the plain run the host checked.\nplain:  {}\nhooked: {}",
+            show(plain),
+            show(hooked)
+        );
     }
 }
