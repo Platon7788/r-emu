@@ -880,6 +880,31 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
         None
     }
 
+    /// A fetch window inside one captured range that may be read and run:
+    /// the bytes `read` would give, proved in the one lookup `find_region`
+    /// makes (task B1b). Anything else declines, and the engine fetches
+    /// normally, with its faults and hooks.
+    #[inline]
+    fn try_read_execute_window(&self, addr: u64, buf: &mut [u8]) -> bool {
+        if buf.is_empty() {
+            return false;
+        }
+        let Some(region) = self.find_region(addr) else {
+            return false;
+        };
+        if !region
+            .permissions
+            .contains(Permission::READ | Permission::EXEC)
+        {
+            return false;
+        }
+        let Some(bytes) = region.data[region.offset(addr)..].get(..buf.len()) else {
+            return false;
+        };
+        buf.copy_from_slice(bytes);
+        true
+    }
+
     /// A permission query concerns a single address, so a miss is reported as
     /// a 1-byte [`AccessKind::Read`] — the same convention `OwnedMemory` uses.
     /// A caller that knows the access was really a fetch relabels it.
@@ -989,6 +1014,10 @@ impl<'a> MemoryTrait for &MinidumpMemory<'a> {
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         <MinidumpMemory>::find_region(self, addr)
     }
+    #[inline]
+    fn try_read_execute_window(&self, addr: u64, buf: &mut [u8]) -> bool {
+        <MinidumpMemory>::try_read_execute_window(self, addr, buf)
+    }
     fn stretch_at(&self, addr: u64) -> Stretch {
         <MinidumpMemory>::stretch_at(self, addr)
     }
@@ -1083,6 +1112,53 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    /// The fetch window (task B1b) gives what `read` gives, and fires
+    /// exactly where one captured range that may be read and run holds the
+    /// whole window: never across two ranges (even adjacent ones), into a
+    /// gap, or over a range without both rights. Walked over every address
+    /// near every edge and every length, through the view and a borrow of it.
+    #[test]
+    fn a_fetch_window_agrees_with_read_and_fires_inside_one_runnable_range() {
+        let bytes = fixture_bytes();
+        let mut memory = fixture(&bytes);
+        // C may be read but not run. The reference for what may run is the
+        // backing's own `permissions`, which the slow fetch consults.
+        memory.protect(C, 0x1000, Permission::READ).unwrap();
+        assert!(!memory.permissions(C).unwrap().contains(Permission::EXEC));
+        let range_of = |at: u64| {
+            [A, B, C, C_END]
+                .into_iter()
+                .rev()
+                .find(|&start| start <= at)
+        };
+        let mut fired = 0;
+        for edge in [A, B, 0x1_2000, C, C_END] {
+            for at in edge - 20..edge + 20 {
+                for len in 1..=16usize {
+                    let last = at + len as u64 - 1;
+                    let runnable = |a: u64| {
+                        memory
+                            .permissions(a)
+                            .is_ok_and(|r| r.contains(Permission::READ | Permission::EXEC))
+                    };
+                    let expected = (at..=last).all(runnable) && range_of(at) == range_of(last);
+                    for view in [&memory as &dyn MemoryTrait, &&memory as &dyn MemoryTrait] {
+                        let mut window = vec![0xCC; len];
+                        let got = view.try_read_execute_window(at, &mut window);
+                        assert_eq!(got, expected, "{at:#x}+{len}");
+                        if got {
+                            let mut read = vec![0; len];
+                            view.read(at, &mut read).unwrap();
+                            assert_eq!(window, read, "{at:#x}+{len}");
+                            fired += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(fired > 500, "{fired}");
     }
 
     #[test]

@@ -509,6 +509,31 @@ impl MemoryTrait for PieceMemory {
         None
     }
 
+    /// A fetch window inside one piece that may be read and run, copied the
+    /// way `read` copies it (out of the map, or out of the windows), in one
+    /// search for the piece (task B1b). A window across pieces, a piece
+    /// without those rights, or a piece whose read failed declines, and the
+    /// engine fetches normally, with its faults and hooks.
+    #[inline]
+    fn try_read_execute_window(&self, addr: u64, buf: &mut [u8]) -> bool {
+        let Some(index) = self.piece_at(addr) else {
+            return false;
+        };
+        let piece = &self.pieces[index];
+        let Some(end) = addr.checked_add(buf.len() as u64) else {
+            return false;
+        };
+        if buf.is_empty()
+            || end > piece.end()
+            || !piece
+                .permissions
+                .contains(Permission::READ | Permission::EXEC)
+        {
+            return false;
+        }
+        self.read_piece(index, addr - piece.base, buf).is_ok()
+    }
+
     /// Piece by piece: a copy out of the map, or out of the windows. Fails
     /// as unmapped at the first byte no piece holds, or whose piece's read
     /// failed, naming it; a piece without read rights fails as denied.
@@ -1225,6 +1250,66 @@ mod tests {
     /// ends before the piece does, as it would after a writer the volume did
     /// not hold off truncated it) is unreadable for good, and `stretch_at`
     /// and `permissions` say so with `read`; the reason is kept.
+    /// The fetch window (task B1b) gives what `read` gives inside one piece
+    /// that may be read and run, and declines across two pieces, over one
+    /// without both rights, past the last, and over a piece whose read failed.
+    #[test]
+    fn a_fetch_window_agrees_with_read_inside_one_runnable_piece() {
+        let (path, dir) = file("window.bin", 0x3000);
+        let base = 0x50_0000u64;
+        let rx = Permission::READ | Permission::EXEC;
+        let memory = fallback(
+            vec![
+                Piece::new(base, 0x1000, &path, 0x2000, rx),
+                Piece::new(base + 0x1000, 0x1000, &path, 0, rx),
+                Piece::new(base + 0x2000, 0x1000, &path, 0x1000, Permission::READ),
+            ],
+            &path,
+            0x3000,
+            window::Windows::new(0x800, 2),
+        );
+        let mut fired = 0;
+        for edge in [base, base + 0x1000, base + 0x2000, base + 0x3000] {
+            for at in edge - 20..edge + 20 {
+                for len in 1..=16u64 {
+                    let last = at + len - 1;
+                    // The reference for what may run is the backing's own
+                    // `permissions`, which the slow fetch consults.
+                    let runnable = |a: u64| memory.permissions(a).is_ok_and(|r| r.contains(rx));
+                    let piece = |a: u64| (a.wrapping_sub(base)) / 0x1000;
+                    let expected = (at..=last).all(runnable) && piece(at) == piece(last);
+                    let mut buffer = [0xCCu8; 16];
+                    let window = &mut buffer[..len as usize];
+                    let got = memory.try_read_execute_window(at, window);
+                    assert_eq!(got, expected, "{at:#x}+{len}");
+                    if got {
+                        let mut read = [0u8; 16];
+                        memory.read(at, &mut read[..len as usize]).unwrap();
+                        assert_eq!(*window, read[..len as usize], "{at:#x}+{len}");
+                        fired += 1;
+                    }
+                }
+            }
+        }
+        assert!(fired > 500, "{fired}");
+        drop(memory);
+        // A piece whose file is short: its read fails, and so does the window.
+        let (short, short_dir) = file("window_short.bin", 0x800);
+        let memory = fallback(
+            vec![Piece::new(base, 0x1000, &short, 0, rx)],
+            &short,
+            0x1000,
+            window::Windows::new(WINDOW_PAGE, WINDOW_COUNT),
+        );
+        let mut window = [0xCC; 8];
+        assert!(!memory.try_read_execute_window(base + 0x900, &mut window));
+        assert!(memory.read(base + 0x900, &mut window).is_err());
+        assert!(!memory.try_read_execute_window(base, &mut window));
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(short_dir);
+    }
+
     #[test]
     fn a_fallback_piece_whose_read_failed_is_absent_to_read_and_stretch_alike() {
         let (path, dir) = file("short.bin", 0x800);
