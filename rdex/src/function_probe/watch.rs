@@ -199,8 +199,58 @@ pub(crate) struct Watch {
     pub cut: u64,
     /// The last writer of [`Pick::Register`].
     pub register: Option<Writer>,
-    /// How often each address was executed.
-    pub executed: HashMap<u64, u64>,
+    /// How often each address was executed: what `recent` has not yet
+    /// given back. Read through [`take_executed`](Self::take_executed) only.
+    executed: HashMap<u64, u64>,
+    /// The counts of recently executed addresses, in front of `executed`.
+    recent: Recent,
+}
+
+/// Slots of [`Recent`]: a loop of up to a few hundred instructions stays in it.
+const RECENT: usize = 256;
+
+/// A direct-mapped cache of `(address, count)` in front of the executed map:
+/// a step adds one to its slot, and only an address that takes another's
+/// slot moves that one's count into the map. The map keeps its SipHash, so a
+/// guest choosing addresses that collide costs a map insert per step, as it
+/// did before the cache, and never more.
+struct Recent {
+    ips: Box<[u64; RECENT]>,
+    /// Zero is an empty slot.
+    counts: Box<[u64; RECENT]>,
+}
+
+impl Recent {
+    fn new() -> Self {
+        Self {
+            ips: Box::new([0; RECENT]),
+            counts: Box::new([0; RECENT]),
+        }
+    }
+
+    #[inline]
+    fn count(&mut self, ip: u64, executed: &mut HashMap<u64, u64>) {
+        let slot = ((ip ^ (ip >> 8)) as usize) & (RECENT - 1);
+        let count = &mut self.counts[slot];
+        if *count != 0 && self.ips[slot] == ip {
+            *count += 1;
+            return;
+        }
+        if *count != 0 {
+            *executed.entry(self.ips[slot]).or_default() += *count;
+        }
+        self.ips[slot] = ip;
+        *count = 1;
+    }
+
+    fn flush(&mut self, executed: &mut HashMap<u64, u64>) {
+        for (ip, count) in self.ips.iter().zip(self.counts.iter_mut()) {
+            if *count != 0 {
+                *executed.entry(*ip).or_default() += *count;
+                *count = 0;
+            }
+        }
+    }
 }
 
 impl Watch {
@@ -215,7 +265,14 @@ impl Watch {
             cut: 0,
             register: None,
             executed: HashMap::new(),
+            recent: Recent::new(),
         }
+    }
+
+    /// How often each address was executed, every count in; leaves it empty.
+    pub fn take_executed(&mut self) -> HashMap<u64, u64> {
+        self.recent.flush(&mut self.executed);
+        std::mem::take(&mut self.executed)
     }
 
     pub fn element(&self) -> u64 {
@@ -226,7 +283,7 @@ impl Watch {
     pub fn begin(&mut self, step: u64, cpu: &CpuState, instruction: Option<&Instruction>) {
         self.element = 0;
         if let Some(instruction) = instruction {
-            *self.executed.entry(instruction.ip()).or_default() += 1;
+            self.recent.count(instruction.ip(), &mut self.executed);
         }
         let picked = match (&mut self.pick, instruction) {
             (Pick::None, _) | (Pick::Addresses { .. } | Pick::Steps(_), None) => false,
@@ -336,5 +393,59 @@ impl Watch {
             }
             self.records.push(record);
         }
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+
+    /// The cache and a plain map count the same, for a loop, for addresses
+    /// that share a slot and take it from each other on every step, and for a
+    /// pseudo-random walk; and `take_executed` empties both.
+    #[test]
+    fn the_recent_cache_counts_what_a_plain_map_counts() {
+        let slot_mates: Vec<u64> = (0..4).map(|n| 0x40_1000 + n * 0x1_0000).collect();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            0x40_0000 + (state % 0x3000)
+        };
+        let walks: Vec<Vec<u64>> = vec![
+            (0..10_000).map(|n| 0x40_1000 + (n % 7) * 3).collect(),
+            (0..10_000)
+                .map(|n| slot_mates[n % slot_mates.len()])
+                .collect(),
+            (0..50_000).map(|_| random()).collect(),
+        ];
+        for walk in walks {
+            let mut recent = Recent::new();
+            let mut executed = HashMap::new();
+            let mut plain: HashMap<u64, u64> = HashMap::new();
+            for &ip in &walk {
+                recent.count(ip, &mut executed);
+                *plain.entry(ip).or_default() += 1;
+            }
+            recent.flush(&mut executed);
+            assert_eq!(executed, plain);
+            recent.flush(&mut executed);
+            assert_eq!(executed, plain, "a second flush adds nothing");
+        }
+        // The slot mates really share a slot.
+        let slot = |ip: u64| ((ip ^ (ip >> 8)) as usize) & (RECENT - 1);
+        assert!(slot_mates.iter().all(|&ip| slot(ip) == slot(slot_mates[0])));
+    }
+
+    #[test]
+    fn take_executed_gives_every_count_and_leaves_none() {
+        let mut watch = Watch::new(Pick::None, 0);
+        for ip in [0x1000u64, 0x1002, 0x1000] {
+            watch.recent.count(ip, &mut watch.executed);
+        }
+        let taken = watch.take_executed();
+        assert_eq!(taken, HashMap::from([(0x1000, 2), (0x1002, 1)]));
+        assert!(watch.take_executed().is_empty());
     }
 }

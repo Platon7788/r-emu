@@ -1017,9 +1017,7 @@ impl<'p> EmulationEnvironment<'p> {
             let regions = (0..).map(|n| region(va.wrapping_add(n)));
             writers.by.into_iter().zip(regions).collect()
         });
-        let mut executed: Vec<_> = std::mem::take(&mut run.watch.executed)
-            .into_iter()
-            .collect();
+        let mut executed: Vec<_> = run.watch.take_executed().into_iter().collect();
         executed.sort_unstable();
         let written = runs
             .into_iter()
