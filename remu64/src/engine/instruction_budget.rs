@@ -198,6 +198,15 @@ impl<'a, M: MemoryTrait<PS>, const PS: u64> RunScope<'a, M, PS> {
         }
         if engine.work.phase == Phase::Idle {
             engine.wall.enter();
+            // An allowance already spent refuses the run before any callback,
+            // fetch or guest effect. The step reads the clock only before
+            // dispatch (task V.2), after `on_pre_code` and `on_fetch`, so this
+            // one read per outermost run is what keeps an expired budget from
+            // calling a hook at all. Without a deadline it reads nothing.
+            if let Err(err) = engine.check_wall_time() {
+                engine.wall.pause();
+                return Err(err);
+            }
         }
         let previous = std::mem::replace(&mut engine.work.phase, Phase::Active);
         let previous_stop = engine.stop_requested;

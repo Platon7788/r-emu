@@ -77,8 +77,9 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     ///
     /// This is a cooperative deadline, not a watchdog: it cannot interrupt a
     /// blocked callback or tear down an instruction in progress. The engine
-    /// checks before dispatch, between repeated elements, and before reporting
-    /// a successful return. A callback or element already in progress may
+    /// checks on entry to an outermost run (a spent allowance refuses before
+    /// any callback), before dispatch, between repeated elements, and before
+    /// reporting a successful return. A callback or element already in progress may
     /// overshoot; its completed effects stand. The clock is read once a
     /// step, at the check before dispatch, so the step's fetch and the hooks
     /// that come before dispatch (`on_pre_code`, `on_fetch`, `on_code`) may

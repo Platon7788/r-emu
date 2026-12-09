@@ -740,7 +740,12 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: 2bdca3818e50d0c6 55
+engine-digest: 9019d5a98da39d2a 55
+note: **Re-digested again 2026-12-09, not re-taken.** The follow-up to V.2 adds
+note: one wall-clock check on entry to an outermost run, so that an allowance
+note: already spent refuses before any hook. It is once a run, not once a step,
+note: and with no deadline armed (every workload below) it is one `Option` test
+note: per run and no clock read, so no per-instruction figure can have moved.
 note: **Re-digested 2026-12-09 for V.2 (the clock read once a step) after a
 note: measurement that found the plain engine unmoved.** A hooked step with a
 note: wall-time deadline read the clock four times and now reads it once,

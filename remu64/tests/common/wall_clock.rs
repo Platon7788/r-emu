@@ -297,8 +297,9 @@ fn live_unbounded_snapshot_counts_nested_time_once_and_replacement_uses_full_pre
 
 /// Task V.2: with a deadline armed, a hooked step reads the clock once,
 /// before dispatch, and not before each of its hooks. Eight steps read it 8
-/// times, plus once at entry and once before the successful return: 10.
-/// Before V.2 the same run read it 34 times, four a step (before the user's
+/// times, plus twice at entry (the start of the run, and the check that an
+/// allowance already spent refuses before any hook) and once before the
+/// successful return: 11. Before V.2 the same run read it 34 times, four a step (before the user's
 /// `on_pre_code`, before fetch, after `on_fetch`, before dispatch).
 #[test]
 fn a_hooked_step_reads_the_clock_once_before_dispatch() {
@@ -307,7 +308,7 @@ fn a_hooked_step_reads_the_clock_once_before_dispatch() {
     e.emu_start_with_hooks(PC, PC + 8, 0, 0, &mut Delay(&c, 0))
         .unwrap();
     assert_eq!(e.reg_read(Register::RIP), PC + 8);
-    assert_eq!(c.reads.load(Relaxed) - before, 10);
+    assert_eq!(c.reads.load(Relaxed) - before, 11);
 }
 
 /// Task V.2: the three boundaries that stopped reading the clock. A deadline
