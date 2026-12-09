@@ -73,6 +73,16 @@ pub(super) fn run_with_rep_profile(
     plain
 }
 
+thread_local! {
+    static LAST_X87: std::cell::Cell<Option<(u8, u8)>> = const { std::cell::Cell::new(None) };
+}
+
+/// TOP and the abridged tag word remu64's x87 unit held when the last 64-bit
+/// run on this thread stopped with an error: the state a fault left behind.
+pub fn last_x87_at_error() -> Option<(u8, u8)> {
+    LAST_X87.with(std::cell::Cell::get)
+}
+
 /// One 64-bit run of the case, on any memory, plain or through hooks.
 fn run64<M: MemoryTrait>(
     mut engine: Engine<M>,
@@ -137,7 +147,25 @@ fn run64<M: MemoryTrait>(
     }
 
     let end = CODE_BASE + insn.len() as u64;
-    start(&mut engine, hooked, end)?;
+    if !hooked {
+        LAST_X87.with(|c| c.set(None));
+    }
+    if let Err(e) = start(&mut engine, hooked, end) {
+        // From the plain run only: it is the one whose error is returned.
+        if hooked {
+            return Err(e);
+        }
+        let fpu = &engine.cpu.fpu;
+        let abridged = (0..8).fold(0u8, |w, i| {
+            if fpu.tag_word >> (2 * i) & 3 != 3 {
+                w | 1 << i
+            } else {
+                w
+            }
+        });
+        LAST_X87.with(|c| c.set(Some((fpu.top, abridged))));
+        return Err(e);
+    }
 
     let mut out = X86State::zeroed();
     for (i, reg) in GPR_REGS.iter().enumerate() {

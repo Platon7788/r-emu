@@ -150,6 +150,10 @@ const CONTEXT_EFLAGS: usize = 0x44;
 /// wrong offset would report a neighbour WORD and fail that assertion
 /// without taking the process down.
 const CONTEXT_SEGCS: usize = 0x38;
+/// `CONTEXT.FltSave`, the `XSAVE_FORMAT` legacy area: `StatusWord` at +2 and
+/// the abridged `TagWord` at +4. Read for the x87 state at a fault, which is
+/// what says whether an instruction changed it before it faulted.
+const CONTEXT_FLTSAVE: usize = 0x100;
 const CONTEXT_SEGSS: usize = 0x42;
 
 /// What the host did instead of finishing the stub.
@@ -263,6 +267,15 @@ struct Window {
 thread_local! {
     static ARMED: Cell<Option<Window>> = const { Cell::new(None) };
     static CAUGHT: Cell<Option<HostFault>> = const { Cell::new(None) };
+    static CAUGHT_X87: Cell<Option<(u16, u8)>> = const { Cell::new(None) };
+}
+
+/// The x87 status word and abridged tag word (one bit per physical register,
+/// set when in use) the last caught fault on this thread left in its
+/// `CONTEXT`. Kept beside [`HostFault`] rather than in it, because only the
+/// MMX ordering cases read it.
+pub fn last_x87() -> Option<(u16, u8)> {
+    CAUGHT_X87.with(Cell::get)
 }
 
 #[repr(C)]
@@ -323,6 +336,8 @@ unsafe extern "system" fn handler(info: *mut ExceptionPointers) -> i32 {
         } else {
             None
         };
+        let flt = (*info).context.add(CONTEXT_FLTSAVE);
+        CAUGHT_X87.with(|c| c.set(Some(((flt.add(2) as *const u16).read(), flt.add(4).read()))));
         CAUGHT.with(|c| {
             c.set(Some(HostFault {
                 code: record.code,

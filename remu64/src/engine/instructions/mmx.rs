@@ -190,8 +190,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// written; a store is written first and the transition follows it. So a
     /// faulting operand leaves the x87 state as it was (task MMX 1.3 measures
     /// this on the host). An instruction with no `MM` register in it (the
-    /// memory forms of `CVTPI2PS`/`CVTPI2PD`) makes no transition, as
-    /// measured. FEMMS and 3DNow! are not MMX and stay refused.
+    /// memory forms of `CVTPI2PS`/`CVTPI2PD`) makes no transition and takes
+    /// no #MF, as measured. FEMMS and 3DNow! are not MMX and stay refused.
     pub(crate) fn execute_mmx(&mut self, inst: &Instruction) -> Result<()> {
         if inst.code() == Code::Emms {
             self.check_x87_wait(inst.ip())?;
@@ -201,7 +201,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let Some(op) = Op::of(inst.code()) else {
             return self.dispatch_instruction(inst);
         };
-        self.check_x87_wait(inst.ip())?;
+        // The memory forms of CVTPI2PS/CVTPI2PD touch no x87 state at all:
+        // no transition, and no #MF for a pending x87 exception either
+        // (measured on the host by the oracle's x87-image cases, task MMX 1.3).
+        let touches_x87 =
+            !matches!(op, Op::IntsToFloats { .. }) || inst.op_kind(1) == OpKind::Register;
+        if touches_x87 {
+            self.check_x87_wait(inst.ip())?;
+        }
         match op {
             Op::Binary(f) => {
                 let a = self.mm_source(inst, 0)?;

@@ -739,8 +739,24 @@
 # as a figure nothing re-takes.
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
-measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: 09d545ba0cc8cf29 57
+measured: 2026-12-10, engine 03e3f1d5 + the MMX #MF fix for the CVTPI2PS/PD memory forms (task MMX 1.3), rustc 1.100.1 (20ddd0171 2026-11-25); re-taken, see the 2026-12-10 note
+engine-digest: f7ac70b903da3981 57
+note: **Re-taken 2026-12-10, and what moved is placement, not work.** The
+note: engine change is one branch in `execute_mmx` (the CVTPI2PS/PD memory
+note: forms skip the #MF wait), on a path the bench never executes. hot_loop
+note: moved 27.0 -> 29.5 ns; straight_line, cold_line, decode, fetch,
+note: inst_bytes_buf and exec_check stayed within 2%, so the four ratios
+note: moved as one event through their shared denominator. Isolated on one
+note: host, one target dir, pinned, each run with its confirmation:
+note: 03e3f1d5 as is: hot_loop 27.74, every ratio ok; the fix: 29.70 and
+note: 29.52; the fix as an early return before the table: 28.96; the fix
+note: with `#[inline(never)]`: 28.86; with `#[inline(always)]`: 29.07; and
+note: 03e3f1d5's own code with nothing but `#[inline(never)]` on
+note: `execute_mmx`: 28.92. So any change to that function's code lands the
+note: hot loop in the slower placement, and 03e3f1d5's 27 ns was a lucky
+note: one. The sensitivity itself is a speed-stage item (PLAN, V.5): a
+note: dispatch funnel whose speed depends on the size of a callee it never
+note: calls is the thing to fix, not this record.
 note: **Re-digested 2026-12-09 for the run diagnostics (Engine::stats) after a
 note: measurement.** Two counters, each `+= 1` past a fast-path exit: the
 note: decode-cache miss and a fetch the memory could not prove in one lookup.
@@ -1318,15 +1334,15 @@ note: said two of them had, reproducibly, and that is what the record is for.
 # band narrower than the measured spread would be a ratchet that cries wolf.
 #
 # All seven are re-taken as a set, as always.
-absolute: hot_loop 27.01
-absolute: straight_line 28.76
-absolute: cold_line 46.75
-absolute: decode 16.96
-absolute: fetch 9.28
-absolute: inst_bytes_buf 3.30
-absolute: exec_check 2.23
+absolute: hot_loop 29.52
+absolute: straight_line 28.56
+absolute: cold_line 46.46
+absolute: decode 16.81
+absolute: fetch 9.23
+absolute: inst_bytes_buf 3.27
+absolute: exec_check 2.28
 
-ratio: decode_share 0.6264 +/- 4%
+ratio: decode_share 0.5695 +/- 4%
 note: What a full decode costs, over what an instruction costs. It used to be
 note: the ceiling on what a decode cache could return; since P4.1 it is the
 note: *record* of what one did return, read from the other side.
@@ -1380,7 +1396,7 @@ note: asked for 4% and 9% is already wider; nothing was narrowed either, because
 note: this afternoon's quiet is a property of the afternoon.
 
 
-ratio: straight_vs_hot 1.0599 +/- 4%
+ratio: straight_vs_hot 0.9674 +/- 4%
 note: A 1025-address loop against a 3-address loop. It is 1.07, and **it is the
 note: only one of the four that P4.1 did not move** -- which is the right
 note: answer and not a disappointment. The record used to say "this is the ratio
@@ -1427,7 +1443,7 @@ note: 1.0657 -> 1.0890, +2.2%, which is the largest of the four and still under
 note: half a band.
 
 
-ratio: cold_vs_hot 1.7278 +/- 4%
+ratio: cold_vs_hot 1.5737 +/- 4%
 note: A workload with *no* address reuse at all -- three million instructions,
 note: each executed exactly once, nine megabytes of mapped code -- against one
 note: with total reuse. **This is the ratio the decode cache moved**, 1.0573 ->
@@ -1491,7 +1507,7 @@ note: deviation and the answer is the same no: a band that held nine of nine is
 note: not the band that needs widening.
 
 
-ratio: modelled_share 1.2606 +/- 4%
+ratio: modelled_share 1.1471 +/- 4%
 note: `(decode + fetch + inst_bytes_buf + 2 x exec_check) / hot_loop`: five
 note: components of the decode path, each measured standing alone, over the
 note: whole instruction. `exec_check` counts twice because `check_executable` is

@@ -2637,7 +2637,7 @@ Known weak spots in 32-bit code, as of the same date:
   - an empty operand or a full stack gives the indefinite value with IE and SF, as on hardware;
   - FXSAVE and XSAVE carry the address of the last x87 instruction;
   - the x87 state is `engine.cpu.fpu`; its doc comment shows how to load and read all of it.
-- **MMX is modelled** (task MMX, 2026-12): every MMX encoding computes on the x87 registers and is held to the hardware by the differential oracle, and `CPUID.(01H):EDX` bit 23 is set. A guest that tested that bit to choose a path now takes its MMX path. rdex's `IsProcessorFeaturePresent(PF_MMX_INSTRUCTIONS_AVAILABLE)` answers true to match. AMD's 3DNow! and `FEMMS` stay refused with `UnsupportedInstruction`. Until then MMX was refused, by design.
+- **MMX is modelled** (task MMX, 2026-12): every MMX encoding computes on the x87 registers and is held to the hardware by the differential oracle, and `CPUID.(01H):EDX` bit 23 is set. A guest that tested that bit to choose a path now takes its MMX path. rdex's `IsProcessorFeaturePresent(PF_MMX_INSTRUCTIONS_AVAILABLE)` answers true to match. AMD's 3DNow! and `FEMMS` stay refused with `UnsupportedInstruction`. Until then MMX was refused, by design. Since task MMX 1.3 (2026-12-10), measured on the host: a pending unmasked x87 exception is taken (`FaultsInUserMode`, #MF) before any MMX instruction reads an operand, *except* the memory forms of `CVTPI2PS`/`CVTPI2PD`, which touch no x87 state and complete; and a faulting memory operand leaves TOP and the tags as they were.
 - **A read-modify-write of an absent page: fixed 2026-12-04 (`f8c7209d`).** A refused in-place change of memory
   (`add [mem], eax`) is reported as a write, as the processor reports it; it used to be reported as a read.
 

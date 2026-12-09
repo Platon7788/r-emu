@@ -1654,16 +1654,13 @@ const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1783;
 /// empty; what the seven measure is that the twin rule's blind spot has
 /// members beyond the two `mode32_residue.rs` found.
 ///
-/// **The residue is 98 since task MMX, and that is honest rather than a
-/// regression.** Every one is an MMX row that sat under the exemption "remu64
-/// has no MM registers" while that was true. It is false now, so the rows are
-/// owed a check, and they are `twin-scaffolding-only`: every MMX case in
-/// `mmx.rs` is a sequence (the stub transfers no x87 state, so `MM` operands
-/// are built from `XMM` first), the twin rule declines to compose with that,
-/// and the Mode32 path on this host runs fixed WHP fixtures only. What closes
-/// them is the next MMX step: an opt-in x87 image in and out of the stub, so
-/// an MMX instruction can be a case's whole blob and the twin rule can reach
-/// its CODE32 row.
+/// **The residue was 98 at task MMX and is empty again since task MMX 4.1.**
+/// The 98 were the MMX rows, out from under the "no MM registers" exemption
+/// once MMX computed and `twin-scaffolding-only` while every MMX case was a
+/// sequence. `x87_image.rs` lets an MMX instruction be a case's whole blob (an
+/// `FRSTOR` of a drawn image before it, an `FNSAVE` the scratch page compares
+/// after it), and the mode probe seeds the x87 file, so the twin rule reaches
+/// all 98. This floor does not move: they are twin-covered, not covered.
 const CODE32_COVERED_FLOOR: usize = 588;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
@@ -2067,7 +2064,11 @@ const GAP_LIST_HEADER: &str = "\
 /// measured 21 for two commits, and writing the rule on the constant is what
 /// that defect's fix did. A floor and not a pin, so a wave that raises the
 /// number is not a red build.
-const CODE64_SOLO_FLOOR: usize = 2088;
+/// **2,188 after task MMX 4.1**, by a hundred: `mmx.rs`'s
+/// `mmx_alone_with_an_x87_image` runs every MMX encoding as a case's whole
+/// blob between an `FRSTOR` and an `FNSAVE` (`x87_image.rs`), so rows that
+/// were covered only inside sequences are now covered as subjects.
+const CODE64_SOLO_FLOOR: usize = 2188;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 ///
@@ -2216,7 +2217,11 @@ const CODE32_SOLO_FLOOR: usize = 364;
 /// residue was two rather than zero. That is the shape a future engine fix
 /// to a per-mode rule will take, and the answer is the one this file gave:
 /// a case in the mode, not a wider exemption.
-const CODE32_TWIN_FLOOR: usize = 1569;
+/// **1,667 after task MMX 4.1**, by the 98 MMX rows that were the whole
+/// residue: their `CODE64` twins became cases' own subjects on the x87 image,
+/// and the probe, which now seeds the x87 file, found every one of them
+/// mode-independent. The residue is empty again.
+const CODE32_TWIN_FLOOR: usize = 1667;
 
 /// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
 /// holds on every host this suite runs on.
@@ -2361,7 +2366,9 @@ const BOUNDARY_REACHED_FLOOR: usize = 221;
 /// [`CODE32_TWIN_FLOOR`]: the two `VZERO*` rows the probe rejected mid-way
 /// through that file are covered by cases in the mode, so no probed row is
 /// left standing rejected.
-const CODE32_PROBED_FLOOR: usize = 1569;
+/// **1,667 after task MMX 4.1**, by the same 98, and equal to
+/// [`CODE32_TWIN_FLOOR`] again: every probed row passed.
+const CODE32_PROBED_FLOOR: usize = 1667;
 
 /// The floor on rows the oracle executed that are **outside the claimed set
 /// because they are privileged**, each the whole blob of a `.faulting()` case

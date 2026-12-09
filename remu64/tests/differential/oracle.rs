@@ -629,6 +629,11 @@ impl NativeOracle {
         a.mov(rsp, qword_ptr(rbx + HOST_RSP))?;
         // The input state may have left DF set; Rust's ABI assumes it clear.
         a.cld()?;
+        // And the x87 unit as a fault left it: an x87-image case can land here
+        // with an unmasked exception pending or the register stack in use,
+        // and the Win64 ABI treats the control word as nonvolatile. FNINIT
+        // does not wait, so a pending exception cannot fire on it.
+        a.fninit()?;
         a.mov(rbp, qword_ptr(rbx + HOST_RBP))?;
         a.mov(rsi, qword_ptr(rbx + HOST_RSI))?;
         a.mov(rdi, qword_ptr(rbx + HOST_RDI))?;

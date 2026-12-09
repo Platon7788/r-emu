@@ -16,15 +16,19 @@
 //! measured on the host (`proposal.md`); their `FNSTENV` shows the `FNINIT`
 //! state.
 //!
-//! Not here yet: a pending unmasked x87 exception before an MMX instruction
-//! (#MF), and whether a faulting memory operand transitions first (task 1.3).
-//! Both need the VEH path in `veh.rs`. `CODE32`: every case here is a
-//! sequence, because the stub transfers no x87 state, so the twin rule cannot
-//! reach the `CODE32` rows and they are the census residue (see
-//! `CODE32_COVERED_FLOOR` in `census.rs`) until an x87 image goes in and out
-//! of the stub.
+//! A pending unmasked x87 exception before an MMX instruction (#MF), and
+//! whether a faulting memory operand transitions first (task 1.3), are the
+//! last two tests here; both run on the x87 image and the VEH path.
+//!
+//! `CODE32`: the sequences are never a case's own subject, so the twin rule
+//! cannot compose with them. [`mmx_alone_with_an_x87_image`] runs every
+//! encoding again as a case's whole blob, between an `FRSTOR` of a drawn x87
+//! image and an `FNSAVE` the scratch-page comparison holds (task MMX 4.1,
+//! `x87_image.rs`), and those are the twins the `CODE32` rows compose with.
 
 use iced_x86::code_asm::*;
+
+use remu64::AccessKind;
 
 use crate::state::{RCX_INDEX, RDI_INDEX};
 use crate::{Case, Harness, X87_DST, X87_ENV, X87_SRC_B, asm};
@@ -501,6 +505,316 @@ fn mmx_conversions() {
             a.cvttpd2pi(mm0, xmmword_ptr(rsp + X87_SRC_B))
         })
         .from_memory(),
+    ];
+    let mut h = Harness::new();
+    h.run_all(c);
+    h.finish();
+}
+
+/// Every MMX encoding as a case's **whole blob**, between an `FRSTOR` of a
+/// drawn x87 image and an `FNSAVE` (`x87_image.rs`). The sequences above build
+/// their operands through `XMM` and so are never a case's own subject; these
+/// are, which is what lets the census's twin rule carry each one to its
+/// `CODE32` row. The image draws TOP, tags and register contents, so the
+/// transition shows in the stored image on almost every draw, and the
+/// register values reach the edges the sequences reach through `XMM`.
+#[test]
+fn mmx_alone_with_an_x87_image() {
+    let alone = |name: &str, op: Op| Case::new(format!("{name} (image)"), asm(op)).x87_image();
+    let mut c = Vec::new();
+    macro_rules! rm {
+        ($name:literal, $m:ident) => {
+            c.push(alone(concat!($name, " mm,mm"), |a| a.$m(mm0, mm1)));
+            c.push(
+                alone(concat!($name, " mm,m64"), |a| {
+                    a.$m(mm0, qword_ptr(rsp + X87_SRC_B))
+                })
+                .from_memory(),
+            );
+        };
+    }
+    rm!("paddb", paddb);
+    rm!("paddw", paddw);
+    rm!("paddd", paddd);
+    rm!("paddq", paddq);
+    rm!("psubb", psubb);
+    rm!("psubw", psubw);
+    rm!("psubd", psubd);
+    rm!("psubq", psubq);
+    rm!("paddsb", paddsb);
+    rm!("paddsw", paddsw);
+    rm!("paddusb", paddusb);
+    rm!("paddusw", paddusw);
+    rm!("psubsb", psubsb);
+    rm!("psubsw", psubsw);
+    rm!("psubusb", psubusb);
+    rm!("psubusw", psubusw);
+    rm!("pand", pand);
+    rm!("pandn", pandn);
+    rm!("por", por);
+    rm!("pxor", pxor);
+    rm!("pcmpeqb", pcmpeqb);
+    rm!("pcmpeqw", pcmpeqw);
+    rm!("pcmpeqd", pcmpeqd);
+    rm!("pcmpgtb", pcmpgtb);
+    rm!("pcmpgtw", pcmpgtw);
+    rm!("pcmpgtd", pcmpgtd);
+    rm!("pmullw", pmullw);
+    rm!("pmulhw", pmulhw);
+    rm!("pmulhuw", pmulhuw);
+    rm!("pmulhrsw", pmulhrsw);
+    rm!("pmuludq", pmuludq);
+    rm!("pmaddwd", pmaddwd);
+    rm!("pmaddubsw", pmaddubsw);
+    rm!("pavgb", pavgb);
+    rm!("pavgw", pavgw);
+    rm!("pmaxsw", pmaxsw);
+    rm!("pminsw", pminsw);
+    rm!("pmaxub", pmaxub);
+    rm!("pminub", pminub);
+    rm!("psadbw", psadbw);
+    rm!("pabsb", pabsb);
+    rm!("pabsw", pabsw);
+    rm!("pabsd", pabsd);
+    rm!("psignb", psignb);
+    rm!("psignw", psignw);
+    rm!("psignd", psignd);
+    rm!("phaddw", phaddw);
+    rm!("phaddd", phaddd);
+    rm!("phaddsw", phaddsw);
+    rm!("phsubw", phsubw);
+    rm!("phsubd", phsubd);
+    rm!("phsubsw", phsubsw);
+    rm!("pshufb", pshufb);
+    rm!("packsswb", packsswb);
+    rm!("packssdw", packssdw);
+    rm!("packuswb", packuswb);
+    rm!("punpckhbw", punpckhbw);
+    rm!("punpckhwd", punpckhwd);
+    rm!("punpckhdq", punpckhdq);
+    rm!("psllw", psllw);
+    rm!("pslld", pslld);
+    rm!("psllq", psllq);
+    rm!("psrlw", psrlw);
+    rm!("psrld", psrld);
+    rm!("psrlq", psrlq);
+    rm!("psraw", psraw);
+    rm!("psrad", psrad);
+    c.push(alone("punpcklbw mm,mm", |a| a.punpcklbw(mm0, mm1)));
+    c.push(alone("punpcklwd mm,mm", |a| a.punpcklwd(mm0, mm1)));
+    c.push(alone("punpckldq mm,mm", |a| a.punpckldq(mm0, mm1)));
+    c.push(
+        alone("punpcklbw mm,m32", |a| {
+            a.punpcklbw(mm0, dword_ptr(rsp + X87_SRC_B))
+        })
+        .from_memory(),
+    );
+    c.push(
+        alone("punpcklwd mm,m32", |a| {
+            a.punpcklwd(mm0, dword_ptr(rsp + X87_SRC_B))
+        })
+        .from_memory(),
+    );
+    c.push(
+        alone("punpckldq mm,m32", |a| {
+            a.punpckldq(mm0, dword_ptr(rsp + X87_SRC_B))
+        })
+        .from_memory(),
+    );
+    // A small count reaches the lane arithmetic; the drawn register counts
+    // above are almost always past every lane.
+    let imm: [(&str, OpImm); 8] = [
+        ("psllw", |a, n| a.psllw(mm0, n)),
+        ("pslld", |a, n| a.pslld(mm0, n)),
+        ("psllq", |a, n| a.psllq(mm0, n)),
+        ("psrlw", |a, n| a.psrlw(mm0, n)),
+        ("psrld", |a, n| a.psrld(mm0, n)),
+        ("psrlq", |a, n| a.psrlq(mm0, n)),
+        ("psraw", |a, n| a.psraw(mm0, n)),
+        ("psrad", |a, n| a.psrad(mm0, n)),
+    ];
+    for (name, op) in imm {
+        let bytes = asm(|a| op(a, 3));
+        c.push(Case::new(format!("{name} mm,3 (image)"), bytes).x87_image());
+    }
+    c.push(alone("palignr mm,mm,3", |a| a.palignr(mm0, mm1, 3)));
+    c.push(
+        alone("palignr mm,m64,5", |a| {
+            a.palignr(mm0, qword_ptr(rsp + X87_SRC_B), 5)
+        })
+        .from_memory(),
+    );
+    c.push(alone("pshufw mm,mm,0x1B", |a| a.pshufw(mm0, mm1, 0x1B)));
+    c.push(
+        alone("pshufw mm,m64,0x4E", |a| {
+            a.pshufw(mm0, qword_ptr(rsp + X87_SRC_B), 0x4E)
+        })
+        .from_memory(),
+    );
+    // Moves, every direction.
+    c.push(alone("movq mm,mm (0F 6F)", |a| a.movq(mm0, mm1)));
+    c.push(alone("movq mm,mm (0F 7F)", |a| a.db(&[0x0F, 0x7F, 0xC8])));
+    c.push(alone("movq mm,m64", |a| a.movq(mm0, qword_ptr(rsp + X87_SRC_B))).from_memory());
+    c.push(alone("movq m64,mm", |a| {
+        a.movq(qword_ptr(rsp + X87_DST), mm1)
+    }));
+    c.push(alone("movntq m64,mm", |a| {
+        a.movntq(qword_ptr(rsp + X87_DST), mm1)
+    }));
+    c.push(alone("movd mm,r32", |a| a.movd(mm0, ecx)));
+    c.push(alone("movd r32,mm", |a| a.movd(ecx, mm1)));
+    c.push(alone("movd mm,m32", |a| a.movd(mm0, dword_ptr(rsp + X87_SRC_B))).from_memory());
+    c.push(alone("movd m32,mm", |a| {
+        a.movd(dword_ptr(rsp + X87_DST), mm1)
+    }));
+    c.push(alone("movq mm,r64", |a| a.movq(mm0, rcx)));
+    c.push(alone("movq r64,mm", |a| a.movq(rcx, mm1)));
+    c.push(alone("movq2dq xmm,mm", |a| a.movq2dq(xmm0, mm1)));
+    c.push(alone("movdq2q mm,xmm", |a| a.movdq2q(mm0, xmm1)));
+    c.push(alone("pmovmskb r32,mm", |a| a.pmovmskb(ecx, mm1)));
+    c.push(alone("pextrw r32,mm,2", |a| a.pextrw(ecx, mm1, 2)));
+    c.push(alone("pinsrw mm,r32,1", |a| a.pinsrw(mm0, ecx, 1)));
+    c.push(
+        alone("pinsrw mm,m16,3", |a| {
+            a.pinsrw(mm0, word_ptr(rsp + X87_SRC_B), 3)
+        })
+        .from_memory(),
+    );
+    c.push(alone("maskmovq", |a| a.maskmovq(mm0, mm1)).pointing(RDI_INDEX, X87_DST));
+    c.push(alone("emms", |a| a.emms()));
+    // The conversions, register and memory forms; the memory forms of
+    // CVTPI2PS/CVTPI2PD leave the image as it was loaded.
+    c.push(alone("cvtpi2ps xmm,mm", |a| a.cvtpi2ps(xmm0, mm1)));
+    c.push(
+        alone("cvtpi2ps xmm,m64", |a| {
+            a.cvtpi2ps(xmm0, qword_ptr(rsp + X87_SRC_B))
+        })
+        .from_memory(),
+    );
+    c.push(alone("cvtpi2pd xmm,mm", |a| a.cvtpi2pd(xmm0, mm1)));
+    c.push(
+        alone("cvtpi2pd xmm,m64", |a| {
+            a.cvtpi2pd(xmm0, qword_ptr(rsp + X87_SRC_B))
+        })
+        .from_memory(),
+    );
+    c.push(alone("cvtps2pi mm,xmm", |a| a.cvtps2pi(mm0, xmm1)));
+    c.push(
+        alone("cvtps2pi mm,m64", |a| {
+            a.cvtps2pi(mm0, qword_ptr(rsp + X87_SRC_B))
+        })
+        .from_memory(),
+    );
+    c.push(alone("cvttps2pi mm,xmm", |a| a.cvttps2pi(mm0, xmm1)));
+    c.push(
+        alone("cvttps2pi mm,m64", |a| {
+            a.cvttps2pi(mm0, qword_ptr(rsp + X87_SRC_B))
+        })
+        .from_memory(),
+    );
+    c.push(alone("cvtpd2pi mm,xmm", |a| a.cvtpd2pi(mm0, xmm1)));
+    c.push(
+        alone("cvtpd2pi mm,m128", |a| {
+            a.cvtpd2pi(mm0, xmmword_ptr(rsp + X87_SRC_B))
+        })
+        .from_memory(),
+    );
+    c.push(alone("cvttpd2pi mm,xmm", |a| a.cvttpd2pi(mm0, xmm1)));
+    c.push(
+        alone("cvttpd2pi mm,m128", |a| {
+            a.cvttpd2pi(mm0, xmmword_ptr(rsp + X87_SRC_B))
+        })
+        .from_memory(),
+    );
+    let mut h = Harness::new();
+    h.run_all(c);
+    h.finish();
+}
+
+/// A pending unmasked x87 exception is taken before the instruction does
+/// anything (task MMX 1.3): the image holds IE unmasked and flagged, and both
+/// engines must refuse every draw, the host with `FLOAT_INVALID_OPERATION` and
+/// remu64 with #MF. One case per path through `execute_mmx`: a register and a
+/// memory source, a store, a general-register destination, `MASKMOVQ`,
+/// `EMMS`, and the conversions in both register directions. The memory forms
+/// of `CVTPI2PS`/`CVTPI2PD` do not take it; see the test after this one.
+#[test]
+fn mmx_takes_a_pending_x87_exception_first() {
+    let pending = |name: &str, op: Op| Case::new(format!("{name} (#MF)"), asm(op)).x87_pending();
+    let c = vec![
+        pending("paddb mm,mm", |a| a.paddb(mm0, mm1)),
+        pending("paddb mm,m64", |a| a.paddb(mm0, qword_ptr(rsp + X87_SRC_B))).from_memory(),
+        pending("movq m64,mm", |a| a.movq(qword_ptr(rsp + X87_DST), mm1)),
+        pending("movd r32,mm", |a| a.movd(ecx, mm1)),
+        pending("maskmovq", |a| a.maskmovq(mm0, mm1)).pointing(RDI_INDEX, X87_DST),
+        pending("emms", |a| a.emms()),
+        pending("cvtpi2ps xmm,mm", |a| a.cvtpi2ps(xmm0, mm1)),
+        pending("cvtps2pi mm,xmm", |a| a.cvtps2pi(mm0, xmm1)),
+    ];
+    let mut h = Harness::new();
+    h.run_all(c);
+    h.finish();
+}
+
+/// The memory forms of `CVTPI2PS`/`CVTPI2PD` touch no x87 state, and the
+/// hardware does not take a pending x87 exception on them either (measured
+/// here first, task MMX 1.3): both complete, and the `FNSAVE` after them
+/// stores the exception still pending, which the scratch page compares.
+#[test]
+fn mmx_conversion_loads_leave_a_pending_x87_exception_pending() {
+    let untaken = |name: &str, op: Op| {
+        Case::new(format!("{name} (pending, untaken)"), asm(op))
+            .x87_pending_untaken()
+            .from_memory()
+    };
+    let c = vec![
+        untaken("cvtpi2ps xmm,m64", |a| {
+            a.cvtpi2ps(xmm0, qword_ptr(rsp + X87_SRC_B))
+        }),
+        untaken("cvtpi2pd xmm,m64", |a| {
+            a.cvtpi2pd(xmm0, qword_ptr(rsp + X87_SRC_B))
+        }),
+    ];
+    let mut h = Harness::new();
+    h.run_all(c);
+    h.finish();
+}
+
+/// A faulting memory operand comes before the transition (task MMX 1.3): the
+/// operand is at an unmapped address, both engines must refuse every draw,
+/// and the x87 state at the fault must be the image as loaded, TOP and tags,
+/// on the host (read from the fault's `CONTEXT`) and in remu64. One case per
+/// way an MMX instruction touches memory: a load, a store and a conversion
+/// load. Not `MASKMOVQ`: with an all-zero mask, whether it faults is the
+/// implementation's choice (SDM), and the image draws such masks.
+#[test]
+fn mmx_faulting_operand_leaves_the_x87_state_as_it_was() {
+    const UNMAPPED: u64 = 0x10;
+    // The access each engine must report is pinned, so a refusal for any
+    // other reason (an unsupported encoding, before any operand) is a
+    // divergence rather than two refusals that happen to agree.
+    let at = |name: &str, kind: AccessKind, op: Op| {
+        Case::new(format!("{name} (operand faults)"), asm(op))
+            .x87_image()
+            .faulting_at(kind, UNMAPPED)
+            .pin_gpr(RCX_INDEX, UNMAPPED)
+    };
+    let c = vec![
+        at("paddb mm,m64", AccessKind::Read, |a| {
+            a.paddb(mm0, qword_ptr(rcx))
+        }),
+        at("movq mm,m64", AccessKind::Read, |a| {
+            a.movq(mm0, qword_ptr(rcx))
+        }),
+        at("movq m64,mm", AccessKind::Write, |a| {
+            a.movq(qword_ptr(rcx), mm1)
+        }),
+        at("movd m32,mm", AccessKind::Write, |a| {
+            a.movd(dword_ptr(rcx), mm1)
+        }),
+        at("cvtps2pi mm,m64", AccessKind::Read, |a| {
+            a.cvtps2pi(mm0, qword_ptr(rcx))
+        }),
     ];
     let mut h = Harness::new();
     h.run_all(c);

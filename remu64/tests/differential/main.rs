@@ -634,6 +634,7 @@ mod veh;
 mod vex_shift_count;
 mod vex_vector_forms;
 mod x87;
+mod x87_image;
 mod x87_mode32;
 mod xsave;
 
@@ -1718,6 +1719,15 @@ pub struct Case {
     /// Additional Mode32 inputs after (never instead of) the ordinary draws.
     /// Only CL and CF are pinned; other registers and the window stay drawn.
     cl_cf_tail: &'static [(u8, bool)],
+    /// Both engines run this case's bytes between an `FRSTOR` of a drawn x87
+    /// image and an `FNSAVE`, so an instruction that reads or writes the x87
+    /// registers (MMX, above all) can be a case's whole blob. See
+    /// `x87_image.rs`.
+    pub x87_image: bool,
+    /// The image holds an unmasked invalid-operation exception, pending, so
+    /// the instruction takes #MF before it does anything. See
+    /// [`Case::x87_pending`].
+    pub x87_pending: bool,
 }
 
 impl Case {
@@ -1765,6 +1775,8 @@ impl Case {
             flags_clear: 0,
             gpr_pins: Vec::new(),
             cl_cf_tail: &[],
+            x87_image: false,
+            x87_pending: false,
         }
     }
 
@@ -2194,6 +2206,45 @@ impl Case {
     pub fn pointing(mut self, reg: usize, offset: i32) -> Self {
         self.implicit_pointer = Some((reg, offset));
         self
+    }
+
+    /// Run this case between an `FRSTOR` of a drawn x87 image and an `FNSAVE`
+    /// into the compared scratch page. See [`Case::x87_image`] and
+    /// `x87_image.rs`. 64-bit only.
+    pub fn x87_image(mut self) -> Self {
+        self.x87_image = true;
+        self
+    }
+
+    /// Run this case on an x87 image with an unmasked invalid-operation
+    /// exception pending, and require both engines to refuse it on every draw:
+    /// the host with `FLOAT_INVALID_OPERATION`, remu64 with its #MF. A waiting
+    /// instruction (every MMX one) takes the pending exception before it
+    /// reads an operand (task MMX 1.3).
+    pub fn x87_pending(mut self) -> Self {
+        self.x87_image = true;
+        self.x87_pending = true;
+        self.faults = true;
+        self
+    }
+
+    /// The image of [`Case::x87_pending`], for an instruction that must **not**
+    /// take the pending exception: it completes on both engines, and the
+    /// `FNSAVE` after it stores the exception still pending.
+    pub fn x87_pending_untaken(mut self) -> Self {
+        self.x87_image = true;
+        self.x87_pending = true;
+        self
+    }
+
+    /// The bytes both engines execute: the case's own, or those wrapped in
+    /// the x87 image transfer. The census records [`Case::insn`], never these.
+    pub fn executed(&self) -> Vec<u8> {
+        if self.x87_image {
+            x87_image::wrap(&self.insn)
+        } else {
+            self.insn.clone()
+        }
     }
 
     /// Declare that this case's result occupies all 256 bits of a YMM register,
@@ -2652,6 +2703,31 @@ fn apply_pins(case: &Case, input: &mut X86State) {
     }
 }
 
+/// A case run on an x87 image that faulted must have left the x87 state as
+/// the image loaded it, on both engines: TOP and which registers are in use.
+/// An MMX instruction reads every operand (or, for a store, writes it) before
+/// it enters the MMX state, so a fault on the operand comes first (task MMX
+/// 1.3); the host's state is read from the fault's `CONTEXT`, remu64's from
+/// the engine the error stopped.
+fn x87_left_as_found(
+    planted: Option<(u8, u8)>,
+    host: Option<veh::HostFault>,
+    remu: Option<&remu64::EmulatorError>,
+) -> Option<String> {
+    let (top, tags) = planted?;
+    host?;
+    remu?;
+    let (fsw, ftw) = veh::last_x87()?;
+    let native = (((fsw >> 11) & 7) as u8, ftw);
+    let emulated = remu::last_x87_at_error();
+    (native != (top, tags) || emulated != Some((top, tags))).then(|| {
+        format!(
+            "  the x87 state at the fault: loaded TOP {top} tags {tags:08b}; native TOP {} tags {:08b}; remu64 {emulated:?}",
+            native.0, native.1
+        )
+    })
+}
+
 fn fault_divergence(
     case: &Case,
     host: Option<veh::HostFault>,
@@ -2673,6 +2749,18 @@ fn fault_divergence(
             }
         )),
         (false, None, _) => None,
+        (true, Some(f), Some(e)) if case.x87_pending => {
+            let native_ok = f.code == 0xC000_0090;
+            let guest_ok = matches!(e,
+                remu64::EmulatorError::FaultsInUserMode(why) if why.contains("#MF"));
+            (!(native_ok && guest_ok)).then(|| {
+                format!(
+                    "  expected #MF from the pending invalid operation; native {} ({}); remu64 {e:?}",
+                    fault_evidence(&f),
+                    f.name()
+                )
+            })
+        }
         (true, Some(f), Some(e)) => {
             use remu64::{AccessKind, EmulatorError};
             // An unpinned row (e.g. privilege or alignment) promises only
@@ -4043,7 +4131,10 @@ impl Harness {
             // bytes the case is about to hand both engines, which is why it
             // cannot miss a roster a maintainer forgot to register anywhere:
             // there is no roster registry to forget. Off unless the census run
-            // set its variable; it changes nothing else.
+            // set its variable; it changes nothing else. An x87-image case
+            // hands both engines `Case::executed`, the case's bytes between an
+            // `FRSTOR` and an `FNSAVE`; the census records the case's own bytes,
+            // because the wrapper is state transfer and not the subject.
             census::record_codes(&case.insn, case.mode32);
             // And the other thing every case passes through this line to have
             // asked of it: if the row declines to compare a flag, there has to
@@ -4079,6 +4170,11 @@ impl Harness {
     /// 32-bit code segment, and a fault inside the stub takes the process down
     /// rather than failing a test.
     fn run_mode32_case(&mut self, case: &Case) {
+        assert!(
+            !case.x87_image,
+            "{}: the x87 image is a 64-bit wrapper; a Mode32 case has no use for it",
+            case.name
+        );
         // Every Mode32 case in this binary arrives here and nowhere else,
         // which is what makes the coverage number in `census.rs` a count of
         // what runs rather than of what a grep finds. Off unless the census
@@ -4542,8 +4638,9 @@ impl Harness {
     }
 
     fn run_case(&mut self, case: &Case) {
+        let executed = case.executed();
         self.oracle
-            .compile(&case.insn, case.wide)
+            .compile(&executed, case.wide)
             .unwrap_or_else(|e| panic!("failed to JIT stub for {}: {e}", case.name));
 
         let data_base = self.oracle.data_base();
@@ -4704,6 +4801,10 @@ impl Harness {
                     stack[at..at + 16].copy_from_slice(&value.to_le_bytes());
                 }
             }
+            // Drawn last, so a case without the image keeps its stream.
+            let planted_x87 = case
+                .x87_image
+                .then(|| x87_image::plant(&mut stack, &mut rng, case.x87_pending));
 
             // A string case's pointers, count and buffer contents are part of
             // its input, so they are drawn here and then handed to both engines
@@ -4751,7 +4852,7 @@ impl Harness {
             }
             if case.faults || host_fault.is_some() {
                 let refusal = remu::run_with_rep_profile(
-                    &case.insn, &input, data_base, &stack, case.wide, rep_policy,
+                    &executed, &input, data_base, &stack, case.wide, rep_policy,
                 )
                 .err();
                 if let Some(t) = &mut faulting {
@@ -4764,7 +4865,9 @@ impl Harness {
                             .or_insert(f);
                     }
                 }
-                match fault_divergence(case, host_fault, refusal.as_ref()) {
+                let divergence = fault_divergence(case, host_fault, refusal.as_ref())
+                    .or_else(|| x87_left_as_found(planted_x87, host_fault, refusal.as_ref()));
+                match divergence {
                     Some(line) if !reported => {
                         reported = true;
                         self.failures.push(format!(
@@ -4841,7 +4944,7 @@ impl Harness {
                         .all(|&v| lanes_all_distinct(v, lanes));
             }
             let (emulated, emulated_stack, end_rip) = match remu::run_with_rep_profile(
-                &case.insn, &input, data_base, &stack, case.wide, rep_policy,
+                &executed, &input, data_base, &stack, case.wide, rep_policy,
             ) {
                 Ok(result) => result,
                 Err(e) => {
@@ -5550,7 +5653,7 @@ fn compare(
     // anywhere else means remu64 branched somewhere the sequence never can, or
     // ran away and hit the step backstop — either way the state below was
     // captured mid-flight and the register diff would be a red herring.
-    let expected_end = remu::CODE_BASE + case.insn.len() as u64;
+    let expected_end = remu::CODE_BASE + case.executed().len() as u64;
     if end_rip != expected_end {
         lines.push(format!(
             "  end : remu64 stopped at {end_rip:#x}, expected {expected_end:#x}"

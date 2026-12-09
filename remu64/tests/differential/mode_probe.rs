@@ -564,6 +564,15 @@ fn seed(engine: &mut Engine<OwnedMemory>, rng_seed: u64, pointers: &Pointers) {
     for k in engine.cpu.k_regs.iter_mut() {
         *k = rng.next_u64();
     }
+    // The x87 file, drawn after everything above so no earlier draw moves:
+    // eight `MM` values, a TOP that is not 0 and a mix of empty and in-use
+    // tags, so an MMX instruction reads real operands and its transition
+    // (TOP 0, tags from the contents) changes what the digest holds.
+    for i in 0..8u8 {
+        engine.cpu.fpu.mm_write(i, rng.next_u64());
+    }
+    engine.cpu.fpu.top = 5;
+    engine.cpu.fpu.tag_word = 0xC3F0;
     // Every implicit pointer this instruction does not use still has to be
     // somewhere legal, because a random 64-bit value in RSP turns every stack
     // encoding into a memory fault on both sides — which the probe would have
@@ -902,6 +911,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An MMX form reads the drawn x87 file, so its operands are real and its
+    /// transition changes the digest.
+    #[test]
+    fn an_mmx_form_starts_from_drawn_operands_and_a_state_its_transition_changes() {
+        let pointers = Pointers {
+            base: None,
+            index: None,
+            implicit: Vec::new(),
+            vector_index: None,
+        };
+        let mut engine = engine_for(
+            EngineMode::Mode64,
+            &[0x0f, 0xfc, 0xc1],
+            &[0; WINDOW as usize],
+            &[0; WINDOW as usize],
+            &[0; WINDOW as usize],
+        )
+        .unwrap();
+        seed(&mut engine, 7, &pointers);
+        let (zero, one) = (engine.cpu.fpu.mm_read(0), engine.cpu.fpu.mm_read(1));
+        assert!(zero != 0 && one != 0 && zero != one);
+        assert_ne!(engine.cpu.fpu.top, 0);
+        assert_ne!(engine.cpu.fpu.tag_word, 0);
+        assert_eq!(probe(&[0x0f, 0xfc, 0xc1]), Verdict::Equivalent);
     }
 
     /// The ordinary case, and the one the rule rests on: an ALU encoding whose
