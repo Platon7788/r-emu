@@ -27,6 +27,7 @@
 mod aggregate_budget;
 mod call_budget;
 mod decode_cache;
+mod dispatched;
 mod host_refusal;
 use host_refusal::{Recovery, Worker};
 mod instruction_budget;
@@ -293,6 +294,10 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// Cloning an engine gives the clone an empty one; see
     /// `engine::decode_cache`.
     decode_cache: DecodeCache,
+    /// The bytes of the instruction being dispatched, for
+    /// [`instruction_bytes`](Self::instruction_bytes). Not guest state; see
+    /// `engine::dispatched`.
+    dispatched: dispatched::Dispatched,
     /// Which code width each CS selector the embedder has named stands for —
     /// see [`set_code_segment_width`](Self::set_code_segment_width). Empty by
     /// default. Read only by a far transfer that changes the selector.
@@ -334,6 +339,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             calls: Default::default(),
             wall: Default::default(),
             decode_cache: DecodeCache::new(),
+            dispatched: Default::default(),
             code_segments: Vec::new(),
         }
     }
@@ -385,6 +391,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             calls: Default::default(),
             wall: Default::default(),
             decode_cache: DecodeCache::new(),
+            dispatched: Default::default(),
             code_segments: Vec::new(),
         }
     }
@@ -1413,7 +1420,7 @@ struct ExecutionContext<'a, H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS:
 
 /// A fetch asks for up to 16 bytes, but a decoded instruction uses at most 15.
 const FETCH_CHUNK_SIZE: usize = 16;
-const MAX_INSTRUCTION_LEN: usize = 15;
+pub(super) const MAX_INSTRUCTION_LEN: usize = 15;
 const DECODE_BUFFER_LEN: usize = MAX_INSTRUCTION_LEN + FETCH_CHUNK_SIZE;
 
 /// Whether the instruction asks for write access before it reads its memory
@@ -1829,6 +1836,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let rip = self.engine.cpu.rip;
 
         self.engine.work.phase = Phase::Boundary(rip);
+        self.engine.dispatched.clear();
 
         // Call pre-code hook before any memory access or decoding
         let pre_action = self.hooks.on_pre_code(self.engine, rip)?;
@@ -1865,58 +1873,60 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             EngineMode::Mode64 => 64,
         };
 
-        let inst = match self.decode_instruction_with_page_boundaries(rip, bitness)? {
-            DecodeOutcome::Decoded(inst) => inst,
-            // A hook stopped us while fetching. Fetching has no guest-visible
-            // side effects, so there is nothing to finish: RIP is left
-            // untouched, pointing at the instruction that did not run.
-            DecodeOutcome::Stopped => return Ok(false),
-            DecodeOutcome::Invalid { len } => {
-                // Bytes that are not any instruction at all.
-                if len == 0 {
-                    // Cannot skip a zero-length nothing without looping
-                    // forever. iced does not do this, but its API does not
-                    // forbid it.
-                    return Err(EmulatorError::InvalidInstruction(rip));
-                }
-                // RIP goes past the bytes before the hook runs, so a hook that
-                // takes responsibility for them can just return and the run
-                // continues after them.
-                self.engine.cpu.rip = self.next_ip(rip, len);
-                let outcome = self.hooks.on_invalid(self.engine, rip, len)?;
-                if outcome == FaultOutcome::Handled {
-                    // The bytes are dealt with and RIP is the hook's answer, so
-                    // a refusal here must not rewind to them: resuming would
-                    // call the hook a second time and lose its redirect.
-                    self.engine.work.phase = Phase::Boundary(self.engine.cpu.rip);
-                    self.engine.check_work_boundary()?;
-                }
-                return match outcome {
-                    FaultOutcome::Handled => Ok(true),
-                    // Declined, and nothing executed — so put RIP back on the
-                    // faulting bytes, where it was before this task existed and
-                    // where `InvalidInstruction(rip)` says it is. A consumer
-                    // that patches those bytes and resumes must re-run them,
-                    // not skip them. (The execute-time arm below cannot do
-                    // this: RIP is past the instruction there because
-                    // `execute_instruction` requires it, not because
-                    // `on_invalid` moved it.)
-                    FaultOutcome::Declined => {
-                        self.engine.cpu.rip = rip;
-                        Err(EmulatorError::InvalidInstruction(rip))
+        let mut inst_bytes = [0u8; DECODE_BUFFER_LEN];
+        let inst =
+            match self.decode_instruction_with_page_boundaries(rip, bitness, &mut inst_bytes)? {
+                DecodeOutcome::Decoded(inst) => inst,
+                // A hook stopped us while fetching. Fetching has no guest-visible
+                // side effects, so there is nothing to finish: RIP is left
+                // untouched, pointing at the instruction that did not run.
+                DecodeOutcome::Stopped => return Ok(false),
+                DecodeOutcome::Invalid { len } => {
+                    // Bytes that are not any instruction at all.
+                    if len == 0 {
+                        // Cannot skip a zero-length nothing without looping
+                        // forever. iced does not do this, but its API does not
+                        // forbid it.
+                        return Err(EmulatorError::InvalidInstruction(rip));
                     }
-                    // A decline that ends the run cleanly instead of reporting
-                    // the error. Everything else matches the arm above — RIP
-                    // included: nothing ran, so it belongs on the bytes that
-                    // did not run. Restore it first, then hand the stop to the
-                    // funnel like every other `Stop` does.
-                    FaultOutcome::Stop => {
-                        self.engine.cpu.rip = rip;
-                        Err(self.hook_requested_stop())
+                    // RIP goes past the bytes before the hook runs, so a hook that
+                    // takes responsibility for them can just return and the run
+                    // continues after them.
+                    self.engine.cpu.rip = self.next_ip(rip, len);
+                    let outcome = self.hooks.on_invalid(self.engine, rip, len)?;
+                    if outcome == FaultOutcome::Handled {
+                        // The bytes are dealt with and RIP is the hook's answer, so
+                        // a refusal here must not rewind to them: resuming would
+                        // call the hook a second time and lose its redirect.
+                        self.engine.work.phase = Phase::Boundary(self.engine.cpu.rip);
+                        self.engine.check_work_boundary()?;
                     }
-                };
-            }
-        };
+                    return match outcome {
+                        FaultOutcome::Handled => Ok(true),
+                        // Declined, and nothing executed — so put RIP back on the
+                        // faulting bytes, where it was before this task existed and
+                        // where `InvalidInstruction(rip)` says it is. A consumer
+                        // that patches those bytes and resumes must re-run them,
+                        // not skip them. (The execute-time arm below cannot do
+                        // this: RIP is past the instruction there because
+                        // `execute_instruction` requires it, not because
+                        // `on_invalid` moved it.)
+                        FaultOutcome::Declined => {
+                            self.engine.cpu.rip = rip;
+                            Err(EmulatorError::InvalidInstruction(rip))
+                        }
+                        // A decline that ends the run cleanly instead of reporting
+                        // the error. Everything else matches the arm above — RIP
+                        // included: nothing ran, so it belongs on the bytes that
+                        // did not run. Restore it first, then hand the stop to the
+                        // funnel like every other `Stop` does.
+                        FaultOutcome::Stop => {
+                            self.engine.cpu.rip = rip;
+                            Err(self.hook_requested_stop())
+                        }
+                    };
+                }
+            };
 
         // The single point every instruction this engine executes passes
         // through, and therefore the only place from which "which encodings
@@ -1925,6 +1935,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // `crate::insn_census`.
         crate::insn_census::record(inst.code(), bitness);
 
+        // Every `Decoded` return holds the instruction's own bytes, fully
+        // fetched, at the front of the buffer (a cache hit compares them).
+        if let Some(head) = inst_bytes.first_chunk::<MAX_INSTRUCTION_LEN>() {
+            self.engine.dispatched.set(rip, head, inst.len());
+        }
         let hook_action = self.hooks.on_code(self.engine, rip, inst.len())?;
 
         if hook_action != HookAction::Stop {
@@ -2503,10 +2518,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         &mut self,
         rip: u64,
         bitness: u32,
+        inst_bytes: &mut [u8; DECODE_BUFFER_LEN],
     ) -> Result<DecodeOutcome> {
         // All returns that consume decoded bytes use the same exact check.
         // Refusing here neither replays the fetch hooks nor retires any work.
-        let mut inst_bytes = [0u8; DECODE_BUFFER_LEN];
         let mut inst_len = 0usize;
         // The embedding host supplies the initial IP. Only sequential
         // advancement (including a continuation fetch) wraps at guest width.

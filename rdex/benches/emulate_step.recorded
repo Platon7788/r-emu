@@ -33,3 +33,22 @@
 # VectRE's step went from about 266 to 189 ns (-29%), and the memory loop from
 # 312 to 241 ns (-23%). The runs without a deadline did not move, which is
 # what says the gain is the clock and not the layout.
+#
+# 2026-12-09, same host and pinning. Where the rest of the step goes. An
+# ablation (not shipped) that skipped rdex's re-read of the instruction in
+# `on_code` (`read_any`) took jmp_self from 190 to 148 ns and mem_loop from 239
+# to 192 ns: about 45 ns a step. The decode after it was not measurable: making
+# it lazy (V.3, withdrawn) moved nothing beyond noise.
+#
+# Task C5: the engine keeps the bytes it fetched for the dispatched instruction
+# (`Engine::instruction_bytes`), and the probe decodes those instead of reading
+# memory again. after / before (the change stashed) / after:
+#   after   jmp_self  with wall_time 147.9 | without 125.0
+#           mem_loop  with wall_time 194.5 | without 169.8
+#   before  jmp_self  with wall_time 188.7 | without 165.3
+#           mem_loop  with wall_time 240.0 | without 216.9
+#   after   jmp_self  with wall_time 146.2 | without 123.7
+#           mem_loop  with wall_time 194.6 | without 168.8
+# VectRE's step went from about 189 to 147 ns (-22%), the memory loop from 240
+# to 195 ns (-19%). Across the day (V.2 and C5), 269 -> 147 ns (-45%) and
+# 311 -> 195 ns (-37%).

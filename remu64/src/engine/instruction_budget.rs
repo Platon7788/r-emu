@@ -210,6 +210,8 @@ impl<'a, M: MemoryTrait<PS>, const PS: u64> RunScope<'a, M, PS> {
         }
         let previous = std::mem::replace(&mut engine.work.phase, Phase::Active);
         let previous_stop = engine.stop_requested;
+        // A nested run's steps are not the outer hook's instruction (task C5).
+        engine.dispatched.clear();
         Ok(Self {
             engine,
             previous,
@@ -236,5 +238,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Drop for RunScope<'_, M, PS> {
             self.engine.stop_requested = self.previous_stop;
         }
         self.engine.work.phase = self.previous;
+        // Nor are they once it has returned to that hook.
+        self.engine.dispatched.clear();
     }
 }

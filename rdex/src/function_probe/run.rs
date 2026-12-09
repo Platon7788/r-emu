@@ -2267,16 +2267,26 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
             self.next_hit += 1;
         }
         let mut bytes = [0u8; 15];
-        let len = size.min(bytes.len());
-        // The page may be executable and not readable.
-        read_any(&engine.memory, address, &mut bytes[..len]);
+        // The bytes the engine fetched for this instruction, which are the
+        // bytes that run (task C5). Reading them back from memory cost about
+        // 45 ns of a 190 ns step on copy-on-write memory over a shared
+        // backing. The read stays as the answer when the engine has none.
+        let code = match engine.instruction_bytes(address) {
+            Some(fetched) => fetched,
+            None => {
+                let len = size.min(bytes.len());
+                // The page may be executable and not readable.
+                read_any(&engine.memory, address, &mut bytes[..len]);
+                &bytes[..len]
+            }
+        };
         let bits = if self.width == AddressWidth::Bits32 {
             32
         } else {
             64
         };
         let options = iced_x86::DecoderOptions::NONE;
-        let mut decoder = iced_x86::Decoder::with_ip(bits, &bytes[..len], address, options);
+        let mut decoder = iced_x86::Decoder::with_ip(bits, code, address, options);
         self.last_instruction = Some(decoder.decode());
         if let Some(watch) = &mut self.watch {
             let instruction = self.last_instruction.as_ref().filter(|_| !api);

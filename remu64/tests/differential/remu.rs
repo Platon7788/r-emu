@@ -8,7 +8,9 @@
 //! the same thing for a single instruction and for a branch.
 
 use remu64::memory::{CowMemory, MemoryTrait};
-use remu64::{Budget, Engine, EngineMode, HookManager, OwnedMemory, Permission, Register};
+use remu64::{
+    Budget, Engine, EngineMode, HookAction, HookManager, OwnedMemory, Permission, Register,
+};
 use std::sync::Arc;
 
 use super::oracle::{STACK_HI, STACK_LO};
@@ -682,7 +684,38 @@ pub(super) mod rep_profile {
 /// the same error. The plain run is the reference because it is the one the
 /// host checked.
 struct PassThrough;
-impl<M: MemoryTrait> HookManager<M> for PassThrough {}
+/// Task C5: on every step of every case, in both modes, the bytes the engine
+/// says it dispatched are the instruction's own, `size` of them, and equal a
+/// read of memory at its address. rdex reads them from here instead of
+/// re-reading memory, so this is what makes that substitution an identity.
+impl<M: MemoryTrait> HookManager<M> for PassThrough {
+    fn on_code(
+        &mut self,
+        engine: &mut Engine<M>,
+        address: u64,
+        size: usize,
+    ) -> remu64::Result<HookAction> {
+        let fetched = engine.instruction_bytes(address).map(<[u8]>::to_vec);
+        assert_eq!(
+            fetched.as_ref().map(Vec::len),
+            Some(size),
+            "instruction_bytes({address:#x}) during on_code: {fetched:02x?}, want {size} bytes"
+        );
+        assert!(
+            engine.instruction_bytes(address.wrapping_add(1)).is_none(),
+            "instruction_bytes answers for an address that is not the one dispatched"
+        );
+        let mut read = vec![0; size];
+        if engine.memory.read(address, &mut read).is_ok() {
+            assert_eq!(
+                fetched.as_deref(),
+                Some(&read[..]),
+                "instruction_bytes({address:#x}) differs from a read of memory there"
+            );
+        }
+        Ok(HookAction::Continue)
+    }
+}
 
 fn hooked_engine(mode: EngineMode) -> Engine<CowMemory<Arc<dyn MemoryTrait + Send + Sync>>> {
     let base: Arc<dyn MemoryTrait + Send + Sync> = Arc::new(OwnedMemory::new());

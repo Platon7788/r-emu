@@ -515,3 +515,157 @@ fn revoking_execute_in_the_fetch_hook_prevents_retirement() {
     assert_eq!(e.reg_read(Register::RAX), 41);
     assert_eq!(e.reg_read(Register::RIP), CODE);
 }
+
+/// Task C5: `Engine::instruction_bytes` answers with the dispatched
+/// instruction's bytes from `on_code` through its execution, and at no other
+/// time. The instruction here overwrites its own first byte; the answer during
+/// that store is still the bytes as fetched, which are the bytes that ran.
+#[test]
+fn instruction_bytes_are_the_fetch_from_on_code_through_execution() {
+    // mov byte [rip-7], 0x90: seven bytes, the store lands on its own first.
+    const SELF_STORE: [u8; 7] = [0xC6, 0x05, 0xF9, 0xFF, 0xFF, 0xFF, 0x90];
+    #[derive(Default)]
+    struct Seen {
+        pre_code: Vec<Option<Vec<u8>>>,
+        code: Vec<Option<Vec<u8>>>,
+        write: Vec<Option<Vec<u8>>>,
+    }
+    fn at(e: &Engine<OwnedMemory>, a: u64) -> Option<Vec<u8>> {
+        e.instruction_bytes(a).map(<[u8]>::to_vec)
+    }
+    impl HookManager<OwnedMemory> for Seen {
+        fn on_pre_code(
+            &mut self,
+            e: &mut Engine<OwnedMemory>,
+            a: u64,
+        ) -> remu64::Result<HookAction> {
+            self.pre_code.push(at(e, a));
+            Ok(HookAction::Continue)
+        }
+        fn on_code(
+            &mut self,
+            e: &mut Engine<OwnedMemory>,
+            a: u64,
+            _: usize,
+        ) -> remu64::Result<HookAction> {
+            self.code.push(at(e, a));
+            Ok(HookAction::Continue)
+        }
+        fn on_mem_write(
+            &mut self,
+            e: &mut Engine<OwnedMemory>,
+            _: u64,
+            _: &[u8],
+        ) -> remu64::Result<()> {
+            self.write.push(at(e, CODE));
+            Ok(())
+        }
+    }
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    e.memory.write_code(CODE, &SELF_STORE).unwrap();
+    assert_eq!(e.instruction_bytes(CODE), None, "before any run");
+    let mut seen = Seen::default();
+    e.emu_start_with_hooks(CODE, 0, 0, 1, &mut seen).unwrap();
+    assert_eq!(seen.pre_code, [None], "on_pre_code runs before the fetch");
+    assert_eq!(seen.code, [Some(SELF_STORE.to_vec())]);
+    assert_eq!(
+        seen.write,
+        [Some(SELF_STORE.to_vec())],
+        "the fetch, not the store"
+    );
+    assert_eq!(e.memory.read_u8(CODE).unwrap(), 0x90, "the store did land");
+    assert_eq!(e.instruction_bytes(CODE), None, "after the run");
+}
+
+/// A hook that runs the engine again does not get the nested run's bytes for
+/// its own instruction.
+#[test]
+fn instruction_bytes_are_none_after_a_nested_run() {
+    struct Nest(Vec<Option<Vec<u8>>>);
+    impl HookManager<OwnedMemory> for Nest {
+        fn on_code(
+            &mut self,
+            e: &mut Engine<OwnedMemory>,
+            a: u64,
+            _: usize,
+        ) -> remu64::Result<HookAction> {
+            if a != CODE {
+                return Ok(HookAction::Continue);
+            }
+            self.0.push(e.instruction_bytes(a).map(<[u8]>::to_vec));
+            let rip = e.reg_read(Register::RIP);
+            e.emu_start_with_hooks(CODE + 0x100, 0, 0, 1, self)?;
+            e.reg_write(Register::RIP, rip);
+            self.0.push(e.instruction_bytes(a).map(<[u8]>::to_vec));
+            Ok(HookAction::Continue)
+        }
+    }
+    let mut e = Engine::new(EngineMode::Mode64);
+    e.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    e.memory.write_code(CODE, &[0x90]).unwrap();
+    e.memory
+        .write_code(CODE + 0x100, &[0x48, 0xFF, 0xC0])
+        .unwrap();
+    let mut nest = Nest(Vec::new());
+    e.emu_start_with_hooks(CODE, 0, 0, 1, &mut nest).unwrap();
+    assert_eq!(nest.0, [Some(vec![0x90]), None]);
+    assert_eq!(e.reg_read(Register::RAX), 1, "the nested run did run");
+}
+
+/// Where a 32-bit IP wraps inside the instruction, the bytes that ran come from
+/// both ends of the address space. A read of memory at the address would cross
+/// to 0x1_0000_0000 instead; this answers with what executed.
+#[test]
+fn instruction_bytes_follow_a_32_bit_ip_wrap() {
+    struct Code(Option<Vec<u8>>);
+    impl HookManager<OwnedMemory> for Code {
+        fn on_code(
+            &mut self,
+            e: &mut Engine<OwnedMemory>,
+            a: u64,
+            _: usize,
+        ) -> remu64::Result<HookAction> {
+            self.0 = e.instruction_bytes(a).map(<[u8]>::to_vec);
+            Ok(HookAction::Continue)
+        }
+    }
+    let mut e = Engine::new(EngineMode::Mode32);
+    e.memory.map(0xFFFF_F000, 0x1000, Permission::ALL).unwrap();
+    e.memory.map(0, 0x1000, Permission::ALL).unwrap();
+    // add eax, 1 split as 83 c0 | 01 across the wrap.
+    e.memory.write_code(0xFFFF_FFFE, &[0x83, 0xC0]).unwrap();
+    e.memory.write_code(0, &[0x01]).unwrap();
+    let mut code = Code(None);
+    e.emu_start_with_hooks(0xFFFF_FFFE, 0, 0, 1, &mut code)
+        .unwrap();
+    assert_eq!(e.reg_read(Register::EAX), 1);
+    assert_eq!(code.0, Some(vec![0x83, 0xC0, 0x01]));
+}
+
+/// A clone made in a hook is not dispatching anything: it starts with none, as
+/// its decode cache starts empty. VectRE's shape, copy-on-write over a shared
+/// backing.
+#[test]
+fn a_clone_made_in_on_code_has_no_instruction_bytes() {
+    use remu64::memory::{CowMemory, MemoryTrait};
+    use std::sync::Arc;
+    type Cow = CowMemory<Arc<dyn MemoryTrait + Send + Sync>>;
+    struct Fork(Vec<Option<Vec<u8>>>);
+    impl HookManager<Cow> for Fork {
+        fn on_code(&mut self, e: &mut Engine<Cow>, a: u64, _: usize) -> remu64::Result<HookAction> {
+            self.0.push(e.instruction_bytes(a).map(<[u8]>::to_vec));
+            self.0
+                .push(e.clone().instruction_bytes(a).map(<[u8]>::to_vec));
+            Ok(HookAction::Continue)
+        }
+    }
+    let mut base = OwnedMemory::new();
+    base.map(CODE, 0x1000, Permission::ALL).unwrap();
+    base.write_code(CODE, &[0x90]).unwrap();
+    let base: Arc<dyn MemoryTrait + Send + Sync> = Arc::new(base);
+    let mut e = Engine::new_memory(EngineMode::Mode64, CowMemory::new(base));
+    let mut fork = Fork(Vec::new());
+    e.emu_start_with_hooks(CODE, 0, 0, 1, &mut fork).unwrap();
+    assert_eq!(fork.0, [Some(vec![0x90]), None]);
+}
