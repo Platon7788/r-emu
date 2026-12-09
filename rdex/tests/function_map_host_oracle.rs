@@ -309,13 +309,20 @@ const X86_COVERAGE_RATCHETS: &[(&str, usize)] = &[
 // changed-input unnamed refusals, not changed discovery policy. The named
 // user32 recall losses include lost export seeds of private NtUser stubs
 // and lost direct-call reachability; unnamed refusals are not named recall.
+// HOST-26300.10248 (2026-12-09, KB5135565/6). The rdex code these rows judge
+// is byte for byte the code that passed against the old files at 2411c097;
+// only the heap layout table moved in rdex/src since, which this oracle does
+// not read. The map is a deterministic function of code and file, so every
+// move below is the new files'. Unlike HOST-26300 the lost starts were not
+// joined by name to the old PDBs.
+// False caps: combase 4845 -> 4851, user32 598 -> 600.
 const X86_CANDIDATE_RATCHETS: &[(&str, usize, usize)] = &[
     ("ntdll.dll", 2, 1564),
     ("kernelbase.dll", 38, 4058),
     ("kernel32.dll", 38, 281),
-    ("combase.dll", 96, 4845),
+    ("combase.dll", 96, 4851),
     ("ucrtbase.dll", 5, 1578),
-    ("user32.dll", 16, 598),
+    ("user32.dll", 16, 600),
 ];
 
 /// X86-FINALLY decision 2b: per SysWOW64 image, the cap on x86 discovery's
@@ -342,11 +349,16 @@ const X86_CANDIDATE_RATCHETS: &[(&str, usize, usize)] = &[
 // Every predicted RVA equals the independently measured current native
 // math-class set. No member/class/count is added, and no missing old PE's
 // map state is inferred. A different label is still red even at equal count.
+// 26300.10248: wow64 ntdll's seven labels re-keyed. Every one moved by
+// exactly +0x100 and is the same symbol at the same offset (__CIcos_default
+// +0x1d, __CIlog_default+0x1d, __CIpow_default+0x22 and +0x1e7,
+// __CIsin_default+0x1d, __CIsqrt+0x1d, __ctrandisp2+0x3a). None is added,
+// and ucrtbase did not change.
 const X86_MATH_LABEL_CAPS: &[(&str, &[u32])] = &[
     (
         "ntdll.dll",
         &[
-            0x7b34f, 0x7b41f, 0x7b514, 0x7b6d9, 0x7b73f, 0x7b7fd, 0x8378e,
+            0x7b44f, 0x7b51f, 0x7b614, 0x7b7d9, 0x7b83f, 0x7b8fd, 0x8388e,
         ],
     ),
     (
@@ -419,13 +431,21 @@ const X86_DISCOVERY_FALSE_START_CAP: usize = 0;
 // The target names/alias groups, gains and new reference functions are audited
 // before these floors move. Missing old x64 ntdll and unnamed candidate deltas
 // are NOT covered by that proof, so their caps are deliberately not refreshed.
+// HOST-26300.10248 (2026-12-09, KB5135565/6). The rdex code these rows judge
+// is byte for byte the code that passed against the old files at 2411c097;
+// only the heap layout table moved in rdex/src since, which this oracle does
+// not read. The map is a deterministic function of code and file, so every
+// move below is the new files'. Unlike HOST-26300 the lost starts were not
+// joined by name to the old PDBs.
+// Recall floors: kernelbase 952,496 -> 952,458, user32 502,439 -> 493,177.
+// Precision stays 1,000,000 on both.
 const X86_START_PR_FLOORS: &[(&str, u64, u64)] = &[
     ("ntdll.dll", 998_393, 986_821),
-    ("kernelbase.dll", 1_000_000, 952_496),
+    ("kernelbase.dll", 1_000_000, 952_458),
     ("kernel32.dll", 1_000_000, 967_765),
     ("combase.dll", 999_326, 975_605),
     ("ucrtbase.dll", 990_353, 957_831),
-    ("user32.dll", 1_000_000, 502_439),
+    ("user32.dll", 1_000_000, 493_177),
 ];
 
 /// `??_7` vtables held to the PDB's public of the same name at the same

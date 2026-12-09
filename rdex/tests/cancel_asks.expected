@@ -2,17 +2,17 @@
 # fixed inputs (task R8 fix round 1, F2). Generated: never edit by hand.
 #   RDEX_CANCEL_ASKS_BLESS=1 cargo test -p rdex --test cancel_latency every_door_asks
 sources-digest: ec29f2501397d97a4b0378afc12e828b71a72ef535ca16323fedbb064869439e
-input mshtml.dll: 24035328 bytes, sha256 2234aa7836d8f3fd
-input SysWOW64/mshtml.dll: 17790464 bytes, sha256 b13dd3bf57d5483b
+input mshtml.dll: 24035328 bytes, sha256 cdfa1c325940c069
+input SysWOW64/mshtml.dll: 17790976 bytes, sha256 580b396db42118a2
 input mscorlib.dll: 5495096 bytes, sha256 94715f6991e2b9dc
 FunctionMap::of_with on mshtml.dll: 6877 asks
-FunctionMap::of_with on SysWOW64/mshtml.dll: 512727 asks
+FunctionMap::of_with on SysWOW64/mshtml.dll: 512429 asks
 FunctionMap::of_parsed_with on mshtml.dll: 6877 asks
-FunctionMap::of_parsed_with on SysWOW64/mshtml.dll: 512727 asks
+FunctionMap::of_parsed_with on SysWOW64/mshtml.dll: 512429 asks
 FunctionMap::of_with_type_recovery_with on mshtml.dll: 8154 asks
-FunctionMap::of_with_type_recovery_with on SysWOW64/mshtml.dll: 514083 asks
+FunctionMap::of_with_type_recovery_with on SysWOW64/mshtml.dll: 513785 asks
 FunctionMap::of_file_with on mshtml.dll: 8187 asks
-FunctionMap::of_file_with on SysWOW64/mshtml.dll: 514108 asks
+FunctionMap::of_file_with on SysWOW64/mshtml.dll: 513810 asks
 FunctionMap::of_file_with on mscorlib.dll: 54 asks
 rtti::recover_types_with on mshtml.dll: 1360 asks
 rtti::recover_types_with on SysWOW64/mshtml.dll: 1440 asks
@@ -35,4 +35,4 @@ pe_anomalies::read_pe_anomalies_with on mscorlib.dll: 3 asks
 ByteSource::chunks_with (a strings scan) on mshtml.dll: 31 asks
 ByteSource::chunks_with (a strings scan) on SysWOW64/mshtml.dll: 30 asks
 data_map::data_map on mshtml.dll: 30943 asks
-data_map::data_map on SysWOW64/mshtml.dll: 519625 asks
+data_map::data_map on SysWOW64/mshtml.dll: 519327 asks

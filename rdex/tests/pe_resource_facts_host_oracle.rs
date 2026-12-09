@@ -1256,7 +1256,11 @@ mod oracle {
                 different_leaf: 0,
                 // 2026-11-08:403 neutral agrees +3707 MUI =4110 parsed;
                 // zero mismatched/refused/elsewhere buckets remain required.
-                mui_companion: 3_707,
+                // 2026-12-09, after build 26300.10248 (KB5135565/6): 4,231
+                // images, 432 neutral agrees + 3,713 MUI = 4,145 parsed (the
+                // leaf pick agreed on all 4,145). The cap moved with the
+                // images the update added; every other bucket stayed 0.
+                mui_companion: 3_713,
             },
         );
     }

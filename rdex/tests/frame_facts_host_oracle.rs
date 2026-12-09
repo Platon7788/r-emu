@@ -243,6 +243,14 @@ struct KnownAnswer<'a> {
 // PlayReady re-identified 2026-11-16 after KB5132061 (26300.9974): TDS
 // e51ee70e -> 94f035b4, same SizeOfImage, new PDB key; every count re-read
 // from the log line and unchanged (12,615 / 11,789 / 826).
+// Re-identified 2026-12-09 after KB5135565/6 (26300.10248): TDS 94f035b4 ->
+// 9bcbd4fb, SizeOfImage 6d4000 -> 6d6000, new PDB key. The image grew: 12,638
+// records, 11,789 -> 11,810 agreements per unwinder, 828 skipped, still zero
+// disagreements and refusals. The same update rebuilt quartz.dll without its
+// 14 `.setframe rax, 0` functions (0 refusals now, 5,188 agreements per
+// unwinder, 8 skipped). mfperfhelper.dll still carries the same 14. The rdex
+// code these rows judge is the code that passed against the old files at
+// 2411c097.
 const KNOWN_CASES: &[KnownCase] = &[
     KnownCase {
         name: "nvcpl.dll",
@@ -258,29 +266,29 @@ const KNOWN_CASES: &[KnownCase] = &[
     KnownCase {
         name: "Windows.Media.Protection.PlayReady.dll",
         identity: Some((
-            0x94f0_35b4,
-            0x6d_4000,
+            0x9bcb_d4fb,
+            0x6d_6000,
             "Windows.Media.Protection.PlayReady.pdb",
-            "1224587C943228F02CFF8BC76A9AEB361",
+            "96E081A07D446212E8E703C36CCBEFA31",
         )),
         disagreements: &[],
         refusals: &[],
         far_by_value: 0,
-        agreed: [11_789, 11_789],
-        could_not: &[("no body pc outside an epilogue", 826)],
+        agreed: [11_810, 11_810],
+        could_not: &[("no body pc outside an epilogue", 828)],
         must_agree: &[],
-        why: "count witness only on this identity: 12,615 records, 11,789 agreements per unwinder, 826 skipped and zero disagreements/refusals; the compared PCs no longer contain an f2 e9 epilogue on this build, so the owned native bnd_epilogue.c fixture carries exactly that case",
+        why: "count witness only on this identity: 12,638 records, 11,810 agreements per unwinder, 828 skipped and zero disagreements/refusals; the compared PCs no longer contain an f2 e9 epilogue on this build, so the owned native bnd_epilogue.c fixture carries exactly that case",
     },
     KnownCase {
         name: "quartz.dll",
         identity: None,
         disagreements: &[],
-        refusals: &[("PE0323", 14)],
+        refusals: &[],
         far_by_value: 0,
-        agreed: [5_244, 5_244],
+        agreed: [5_188, 5_188],
         could_not: &[("no body pc outside an epilogue", 8)],
         must_agree: &[],
-        why: "14 hand-written functions state `.setframe rax, 0`, which encodes as FrameRegister 0; the host then restores xmm6 and xmm7 relative to the body's Rsp, so no slot from the entry exists to state",
+        why: "until 26300.10248 it carried mfperfhelper.dll's 14 `.setframe rax, 0` functions; that update rebuilt it without them, and every record it has agrees with both unwinders",
     },
     KnownCase {
         name: "mfperfhelper.dll",
@@ -291,7 +299,7 @@ const KNOWN_CASES: &[KnownCase] = &[
         agreed: [1_438, 1_438],
         could_not: &[],
         must_agree: &[],
-        why: "the same 14 functions as quartz.dll",
+        why: "14 hand-written functions state `.setframe rax, 0`, which encodes as FrameRegister 0; the host then restores xmm6 and xmm7 relative to the body's Rsp, so no slot from the entry exists to state (quartz.dll carried the same 14 until 26300.10248)",
     },
 ];
 
@@ -1844,6 +1852,8 @@ mod oracle {
 
     /// Every `PE0323` record of `quartz.dll` and `mfperfhelper.dll`, on the
     /// real module: why the facts refuse, and that the unwinder need not.
+    /// Since 26300.10248 only `mfperfhelper.dll` has any; `quartz.dll` is
+    /// still walked, so records that come back are compared too.
     ///
     /// `frame_facts` has no answer to give. These functions move `Rsp` below
     /// the frame in their bodies, and the host reads the saved XMM registers
@@ -1944,8 +1954,8 @@ mod oracle {
         }
         eprintln!("PE0323 records against the host: {compared} frames compared");
         assert!(
-            compared == 56 || !strict,
-            "{compared} frames compared, not the 28 records at two stack pointers each"
+            compared == 28 || !strict,
+            "{compared} frames compared, not mfperfhelper.dll's 14 records at two stack pointers each (quartz.dll's 14 went with 26300.10248)"
         );
     }
 

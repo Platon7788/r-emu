@@ -108,6 +108,22 @@ pub(crate) const ACCEPTED: &[Accepted] = &[
         size_of_image: 0x26c000,
         family: LayoutFamily::Nt26100Expanded,
     },
+    // 26300.10248 (KB5135565/KB5135566, 2026-12-09): the live binaries of
+    // this host. Held the same two ways as the entries above, on 2026-12-09:
+    // field by field against their PDBs, and every witness heap block for
+    // block against HeapWalk.
+    Accepted {
+        ptr: 4,
+        timestamp: 0xbc7a_16a0,
+        size_of_image: 0x1c4000,
+        family: LayoutFamily::Nt26100Expanded,
+    },
+    Accepted {
+        ptr: 8,
+        timestamp: 0x363d_4cb0,
+        size_of_image: 0x26c000,
+        family: LayoutFamily::Nt26100Expanded,
+    },
 ];
 
 /// The listed world's ntdll identity; the version is diagnostic only.
