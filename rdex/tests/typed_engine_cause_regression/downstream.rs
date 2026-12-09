@@ -36,8 +36,8 @@ fn run_one(code: &[u8]) -> Result<(), EmulatorError> {
 #[test]
 fn downstream_identifies_unsupported_instruction() {
     assert!(matches!(
-        run_one(&[0x0f, 0x77]), // EMMS
-        Err(EmulatorError::UnsupportedInstruction(name)) if name == "Emms"
+        run_one(&[0x0f, 0x0e]), // FEMMS (3DNow!), refused
+        Err(EmulatorError::UnsupportedInstruction(name)) if name == "Femms"
     ));
 }
 

@@ -337,11 +337,8 @@
 //!   family is not — and
 //!   `user_mode_fault_test.rs` — which an earlier revision of this list named —
 //!   does not cover them at all.
-//! - **MMX.** Not a scoping decision: remu64 has no MM registers, so there is
-//!   nothing to compare against. (The *dispatch table* is not empty of MMX
-//!   mnemonics — iced names `PADDB mm, mm/m64` and `PADDB xmm, xmm/m128` alike
-//!   — but the handler behind the arm refuses an MM operand, and CPUID clears
-//!   the bit to match. `packed.rs` has the measured breakdown.)
+//! - **MMX** was on this list until task MMX, when remu64 had no MM
+//!   registers. It computes now, and `mmx.rs` compares it with the hardware.
 //! - **AVX-512 and ZMM.** This bullet used to say "no EVEX support to compare
 //!   against" and to carry an exemption. Both halves have to be split apart,
 //!   because the tree contains two disjoint sets of EVEX rows and the exemption
@@ -613,6 +610,7 @@ mod floats;
 mod fma;
 mod legacy_shift_count;
 mod legacy_sse_wide;
+mod mmx;
 mod mode32;
 mod mode32_blind;
 mod mode32_forms;

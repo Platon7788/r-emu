@@ -19,7 +19,7 @@
 //!   somewhere else — decoded input, a protocol, a UI — where it is data.
 //! * **Hooks are a trait, not a registry.** See [`crate::hooks`].
 //!
-//! What this engine deliberately does not model — MMX, the descriptor queries,
+//! What this engine deliberately does not model — the descriptor queries,
 //! extended state beyond x87/SSE/AVX, and real-mode segmentation — is on the
 //! [crate root](crate), together with which of them fail loudly and which one
 //! does not.
@@ -4975,9 +4975,11 @@ mod register_map_tests {
 
     /// The refusals this crate decided on are refusals in the table too.
     ///
-    /// MMX is absent by decision (see the [crate root](crate)), and AVX-512 is
-    /// refused by feature rather than run on the VEX handlers, so `MM0`-`MM7`
-    /// and `ZMM0`-`ZMM31` must have no register to map to. `None` is iced's
+    /// `MM0`-`MM7` are views of the x87 registers that the MMX module reads
+    /// itself (see the [crate root](crate)), and AVX-512 is refused by feature
+    /// rather than run on the VEX handlers, so `MM0`-`MM7` and `ZMM0`-`ZMM31`
+    /// must have no register to map to: an SSE handler handed an `MM` operand
+    /// must refuse it rather than alias it. `None` is iced's
     /// "no register" and is not one either. A table that quietly grew an entry
     /// for any of these would make an unsupported encoding execute.
     #[test]

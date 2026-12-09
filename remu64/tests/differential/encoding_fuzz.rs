@@ -296,6 +296,14 @@ static REFUSALS: &[Refusal] = &[
         applies: |inst, _| is_x87(inst),
     },
     Refusal {
+        label: "an MM register",
+        reason: "MMX's eight registers are the x87 registers' significands, and this oracle transfers no x87 state: the stub's FNINIT empties the tags but leaves the host's register contents, so a sampled MMX instruction reads whatever this process left in MM0-MM7 on the host and zero in remu64, and the MM result it writes is never read back. Measured: the first sample run after MMX computed reported 17 such divergences, every one an input the two sides did not share. `mmx.rs` compares the family with the MM registers built from XMM first and the x87 state read back through FNSTENV.",
+        applies: |inst, _| {
+            (0..inst.op_count())
+                .any(|i| inst.op_kind(i) == OpKind::Register && inst.op_register(i).is_mm())
+        },
+    },
+    Refusal {
         label: "nondeterministic result",
         reason: "RDRAND, RDSEED and RDPID answer from a hardware entropy source or \
                  from which processor the thread happens to be on. There is no \

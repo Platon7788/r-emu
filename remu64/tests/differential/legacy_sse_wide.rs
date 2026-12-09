@@ -323,6 +323,44 @@ fn sse_conversion_cases() -> Vec<Case> {
     ]
 }
 
+/// `mmx.rs`'s three XMM writes: `MOVQ2DQ` and the two `MM`-to-float
+/// conversions, each a legacy write that keeps bits 255:128.
+#[test]
+fn wide_legacy_mmx() {
+    run(mmx_cases());
+}
+
+fn mmx_cases() -> Vec<Case> {
+    vec![
+        wide_packed(
+            "movq2dq xmm (legacy, mmx)",
+            64,
+            asm(|a| {
+                a.movdq2q(mm1, xmm1)?;
+                a.movq2dq(xmm0, mm1)
+            }),
+        ),
+        wide_float(
+            "cvtpi2ps xmm (legacy, mmx)",
+            32,
+            asm(|a| {
+                a.movdq2q(mm1, xmm1)?;
+                a.cvtpi2ps(xmm0, mm1)
+            }),
+        )
+        .integer_sources(),
+        wide_float(
+            "cvtpi2pd xmm (legacy, mmx)",
+            64,
+            asm(|a| {
+                a.movdq2q(mm1, xmm1)?;
+                a.cvtpi2pd(xmm0, mm1)
+            }),
+        )
+        .integer_sources(),
+    ]
+}
+
 /// Every case this file builds, whatever host gate its test carries.
 ///
 /// Built rather than run, so [`every_legacy_write_family_has_a_representative`]
@@ -343,6 +381,7 @@ fn all_cases() -> Vec<Case> {
         packed_shuffle_cases(),
         sse_shuffle_cases(),
         sse_conversion_cases(),
+        mmx_cases(),
     ] {
         cases.extend(group);
     }
@@ -363,6 +402,11 @@ struct Family {
 
 /// Every engine file that calls `try_write_xmm_legacy`, and what covers it.
 static FAMILIES: &[Family] = &[
+    Family {
+        file: "mmx.rs",
+        marker: "(legacy, mmx)",
+        why: "MOVQ2DQ and CVTPI2PS/CVTPI2PD write XMM as legacy SSE: bits 255:128 stay.",
+    },
     Family {
         file: "sse_arithmetic.rs",
         marker: "addps xmm (legacy)",

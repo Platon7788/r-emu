@@ -34,8 +34,8 @@ PE-образы, восстанавливает функции и типы бе�
   *заявленным*, когда его рекламирует собственный CPUID движка — исполненный в движке, а не
   прочитанный из таблицы: SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2, F16C, FMA, BMI1, BMI2,
   ADX, AES-NI, VAES, SHA-NI, PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, MOVBE, CMOV, CMPXCHG16B, FXSR,
-  XSAVE/XSAVEC и полный x87, а также базовые возможности вроде CX8, TSC, RDTSCP, SYSCALL, CLFSH,
-  CLFLUSHOPT и PREFETCHW. Биты MMX, RDRAND, RDSEED, SEP и все AVX-512 сброшены намеренно.
+  XSAVE/XSAVEC, MMX и полный x87, а также базовые возможности вроде CX8, TSC, RDTSCP, SYSCALL,
+  CLFSH, CLFLUSHOPT и PREFETCHW. Биты RDRAND, RDSEED, SEP и все AVX-512 сброшены намеренно.
   Актуальный ответ даёт `grep '^FEATURE .* claimed' remu64/tests/isa_surface.expected`.
 - **AVX-512 отвергается намеренно, и это и есть фича.** EVEX-кодировка декодируется в ту же
   мнемонику, что и её VEX-сестра, поэтому наивный диспетчер исполнит её VEX-обработчиком и
@@ -279,8 +279,8 @@ flowchart LR
 инструкцию и возвращается через `retf`. Так достаются инструкции, которые 64-битный оракул не
 может выразить: BCD-коррекции, `INC`/`DEC` там, где 64-битный режим читает префикс REX, `ARPL`
 там, где он читает `MOVSXD`, и абсолютный `disp32` там, где он читает RIP-relative. Кейс в `Mode32`
-запускает лишь меньшинство набора — тесты, кейсы и строки `CODE32` с собственным кейсом: <!-- census:mode32_tests -->65<!-- /census --> / <!-- census:mode32_cases -->692<!-- /census --> / <!-- census:code32_covered -->588<!-- /census --> из <!-- census:code32_total -->2289<!-- /census --> на
-<!-- census:differential_census_measured -->2026-12-04<!-- /census -->. Остальное покрыто близнецом: *тот же* обработчик, доказанный в 64-битном режиме и затем
+запускает лишь меньшинство набора — тесты, кейсы и строки `CODE32` с собственным кейсом: <!-- census:mode32_tests -->65<!-- /census --> / <!-- census:mode32_cases -->692<!-- /census --> / <!-- census:code32_covered -->588<!-- /census --> из <!-- census:code32_total -->2301<!-- /census --> на
+<!-- census:differential_census_measured -->2026-12-09<!-- /census -->. Остальное покрыто близнецом: *тот же* обработчик, доказанный в 64-битном режиме и затем
 прогнанный пробником в обоих режимах из одинакового состояния; это считается и подпирается
 полом отдельно от покрытия.
 
@@ -296,8 +296,8 @@ cargo xtask coverage                                             # что сод
 ## Чего remu64 не делает
 
 - **AVX-512** отвергается по признакам, как описано выше.
-- **MMX** и **дескрипторные запросы** (`LAR`/`LSL`/`VERR`/`VERW`/`STR`) останавливают гостя с
-  `UnsupportedInstruction`.
+- **Дескрипторные запросы** (`LAR`/`LSL`/`VERR`/`VERW`/`STR`) и **3DNow!**/`FEMMS` от AMD
+  останавливают гостя с `UnsupportedInstruction`. Сам MMX смоделирован, на регистрах x87.
 - **Расширенное состояние процессора вне x87/SSE/AVX** отвергается `XRSTOR`, а не
   восстанавливается наполовину, и `XCR0` — открыто выдуманная константа.
 - **`Mode16`** работает только в плоской модели: загрузка сегментного регистра ставит селектор,
@@ -329,8 +329,8 @@ cargo xtask coverage                                             # что сод
 
 | Что | Измерено | Готовность | Печатает |
 |---|---|---|---|
-| **64-битный ISA против кремния** | <!-- census:code64_covered -->2307<!-- /census --> покрыто · <!-- census:code64_uncovered -->0<!-- /census --> не покрыто · <!-- census:code64_exempt -->135<!-- /census --> аргументированных исключений из <!-- census:code64_total -->2442<!-- /census --> | `██████████` <!-- census:code64_accounted_pct -->100,0<!-- /census -->% учтено (<!-- census:code64_covered_pct -->94,5<!-- /census -->% покрыто, <!-- census:code64_exempt_pct -->5,5<!-- /census -->% аргументировано) | `cargo test -p remu64 --test differential census -- --nocapture` |
-| **32-битный ISA против кремния** | <!-- census:code32_covered -->588<!-- /census --> покрыто · <!-- census:code32_twin_covered -->1569<!-- /census --> покрыто близнецом · <!-- census:code32_exempt -->132<!-- /census --> исключения · **<!-- census:code32_residue -->0<!-- /census --> остаток** из <!-- census:code32_total -->2289<!-- /census --> | `██████████` <!-- census:code32_accounted_pct -->100,0<!-- /census -->% учтено (<!-- census:code32_covered_or_twin_pct -->94,2<!-- /census -->% покрыто-или-близнецом, <!-- census:code32_exempt_pct -->5,8<!-- /census -->% аргументировано) | та же команда |
+| **64-битный ISA против кремния** | <!-- census:code64_covered -->2410<!-- /census --> покрыто · <!-- census:code64_uncovered -->0<!-- /census --> не покрыто · <!-- census:code64_exempt -->44<!-- /census --> аргументированных исключений из <!-- census:code64_total -->2454<!-- /census --> | `██████████` <!-- census:code64_accounted_pct -->100,0<!-- /census -->% учтено (<!-- census:code64_covered_pct -->98,2<!-- /census -->% покрыто, <!-- census:code64_exempt_pct -->1,8<!-- /census -->% аргументировано) | `cargo test -p remu64 --test differential census -- --nocapture` |
+| **32-битный ISA против кремния** | <!-- census:code32_covered -->588<!-- /census --> покрыто · <!-- census:code32_twin_covered -->1569<!-- /census --> покрыто близнецом · <!-- census:code32_exempt -->46<!-- /census --> исключения · **<!-- census:code32_residue -->98<!-- /census --> остаток** из <!-- census:code32_total -->2301<!-- /census --> | `██████████` <!-- census:code32_accounted_pct -->95,7<!-- /census -->% учтено (<!-- census:code32_covered_or_twin_pct -->93,7<!-- /census -->% покрыто-или-близнецом, <!-- census:code32_exempt_pct -->2,0<!-- /census -->% аргументировано) | та же команда |
 | **Вызов функций, 2×2** | 4 клетки из 4 (минидамп или PE, x64 или x86) загружают **и** запускают функцию | `██████████` 100% клеток | `cargo test --workspace` (бинари `*_oracle`) |
 | **Структуры PE и minidump** | <!-- census:pe_classified -->12<!-- /census --> из <!-- census:pe_directories -->16<!-- /census --> директорий данных и <!-- census:stream_classified -->18<!-- /census --> из <!-- census:stream_types -->22<!-- /census --> типов потоков читаются, сверяются или отвергаются по имени | `██████████` <!-- census:pe_ignored -->0<!-- /census --> директорий и <!-- census:stream_ignored -->0<!-- /census --> потоков есть в реальном вводе и игнорируются | `RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture` |
 | **Шимы Windows API в rdex** | <!-- census:api_population -->1276<!-- /census --> зарегистрировано · <!-- census:api_called_unnamed -->0<!-- /census --> вызывается только бинарём, который их не называет · <!-- census:api_never_called -->18<!-- /census --> не вызывается ничем | `█████████░` <!-- census:api_called_pct -->98,6<!-- /census -->% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
@@ -338,7 +338,7 @@ cargo xtask coverage                                             # что сод
 | **Начала функций против PDB** | корпус FuncPEval, 2026-09-23, с тех пор не перемерялось: x64 — precision **0,970**, recall **0,993** · x86 — precision 0,942, recall 0,347 как начала; precision и recall — два отдельных числа, и сравнение с опубликованным F1 не заявляется | `█████████░` | `cargo xtask funcpeval --corpus <FuncPEval>` — офлайн; числа — в `rdex/tests/funcpeval.recorded` |
 | **Фаззинг враждебного ввода** | датированные запуски по целям — в `rdex/fuzz/README.md`; «нет находок» означает только «нет за эти часы» | `██████░░░░` | `cargo xtask fuzz <target> --time <s>` — офлайн; набор тестов повторяет `rdex/tests/fuzz_regressions/` |
 | **Мутационное покрытие** | `remu64`: измерены 8 из 52 файлов движка · 2615 мутантов · 426 выживших, каждый назван и аргументирован | `██░░░░░░░░` 8 из 52 файлов движка | `cargo xtask mutants --recheck`; `remu64/tests/mutants.recorded` |
-| **Рукописные проверки** | <!-- census:handwritten_unchecked -->1634<!-- /census --> из <!-- census:handwritten_population -->2279<!-- /census --> строк, не покрытых оракулом, не исполняет ни один рукописный тест (<!-- census:handwritten_binaries -->180<!-- /census --> исполняемых файла, <!-- census:handwritten_encodings -->1740<!-- /census --> кодировок) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->28,3<!-- /census -->% | команда ценза выше |
+| **Рукописные проверки** | <!-- census:handwritten_unchecked -->1636<!-- /census --> из <!-- census:handwritten_population -->2303<!-- /census --> строк, не покрытых оракулом, не исполняет ни один рукописный тест (<!-- census:handwritten_binaries -->180<!-- /census --> исполняемых файла, <!-- census:handwritten_encodings -->1762<!-- /census --> кодировок) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->29,0<!-- /census -->% | команда ценза выше |
 
 **Честные строки — две последние**: строки над ними говорят, что доказано; эти — чего **не
 спрашивали**. «Не покрыто» означает, что кейс написать можно, но он не написан; «исключение»

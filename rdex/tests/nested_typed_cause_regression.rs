@@ -28,15 +28,15 @@ const IAT_MISSING: u32 = 0x2110;
 const MISSING: &str = "PublicConsumerMissingModel443";
 const LIBRARY: &str = "fixture-model.dll";
 const CASES: [(&str, Case); 4] = [
-    ("direct-emms.bin", Case::Direct),
-    ("nested-emms.bin", Case::Emms),
+    ("direct-femms.bin", Case::Direct),
+    ("nested-femms.bin", Case::Femms),
     ("nested-read-hole.bin", Case::ReadHole),
     ("nested-missing.bin", Case::Missing),
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case {
     Direct,
-    Emms,
+    Femms,
     ReadHole,
     Missing,
 }
@@ -44,7 +44,7 @@ impl Case {
     fn name(self) -> &'static str {
         match self {
             Self::Direct => "E.U.top",
-            Self::Emms => "N.U.VEH",
+            Self::Femms => "N.U.VEH",
             Self::ReadHole => "N.F.VEH",
             Self::Missing => "N.M.VEH",
         }
@@ -205,7 +205,7 @@ fn fixture_with_handler(
         main.op(&[0x90]);
     }
     if case == Case::Direct {
-        main.op(&[0x0f, 0x77, 0xc3]);
+        main.op(&[0x0f, 0x0e, 0xc3]);
     } else {
         main.op(&[0x48, 0x83, 0xec, 0x28, 0xb9, 1, 0, 0, 0]); // aligned home space; First=1
         main.rip(&[0x48, 0x8d, 0x15], HANDLER, &[]); // RDX=handler
@@ -232,9 +232,9 @@ fn fixture_with_handler(
         h.op(&[0x48, 0x83, 0xc4, 0x28]);
         h.rip(&[0xc7, 0x05], TARGET_ENTERED, &1u32.to_le_bytes());
         match case {
-            Case::Emms => match body.as_mut() {
+            Case::Femms => match body.as_mut() {
                 Some(write) => write(&mut h),
-                None => h.op(&[0x0f, 0x77]),
+                None => h.op(&[0x0f, 0x0e]),
             },
             Case::ReadHole => {
                 h.op(&[0xb8]);
@@ -275,7 +275,7 @@ fn fixture_with_handler(
     b
 }
 
-const LEGACY_TEXTS: &str = r#"{"E.U.top":"Emulation error: Unsupported instruction: Emms","N.U.VEH":"Emulation error: Hook error: the vectored exception handler at 0x140001080 (guest-call depth 1) failed: Unsupported instruction: Emms","N.F.VEH":"Emulation error: Hook error: nested exception at guest-call depth 1: the vectored exception handler at 0x140001080 raised STATUS_ACCESS_VIOLATION (0xc0000005) at 0x1400010c6, flags 0x0, 2 parameter(s) [0x0, 0x300000] while dispatching STATUS_BREAKPOINT (0x80000003) at 0x140001021, flags 0x0, 1 parameter(s) [0x0]; nothing in that run handled it: unhandled exception STATUS_ACCESS_VIOLATION (0xc0000005) at 0x1400010c6, flags 0x0, 2 parameter(s) [0x0, 0x300000]: no vectored handler, frame handler or unhandled-exception filter took it; 1 frame(s) walked at guest-call depth 1; the walk reached the run's return sentinel 0xffff800000010010, where the thread's stack ends here\n  frame 0: pc 0x1400010c6, rsp 0x6fffffffe8d8, leaf\nOriginal error: Memory not mapped for 8-byte read at address: 0x300000","N.M.VEH":"Emulation error: Hook error: the vectored exception handler at 0x140001080 (guest-call depth 1) failed: Hook error: unimplemented Windows API `PublicConsumerMissingModel443` called at 0x6fffffffe8a8: the import was declared so the guest could resolve it, but this environment has no handler for it"}"#;
+const LEGACY_TEXTS: &str = r#"{"E.U.top":"Emulation error: Unsupported instruction: Femms","N.U.VEH":"Emulation error: Hook error: the vectored exception handler at 0x140001080 (guest-call depth 1) failed: Unsupported instruction: Femms","N.F.VEH":"Emulation error: Hook error: nested exception at guest-call depth 1: the vectored exception handler at 0x140001080 raised STATUS_ACCESS_VIOLATION (0xc0000005) at 0x1400010c6, flags 0x0, 2 parameter(s) [0x0, 0x300000] while dispatching STATUS_BREAKPOINT (0x80000003) at 0x140001021, flags 0x0, 1 parameter(s) [0x0]; nothing in that run handled it: unhandled exception STATUS_ACCESS_VIOLATION (0xc0000005) at 0x1400010c6, flags 0x0, 2 parameter(s) [0x0, 0x300000]: no vectored handler, frame handler or unhandled-exception filter took it; 1 frame(s) walked at guest-call depth 1; the walk reached the run's return sentinel 0xffff800000010010, where the thread's stack ends here\n  frame 0: pc 0x1400010c6, rsp 0x6fffffffe8d8, leaf\nOriginal error: Memory not mapped for 8-byte read at address: 0x300000","N.M.VEH":"Emulation error: Hook error: the vectored exception handler at 0x140001080 (guest-call depth 1) failed: Hook error: unimplemented Windows API `PublicConsumerMissingModel443` called at 0x6fffffffe8a8: the import was declared so the guest could resolve it, but this environment has no handler for it"}"#;
 
 fn source_image(process: &PeProcess) -> Vec<u8> {
     let memory = process.create_memory().expect("fixture source backing");
@@ -380,12 +380,12 @@ fn run_case(case: Case) {
     // Error ownership must survive the selected cleanup and next call too.
     assert_eq!(error.to_string(), expected);
     match case {
-        Case::Direct | Case::Emms => {
+        Case::Direct | Case::Femms => {
             assert!(
-                matches!(error.downcast_ref::<EmulatorError>(), Some(EmulatorError::UnsupportedInstruction(n)) if n == "Emms"),
+                matches!(error.downcast_ref::<EmulatorError>(), Some(EmulatorError::UnsupportedInstruction(n)) if n == "Femms"),
                 "original unsupported type lost: {error:?}"
             );
-            assert!(error.chain().any(|e| matches!(e.downcast_ref::<EmulatorError>(), Some(EmulatorError::UnsupportedInstruction(n)) if n == "Emms")));
+            assert!(error.chain().any(|e| matches!(e.downcast_ref::<EmulatorError>(), Some(EmulatorError::UnsupportedInstruction(n)) if n == "Femms")));
         }
         Case::ReadHole => {
             let u = error
@@ -422,12 +422,12 @@ fn run_case(case: Case) {
     }
 }
 #[test]
-fn direct_emms_keeps_its_type_after_a_new_call() {
+fn direct_femms_keeps_its_type_after_a_new_call() {
     run_case(Case::Direct);
 }
 #[test]
-fn nested_emms_keeps_its_type_after_a_new_call() {
-    run_case(Case::Emms);
+fn nested_femms_keeps_its_type_after_a_new_call() {
+    run_case(Case::Femms);
 }
 #[test]
 fn nested_access_violation_keeps_its_record_after_a_new_call() {
@@ -573,7 +573,7 @@ fn nested_synthetic_budget_keeps_every_resource_and_recovers() {
 #[test]
 fn actual_nested_handlers_share_one_absolute_instruction_budget() {
     const N: u64 = 160;
-    for (case, depth) in [(Case::Emms, 1), (Case::ReadHole, 2)] {
+    for (case, depth) in [(Case::Femms, 1), (Case::ReadHole, 2)] {
         let run = |padding: usize| {
             let process = PeProcess::from_bytes(
                 "authored-nested-budget.bin",
@@ -623,7 +623,7 @@ fn actual_nested_handlers_share_one_absolute_instruction_budget() {
 #[test]
 fn checked_mxcsr_preserves_the_actual_refusing_handler_boundary() {
     const CONTROL: u32 = DATA + 60;
-    for (case, depth) in [(Case::Emms, 1), (Case::ReadHole, 2)] {
+    for (case, depth) in [(Case::Femms, 1), (Case::ReadHole, 2)] {
         let mut next = 0;
         let mut bytes = fixture_with_handler(
             case,

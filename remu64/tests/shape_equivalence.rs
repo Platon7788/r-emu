@@ -584,6 +584,8 @@ fn build(code: Code, sweep: Sweep, shape: Shape, role: Role, imm: u8) -> Result<
             K::ymm_rm | K::ymm_or_mem => reg(IcedReg::YMM1),
             K::ymm_vvvv => reg(IcedReg::YMM2),
             K::ymm_is4 | K::ymm_is5 => reg(IcedReg::YMM3),
+            K::mm_reg => reg(IcedReg::MM0),
+            K::mm_rm | K::mm_or_mem => reg(IcedReg::MM1),
             K::k_reg => reg(IcedReg::K2),
             K::k_rm | K::k_or_mem => reg(IcedReg::K3),
             K::k_vvvv => reg(IcedReg::K4),
@@ -740,6 +742,10 @@ struct Draw {
     k: [u64; 8],
     flags: u64,
     scratch: Vec<u8>,
+    /// `MM0`-`MM7`, written only for an encoding that names an `MM` operand
+    /// (see [`names_mm`]); every other row runs on the reset x87 state, as it
+    /// always has.
+    mm: [u64; 8],
 }
 
 /// Draw one, from a stream keyed by the encoding's own name and the draw index.
@@ -813,14 +819,27 @@ fn draw(code: Code, iteration: usize) -> Draw {
         ymm[1][0] = (ymm[1][0] & !u128::from(u64::MAX)) | u128::from(count);
     }
 
+    // The arithmetic flags only. The system bits (IF, IOPL, the reserved
+    // ones) are not this file's subject and a drawn TF would single-step.
+    let flags = rng.next() & 0x8D5;
+    // Drawn last, so every stream above is byte-identical to what it was
+    // before `MM` operands were expressible here.
+    let mut mm = [0u64; 8];
+    for v in mm.iter_mut() {
+        *v = match rng.next() % 8 {
+            0 => 0,
+            1 => u64::MAX,
+            2 => 0x8000_0000_0000_0000,
+            _ => rng.next(),
+        };
+    }
     Draw {
         gpr,
         ymm,
         k,
-        // The arithmetic flags only. The system bits (IF, IOPL, the reserved
-        // ones) are not this file's subject and a drawn TF would single-step.
-        flags: rng.next() & 0x8D5,
+        flags,
         scratch,
+        mm,
     }
 }
 
@@ -849,7 +868,7 @@ fn draw(code: Code, iteration: usize) -> Draw {
 ///
 /// The imm8 forms are excluded by their immediate: there the dual slot is the
 /// *source*, and the count is in the encoding. The MMX `mm/m64` forms are
-/// excluded by their kind, which this file cannot express anyway. The EVEX
+/// excluded by their kind: this names `xmm/m128` counts only. The EVEX
 /// **zmm** forms are *not* excluded here — their count is `xmm/m128` too, so
 /// this returns a width for them — and they still count for nothing, because
 /// [`compare`] skips them as `UnsupportedKind` before the tally is reached.
@@ -903,6 +922,7 @@ fn source_bytes(kind: K, d: &Draw) -> Option<[u8; 32]> {
             out[16..].copy_from_slice(&d.ymm[1][1].to_le_bytes());
         }
         K::k_or_mem => out[..8].copy_from_slice(&d.k[3].to_le_bytes()),
+        K::mm_or_mem => out[..8].copy_from_slice(&d.mm[1].to_le_bytes()),
         _ => return None,
     }
     Some(out)
@@ -924,10 +944,39 @@ type Outcome = (
     u64,
     u32,
     Vec<u8>,
+    X87,
 );
+
+/// The x87 state an MMX instruction reads and writes: the eight `MM` values
+/// (the registers' significands), the tag word and TOP. Every MMX instruction
+/// but `EMMS` sets TOP to 0 and the tags from the contents, so a shape that
+/// skipped that transition, or made it twice, shows here.
+type X87 = ([u64; 8], u16, u8);
+
+/// Whether `code` names an `MM` operand, and so whether its draw's `MM`
+/// values are written into the engine before it runs.
+fn names_mm(code: Code) -> bool {
+    code.op_code()
+        .op_kinds()
+        .iter()
+        .any(|k| matches!(k, K::mm_reg | K::mm_rm | K::mm_or_mem))
+}
 
 fn run(code_bytes: &[u8], sweep: Sweep, d: &Draw, planted: &[(u64, &[u8])]) -> Outcome {
     let mut engine = Engine::new(sweep.engine_mode());
+    let mut decoder =
+        Decoder::with_ip(sweep.bitness(), code_bytes, CODE_BASE, DecoderOptions::NONE);
+    if names_mm(decoder.decode().code()) {
+        for (i, &v) in d.mm.iter().enumerate() {
+            engine.cpu.fpu.mm_write(i as u8, v);
+        }
+        // A state the transition visibly changes: TOP 6 and only the two
+        // registers under it in use, as `FNINIT; FLD1; FLDZ` leaves them. From
+        // the state eight MM writes leave (TOP 0, every tag in use) a shape
+        // that skipped the transition would look exactly like one that made it.
+        engine.cpu.fpu.top = 6;
+        engine.cpu.fpu.tag_word = 0x0FFF;
+    }
     engine
         .memory
         .map(CODE_BASE, 0x1000, Permission::ALL)
@@ -992,6 +1041,11 @@ fn run(code_bytes: &[u8], sweep: Sweep, d: &Draw, planted: &[(u64, &[u8])]) -> O
         engine.cpu.rflags.bits(),
         engine.cpu.mxcsr,
         after,
+        (
+            std::array::from_fn(|i| engine.cpu.fpu.mm_read(i as u8)),
+            engine.cpu.fpu.tag_word,
+            engine.cpu.fpu.top,
+        ),
     )
 }
 
@@ -1017,6 +1071,14 @@ const SHAPE_DIFFERS_BY_DESIGN: &[(&str, &str)] = &[
         "Movsd_xmm_xmmm64",
         "SDM MOVSD: same split as MOVSS one lane wider — the register form \
          merges into bits 127:64, the memory form zeroes them.",
+    ),
+    (
+        "Cvtpi2ps_xmm_mmm64",
+        "SDM CVTPI2PS: with an MMX register source the x87-to-MMX transition occurs; with a memory source it does not. The register shape leaves TOP 0 and every tag in use, the memory shape leaves the x87 state as it was. Measured on the host, and held there by `differential/mmx.rs`'s `mmx_transition_is_visible`.",
+    ),
+    (
+        "Cvtpi2pd_xmm_mmm64",
+        "SDM CVTPI2PD: the same split as CVTPI2PS -- a transition from an MMX register source, none from memory.",
     ),
 ];
 
@@ -1209,6 +1271,12 @@ fn compare(code: Code, sweep: Sweep) -> Verdict {
                     a.5, b.5
                 ));
             }
+            if a.7 != b.7 {
+                v.failures.push(format!(
+                    "draw {iteration}: the x87 state (MM0-MM7, tag word, TOP) is {:x?} with a register source and {:x?} with {how}",
+                    a.7, b.7
+                ));
+            }
             if a.6 != b.6 {
                 let at =
                     a.6.iter()
@@ -1265,7 +1333,12 @@ fn sweep(sweep: Sweep) -> Vec<Verdict> {
 /// one shape and only one covered — these 1,365 are the part that now has a
 /// second instrument on the memory shape. That is not the same as hardware
 /// coverage of it, and the module docs say so in as many words.
-const COMPARED_FLOOR: usize = 1365;
+///
+/// **1,461 since task MMX**, which taught [`build`] the `MM` operand kinds:
+/// of the 83 `mm/m64` rows that sat under the ceiling below, 81 are compared in
+/// every shape, the x87 state they write (the `MM` values, the tag word and
+/// TOP) included, and the two `CVTPI2P*` rows differ by design.
+const COMPARED_FLOOR: usize = 1461;
 
 /// The same floor for `CODE32`.
 ///
@@ -1280,7 +1353,9 @@ const COMPARED_FLOOR: usize = 1365;
 /// **1,274 as this lands**, out of 2,261 claimed `CODE32 Executes` rows: 609
 /// single-shaped, 300 with the dual slot at operand 0, 76 unexpressible, 2
 /// exempt.
-const COMPARED_FLOOR_32: usize = 1274;
+///
+/// **1,368 since task MMX**, for the same reason as [`COMPARED_FLOOR`].
+const COMPARED_FLOOR_32: usize = 1368;
 
 /// The ceiling on encodings skipped for an operand kind [`build`] cannot
 /// express.
@@ -1292,22 +1367,15 @@ const COMPARED_FLOOR_32: usize = 1274;
 /// many rows are allowed to be outside this file's expressive range, and it may
 /// only go **down**.
 ///
-/// **79 as this lands, and they are all one family plus three strays**: 76 MMX
-/// encodings (`mm_or_mem`) and `MOV Sreg, r/m16` at three widths — enumerated,
-/// not estimated. Supporting MMX here would buy nothing: remu64 refuses the
-/// whole family deliberately (`tests/mmx_refusal_test.rs`), so every shape would
-/// come back `RegisterShapeRefuses`. That is why the ceiling is where it is
-/// rather than being an item of work. The three `MOV Sreg` rows would need the
-/// segment file in the comparison, which is a different measurement.
-const SKIPPED_KIND_CEILING: usize = 79;
+/// **3 since task MMX**: `MOV Sreg, r/m16` at three widths, which would need
+/// the segment file in the comparison, a different measurement. It was 79
+/// while remu64 refused MMX, 76 of them `mm_or_mem` rows; once MMX computed,
+/// [`build`] learned the `MM` kinds and those rows moved to compared.
+const SKIPPED_KIND_CEILING: usize = 3;
 
-/// The same ceiling for `CODE32`: **76**, being 74 MMX rows and `MOV Sreg` at
-/// two widths.
-///
-/// Three fewer than the 64-bit set, and the three are named rather than
-/// hand-waved: `Movq_mm_rm64`, `Pinsrw_mm_r64m16_imm8` and `Mov_Sreg_r64m16`
-/// have no 32-bit encoding at all.
-const SKIPPED_KIND_CEILING_32: usize = 76;
+/// The same ceiling for `CODE32`: **2**, `MOV Sreg` at two widths
+/// (`Mov_Sreg_r64m16` has no 32-bit encoding). 76 until task MMX.
+const SKIPPED_KIND_CEILING_32: usize = 2;
 
 /// The floor on **drawn states actually compared** by the `CODE64` source
 /// sweep — [`Verdict::draws_run`] summed over the sweep.
@@ -1336,13 +1404,14 @@ const SKIPPED_KIND_CEILING_32: usize = 76;
 /// happen in a run that passes, because the disagreement fails the run. On a red
 /// tree the two numbers part company, which is why this is taken from the
 /// counter and not from a multiplication. A floor rather than a pin, for
-/// [`COMPARED_FLOOR`]'s reason.
-const DRAWS_COMPARED_FLOOR: usize = 21840;
+/// [`COMPARED_FLOOR`]'s reason. **23,376 since task MMX**: 1,461 x 16.
+const DRAWS_COMPARED_FLOOR: usize = 23376;
 
 /// The same for `CODE32`, separate for [`COMPARED_FLOOR_32`]'s reason.
 ///
-/// **20,384 as this lands**: 1,274 rows times 16 draws.
-const DRAWS_COMPARED_FLOOR_32: usize = 20384;
+/// **20,384 as this lands**: 1,274 rows times 16 draws; **21,888 since task
+/// MMX**: 1,368 x 16.
+const DRAWS_COMPARED_FLOOR_32: usize = 21888;
 
 /// The floor on scalar-count shift rows ([`scalar_count_width`]) that were
 /// compared in every shape **and** saw an in-range count on some draw.
@@ -1782,6 +1851,8 @@ enum DestSlot {
     Vector,
     /// `cpu.k_regs[3]` — `K3`.
     Mask,
+    /// `MM1`, the significand of physical x87 register 1.
+    Mm,
 }
 
 fn dest_slot(kind: K) -> Option<DestSlot> {
@@ -1789,6 +1860,7 @@ fn dest_slot(kind: K) -> Option<DestSlot> {
         K::r8_or_mem | K::r16_or_mem | K::r32_or_mem | K::r64_or_mem => DestSlot::Gpr,
         K::xmm_or_mem | K::ymm_or_mem => DestSlot::Vector,
         K::k_or_mem => DestSlot::Mask,
+        K::mm_or_mem => DestSlot::Mm,
         _ => return None,
     })
 }
@@ -1809,6 +1881,7 @@ fn dest_bytes(slot: DestSlot, o: &Outcome, width: usize) -> Vec<u8> {
             buf[16..].copy_from_slice(&o.2[1][1].to_le_bytes());
         }
         DestSlot::Mask => buf[..8].copy_from_slice(&o.3[3].to_le_bytes()),
+        DestSlot::Mm => buf[..8].copy_from_slice(&o.7.0[1].to_le_bytes()),
     }
     buf[..width.min(32)].to_vec()
 }
@@ -1820,6 +1893,7 @@ fn dest_register_state(slot: DestSlot, o: &Outcome) -> [u128; 2] {
         DestSlot::Gpr => [u128::from(o.1[1]), 0],
         DestSlot::Vector => o.2[1],
         DestSlot::Mask => [u128::from(o.3[3]), 0],
+        DestSlot::Mm => [u128::from(o.7.0[1]), 0],
     }
 }
 
@@ -1829,6 +1903,7 @@ fn drawn_register_state(slot: DestSlot, d: &Draw) -> [u128; 2] {
         DestSlot::Gpr => [u128::from(d.gpr[1]), 0],
         DestSlot::Vector => d.ymm[1],
         DestSlot::Mask => [u128::from(d.k[3]), 0],
+        DestSlot::Mm => [u128::from(d.mm[1]), 0],
     }
 }
 
@@ -2179,6 +2254,23 @@ fn compare_destination(code: Code, sweep: Sweep) -> Verdict {
                     a.5, b.5
                 ));
             }
+            for i in 0..8 {
+                if slot == DestSlot::Mm && i == 1 {
+                    continue;
+                }
+                if a.7.0[i] != b.7.0[i] {
+                    v.failures.push(format!(
+                        "draw {iteration} (imm {imm:#04x}): MM{i} is {:#x} with a register destination and {:#x} with {how}",
+                        a.7.0[i], b.7.0[i]
+                    ));
+                }
+            }
+            if (a.7.1, a.7.2) != (b.7.1, b.7.2) {
+                v.failures.push(format!(
+                    "draw {iteration} (imm {imm:#04x}): the x87 tag word and TOP are {:#x}/{} with a register destination and {:#x}/{} with {how}",
+                    a.7.1, a.7.2, b.7.1, b.7.2
+                ));
+            }
         }
         if !v.failures.is_empty() {
             break;
@@ -2218,37 +2310,39 @@ fn sweep_destinations(sweep_kind: Sweep) -> Vec<Verdict> {
 /// This is **not** hardware coverage of those 364 memory destinations, for the
 /// same reason the source half is not: it is remu64 against remu64. See the
 /// section header above for which rows most deserve a differential case.
-const DEST_COMPARED_FLOOR: usize = 364;
+/// **369 since task MMX**: the MMX stores (`MOVD`/`MOVQ` to `r/m`) are compared.
+const DEST_COMPARED_FLOOR: usize = 369;
 
 /// The same for `CODE32`, separate for [`COMPARED_FLOOR_32`]'s reason.
 ///
 /// **284 as this lands**, out of 300: 8 `BT`-family rows (`rm64` has no 32-bit
 /// encoding), 4 unexpressible (`MOV r/m16, Sreg` at two widths, two MMX moves),
-/// and 4 held by refusal agreement (`CALL`/`JMP r/m` at both widths).
-const DEST_COMPARED_FLOOR_32: usize = 284;
+/// and 4 held by refusal agreement (`CALL`/`JMP r/m` at both widths). **288
+/// since task MMX**: the MMX stores are compared.
+const DEST_COMPARED_FLOOR_32: usize = 288;
 
-/// The ceiling on destination rows skipped for an operand kind [`build`] cannot
-/// express — [`SKIPPED_KIND_CEILING`]'s counterpart for this half, and it may
-/// only go **down**.
-///
-/// **6**, enumerated: `Mov_rm16_Sreg`, `Mov_r32m16_Sreg`, `Mov_r64m16_Sreg`,
-/// `Movd_rm32_mm`, `Movq_rm64_mm`, `Movq_mmm64_mm`. The `Sreg` rows would need
-/// the segment file in the comparison and the MMX rows are a family remu64
-/// refuses wholesale, which is why neither is an item of work.
 /// Drawn states the **destination** sweep actually compared, floored.
 ///
 /// Measured on this host rather than multiplied out: see [`Verdict::draws_run`]
 /// for why `rows x DRAWS` is a budget and this is the spend. Raise it in the
 /// commit that earns it.
-const DEST_DRAWS_COMPARED_FLOOR: usize = 5856;
+const DEST_DRAWS_COMPARED_FLOOR: usize = 5936;
 /// The `Mode32` twin of [`DEST_DRAWS_COMPARED_FLOOR`].
-const DEST_DRAWS_COMPARED_FLOOR_32: usize = 4608;
-const DEST_SKIPPED_KIND_CEILING: usize = 6;
+const DEST_DRAWS_COMPARED_FLOOR_32: usize = 4672;
 
-/// The same for `CODE32`: **4** — `Mov_rm16_Sreg`, `Mov_r32m16_Sreg`,
-/// `Movd_rm32_mm`, `Movq_mmm64_mm`. `Mov_r64m16_Sreg` and `Movq_rm64_mm` have
-/// no 32-bit encoding.
-const DEST_SKIPPED_KIND_CEILING_32: usize = 4;
+/// The ceiling on destination rows skipped for an operand kind [`build`] cannot
+/// express — [`SKIPPED_KIND_CEILING`]'s counterpart for this half, and it may
+/// only go **down**.
+///
+/// **3**, enumerated: `Mov_rm16_Sreg`, `Mov_r32m16_Sreg`, `Mov_r64m16_Sreg`,
+/// which would need the segment file in the comparison. It was 6 until task
+/// MMX, when [`build`] learned the `MM` kinds and `Movd_rm32_mm`,
+/// `Movq_rm64_mm` and `Movq_mmm64_mm` moved to compared.
+const DEST_SKIPPED_KIND_CEILING: usize = 3;
+
+/// The same for `CODE32`: **2** — `Mov_rm16_Sreg`, `Mov_r32m16_Sreg`
+/// (`Mov_r64m16_Sreg` has no 32-bit encoding). 4 until task MMX.
+const DEST_SKIPPED_KIND_CEILING_32: usize = 2;
 
 /// The register and the memory *destination* of every `CODE64` row whose `r/m`
 /// slot is operand 0 must receive the same answer.

@@ -109,7 +109,7 @@ const DEFAULTS: &[(u32, u32, CpuidResult)] = &[
             eax: 0x0009_06EA,
             ebx: 0x0004_0800,
             ecx: 0x3ED8_3203,
-            edx: 0xBF6B_F3DF,
+            edx: 0xBFEB_F3DF, // bit 23, MMX, since task MMX
         },
     ),
     // Leaf 2 answered all zeros until 4581383; AL is architecturally 01H —

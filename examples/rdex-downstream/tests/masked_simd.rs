@@ -14,7 +14,7 @@ fn program(bits: u8) -> PeProcess {
         text.extend([0x0f, 0xae, 0x14, 0x24, 0x5a, 0xff, 0xc0, 0xc3]);
         text.resize(at + 32, 0x90)
     }
-    text.extend([0x0f, 0x77, 0xc3]); // EMMS: an ordinary unsupported-instruction error.
+    text.extend([0x0f, 0x0e, 0xc3]); // FEMMS (3DNow!): an ordinary unsupported-instruction error.
     // Win64 structure-return control: store 42 through RCX and return the pointer.
     text.resize(96, 0x90);
     text.extend([0x48, 0xc7, 0x01, 42, 0, 0, 0, 0x48, 0x89, 0xc8, 0xc3]);

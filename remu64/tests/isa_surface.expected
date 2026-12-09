@@ -134,7 +134,7 @@ FEATURE INTEL8086_ONLY unclaimed [unmapped]
 FEATURE KNC unclaimed [unmapped]
 FEATURE LZCNT claimed [CPUID.(80000001H):ECX bit 5 set]
 FEATURE MCOMMIT unclaimed [unmapped]
-FEATURE MMX unclaimed [CPUID.(00000001H):EDX bit 23 clear]
+FEATURE MMX claimed [CPUID.(00000001H):EDX bit 23 set]
 FEATURE MONITOR unclaimed [CPUID.(00000001H):ECX bit 3 clear]
 FEATURE MONITORX unclaimed [unmapped]
 FEATURE MOVBE claimed [CPUID.(00000001H):ECX bit 22 set]
@@ -1044,8 +1044,8 @@ CODE64 VEX_Vmovapd_ymmm256_ymm Executes
 CODE64 EVEX_Vmovapd_xmmm128_k1z_xmm Executes
 CODE64 EVEX_Vmovapd_ymmm256_k1z_ymm Executes
 CODE64 EVEX_Vmovapd_zmmm512_k1z_zmm RefusedByGuard [a 512-bit ZMM operand]
-CODE64 Cvtpi2ps_xmm_mmm64 NoArm
-CODE64 Cvtpi2pd_xmm_mmm64 NoArm
+CODE64 Cvtpi2ps_xmm_mmm64 Executes
+CODE64 Cvtpi2pd_xmm_mmm64 Executes
 CODE64 Cvtsi2ss_xmm_rm32 Executes
 CODE64 Cvtsi2ss_xmm_rm64 Executes
 CODE64 VEX_Vcvtsi2ss_xmm_xmm_rm32 Executes
@@ -1070,8 +1070,8 @@ CODE64 VEX_Vmovntpd_m256_ymm Executes
 CODE64 EVEX_Vmovntpd_m128_xmm Executes
 CODE64 EVEX_Vmovntpd_m256_ymm Executes
 CODE64 EVEX_Vmovntpd_m512_zmm RefusedByGuard [a 512-bit ZMM operand]
-CODE64 Cvttps2pi_mm_xmmm64 NoArm
-CODE64 Cvttpd2pi_mm_xmmm128 NoArm
+CODE64 Cvttps2pi_mm_xmmm64 Executes
+CODE64 Cvttpd2pi_mm_xmmm128 Executes
 CODE64 Cvttss2si_r32_xmmm32 Executes
 CODE64 Cvttss2si_r64_xmmm32 Executes
 CODE64 VEX_Vcvttss2si_r32_xmmm32 Executes
@@ -1084,8 +1084,8 @@ CODE64 VEX_Vcvttsd2si_r32_xmmm64 Executes
 CODE64 VEX_Vcvttsd2si_r64_xmmm64 Executes
 CODE64 EVEX_Vcvttsd2si_r32_xmmm64_sae Executes
 CODE64 EVEX_Vcvttsd2si_r64_xmmm64_sae Executes
-CODE64 Cvtps2pi_mm_xmmm64 NoArm
-CODE64 Cvtpd2pi_mm_xmmm128 NoArm
+CODE64 Cvtps2pi_mm_xmmm64 Executes
+CODE64 Cvtpd2pi_mm_xmmm128 Executes
 CODE64 Cvtss2si_r32_xmmm32 Executes
 CODE64 Cvtss2si_r64_xmmm32 Executes
 CODE64 VEX_Vcvtss2si_r32_xmmm32 Executes
@@ -1524,7 +1524,7 @@ CODE64 EVEX_Vmovdqu8_zmm_k1z_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
 CODE64 EVEX_Vmovdqu16_xmm_k1z_xmmm128 NoArm
 CODE64 EVEX_Vmovdqu16_ymm_k1z_ymmm256 NoArm
 CODE64 EVEX_Vmovdqu16_zmm_k1z_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE64 Pshufw_mm_mmm64_imm8 NoArm
+CODE64 Pshufw_mm_mmm64_imm8 Executes
 CODE64 Pshufd_xmm_xmmm128_imm8 Executes
 CODE64 VEX_Vpshufd_xmm_xmmm128_imm8 Executes
 CODE64 VEX_Vpshufd_ymm_ymmm256_imm8 Executes
@@ -1647,7 +1647,7 @@ CODE64 VEX_Vpcmpeqd_ymm_ymm_ymmm256 Executes
 CODE64 EVEX_Vpcmpeqd_kr_k1_xmm_xmmm128b32 RefusedByGuard [a mask-register (k0-k7) operand]
 CODE64 EVEX_Vpcmpeqd_kr_k1_ymm_ymmm256b32 RefusedByGuard [a mask-register (k0-k7) operand]
 CODE64 EVEX_Vpcmpeqd_kr_k1_zmm_zmmm512b32 RefusedByGuard [a 512-bit ZMM operand, a mask-register (k0-k7) operand]
-CODE64 Emms NoArm
+CODE64 Emms Executes
 CODE64 VEX_Vzeroupper Executes
 CODE64 VEX_Vzeroall Executes
 CODE64 EVEX_Vcvttps2udq_xmm_k1z_xmmm128b32 NoArm
@@ -2038,8 +2038,8 @@ CODE64 EVEX_Vpmullw_zmm_k1z_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
 CODE64 Movq_xmmm64_xmm Executes
 CODE64 VEX_Vmovq_xmmm64_xmm Executes
 CODE64 EVEX_Vmovq_xmmm64_xmm Executes
-CODE64 Movq2dq_xmm_mm NoArm
-CODE64 Movdq2q_mm_xmm NoArm
+CODE64 Movq2dq_xmm_mm Executes
+CODE64 Movdq2q_mm_xmm Executes
 CODE64 Pmovmskb_r32_mm Executes
 CODE64 Pmovmskb_r64_mm Executes
 CODE64 Pmovmskb_r32_xmm Executes
@@ -2176,7 +2176,7 @@ CODE64 VEX_Vcvtpd2dq_xmm_ymmm256 Executes
 CODE64 EVEX_Vcvtpd2dq_xmm_k1z_xmmm128b64 Executes
 CODE64 EVEX_Vcvtpd2dq_xmm_k1z_ymmm256b64 Executes
 CODE64 EVEX_Vcvtpd2dq_ymm_k1z_zmmm512b64_er RefusedByGuard [a 512-bit ZMM operand]
-CODE64 Movntq_m64_mm NoArm
+CODE64 Movntq_m64_mm Executes
 CODE64 Movntdq_m128_xmm Executes
 CODE64 VEX_Vmovntdq_m128_xmm Executes
 CODE64 VEX_Vmovntdq_m256_ymm Executes
@@ -2290,7 +2290,7 @@ CODE64 VEX_Vpsadbw_ymm_ymm_ymmm256 Executes
 CODE64 EVEX_Vpsadbw_xmm_xmm_xmmm128 Executes
 CODE64 EVEX_Vpsadbw_ymm_ymm_ymmm256 Executes
 CODE64 EVEX_Vpsadbw_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE64 Maskmovq_rDI_mm_mm NoArm
+CODE64 Maskmovq_rDI_mm_mm Executes
 CODE64 Maskmovdqu_rDI_xmm_xmm Executes
 CODE64 VEX_Vmaskmovdqu_rDI_xmm_xmm Executes
 CODE64 Psubb_mm_mmm64 Executes
@@ -4781,8 +4781,8 @@ CODE32 VEX_Vmovapd_ymmm256_ymm Executes
 CODE32 EVEX_Vmovapd_xmmm128_k1z_xmm Executes
 CODE32 EVEX_Vmovapd_ymmm256_k1z_ymm Executes
 CODE32 EVEX_Vmovapd_zmmm512_k1z_zmm RefusedByGuard [a 512-bit ZMM operand]
-CODE32 Cvtpi2ps_xmm_mmm64 NoArm
-CODE32 Cvtpi2pd_xmm_mmm64 NoArm
+CODE32 Cvtpi2ps_xmm_mmm64 Executes
+CODE32 Cvtpi2pd_xmm_mmm64 Executes
 CODE32 Cvtsi2ss_xmm_rm32 Executes
 CODE32 VEX_Vcvtsi2ss_xmm_xmm_rm32 Executes
 CODE32 EVEX_Vcvtsi2ss_xmm_xmm_rm32_er Executes
@@ -4801,16 +4801,16 @@ CODE32 VEX_Vmovntpd_m256_ymm Executes
 CODE32 EVEX_Vmovntpd_m128_xmm Executes
 CODE32 EVEX_Vmovntpd_m256_ymm Executes
 CODE32 EVEX_Vmovntpd_m512_zmm RefusedByGuard [a 512-bit ZMM operand]
-CODE32 Cvttps2pi_mm_xmmm64 NoArm
-CODE32 Cvttpd2pi_mm_xmmm128 NoArm
+CODE32 Cvttps2pi_mm_xmmm64 Executes
+CODE32 Cvttpd2pi_mm_xmmm128 Executes
 CODE32 Cvttss2si_r32_xmmm32 Executes
 CODE32 VEX_Vcvttss2si_r32_xmmm32 Executes
 CODE32 EVEX_Vcvttss2si_r32_xmmm32_sae Executes
 CODE32 Cvttsd2si_r32_xmmm64 Executes
 CODE32 VEX_Vcvttsd2si_r32_xmmm64 Executes
 CODE32 EVEX_Vcvttsd2si_r32_xmmm64_sae Executes
-CODE32 Cvtps2pi_mm_xmmm64 NoArm
-CODE32 Cvtpd2pi_mm_xmmm128 NoArm
+CODE32 Cvtps2pi_mm_xmmm64 Executes
+CODE32 Cvtpd2pi_mm_xmmm128 Executes
 CODE32 Cvtss2si_r32_xmmm32 Executes
 CODE32 VEX_Vcvtss2si_r32_xmmm32 Executes
 CODE32 EVEX_Vcvtss2si_r32_xmmm32_er Executes
@@ -5217,7 +5217,7 @@ CODE32 EVEX_Vmovdqu8_zmm_k1z_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
 CODE32 EVEX_Vmovdqu16_xmm_k1z_xmmm128 NoArm
 CODE32 EVEX_Vmovdqu16_ymm_k1z_ymmm256 NoArm
 CODE32 EVEX_Vmovdqu16_zmm_k1z_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE32 Pshufw_mm_mmm64_imm8 NoArm
+CODE32 Pshufw_mm_mmm64_imm8 Executes
 CODE32 Pshufd_xmm_xmmm128_imm8 Executes
 CODE32 VEX_Vpshufd_xmm_xmmm128_imm8 Executes
 CODE32 VEX_Vpshufd_ymm_ymmm256_imm8 Executes
@@ -5340,7 +5340,7 @@ CODE32 VEX_Vpcmpeqd_ymm_ymm_ymmm256 Executes
 CODE32 EVEX_Vpcmpeqd_kr_k1_xmm_xmmm128b32 RefusedByGuard [a mask-register (k0-k7) operand]
 CODE32 EVEX_Vpcmpeqd_kr_k1_ymm_ymmm256b32 RefusedByGuard [a mask-register (k0-k7) operand]
 CODE32 EVEX_Vpcmpeqd_kr_k1_zmm_zmmm512b32 RefusedByGuard [a 512-bit ZMM operand, a mask-register (k0-k7) operand]
-CODE32 Emms NoArm
+CODE32 Emms Executes
 CODE32 VEX_Vzeroupper Executes
 CODE32 VEX_Vzeroall Executes
 CODE32 EVEX_Vcvttps2udq_xmm_k1z_xmmm128b32 NoArm
@@ -5677,8 +5677,8 @@ CODE32 EVEX_Vpmullw_zmm_k1z_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
 CODE32 Movq_xmmm64_xmm Executes
 CODE32 VEX_Vmovq_xmmm64_xmm Executes
 CODE32 EVEX_Vmovq_xmmm64_xmm Executes
-CODE32 Movq2dq_xmm_mm NoArm
-CODE32 Movdq2q_mm_xmm NoArm
+CODE32 Movq2dq_xmm_mm Executes
+CODE32 Movdq2q_mm_xmm Executes
 CODE32 Pmovmskb_r32_mm Executes
 CODE32 Pmovmskb_r32_xmm Executes
 CODE32 VEX_Vpmovmskb_r32_xmm Executes
@@ -5811,7 +5811,7 @@ CODE32 VEX_Vcvtpd2dq_xmm_ymmm256 Executes
 CODE32 EVEX_Vcvtpd2dq_xmm_k1z_xmmm128b64 Executes
 CODE32 EVEX_Vcvtpd2dq_xmm_k1z_ymmm256b64 Executes
 CODE32 EVEX_Vcvtpd2dq_ymm_k1z_zmmm512b64_er RefusedByGuard [a 512-bit ZMM operand]
-CODE32 Movntq_m64_mm NoArm
+CODE32 Movntq_m64_mm Executes
 CODE32 Movntdq_m128_xmm Executes
 CODE32 VEX_Vmovntdq_m128_xmm Executes
 CODE32 VEX_Vmovntdq_m256_ymm Executes
@@ -5925,7 +5925,7 @@ CODE32 VEX_Vpsadbw_ymm_ymm_ymmm256 Executes
 CODE32 EVEX_Vpsadbw_xmm_xmm_xmmm128 Executes
 CODE32 EVEX_Vpsadbw_ymm_ymm_ymmm256 Executes
 CODE32 EVEX_Vpsadbw_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE32 Maskmovq_rDI_mm_mm NoArm
+CODE32 Maskmovq_rDI_mm_mm Executes
 CODE32 Maskmovdqu_rDI_xmm_xmm Executes
 CODE32 VEX_Vmaskmovdqu_rDI_xmm_xmm Executes
 CODE32 Psubb_mm_mmm64 Executes

@@ -1104,34 +1104,7 @@ fn the_sha_roster_covers_the_encodings_it_claims() {
     }
 }
 
-/// The exemption this roster owns: **MMX**.
-///
-/// Here rather than in `census.rs` because this is the file that measured it.
-/// The dispatch table is not empty of MMX mnemonics — iced names
-/// `PADDB mm, mm/m64` and `PADDB xmm, xmm/m128` alike, and dispatch is on
-/// `Mnemonic` — so an MM-operand encoding reaches a handler and
-/// `isa_surface.expected` records it as `Executes`. What it reaches then
-/// refuses the MM operand, and remu64's CPUID clears the MMX bit to match. So
-/// there is no MM register file to hold an input, nothing to load one from, and
-/// nothing to compare afterwards: a case cannot be *written*, not merely has
-/// not been.
-///
-/// The predicate is iced's own operand metadata rather than a name pattern.
-/// `Movd_mm_rm32` and `Pextrw_r32_mm_imm8` have no shared spelling and no
-/// shared CPUID feature — PEXTRW's MM form is SSE, not MMX — but both name an
-/// MM register in `OpCodeInfo::op_kinds`, which is the actual reason neither
-/// can be run.
-pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[crate::census::Exemption {
-    label: "MMX: remu64 has no MM registers",
-    reason: "the handler an MM-operand encoding dispatches to refuses the operand and CPUID clears the MMX bit to match, so there is no register file to put an input in and nothing to compare. P1.13 decided: MMX is refused and the bit is clear (production.md row 3). See main.rs, 'MMX'.",
-    covers: names_an_mm_register,
-}];
-
-/// Whether any of `code`'s operands is an MM register, by iced's metadata.
-fn names_an_mm_register(code: iced_x86::Code) -> bool {
-    use iced_x86::OpCodeOperandKind as K;
-    code.op_code()
-        .op_kinds()
-        .iter()
-        .any(|kind| matches!(kind, K::mm_reg | K::mm_rm | K::mm_or_mem))
-}
+/// This roster owns no exemption. It owned one for **MMX** until task MMX:
+/// remu64 had no MM register file, so an MM-operand case could not be
+/// written. MMX computes now and `mmx.rs` holds it to the hardware.
+pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[];

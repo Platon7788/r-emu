@@ -296,13 +296,11 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
                 //     takes the fast path and dies on it. Cleared, the
                 //     fallback is `int 2Eh`, which does dispatch. Turn it
                 //     back on with SYSENTER/SYSEXIT.
-                //   bit 23 MMX — no MM registers/MMX dispatch anywhere (see
-                //     tests/differential/main.rs's own note).
                 (
                     0x000906EA,    // Version info
                     0x00040800,    // Brand/Cache info
                     0x3ED83203,    // ECX (includes F16C, bit 29)
-                    0xBF6BF3DFu32, // EDX
+                    0xBFEBF3DFu32, // EDX (bit 23 MMX set: task MMX)
                 )
             }
             // Cache and TLB Information

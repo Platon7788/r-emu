@@ -33,9 +33,9 @@ inside a loaded process over an emulated Windows API.
 - **Modern ISA, and the list is generated rather than written.** A family is *claimed* when
   remu64's own CPUID — executed in the engine, not read off a table — advertises it: SSE, SSE2,
   SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2, F16C, FMA, BMI1, BMI2, ADX, AES-NI, VAES, SHA-NI,
-  PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, MOVBE, CMOV, CMPXCHG16B, FXSR, XSAVE/XSAVEC and the full
-  x87, plus base features such as CX8, TSC, RDTSCP, SYSCALL, CLFSH, CLFLUSHOPT and PREFETCHW.
-  MMX, RDRAND, RDSEED, SEP and every AVX-512 bit are deliberately clear. The current answer is
+  PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, MOVBE, CMOV, CMPXCHG16B, FXSR, XSAVE/XSAVEC, MMX and the
+  full x87, plus base features such as CX8, TSC, RDTSCP, SYSCALL, CLFSH, CLFLUSHOPT and PREFETCHW.
+  RDRAND, RDSEED, SEP and every AVX-512 bit are deliberately clear. The current answer is
   `grep '^FEATURE .* claimed' remu64/tests/isa_surface.expected`.
 - **AVX-512 is refused, on purpose, and that is the feature.** An EVEX encoding decodes to the
   same mnemonic as its VEX sibling, so a naive dispatcher runs it on the VEX handler and ignores
@@ -274,8 +274,8 @@ authoritative answer to "is *this* encoding covered" is the census, not this sen
 `retf`. That reaches instructions no 64-bit oracle can express: the BCD adjusts, `INC`/`DEC`
 where 64-bit mode reads a REX prefix, `ARPL` where it reads `MOVSXD`, and an absolute `disp32`
 where it reads RIP-relative. Only a minority of the suite runs a case in `Mode32` — tests, cases,
-and `CODE32` rows with a case of their own: <!-- census:mode32_tests -->65<!-- /census --> / <!-- census:mode32_cases -->692<!-- /census --> / <!-- census:code32_covered -->588<!-- /census --> of <!-- census:code32_total -->2289<!-- /census --> on
-<!-- census:differential_census_measured -->2026-12-04<!-- /census -->. The rest is twin-covered: the *same* handler, proven in 64-bit mode and then probed in
+and `CODE32` rows with a case of their own: <!-- census:mode32_tests -->65<!-- /census --> / <!-- census:mode32_cases -->692<!-- /census --> / <!-- census:code32_covered -->588<!-- /census --> of <!-- census:code32_total -->2301<!-- /census --> on
+<!-- census:differential_census_measured -->2026-12-09<!-- /census -->. The rest is twin-covered: the *same* handler, proven in 64-bit mode and then probed in
 both modes from identical state, which is counted and floored apart from coverage.
 
 ```bash
@@ -290,8 +290,8 @@ appear in real shipped binaries.
 ## What remu64 does not do
 
 - **AVX-512** is refused per feature, as above.
-- **MMX** and the **descriptor queries** (`LAR`/`LSL`/`VERR`/`VERW`/`STR`) halt the guest with
-  `UnsupportedInstruction`.
+- The **descriptor queries** (`LAR`/`LSL`/`VERR`/`VERW`/`STR`) and AMD's **3DNow!**/`FEMMS`
+  halt the guest with `UnsupportedInstruction`. MMX itself is modelled, on the x87 registers.
 - **Extended processor state beyond x87/SSE/AVX** is refused by `XRSTOR` rather than
   half-restored, and `XCR0` is an openly invented constant.
 - **`Mode16`** is flat-model only: loading a segment register sets its selector and not its base,
@@ -322,8 +322,8 @@ this table and the tool disagree, the tool is right.
 
 | What | Measured | Ready | Printed by |
 |---|---|---|---|
-| **64-bit ISA vs silicon** | <!-- census:code64_covered -->2307<!-- /census --> covered · <!-- census:code64_uncovered -->0<!-- /census --> uncovered · <!-- census:code64_exempt -->135<!-- /census --> argued exemptions of <!-- census:code64_total -->2442<!-- /census --> | `██████████` <!-- census:code64_accounted_pct -->100.0<!-- /census -->% accounted (<!-- census:code64_covered_pct -->94.5<!-- /census -->% covered, <!-- census:code64_exempt_pct -->5.5<!-- /census -->% argued) | `cargo test -p remu64 --test differential census -- --nocapture` |
-| **32-bit ISA vs silicon** | <!-- census:code32_covered -->588<!-- /census --> covered · <!-- census:code32_twin_covered -->1569<!-- /census --> twin-covered · <!-- census:code32_exempt -->132<!-- /census --> exempt · **<!-- census:code32_residue -->0<!-- /census --> residue** of <!-- census:code32_total -->2289<!-- /census --> | `██████████` <!-- census:code32_accounted_pct -->100.0<!-- /census -->% accounted (<!-- census:code32_covered_or_twin_pct -->94.2<!-- /census -->% covered-or-twin, <!-- census:code32_exempt_pct -->5.8<!-- /census -->% argued) | same command |
+| **64-bit ISA vs silicon** | <!-- census:code64_covered -->2410<!-- /census --> covered · <!-- census:code64_uncovered -->0<!-- /census --> uncovered · <!-- census:code64_exempt -->44<!-- /census --> argued exemptions of <!-- census:code64_total -->2454<!-- /census --> | `██████████` <!-- census:code64_accounted_pct -->100.0<!-- /census -->% accounted (<!-- census:code64_covered_pct -->98.2<!-- /census -->% covered, <!-- census:code64_exempt_pct -->1.8<!-- /census -->% argued) | `cargo test -p remu64 --test differential census -- --nocapture` |
+| **32-bit ISA vs silicon** | <!-- census:code32_covered -->588<!-- /census --> covered · <!-- census:code32_twin_covered -->1569<!-- /census --> twin-covered · <!-- census:code32_exempt -->46<!-- /census --> exempt · **<!-- census:code32_residue -->98<!-- /census --> residue** of <!-- census:code32_total -->2301<!-- /census --> | `██████████` <!-- census:code32_accounted_pct -->95.7<!-- /census -->% accounted (<!-- census:code32_covered_or_twin_pct -->93.7<!-- /census -->% covered-or-twin, <!-- census:code32_exempt_pct -->2.0<!-- /census -->% argued) | same command |
 | **Function calls, 2×2** | 4 of 4 cells (minidump or PE, x64 or x86) load *and* run a function | `██████████` 100% of cells | `cargo test --workspace` (the `*_oracle` binaries) |
 | **PE and minidump structures** | <!-- census:pe_classified -->12<!-- /census --> of <!-- census:pe_directories -->16<!-- /census --> data directories and <!-- census:stream_classified -->18<!-- /census --> of <!-- census:stream_types -->22<!-- /census --> stream types read, compared or refused by name | `██████████` <!-- census:pe_ignored -->0<!-- /census --> directories and <!-- census:stream_ignored -->0<!-- /census --> streams present in real input and ignored | `RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture` |
 | **rdex Windows API shims** | <!-- census:api_population -->1276<!-- /census --> registered · <!-- census:api_called_unnamed -->0<!-- /census --> called-only-by-a-binary-that-never-names-them · <!-- census:api_never_called -->18<!-- /census --> called by nothing | `█████████░` <!-- census:api_called_pct -->98.6<!-- /census -->% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
@@ -331,7 +331,7 @@ this table and the tool disagree, the tool is right.
 | **Function starts vs. PDB ground truth** | FuncPEval corpus, 2026-09-23, not re-measured since: x64 precision **0.970**, recall **0.993** · x86 precision 0.942, recall 0.347 as starts; precision and recall are separate numbers, and no comparison with a published F1 is claimed | `█████████░` | `cargo xtask funcpeval --corpus <FuncPEval>` — off-line; figures in `rdex/tests/funcpeval.recorded` |
 | **Hostile input, fuzzed** | dated runs per target in `rdex/fuzz/README.md`; "no finding" means only "none in those hours" | `██████░░░░` | `cargo xtask fuzz <target> --time <s>` — off-line; the suite replays `rdex/tests/fuzz_regressions/` |
 | **Mutation coverage** | `remu64`: 8 of the engine's 52 files measured · 2615 mutants · 426 survivors, each named and argued | `██░░░░░░░░` 8 of 52 engine files | `cargo xtask mutants --recheck`; `remu64/tests/mutants.recorded` |
-| **Hand-written checks** | <!-- census:handwritten_unchecked -->1634<!-- /census --> of <!-- census:handwritten_population -->2279<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->180<!-- /census --> binaries, <!-- census:handwritten_encodings -->1740<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->28.3<!-- /census -->% | the census command above |
+| **Hand-written checks** | <!-- census:handwritten_unchecked -->1636<!-- /census --> of <!-- census:handwritten_population -->2303<!-- /census --> oracle-uncovered rows are run by no hand-written test (<!-- census:handwritten_binaries -->180<!-- /census --> binaries, <!-- census:handwritten_encodings -->1762<!-- /census --> encodings) | `██░░░░░░░░` <!-- census:handwritten_checked_pct -->29.0<!-- /census -->% | the census command above |
 
 **Read the last two rows as the honest ones**: the rows above them say what has been proven;
 these say what has not been *asked*. "Uncovered" means a case could be written and has not been;

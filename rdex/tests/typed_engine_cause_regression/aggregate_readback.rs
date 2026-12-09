@@ -13,7 +13,7 @@ fn program(x86: bool) -> PeProcess {
         text.extend([0xc6, 0, mark, 0xc6, 0x40, 16, mark + 1, 0xc3]);
         text.resize(text.len().next_multiple_of(32), 0x90);
     }
-    text.extend([0x0f, 0x77, 0xc3]); // existing documented unsupported EMMS control
+    text.extend([0x0f, 0x0e, 0xc3]); // FEMMS: the documented unsupported control (EMMS computes since MMX)
     text.resize(96, 0x90);
     text.push(0xc3); // no-touch return, including a zero-length aggregate
     let f = if x86 { Fixture::x86() } else { Fixture::x64() };

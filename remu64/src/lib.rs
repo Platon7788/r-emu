@@ -16,40 +16,28 @@
 //!
 //! # What this emulator does not model
 //!
-//! Four things are absent by decision rather than by accident. **Three of the
-//! four fail loudly and the fourth does not**, and the difference is the most
-//! important thing on this page. MMX, the descriptor queries and the extended
-//! state this engine does not hold all halt the guest — with
+//! Three things are absent by decision rather than by accident. **Two of the
+//! three fail loudly and the third does not**, and the difference is the most
+//! important thing on this page. The descriptor queries and the extended state
+//! this engine does not hold both halt the guest — with
 //! [`EmulatorError::UnsupportedInstruction`] or, for a malformed or
 //! over-ambitious XSAVE image, [`EmulatorError::FaultsInUserMode`] — so a
 //! caller sees the absence instead of a wrong answer. `Mode16` returns `Ok(())`
 //! and reads the wrong address — which is exactly why it carries the loudest
-//! warning of the four, and why it is spelled out below rather than merely
+//! warning of the three, and why it is spelled out below rather than merely
 //! listed. They are here at all because a limitation recorded only in a plan
 //! file is one the next reader does not find.
 //!
-//! **MMX.** There is no `MM` register file. [`CpuState`] holds no `MM` state,
-//! `CPUID.(01H):EDX` bit 23 is clear — executed, not asserted — and every
-//! encoding with an `MM` operand that reaches a handler is refused with
-//! [`EmulatorError::UnsupportedInstruction`]. The refusal and the CPUID answer
-//! agree, which is the property that matters: a guest that asks whether MMX is
-//! available is told no, and a guest that uses it anyway halts instead of
-//! computing something. Implementing MMX means aliasing the registers onto the
-//! x87 stack, its tag-word interaction, ~100 handlers, and — because this crate
-//! does not advertise what it cannot do — setting the CPUID bit, which claims all
-//! 102 encodings at once. Measured against the 43-binary `SysWOW64` sample, that
-//! would be bought for **one** site: a linear disassembly of 32.3 M instructions
-//! reports 6,798 sites across the 86 MM-operand encodings it finds — 6,856 if
-//! the 58 `FEMMS`, which is 3DNow! rather than MMX, are counted with them — of
-//! which 6,236 are one data blob inside `WindowsCodecs.dll` and exactly one
-//! survives an export-anchored decode.
-//!
-//! The refusal is pinned by execution, not by inspection:
-//! `tests/mmx_refusal_test.rs` builds every MM-operand encoding iced can
-//! produce, in both the register and the memory operand shape, runs each one and
-//! asserts the error variant. `tests/isa_surface.expected` cannot stand in for
-//! that — by its own definition an MM row classifies as "a handler ran", which
-//! is true whether the handler refused the operand or computed with it.
+//! **MMX is modelled** (task MMX, 2026-12). `MMi` is the significand of
+//! physical x87 register `Ri` ([`cpu::FpuState::mm_read`]), so there is no
+//! second register file and every save format and trace delta that carries the
+//! x87 registers carries MMX too; every MMX instruction except `EMMS` puts the
+//! x87 unit in its MMX state (TOP 0, every register in use), as the host does.
+//! `CPUID.(01H):EDX` bit 23 is set. Every MMX encoding is held to the hardware
+//! by the differential oracle (`tests/differential/mmx.rs`) and to its SSE twin
+//! (`tests/mmx_refusal_test.rs`). `FEMMS` and 3DNow!, which are AMD's and not
+//! MMX, are refused with [`EmulatorError::UnsupportedInstruction`], and that
+//! file pins the refusal by executing every one of them.
 //!
 //! **Descriptor queries.** `LAR`, `LSL`, `VERR`, `VERW` and `STR` halt the guest.
 //! There is no GDT or LDT to walk — see

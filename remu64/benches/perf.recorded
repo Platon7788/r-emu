@@ -740,7 +740,7 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: 53df655754dbcb55 57
+engine-digest: 09d545ba0cc8cf29 57
 note: **Re-digested 2026-12-09 for the run diagnostics (Engine::stats) after a
 note: measurement.** Two counters, each `+= 1` past a fast-path exit: the
 note: decode-cache miss and a fetch the memory could not prove in one lookup.
@@ -1552,3 +1552,12 @@ note: session where the band rule would have asked for 7%.
 note: **Re-taken for task 113: 1.0503 -> 1.0460, -0.4%**, worst deviation 1.76%,
 note: nine of nine inside the band. Still about equal, and still nothing won or
 note: lost in the engine to make it so.
+note: **Task MMX (2026-12-09): digest 53df655754dbcb55 -> 09d545ba0cc8cf29,
+note: numbers not re-taken because they did not move.** The engine change is
+note: the MMX compute path (`engine/instructions/mmx.rs`, reached only by an
+note: instruction naming an MM register), the CPUID leaf-1 EDX constant and doc
+note: comments. Pinned `cargo xtask bench` on that tree, same host: decode_share
+note: 0.6209, straight_vs_hot 1.0657, cold_vs_hot 1.7237, modelled_share
+note: 1.2507, every ratio inside its 4% band; absolute drift against the record
+note: -0.6% to +1.0% on six workloads and +3.6% on exec_check, whose path the
+note: change does not touch.

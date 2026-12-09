@@ -39,7 +39,7 @@ pub(super) fn source_error_variants() -> [E; 18] {
             kind: AccessKind::Write,
         },
         E::InvalidInstruction(47),
-        E::UnsupportedInstruction("Emms".into()),
+        E::UnsupportedInstruction("Femms".into()),
         E::FaultsInUserMode("privileged".into()),
         E::InvalidRegister("XMM0".into()),
         E::EmulationStopped,

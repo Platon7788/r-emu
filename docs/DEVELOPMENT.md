@@ -83,10 +83,10 @@ have additional compiler, SDK and reference-data requirements (see [Build & test
 - **Modern ISA, and the list is generated rather than written.** A family is *claimed* when
   remu64's own CPUID — executed in the engine, not read off a table — advertises it: SSE, SSE2,
   SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2, F16C, FMA, BMI1, BMI2, ADX, AES-NI, VAES, SHA-NI,
-  PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, MOVBE, CMOV, CMPXCHG16B, FXSR and the full x87, plus
+  PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, MOVBE, CMOV, CMPXCHG16B, FXSR, MMX and the full x87, plus
   base features such as CX8, TSC, RDTSCP, SYSCALL, CLFSH, CLFLUSHOPT and PREFETCHW. This list is
   a summary; `grep '^FEATURE .* claimed' remu64/tests/isa_surface.expected` is the current answer;
-  MMX, RDRAND, RDSEED, SEP and every AVX-512 bit are deliberately clear (XSAVE/XSAVEC
+  RDRAND, RDSEED, SEP and every AVX-512 bit are deliberately clear (XSAVE/XSAVEC
   are claimed since P1.14 and oracle-covered by `differential/xsave.rs`).
 - **Measured against real shipped code, not against an argument about compilers.**
   The recorded `cargo xtask coverage` sweep disassembled 58 x64 binaries (System32 and, where the listed toolchain
@@ -595,7 +595,7 @@ user-reachable descriptor on this host found no 16-bit code segment. That is why
 rather than built out: `Mode16` decodes 16-bit code with a 2-byte stack slot and 16-bit addresses
 **on a flat address space, with no real-mode segmentation**. Loading a segment register sets its
 selector and not its base, so `DS:[BX]` resolves to `BX`. See the `EngineMode` docs, and the crate
-docs' "What this emulator does not model", which also covers MMX and the descriptor queries
+docs' "What this emulator does not model", which also covers the descriptor queries
 (`LAR`/`LSL`/`VERR`/`VERW`/`STR`).
 
 ## Coverage, in the engine's own words
@@ -621,8 +621,7 @@ is quoted in the public [README](../README.md#readiness-measured), where `cargo 
 holds every number to `remu64/tests/census.recorded`; this file no longer repeats them, so they
 cannot go stale here. The command above is the authority.
 
-An "exemption" always means *no case can be written and here is the argument* — MMX operands the
-engine has no register file for, `XGETBV` reading an `XCR0` that is a different constant on each
+An "exemption" always means *no case can be written and here is the argument* — `XGETBV` reading an `XCR0` that is a different constant on each
 side, host state remu64 deliberately does not model — never "this is fine". "Uncovered" means the
 opposite: a case that could be written and has not been. **At `CODE64` there are none**; the seven
 that were the XSAVE family were closed, and the 32-bit column is where the remaining work is.
@@ -631,12 +630,13 @@ that were the XSAVE family were closed, and the 32-bit column is where the remai
 
 Written here rather than only in a plan, because a limitation recorded where nobody meets it is
 one nobody finds. The engine's own crate docs (`remu64/src/lib.rs`, "What this emulator does not
-model") carry the four absences that are decisions rather than gaps: **MMX** and the
-**descriptor queries** halt the guest with `UnsupportedInstruction`; **extended processor state
+model") carry the three absences that are decisions rather than gaps: the **descriptor
+queries** halt the guest with `UnsupportedInstruction`; **extended processor state
 beyond x87/SSE/AVX** is refused by `XRSTOR` rather than half-restored, and `XCR0` is an openly
 invented constant; and **`Mode16`** is flat-model-only and does *not* halt — it returns `Ok(())`
-and reads the wrong address, which is why it carries the loudest warning of the four. AVX-512 is
-refused per feature, as above.
+and reads the wrong address, which is why it carries the loudest warning of the three. AVX-512 is
+refused per feature, as above. MMX was the fourth until task MMX (2026-12): it is modelled on
+the x87 registers now, and AMD's 3DNow!/`FEMMS` are what stay refused.
 
 **Resource budgets apply across runs on the same engine**, including resumed
 and nested runs. `Engine::set_budget` sets ceilings on instruction work, host

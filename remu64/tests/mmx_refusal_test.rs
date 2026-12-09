@@ -1,53 +1,25 @@
-//! Every encoding with an `MM` operand is refused, measured by executing all of
-//! them.
-//!
-//! `lib.rs`'s "What this emulator does not model" tells a caller that "every
-//! encoding with an `MM` operand that reaches a handler is refused with
-//! `EmulatorError::UnsupportedInstruction`". That sentence is the crate's
-//! promise about MMX, and it is the half of the MMX story that `CPUID` cannot
-//! make: `cpuid_honesty_test.rs` proves the feature bit is clear, and this file
-//! proves the engine acts like it.
+//! Every encoding with an `MM` operand answers as its family does, measured by
+//! executing all of them: an MMX encoding computes, and a 3DNow! one (with
+//! `FEMMS`) halts with `UnsupportedInstruction`. The file kept its name so the
+//! census's binary count does not move (task MMX 3.5).
 //!
 //! # Why `isa_surface.expected` is not the gate for this
 //!
-//! It looks like it should be — it has a line per MM `Code` — but by its own
-//! definition `Class::Executes` means "a handler ran", and a handler that ran
-//! and then refused the `MM` operand is indistinguishable there from a handler
-//! that ran and computed. Alias the `MM` registers onto `XMM0` in
-//! `Engine::convert_register` and every MMX instruction silently computes into
-//! `XMM0` instead of halting: `isa_surface` stays green, `cpuid_honesty_test`
-//! stays green (its MMX probes are the MMX-*exclusive* mnemonics, which have no
-//! dispatch arm either way), and the only thing that went red in the whole
-//! workspace was one incidental `palignr mm1, mm1, 4` assertion in
-//! `user_mode_fault_test.rs`. One encoding of a hundred-odd, caught by accident.
+//! By its own definition `Class::Executes` means "a handler ran", and a handler
+//! that ran and then refused the `MM` operand is indistinguishable there from
+//! one that ran and computed. This file asserts the outcome per family, over
+//! every MM-operand encoding iced can build, in **both** operand shapes: every
+//! `mm_or_mem` / `xmm_or_mem` / `r32_or_mem` / `r64_or_mem` / `mem` operand is
+//! built twice, once each way, and the memory shape points into mapped scratch
+//! so a refusal cannot be an unmapped-memory error wearing a disguise, nor a
+//! computation an unmapped-memory error.
 //!
-//! This file asserts the property the sentence actually claims — the *error*,
-//! not the fact that dispatch happened — over every MM-operand encoding iced
-//! can build, in **both** operand shapes.
+//! # The SSE twins
 //!
-//! # Both shapes, on purpose
-//!
-//! `isa_surface` resolves every `..._or_mem` operand kind to a register, one
-//! shape per `Code`, and says so. For MMX that is exactly the wrong half to
-//! leave unmeasured: a hypothetical MM path that handled only the register form
-//! would slip through a register-only sweep. So every `mm_or_mem` /
-//! `xmm_or_mem` / `r32_or_mem` / `r64_or_mem` / `mem` operand is built twice,
-//! once each way, and the memory shape points into mapped scratch so a refusal
-//! cannot be an unmapped-memory error wearing a disguise.
-//!
-//! # What "refused" means here
-//!
-//! `EmulatorError::UnsupportedInstruction`, from either of the two places it
-//! can come from, and this file does not care which:
-//!
-//! * the single fall-through arm of `execute_instruction`'s `Mnemonic` match,
-//!   for a mnemonic that is MMX-only (`EMMS`, `PSHUFW`, the 3DNow! rows); or
-//! * `Engine::convert_register`'s "Unsupported register: MM*n*", for a mnemonic
-//!   that MMX shares with SSE (`PADDB`, `PSUBUSW`, `MOVQ`, …) and whose SSE
-//!   handler therefore runs and then rejects the operand.
-//!
-//! Both are a halt a caller can see, which is the property `lib.rs` sells. What
-//! this file forbids is `Ok(())` and every other error variant.
+//! What the sweep cannot say is whether the computed values are right. The
+//! differential oracle says that against the silicon on the reference host
+//! (`tests/differential/mmx.rs`); the `twins` module below says it against the
+//! engine's own SSE forms, which the oracle already holds, on any host.
 
 use iced_x86::{
     Code, Decoder, DecoderError, DecoderOptions, Encoder, EncodingKind, Instruction,
@@ -272,17 +244,18 @@ fn sweep(bits: Bits) -> usize {
                 continue;
             };
             measured += 1;
-            match probe.run(&bytes) {
-                Err(EmulatorError::UnsupportedInstruction(_)) => {}
-                other => wrong.push(format!("{code:?} ({shape:?}) -> {other:?}")),
+            let result = probe.run(&bytes);
+            match (is_refused_family(code), &result) {
+                (true, Err(EmulatorError::UnsupportedInstruction(_))) | (false, Ok(())) => {}
+                _ => wrong.push(format!("{code:?} ({shape:?}) -> {result:?}")),
             }
         }
     }
 
     assert!(
         wrong.is_empty(),
-        "{} of {measured} MM-operand encodings at {} bits did not halt with \
-         UnsupportedInstruction, which `lib.rs` promises they all do:\n  {}",
+        "{} of {measured} MM-operand encodings at {} bits did not answer as their family does (MMX computes, 3DNow! halts with UnsupportedInstruction):
+  {}",
         wrong.len(),
         bits.bitness(),
         wrong.join("\n  ")
@@ -290,10 +263,10 @@ fn sweep(bits: Bits) -> usize {
     measured
 }
 
-/// Every MM-operand encoding legal in 64-bit mode halts with
-/// `UnsupportedInstruction`, in both operand shapes.
+/// Every MMX encoding legal in 64-bit mode computes, in both operand shapes,
+/// and every 3DNow! one halts with `UnsupportedInstruction`.
 #[test]
-fn every_mm_operand_encoding_is_refused_at_64_bits() {
+fn every_mm_operand_encoding_answers_by_family_at_64_bits() {
     assert_eq!(
         sweep(Bits::B64),
         MEASURED_64,
@@ -304,7 +277,7 @@ fn every_mm_operand_encoding_is_refused_at_64_bits() {
 /// The same at 32 bits, where the MMX-bearing binaries in
 /// `docs/research/2026-09-02-real-binary-coverage.md` actually live.
 #[test]
-fn every_mm_operand_encoding_is_refused_at_32_bits() {
+fn every_mm_operand_encoding_answers_by_family_at_32_bits() {
     assert_eq!(
         sweep(Bits::B32),
         MEASURED_32,
@@ -312,19 +285,31 @@ fn every_mm_operand_encoding_is_refused_at_32_bits() {
     );
 }
 
-/// `EMMS` has no `MM` operand to name, so the sweep above cannot see it — and
-/// it is the one instruction whose whole subject is the register file this
-/// crate does not have. It falls through the dispatch match.
+/// `EMMS` has no `MM` operand to name, so the sweep above cannot see it: it
+/// computes. `FEMMS`, AMD's 3DNow! twin, stays refused.
 #[test]
-fn emms_is_refused() {
+fn emms_computes_and_femms_is_refused() {
     for bits in [Bits::B32, Bits::B64] {
         let bytes = assemble(Code::Emms, bits, Shape::Register)
             .unwrap_or_else(|why| panic!("EMMS at {} bits: {why}", bits.bitness()));
+        let result = Probe::new(bits).run(&bytes);
+        assert!(
+            result.is_ok(),
+            "EMMS at {} bits -> {result:?}",
+            bits.bitness()
+        );
+        let bytes = assemble(Code::Femms, bits, Shape::Register)
+            .unwrap_or_else(|why| panic!("FEMMS at {} bits: {why}", bits.bitness()));
         match Probe::new(bits).run(&bytes) {
             Err(EmulatorError::UnsupportedInstruction(_)) => {}
-            other => panic!("EMMS at {} bits -> {other:?}", bits.bitness()),
+            other => panic!("FEMMS at {} bits -> {other:?}", bits.bitness()),
         }
     }
+}
+
+/// 3DNow! (and FEMMS) is AMD's, not MMX: it stays refused by name.
+fn is_refused_family(code: Code) -> bool {
+    code.encoding() == EncodingKind::D3NOW || code == Code::Femms
 }
 
 /// The builder must not silently drop rows. Anything with an `MM` operand that
@@ -363,4 +348,231 @@ fn the_sweep_includes_the_3dnow_rows() {
         d3now > 0,
         "no 3DNow! MM rows found; the sweep's scope changed"
     );
+}
+
+// ---------------------------------------------------------------------------
+// MMX against its SSE twin.
+//
+// The SSE forms are held to the hardware by the differential oracle. Where an
+// MMX instruction is the same lane operation over 64 bits, its result is the
+// low quadword of the SSE form's over the same quadword zero-extended. So
+// every such pair is run through the engine on the same draws and compared:
+// a cross-check of the MMX lane code against code the oracle already holds.
+// It runs on any host; the oracle's own MMX cases (`differential/mmx.rs`) are
+// what hold MMX to the silicon.
+// ---------------------------------------------------------------------------
+
+mod twins {
+    use iced_x86::code_asm::*;
+    use remu64::memory::MemoryTrait as _;
+    use remu64::{Engine, EngineMode, Permission, Register};
+
+    type Emit = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+
+    fn run(op: Emit, mm: bool, a: u64, b: u64) -> u64 {
+        let mut asm = CodeAssembler::new(64).unwrap();
+        if mm {
+            asm.movq(mm0, rax).unwrap();
+            asm.movq(mm1, rbx).unwrap();
+        } else {
+            asm.movq(xmm0, rax).unwrap();
+            asm.movq(xmm1, rbx).unwrap();
+        }
+        op(&mut asm).unwrap();
+        if mm {
+            asm.movq(rcx, mm0).unwrap();
+        } else {
+            asm.movq(rcx, xmm0).unwrap();
+        }
+        let code = asm.assemble(0x1000).unwrap();
+        let mut engine: Engine<remu64::OwnedMemory> = Engine::new(EngineMode::Mode64);
+        engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+        remu64::memory::MemoryTrait::write(&mut engine.memory, 0x1000, &code).unwrap();
+        engine.reg_write(Register::RAX, a);
+        engine.reg_write(Register::RBX, b);
+        engine
+            .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+            .unwrap();
+        engine.reg_read(Register::RCX)
+    }
+
+    /// Edge lanes (0, 1, the signed and unsigned bounds) mixed with noise.
+    fn draws() -> Vec<u64> {
+        let edges: [u64; 8] = [0, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF];
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut out = vec![0, u64::MAX, 0x8000_0000_8000_0000, 0x7FFF_FFFF_7FFF_FFFF];
+        for _ in 0..400 {
+            let mut v = next();
+            for lane in 0..8 {
+                if next() % 3 == 0 {
+                    let edge = edges[(next() % 8) as usize] & 0xFF;
+                    v = (v & !(0xFF << (lane * 8))) | (edge << (lane * 8));
+                }
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    macro_rules! pair {
+        ($name:literal, $m:ident) => {
+            (
+                $name,
+                (|a: &mut CodeAssembler| a.$m(mm0, mm1)) as Emit,
+                (|a: &mut CodeAssembler| a.$m(xmm0, xmm1)) as Emit,
+            )
+        };
+        ($name:literal, $m:ident, $imm:literal) => {
+            (
+                $name,
+                (|a: &mut CodeAssembler| a.$m(mm0, $imm)) as Emit,
+                (|a: &mut CodeAssembler| a.$m(xmm0, $imm)) as Emit,
+            )
+        };
+    }
+
+    #[test]
+    fn every_lane_wise_mmx_op_is_its_sse_twin_on_the_low_quadword() {
+        let pairs: Vec<(&str, Emit, Emit)> = vec![
+            pair!("paddb", paddb),
+            pair!("paddw", paddw),
+            pair!("paddd", paddd),
+            pair!("paddq", paddq),
+            pair!("psubb", psubb),
+            pair!("psubw", psubw),
+            pair!("psubd", psubd),
+            pair!("psubq", psubq),
+            pair!("paddsb", paddsb),
+            pair!("paddsw", paddsw),
+            pair!("paddusb", paddusb),
+            pair!("paddusw", paddusw),
+            pair!("psubsb", psubsb),
+            pair!("psubsw", psubsw),
+            pair!("psubusb", psubusb),
+            pair!("psubusw", psubusw),
+            pair!("pand", pand),
+            pair!("pandn", pandn),
+            pair!("por", por),
+            pair!("pxor", pxor),
+            pair!("pcmpeqb", pcmpeqb),
+            pair!("pcmpeqw", pcmpeqw),
+            pair!("pcmpeqd", pcmpeqd),
+            pair!("pcmpgtb", pcmpgtb),
+            pair!("pcmpgtw", pcmpgtw),
+            pair!("pcmpgtd", pcmpgtd),
+            pair!("pmullw", pmullw),
+            pair!("pmulhw", pmulhw),
+            pair!("pmulhuw", pmulhuw),
+            pair!("pmulhrsw", pmulhrsw),
+            pair!("pmuludq", pmuludq),
+            pair!("pmaddwd", pmaddwd),
+            pair!("pmaddubsw", pmaddubsw),
+            pair!("pavgb", pavgb),
+            pair!("pavgw", pavgw),
+            pair!("pmaxsw", pmaxsw),
+            pair!("pminsw", pminsw),
+            pair!("pmaxub", pmaxub),
+            pair!("pminub", pminub),
+            pair!("psadbw", psadbw),
+            pair!("pabsb", pabsb),
+            pair!("pabsw", pabsw),
+            pair!("pabsd", pabsd),
+            pair!("psignb", psignb),
+            pair!("psignw", psignw),
+            pair!("psignd", psignd),
+            pair!("punpcklbw", punpcklbw),
+            pair!("punpcklwd", punpcklwd),
+            pair!("punpckldq", punpckldq),
+            pair!("psllw", psllw),
+            pair!("pslld", pslld),
+            pair!("psllq", psllq),
+            pair!("psrlw", psrlw),
+            pair!("psrld", psrld),
+            pair!("psrlq", psrlq),
+            pair!("psraw", psraw),
+            pair!("psrad", psrad),
+            pair!("psllw imm", psllw, 3),
+            pair!("pslld imm", pslld, 17),
+            pair!("psllq imm", psllq, 40),
+            pair!("psrlw imm", psrlw, 15),
+            pair!("psrld imm", psrld, 31),
+            pair!("psrlq imm", psrlq, 63),
+            pair!("psraw imm", psraw, 9),
+            pair!("psrad imm", psrad, 200),
+            pair!("psllw imm over", psllw, 16),
+            pair!("psrlq imm over", psrlq, 64),
+        ];
+        let draws = draws();
+        let mut wrong = Vec::new();
+        for (name, mmx, sse) in &pairs {
+            for (i, &a) in draws.iter().enumerate() {
+                // Shift counts: the second operand is mostly small, as a count
+                // drawn from noise is almost always past every lane.
+                let b = if name.starts_with("ps") && name.len() <= 5 {
+                    draws[(i * 7) % draws.len()] % 70
+                } else {
+                    draws[(i * 7 + 3) % draws.len()]
+                };
+                let (got, want) = (run(*mmx, true, a, b), run(*sse, false, a, b));
+                if got != want {
+                    wrong.push(format!(
+                        "{name}({a:#018x}, {b:#018x}): mmx {got:#018x}, sse {want:#018x}"
+                    ));
+                    break;
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// PSHUFW against PSHUFLW, which shuffles the same four words the same
+    /// way; PMOVMSKB and PEXTRW against their XMM forms over a zero high half.
+    #[test]
+    fn the_word_shuffles_and_extracts_match_their_xmm_forms() {
+        for (i, &v) in draws().iter().enumerate() {
+            let imm = (i * 37) as u32 & 0xFF;
+            let pick = (i as u32) & 3;
+            let mut cases: Vec<(String, u64, u64)> = Vec::new();
+            for (mm, name) in [(true, "mm"), (false, "xmm")] {
+                let mut asm = CodeAssembler::new(64).unwrap();
+                if mm {
+                    asm.movq(mm1, rax).unwrap();
+                    asm.pshufw(mm0, mm1, imm).unwrap();
+                    asm.movq(rcx, mm0).unwrap();
+                    asm.pmovmskb(edx, mm1).unwrap();
+                    asm.pextrw(esi, mm1, pick).unwrap();
+                } else {
+                    asm.movq(xmm1, rax).unwrap();
+                    asm.pshuflw(xmm0, xmm1, imm).unwrap();
+                    asm.movq(rcx, xmm0).unwrap();
+                    asm.pmovmskb(edx, xmm1).unwrap();
+                    asm.pextrw(esi, xmm1, pick).unwrap();
+                }
+                let code = asm.assemble(0x1000).unwrap();
+                let mut engine: Engine<remu64::OwnedMemory> = Engine::new(EngineMode::Mode64);
+                engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+                remu64::memory::MemoryTrait::write(&mut engine.memory, 0x1000, &code).unwrap();
+                engine.reg_write(Register::RAX, v);
+                engine
+                    .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+                    .unwrap();
+                cases.push((
+                    name.to_string(),
+                    engine.reg_read(Register::RCX),
+                    engine.reg_read(Register::RDX) | (engine.reg_read(Register::RSI) << 32),
+                ));
+            }
+            assert_eq!(
+                (cases[0].1, cases[0].2),
+                (cases[1].1, cases[1].2),
+                "{v:#x} imm {imm:#x} pick {pick}"
+            );
+        }
+    }
 }

@@ -967,7 +967,7 @@ mod nested_typed_payload_tests {
 
     #[test]
     fn exhaustion_sentinel_is_untagged_unpromoted_and_keeps_the_message() {
-        let (mut records, _) = unsupported(E::UnsupportedInstruction("Emms".into()));
+        let (mut records, _) = unsupported(E::UnsupportedInstruction("Femms".into()));
         records.unsupported_error = Some(SourceErrorId(0));
         let error = SourceErrorId(0).wrap("legacy diagnostic");
         assert_eq!(error.to_string(), "Hook error: legacy diagnostic");
@@ -1020,7 +1020,7 @@ mod nested_typed_payload_tests {
     #[test]
     fn all_four_unsupported_families_survive_shared_snapshot_ownership() {
         for error in [
-            E::UnsupportedInstruction("Emms".into()),
+            E::UnsupportedInstruction("Femms".into()),
             far_transfer(None),
             far_transfer(Some(EngineMode::Mode64)),
             far_return(),
@@ -1072,7 +1072,7 @@ mod nested_typed_payload_tests {
 
     #[test]
     fn equal_text_unrelated_errors_and_other_owners_do_not_select_a_source() {
-        let (records, wrapped) = unsupported(E::UnsupportedInstruction("Emms".into()));
+        let (records, wrapped) = unsupported(E::UnsupportedInstruction("Femms".into()));
         let mut other = RunRecords::default();
         let (unrelated, _) = other.tag_error(E::HookError("legacy outer diagnostic".into()));
         for error in [E::HookError("legacy outer diagnostic".into()), unrelated]
@@ -1086,7 +1086,7 @@ mod nested_typed_payload_tests {
 
     #[test]
     fn idle_reset_discards_payload_and_does_not_promote_a_retained_token() {
-        let (mut records, old) = unsupported(E::UnsupportedInstruction("Emms".into()));
+        let (mut records, old) = unsupported(E::UnsupportedInstruction("Femms".into()));
         records.reset_error_ids();
         assert!(records.unsupported_source.is_none());
         assert!(records.terminal_source(&old).is_none());
@@ -1096,12 +1096,12 @@ mod nested_typed_payload_tests {
 
     #[test]
     fn absent_wrong_class_or_ambiguous_records_fail_closed() {
-        let (mut records, wrapped) = unsupported(E::UnsupportedInstruction("Emms".into()));
+        let (mut records, wrapped) = unsupported(E::UnsupportedInstruction("Femms".into()));
         records.unsupported = None;
         assert!(records.terminal_source(&wrapped).is_none());
         records.unsupported = unsupported_instruction(&E::UnsupportedOperandType);
         assert!(records.terminal_source(&wrapped).is_none());
-        records.unsupported = unsupported_instruction(&E::UnsupportedInstruction("Emms".into()));
+        records.unsupported = unsupported_instruction(&E::UnsupportedInstruction("Femms".into()));
         records.nested_error = records.unsupported_error;
         assert!(records.terminal_source(&wrapped).is_none());
         records.nested_error = None;

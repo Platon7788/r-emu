@@ -1534,7 +1534,10 @@ fn first_missing_feature() -> Option<&'static str> {
 /// unrelated reasons -- four rows out of a harness exemption, two out of an
 /// engine-shaped one -- and the sum is what the census measures, not what either
 /// wave predicted alone.
-const CODE64_COVERED_FLOOR: usize = 2307;
+///
+/// **2,410 since task MMX**: 103 MMX rows, the 91 the MMX exemption held and
+/// the twelve that `CPUID.(01H):EDX[23]` brought into the claimed set.
+const CODE64_COVERED_FLOOR: usize = 2410;
 
 /// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and
 /// therefore holds on every host this suite runs on.
@@ -1650,6 +1653,17 @@ const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1783;
 /// `Push_imm16` are the scaffolding those blobs execute. The residue is still
 /// empty; what the seven measure is that the twin rule's blind spot has
 /// members beyond the two `mode32_residue.rs` found.
+///
+/// **The residue is 98 since task MMX, and that is honest rather than a
+/// regression.** Every one is an MMX row that sat under the exemption "remu64
+/// has no MM registers" while that was true. It is false now, so the rows are
+/// owed a check, and they are `twin-scaffolding-only`: every MMX case in
+/// `mmx.rs` is a sequence (the stub transfers no x87 state, so `MM` operands
+/// are built from `XMM` first), the twin rule declines to compose with that,
+/// and the Mode32 path on this host runs fixed WHP fixtures only. What closes
+/// them is the next MMX step: an opt-in x87 image in and out of the stub, so
+/// an MMX instruction can be a case's whole blob and the twin rule can reach
+/// its CODE32 row.
 const CODE32_COVERED_FLOOR: usize = 588;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
@@ -1778,7 +1792,11 @@ const CODE32_COVERED_FLOOR: usize = 588;
 /// that tells the two apart. The reason those nine cannot be oracle-covered is
 /// the strongest in this file, because it was measured rather than argued: the
 /// sampler ran one on the host and the host kept the change.
-const CODE64_EXEMPT_CEILING: usize = 135;
+///
+/// **44 since task MMX**: the 91 MMX rows the exemption "MMX: remu64 has no MM
+/// registers" held left it, because MMX computes and `mmx.rs` covers every one
+/// of them. That exemption is gone; the covered floor above rose with it.
+const CODE64_EXEMPT_CEILING: usize = 44;
 
 /// The same ceiling for `CODE32`, and it is not decoration.
 ///
@@ -1846,7 +1864,11 @@ const CODE64_EXEMPT_CEILING: usize = 135;
 /// one, on every draw -- is the same with a `66` in front of it and a 24-bit
 /// base instead of a 32- or 64-bit one. The CODE64 ceiling did not move
 /// because the two have no CODE64 row, which is why they were residue.
-const CODE32_EXEMPT_CEILING: usize = 132;
+///
+/// **46 since task MMX**: the 86 CODE32 MMX rows left the exemption with their
+/// CODE64 twins. They did not become covered — see [`CODE32_COVERED_FLOOR`]
+/// for where they went.
+const CODE32_EXEMPT_CEILING: usize = 46;
 
 /// What the gap list is, and the two things a planner must not read into it.
 ///
@@ -3880,7 +3902,9 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 180;
 /// **1,669, measured on 2026-12-03**: seven rows from the two x87 regressions
 /// in `tests/x87_test.rs` (unmasked arithmetic exceptions, C1 after a
 /// rounding store); `handwritten_unchecked` fell by the same seven.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1674;
+/// **1,762 since task MMX**, measured 2026-12-09: the MMX encodings
+/// `mmx_refusal_test.rs` now executes, and the twelve new claimed rows.
+const HAND_WRITTEN_ROW_FLOOR: usize = 1762;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.

@@ -195,13 +195,13 @@ pub struct Feature {
 /// answers out of the same table, and the oracle executes `CPUID` *inside the
 /// emulator* and requires every row here to match the bit it names.
 ///
-/// Five rows say `false` where this project's Windows host says `true`: MMX
-/// (remu64 dispatches no MMX and clears `CPUID.1:EDX[23]`), `RDWRFSGSBASE`,
-/// `RDRAND`, `RDPID` and `AVX-512F`. Every one is the *safe* direction — the
-/// guest takes a slower path it also has — and the oracle asserts that
-/// direction one-way, so a row that ever over-claims relative to the host
-/// fails the run. It also prints the list, so the five stay a measurement
-/// rather than a sentence that ages.
+/// Four rows say `false` where this project's Windows host says `true`:
+/// `RDWRFSGSBASE`, `RDRAND`, `RDPID` and `AVX-512F`. Every one is the *safe*
+/// direction — the guest takes a slower path it also has — and the oracle
+/// asserts that direction one-way, so a row that ever over-claims relative to
+/// the host fails the run. It also prints the list, so the four stay a
+/// measurement rather than a sentence that ages. MMX was a fifth until remu64
+/// computed it and set `CPUID.1:EDX[23]` (task MMX).
 ///
 /// The host reports one number above this roster's range as well; a `PF_*`
 /// with no row here is `FALSE`, which is what [`feature_present`] answers for
@@ -228,7 +228,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         id: 3,
         name: "PF_MMX_INSTRUCTIONS_AVAILABLE",
-        present: false,
+        present: true,
         cpuid: Some((1, 0, 3, 23)),
     },
     Feature {
@@ -538,7 +538,7 @@ mod tests {
         assert!(feature_present(10)); // SSE2
         assert!(feature_present(14)); // CMPXCHG16B
         assert!(feature_present(39)); // AVX
-        assert!(!feature_present(3)); // MMX: no dispatch, no claim
+        assert!(feature_present(3)); // MMX: computed, and CPUID.1:EDX[23] is set
     }
 
     #[test]

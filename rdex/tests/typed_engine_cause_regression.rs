@@ -23,7 +23,7 @@ fn engine(code: &[u8]) -> Engine<OwnedMemory> {
 
 #[test]
 fn controller_unsupported_instruction_keeps_legacy_display_and_typed_cause() {
-    let code = [0x0f, 0x77]; // EMMS: the engine has no MMX register file.
+    let code = [0x0f, 0x0e]; // FEMMS: AMD 3DNow!, refused by name since MMX computes.
     let mut engine = engine(&code);
     let error = ExecutionController::execute_with_hooks_outcome(
         &mut engine,
@@ -31,11 +31,11 @@ fn controller_unsupported_instruction_keeps_legacy_display_and_typed_cause() {
         CODE + code.len() as u64,
         &mut NoHooks,
     )
-    .expect_err("EMMS must fail in the interpreter");
+    .expect_err("FEMMS must fail in the interpreter");
 
     assert_eq!(
         error.to_string(),
-        "Emulation error: Unsupported instruction: Emms"
+        "Emulation error: Unsupported instruction: Femms"
     );
     assert_eq!(engine.reg_read(Register::RAX), INITIAL_RAX);
     assert_eq!(engine.reg_read(Register::RIP), CODE + code.len() as u64);
@@ -43,7 +43,7 @@ fn controller_unsupported_instruction_keeps_legacy_display_and_typed_cause() {
         .downcast_ref::<EmulatorError>()
         .expect("the controller must retain the typed unsupported-instruction cause")
     {
-        EmulatorError::UnsupportedInstruction(name) => assert_eq!(name, "Emms"),
+        EmulatorError::UnsupportedInstruction(name) => assert_eq!(name, "Femms"),
         other => panic!("wrong typed interpreter error: {other:?}"),
     }
 }

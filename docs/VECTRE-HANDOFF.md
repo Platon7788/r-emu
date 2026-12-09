@@ -2637,7 +2637,7 @@ Known weak spots in 32-bit code, as of the same date:
   - an empty operand or a full stack gives the indefinite value with IE and SF, as on hardware;
   - FXSAVE and XSAVE carry the address of the last x87 instruction;
   - the x87 state is `engine.cpu.fpu`; its doc comment shows how to load and read all of it.
-- **MMX is refused**, by design.
+- **MMX is modelled** (task MMX, 2026-12): every MMX encoding computes on the x87 registers and is held to the hardware by the differential oracle, and `CPUID.(01H):EDX` bit 23 is set. A guest that tested that bit to choose a path now takes its MMX path. rdex's `IsProcessorFeaturePresent(PF_MMX_INSTRUCTIONS_AVAILABLE)` answers true to match. AMD's 3DNow! and `FEMMS` stay refused with `UnsupportedInstruction`. Until then MMX was refused, by design.
 - **A read-modify-write of an absent page: fixed 2026-12-04 (`f8c7209d`).** A refused in-place change of memory
   (`add [mem], eax`) is reported as a write, as the processor reports it; it used to be reported as a read.
 

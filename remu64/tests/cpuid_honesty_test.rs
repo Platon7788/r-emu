@@ -34,9 +34,9 @@
 //!
 //! What this cannot catch: a bit whose promised instruction set is only
 //! *partially* dispatched. SSE and SSE2 each promise dozens of
-//! instructions and each still has real gaps — the MMX-register interop
-//! (CVTPI2PS/CVTPS2PI/CVTTPS2PI, CVTPI2PD/CVTPD2PI/CVTTPD2PI, MOVDQ2Q/MOVQ2DQ,
-//! MASKMOVQ, MOVNTQ, PSHUFW) still lacks dispatch arms. The AVX store
+//! instructions; the MMX-register interop (CVTPI2PS/CVTPS2PI/CVTTPS2PI,
+//! CVTPI2PD/CVTPD2PI/CVTTPD2PI, MOVDQ2Q/MOVQ2DQ, MASKMOVQ, MOVNTQ, PSHUFW)
+//! computes since task MMX. The AVX store
 //! VMASKMOVDQU now executes in both guest modes; this does not certify all AVX semantics. (SSE3, SSSE3, SSE4.1,
 //! AVX2, BMI1, BMI2 and — as of P1.10, and unlike every earlier revision of
 //! this paragraph, which named the whole of it as missing — FMA have none
@@ -115,7 +115,6 @@ struct Row {
 const DELIBERATELY_CLEARED: &[(u32, Reg, u32)] = &[
     (0x1, Reg::Edx, 5),  // MSR: RDMSR/WRMSR
     (0x1, Reg::Edx, 11), // SEP: SYSENTER/SYSEXIT
-    (0x1, Reg::Edx, 23), // MMX
     (0x7, Reg::Ebx, 0),  // FSGSBASE
     (0x7, Reg::Ebx, 18), // RDSEED
 ];
@@ -318,15 +317,10 @@ fn table() -> Vec<Row> {
             feature: "ACPI (thermal/clock control)",
             promise: Capability(MSR_ONLY),
         },
-        // Cleared: no MM registers and no MMX dispatch anywhere.
-        //
-        // The probes have to be MMX-*exclusive* mnemonics. `paddb mm0, mm1`
-        // would look dispatched: `Mnemonic::Paddb` is shared with the SSE2
-        // form, so the arm exists and the handler rejects the operand with
-        // "Unsupported register: MM0" instead of falling through. That is the
-        // methodological edge of this file — it answers "does this mnemonic
-        // have an arm", which is the question CPUID's promise turns on, so a
-        // feature whose mnemonics are shared needs a mnemonic only it uses.
+        // Set since task MMX: every MMX encoding computes, held to the
+        // hardware by `tests/differential/mmx.rs`. The probes stay the
+        // MMX-*exclusive* mnemonics: `paddb mm0, mm1` shares its mnemonic
+        // with the SSE2 form, so it would look dispatched whatever MMX did.
         Row {
             leaf: 1,
             subleaf: 0,
@@ -363,8 +357,8 @@ fn table() -> Vec<Row> {
         // artefact is this tree's most-repeated defect and this one had gone
         // stale in six places at once.
         // The nine this named -- SQRTPS/SQRTSS, MAXPS/MINPS, ANDNPS, RCPPS,
-        // RSQRTPS, MOVMSKPS, MOVNTPS -- all Execute now. What SSE still lacks
-        // is the MMX-interop half the module note lists, and only that.
+        // RSQRTPS, MOVMSKPS, MOVNTPS -- all Execute now, and since task MMX
+        // so does the MMX-interop half.
         Row {
             leaf: 1,
             subleaf: 0,
@@ -385,8 +379,7 @@ fn table() -> Vec<Row> {
         // stale in six places at once.
         // Every one this named -- ADDPD/MULPD/SUBPD/DIVPD, SQRTPD,
         // COMISD/UCOMISD, ANDPD/XORPD, MOVHPD/MOVLPD, CVTPD2DQ -- Executes.
-        // SSE2's remaining hole is the MMX-interop conversions, per the
-        // module note.
+        // The MMX-interop conversions compute since task MMX.
         Row {
             leaf: 1,
             subleaf: 0,

@@ -58,10 +58,10 @@ use std::fmt;
 ///
 /// # Why there is no `MM0`-`MM7`
 ///
-/// MMX is absent by decision, not oversight, and the absence is consistent all
-/// the way down: no storage here, `CPUID` reports the feature off, and every
-/// `MM`-operand encoding is refused. See the [crate root](crate) for the
-/// measurement behind that.
+/// `MMi` is not storage of its own: it is the significand of physical x87
+/// register `Ri`, read and written through [`FpuState::mm_read`] and
+/// [`FpuState::mm_write`]. A variant here would be a second name for state the
+/// x87 file already holds. See the [crate root](crate).
 ///
 /// The variants themselves carry no documentation, deliberately. They are the
 /// architecture's own register names, they mean exactly what the manual says

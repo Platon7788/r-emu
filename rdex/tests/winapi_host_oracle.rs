@@ -6629,8 +6629,8 @@ mod oracle {
         // One-way, and the direction is the safe one: claiming *less* than the
         // silicon sends a guest down a slower path it also has, while claiming
         // more sends it into an instruction that faults. The rows where the
-        // host has something the emulator does not — MMX above all, which
-        // remu64 does not dispatch — are printed rather than failed.
+        // host has something the emulator does not — RDRAND, say — are
+        // printed rather than failed.
         let mut executor = executor();
         let mut fewer = Vec::new();
         for feature in FEATURES {
