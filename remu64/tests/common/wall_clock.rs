@@ -294,3 +294,92 @@ fn live_unbounded_snapshot_counts_nested_time_once_and_replacement_uses_full_pre
     expired(e.emu_start(PC, PC + 1, 0, 1), 0, 0);
     assert_eq!(e.budget_spent().unwrap().instructions, 2);
 }
+
+/// Task V.2: with a deadline armed, a hooked step reads the clock once,
+/// before dispatch, and not before each of its hooks. Eight steps read it 8
+/// times, plus once at entry and once before the successful return: 10.
+/// Before V.2 the same run read it 34 times, four a step (before the user's
+/// `on_pre_code`, before fetch, after `on_fetch`, before dispatch).
+#[test]
+fn a_hooked_step_reads_the_clock_once_before_dispatch() {
+    let (mut e, c) = guest(&[0x90; 8], ms(10));
+    let before = c.reads.load(Relaxed);
+    e.emu_start_with_hooks(PC, PC + 8, 0, 0, &mut Delay(&c, 0))
+        .unwrap();
+    assert_eq!(e.reg_read(Register::RIP), PC + 8);
+    assert_eq!(c.reads.load(Relaxed) - before, 10);
+}
+
+/// Task V.2: the three boundaries that stopped reading the clock. A deadline
+/// that passes in `on_pre_code` or `on_fetch` (both answering Continue) is
+/// still caught before the instruction runs: the stop is at its boundary,
+/// with nothing executed. One that passes in a memory hook lets the
+/// instruction that made the access finish, and the next one does not run.
+#[test]
+fn a_deadline_passed_in_any_hook_before_dispatch_stops_before_the_instruction() {
+    struct PreCode<'a>(&'a ManualClock);
+    impl HookManager<OwnedMemory> for PreCode<'_> {
+        fn on_pre_code(&mut self, _: &mut Engine<OwnedMemory>, _: u64) -> Result<HookAction> {
+            self.0.advance(6_000_000);
+            Ok(HookAction::Continue)
+        }
+    }
+    struct Fetch<'a>(&'a ManualClock);
+    impl HookManager<OwnedMemory> for Fetch<'_> {
+        fn on_fetch(&mut self, _: &mut Engine<OwnedMemory>, _: u64, _: usize) -> Result<()> {
+            self.0.advance(6_000_000);
+            Ok(())
+        }
+    }
+    // add eax, 1
+    let (mut e, c) = guest(&[0x83, 0xc0, 1], ms(4));
+    expired(e.emu_start_with_hooks(PC, 0, 0, 0, &mut PreCode(&c)), 4, 6);
+    assert_eq!(
+        (e.reg_read(Register::RIP), e.reg_read(Register::RAX)),
+        (PC, 0)
+    );
+    let (mut e, c) = guest(&[0x83, 0xc0, 1], ms(4));
+    expired(e.emu_start_with_hooks(PC, 0, 0, 0, &mut Fetch(&c)), 4, 6);
+    assert_eq!(
+        (e.reg_read(Register::RIP), e.reg_read(Register::RAX)),
+        (PC, 0)
+    );
+
+    struct Read<'a>(&'a ManualClock);
+    impl HookManager<OwnedMemory> for Read<'_> {
+        fn on_mem_read(&mut self, _: &mut Engine<OwnedMemory>, _: u64, _: usize) -> Result<()> {
+            self.0.advance(7_000_000);
+            Ok(())
+        }
+    }
+    // lodsb; add eax, 1
+    let (mut e, c) = guest(&[0xac, 0x83, 0xc0, 1], ms(4));
+    e.memory.write(DATA, &[42]).unwrap();
+    e.reg_write(Register::RSI, DATA);
+    expired(e.emu_start_with_hooks(PC, 0, 0, 0, &mut Read(&c)), 4, 7);
+    assert_eq!(
+        (e.reg_read(Register::RIP), e.reg_read(Register::RAX)),
+        (PC + 1, 42)
+    );
+}
+
+/// Task V.2: when the deadline passes in `on_pre_code` and the fetch then
+/// faults, the fault is the answer. The clock is next read before dispatch,
+/// which this step never reaches, and a guest error is not hidden by a
+/// deadline.
+#[test]
+fn a_fetch_fault_after_a_passed_deadline_is_reported_as_the_fault() {
+    struct PreCode<'a>(&'a ManualClock);
+    impl HookManager<OwnedMemory> for PreCode<'_> {
+        fn on_pre_code(&mut self, _: &mut Engine<OwnedMemory>, _: u64) -> Result<HookAction> {
+            self.0.advance(6_000_000);
+            Ok(HookAction::Continue)
+        }
+    }
+    let (mut e, c) = guest(&[0x90], ms(4));
+    let r = e.emu_start_with_hooks(0x9000_0000, 0, 0, 0, &mut PreCode(&c));
+    assert!(
+        matches!(r, Err(EmulatorError::UnmappedMemory { .. })),
+        "{r:?}"
+    );
+}

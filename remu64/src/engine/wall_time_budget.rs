@@ -79,8 +79,11 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// blocked callback or tear down an instruction in progress. The engine
     /// checks before dispatch, between repeated elements, and before reporting
     /// a successful return. A callback or element already in progress may
-    /// overshoot; its completed effects stand. A guest/host error is not
-    /// hidden by a deadline. Without a deadline the clock is sampled only at outer run boundaries,
+    /// overshoot; its completed effects stand. The clock is read once a
+    /// step, at the check before dispatch, so the step's fetch and the hooks
+    /// that come before dispatch (`on_pre_code`, `on_fetch`, `on_code`) may
+    /// still run after the deadline has passed; the instruction does not. A
+    /// guest/host error is not hidden by a deadline. Without a deadline the clock is sampled only at outer run boundaries,
     /// active forks and explicit live snapshots, never by per-step deadline polls.
     pub fn set_wall_time_budget(&mut self, limit: Option<Duration>) -> Result<()> {
         if self.work.phase != Phase::Idle {

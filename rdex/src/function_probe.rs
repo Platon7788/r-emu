@@ -930,6 +930,12 @@ pub enum ProbeEnding {
     },
     /// The environment's cumulative engine budget stopped the run. This is
     /// not a guest exception or a function return.
+    ///
+    /// For [`BudgetResource::WallTime`](crate::BudgetResource::WallTime), the
+    /// engine reads the clock once a step, just before the instruction runs and
+    /// after the probe has counted it. So the instruction at `at` is in the
+    /// step count, and it did not run. An exhausted instruction budget stops
+    /// before the step is counted.
     #[non_exhaustive]
     BudgetExhausted {
         /// The guest instruction pointer when the engine stopped.

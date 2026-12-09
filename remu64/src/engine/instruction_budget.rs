@@ -121,6 +121,44 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.check_work_boundary_armed()
     }
 
+    /// The boundaries the wall-time contract does not name: before a step's
+    /// user hooks, and after a fetch hook. They hold the instruction budget
+    /// and the discard flag as [`Self::check_work_boundary`] does, but they
+    /// do not read the clock. `set_wall_time_budget` promises a check before
+    /// dispatch, between repeated elements and before a successful return.
+    /// Before this a hooked step read the host clock four times, and three
+    /// of those reads were beyond that promise (task V.2; the cost is
+    /// measured in `rdex/benches/emulate_step.recorded`). The
+    /// read before dispatch still stops the run before the instruction runs,
+    /// at the same boundary. What can move is that a hook already called in
+    /// the step in which the deadline passed is followed by the step's next
+    /// hook before the stop. The contract allows that overshoot. So can the
+    /// step's own fetch and decode, and an error they raise (an unmapped or
+    /// non-executable page) now wins over a deadline that had already passed:
+    /// a guest error is not hidden by a deadline.
+    #[inline]
+    pub(super) fn check_step_boundary(&mut self) -> Result<()> {
+        if self.host_worker != super::Worker::Discard && self.work.limit.is_none() {
+            return Ok(());
+        }
+        self.check_step_boundary_armed()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_step_boundary_armed(&mut self) -> Result<()> {
+        if self.host_worker == super::Worker::Discard {
+            self.reject_discarded()?;
+        }
+        if let Err(err) = self.work.check() {
+            if let Phase::Boundary(ip) = self.work.phase {
+                self.cpu.rip = ip;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     fn check_work_boundary_armed(&mut self) -> Result<()> {

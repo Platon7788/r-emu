@@ -20,3 +20,16 @@
 # re-decoding every instruction in `on_code`, was about 75 ns per step, found by
 # ablation (hard cycle 2026-12-09). It is not split out here because the
 # shipped code has no switch for it.
+#
+# 2026-12-09, same host and pinning, task V.2 (the engine reads the clock once
+# a step, before dispatch, instead of four times). One build each, run as
+# after / before (the change stashed) / after:
+#   after   jmp_self  with wall_time 190.1 | without 167.0 | wall share 0.12
+#           mem_loop  with wall_time 240.2 | without 218.3 | wall share 0.09
+#   before  jmp_self  with wall_time 265.5 | without 168.2 | wall share 0.37
+#           mem_loop  with wall_time 312.0 | without 220.7 | wall share 0.29
+#   after   jmp_self  with wall_time 188.5 | without 165.0 | wall share 0.12
+#           mem_loop  with wall_time 242.8 | without 219.9 | wall share 0.09
+# VectRE's step went from about 266 to 189 ns (-29%), and the memory loop from
+# 312 to 241 ns (-23%). The runs without a deadline did not move, which is
+# what says the gain is the clock and not the layout.

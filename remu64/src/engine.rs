@@ -1511,7 +1511,7 @@ where
             self.counted_this_step = false;
         }
 
-        engine.check_work_boundary()?;
+        engine.check_step_boundary()?;
         (self.admit)(address, engine)?;
         let action = self.user_hooks.on_pre_code(engine, address)?;
         if action == HookAction::Continue && !engine.stop_requested() {
@@ -1855,7 +1855,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // for the continuation page of a straddling instruction; see
         // `check_executable`'s doc comment for why both calls stay.
         // TODO refactor the decoder to do memory reads instead of operate on a slice of data
-        self.engine.check_work_boundary()?;
+        self.engine.check_step_boundary()?;
         self.check_executable(rip)?;
 
         // Decode instruction with page boundary awareness
@@ -2090,7 +2090,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // read to an external backing or let its fault replace the stop.
             return Err(self.hook_requested_stop());
         }
-        self.engine.check_work_boundary()?;
+        self.engine.check_step_boundary()?;
 
         let wanted = buf.len();
         if prior.is_empty() && self.engine.memory.try_read_execute_window(address, buf) {

@@ -740,7 +740,15 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: ca3887191fa88e34 55
+engine-digest: 2bdca3818e50d0c6 55
+note: **Re-digested 2026-12-09 for V.2 (the clock read once a step) after a
+note: measurement that found the plain engine unmoved.** A hooked step with a
+note: wall-time deadline read the clock four times and now reads it once,
+note: before dispatch; the other three boundaries check the instruction budget
+note: only. One pinned run of `cargo xtask bench`, all four ratios inside their
+note: bands: decode_share 0.6305, straight_vs_hot 1.0856, cold_vs_hot 1.7191,
+note: modelled_share 1.2712; hot_loop 26.80 ns against the recorded 27.01. The
+note: path the change is for is measured in `rdex/benches/emulate_step.recorded`.
 note: **Re-digested 2026-12-08 for the MMX groundwork (task MMX 2.1-2.2) after a
 note: measurement that found nothing moved.** The change puts a mnemonic check
 note: ahead of every instruction's dispatch (`engine/instructions/mmx.rs`,
