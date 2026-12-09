@@ -70,3 +70,7 @@
 # pinned, one run: jmp_self with wall_time 130.6 | without 107.0, mem_loop
 # with wall_time 170.9 | without 149.2. Unchanged against B1 (133.9, 169.3):
 # the counts are taken off the step's path.
+# 2026-12-09, B1b (dump-memory fetch windows) + V.5a (executed-count cache),
+# pinned, interleaved on one host against 32b4ea10: jmp_self with wall_time
+# 128.1 -> 118.4 (-7.6%) | without 104.5 -> 91.6 (-12%); mem_loop with
+# wall_time 172.5 -> 156.5 (-9.3%) | without 150.9 -> 133.7 (-11%).
