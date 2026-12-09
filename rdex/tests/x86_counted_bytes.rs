@@ -1061,17 +1061,47 @@ fn runs_past_the_entry_limit() -> Vec<u8> {
 /// as the round and the bodies, is not made while the reaper holds the index.
 /// That release is the build's last wait; a wait's asks are the host's, so the
 /// last few are tried and at least one must land.
+///
+/// How many asks a wait makes is the host's too, from one build to the next:
+/// a build that asks fewer times than the one that was counted reaches none of
+/// the last four. Measured 2026-12-09: one run in thirty, alone on an idle
+/// host, and the gate's re-run of this binary under load hit it. So the count
+/// is taken again and the last four tried again, up to [`RECOUNTS`] times, and
+/// at least one must land in one of them. Every cancel that lands is still
+/// held to [`AFTER_A_CANCEL`].
 #[test]
 fn a_cancel_in_a_cut_sync_s_release_ends_allocation() {
     let _alone = alone();
     let bytes = runs_past_the_entry_limit();
     let image = PeImage::load(&bytes).expect("a synthetic PE32");
+    let mut landed = 0;
+    for recount in 1..=RECOUNTS {
+        landed += cancels_in_the_last_waits(&image);
+        if landed > 0 {
+            println!("landed on count {recount} of {RECOUNTS}");
+            break;
+        }
+    }
+    CANCEL_AT.store(0, Ordering::Relaxed);
+    assert!(
+        landed > 0,
+        "no wait ask of the last four was reached in {RECOUNTS} counts"
+    );
+}
+
+/// How many times [`a_cancel_in_a_cut_sync_s_release_ends_allocation`] counts
+/// the asks again before it calls the last wait unreachable.
+const RECOUNTS: u32 = 4;
+
+/// Count the wait asks of one build, then cancel at each of the last four in
+/// turn; how many of those cancels landed.
+fn cancels_in_the_last_waits(image: &PeImage) -> u32 {
     WAITS.store(0, Ordering::Relaxed);
     stall_the_reaper();
     let options = FunctionMapOptions::new()
         .with_cancel(Arc::new(reaper_only_when_waited_for))
         .with_x86_discovery_trace();
-    let map = FunctionMap::of_with(&image, None, &options).expect("a probe that never cancels");
+    let map = FunctionMap::of_with(image, None, &options).expect("a probe that never cancels");
     free_the_reaper();
     let trace = map.x86_discovery_trace().expect("the trace was asked for");
     assert!(
@@ -1087,7 +1117,7 @@ fn a_cancel_in_a_cut_sync_s_release_ends_allocation() {
         ALLOCATED_AT_CANCEL.store(0, Ordering::Relaxed);
         stall_the_reaper();
         let options = FunctionMapOptions::new().with_cancel(Arc::new(cancels_in_a_wait));
-        let answer = FunctionMap::of_with(&image, None, &options);
+        let answer = FunctionMap::of_with(image, None, &options);
         let handed_out = ALLOCATED.load(Ordering::Relaxed);
         free_the_reaper();
         let cancelled_at = ALLOCATED_AT_CANCEL.load(Ordering::Relaxed);
@@ -1104,8 +1134,7 @@ fn a_cancel_in_a_cut_sync_s_release_ends_allocation() {
             "{after} bytes handed out after a cancel at wait ask {at} of {waits}, past the {AFTER_A_CANCEL} of the way out"
         );
     }
-    CANCEL_AT.store(0, Ordering::Relaxed);
-    assert!(landed > 0, "no wait ask of the last four was reached");
+    landed
 }
 
 /// `QUERY_RUNS` runs of 64 one-byte instructions ending in `ret`, the entry
