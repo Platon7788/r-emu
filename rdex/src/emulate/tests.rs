@@ -681,3 +681,244 @@ fn tls_payload_refusal_is_typed_before_guest_entry() {
     assert_eq!(run.ending, ProbeEnding::Returned);
     assert_eq!(run.result.unwrap().rax, 42);
 }
+
+/// `add eax, ecx; dec ecx; jnz -6; ret`: ten turns of three steps, then `ret`.
+const LOOP: [u8; 7] = [0x01, 0xC8, 0xFF, 0xC9, 0x75, 0xFA, 0xC3];
+
+#[test]
+fn stats_add_up_to_what_the_run_reports() {
+    for wide in [false, true] {
+        let process = process(wide, &LOOP, None);
+        let options = EmulateOptions::new();
+        let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+        let call = call(&process).register(0, 0).register(1, 10);
+        let run = env.call(&call, &options).unwrap();
+        let stats = &run.stats;
+        assert_eq!(run.ending, ProbeEnding::Returned);
+        assert_eq!(stats.steps, Used::of(run.steps, call.limits.max_steps));
+        assert_eq!(stats.steps.used, 31);
+        assert_eq!(stats.guest_steps + stats.api_steps, stats.steps.used);
+        assert_eq!(stats.api_steps, 0);
+        let executed: u64 = run.executed.iter().map(|(_, count)| count).sum();
+        assert_eq!(executed, stats.guest_steps);
+        assert_eq!(stats.accesses.limit, call.limits.max_accesses);
+        assert_eq!(stats.bytes_written.limit, call.limits.max_bytes_written);
+        assert_eq!(stats.commit, Used::of(0, call.limits.max_commit));
+        assert_eq!(
+            stats.calls_listed,
+            Used::of(0, call.limits.max_calls as u64)
+        );
+        assert!(stats.imports.is_empty());
+        assert_eq!(stats.registers.gpr.len(), if wide { 16 } else { 8 });
+        assert_eq!(stats.registers.gpr[0], 55);
+        assert_eq!(stats.registers.gpr[1], 0);
+        assert_eq!(stats.handler_calls, 0);
+        // The same call again, and as a trace, gives the same stats.
+        assert_eq!(env.call(&call, &options).unwrap(), run);
+        let trace = Trace::of(0..0);
+        assert_eq!(env.trace(&call, &trace, &options).unwrap().run, run);
+    }
+}
+
+#[test]
+fn a_step_limit_leaves_the_registers_where_it_stopped() {
+    for wide in [false, true] {
+        let process = process(wide, &LOOP, None);
+        let mut call = call(&process).register(0, 0).register(1, 10);
+        call.limits.max_steps = 3;
+        let run = run(&process, &call).unwrap();
+        assert!(
+            matches!(run.ending, ProbeEnding::StepLimit { .. }),
+            "{:?}",
+            run.ending
+        );
+        let stats = &run.stats;
+        assert_eq!(stats.steps, Used::of(3, 3));
+        // add, dec and the taken jnz ran: the add is next.
+        assert_eq!(stats.registers.rip, process.image().base() + 0x1000);
+        assert_eq!(stats.registers.gpr[0], 10);
+        assert_eq!(stats.registers.gpr[1], 9);
+    }
+}
+
+#[test]
+fn every_import_is_counted_whatever_the_call_list_keeps() {
+    for wide in [false, true] {
+        let process = process(wide, &[], Some("VirtualAlloc"));
+        let mut call = call(&process);
+        for value in [0, 0x2000, 0x3000, 4] {
+            call = call.arg(Arg::Int(value));
+        }
+        for max_calls in [0, 1] {
+            call.limits.max_calls = max_calls;
+            let run = run(&process, &call).unwrap();
+            let stats = &run.stats;
+            assert_eq!(
+                stats.calls_listed,
+                Used::of(max_calls as u64, max_calls as u64)
+            );
+            assert_eq!(run.truncated.calls, 1 - max_calls as u64);
+            assert_eq!(stats.imports.len(), 1);
+            let import = &stats.imports[0];
+            assert_eq!(import.name, "VirtualAlloc");
+            assert_eq!(import.calls, 1);
+            assert_eq!(import.answered.shim, 1);
+            assert_eq!(import.first.map(|(_, step)| step), Some(2));
+            assert_eq!(stats.api_steps, 1);
+            assert_eq!(stats.guest_steps + stats.api_steps, run.steps);
+            let total: u64 = stats.imports.iter().map(|import| import.calls).sum();
+            assert_eq!(total, stats.calls_listed.used + run.truncated.calls);
+            // What VirtualAlloc committed, at its most.
+            assert_eq!(stats.commit.used, 0x2000);
+        }
+        call.limits.max_commit = 0x1fff;
+        let refused = run(&process, &call).unwrap();
+        assert_eq!(refused.result.unwrap().rax, 0);
+        assert_eq!(refused.stats.commit, Used::of(0, 0x1fff));
+    }
+}
+
+#[test]
+fn what_is_returned_is_counted_against_its_limit() {
+    // mov edi, buffer; mov ecx, 0x3000; mov al, 7; rep stosb; ret
+    let code = [0xB9, 0, 0x30, 0, 0, 0xB0, 7, 0xF3, 0xAA, 0xC3];
+    let process = process(true, &[&[0x48, 0x89, 0xCF][..], &code].concat(), None);
+    let mut call = call(&process).arg(Arg::out(0x3000));
+    call.limits.max_returned = 0x3000;
+    let run = run(&process, &call).unwrap();
+    assert_eq!(run.stats.returned, Used::of(0x3000, 0x3000));
+    assert_eq!(run.stats.bytes_written.used, 0x3000);
+    // mov rdi, rcx; mov ecx; mov al; rep stosb; ret: a REP instruction is one step.
+    assert_eq!(run.stats.guest_steps, 5);
+}
+
+#[test]
+fn the_last_run_is_measured_and_an_early_refusal_is_not() {
+    let process = process(true, &LOOP, None);
+    let options = EmulateOptions::new();
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    assert_eq!(env.last_measured(), None);
+    let call = call(&process).register(0, 0).register(1, 10);
+    env.call(&call, &options).unwrap();
+    let first = env.last_measured().unwrap();
+    assert!(first.engine.decodes > 0, "{first:?}");
+    assert!(first.engine.decodes <= 31, "{first:?}");
+    // The same code again is in the decode cache.
+    env.call(&call, &options).unwrap();
+    let second = env.last_measured().unwrap();
+    assert!(second.engine.decodes < first.engine.decodes, "{second:?}");
+    let mut refused = call.clone();
+    refused.limits.max_commit = MAX_GUEST_COMMIT + 1;
+    assert!(env.call(&refused, &options).is_err());
+    assert_eq!(env.last_measured(), None);
+}
+
+#[test]
+fn a_cancelled_run_is_measured() {
+    let process = process(true, &[0xEB, 0xFE], None); // jmp $
+    // Not at the entry check: armed after the environment is built (which
+    // polls too), the first polls go by and a later one cancels.
+    let polls = std::sync::Arc::new(AtomicU64::new(0));
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (seen, on) = (std::sync::Arc::clone(&polls), std::sync::Arc::clone(&armed));
+    let cancel: CancelProbe = std::sync::Arc::new(move || {
+        on.load(Ordering::Relaxed) && seen.fetch_add(1, Ordering::Relaxed) > 2
+    });
+    let options = EmulateOptions::new().with_cancel(cancel);
+    let mut env = EmulationEnvironment::new(&process, process.image(), &options).unwrap();
+    armed.store(true, Ordering::Relaxed);
+    assert_eq!(
+        env.call(&call(&process), &options),
+        Err(ProbeRefusal::Cancelled)
+    );
+    let measured = env.last_measured().unwrap();
+    assert!(measured.engine.decodes > 0, "{measured:?}");
+    assert!(polls.load(Ordering::Relaxed) > 3);
+}
+
+#[test]
+fn a_handler_ending_is_read_by_its_role() {
+    use crate::winapi::{HandlerEnd, HandlerRole};
+    let run = |role, returned: Option<u64>, resumed, failed| ProbeHandlerRun {
+        code: 0xC000_0005,
+        flags: 0,
+        information: Vec::new(),
+        fault: 0x1000,
+        handler: 0x2000,
+        depth: 1,
+        role,
+        registration: None,
+        returned,
+        resumed,
+        failed,
+    };
+    let minus_one = Some(u64::from(u32::MAX));
+    for (role, value, end) in [
+        (
+            HandlerRole::SehHandler,
+            Some(0),
+            HandlerEnd::ContinueExecution,
+        ),
+        (
+            HandlerRole::LanguageHandler,
+            Some(1),
+            HandlerEnd::ContinueSearch,
+        ),
+        (
+            HandlerRole::SehHandler,
+            Some(2),
+            HandlerEnd::NestedException,
+        ),
+        (HandlerRole::SehHandler, Some(3), HandlerEnd::CollidedUnwind),
+        (
+            HandlerRole::SehHandler,
+            Some(9),
+            HandlerEnd::Unknown { value: 9 },
+        ),
+        (
+            HandlerRole::VectoredHandler,
+            minus_one,
+            HandlerEnd::ContinueExecution,
+        ),
+        (
+            HandlerRole::VectoredHandler,
+            Some(0),
+            HandlerEnd::ContinueSearch,
+        ),
+        (
+            HandlerRole::VectoredHandler,
+            Some(1),
+            HandlerEnd::Unknown { value: 1 },
+        ),
+        (
+            HandlerRole::ScopeFilter,
+            Some(1),
+            HandlerEnd::ExecuteHandler,
+        ),
+        (
+            HandlerRole::UnhandledFilter,
+            Some(0),
+            HandlerEnd::ContinueSearch,
+        ),
+        // A 64-bit return with garbage above bit 31 is read as EAX.
+        (
+            HandlerRole::ScopeFilter,
+            Some(0xDEAD_0000_FFFF_FFFF),
+            HandlerEnd::ContinueExecution,
+        ),
+        (HandlerRole::ScopeFinally, Some(7), HandlerEnd::Returned),
+        (HandlerRole::SehHandler, None, HandlerEnd::Unfinished),
+    ] {
+        assert_eq!(
+            run(role, value, None, false).ended(),
+            end,
+            "{role:?} {value:?}"
+        );
+    }
+    let unwound = run(HandlerRole::SehHandler, Some(0), Some(0x3000), false);
+    assert_eq!(unwound.ended(), HandlerEnd::Unwound { at: 0x3000 });
+    assert_eq!(
+        run(HandlerRole::SehHandler, Some(0), Some(0x3000), true).ended(),
+        HandlerEnd::Failed
+    );
+}

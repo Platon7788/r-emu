@@ -234,6 +234,10 @@ pub struct VirtualRegions {
     /// The bytes the guest may have committed at once;
     /// [`MAX_GUEST_COMMIT`](crate::limits::MAX_GUEST_COMMIT) unless a run sets less.
     pub(crate) max_commit: u64,
+    /// The most bytes committed at once since a run last set it to what was
+    /// committed then; counted page by page, so a commit an error cut short
+    /// counts the pages it made.
+    pub(crate) peak_commit: u64,
 }
 
 impl Default for VirtualRegions {
@@ -243,6 +247,7 @@ impl Default for VirtualRegions {
             search_base: DEFAULT_VIRTUAL_BASE,
             search_span: DEFAULT_SEARCH_SPAN,
             max_commit: crate::limits::MAX_GUEST_COMMIT,
+            peak_commit: 0,
         }
     }
 }
@@ -266,6 +271,7 @@ impl VirtualRegions {
             search_base: band.base,
             search_span: band.size,
             max_commit: crate::limits::MAX_GUEST_COMMIT,
+            peak_commit: 0,
         }
     }
 
@@ -278,8 +284,20 @@ impl VirtualRegions {
     }
 
     fn may_commit(&self, bytes: u64) -> bool {
+        self.committed_bytes().saturating_add(bytes) <= self.max_commit
+    }
+
+    /// The bytes committed now.
+    pub(crate) fn committed_bytes(&self) -> u64 {
         let committed: usize = self.reservations.values().map(|r| r.committed.len()).sum();
-        (committed as u64 * PAGE).saturating_add(bytes) <= self.max_commit
+        committed as u64 * PAGE
+    }
+
+    /// Count one more committed page against the peak; `now` is the running
+    /// total its caller keeps.
+    fn note_commit(&mut self, now: &mut u64) {
+        *now += PAGE;
+        self.peak_commit = self.peak_commit.max(*now);
     }
 
     /// Whether every page of `[base, end)` is committed, for a range that
@@ -564,16 +582,20 @@ fn reserve(
 
     if allocation_type & MEM_COMMIT != 0 {
         let mut page = base;
+        let mut now = state.virtual_memory.committed_bytes();
         while page < base + reserved {
             super::probe_work::access(1)?;
             commit_page(engine, page, permission)?;
-            state
+            let fresh = state
                 .virtual_memory
                 .reservations
                 .get_mut(&base)
                 .expect("just inserted")
                 .committed
                 .insert(page);
+            if fresh {
+                state.virtual_memory.note_commit(&mut now);
+            }
             page += PAGE;
         }
     }
@@ -601,16 +623,20 @@ fn commit(call: &mut ApiCall<'_>, address: u64, end: u64, permission: Permission
     }
 
     let mut page = base;
+    let mut now = state.virtual_memory.committed_bytes();
     while page < end {
         super::probe_work::access(1)?;
         commit_page(engine, page, permission)?;
-        state
+        let fresh = state
             .virtual_memory
             .reservations
             .get_mut(&reservation_base)
             .expect("found above")
             .committed
             .insert(page);
+        if fresh {
+            state.virtual_memory.note_commit(&mut now);
+        }
         page += PAGE;
     }
 

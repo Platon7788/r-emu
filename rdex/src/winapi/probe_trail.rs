@@ -198,6 +198,11 @@ pub(crate) fn read_any(memory: &CowMemory<VmMemory>, va: u64, out: &mut [u8]) {
 }
 
 impl Trail {
+    /// What is left of the room it was given.
+    pub fn room(&self) -> usize {
+        self.room
+    }
+
     pub fn new(before: CowMemory<VmMemory>, cuts: BTreeSet<u64>, room: usize) -> Self {
         Self {
             before,

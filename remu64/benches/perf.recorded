@@ -740,7 +740,14 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-02, engine ccf1ed3b (c60e1012 + the work-boundary fast path), rustc 1.100.1 (20ddd0171 2026-11-25)
-engine-digest: 6bc2105329dfbfe0 56
+engine-digest: 53df655754dbcb55 57
+note: **Re-digested 2026-12-09 for the run diagnostics (Engine::stats) after a
+note: measurement.** Two counters, each `+= 1` past a fast-path exit: the
+note: decode-cache miss and a fetch the memory could not prove in one lookup.
+note: One pinned run: decode_share 0.6089, straight_vs_hot 1.0470,
+note: cold_vs_hot 1.7393, modelled_share 1.2208, all ok (a first pass read
+note: cold_vs_hot 1.6531, not reproduced); hot_loop 27.67 ns against the
+note: recorded 27.01.
 note: **Re-digested 2026-12-09 for B1 (a copy-on-write fetch window) after a
 note: measurement.** CowMemory and the Arc/Box/Rc wrappers now answer
 note: try_read_execute_window; the plain engine runs on OwnedMemory, whose

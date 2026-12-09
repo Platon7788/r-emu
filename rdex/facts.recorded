@@ -1101,3 +1101,20 @@ baseline: a66af227d1349bd04413115ceb151c720090a762
 + pe_cxx_eh::CallEnd
 + pe_cxx_eh::FuncletArg
 + pe_cxx_eh::FuncletThis
+
+version 53 additive 2026-12-09 (release window 1, VectRE's run diagnostics: what a run spent and where it ended, exact import counts, how a handler ended, and the engine's own counters; and the FuncInfo magic numbers and flags, asked by VectRE for its merged-state proof)
+baseline: a66af227d1349bd04413115ceb151c720090a762
++ emulate::EndRegisters
++ emulate::EngineStats
++ emulate::Measured
++ emulate::RunStats
++ emulate::Used
++ function_probe::CallsByModel
++ function_probe::ImportCalls
++ pe_cxx_eh::EH_MAGIC_NUMBER1
++ pe_cxx_eh::EH_MAGIC_NUMBER2
++ pe_cxx_eh::EH_MAGIC_NUMBER3
++ pe_cxx_eh::FI_DYNSTKALIGN_FLAG
++ pe_cxx_eh::FI_EHNOEXCEPT_FLAG
++ pe_cxx_eh::FI_EHS_FLAG
++ winapi::HandlerEnd

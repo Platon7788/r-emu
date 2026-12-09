@@ -329,7 +329,7 @@ pub use object::{
     WAIT_TIMEOUT,
 };
 pub use probe_assist::{
-    HandlerRegistration, HandlerRole, NoModel, ProbeHandlerRun, ShimRefusalReason,
+    HandlerEnd, HandlerRegistration, HandlerRole, NoModel, ProbeHandlerRun, ShimRefusalReason,
     UnsupportedInstructionKind,
 };
 pub use shim_abi::ShimAbi;
@@ -1764,6 +1764,10 @@ impl WindowsEnvironment {
     ) -> Result<()> {
         let name = self.state.trampolines.name_at(site)?.to_string();
         if name == world::back_calls::RETURN {
+            if let Some(work) = &self.state.run_records.work {
+                let mut steps = work.back_returns.lock().unwrap_or_else(|p| p.into_inner());
+                steps.push(work.step.get());
+            }
             let call = self.end_call_back(engine)?;
             return self.answer(engine, call, rest);
         }

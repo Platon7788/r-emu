@@ -550,8 +550,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 52);`.
-pub const FACTS_VERSION: u32 = 52;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 53);`.
+pub const FACTS_VERSION: u32 = 53;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -886,8 +886,9 @@ pub use crate::pe_cxx_eh::{
 
 // ── The C++ exception data of an x64 function, as its metadata records it ─────────────
 pub use crate::pe_cxx_eh::{
-    CxxFuncInfo, CxxHandlerKind, FuncInfo3, FuncInfo4, IpToState, Layout, SeparatedSegment,
-    cxx_func_info_of_typed, read_cxx_func_info_typed,
+    CxxFuncInfo, CxxHandlerKind, EH_MAGIC_NUMBER1, EH_MAGIC_NUMBER2, EH_MAGIC_NUMBER3,
+    FI_DYNSTKALIGN_FLAG, FI_EHNOEXCEPT_FLAG, FI_EHS_FLAG, FuncInfo3, FuncInfo4, IpToState, Layout,
+    SeparatedSegment, cxx_func_info_of_typed, read_cxx_func_info_typed,
 };
 
 // One function on explicit synthetic inputs (R21).
@@ -899,13 +900,14 @@ pub use crate::diagnostics::{
     PROBE_WRITES_TRUNCATED,
 };
 pub use crate::function_probe::{
-    ARG_SLOT_BASE, BoundAs, CallModel, EngineStopKind, EngineStopReason, EnvironmentCause,
-    EnvironmentRefusal, FileIdentity, FileKey, HOME_SLOT_BASE, ImportPops, NameAgreement,
-    PopSource, ProbeAbi, ProbeArg, ProbeCall, ProbeEnding, ProbeEnvironment, ProbeImportSlot,
-    ProbeInput, ProbeLimitName, ProbeLimits, ProbeNameSource, ProbeOptions, ProbeRefusal,
-    ProbeReport, ProbeSentinels, Provenance, RegisterFile, RegisterProvenance, SCRATCH_SLOTS,
-    STACK_SLOT_BASE, SentinelKind, SlotBinding, UnboundReason, UnmodelledPolicy, WorkBound,
-    WriteRange, WriteRegion, plain_sentinel, scratch_pointer, xmm_sentinel,
+    ARG_SLOT_BASE, BoundAs, CallModel, CallsByModel, EngineStopKind, EngineStopReason,
+    EnvironmentCause, EnvironmentRefusal, FileIdentity, FileKey, HOME_SLOT_BASE, ImportCalls,
+    ImportPops, NameAgreement, PopSource, ProbeAbi, ProbeArg, ProbeCall, ProbeEnding,
+    ProbeEnvironment, ProbeImportSlot, ProbeInput, ProbeLimitName, ProbeLimits, ProbeNameSource,
+    ProbeOptions, ProbeRefusal, ProbeReport, ProbeSentinels, Provenance, RegisterFile,
+    RegisterProvenance, SCRATCH_SLOTS, STACK_SLOT_BASE, SentinelKind, SlotBinding, UnboundReason,
+    UnmodelledPolicy, WorkBound, WriteRange, WriteRegion, plain_sentinel, scratch_pointer,
+    xmm_sentinel,
 };
 pub use crate::limits::{
     PROBE_MAX_ACCESSES, PROBE_MAX_ACCESSES_CEILING, PROBE_MAX_ARG_SLOTS, PROBE_MAX_BYTES_WRITTEN,
@@ -915,7 +917,7 @@ pub use crate::limits::{
     PROBE_POP_DECODE_MAX_INSTRUCTIONS,
 };
 pub use crate::winapi::{
-    HandlerRegistration, HandlerRole, ProbeHandlerRun, ShimRefusalReason,
+    HandlerEnd, HandlerRegistration, HandlerRole, ProbeHandlerRun, ShimRefusalReason,
     UnsupportedInstructionKind,
 };
 // "Run this function" (R34, FACTS 32): the process a run starts from, the
@@ -923,9 +925,10 @@ pub use crate::winapi::{
 #[cfg(feature = "emulate")]
 pub use crate::emulate::{
     ApiCalled, Arg, Author, Call, EmulateLimits, EmulateOptions, Emulated, EmulationEnvironment,
-    F80, OriginWriter, Place, ProgramFile, Reg, RegisterValue, RegistryValue, ReturnRegisters,
-    SavedState, StepRecord, Trace, Traced, TracedOrigin, Truncated, World, WorldConnection,
-    WorldFile, WorldLibrary, WorldProcess, WorldRegistry, WorldThread, Written,
+    EndRegisters, EngineStats, F80, Measured, OriginWriter, Place, ProgramFile, Reg, RegisterValue,
+    RegistryValue, ReturnRegisters, RunStats, SavedState, StepRecord, Trace, Traced, TracedOrigin,
+    Truncated, Used, World, WorldConnection, WorldFile, WorldLibrary, WorldProcess, WorldRegistry,
+    WorldThread, Written,
 };
 pub use crate::limits::{EMULATE_MAX_ORIGIN, EMULATE_MAX_RETURNED_CEILING, MAX_GUEST_COMMIT};
 pub use crate::pe_process::PeProcess;

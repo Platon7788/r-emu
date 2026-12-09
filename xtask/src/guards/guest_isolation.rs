@@ -52,6 +52,12 @@ const HOST: &[&str] = &[
 /// `(file, needle, uses, why)`.
 const ARGUED: &[(&str, &str, usize, &str)] = &[
     (
+        "rdex/src/emulate.rs",
+        "Instant",
+        2,
+        "`last_measured`'s setup and run times, for the embedder; nothing the guest reads",
+    ),
+    (
         "remu64/src/engine.rs",
         "Instant",
         2,

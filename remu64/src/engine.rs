@@ -28,6 +28,8 @@ mod aggregate_budget;
 mod call_budget;
 mod decode_cache;
 mod dispatched;
+mod stats;
+pub use stats::EngineStats;
 mod host_refusal;
 use host_refusal::{Recovery, Worker};
 mod instruction_budget;
@@ -298,6 +300,8 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// [`instruction_bytes`](Self::instruction_bytes). Not guest state; see
     /// `engine::dispatched`.
     dispatched: dispatched::Dispatched,
+    /// Slow-path counters for [`stats`](Self::stats); see `engine::stats`.
+    counters: stats::Counters,
     /// Which code width each CS selector the embedder has named stands for —
     /// see [`set_code_segment_width`](Self::set_code_segment_width). Empty by
     /// default. Read only by a far transfer that changes the selector.
@@ -340,6 +344,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             wall: Default::default(),
             decode_cache: DecodeCache::new(),
             dispatched: Default::default(),
+            counters: Default::default(),
             code_segments: Vec::new(),
         }
     }
@@ -392,6 +397,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             wall: Default::default(),
             decode_cache: DecodeCache::new(),
             dispatched: Default::default(),
+            counters: Default::default(),
             code_segments: Vec::new(),
         }
     }
@@ -2112,6 +2118,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             return Ok((wanted, true));
         }
 
+        self.engine.counters.0.slow_fetches += 1;
         let fault = match self.read_decode_window(address, buf, prior, rip, bitness) {
             Ok(size) => return Ok((size, false)),
             Err(error) => error,
@@ -2692,6 +2699,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // Try to decode with current bytes
             let mut decoder =
                 Decoder::with_ip(bitness, &inst_bytes[..inst_len], rip, DecoderOptions::NONE);
+            self.engine.counters.0.decodes += 1;
             let inst = decoder.decode();
 
             match decoder.last_error() {

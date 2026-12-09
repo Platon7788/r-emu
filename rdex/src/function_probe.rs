@@ -556,6 +556,14 @@ pub struct ProbeReport {
     pub handler_runs_truncated: u64,
     /// Calls past the cap.
     pub calls_truncated: u64,
+    /// Every import the run called, in the order of its first call, with
+    /// exact counts whatever the cap on `calls`. Their `calls` add up to
+    /// `calls.len() + calls_truncated`.
+    pub imports: Vec<ImportCalls>,
+    /// Steps at an API trampoline: one for each API call, and one for each
+    /// return from a call-back the simulated world made into the guest.
+    /// `steps - api_steps` are the guest's own instructions.
+    pub api_steps: u64,
     /// Guest instruction writes, coalesced, capped, sorted by start address.
     /// Shim bulk writes spend the work budgets but are not logged here.
     pub writes: Vec<WriteRange>,
@@ -713,6 +721,67 @@ pub struct ProbeCall {
     pub step: u64,
     /// Made after the first placeholder.
     pub after_unchecked: bool,
+}
+
+/// The calls one import got in a run, counted whether the run's call list
+/// kept them or its cap cut them off.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportCalls {
+    /// The name, as [`ProbeCall::name`] gives it: the API's name; for an import
+    /// by ordinal whose name rdex does not know, the library as the file names
+    /// it, `#`, and the ordinal in decimal (`WS2_32.dll#115`); empty for a
+    /// dump's import with no name.
+    pub name: String,
+    /// Every library the name was imported from, as [`ProbeCall::libraries`].
+    pub libraries: Vec<String>,
+    /// Its trampoline: two imports of one name from two places are two entries.
+    pub trampoline: u64,
+    /// Calls in all.
+    pub calls: u64,
+    /// The instruction that made the first call (for a call the exception
+    /// dispatcher made, the faulting instruction, as [`ProbeCall::call_site`]),
+    /// and that call's step.
+    pub first: Option<(u64, u64)>,
+    /// The calls by what answered them.
+    pub answered: CallsByModel,
+}
+
+/// Calls counted by what answered them, one count per [`CallModel`] kind.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CallsByModel {
+    /// [`CallModel::Shim`].
+    pub shim: u64,
+    /// [`CallModel::World`].
+    pub world: u64,
+    /// [`CallModel::Dispatcher`].
+    pub dispatcher: u64,
+    /// [`CallModel::CrtContract`].
+    pub crt_contract: u64,
+    /// [`CallModel::Unchecked`].
+    pub unchecked: u64,
+    /// [`CallModel::Unmodelled`].
+    pub unmodelled: u64,
+}
+
+impl CallsByModel {
+    /// Count one call answered by `model`.
+    #[cfg_attr(
+        not(feature = "emulate"),
+        expect(dead_code, reason = "counted by the probe run, built with emulate")
+    )]
+    pub(crate) fn add(&mut self, model: &CallModel) {
+        let count = match model {
+            CallModel::Shim => &mut self.shim,
+            CallModel::World => &mut self.world,
+            CallModel::Dispatcher => &mut self.dispatcher,
+            CallModel::CrtContract { .. } => &mut self.crt_contract,
+            CallModel::Unchecked { .. } => &mut self.unchecked,
+            CallModel::Unmodelled => &mut self.unmodelled,
+        };
+        *count += 1;
+    }
 }
 
 /// What answered a call.

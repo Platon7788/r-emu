@@ -3069,6 +3069,16 @@ fn a_program_looks_at_every_window() {
     ];
     for (_, run) in with_a_world("w_each", &apis, ProbeEnding::Returned) {
         assert_eq!(numbers(&run), [2, 2, 2, 0, 1, 1, 1, 1]);
+        // The enumerations call the program back; a return from it is a step
+        // at a trampoline and no call, so every call keeps its own name.
+        for call in &run.calls {
+            assert!(apis.contains(&call.name.as_str()), "{:?}", call.name);
+        }
+        let stats = &run.stats;
+        let counted: u64 = stats.imports.iter().map(|import| import.calls).sum();
+        assert_eq!(counted, stats.calls_listed.used + run.truncated.calls);
+        assert!(stats.api_steps > counted, "{} {counted}", stats.api_steps);
+        assert_eq!(stats.guest_steps + stats.api_steps, run.steps);
     }
 }
 

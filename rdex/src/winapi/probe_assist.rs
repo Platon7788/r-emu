@@ -166,6 +166,82 @@ pub struct ProbeHandlerRun {
     pub failed: bool,
 }
 
+impl ProbeHandlerRun {
+    /// How the handler ended, read by its role: the same return value means
+    /// different things to an x86 or table-based handler (an
+    /// `EXCEPTION_DISPOSITION`), and to a vectored handler or a filter
+    /// (`EXCEPTION_CONTINUE_EXECUTION` -1, `EXCEPTION_CONTINUE_SEARCH` 0,
+    /// `EXCEPTION_EXECUTE_HANDLER` 1). Only the low 32 bits of a return value
+    /// count.
+    pub fn ended(&self) -> HandlerEnd {
+        if self.failed {
+            return HandlerEnd::Failed;
+        }
+        if let Some(at) = self.resumed {
+            return HandlerEnd::Unwound { at };
+        }
+        let Some(value) = self.returned else {
+            return HandlerEnd::Unfinished;
+        };
+        let value = value as u32;
+        match self.role {
+            HandlerRole::LanguageHandler | HandlerRole::SehHandler => match value {
+                0 => HandlerEnd::ContinueExecution,
+                1 => HandlerEnd::ContinueSearch,
+                2 => HandlerEnd::NestedException,
+                3 => HandlerEnd::CollidedUnwind,
+                _ => HandlerEnd::Unknown { value },
+            },
+            HandlerRole::VectoredHandler
+            | HandlerRole::ScopeFilter
+            | HandlerRole::UnhandledFilter => match value as i32 {
+                -1 => HandlerEnd::ContinueExecution,
+                0 => HandlerEnd::ContinueSearch,
+                1 if self.role != HandlerRole::VectoredHandler => HandlerEnd::ExecuteHandler,
+                _ => HandlerEnd::Unknown { value },
+            },
+            HandlerRole::UnwindHandler | HandlerRole::ScopeFinally | HandlerRole::GuestCall => {
+                HandlerEnd::Returned
+            }
+        }
+    }
+}
+
+/// How one handler the dispatcher ran ended; see [`ProbeHandlerRun::ended`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandlerEnd {
+    /// Go on at the faulting instruction (or where the handler set the context).
+    ContinueExecution,
+    /// Not this handler's exception: ask the next one.
+    ContinueSearch,
+    /// A filter chose its `__except` block: the stack unwinds to it.
+    ExecuteHandler,
+    /// An unwind the handler asked for landed at `at`.
+    #[non_exhaustive]
+    Unwound {
+        /// The instruction it landed at.
+        at: u64,
+    },
+    /// `ExceptionNestedException`.
+    NestedException,
+    /// `ExceptionCollidedUnwind`.
+    CollidedUnwind,
+    /// A handler whose return carries no verdict (an unwind pass, a `__finally`,
+    /// another dispatcher call) returned.
+    Returned,
+    /// A value its role does not define.
+    #[non_exhaustive]
+    Unknown {
+        /// The low 32 bits of what it returned.
+        value: u32,
+    },
+    /// It ended with an error.
+    Failed,
+    /// It had not returned when the run ended.
+    Unfinished,
+}
+
 /// A declared import reached without a model, for every environment caller.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]

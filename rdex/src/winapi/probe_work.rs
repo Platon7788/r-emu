@@ -70,6 +70,9 @@ pub(crate) struct Work {
     next_ask: Counter,
     /// Set by `rdex::emulate` only.
     pub trail: OnceLock<Mutex<Trail>>,
+    /// The steps that were a return from a call-back the world made into the
+    /// guest: a step at a trampoline that is no API call. In step order.
+    pub back_returns: Mutex<Vec<u64>>,
 }
 impl Work {
     pub fn trail(&self) -> Option<MutexGuard<'_, Trail>> {
@@ -104,6 +107,7 @@ impl Work {
             cancel: Mutex::new(cancel),
             next_ask: Counter::new(4096),
             trail: OnceLock::new(),
+            back_returns: Mutex::new(Vec::new()),
         })
     }
     fn fail(&self, stop: Stop) -> EmulatorError {

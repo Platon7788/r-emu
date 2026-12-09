@@ -36,19 +36,21 @@
 //! step limit stopped can be [gone on](Call::resume) with, on other data. Like
 //! [`ProbeEnvironment`], an environment is not `Send`.
 
-pub use remu64::F80;
+pub use remu64::{EngineStats, F80};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::cancel::{CancelProbe, Checkpoint};
 use crate::function_probe::run::{Door, ProbeCancelGuard, Saved};
 use crate::function_probe::watch::{Pick, Watch};
 pub use crate::function_probe::watch::{Reg, RegisterValue, StepRecord};
 use crate::function_probe::{
-    CallModel, ProbeAbi, ProbeArg, ProbeEnding, ProbeEnvironment, ProbeInput, ProbeLimitName,
-    ProbeLimits, ProbeOptions, ProbeRefusal, ProbeSentinels, SentinelKind, WriteRegion,
+    CallModel, ImportCalls, ProbeAbi, ProbeArg, ProbeEnding, ProbeEnvironment, ProbeInput,
+    ProbeLimitName, ProbeLimits, ProbeOptions, ProbeRefusal, ProbeSentinels, SentinelKind,
+    WriteRegion,
 };
 use crate::limits::{
     EMULATE_MAX_ACCESSES, EMULATE_MAX_BYTES_WRITTEN, EMULATE_MAX_COMMIT, EMULATE_MAX_ORIGIN,
@@ -57,6 +59,7 @@ use crate::limits::{
 };
 use crate::pe_image::PeImage;
 use crate::process_trait::ProcessTrait;
+use crate::winapi::ProbeHandlerRun;
 pub use crate::winapi::probe_trail::Author;
 use crate::winapi::probe_trail::{Writer, bytes_at};
 pub use crate::winapi::world::{
@@ -366,9 +369,102 @@ pub struct Emulated {
     /// Instructions executed, one for each API call included.
     pub steps: u64,
     /// The addresses of the instructions that ran, in order of address, and how
-    /// often each did. A REP instruction counts once, and the API layer's own
-    /// steps are not listed.
+    /// often each did: every distinct address once, with no cap of its own (the
+    /// step limit bounds it). A REP instruction counts once, and the API layer's
+    /// own steps are not listed.
     pub executed: Vec<(u64, u64)>,
+    /// What the run spent and where it ended, as counts; equal for two equal runs.
+    pub stats: RunStats,
+}
+
+/// What one run spent and where it ended. Every figure is this call's own, a
+/// resumed run included, and the same for two runs of the same call; wall
+/// times and engine figures are in [`EmulationEnvironment::last_measured`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStats {
+    /// Instructions, against [`EmulateLimits::max_steps`]; `used` is
+    /// [`Emulated::steps`].
+    pub steps: Used,
+    /// The guest's own instructions: `steps.used - api_steps`.
+    pub guest_steps: u64,
+    /// Steps at an API trampoline: one for each API call, and one for each
+    /// return from a call-back the [`World`] made into the guest.
+    pub api_steps: u64,
+    /// Data reads and writes, against [`EmulateLimits::max_accesses`].
+    pub accesses: Used,
+    /// Bytes written, against [`EmulateLimits::max_bytes_written`].
+    pub bytes_written: Used,
+    /// The most memory `VirtualAlloc` had committed at once, against
+    /// [`EmulateLimits::max_commit`]; what the state the run started from
+    /// held counts, as it does against the limit.
+    pub commit: Used,
+    /// What [`Emulated::written`] cost, against [`EmulateLimits::max_returned`]:
+    /// its bytes and 64 for each range.
+    pub returned: Used,
+    /// Calls listed in [`Emulated::calls`], against [`EmulateLimits::max_calls`].
+    pub calls_listed: Used,
+    /// Every import called, in the order of its first call, with exact counts
+    /// whatever `max_calls` cut. Their `calls` add up to
+    /// `calls_listed.used + truncated.calls`.
+    pub imports: Vec<ImportCalls>,
+    /// The registers where the run stopped, whatever stopped it.
+    pub registers: EndRegisters,
+    /// Exception handlers the dispatcher ran in the guest. An exception that
+    /// no handler took ends the run, and [`Emulated::ending`] says so.
+    pub handler_calls: u64,
+    /// The first of those handler runs, in order.
+    pub handlers: Vec<ProbeHandlerRun>,
+    /// Handler runs past those listed.
+    pub handlers_cut: u64,
+}
+
+/// How much of one limit a run spent.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Used {
+    /// What it spent.
+    pub used: u64,
+    /// The limit it ran under.
+    pub limit: u64,
+}
+
+impl Used {
+    fn of(used: u64, limit: u64) -> Self {
+        Self { used, limit }
+    }
+}
+
+/// The general registers where a run stopped.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndRegisters {
+    /// By number (`rax` 0, `rcx` 1, `rdx` 2, `rbx` 3, `rsp` 4, ...): 16 for a
+    /// 64-bit image, 8 for a 32-bit one.
+    pub gpr: Vec<u64>,
+    /// The instruction that would have run next: for a returned run, the
+    /// return address the frame gave it.
+    pub rip: u64,
+    /// RFLAGS.
+    pub rflags: u64,
+}
+
+/// What [`EmulationEnvironment::last_measured`] gives: how long the last run
+/// took and what the engine did in it. Wall times differ from run to run.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measured {
+    /// From the call to the guest's first step: checks, the start state, the
+    /// argument buffers.
+    pub setup: Duration,
+    /// The guest's run, the API layer's included.
+    pub run: Duration,
+    /// What the engine did in this run alone: decodes and slow fetches.
+    pub engine: EngineStats,
+    /// The engine's budget spent so far, all runs of this environment
+    /// together: the budget is the environment's, not one call's. `None` when
+    /// the memory cannot measure its host bytes.
+    pub budget: Option<remu64::BudgetSpent>,
 }
 
 /// Which steps [`EmulationEnvironment::trace`] lists.
@@ -544,6 +640,7 @@ pub struct Truncated {
 pub struct EmulationEnvironment<'p> {
     probe: ProbeEnvironment<'p>,
     saved: BTreeMap<u64, Rc<Saved>>,
+    measured: Option<Measured>,
 }
 
 /// The number of the next state: an environment must not take another's.
@@ -566,7 +663,18 @@ impl<'p> EmulationEnvironment<'p> {
         Ok(Self {
             probe,
             saved: BTreeMap::new(),
+            measured: None,
         })
+    }
+
+    /// How long the last run took and what the engine did in it; also after a
+    /// run that ended in a refusal such as a cancel. `None` before the first
+    /// run, and when the last call was refused by its own checks before the
+    /// run began (a limit above its ceiling, a state it cannot start from, a
+    /// register that cannot be set, a cancel already asked for). For
+    /// [`origin`](Self::origin), which runs twice at most, the last of them.
+    pub fn last_measured(&self) -> Option<Measured> {
+        self.measured
     }
 
     /// Keep the state the last run left, for other calls to start from. It holds the
@@ -733,6 +841,8 @@ impl<'p> EmulationEnvironment<'p> {
         pick: Pick,
         written_by: Option<(u64, usize)>,
     ) -> Result<(Emulated, Watched), ProbeRefusal> {
+        self.measured = None;
+        let started = Instant::now();
         let checkpoint = Checkpoint::new(options.probe.cancel());
         if checkpoint.poll() {
             return Err(ProbeRefusal::Cancelled);
@@ -861,6 +971,8 @@ impl<'p> EmulationEnvironment<'p> {
             libraries,
             out: None,
         };
+        let engine_before = guard.state.engine().stats();
+        let setup = started.elapsed();
         let report = guard.state.probe(
             process,
             &self.probe.slots,
@@ -868,8 +980,19 @@ impl<'p> EmulationEnvironment<'p> {
             &checkpoint,
             &options.probe,
             Some(&mut door),
-        )?;
+        );
+        let ran = started.elapsed() - setup;
+        let engine = guard.state.engine();
+        let after = engine.stats();
+        self.measured = Some(Measured {
+            setup,
+            run: ran,
+            engine: after.since(&engine_before),
+            budget: engine.budget_spent().ok(),
+        });
+        let report = report?;
         let mut run = door.out.expect("the run filled it");
+        let peak_commit = guard.state.peak_commit();
 
         let engine = guard.state.engine();
         let mut stride = checkpoint.stride(64);
@@ -916,6 +1039,35 @@ impl<'p> EmulationEnvironment<'p> {
             .map(|((va, ..), arg)| bytes_at(&engine.memory, *va, size(arg), &mut stride))
             .collect::<Option<_>>()
             .ok_or(ProbeRefusal::Cancelled)?;
+        let width_mask = if report.regs_after.gpr.len() == 8 {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        let registers = EndRegisters {
+            gpr: report.regs_after.gpr.clone(),
+            rip: engine.reg_read(remu64::Register::RIP) & width_mask,
+            rflags: report.regs_after.rflags,
+        };
+        let listed = report.calls.len() as u64;
+        let stats = RunStats {
+            steps: Used::of(report.steps, limits.max_steps),
+            guest_steps: report.steps - report.api_steps,
+            api_steps: report.api_steps,
+            accesses: Used::of(report.accesses, limits.max_accesses),
+            bytes_written: Used::of(report.bytes_written, limits.max_bytes_written),
+            commit: Used::of(peak_commit, limits.max_commit),
+            returned: Used::of(
+                (limits.max_returned - trail.room()) as u64,
+                limits.max_returned as u64,
+            ),
+            calls_listed: Used::of(listed, limits.max_calls as u64),
+            imports: report.imports.clone(),
+            registers,
+            handler_calls: report.guest_handler_dispatches,
+            handlers: report.handler_runs.clone(),
+            handlers_cut: report.handler_runs_truncated,
+        };
         let returned = report.ending == ProbeEnding::Returned;
         let fpu = &engine.cpu.fpu;
         let result = returned.then(|| ReturnRegisters {
@@ -957,6 +1109,7 @@ impl<'p> EmulationEnvironment<'p> {
             ending: report.ending,
             steps: report.steps,
             executed,
+            stats,
         };
         drop(trail);
         if let Some(world) = run.world {

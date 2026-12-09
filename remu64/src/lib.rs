@@ -121,8 +121,8 @@ pub mod trace;
 pub use budget::{Budget, BudgetResource, BudgetSpent};
 pub use cpu::{CpuState, Flags, Register};
 pub use engine::{
-    Engine, EngineMode, MaskedSimdRunError, RepEntryWriteback, RepReadFaultFlags, RunStop,
-    ShaMemoryAlignment,
+    Engine, EngineMode, EngineStats, MaskedSimdRunError, RepEntryWriteback, RepReadFaultFlags,
+    RunStop, ShaMemoryAlignment,
 };
 pub use error::{AccessKind, EmulatorError, FarReturnDetail, FarTransferDetail, Result};
 pub use f80::{Class, F80};

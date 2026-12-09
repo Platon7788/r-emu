@@ -46,6 +46,8 @@ fn a_repaired_store_is_counted_once_after_success() {
         hits: Vec::new(),
         next_hit: 0,
         calls_truncated: 0,
+        api_steps: 0,
+        first_calls: BTreeMap::new(),
         last_hit_site: 0,
         last_instruction: None,
         width: AddressWidth::Bits64,

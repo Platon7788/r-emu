@@ -669,3 +669,38 @@ fn a_clone_made_in_on_code_has_no_instruction_bytes() {
     e.emu_start_with_hooks(CODE, 0, 0, 1, &mut fork).unwrap();
     assert_eq!(fork.0, [Some(vec![0x90]), None]);
 }
+
+/// `inc rax; jmp -5`: two instructions, run round and round.
+const SPIN: [u8; 5] = [0x48, 0xFF, 0xC0, 0xEB, 0xFB];
+
+#[test]
+fn engine_stats_count_decode_misses_and_no_slow_fetch_on_a_proven_window() {
+    let mut engine = engine();
+    engine.memory.write(CODE, &SPIN).unwrap();
+    assert_eq!(engine.stats(), remu64::EngineStats::default());
+    engine.emu_start(CODE, 0, 0, 10).unwrap();
+    let first = engine.stats();
+    assert_eq!(first.decodes, 2, "{first:?}");
+    assert_eq!(first.slow_fetches, 0, "{first:?}");
+    // The same two instructions again are decode-cache hits.
+    engine.emu_start(CODE, 0, 0, 10).unwrap();
+    let second = engine.stats();
+    assert_eq!(second.since(&first), remu64::EngineStats::default());
+    assert_eq!(engine.reg_read(Register::RAX), 10);
+}
+
+#[test]
+fn engine_stats_count_a_window_that_runs_into_another_region() {
+    let mut engine = engine();
+    engine
+        .memory
+        .map(CODE + 0x1000, 0x1000, Permission::ALL)
+        .unwrap();
+    // `inc rax` across the edge of two regions, then `hlt`.
+    let at = CODE + 0x1000 - 1;
+    engine.memory.write(at, &[0x48, 0xFF, 0xC0, 0xF4]).unwrap();
+    engine.emu_start(at, 0, 0, 1).unwrap();
+    let stats = engine.stats();
+    assert!(stats.slow_fetches >= 1, "{stats:?}");
+    assert_eq!(engine.reg_read(Register::RAX), 1);
+}

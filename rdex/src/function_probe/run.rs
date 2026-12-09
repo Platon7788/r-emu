@@ -774,6 +774,16 @@ impl<'p> EnvState<'p> {
             .map_err(|e| frame_failure("placing the argument buffers", e))
     }
 
+    /// The most bytes `VirtualAlloc` had committed at once in the last run.
+    pub(crate) fn peak_commit(&self) -> u64 {
+        let environment = self
+            .executor
+            .environment
+            .as_ref()
+            .expect("installed at build");
+        environment.state().virtual_memory.peak_commit
+    }
+
     /// The engine: as the last run left it, until the next restore.
     pub(crate) fn engine(&mut self) -> &mut GuestEngine {
         &mut self.executor.vm_context.engine
@@ -1188,6 +1198,8 @@ impl<'p> EnvState<'p> {
                 hits: Vec::new(),
                 next_hit: 0,
                 calls_truncated: 0,
+                api_steps: 0,
+                first_calls: BTreeMap::new(),
                 last_hit_site: entry,
                 last_instruction: resumed.and_then(|point| point.last_instruction),
                 width,
@@ -1209,6 +1221,8 @@ impl<'p> EnvState<'p> {
             if let Some(door) = &door {
                 environment.state_mut().virtual_memory.max_commit = door.max_commit;
             }
+            let memory = &mut environment.state_mut().virtual_memory;
+            memory.peak_commit = memory.committed_bytes();
             let mut assist = TrampolineAssist::new(
                 width == AddressWidth::Bits32,
                 self.poison_base,
@@ -1279,6 +1293,8 @@ impl<'p> EnvState<'p> {
                     hits: hooks.hits,
                     args: hooks.args,
                     calls_truncated: hooks.calls_truncated,
+                    api_steps: hooks.api_steps,
+                    first_calls: hooks.first_calls,
                 },
                 environment
                     .state_mut()
@@ -1318,11 +1334,23 @@ impl<'p> EnvState<'p> {
         if record.stop == Some(ProbeStop::Cancelled) || checkpoint.was_cancelled() {
             return Err(ProbeRefusal::Cancelled);
         }
+        // A step at a trampoline is a hit, and a return from a call-back the
+        // world made is one too, with no entry in the log: leave those out and
+        // pair each other hit with its own entry.
+        let back_returns =
+            std::mem::take(&mut *work.back_returns.lock().unwrap_or_else(|p| p.into_inner()));
+        let log_index = |hit: &Hit| -> Option<u64> {
+            if back_returns.binary_search(&hit.step).is_ok() {
+                return None;
+            }
+            Some(hit.index - back_returns.partition_point(|&step| step < hit.step) as u64)
+        };
         let calls: Vec<_> = record
             .hits
             .iter()
             .filter_map(|hit| {
-                let entry = assist.log.get(hit.index as usize)?;
+                let index = log_index(hit)?;
+                let entry = assist.log.get(index as usize)?;
                 let environment = self.executor.environment.as_ref().expect("installed");
                 let name = environment
                     .state()
@@ -1339,29 +1367,12 @@ impl<'p> EnvState<'p> {
                     .unwrap_or_default();
                 let unbound = self.unbound.contains_key(&entry.site);
                 Some(ProbeCall {
-                    index: hit.index,
+                    index,
                     call_site: entry.exception_address.unwrap_or(hit.site),
                     return_address: hit.return_address,
                     libraries,
                     name: if unbound { String::new() } else { name },
-                    modelled: if entry.unchecked.is_some() {
-                        CallModel::Unchecked {
-                            placeholder: entry.returned.expect("unchecked return"),
-                        }
-                    } else if let Some(contract) = &entry.contract {
-                        CallModel::CrtContract {
-                            kind: contract.kind.clone(),
-                            tier: contract.tier.clone(),
-                        }
-                    } else if !entry.modelled {
-                        CallModel::Unmodelled
-                    } else if entry.dispatcher {
-                        CallModel::Dispatcher
-                    } else if entry.world {
-                        CallModel::World
-                    } else {
-                        CallModel::Shim
-                    },
+                    modelled: call_model(entry),
                     returned: entry.returned,
                     iat_va: hit.iat_va,
                     callee_pop_used: if width == AddressWidth::Bits32 {
@@ -1378,6 +1389,60 @@ impl<'p> EnvState<'p> {
                 })
             })
             .collect();
+        // The cap counted call-back returns too; those past it are no calls.
+        let listed_returns = record
+            .hits
+            .iter()
+            .filter(|hit| log_index(hit).is_none())
+            .count();
+        let calls_truncated = record.calls_truncated - (back_returns.len() - listed_returns) as u64;
+        let imports = {
+            let environment = self.executor.environment.as_ref().expect("installed");
+            let state = environment.state();
+            let mut by_site: BTreeMap<u64, ImportCalls> = BTreeMap::new();
+            for entry in &assist.log {
+                let import = by_site.entry(entry.site).or_insert_with(|| ImportCalls {
+                    name: if self.unbound.contains_key(&entry.site) {
+                        String::new()
+                    } else {
+                        state
+                            .trampolines
+                            .name_at(entry.site)
+                            .unwrap_or("")
+                            .to_string()
+                    },
+                    libraries: state
+                        .run_records
+                        .libraries
+                        .get(&entry.site)
+                        .map(|v| v.iter().cloned().collect())
+                        .unwrap_or_default(),
+                    trampoline: entry.site,
+                    calls: 0,
+                    // A call the dispatcher made is made at the faulting
+                    // instruction, as `ProbeCall::call_site` says.
+                    first: record.first_calls.get(&entry.site).map(|&(site, step)| {
+                        let site = if entry.dispatcher {
+                            entry.exception_address.unwrap_or(site)
+                        } else {
+                            site
+                        };
+                        (site, step)
+                    }),
+                    answered: CallsByModel::default(),
+                });
+                import.calls += 1;
+                import.answered.add(&call_model(entry));
+            }
+            let mut imports: Vec<_> = by_site.into_values().collect();
+            imports.sort_by_key(|import| {
+                (
+                    import.first.map_or(u64::MAX, |(_, step)| step),
+                    import.trampoline,
+                )
+            });
+            imports
+        };
         let typed_stop = assist.stop.as_ref().map(|stop| {
             let call_site = stop
                 .exception_address
@@ -1650,12 +1715,12 @@ impl<'p> EnvState<'p> {
             }
         }
         let subject = format!("function at {:#x}", input.entry_va);
-        if record.calls_truncated != 0 {
+        if calls_truncated != 0 {
             findings.push(Refusal::degraded(
                 subject.clone(),
                 format!(
                     "{} additional trampoline calls were omitted from the public log",
-                    record.calls_truncated
+                    calls_truncated
                 ),
                 crate::diagnostics::PROBE_CALLS_TRUNCATED,
             ));
@@ -1752,7 +1817,9 @@ impl<'p> EnvState<'p> {
             guest_handler_dispatches: assist.guest_handler_dispatches,
             handler_runs: assist.handler_runs,
             handler_runs_truncated: assist.handler_runs_truncated,
-            calls_truncated: record.calls_truncated,
+            calls_truncated,
+            imports,
+            api_steps: record.api_steps,
             writes: record.writes,
             writes_truncated: record.writes_truncated,
             steps: record.steps,
@@ -1888,6 +1955,28 @@ enum ProbeStop {
     },
 }
 
+/// What answered the call `entry` records.
+fn call_model(entry: &crate::winapi::probe_assist::AssistEntry) -> CallModel {
+    if entry.unchecked.is_some() {
+        CallModel::Unchecked {
+            placeholder: entry.returned.expect("unchecked return"),
+        }
+    } else if let Some(contract) = &entry.contract {
+        CallModel::CrtContract {
+            kind: contract.kind.clone(),
+            tier: contract.tier.clone(),
+        }
+    } else if !entry.modelled {
+        CallModel::Unmodelled
+    } else if entry.dispatcher {
+        CallModel::Dispatcher
+    } else if entry.world {
+        CallModel::World
+    } else {
+        CallModel::Shim
+    }
+}
+
 /// What the hooks counted, taken out of them when the run ends.
 struct RunRecord {
     steps: u64,
@@ -1899,6 +1988,8 @@ struct RunRecord {
     hits: Vec<Hit>,
     args: Vec<(u64, Vec<u64>)>,
     calls_truncated: u64,
+    api_steps: u64,
+    first_calls: BTreeMap<u64, (u64, u64)>,
     last_hit_site: u64,
 }
 
@@ -2003,6 +2094,11 @@ struct ProbeHooks<'h, 'c, 'p> {
     hits: Vec<Hit>,
     next_hit: u64,
     calls_truncated: u64,
+    /// Steps at a trampoline: one for each API call, listed or not.
+    api_steps: u64,
+    /// Each trampoline's first call: where it was made, and its step. Kept
+    /// whatever the call list's cap, so every import has its first call.
+    first_calls: BTreeMap<u64, (u64, u64)>,
     last_hit_site: u64,
     last_instruction: Option<iced_x86::Instruction>,
     width: AddressWidth,
@@ -2216,6 +2312,9 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
             let previous = self.last_instruction;
             self.last_hit_site = previous.map(|i| i.ip()).unwrap_or(address);
             self.work.site.set(self.last_hit_site);
+            self.api_steps += 1;
+            let first = (self.last_hit_site, self.steps);
+            self.first_calls.entry(address).or_insert(first);
             if self.hits.len() < self.limits.max_calls_recorded {
                 let return_address = previous
                     .filter(|i| {

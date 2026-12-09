@@ -66,3 +66,7 @@
 #           mem_loop  with wall_time 169.3 | without 142.9
 # -14% on both. Across the day (V.2, C5, B1): 269 -> 133 ns (-51%) and
 # 311 -> 169 ns (-46%).
+# 2026-12-09, run diagnostics (RunStats, Measured, EngineStats; FACTS 53),
+# pinned, one run: jmp_self with wall_time 130.6 | without 107.0, mem_loop
+# with wall_time 170.9 | without 149.2. Unchanged against B1 (133.9, 169.3):
+# the counts are taken off the step's path.
