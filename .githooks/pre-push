@@ -44,6 +44,21 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 1
 fi
 
+# Documentation is brought up to date with every push (owner, 2026-12-10):
+# each pushed range that changes a product file must change a document or
+# say why not (`Docs-unchanged: <reason>`). Cheap, so it runs first.
+zero=0000000000000000000000000000000000000000
+while read -r _local_ref local_sha remote_ref remote_sha; do
+    [ "$local_sha" = "$zero" ] && continue
+    if [ "$remote_sha" = "$zero" ] || ! git cat-file -e "$remote_sha" 2>/dev/null; then
+        base=origin/main
+    else
+        base=$remote_sha
+    fi
+    echo "pre-push: docs-check for $remote_ref"
+    cargo xtask docs-check "$base" "$local_sha" || exit 1
+done
+
 echo "pre-push: running the full gate (cargo xtask gate); --no-verify skips it."
 gate_status=0
 cargo xtask gate || gate_status=$?

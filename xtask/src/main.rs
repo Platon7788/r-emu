@@ -44,6 +44,7 @@ mod corpus;
 mod coverage;
 mod demangle_eval;
 mod demangle_witness;
+mod docs_check;
 mod facts;
 mod funcpeval;
 mod fuzz;
@@ -212,6 +213,12 @@ fn usage() {
          \x20             cargo xtask worktrees --clean --main    the main checkout's\n\
          \x20           A target/ whose cargo build lock is held is refused by name;\n\
          \x20           nothing but a real target/ directory is ever removed.\n\
+         \x20 docs-check [<base> [<head>]]\n\
+         \x20           a range that changes a product file (src/ or Cargo.toml of\n\
+         \x20           remu64, rdex, remu64-protocol, remu64-tui) must change a\n\
+         \x20           document (a README, docs/*.md) or carry a line\n\
+         \x20           `Docs-unchanged: <reason>` in a commit message. Default\n\
+         \x20           origin/main...HEAD; the pre-push hook runs it before the gate.\n\
          \x20 host-lock -- <cmd> [args...]\n\
          \x20           run <cmd> under the machine-wide host lock the gate takes\n\
          \x20           around its test runs (%ProgramData%\\remu64\\host.lock,\n\
@@ -323,6 +330,9 @@ fn main() -> ExitCode {
         Some("host-lock") => crate::host_lock::run_host_lock(&args[1..]),
         // `--clean <name>`, `--clean --merged`, `--clean --main`; task HOSTGUARD.
         Some("worktrees") => crate::worktrees::run_worktrees(&args[1..]),
+        // `[<base> [<head>]]`, default `origin/main HEAD`; the pre-push hook
+        // runs it on every pushed range before the gate.
+        Some("docs-check") => crate::docs_check::run_docs_check(&args[1..]),
         // `--out`, `--only`, `--manual-slot`, `--no-cdb`, `--real <pid>`, `--write-spec`,
         // `--real-start <exe> [--arg a]... [--image <name>] [--label <l>]`; task DUMP-CORPUS.
         Some("dump-corpus") => crate::corpus::run::run_dump_corpus(&args[1..]),

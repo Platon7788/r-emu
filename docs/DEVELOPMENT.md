@@ -412,7 +412,14 @@ tests' PE identity, signature or restoration checks.
 git config core.hooksPath .githooks
 ```
 
-The hook runs `cargo xtask gate` — `preflight`, then `fmt --check`, then `clippy -D warnings`,
+Before the gate the hook runs `cargo xtask docs-check <remote> <local>` on every pushed range
+(owner's rule, 2026-12-10: documentation is brought up to date with every push). A range that
+changes a product file — `src/` or `Cargo.toml` of `remu64`, `rdex`, `remu64-protocol` or
+`remu64-tui` — must also change a document (a README, or Markdown under `docs/`), or one of its
+commit messages must carry a line `Docs-unchanged: <reason>`. It cannot judge whether the new
+text is right; review does that. It makes leaving the documents behind a visible decision.
+
+The hook then runs `cargo xtask gate` — `preflight`, then `fmt --check`, then `clippy -D warnings`,
 then `clippy-no-pdb`, then the suite with
 **every** strict-mode variable set (`REMU64_REQUIRE_*` for host capabilities and
 `RDEX_REQUIRE_*` for the `rdex` oracles and censuses; the list is `ORACLE_STRICT_ENV` in
