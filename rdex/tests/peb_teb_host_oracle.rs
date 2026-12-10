@@ -525,16 +525,14 @@ fn a_dump_that_may_not_carry_the_tebs_answers_the_os_or_refuses() {
         } else {
             seen.push(format!("TEB {:?}", proven.proof));
         }
-        // The call stack stays, whatever the TEB's answer (an x86 context
-        // has no call stack to walk: `call_stack` refuses it on its own).
-        if truth.width == 64 {
-            let frames = loader.call_stack_of(truth.tid, 8);
-            assert!(
-                frames.is_ok(),
-                "{label}: the main thread's call stack: {:#}",
-                frames.unwrap_err()
-            );
-        }
+        // The call stack stays, whatever the TEB's answer, at both widths
+        // (x86 through its EBP chain since x86-parity B.1).
+        let frames = loader.call_stack_of(truth.tid, 8);
+        assert!(
+            frames.is_ok(),
+            "{label}: the main thread's call stack: {:#}",
+            frames.unwrap_err()
+        );
         eprintln!("{label}: {}", seen.join(", "));
     }
 }
@@ -893,8 +891,8 @@ mod host_free {
     /// and its call stack: the unwinder never reads the TEB.
     #[test]
     fn a_thread_with_a_refused_teb_still_has_its_call_stack() {
-        // x86-64: `call_stack` refuses every x86 context (no `.pdata`), so the
-        // TEB is the only thing that can drop this one. Its page is captured
+        // x86-64, as the fix round wrote it; the TEB is the only thing that
+        // could drop this one, and the unwinder never reads it. Its page is captured
         // and names no TEB: refused as `NotATeb`.
         let dump = build_as(true, &[(TID, TEB64)], &[(TEB64, vec![0u8; 0x1000])]);
         let loader = load("refused-teb-call-stack", &dump);

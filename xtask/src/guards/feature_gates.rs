@@ -101,8 +101,8 @@ use std::collections::{BTreeMap, BTreeSet};
 // Task ORACLE-CPU adds two test arms: `thread_clock::ThreadHandle`'s off-Windows
 // `this_thread` and `cycles`, which answer `None` where there is no cycle clock.
 // x86-parity A.1 adds one test arm: `int_vector_host_oracle.rs`'s off-host
-// skip notice (2026-12-10).
-const PORTABILITY_ARMS: (usize, usize) = (5, 50);
+// skip notice (2026-12-10). B.1 adds `x86_call_stack_host_oracle.rs`'s.
+const PORTABILITY_ARMS: (usize, usize) = (5, 51);
 
 /// `#[cfg(doc)]` sites, measured the same day.
 const DOC_ONLY_ARMS: usize = 1;
@@ -185,6 +185,10 @@ const NOT_A_MODULE: &[(&str, &str)] = &[
     (
         "rdex/tests/win32_fixture/int_vector.rs",
         "the fixture int_vector_host_oracle cross-compiles for both widths with its own rustc calls",
+    ),
+    (
+        "rdex/tests/win32_fixture/stack32.rs",
+        "the 32-bit witness x86_call_stack_host_oracle cross-compiles twice with its own rustc calls",
     ),
     (
         "rdex/tests/win32_fixture/join32.rs",

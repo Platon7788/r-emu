@@ -1762,8 +1762,8 @@ mod oracle {
     /// the search, opened from a 64-bit process, found the 64-bit file there
     /// and refused it by identity. The snapshot of a 32-bit dump looks under
     /// `SysWOW64` first, as the process's loader did; identity still decides.
-    /// The old door (`memory_with_disk_images`) is pinned and answers as it
-    /// did.
+    /// The old door (`memory_with_disk_images`) was pinned to its old answer
+    /// until x86-parity B.1, which made it redirect the same way.
     #[test]
     fn a_32_bit_dumps_system32_path_is_searched_where_the_redirector_sent_it() {
         use super::synth_dump::{Dump, Module};
@@ -1815,18 +1815,26 @@ mod oracle {
                     .contains("syswow64") => {}
             other => panic!("the snapshot's search: {other:?}"),
         }
+        // Since x86-parity B.1 the old door searches the same place: an x86
+        // dump's call-stack walk reads a normal dump's code from disk, and a
+        // `System32` path that missed made every system DLL's code
+        // unreadable. Both doors now find the SysWOW64 file.
         #[expect(
             deprecated,
-            reason = "the old door's answer is pinned; this shows it did not move"
+            reason = "the old door is compared with the new one: both redirect"
         )]
         let old = loader.memory_with_disk_images();
         let mut byte = [0u8; 1];
         let _ = old.read(base + 0x1000, &mut byte);
         let old_outcome = old.disk_image_outcome(base).cloned();
-        assert!(
-            !matches!(old_outcome, Some(DiskImageOutcome::Found { .. })),
-            "the old door's search moved: {old_outcome:?}"
-        );
+        match &old_outcome {
+            Some(DiskImageOutcome::Found { path, .. })
+                if path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("syswow64") => {}
+            other => panic!("the old door's search: {other:?}"),
+        }
     }
 
     /// Review A M7: a module with no identity at all (none declared, headers

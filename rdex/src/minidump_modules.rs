@@ -19,7 +19,7 @@
 //!   the process's.
 //! - **Call stacks** ([`MinidumpLoader::call_stack_of`] and its siblings):
 //!   [`crate::call_stack()`] over that view, bounded by the thread's own stack
-//!   descriptor.
+//!   descriptor; an x86 thread through its validated `EBP` chain.
 //! - **Hidden modules** ([`MinidumpLoader::hidden_modules`]): five kinds of
 //!   evidence that an image is in the process without being in the list a
 //!   tool reads — see [`HiddenEvidence`].
@@ -114,6 +114,14 @@ impl MinidumpLoader<'_> {
             .map(|(image, _)| image)
     }
 
+    /// The search plan for `options`, looking for a 32-bit process's
+    /// `System32` paths under `SysWOW64` first, as the WoW64 redirector sent
+    /// the process (x86-call-stack B.1). The file's identity still decides.
+    fn disk_plan(&self, options: &DiskImageOptions) -> SearchPlan {
+        SearchPlan::of(options)
+            .redirecting_wow64(self.architecture() == crate::ProcessArchitecture::X86)
+    }
+
     /// [`module_image_from_disk`](Self::module_image_from_disk) with the
     /// search spelled out and its findings returned: a `PE0071` note per
     /// file passed over for its identity, a `PE0070` when nothing matched.
@@ -126,7 +134,7 @@ impl MinidumpLoader<'_> {
         module: &ModuleInfo,
         options: &DiskImageOptions,
     ) -> Result<(Option<PeImage>, Diagnostics)> {
-        let search = self.search_disk_image(module, &SearchPlan::of(options));
+        let search = self.search_disk_image(module, &self.disk_plan(options));
         match search.image {
             Ok(image) => Ok((image, search.diagnostics)),
             Err(refusal) => Err(anyhow::Error::new(refusal)),
@@ -232,6 +240,11 @@ impl<'l> DumpWithDiskImages<'l> {
     }
 
     fn with_plan(loader: &'l MinidumpLoader<'_>, plan: SearchPlan) -> Self {
+        // A 32-bit process's `System32` paths are the WoW64 redirector's
+        // `SysWOW64` files (x86-call-stack B.1: the walk's `call` check reads
+        // a normal dump's code from disk). Identity still decides: a file
+        // the redirect finds is used only when it is the recorded image.
+        let plan = plan.redirecting_wow64(loader.architecture() == crate::ProcessArchitecture::X86);
         // Lifetime shortening, no unsafe: `&'l MinidumpLoader<'a>` with
         // `'a: 'l` coerces to `&'l MinidumpLoader<'l>` because the loader is
         // covariant in its lifetime.
@@ -700,8 +713,11 @@ impl MinidumpLoader<'_> {
     /// A `MiniDumpNormal` dump does not hold its modules' unwind data: give the
     /// loader [`with_disk_images`](Self::with_disk_images) to unwind them from
     /// their files, or the walk ends where the captured bytes do. Never
-    /// scans; the last frame names why the walk ended. See
-    /// [`crate::call_stack()`].
+    /// scans; the last frame names why the walk ended. An x86 thread (a
+    /// WoW64 or native 32-bit dump) is walked through its validated `EBP`
+    /// chain, its frames [`FrameKind::FramePointerChain`](crate::FrameKind),
+    /// heuristic by [`FrameKind::is_heuristic`](crate::FrameKind::is_heuristic).
+    /// See [`crate::call_stack()`].
     pub fn call_stack_of(&self, thread_id: u32, max_frames: usize) -> Result<Vec<Frame>> {
         self.call_stack_of_with(thread_id, &CallStackOptions::new(max_frames))
     }

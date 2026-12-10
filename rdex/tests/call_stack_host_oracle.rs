@@ -1159,7 +1159,7 @@ mod host_free {
     }
 
     #[test]
-    fn the_process_trait_door_is_the_same_walk_and_x86_is_refused() {
+    fn the_process_trait_door_is_the_same_walk_and_x86_is_walked_apart() {
         let memory = memory();
         let frames = rdex::call_stack(
             &memory,
@@ -1187,10 +1187,24 @@ mod host_free {
                 ..
             })
         ));
+        // x86 has no .pdata: its context is walked through the EBP chain
+        // (`x86_call_stack_test.rs`) and the table source is never asked.
         let x86 = ThreadContext::new_x86(1, 0);
+        let frames = rdex::call_stack(
+            &memory,
+            &NoProcess,
+            &x86,
+            &|_| panic!("an x86 walk asked for .pdata"),
+            &[],
+            8,
+        )
+        .expect("an x86 context is walked");
         assert!(
-            rdex::call_stack(&memory, &NoProcess, &x86, &|_| None, &[], 8).is_err(),
-            "x86 has no .pdata"
+            matches!(
+                frames[0].stop,
+                Some(WalkStop::FramePointerInvalid { ebp: 0, .. })
+            ),
+            "{frames:#x?}"
         );
     }
 

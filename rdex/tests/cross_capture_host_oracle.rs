@@ -2182,8 +2182,6 @@ mod host {
         stack_low_bounds_held: usize,
         /// A6: call stacks equal on C2 and C3 with at least one frame.
         walks_with_frames: usize,
-        /// A6: call stacks `call_stack_of` refuses on 32-bit, on both.
-        walks_not_measurable_x86: usize,
     }
 
     /// `[start, end)` of `a` and `b`, intersected.
@@ -3060,9 +3058,9 @@ mod host {
             }
         }
         // Call stacks, the old door, C2 against C3 (review B I4): equal walks
-        // with at least one frame are counted and floored; on the x86 leg
-        // `call_stack_of` refuses 32-bit, which is counted as "not
-        // measurable", never as agreement; any other refusal is a failure.
+        // with at least one frame are counted and floored; any refusal is a
+        // failure. Since x86-parity B.1 the x86 leg is walked too (the EBP
+        // chain), and held to the same rule.
         for &tid in &c.threads {
             let walk = |loader: &MinidumpLoader<'static>| -> Result<Vec<(u64, u64)>, String> {
                 loader
@@ -3075,13 +3073,6 @@ mod host {
                 (Ok(s2), Ok(s3)) if s2 == s3 => report.failures.push(format!(
                     "A6: thread {tid}'s call stack is empty on both captures"
                 )),
-                (Err(e2), Err(e3))
-                    if leg.x86
-                        && e2.contains("x86 has no .pdata")
-                        && e3.contains("x86 has no .pdata") =>
-                {
-                    report.walks_not_measurable_x86 += 1
-                }
                 (s2, s3) => report.failures.push(format!(
                     "A6: thread {tid}'s call stack: C2 {s2:x?}, C3 {s3:x?}"
                 )),
@@ -3448,15 +3439,8 @@ mod host {
                 report.eat_modified.len()
             ));
         }
-        let cap = if leg.x86 { captures.threads.len() } else { 0 };
-        if report.walks_not_measurable_x86 > cap {
-            report.failures.push(format!(
-                "A6: {} call stacks not measurable, cap {cap}",
-                report.walks_not_measurable_x86
-            ));
-        }
         eprintln!(
-            "{}: A1 {} bytes compared, volatile rows hit {:?} runs / {:?} bytes (longest run {:?}); A3 {} inferred bytes compared, {} runs excused by EXPECTED_MODIFIED, control {}; A4 differing initial bytes {:?}; A5 spans {:?}, C3 captured spans held to the dump's own memory lists {}; A6 modules {}, threads {}, entry points equal {} (unknown, noted {:?}), stack low bounds held {}, walks with frames {}, not measurable (x86 refuses) {}; PEB comparisons {}; readers equal {} (and on nothing {}, of them both refused {}), refused by origin {}, excused by EXPECTED_MODIFIED {} ({:?}); A3 bytes excused per EXPECTED_MODIFIED row {:?}, NoFile under a found file {:?}; witness {}",
+            "{}: A1 {} bytes compared, volatile rows hit {:?} runs / {:?} bytes (longest run {:?}); A3 {} inferred bytes compared, {} runs excused by EXPECTED_MODIFIED, control {}; A4 differing initial bytes {:?}; A5 spans {:?}, C3 captured spans held to the dump's own memory lists {}; A6 modules {}, threads {}, entry points equal {} (unknown, noted {:?}), stack low bounds held {}, walks with frames {}; PEB comparisons {}; readers equal {} (and on nothing {}, of them both refused {}), refused by origin {}, excused by EXPECTED_MODIFIED {} ({:?}); A3 bytes excused per EXPECTED_MODIFIED row {:?}, NoFile under a found file {:?}; witness {}",
             leg.label,
             report.a1_bytes,
             report.a1_volatile_hits,
@@ -3474,7 +3458,6 @@ mod host {
             report.entry_points_unknown,
             report.stack_low_bounds_held,
             report.walks_with_frames,
-            report.walks_not_measurable_x86,
             report.peb_comparisons,
             report.readers_equal,
             report.readers_equal_trivial,
@@ -3589,7 +3572,8 @@ mod host {
         /// the SysWOW64 search); loader entry points equal 43 x64, 46 x86 (C1
         /// against C2; C3's Normal dump holds no loader list); stack low
         /// bounds held 8 each (4 threads, C2 and C3); call stacks with frames
-        /// 4 x64 (x86: `call_stack_of` refuses 32-bit, counted apart); reader
+        /// 4 x64, and since x86-parity B.1 4 x86 too (2026-12-10, the
+        /// validated EBP chain, C2 and C3 equal), floored at 2 like x64; reader
         /// answers equal 215 x64, 234 x86 (five readers per module). Each
         /// floor sits below its figure by what a Windows update or a thread
         /// pool worker leaving can move.
@@ -3615,7 +3599,7 @@ mod host {
                     threads: 2,
                     entry_points_equal: 42,
                     stack_low_bounds_held: 4,
-                    walks_with_frames: 0,
+                    walks_with_frames: 2,
                     readers_equal: 165,
                     peb_comparisons: 2,
                     readers_both_refused_cap: 0,

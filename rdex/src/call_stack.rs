@@ -55,8 +55,29 @@
 //!
 //! # 32-bit
 //!
-//! Refused: x86 has no `.pdata`, and an `EBP`-chain walk is a guess about
-//! frame pointers the compiler did not promise.
+//! x86 has no `.pdata`, so nothing describes how to leave an x86 frame the
+//! way `RUNTIME_FUNCTION`s do at x64 (x86-parity B.1). The walk follows the
+//! `EBP` chain ([`FrameKind::FramePointerChain`]), validated link by link:
+//! `EBP` is 4-aligned, at or above the frame's stack pointer and on the
+//! stack when the stack is known; the saved `EBP` climbs (or is zero, the
+//! end); the return address at `[ebp+4]` is in a module and directly
+//! follows a `call`. A link that breaks a rule stops the walk by name
+//! ([`WalkStop::FramePointerInvalid`], [`WalkStop::NotAfterACall`]). The end
+//! of the stack is a zero return address or a zero saved `EBP`; a zero `EBP`
+//! in the thread's own context is a named stop, since code without a frame
+//! pointer can hold zero there as data. The
+//! opt-in scan works at 4-byte slots. Windows' own DLLs keep frame pointers,
+//! so the chain reaches through `ntdll` and `kernel32`; a function compiled
+//! with `/Oy` (no frame pointer) is passed over, so a frame can be missing
+//! between two that are shown. The chain is validated, and still a
+//! heuristic: a stale `EBP` that points at a stack slot holding an old
+//! return address passes every rule, so a frame shown can be one the thread
+//! has already left.
+//!
+//! The first frame is the context's `eip`. When it stopped in a function
+//! that has not yet pushed `EBP` (a prologue, or an `/Oy` leaf) the first
+//! link goes to its caller's caller, and the caller is the frame that is
+//! missing.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -85,7 +106,10 @@ pub struct Frame {
     /// frame, a return address for every other.
     pub rip: u64,
     /// The stack pointer in this frame — for frame *n + 1*, the caller's
-    /// `rsp` once frame *n* has returned.
+    /// `rsp` once frame *n* has returned. For an x86 frame it is `ESP`,
+    /// zero-extended (for a [`FrameKind::FramePointerChain`] frame, the
+    /// callee's `EBP + 8`, where its caller's `ESP` stood after the call
+    /// returned).
     pub rsp: u64,
     /// The module `rip` is in, `None` for code no module covers.
     pub module: Option<ModuleHit>,
@@ -114,11 +138,36 @@ pub enum FrameKind {
     Unwound,
     /// The frame above was a leaf — inside a module (or a dynamic table's
     /// range) but in no entry — so its return address was at `[rsp]`.
+    /// On x86: the thread's own context stood on a near `ret`, so where it
+    /// returns is `[esp]` by that instruction's definition (the frameless
+    /// system-call stub a waiting thread is parked in), and that target
+    /// directly follows a `call`, so it is the caller. Proven, not
+    /// heuristic, on both widths.
     LeafReturn,
     /// Found by scanning the stack for a value that is a return address,
     /// **only** when the caller asked for a scan
     /// ([`CallStackOptions::scan`]); never produced by default.
     ScannedReturnAddress,
+    /// x86 only: the frame above's `EBP` chain, `[ebp+4]` as the return
+    /// address and `[ebp]` as the caller's `EBP`. **Heuristic**: the chain is
+    /// validated (the slot is on the stack and above the stack pointer, the
+    /// saved `EBP` climbs, the return address is in a module and directly
+    /// follows a `call`), but a function compiled without a frame pointer
+    /// (`/Oy`) between two that keep one is passed over, not shown, so a
+    /// frame can be missing between two that are real.
+    FramePointerChain,
+}
+
+impl FrameKind {
+    /// Whether the frame rests on a guess rather than on a table or the
+    /// thread's own context: `true` for [`ScannedReturnAddress`] and
+    /// [`FramePointerChain`], the two a caller should show as heuristic.
+    ///
+    /// [`ScannedReturnAddress`]: Self::ScannedReturnAddress
+    /// [`FramePointerChain`]: Self::FramePointerChain
+    pub fn is_heuristic(self) -> bool {
+        matches!(self, Self::ScannedReturnAddress | Self::FramePointerChain)
+    }
 }
 
 /// Why a walk stopped, carried on the last [`Frame`].
@@ -192,6 +241,21 @@ pub enum WalkStop {
         /// The register.
         register: u8,
     },
+    /// x86: the frame's `EBP` is not a frame pointer this walk believes: it
+    /// is below the stack pointer, misaligned, off the stack, or the saved
+    /// `EBP` it holds does not climb.
+    FramePointerInvalid {
+        /// The `EBP` value refused.
+        ebp: u64,
+        /// Which rule it broke.
+        reason: String,
+    },
+    /// x86: the value in the return-address slot is not in a module, or the
+    /// bytes before it do not decode to a `call` ending there.
+    NotAfterACall {
+        /// The value.
+        address: u64,
+    },
 }
 
 impl WalkStop {
@@ -254,6 +318,14 @@ impl std::fmt::Display for WalkStop {
             WalkStop::ScanFoundNothing { after } => write!(
                 f,
                 "a scan of {MAX_SCAN_SLOTS} stack slots found no return address after: {after}"
+            ),
+            WalkStop::FramePointerInvalid { ebp, reason } => write!(
+                f,
+                "EBP {ebp:#x} is not a frame pointer the walk believes: {reason}"
+            ),
+            WalkStop::NotAfterACall { address } => write!(
+                f,
+                "the return-address slot holds {address:#x}, which is in no module or does not follow a call"
             ),
         }
     }
@@ -390,8 +462,9 @@ impl UnwindTables {
 /// entries, every pc in it a leaf); `dynamic` is the process's dynamic
 /// function tables, consulted for a pc in no module. Stops at the first
 /// frame it cannot unwind, naming why in the last frame's
-/// [`stop`](Frame::stop); never scans. `Err` only for a context that is not
-/// x86-64. See the module docs.
+/// [`stop`](Frame::stop); never scans. `Err` only for a context that is
+/// neither x86-64 nor x86; an x86 one is walked through its `EBP` chain (the
+/// tables are not consulted). See the module docs.
 pub fn call_stack(
     memory: &dyn MemoryTrait,
     modules: &dyn ProcessTrait,
@@ -500,11 +573,10 @@ fn walk(
     dynamic: &[DynamicFunctionTable],
     options: &CallStackOptions,
 ) -> Result<Vec<Frame>> {
-    if context.architecture() != ProcessArchitecture::X64 {
-        bail!(
-            "call_stack was handed a {:?} context; x86 has no .pdata, and a frame-pointer walk would be a guess about code the compiler did not promise one for",
-            context.architecture()
-        );
+    match context.architecture() {
+        ProcessArchitecture::X64 => {}
+        ProcessArchitecture::X86 => return Ok(walk_x86(memory, modules, context, options)),
+        other => bail!("call_stack was handed a {other:?} context; it walks x86-64 and x86"),
     }
     let max = options.max_frames.min(MAX_CALL_STACK_FRAMES);
     let mut frames = Vec::new();
@@ -580,6 +652,212 @@ fn walk(
             }
         }
     }
+}
+
+/// Index of RBP/EBP in [`ThreadContext::gpr`].
+const GPR_RBP: usize = 5;
+
+/// The x86 walk: the validated `EBP` chain (see the module docs).
+fn walk_x86(
+    memory: &dyn MemoryTrait,
+    modules: &dyn Fn(u64) -> Option<ModuleHit>,
+    context: &ThreadContext,
+    options: &CallStackOptions,
+) -> Vec<Frame> {
+    let max = options.max_frames.min(MAX_CALL_STACK_FRAMES);
+    let mut frames = Vec::new();
+    if max == 0 {
+        return frames;
+    }
+    let mut current = context.clone();
+    let mut how = FrameKind::Context;
+    loop {
+        let pc = current.rip;
+        let esp = current.gpr[GPR_RSP];
+        let mut frame = Frame {
+            rip: pc,
+            rsp: esp,
+            module: modules(pc),
+            function: None,
+            how,
+            stop: None,
+        };
+        let at_cap = frames.len() + 1 == max;
+        // The thread's own context stopped on a `ret`: where it returns is
+        // `[esp]`, by the instruction's definition, whatever the function
+        // did with EBP. This is the frame a frameless system-call stub
+        // (`ret 0xC` after the transition) would otherwise lose. Only the
+        // context's registers are exact; a later frame's ESP is the chain's
+        // estimate, so the rule is not applied there.
+        let returning = if how == FrameKind::Context {
+            return_at_pc(memory, &current)
+        } else {
+            None
+        };
+        let (step, step_how) = match returning {
+            Some(Ok(next)) => (Ok(next), FrameKind::LeafReturn),
+            Some(Err(stop)) => (Err(stop), FrameKind::LeafReturn),
+            None => (
+                frame_pointer_step(memory, modules, &current, how, options.stack),
+                FrameKind::FramePointerChain,
+            ),
+        };
+        let step = step.and_then(|next| check_progress(esp, &next, options.stack).map(|()| next));
+        let next = match step {
+            Ok(next) => Some((next, step_how)),
+            Err(WalkStop::EndOfStack) => {
+                frame.stop = Some(WalkStop::EndOfStack);
+                None
+            }
+            Err(stop) if options.scan => match scan(memory, modules, &current, esp, options) {
+                Some(next) => Some((next, FrameKind::ScannedReturnAddress)),
+                None => {
+                    frame.stop = Some(WalkStop::ScanFoundNothing {
+                        after: Box::new(stop),
+                    });
+                    None
+                }
+            },
+            Err(stop) => {
+                frame.stop = Some(stop);
+                None
+            }
+        };
+        match next {
+            Some(_) if at_cap => {
+                frame.stop = Some(WalkStop::MaxFrames { max });
+                frames.push(frame);
+                return frames;
+            }
+            Some((next, next_how)) => {
+                frames.push(frame);
+                current = next;
+                how = next_how;
+            }
+            None => {
+                frames.push(frame);
+                return frames;
+            }
+        }
+    }
+}
+
+/// The caller of a context whose PC is at a 32-bit near `ret` (`ret`,
+/// `ret imm16`, prefixed or not, as in `rep ret`): `[esp]` is the return
+/// target and the caller's ESP is `esp + 4 + imm16`; EBP is untouched. The
+/// target is taken as the caller only when it directly follows a `call`.
+/// `None` when the PC is not at one (or its bytes cannot be read), when the
+/// target follows no call, and for
+/// the 16-bit-operand `ret` (`66 C3`), which pops two bytes and is not a
+/// call's return; `Some(Err)` when it is one and `[esp]` cannot be read.
+fn return_at_pc(
+    memory: &dyn MemoryTrait,
+    current: &ThreadContext,
+) -> Option<std::result::Result<ThreadContext, WalkStop>> {
+    // An instruction is at most 15 bytes; near the end of a mapping fewer
+    // are readable, and a `ret` needs at most a few of them.
+    let mut bytes = [0u8; 15];
+    let length = [15usize, 8, 4, 3, 1]
+        .into_iter()
+        .find(|&n| memory.read(current.rip, &mut bytes[..n]).is_ok())?;
+    let mut decoder = iced_x86::Decoder::with_ip(
+        32,
+        &bytes[..length],
+        current.rip,
+        iced_x86::DecoderOptions::NONE,
+    );
+    let instruction = decoder.decode();
+    let popped = match instruction.code() {
+        iced_x86::Code::Retnd => 0u64,
+        iced_x86::Code::Retnd_imm16 => u64::from(instruction.immediate16()),
+        _ => return None,
+    };
+    let esp = current.gpr[GPR_RSP];
+    let return_address = match memory.read_u32(esp) {
+        Ok(value) => u64::from(value),
+        Err(_) => return Some(Err(WalkStop::ReturnAddressUnreadable { rsp: esp })),
+    };
+    // The `ret` proves where control goes, not that it goes back to a
+    // caller: `push target; ret` is a jump, common in protected code. Only
+    // a target right after a `call` is taken as the caller; any other is
+    // left to the chain, which judges the frame by its own rules.
+    if !follows_a_call(memory, return_address, true) {
+        return None;
+    }
+    let mut next = current.clone();
+    next.rip = return_address;
+    next.gpr[GPR_RSP] = (esp + 4 + popped) & 0xFFFF_FFFF;
+    Some(Ok(next))
+}
+
+/// One link of the `EBP` chain, every rule of the module docs checked.
+fn frame_pointer_step(
+    memory: &dyn MemoryTrait,
+    modules: &dyn Fn(u64) -> Option<ModuleHit>,
+    current: &ThreadContext,
+    how: FrameKind,
+    stack: Option<(u64, u64)>,
+) -> std::result::Result<ThreadContext, WalkStop> {
+    let ebp = current.gpr[GPR_RBP] & 0xFFFF_FFFF;
+    let esp = current.gpr[GPR_RSP];
+    let invalid = |reason: &str| WalkStop::FramePointerInvalid {
+        ebp,
+        reason: reason.to_string(),
+    };
+    // A zero EBP the chain itself saved is its end: the thread's first
+    // frame (`RtlUserThreadStart`) starts the chain at zero. The context's
+    // own EBP is another matter: in a frame compiled without a frame pointer
+    // it is a scratch register, and zero one of its values, so there it is a
+    // named stop, never the natural end.
+    if ebp == 0 {
+        return Err(if how == FrameKind::FramePointerChain {
+            WalkStop::EndOfStack
+        } else {
+            // The context's own, or one a scanned frame carried over from
+            // the frame above: neither is a value the chain saved.
+            invalid(
+                "EBP is zero and not one the chain saved; code without a frame pointer can hold zero there as data",
+            )
+        });
+    }
+    if !ebp.is_multiple_of(4) {
+        return Err(invalid("it is not 4-aligned"));
+    }
+    if ebp < esp {
+        return Err(invalid("it is below the frame's stack pointer"));
+    }
+    if let Some((low, high)) = stack
+        && !(low <= ebp && ebp + 8 <= high)
+    {
+        return Err(invalid("its two slots are not on the thread's stack"));
+    }
+    let saved = memory
+        .read_u32(ebp)
+        .map_err(|_| WalkStop::ReturnAddressUnreadable { rsp: ebp })?;
+    let return_address = memory
+        .read_u32(ebp + 4)
+        .map_err(|_| WalkStop::ReturnAddressUnreadable { rsp: ebp + 4 })?;
+    let return_address = u64::from(return_address);
+    if return_address == 0 {
+        return Err(WalkStop::EndOfStack);
+    }
+    if modules(return_address).is_none() || !follows_a_call(memory, return_address, true) {
+        return Err(WalkStop::NotAfterACall {
+            address: return_address,
+        });
+    }
+    let saved = u64::from(saved);
+    if saved != 0 && saved <= ebp {
+        return Err(WalkStop::FramePointerInvalid {
+            ebp: saved,
+            reason: "the saved EBP does not climb above the frame that saved it".to_string(),
+        });
+    }
+    let mut next = current.clone();
+    next.rip = return_address;
+    next.gpr[GPR_RSP] = ebp + 8;
+    next.gpr[GPR_RBP] = saved;
+    Ok(next)
 }
 
 /// The host's lookup order: the module's `.pdata`, then the dynamic tables
@@ -732,22 +1010,29 @@ fn scan(
     rsp: u64,
     options: &CallStackOptions,
 ) -> Option<ThreadContext> {
+    let x86 = current.architecture() == ProcessArchitecture::X86;
+    let width: u64 = if x86 { 4 } else { 8 };
     for index in 0..MAX_SCAN_SLOTS as u64 {
-        let slot = rsp.checked_add(index.checked_mul(8)?)?;
+        let slot = rsp.checked_add(index.checked_mul(width)?)?;
         if let Some((_, high)) = options.stack
             && slot >= high
         {
             return None;
         }
-        let Ok(value) = memory.read_u64(slot) else {
+        let value = if x86 {
+            memory.read_u32(slot).map(u64::from)
+        } else {
+            memory.read_u64(slot)
+        };
+        let Ok(value) = value else {
             return None;
         };
-        if value == 0 || modules(value).is_none() || !follows_a_call(memory, value) {
+        if value == 0 || modules(value).is_none() || !follows_a_call(memory, value, x86) {
             continue;
         }
         let mut next = current.clone();
         next.rip = value;
-        next.gpr[GPR_RSP] = slot.checked_add(8)?;
+        next.gpr[GPR_RSP] = slot.checked_add(width)?;
         return Some(next);
     }
     None
@@ -756,8 +1041,8 @@ fn scan(
 /// Whether the bytes before `address` decode to a `call` that ends exactly
 /// at `address` — the lengths a call has on x64: `ff d0` (2), `ff 50 xx` /
 /// `41 ff d3` (3), `ff 14 24` … (3–4), `e8 rel32` (5), `ff 15 disp32` (6),
-/// `ff 94 24 disp32` (7).
-fn follows_a_call(memory: &dyn MemoryTrait, address: u64) -> bool {
+/// `ff 94 24 disp32` (7); the same lengths at x86, decoded at bitness 32.
+fn follows_a_call(memory: &dyn MemoryTrait, address: u64, x86: bool) -> bool {
     let Some(start) = address.checked_sub(7) else {
         return false;
     };
@@ -768,7 +1053,7 @@ fn follows_a_call(memory: &dyn MemoryTrait, address: u64) -> bool {
     (2..=7usize).any(|length| {
         let from = 7 - length;
         let mut decoder = iced_x86::Decoder::with_ip(
-            64,
+            if x86 { 32 } else { 64 },
             &bytes[from..],
             start + from as u64,
             iced_x86::DecoderOptions::NONE,

@@ -898,7 +898,8 @@ pub(crate) struct SearchPlan {
     /// A 32-bit process's recorded `\Windows\System32\` path is looked for
     /// under `\Windows\SysWOW64\` first ([`wow64_redirected`]). Set by the
     /// process snapshot of a 32-bit process only (task ARCH-AUDIT-2a1 fix
-    /// round 1, review B I3); the old view's search is pinned and does not.
+    /// round 1, review B I3), and since x86-parity B.1 by the old view
+    /// (`MinidumpLoader`'s disk search) of an x86 dump too.
     pub(crate) wow64_redirect: bool,
 }
 
