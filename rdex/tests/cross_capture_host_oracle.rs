@@ -493,7 +493,7 @@ mod host {
             evidence: DESKTOP_HEAP_EVIDENCE,
             written_by: "win32k, for every process on the desktop that creates or destroys a window or menu",
             cap_bytes: VOLATILE_CAP_DESKTOP_HEAP,
-            max_run_bytes: VOLATILE_MAX_RUN_MAPPED,
+            max_run_bytes: VOLATILE_MAX_RUN_DESKTOP_HEAP,
         },
         Volatile {
             rule: Rule::Shared(SharedRegion::UserHandleTable),
@@ -591,10 +591,20 @@ mod host {
     /// A page-late error confined to part of a region differs in
     /// proportionally fewer bytes. An error in under about a third of the
     /// USER table's committed pages would stay under its cap.
-    const DESKTOP_HEAP_EVIDENCE: &str = "the desktop heap (the unnamed read-only view holding a thread's Win32ClientInfo.pDeskInfo): win32k writes its window, menu and class objects for every process on the desktop. Measured 2026-10-17 over 30 runs each: 130 to 1,114 bytes idle, 76,054 to 174,182 beside a helper creating and destroying 500 windows, menus and brushes per round (184,079 at most in the 30 churn runs after this row), runs of at most 37 bytes";
+    const DESKTOP_HEAP_EVIDENCE: &str = "the desktop heap (the unnamed read-only view holding a thread's Win32ClientInfo.pDeskInfo): win32k writes its window, menu and class objects for every process on the desktop. Measured 2026-10-17 over 30 runs each: 130 to 1,114 bytes idle, 76,054 to 174,182 beside a helper creating and destroying 500 windows, menus and brushes per round (184,079 at most in the 30 churn runs after this row), runs of at most 37 bytes; one run of 400 bytes on 2026-12-10 with the owner at the desktop";
     const USER_TABLE_EVIDENCE: &str = "win32k's USER handle table (the unnamed read-only view holding user32!gSharedInfo.aheList): an entry is written for every USER object any process of the session creates or destroys. Measured 2026-10-17 over 30 runs each: 1 to 159 bytes idle, 2,754 to 12,207 beside the churn helper";
     const GDI_TABLE_EVIDENCE: &str = "win32k's GDI handle table (the unnamed read-only view at PEB.GdiSharedHandleTable): an entry is written for every GDI object any process of the session creates or deletes. Measured 2026-10-17 over 30 runs each: 0 to 129 bytes idle, 1,988 to 7,709 beside the churn helper";
     const VOLATILE_CAP_DESKTOP_HEAP: u64 = 256 * 1024;
+    /// The desktop heap's longest run: a page. The row's 256 was the shared
+    /// sections' limit, and the desktop heap broke it on 2026-12-10: one run
+    /// of 400 bytes, in the gate's `x64-populated-honest` capture, while the
+    /// owner worked at the desktop (a browser and a chat client open), with
+    /// win32k writing one object for another process whole. Here the limit
+    /// holds nothing out: an offset error in the desktop heap differs in
+    /// short runs and is red by the byte cap
+    /// (`an_offset_error_in_the_desktop_heap_is_red_despite_its_row`), and a
+    /// whole page served from the wrong place is past this limit too.
+    const VOLATILE_MAX_RUN_DESKTOP_HEAP: u64 = 4096;
     const VOLATILE_CAP_USER_TABLE: u64 = 20 * 1024;
     const VOLATILE_CAP_GDI_TABLE: u64 = 12 * 1024;
     /// The CFG bitmap (task XCAP-VOLATILE fix round 1, the controller's
