@@ -150,6 +150,15 @@ const MUTANTS_SCOPE: &[MutantsTarget] = &[
                   five tests, so a 16-bit OUT had quietly stopped being routable to a \
                   device hook while every other port form still passed",
     },
+    MutantsTarget {
+        path: "remu64/src/engine/instructions/mmx.rs",
+        slug: "mmx",
+        because: "a whole instruction family that went from refused to computing in one \
+                  task, on registers it shares with x87, so its routing is the risk: \
+                  the sweep's two real survivors were in the classifier that sends an \
+                  instruction here ahead of every dispatch, which the oracle cannot see \
+                  because a wrong route still lands on a correct handler",
+    },
 ];
 
 /// The fixed part of the `cargo mutants` invocation, with the argument for
@@ -279,8 +288,18 @@ fn a_run_that_generated_nothing(path: &str, generated: usize, dir: &Path) -> Opt
     ))
 }
 
-fn mutants_args(path: &str, out_dir: &Path) -> Vec<String> {
+/// `jobs` replaces [`MUTANTS`]' `-j 4` for one run. Four is the measured top
+/// of the curve on the Windows gate host; a host with less memory per core
+/// (the 29 GB Linux mini PC, where four jobs peak above 20 GB) runs fewer. The
+/// value changes how long a sweep takes, not what it measures: every mutant
+/// still builds and runs the same suite under the same profile and timeout.
+fn mutants_args(path: &str, out_dir: &Path, jobs: Option<u32>) -> Vec<String> {
     let mut args: Vec<String> = MUTANTS.iter().map(|s| (*s).to_string()).collect();
+    if let Some(jobs) = jobs
+        && let Some(at) = args.iter().position(|a| a == "-j")
+    {
+        args[at + 1] = jobs.to_string();
+    }
     args.push("--file".to_string());
     args.push(path.to_string());
     args.push("--output".to_string());
@@ -1006,10 +1025,20 @@ fn suggest_block(path: &str, counts: &Counts, missed: &[String]) -> String {
 /// `cargo xtask mutants [--recheck] [slug...]`.
 pub(crate) fn run_mutants(args: &[String]) -> ExitCode {
     let mut recheck = false;
+    let mut jobs: Option<u32> = None;
     let mut wanted: Vec<&str> = Vec::new();
-    for arg in args {
+    let mut args_iter = args.iter();
+    while let Some(arg) = args_iter.next() {
         match arg.as_str() {
             "--recheck" => recheck = true,
+            "--jobs" => match args_iter.next().and_then(|n| n.parse::<u32>().ok()) {
+                Some(n) if n > 0 => jobs = Some(n),
+                _ => {
+                    eprintln!("xtask: `--jobs` takes a positive number");
+                    usage();
+                    return ExitCode::from(2);
+                }
+            },
             other if other.starts_with('-') => {
                 eprintln!("xtask: `mutants` does not take `{other}`");
                 usage();
@@ -1114,7 +1143,7 @@ pub(crate) fn run_mutants(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
 
-            let args = mutants_args(target.path(), &out_dir);
+            let args = mutants_args(target.path(), &out_dir, jobs);
             eprintln!("$ cargo {}", args.join(" "));
             let started = Instant::now();
             let mut command = Command::new(&cargo);
@@ -1410,8 +1439,22 @@ mod tests {
     }
 
     #[test]
+    fn jobs_replaces_only_the_parallelism() {
+        let out = Path::new("target/mutants/evex");
+        let default = mutants_args(scope("evex").path, out, None);
+        let three = mutants_args(scope("evex").path, out, Some(3));
+        let at = default.iter().position(|a| a == "-j").unwrap();
+        assert_eq!(default[at + 1], "4");
+        assert_eq!(three[at + 1], "3");
+        let differing: Vec<usize> = (0..default.len())
+            .filter(|&i| default[i] != three[i])
+            .collect();
+        assert_eq!(differing, vec![at + 1], "{three:?}");
+    }
+
+    #[test]
     fn mutants_args_name_the_file_and_the_output_and_nothing_else_moves() {
-        let args = mutants_args(scope("evex").path, Path::new("target/mutants/evex"));
+        let args = mutants_args(scope("evex").path, Path::new("target/mutants/evex"), None);
         assert_eq!(args[0], "mutants");
         // Measured 2026-09-07: without this, a sweep spent 380 s copying the
         // `target/` directories of agent worktrees under `.claude/` — which

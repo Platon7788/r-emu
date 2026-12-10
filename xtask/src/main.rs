@@ -172,6 +172,9 @@ fn usage() {
          \x20             cargo xtask mutants evex         one file, by slug or path\n\
          \x20             cargo xtask mutants --recheck    re-compare the last run's\n\
          \x20                                              output without re-running it\n\
+         \x20             cargo xtask mutants --jobs 3 evex   fewer parallel mutants than\n\
+         \x20                                              the measured 4, on a host with\n\
+         \x20                                              less memory per core\n\
          \x20           A file the record accounts for with a `not-measured:` line\n\
          \x20           can be named too: a full run of it is how a sweep is started,\n\
          \x20           and --recheck of it answers with the recorded reason it has\n\

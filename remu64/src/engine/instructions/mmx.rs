@@ -703,8 +703,8 @@ mod lanes {
 
 #[cfg(test)]
 mod tests {
-    use super::has_an_mmx_form;
-    use iced_x86::{Code, OpCodeOperandKind};
+    use super::{has_an_mmx_form, is_mmx};
+    use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpCodeOperandKind};
 
     #[test]
     fn every_encoding_with_an_mm_operand_passes_the_mnemonic_filter() {
@@ -727,5 +727,53 @@ mod tests {
         // iced 1.22 has 140 such encodings; a much smaller count means the scan
         // stopped seeing them.
         assert!(seen >= 140, "{seen}");
+    }
+
+    /// The other direction: the filter admits nothing else. A filter that
+    /// admitted every mnemonic would still route correctly (`Op::of` hands a
+    /// non-MMX code back to the dispatch), so only this test sees it; it is
+    /// the cheap exit ahead of every executed instruction, and the mutation
+    /// sweep found it unpinned (2026-12-10).
+    #[test]
+    fn the_mnemonic_filter_admits_only_mnemonics_with_an_mmx_form() {
+        let mmx_form = |mnemonic: Mnemonic| {
+            matches!(mnemonic, Mnemonic::Emms | Mnemonic::Femms)
+                || Code::values().any(|code| {
+                    let op_code = code.op_code();
+                    code.mnemonic() == mnemonic
+                        && (0..op_code.op_count()).any(|i| {
+                            matches!(
+                                op_code.op_kind(i),
+                                OpCodeOperandKind::mm_reg
+                                    | OpCodeOperandKind::mm_rm
+                                    | OpCodeOperandKind::mm_or_mem
+                            )
+                        })
+                })
+        };
+        for mnemonic in Mnemonic::values() {
+            assert_eq!(
+                has_an_mmx_form(mnemonic),
+                mmx_form(mnemonic),
+                "{mnemonic:?}"
+            );
+        }
+    }
+
+    /// A mnemonic MMX shares with SSE is MMX only in its `MM` forms.
+    #[test]
+    fn an_sse_form_of_a_shared_mnemonic_is_not_mmx() {
+        let decode = |bytes: &[u8]| Decoder::new(64, bytes, DecoderOptions::NONE).decode();
+        for (bytes, mmx) in [
+            (&[0x0F, 0xFC, 0xC1][..], true),        // paddb mm0, mm1
+            (&[0x0F, 0xFC, 0x00][..], true),        // paddb mm0, [rax]
+            (&[0x66, 0x0F, 0xFC, 0xC1][..], false), // paddb xmm0, xmm1
+            (&[0x66, 0x0F, 0xFC, 0x00][..], false), // paddb xmm0, [rax]
+            (&[0x0F, 0x2A, 0x00][..], true),        // cvtpi2ps xmm0, [rax]
+            (&[0xF3, 0x0F, 0x2A, 0xC0][..], false), // cvtsi2ss xmm0, eax
+        ] {
+            let inst = decode(bytes);
+            assert_eq!(is_mmx(&inst), mmx, "{inst}");
+        }
     }
 }
