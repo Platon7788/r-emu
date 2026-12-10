@@ -100,7 +100,9 @@ use std::collections::{BTreeMap, BTreeSet};
 // host is x64, so this source walk still classifies them as portability arms.
 // Task ORACLE-CPU adds two test arms: `thread_clock::ThreadHandle`'s off-Windows
 // `this_thread` and `cycles`, which answer `None` where there is no cycle clock.
-const PORTABILITY_ARMS: (usize, usize) = (5, 49);
+// x86-parity A.1 adds one test arm: `int_vector_host_oracle.rs`'s off-host
+// skip notice (2026-12-10).
+const PORTABILITY_ARMS: (usize, usize) = (5, 50);
 
 /// `#[cfg(doc)]` sites, measured the same day.
 const DOC_ONLY_ARMS: usize = 1;
