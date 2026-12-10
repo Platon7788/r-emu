@@ -740,7 +740,11 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-10, engine 03e3f1d5 + the MMX #MF fix for the CVTPI2PS/PD memory forms (task MMX 1.3), rustc 1.100.1 (20ddd0171 2026-11-25); re-taken, see the 2026-12-10 note
-engine-digest: 60cfdbb521515b33 57
+engine-digest: 83dfe7109bde802f 57
+note: 2026-12-10, the gate's finding on the change below: only an access that
+note: ends exactly at 2^64 takes the new top-page path; one that wraps past it
+note: is refused by `region_end` as before. A branch taken only after a failed
+note: `checked_add`, never on the measured path: the numbers below stand.
 note: 2026-12-10, same change as below plus one constant respelled for
 note: clippy (`u64::MAX & !(PS - 1)` -> `!(PS - 1)`, the same value): the
 note: numbers below stand.

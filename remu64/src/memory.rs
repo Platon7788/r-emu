@@ -383,6 +383,13 @@ impl MemoryRegion {
 /// Restate a fault met in the part of an access below the top page against
 /// the whole access, `len` bytes from `addr`, whose end is 2^64 and so has no
 /// `u64` to give [`restate_fault`].
+/// Whether `addr..addr + len` ends exactly at 2^64, its last byte `u64::MAX`:
+/// the one access whose end a `u64` cannot hold and that is still a real
+/// access. One that runs further wraps, and stays refused by `region_end`.
+fn ends_on_the_top_byte(addr: u64, len: usize) -> bool {
+    u128::from(addr) + len as u128 == 1u128 << 64
+}
+
 fn with_size_to_the_top(error: EmulatorError, addr: u64, len: usize) -> EmulatorError {
     let size_from = |address: u64| len - (address - addr) as usize;
     match error {
@@ -2028,7 +2035,10 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         fill: impl Fn(usize, &mut [u8]),
     ) -> Result<()> {
         let Some(access_end) = addr.checked_add(len as u64) else {
-            return self.refuse_write_to_the_top(addr, len);
+            if ends_on_the_top_byte(addr, len) {
+                return self.refuse_write_to_the_top(addr, len);
+            }
+            return region_end(addr, len, "write").map(|_| ());
         };
         self.commit_guest_write(addr, access_end, len, fill)?;
         self.mark_watch(addr, access_end, true);
@@ -2406,7 +2416,10 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         // is 2^64 itself, an access that ends on the top byte, and that is
         // not a refusal but a read of the top page (`read_to_the_top`).
         let Some(read_end) = addr.checked_add(buf.len() as u64) else {
-            return self.read_to_the_top(addr, buf);
+            if ends_on_the_top_byte(addr, buf.len()) {
+                return self.read_to_the_top(addr, buf);
+            }
+            return region_end(addr, buf.len(), "read").map(|_| ());
         };
 
         while offset < buf.len() {

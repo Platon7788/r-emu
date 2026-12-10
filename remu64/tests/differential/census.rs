@@ -3844,7 +3844,8 @@ fn hand_written_census() -> &'static HandWritten {
 /// Includes the new gather partial-state, x87 fault FIP, and fetch geometry suites.
 /// 179 with `tests/x87_host_matrix.rs`.
 /// 180 with `tests/x87_testfloat_test.rs` (task x87 4.2), raised in the commit that adds it.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 180;
+/// 181 with `tests/fault_leaves_state_test.rs` (review of task 1.2, 2026-12-10).
+const HAND_WRITTEN_BINARY_FLOOR: usize = 181;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
