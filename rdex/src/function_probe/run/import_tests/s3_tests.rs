@@ -324,11 +324,15 @@ fn t_p1_peb_refusal_keeps_the_field_and_instruction_including_nested_calls() {
 fn fatal_and_unbound_syscall_records_survive_nested_runs() {
     for wide in [false, true] {
         for nested in [false, true].into_iter().filter(|nested| wide || !nested) {
-            for fatal in [false, true] {
+            // A 32-bit guest has no system-call instruction: `SYSCALL` is
+            // `#UD` there and `INT 0x80` an access violation, as on the host
+            // (`int_vector_host_oracle.rs`). Its system calls go through
+            // `Wow64Transition`, so only the fatal half runs at x86.
+            for fatal in [false, true].into_iter().filter(|fatal| wide || *fatal) {
                 let code = if fatal {
                     vec![0xb9, 2, 0, 0, 0, 0xcd, 0x29, 0xc3]
                 } else {
-                    vec![0xb8, 0xad, 0xde, 0, 0, 0xcd, 0x80, 0xc3]
+                    vec![0xb8, 0xad, 0xde, 0, 0, 0x0f, 0x05, 0xc3]
                 };
                 let (p, table) = if nested {
                     filter_environment_code(&code)
@@ -639,7 +643,7 @@ fn owned_run_clears_fatal_and_syscall_records_without_snapshot_restore() {
         let code = if fatal {
             vec![0xb9, 2, 0, 0, 0, 0xcd, 0x29, 0xc3]
         } else {
-            vec![0xb8, 0xad, 0xde, 0, 0, 0xcd, 0x80, 0xc3]
+            vec![0xb8, 0xad, 0xde, 0, 0, 0x0f, 0x05, 0xc3]
         };
         let p = file(true, &imports(true, &[]), code);
         let mut executor = FunctionExecutor::new(&p).unwrap();

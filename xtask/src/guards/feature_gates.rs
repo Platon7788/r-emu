@@ -181,6 +181,10 @@ const NOT_A_MODULE: &[(&str, &str)] = &[
         "the 32-bit child import_terminator_host_oracle cross-compiles with its own rustc call",
     ),
     (
+        "rdex/tests/win32_fixture/int_vector.rs",
+        "the fixture int_vector_host_oracle cross-compiles for both widths with its own rustc calls",
+    ),
+    (
         "rdex/tests/win32_fixture/join32.rs",
         "the 32-bit fixture win32_join_oracle cross-compiles with its own rustc call",
     ),

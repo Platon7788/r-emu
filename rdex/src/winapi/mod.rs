@@ -262,6 +262,7 @@ mod threads;
 mod timers;
 pub mod tls;
 pub mod trampoline;
+mod traps;
 mod units;
 pub mod unwind;
 mod variants;
@@ -348,55 +349,12 @@ pub use virtual_memory::{
 
 /// The interrupt number remu64 reports for `SYSCALL`.
 ///
-/// remu64 routes `SYSCALL` through `on_interrupt` with `0x80` — a Linux-ism
-/// baked into the engine rather than a Windows fact. A literal `INT 0x80` in
-/// dumped Windows code would land here too; that is vanishingly rare and, if it
-/// happens, being told the RAX value was not a syscall number is a better
-/// outcome than the instruction doing nothing.
+/// remu64 routes `SYSCALL` through `on_interrupt` with `0x80`. That is the
+/// engine's convention, not a Windows fact. A literal `INT 0x80` arrives with
+/// the same number, and Windows answers it like any other gate, with an
+/// access violation. [`traps`] tells the two apart by the instruction's last
+/// two bytes.
 const SYSCALL_INTERRUPT: u64 = 0x80;
-
-/// `INT 0x29` — `__fastfail`, the x64 fail-fast path.
-///
-/// The compiler emits `mov ecx, <code>; int 0x29` for `__fastfail(code)`, and
-/// the CRT and every `/GS` and CFG check reach it. It is not a service request:
-/// the kernel raises `STATUS_STACK_BUFFER_OVERRUN` and the process is gone. See
-/// [`FATAL_INTERRUPTS`] for why that has to end the run.
-const FAST_FAIL_INTERRUPT: u64 = 0x29;
-
-/// `INT 0x2D` — the kernel debug-service interrupt (`DebugService`).
-///
-/// `DbgBreakPoint`-adjacent code, `DbgUiRemoteBreakin`, and a great deal of
-/// anti-debug uses it. With no debugger attached — and there is none here —
-/// it raises an unhandled `STATUS_BREAKPOINT` and the process dies.
-const DEBUG_SERVICE_INTERRUPT: u64 = 0x2D;
-
-/// `INT3` — the breakpoint trap, `STATUS_BREAKPOINT` to a guest with no
-/// debugger attached. See [`exceptions`].
-const BREAKPOINT_INTERRUPT: u64 = 3;
-
-/// Interrupts that mean the process deliberately ended, with what to call each.
-///
-/// An `INT` this layer does not recognise stays the no-op it has always been,
-/// because a stray `INT3` in dumped code is a debugger breakpoint rather than a
-/// kernel transition. These two are not that: on Windows the instruction is the
-/// last one the thread executes. Stepping over it and carrying on produces a
-/// return value from a function that, on the real machine, never returned —
-/// precisely the quiet wrong answer this layer exists to remove.
-///
-/// Each row also carries the register holding that vector's argument, because
-/// it is not the same register twice: `__fastfail(code)` compiles to
-/// `mov ecx, <code>; int 0x29`, so its fail-fast code is in ECX, while
-/// `INT 0x2D` takes its debug-service index in EAX. Printing RCX for both
-/// would put an unrelated value in half the diagnostics.
-const FATAL_INTERRUPTS: [(u64, &str, Register, &str); 2] = [
-    (FAST_FAIL_INTERRUPT, "__fastfail", Register::RCX, "RCX"),
-    (
-        DEBUG_SERVICE_INTERRUPT,
-        "the kernel debug service",
-        Register::RAX,
-        "RAX",
-    ),
-];
 
 /// Where a guest's call trapped, as `invoke` hands it to a handler: the
 /// stack pointer on entry, the trampoline slot (zero for a `SYSCALL`, which
@@ -1603,9 +1561,12 @@ impl WindowsEnvironment {
     /// the run naming itself, as the process would have ended. A caller
     /// that wants the old no-op — tracing a dump littered with a debugger's
     /// breakpoints — asks for it with [`keep_int3_as_no_op`](Self::keep_int3_as_no_op).
-    /// `INT 0x29` (`__fastfail`) and `INT 0x2D` (the kernel debug service)
-    /// are not requests for a service but the thread's last instruction,
-    /// and end the run naming themselves. Any other `INT` is left alone.
+    /// `INT 0x29` (`__fastfail`) is the thread's last instruction and ends
+    /// the run naming itself. `SYSCALL`, and `INT 0x2E` at x64, are system
+    /// services. Every other `INT n` raises what Windows raises for it, at
+    /// both widths: an access violation for most vectors, and a breakpoint,
+    /// an integer overflow, an assertion failure or an illegal instruction
+    /// for the rest. The measured table is in `traps.rs`.
     ///
     /// The guest calls the dispatcher makes run with no hooks besides this
     /// environment's; [`on_interrupt_with`](Self::on_interrupt_with) is the
@@ -1650,66 +1611,69 @@ impl WindowsEnvironment {
             return self.service_trampoline(engine, site, rest);
         }
 
-        if interrupt == BREAKPOINT_INTERRUPT {
-            // `STATUS_BREAKPOINT`: `ExceptionAddress` on the `int3` **and
-            // the context's `Rip` on it too** — the kernel takes the trap's
-            // return address back by one, so a handler that advances `Rip`
-            // by one lands on the byte after the `int3`. Measured against
-            // the host's record 2026-09-18 (`tests/seh_host_oracle.rs`);
-            // the controller's brief had `Rip` past the `int3`, and the
-            // host overruled it. One parameter, `BREAKPOINT_BREAK` (0):
-            // the kernel's `KiBreakpointTrap` sets `NumberParameters = 1`
-            // (measured). Dispatched here, inside the hook — a run rdex owns
-            // reports an unhandled one typed through `run_guest`, a plain
-            // `execute_with_hooks` run as this hook's error — unless the
-            // caller asked for the pre-dispatcher no-op.
-            if self.state.exceptions.int3_is_no_op {
-                return Ok(());
+        let is_syscall = interrupt == SYSCALL_INTERRUPT && size >= 2 && {
+            let mut tail = [0u8; 2];
+            engine.memory.read(rip.wrapping_sub(2), &mut tail).is_ok() && tail == [0x0F, 0x05]
+        };
+        let eax = engine.try_reg_read(Register::RAX)? as u32;
+        let trap = traps::TrapSite {
+            vector: interrupt,
+            start: site,
+            next: rip,
+            is_syscall,
+        };
+        match traps::answer(self.is_x86(), trap, eax) {
+            traps::TrapAnswer::Raise {
+                code,
+                address,
+                pc,
+                information,
+            } => {
+                // Every vector but `__fastfail` and the service gates is an
+                // exception to the thread's own handlers (see [`traps`] for
+                // the measured table). One nothing handles ends the run
+                // typed: through `run_guest` in a run rdex owns, or as this
+                // hook's error on a plain `execute_with_hooks` run. A caller
+                // that asked for the pre-dispatcher no-op keeps it for the
+                // breakpoint forms only.
+                if code == exceptions::STATUS_BREAKPOINT
+                    && interrupt == 3
+                    && self.state.exceptions.int3_is_no_op
+                {
+                    return Ok(());
+                }
+                let mut record = ExceptionRecord::new(code, 0, address);
+                record.information = information;
+                let mut context = self.capture(engine)?;
+                context.rip = pc;
+                let flags = self.hardware_exception_context_flags();
+                self.dispatch_from_hook(engine, rest, record, context, flags)
             }
-            // The same on x86 (`tests/seh32_host_oracle.rs`, the same day):
-            // address and `Eip` on the `int3`, one parameter, the context's
-            // flags the architecture's hardware-exception set.
-            let mut record = ExceptionRecord::new(exceptions::STATUS_BREAKPOINT, 0, site);
-            record.information = vec![0];
-            let mut context = self.capture(engine)?;
-            context.rip = site;
-            let flags = self.hardware_exception_context_flags();
-            return self.dispatch_from_hook(engine, rest, record, context, flags);
-        }
-
-        if let Some(&(_, what, arg_register, arg_name)) = FATAL_INTERRUPTS
-            .iter()
-            .find(|&&(vector, ..)| vector == interrupt)
-        {
-            // Which register carries the argument depends on the vector —
-            // `__fastfail`'s code is in RCX, the debug service's index in RAX
-            // — so the table says which, rather than this naming one and being
-            // wrong for the other half.
-            let arg = engine.try_reg_read(arg_register)?;
-            self.state.run_records.fatal = Some(probe_assist::FatalInterrupt {
-                vector: interrupt,
-                code: arg,
-                site,
-            });
-            return Err(EmulatorError::HookError(format!(
-                "INT {:#04x} ({}) at {:#x}, {} = {:#x}: the code under analysis deliberately \
-                 ended the process here. On Windows this instruction does not return, so \
-                 continuing past it would produce a result the real thread never reached.",
-                interrupt, what, site, arg_name, arg
-            )));
-        }
-
-        if interrupt == SYSCALL_INTERRUPT {
-            let number = engine.try_reg_read(Register::RAX)?;
-            #[cfg(feature = "emulate")]
-            if !self.syscalls.contains_key(&number) && self.enters_service(engine, number)? {
-                return Ok(());
+            traps::TrapAnswer::FastFail => {
+                // `__fastfail(code)` compiles to `mov ecx, <code>; int 0x29`.
+                // The process is gone on Windows, so continuing past it would
+                // produce a result the real thread never reached.
+                let code = engine.try_reg_read(Register::RCX)?;
+                self.state.run_records.fatal = Some(probe_assist::FatalInterrupt {
+                    vector: interrupt,
+                    code,
+                    site,
+                });
+                Err(EmulatorError::HookError(format!(
+                    "INT 0x29 (__fastfail) at {site:#x}, RCX = {code:#x}: the code under analysis deliberately ended the process here. On Windows this instruction does not return, so continuing past it would produce a result the real thread never reached."
+                )))
             }
-            let status = self.dispatch_syscall_at(engine, number, site)?;
-            engine.try_reg_write(Register::RAX, status)?;
+            traps::TrapAnswer::SystemService => {
+                let number = engine.try_reg_read(Register::RAX)?;
+                #[cfg(feature = "emulate")]
+                if !self.syscalls.contains_key(&number) && self.enters_service(engine, number)? {
+                    return Ok(());
+                }
+                let status = self.dispatch_syscall_at(engine, number, site)?;
+                engine.try_reg_write(Register::RAX, status)?;
+                Ok(())
+            }
         }
-
-        Ok(())
     }
 
     /// Run the API whose slot is at `site`, then return to the caller.

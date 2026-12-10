@@ -1561,32 +1561,48 @@ fn a_fastfail_ends_the_run_naming_the_vector() {
 }
 
 #[test]
-fn the_kernel_debug_service_interrupt_ends_the_run_naming_the_vector() {
+fn the_kernel_debug_service_raises_what_the_x64_host_raises_for_its_index() {
+    // `INT 0x2D` with EAX = 3 (`BREAKPOINT_LOAD_SYMBOLS`) at x64 is an
+    // access violation one byte past the next instruction, with parameters
+    // `[1, EAX]`, whatever RCX holds (measured 2026-12-10; the full table is
+    // `int_vector_host_oracle.rs`). It is not the end of the process: nothing
+    // handles it here, so the run ends naming the exception. RCX holds a
+    // decoy, so a record built from the wrong register shows up as 0xdead.
     let mut executor = executor();
 
     let body = assemble(|a| {
-        // `INT 0x2D` takes its service index in EAX, not ECX. RCX is loaded
-        // with a decoy so a diagnostic that prints the wrong register prints a
-        // visibly wrong number rather than an accidentally right one.
         a.mov(ecx, 0xdeadu32)?;
-        a.mov(eax, 3u32)?; // BREAKPOINT_PRINT
+        a.mov(eax, 3u32)?;
         a.int(0x2du32)?;
         a.ret()
     });
 
     let error = run(&mut executor, &body).unwrap_err().to_string();
     assert!(
-        error.contains("debug service") && error.contains("0x2d"),
-        "INT 0x2D raises an unhandled breakpoint with no debugger attached, so it must end the \
-         run, but the error said: {}",
-        error
+        error.contains("unhandled exception STATUS_ACCESS_VIOLATION")
+            && error.contains(&format!("at {:#x}", CODE + 10 + 2 + 1))
+            && !error.contains("0xdead"),
+        "INT 0x2D with EAX = 3 at x64 is an access violation at the byte after the next instruction, but the error said: {error}"
     );
-    assert!(
-        error.contains("RAX = 0x3") && !error.contains("0xdead"),
-        "the debug service's index lives in EAX, so the diagnostic must report RAX and not RCX, \
-         but the error said: {}",
-        error
-    );
+}
+
+#[test]
+fn the_kernel_debug_service_is_a_breakpoint_a_handler_can_continue_past() {
+    // For any other index it is `STATUS_BREAKPOINT` with the PC on the next
+    // instruction, which is where a handler that advances the PC by one
+    // lands one byte further on: this body puts a `ret` two bytes on, after
+    // a `nop` the handler steps over.
+    let mut executor = executor();
+    install_int3_handler(&mut executor);
+
+    let body = assemble(|a| {
+        a.mov(eax, 0x1234u32)?;
+        a.int(0x2du32)?;
+        a.nop()?;
+        a.ret()
+    });
+
+    assert_eq!(run(&mut executor, &body).unwrap(), 0x1234);
 }
 
 /// The vectored handler the two `int3` tests register: with `rcx` an
@@ -1656,8 +1672,8 @@ fn an_int3_outside_the_trampoline_page_is_status_breakpoint_to_the_guests_handle
 fn an_int3_nothing_handles_ends_the_run_naming_it() {
     // The falsifier for the one above: without a handler the process would
     // have died on Windows, and the run ends naming the breakpoint rather
-    // than stepping over it — with the two vectors that end a process
-    // outright (`INT 0x29`, `INT 0x2D`) still ending it by their own names.
+    // than stepping over it, with `INT 0x29`, which ends a process outright,
+    // still ending it by its own name.
     let mut executor = executor();
 
     let body = assemble(|a| {

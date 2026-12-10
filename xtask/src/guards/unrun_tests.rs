@@ -87,9 +87,9 @@ const TEST_FILES_FLOOR: usize = 500;
 /// `#[test]`s admitted as portability arms (`cfg(not(all(windows,
 /// target_arch = "x86_64")))` and the like: off on the gate host whatever
 /// the features, through target atoms alone): 37 host-oracle skip notices
-/// on 2026-11-03. Pinned exactly, so a new arm is a reviewed one-line diff
-/// (review D LOW-1).
-const PORTABILITY_TESTS: usize = 37;
+/// on 2026-11-03, 38 since `int_vector_host_oracle.rs` (2026-12-10). Pinned
+/// exactly, so a new arm is a reviewed one-line diff (review D LOW-1).
+const PORTABILITY_TESTS: usize = 38;
 
 // ------------------------------------------------------------- manifests
 

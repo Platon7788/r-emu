@@ -292,6 +292,9 @@ pub const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
 /// `STATUS_BAD_STACK`: an `EXCEPTION_REGISTRATION_RECORD` outside the
 /// thread's stack, or misaligned, met by the x86 dispatcher's chain walk.
 pub const STATUS_BAD_STACK: u32 = 0xC000_028F;
+/// `STATUS_ASSERTION_FAILURE`: `INT 0x2C` (`__int2c`), at both widths
+/// (measured 2026-12-10).
+pub const STATUS_ASSERTION_FAILURE: u32 = 0xC000_0420;
 /// `STATUS_FLOAT_DIVIDE_BY_ZERO`: x87 `#Z`.
 pub const STATUS_FLOAT_DIVIDE_BY_ZERO: u32 = 0xC000_008E;
 /// `STATUS_FLOAT_INEXACT_RESULT`: x87 `#P`.
@@ -1436,10 +1439,12 @@ impl ExceptionState {
 /// — the last `on_code` address — and `rip` the engine's instruction
 /// pointer as the error left it (on the instruction for a refused access, a
 /// decode-time or a fetch fault; possibly past it for the others). Every row is measured
-/// except `#OF` (`into`, 32-bit only, `STATUS_INTEGER_OVERFLOW`) and the
-/// `#UD` of `syscall` outside 64-bit mode (`STATUS_ILLEGAL_INSTRUCTION`),
-/// which are the SDM's until a 32-bit case measures them — neither host
-/// oracle has an `into` or a compat-mode `syscall` row; see the module docs.
+/// except the `#UD` of `syscall` outside 64-bit mode
+/// (`STATUS_ILLEGAL_INSTRUCTION`), which is the SDM's until a 32-bit case
+/// measures it. `#OF` (`into` with OF set, 32-bit only) was measured
+/// 2026-12-10 (`int_vector_host_oracle.rs`): `STATUS_INTEGER_OVERFLOW`,
+/// no parameters, the address on the `into`, and the context's PC on the
+/// next instruction, which the dispatcher sets.
 pub fn record_for_fault(
     error: &EmulatorError,
     fault_site: u64,
@@ -2105,7 +2110,7 @@ impl ChainWalk {
 impl WindowsEnvironment {
     /// Whether this guest is 32-bit: the `FS:[0]` chain, four-byte records
     /// and the x86 `CONTEXT` throughout the dispatcher.
-    fn is_x86(&self) -> bool {
+    pub(super) fn is_x86(&self) -> bool {
         self.layout.architecture() == ProcessArchitecture::X86
     }
 
@@ -3529,9 +3534,9 @@ impl WindowsEnvironment {
                             "{purpose}: execution reached {rip:#x}, a return sentinel that is not this run's ({until:#x}) — the guest returned through a frame that belongs to another run, which is what an unwind past a handler's own frames looks like: {error}"
                         ))));
                     }
-                    let site = match last_instruction {
-                        Some((address, _)) => address,
-                        None => rip,
+                    let (site, length) = match last_instruction {
+                        Some((address, length)) => (address, Some(length)),
+                        None => (rip, None),
                     };
                     let record = record_for_fault(&error, site, rip)
                         .or_else(|| x87_record(&error, site, &engine.cpu.fpu));
@@ -3543,6 +3548,14 @@ impl WindowsEnvironment {
                     // faulting instruction.
                     let mut context = self.capture(engine)?;
                     context.rip = record.address;
+                    // `#OF` is a trap: the record names `into`, but the
+                    // context's PC is on the next instruction (measured in
+                    // a WoW64 process 2026-12-10, `int_vector_host_oracle.rs`).
+                    if let (EmulatorError::FaultsInUserMode(what), Some(length)) = (&error, length)
+                        && what.contains("(#OF trap)")
+                    {
+                        context.rip = site.wrapping_add(length as u64);
+                    }
                     if let EmulatorError::UnmappedMemory {
                         kind: AccessKind::Fetch,
                         ..
