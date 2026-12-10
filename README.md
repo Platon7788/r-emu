@@ -275,7 +275,7 @@ authoritative answer to "is *this* encoding covered" is the census, not this sen
 where 64-bit mode reads a REX prefix, `ARPL` where it reads `MOVSXD`, and an absolute `disp32`
 where it reads RIP-relative. Only a minority of the suite runs a case in `Mode32` — tests, cases,
 and `CODE32` rows with a case of their own: <!-- census:mode32_tests -->65<!-- /census --> / <!-- census:mode32_cases -->692<!-- /census --> / <!-- census:code32_covered -->588<!-- /census --> of <!-- census:code32_total -->2301<!-- /census --> on
-<!-- census:differential_census_measured -->2026-12-09<!-- /census -->. The rest is twin-covered: the *same* handler, proven in 64-bit mode and then probed in
+<!-- census:differential_census_measured -->2026-12-10<!-- /census -->. The rest is twin-covered: the *same* handler, proven in 64-bit mode and then probed in
 both modes from identical state, which is counted and floored apart from coverage.
 
 ```bash
