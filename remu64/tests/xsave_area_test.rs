@@ -213,15 +213,37 @@ fn this_hosts_xsave_writes_only_xstate_bv() {
         return;
     }
     let mut area = HostArea([FILL; 1024]);
-    // SAFETY: XSAVE64 writes at most the enumerated area size at the pointer
-    // it is given — far inside this 1 KiB, 64-byte-aligned buffer — and reads
-    // no other memory. EDX:EAX is the request mask.
+    // `XSTATE_BV[i]` is `XINUSE[i] AND RFBM[i]`: a component still in its
+    // initial configuration may be saved with its bit clear. Windows starts a
+    // thread with FCW 0x27F, so x87 is never initial there and both bits read
+    // set; Linux starts it at 0x37F, and an AMD Zen 5 then clears bit 0. So
+    // the expectation is this thread's own XINUSE, read by `XGETBV(1)` in the
+    // same asm block as the save, where the host offers it (CPUID 0Dh.1 EAX
+    // bit 2), and "both set" where it does not.
+    let has_xinuse = host_cpuid(0x0D, 1).0 & 0b100 != 0;
+    let xinuse: u32;
+    // SAFETY: XGETBV with ECX=1 is executed only when CPUID says it exists
+    // and reads only a register. XSAVE64 writes at most the enumerated area
+    // size at the pointer it is given — far inside this 1 KiB, 64-byte-aligned
+    // buffer — and reads no other memory. EDX:EAX is the request mask.
     unsafe {
         std::arch::asm!(
+            "mov {x:e}, 3",
+            "test {has:e}, {has:e}",
+            "jz 2f",
+            "mov ecx, 1",
+            "xgetbv",
+            "mov {x:e}, eax",
+            "2:",
+            "mov eax, 3",
+            "xor edx, edx",
             "xsave64 [{p}]",
             p = in(reg) area.0.as_mut_ptr(),
-            in("eax") 3u32,
-            in("edx") 0u32,
+            has = in(reg) u32::from(has_xinuse),
+            x = out(reg) xinuse,
+            out("eax") _,
+            out("ecx") _,
+            out("edx") _,
             options(nostack),
         );
     }
@@ -230,8 +252,8 @@ fn this_hosts_xsave_writes_only_xstate_bv() {
 
     assert_eq!(
         xstate_bv & 0x3,
-        0x3,
-        "the requested components' bits must be set"
+        u64::from(xinuse) & 0x3,
+        "the requested components' bits are XINUSE AND RFBM"
     );
     assert_eq!(
         xstate_bv & !0x3u64,
