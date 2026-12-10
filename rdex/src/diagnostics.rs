@@ -317,6 +317,10 @@
 //! | `PE0347` | `probe-stopped-at-unbound-slot` | Note | `function_probe` — a dump IAT slot whose original target is outside every module, at no export, or an export that jumps out of its module (`StoppedAtUnboundSlot`): the slot, the target and the reason, no name (task R21) |
 //! | `PE0348` | `probe-module-unreadable` | Degraded | `function_probe` — module headers, exports or IAT could not be read; that module contributes no exports or own-IAT slots (task R21 S2 fix) |
 //! | `PE0349` | `probe-shim-refused` | Note | `function_probe` — a shim refused input outside its model; structured API and reason (task R21 S7 fix) |
+//! | `PE0378` | `pdb-not-found` | Degraded | [`DiskImageOptions::find_pdb`](crate::disk_image::DiskImageOptions::find_pdb) found no PDB of the image's `RSDS` identity in the local stores; the entry names every place looked and what each held (task PDB-STORE) |
+//! | `PE0379` | `pdb-identity-mismatch` | Degraded | a PDB at the store path of the image's key is another build's: its own GUID or age (information stream, DBI header) is not the image's; it is passed over (task PDB-STORE) |
+//! | `PE0380` | `pdb-unreadable` | Degraded | a file at the store path is not an MSF 7.00 PDB, or its superblock, stream directory or information stream is damaged; it is passed over (task PDB-STORE) |
+//! | `PE0381` | `pdb-compressed` | Degraded | the store holds the PDB as a cabinet (`.pd_`); rdex does not expand it (task PDB-STORE) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -902,6 +906,14 @@ pub const X86_PROMOTION_ROUNDS_CEILING: &str = "PE0375";
 pub const X86_DISCOVERY_NO_RELOCATIONS: &str = "PE0376";
 /// `PE0377`: accepted relocated starts may be dispatch case labels.
 pub const X86_DISPATCH_LABEL_STARTS: &str = "PE0377";
+/// `PE0378`: no PDB of the image's identity in the local stores.
+pub const PDB_NOT_FOUND: &str = "PE0378";
+/// `PE0379`: a PDB at the image's store path is another build's.
+pub const PDB_IDENTITY_MISMATCH: &str = "PE0379";
+/// `PE0380`: a file at the image's store path is not a readable PDB.
+pub const PDB_UNREADABLE: &str = "PE0380";
+/// `PE0381`: the store holds the PDB compressed (`.pd_`).
+pub const PDB_COMPRESSED: &str = "PE0381";
 /// `PE0114`.
 pub const FUNCTION_DISCOVERY_SUMMARY: &str = "PE0114";
 /// `PE0115`.
@@ -2789,6 +2801,26 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: X86_DISPATCH_LABEL_STARTS,
         name: "x86-dispatch-label-starts",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PDB_NOT_FOUND,
+        name: "pdb-not-found",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PDB_IDENTITY_MISMATCH,
+        name: "pdb-identity-mismatch",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PDB_UNREADABLE,
+        name: "pdb-unreadable",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PDB_COMPRESSED,
+        name: "pdb-compressed",
         severities: &[Severity::Degraded],
     },
 ];

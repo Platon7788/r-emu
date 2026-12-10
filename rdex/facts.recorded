@@ -1156,3 +1156,7 @@ baseline: a66af227d1349bd04413115ceb151c720090a762
 + pe_rich::RichHeader
 + pe_rich::RichToolKind
 + pe_security::SecurityFeatures
+
+version 55 additive 2026-12-10 (task PDB-STORE, asked by VectRE: a module's PDB from the local symbol stores and _NT_SYMBOL_PATH's local directories through DiskImageOptions::find_pdb, held to the image's RSDS identity by rdex's own bounded MSF reader)
+baseline: a66af227d1349bd04413115ceb151c720090a762
++ pdb_store::FoundPdb

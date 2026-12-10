@@ -550,8 +550,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 54);`.
-pub const FACTS_VERSION: u32 = 54;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 55);`.
+pub const FACTS_VERSION: u32 = 55;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -705,6 +705,9 @@ pub use crate::minidump_modules::{
     DiskImageOptions, DiskImageOutcome, DiskImageRefusal, DumpWithDiskImages, IdentityCheck,
     RecordedPathShape,
 };
+// A module's PDB from the same local stores, held to its RSDS identity
+// (task PDB-STORE): `DiskImageOptions::find_pdb` answers with it.
+pub use crate::pdb_store::FoundPdb;
 
 // ── Process: what a dump (or any process source) answers ───────────────────
 pub use crate::process_trait::{
