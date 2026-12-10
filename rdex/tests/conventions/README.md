@@ -19,7 +19,15 @@ each other.
 | `fpc-x64.dll` | Free Pascal 3.2.2, win64 | Win64, vectorcall |
 
 Every signature mixes every argument into its result, so code that drops or
-misplaces an argument gets a different answer. The `.c` and `.pas` files are
+misplaces an argument gets a different answer.
+
+**How far the truth is checked.** Each row's convention is what its source
+declared, and the test checks it only through the export name. For the
+decorated exports (clang x86 and x64, Watcom) the decoration proves the
+convention and the argument bytes. For the undecorated ones (MinGW x86 with
+`--kill-at`, MinGW x64, Free Pascal) the test proves the export exists and no
+more. A behavioural check, calling each export natively with known
+arguments, comes before rdex's inference is measured against this table. The `.c` and `.pas` files are
 the sources the DLLs were built from.
 
 **Rebuilding.** Run `python3 gen.py out` on a host that has these toolchains:
@@ -28,8 +36,12 @@ the sources the DLLs were built from.
 - Open Watcom (`WATCOM`, `PATH` and `INCLUDE` set as its `owsetenv.sh` sets them);
 - the Free Pascal cross compilers `ppcross386` and `ppcrossx64` with their win32 and win64 units, found through `FPC_CROSS_LIB`.
 
-**Licences.** The code is ours. The runtime pieces the toolchains link in are
-redistributable in binary form: libgcc under the GCC Runtime Library
-Exception, the Open Watcom runtime under the Sybase Open Watcom Public
-License, and the Free Pascal RTL under the LGPL with its static-linking
-exception.
+**Licences.** The code is ours. The toolchains link runtime pieces in, and
+as we understand them each allows redistribution in binary form:
+- libgcc and the mingw-w64 CRT startup: GCC Runtime Library Exception, and
+  mingw-w64's permissive licence;
+- the Open Watcom runtime: Sybase Open Watcom Public License;
+- the Free Pascal RTL: LGPL with its static-linking exception.
+
+These are not yet checked against each licence's text; that check comes before
+any public release.
