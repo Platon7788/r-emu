@@ -36,17 +36,11 @@ use crate::diagnostics::{
     RECORDED_PATH_REFUSED, Refusal,
 };
 use crate::disk_image::{DiskImageOptions, SearchPlan, openable_recorded_path, usable_file_name};
+use crate::limits::{MAX_PDB_BLOCK_SIZE as MAX_BLOCK_SIZE, MAX_PDB_STREAMS as MAX_STREAMS};
 use crate::pe_debug::PdbInfo;
 
 /// The MSF 7.00 superblock's magic.
 const MSF_MAGIC: &[u8; 32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0";
-
-/// The largest MSF block size (the superblock's is one of 512, 1024, 2048
-/// or 4096).
-const MAX_BLOCK_SIZE: usize = 4096;
-
-/// The most streams a directory may declare before it is called damaged.
-const MAX_STREAMS: u32 = 1 << 20;
 
 /// A stream size that means "no stream".
 const NIL_STREAM: u32 = u32::MAX;

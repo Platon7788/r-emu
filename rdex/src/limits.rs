@@ -1031,6 +1031,20 @@ pub const MAX_DISK_IMAGE_FILE_SIZE: u64 = MAX_IMAGE_SIZE;
 ///
 /// Enforced by `minidump_modules.rs` (`store_directories`).
 pub const MAX_SYMBOL_STORES: usize = 64;
+
+/// The largest MSF 7.00 block size a PDB's identity reader accepts: 4,096,
+/// the largest of the four a superblock may name (512, 1024, 2048, 4096).
+/// Every block is read into a fixed buffer of this size, never into one the
+/// file sizes.
+///
+/// Enforced by `pdb_store.rs` (`read_identity`).
+pub const MAX_PDB_BLOCK_SIZE: usize = 4096;
+
+/// The most streams a PDB's stream directory may declare before the
+/// identity reader calls it damaged: 2^20. Linked PDBs hold a few thousand.
+///
+/// Enforced by `pdb_store.rs` (`read_identity`).
+pub const MAX_PDB_STREAMS: u32 = 1 << 20;
 /// The most tables [`crate::pointer_tables::pointer_tables`] will report for
 /// one image: 1,000,000 (the brief's number). Charged as each table is
 /// formed, before its slots are held; above it the image is refused whole
@@ -3277,6 +3291,9 @@ mod tests {
             "MAX_COMMENT_STREAM_SIZE",
             "MAX_DISK_IMAGE_FILE_SIZE",
             "MAX_SYMBOL_STORES",
+            // PDB-STORE: the identity reader's two ceilings.
+            "MAX_PDB_BLOCK_SIZE",
+            "MAX_PDB_STREAMS",
             // Wave 6 task 6b (pointer tables).
             "MAX_POINTER_TABLES",
             "MAX_POINTER_TABLE_SLOTS_PER_IMAGE",
