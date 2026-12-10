@@ -1956,7 +1956,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// The first byte of the highest page. No region of this module can hold
     /// it — a region's end must be representable, and this page's end is 2^64
     /// — so the overlay never covers it and only the base can answer for it.
-    const TOP_PAGE: u64 = u64::MAX & !(PS - 1);
+    const TOP_PAGE: u64 = !(PS - 1);
 
     /// A guest read whose last byte is `u64::MAX`: the bytes below the top
     /// page as usual, then the top page from the base. Before this it was
