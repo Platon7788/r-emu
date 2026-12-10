@@ -71,8 +71,8 @@
 
 [differential-census]
 measured: 2026-12-10
-mode32_tests: 65
-mode32_cases: 692
+mode32_tests: 66
+mode32_cases: 694
 code64_covered: 2410
 code64_uncovered: 0
 code64_exempt: 44
@@ -80,18 +80,18 @@ code64_total: 2454
 code64_covered_pct: 98.2
 code64_exempt_pct: 1.8
 code64_accounted_pct: 100.0
-code32_covered: 588
-code32_twin_covered: 1667
+code32_covered: 590
+code32_twin_covered: 1665
 code32_exempt: 46
 code32_residue: 0
 code32_total: 2301
 code32_covered_or_twin_pct: 98.0
 code32_exempt_pct: 2.0
 code32_accounted_pct: 100.0
-handwritten_unchecked: 1635
-handwritten_population: 2203
+handwritten_unchecked: 1633
+handwritten_population: 2201
 handwritten_binaries: 181
-handwritten_encodings: 1762
+handwritten_encodings: 1765
 handwritten_checked_pct: 25.8
 
 [structure-census]

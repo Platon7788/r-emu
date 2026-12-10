@@ -3938,6 +3938,7 @@ enum FixedGroup {
     MaskCompare,
     ArchitecturalFault,
     WordAccumulatorLogic,
+    CacheFlush,
 }
 
 fn run_fixed_group(group: FixedGroup, cases: Vec<Case>) {
@@ -4025,6 +4026,7 @@ fn run_fixed_group_with(group: FixedGroup, build: impl FnOnce(&mut Harness) -> V
         FixedGroup::MaskCompare => 616..618,
         FixedGroup::ArchitecturalFault => 618..621,
         FixedGroup::WordAccumulatorLogic => 621..622,
+        FixedGroup::CacheFlush => 622..624,
     };
     let count = forms.len();
     let mut h = Harness::new();

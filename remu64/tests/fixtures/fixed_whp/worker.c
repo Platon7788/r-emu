@@ -120,7 +120,8 @@ static const struct { uint8_t len, bytes[7]; } double_shift[] = {
 #define FIRST_MASK (FIRST_SAVE+3)
 #define FIRST_FAULT (FIRST_MASK+2)
 #define WORD_AND (FIRST_FAULT+3)
-#define FORM_COUNT (WORD_AND+1)
+#define CACHE_FLUSH (WORD_AND+1)
+#define FORM_COUNT (CACHE_FLUSH+2)
 // These offsets always name the worker's fixed scratch window. No fixture
 // accepts a program, base address, or addressing mode in the request.
 static const uint8_t float_ext[] = {0, 4, 5, 1, 6, 7};
@@ -904,10 +905,17 @@ static void build_images(void) {
         } else if (i < WORD_AND) {
             static const uint8_t subjects[][2]={{0x0f,0x0b},{0xcf,0},{0x66,0xcf}};
             n=i==FIRST_FAULT+1?1:2;memcpy(image,subjects[i-FIRST_FAULT],n);
-        } else {
+        } else if (i < CACHE_FLUSH) {
             // Fixed AND AX,0xfddf: the accumulator form, not the ModRM alias.
             static const uint8_t word_and[]={0x66,0x25,0xdf,0xfd};
             n=sizeof(word_and); memcpy(image,word_and,n);
+        } else {
+            // Fixed CLFLUSH/CLFLUSHOPT byte ptr [esp-0x6e0], inside the window.
+            static const uint8_t flush[][9]={
+              {0x0f,0xae,0xbc,0x24,0x20,0xf9,0xff,0xff},
+              {0x66,0x0f,0xae,0xbc,0x24,0x20,0xf9,0xff,0xff}
+            };
+            n=i==CACHE_FLUSH?8:9; memcpy(image,flush[i-CACHE_FLUSH],n);
         }
         lengths[i] = (uint32_t)n;
         image[n++] = 0x0f;
@@ -1161,7 +1169,7 @@ int main(int argc, char **argv) {
     CHECK(WHvMapGpaRange(part, data, DATA, PAGE, WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite));
     CHECK(WHvCreateVirtualProcessor(part, 0, 0));
     setup_vp();
-    const uint32_t hello[] = {MAGIC, 16, FORM_COUNT};
+    const uint32_t hello[] = {MAGIC, 17, FORM_COUNT};
     emit(hello, sizeof(hello));
     uint32_t rows = 0;
     Request q;

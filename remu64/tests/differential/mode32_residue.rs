@@ -494,3 +494,34 @@ fn and_ax_immediate_as_the_subject_in_mode32() {
         ],
     );
 }
+
+/// `CLFLUSH`/`CLFLUSHOPT byte ptr [esp-0x6e0]` as the subject in Mode32.
+///
+/// Their `CODE32` rows were twin-covered until 2026-12-10, when `faults.rs`
+/// gave the `CODE64` twins a faulting blob (a flush of an unmapped line is a
+/// byte load's fault). A pair of refusals is nothing the mode-equivalence
+/// probe can compare, so the rows lost their twin and take a case of their
+/// own here, as `Ud2`/`Iretd`/`Iretw` did. The line is inside the window, so
+/// both engines complete the flush and the comparison is the whole state:
+/// nothing may change but EIP.
+#[test]
+fn the_cache_line_flushes_complete_in_mode32() {
+    let clflush = vec![0x0F, 0xAE, 0xBC, 0x24, 0x20, 0xF9, 0xFF, 0xFF];
+    let mut clflushopt = vec![0x66];
+    clflushopt.extend_from_slice(&clflush);
+    subject32(&clflush, "mode32 clflush [esp-0x6e0]", &[Code::Clflush_m8]);
+    subject32(
+        &clflushopt,
+        "mode32 clflushopt [esp-0x6e0]",
+        &[Code::Clflushopt_m8],
+    );
+    crate::run_fixed_group(
+        crate::FixedGroup::CacheFlush,
+        vec![
+            Case::mode32("mode32 clflush [esp-0x6e0]", clflush)
+                .defined(crate::CF | crate::PF | crate::AF | crate::ZF | crate::SF | crate::OF),
+            Case::mode32("mode32 clflushopt [esp-0x6e0]", clflushopt)
+                .defined(crate::CF | crate::PF | crate::AF | crate::ZF | crate::SF | crate::OF),
+        ],
+    );
+}

@@ -585,3 +585,100 @@ fn this_hosts_rdsspq_leaves_rax_alone_without_a_shadow_stack() {
         "the engine and the host differ on RDSSPQ"
     );
 }
+
+// ---------------------------------------------------------------- clflush
+
+/// `0F AE 3C 25 00 90 00 00` -> `clflush byte ptr [9000h]` (absolute, no base).
+const CLFLUSH_9000: [u8; 8] = [0x0F, 0xAE, 0x3C, 0x25, 0x00, 0x90, 0x00, 0x00];
+const UNMAPPED_LINE: u64 = 0x9000;
+
+/// Counts what the engine tells hooks, and maps the line on the first fault.
+#[derive(Default)]
+struct FlushWatch {
+    reads: usize,
+    faults: Vec<(remu64::AccessKind, u64, usize)>,
+    map_on_fault: bool,
+}
+
+impl remu64::HookManager<remu64::OwnedMemory> for FlushWatch {
+    fn on_mem_read(
+        &mut self,
+        _engine: &mut Engine<remu64::OwnedMemory>,
+        _address: u64,
+        _size: usize,
+    ) -> remu64::Result<()> {
+        self.reads += 1;
+        Ok(())
+    }
+
+    fn on_mem_fault(
+        &mut self,
+        engine: &mut Engine<remu64::OwnedMemory>,
+        kind: remu64::AccessKind,
+        address: u64,
+        size: usize,
+    ) -> remu64::Result<remu64::FaultOutcome> {
+        self.faults.push((kind, address, size));
+        if self.map_on_fault {
+            engine
+                .memory
+                .map(address & !0xFFF, 0x1000, Permission::READ)
+                .unwrap();
+            return Ok(remu64::FaultOutcome::Handled);
+        }
+        Ok(remu64::FaultOutcome::Declined)
+    }
+}
+
+/// CLFLUSH is subject to "all permission checking and faults associated with
+/// a byte load" (SDM), so a flush of an unmapped line is that load's fault,
+/// offered to `on_mem_fault` as a one-byte read; the byte itself is not read,
+/// so no read hook fires. Until 2026-12-10 it touched nothing and ran on.
+#[test]
+fn clflush_of_an_unmapped_line_is_the_fault_a_byte_load_raises() {
+    let mut cpu = engine(EngineMode::Mode64);
+    cpu.memory.write(CODE, &CLFLUSH_9000).unwrap();
+    let mut watch = FlushWatch::default();
+    let outcome = cpu.emu_start_with_hooks(CODE, 0, 0, 1, &mut watch);
+    assert!(
+        matches!(
+            outcome,
+            Err(remu64::EmulatorError::UnmappedMemory {
+                address: UNMAPPED_LINE,
+                size: 1,
+                ..
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(watch.faults, [(remu64::AccessKind::Read, UNMAPPED_LINE, 1)]);
+    assert_eq!(watch.reads, 0, "CLFLUSH moves no data, so no read hook");
+    assert_eq!(
+        cpu.reg_read(Register::RIP),
+        CODE,
+        "a fault leaves RIP on the instruction"
+    );
+
+    // A hook that maps the line repairs it, and the flush completes.
+    let mut cpu = engine(EngineMode::Mode64);
+    cpu.memory.write(CODE, &CLFLUSH_9000).unwrap();
+    let mut watch = FlushWatch {
+        map_on_fault: true,
+        ..FlushWatch::default()
+    };
+    cpu.emu_start_with_hooks(CODE, 0, 0, 1, &mut watch).unwrap();
+    assert_eq!(watch.faults.len(), 1);
+    assert_eq!(watch.reads, 0);
+    assert_eq!(
+        cpu.reg_read(Register::RIP),
+        CODE + CLFLUSH_9000.len() as u64
+    );
+
+    // A mapped, readable line flushes without a word to any hook.
+    let mut cpu = engine(EngineMode::Mode64);
+    let flush_data = [0x0F, 0xAE, 0x3C, 0x25, 0x00, 0x60, 0x00, 0x00];
+    cpu.memory.write(CODE, &flush_data).unwrap();
+    let mut watch = FlushWatch::default();
+    cpu.emu_start_with_hooks(CODE, 0, 0, 1, &mut watch).unwrap();
+    assert!(watch.faults.is_empty());
+}

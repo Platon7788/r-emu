@@ -2269,7 +2269,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// A permission-only probe must not turn into a byte write on retry.
     #[cold]
     fn repair_write_fault(&mut self, error: EmulatorError) -> Result<()> {
-        let kind = AccessKind::Write;
+        self.repair_access_fault(error, AccessKind::Write)
+    }
+
+    /// Offer a fault a permission-only probe found to the hook of its kind:
+    /// `on_mem_fault` for an unmapped byte, `on_prot_fault` for a refused one.
+    /// `Handled` means the caller probes once more; anything else ends the
+    /// instruction with the fault, restated as `kind`.
+    pub(crate) fn repair_access_fault(
+        &mut self,
+        error: EmulatorError,
+        kind: AccessKind,
+    ) -> Result<()> {
         let action = match error {
             EmulatorError::UnmappedMemory { address, size, .. } => {
                 self.hooks.on_mem_fault(self.engine, kind, address, size)?

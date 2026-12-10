@@ -29,7 +29,8 @@ const FIRST_SAVE: u32 = 613;
 const FIRST_MASK: u32 = FIRST_SAVE + 3;
 const FIRST_FAULT: u32 = FIRST_MASK + 2;
 const WORD_AND: u32 = FIRST_FAULT + 3;
-const FORM_COUNT: u32 = WORD_AND + 1;
+const CACHE_FLUSH: u32 = WORD_AND + 1;
+const FORM_COUNT: u32 = CACHE_FLUSH + 2;
 pub(super) fn is_fault_form(form: u32) -> bool {
     (FIRST_FAULT..WORD_AND).contains(&form)
 }
@@ -216,7 +217,7 @@ impl WhpWorker {
         let mut h = hello.as_slice();
         assert_eq!(
             [word(&mut h), word(&mut h), word(&mut h)],
-            [MAGIC, 16, FORM_COUNT],
+            [MAGIC, 17, FORM_COUNT],
             "WHP protocol/version/catalogue length"
         );
         Some(worker)

@@ -1661,7 +1661,11 @@ const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1783;
 /// `FRSTOR` of a drawn image before it, an `FNSAVE` the scratch page compares
 /// after it), and the mode probe seeds the x87 file, so the twin rule reaches
 /// all 98. This floor does not move: they are twin-covered, not covered.
-const CODE32_COVERED_FLOOR: usize = 588;
+/// **590 on 2026-12-10**, by two: `Clflush_m8` and `Clflushopt_m8`, which
+/// `faults.rs`'s unmapped-line cases took off the twin rule (a pair of
+/// refusals is nothing the probe compares) and `mode32_residue.rs` gives a
+/// case of their own, as it did `Ud2`/`Iretd`/`Iretw`.
+const CODE32_COVERED_FLOOR: usize = 590;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -2133,7 +2137,8 @@ const CODE64_SOLO_FLOOR: usize = 2188;
 /// which were twin-covered and are their own subject now. The string rows are
 /// not here: they were subjects already, at address size 32, and a second
 /// case at address size 16 is a second case and not a second row.
-const CODE32_SOLO_FLOOR: usize = 364;
+/// **366 on 2026-12-10**: the two cache-line flushes, their own subject now.
+const CODE32_SOLO_FLOOR: usize = 366;
 
 /// The floor on `CODE32` rows that are **twin-covered** — X9's rule.
 ///
@@ -2221,7 +2226,9 @@ const CODE32_SOLO_FLOOR: usize = 364;
 /// residue: their `CODE64` twins became cases' own subjects on the x87 image,
 /// and the probe, which now seeds the x87 file, found every one of them
 /// mode-independent. The residue is empty again.
-const CODE32_TWIN_FLOOR: usize = 1667;
+/// **1,665 on 2026-12-10**, down two and not a loss: `Clflush_m8` and
+/// `Clflushopt_m8` are in [`CODE32_COVERED_FLOOR`] now.
+const CODE32_TWIN_FLOOR: usize = 1665;
 
 /// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
 /// holds on every host this suite runs on.
@@ -2368,7 +2375,9 @@ const BOUNDARY_REACHED_FLOOR: usize = 221;
 /// left standing rejected.
 /// **1,667 after task MMX 4.1**, by the same 98, and equal to
 /// [`CODE32_TWIN_FLOOR`] again: every probed row passed.
-const CODE32_PROBED_FLOOR: usize = 1667;
+/// **1,665 on 2026-12-10**, by the same two, and equal to
+/// [`CODE32_TWIN_FLOOR`] again.
+const CODE32_PROBED_FLOOR: usize = 1665;
 
 /// The floor on rows the oracle executed that are **outside the claimed set
 /// because they are privileged**, each the whole blob of a `.faulting()` case

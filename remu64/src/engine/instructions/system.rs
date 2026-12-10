@@ -1,12 +1,13 @@
 use super::x87::{X87_LEGACY_CONTROL_AREA, X87_LEGACY_REGISTER_AREA, XMM_REGISTERS};
 use crate::engine::ExecutionContext;
+use crate::error::AccessKind;
 use crate::error::{EmulatorError, Result};
-use crate::memory::MemoryTrait;
+use crate::memory::{MemoryTrait, Permission};
 use crate::{
     CpuidOutcome, CpuidResult, Engine, EngineMode, HookManager, Register, TscOutcome, TscRead,
     XcrOutcome,
 };
-use iced_x86::{Instruction, OpKind, Register as IcedRegister};
+use iced_x86::{Instruction, OpKind};
 
 /// `XCR0` as this engine models it: x87 (bit 0), SSE (bit 1) and `YMM_Hi128`
 /// (bit 2) — state components 0, 1 and 2, which are exactly the ones remu64
@@ -898,57 +899,51 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// CLFLUSH/CLFLUSHOPT: no cache to flush, but the address is checked.
+    ///
+    /// The SDM subjects CLFLUSH to "all permission checking and faults
+    /// associated with a byte load", so an unmapped or unreadable line is the
+    /// fault a byte load there would raise. The byte is not read: no read hook
+    /// sees an access that moves no data, and the fault goes to
+    /// `on_mem_fault`/`on_prot_fault` like any other, which may repair it.
+    /// Until 2026-12-10 this computed the address by hand (no segment base,
+    /// no address-size wrap) and touched nothing, so a flush of an unmapped
+    /// line ran on where the hardware faults.
     pub(crate) fn execute_clflush(&mut self, inst: &Instruction) -> Result<()> {
-        // CLFLUSH: Cache Line Flush
-        // Flushes the cache line containing the linear address from all levels of the processor cache hierarchy
-        // CLFLUSHOPT is an optimized version but functionally the same for emulation
-
-        // In real hardware, this instruction:
-        // 1. Invalidates the cache line from all processor caches
-        // 2. Writes back modified data to memory if the cache line is dirty
-        // 3. Does not affect the TLBs
-
-        // Get the memory address to flush
-        // CLFLUSH takes a memory operand (m8)
-        if inst.op_count() != 1 {
-            return Err(EmulatorError::InvalidArgument(
-                "CLFLUSH requires exactly one operand".to_string(),
-            ));
+        if inst.op_count() != 1 || inst.op_kind(0) != OpKind::Memory {
+            return Err(EmulatorError::InvalidOperand);
         }
-
-        // Calculate the effective address
-        let _address = match inst.op_kind(0) {
-            OpKind::Memory => {
-                // Calculate effective address from memory operand
-                let mut addr;
-                if inst.memory_base() == IcedRegister::RIP {
-                    // RIP-relative addressing
-                    addr = inst.memory_displacement64();
-                } else {
-                    // Standard addressing: disp + base + index*scale
-                    addr = inst.memory_displacement64();
-                    if inst.memory_base() != IcedRegister::None {
-                        let base_reg = self.convert_register(inst.memory_base())?;
-                        addr = addr.wrapping_add(self.engine.cpu.try_read_reg(base_reg)?);
-                    }
-                    if inst.memory_index() != IcedRegister::None {
-                        let index_reg = self.convert_register(inst.memory_index())?;
-                        let index_value = self.engine.cpu.try_read_reg(index_reg)?;
-                        let scale = inst.memory_index_scale() as u64;
-                        addr = addr.wrapping_add(index_value.wrapping_mul(scale));
-                    }
-                }
-                addr
-            }
-            _ => return Err(EmulatorError::InvalidOperand),
-        };
-
-        // In emulation, we don't have actual CPU caches to flush
-        // This is effectively a no-op for correctness of execution
-        // Real implementations would interact with the cache subsystem here
-
-        // CLFLUSH does not affect RFLAGS
+        let address = self.calculate_memory_address(inst, 0)?;
+        if let Err(error) = self.load_byte_rights(address) {
+            self.repair_access_fault(error, AccessKind::Read)?;
+            self.load_byte_rights(address)?;
+        }
         Ok(())
+    }
+
+    /// Whether a byte load at `address` would be allowed, without loading it.
+    fn load_byte_rights(&self, address: u64) -> Result<()> {
+        let refused = |unmapped: bool| {
+            if unmapped {
+                EmulatorError::UnmappedMemory {
+                    address,
+                    size: 1,
+                    kind: AccessKind::Read,
+                }
+            } else {
+                EmulatorError::PermissionDenied {
+                    address,
+                    size: 1,
+                    kind: AccessKind::Read,
+                }
+            }
+        };
+        match self.engine.memory.permissions(address) {
+            Ok(rights) if rights.contains(Permission::READ) => Ok(()),
+            Ok(_) | Err(EmulatorError::PermissionDenied { .. }) => Err(refused(false)),
+            Err(EmulatorError::UnmappedMemory { .. }) => Err(refused(true)),
+            Err(other) => Err(other),
+        }
     }
 
     pub(crate) fn execute_fnstcw(&mut self, inst: &Instruction) -> Result<()> {

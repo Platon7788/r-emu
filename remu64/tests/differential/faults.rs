@@ -140,6 +140,23 @@ fn run(cases: Vec<Case>) {
 /// plant, no state to shape, no input on which it does anything else. The host
 /// answers `ILLEGAL_INSTRUCTION`, remu64 answers `InvalidOpcode`, and before
 /// `veh.rs` the first of those two was a crash.
+/// `CLFLUSH` and `CLFLUSHOPT` of a line no page backs: the SDM subjects both
+/// to the faults of a byte load, so the host raises an access violation at the
+/// flush and remu64 must refuse it too. Address 0x10 is in the null page,
+/// which Windows never maps and the harness never maps. Until 2026-12-10
+/// remu64 flushed nothing and checked nothing, and ran on.
+#[test]
+fn the_cache_line_flush_of_an_unmapped_line() {
+    run(vec![
+        Case::new("clflush [0x10]", asm(|a| a.clflush(byte_ptr(0x10u64)))).faulting(),
+        Case::new(
+            "clflushopt [0x10]",
+            asm(|a| a.clflushopt(byte_ptr(0x10u64))),
+        )
+        .faulting(),
+    ]);
+}
+
 #[test]
 fn the_undefined_opcode() {
     run(vec![Case::new("ud2", asm(|a| a.ud2())).faulting()]);
