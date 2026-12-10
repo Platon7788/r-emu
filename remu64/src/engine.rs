@@ -4138,8 +4138,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// Prove write rights to every byte of `ranges` without writing any.
     ///
-    /// Regions are whole pages, so one lookup per page a range touches is a
-    /// lookup per byte. The fault names the first byte refused, in range
+    /// The walk steps by the backing's [`MemoryTrait::permission_span`], a run
+    /// of bytes with one set of rights, and by one byte where the backing has
+    /// no such proof. It used to step by page, on the belief that regions are
+    /// whole pages; `CowMemory` holds sub-page permission runs, so an element
+    /// whose first byte sat in a writable run and whose tail did not passed
+    /// the probe and then failed mid-commit, after earlier elements had landed
+    /// (independent review of task 1.2, 2026-12-10). The fault names the first byte refused, in range
     /// order, and a size reaching the end of the furthest range from there
     /// on: one repair that maps or unprotects `[address, address + size)` has
     /// then fixed every later range too, not only the element that failed
@@ -4150,7 +4155,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let end = start.saturating_add(len as u64);
             let mut at = start;
             while at < end {
-                let unmapped = match self.engine.memory.permissions(at) {
+                let (next, rights) = match self.engine.memory.permission_span(at) {
+                    PermissionSpan::Mapped {
+                        end: run_end,
+                        permissions,
+                    } if run_end > at => (Some(run_end), Ok(permissions)),
+                    PermissionSpan::Unmapped { end: run_end } if run_end > at => (
+                        Some(run_end),
+                        Err(EmulatorError::UnmappedMemory {
+                            address: at,
+                            size: 1,
+                            kind: AccessKind::Write,
+                        }),
+                    ),
+                    _ => (at.checked_add(1), self.engine.memory.permissions(at)),
+                };
+                let unmapped = match rights {
                     Ok(rights) if rights.contains(Permission::WRITE) => None,
                     Ok(_) | Err(EmulatorError::PermissionDenied { .. }) => Some(false),
                     Err(EmulatorError::UnmappedMemory { .. }) => Some(true),
@@ -4177,7 +4197,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         }
                     });
                 }
-                at = match (at | (PS - 1)).checked_add(1) {
+                at = match next {
                     Some(next) => next,
                     None => break,
                 };

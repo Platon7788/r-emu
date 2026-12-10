@@ -380,6 +380,30 @@ impl MemoryRegion {
 /// it is more precise than `from` - and replaced by `from` otherwise, which is
 /// what a page fault-in needs: it names the page base, which can sit before the
 /// access even starts.
+/// Restate a fault met in the part of an access below the top page against
+/// the whole access, `len` bytes from `addr`, whose end is 2^64 and so has no
+/// `u64` to give [`restate_fault`].
+fn with_size_to_the_top(error: EmulatorError, addr: u64, len: usize) -> EmulatorError {
+    let size_from = |address: u64| len - (address - addr) as usize;
+    match error {
+        EmulatorError::UnmappedMemory { address, kind, .. } if address >= addr => {
+            EmulatorError::UnmappedMemory {
+                address,
+                size: size_from(address),
+                kind,
+            }
+        }
+        EmulatorError::PermissionDenied { address, kind, .. } if address >= addr => {
+            EmulatorError::PermissionDenied {
+                address,
+                size: size_from(address),
+                kind,
+            }
+        }
+        other => other,
+    }
+}
+
 fn restate_fault(
     error: EmulatorError,
     from: u64,
@@ -1929,13 +1953,83 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         })
     }
 
+    /// The first byte of the highest page. No region of this module can hold
+    /// it — a region's end must be representable, and this page's end is 2^64
+    /// — so the overlay never covers it and only the base can answer for it.
+    const TOP_PAGE: u64 = u64::MAX & !(PS - 1);
+
+    /// A guest read whose last byte is `u64::MAX`: the bytes below the top
+    /// page as usual, then the top page from the base. Before this it was
+    /// refused as an `InvalidArgument`, which the engine does not offer to
+    /// `on_mem_fault` and does not restart, so a dereference of `-1` stopped
+    /// with RIP past the instruction on this backing and faulted cleanly on
+    /// `OwnedMemory` (independent review of task 1.2, 2026-12-10).
+    fn read_to_the_top(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
+        let from = addr.max(Self::TOP_PAGE);
+        let below = (from - addr) as usize;
+        if below != 0 {
+            self.read(addr, &mut buf[..below])
+                .map_err(|e| with_size_to_the_top(e, addr, buf.len()))?;
+        }
+        self.base.read(from, &mut buf[below..])
+    }
+
+    /// A guest write whose last byte is `u64::MAX`. The overlay cannot copy
+    /// the top page, so the write cannot succeed; what it owes is the fault a
+    /// write would meet first. Bytes below the top page are checked without
+    /// being written or materialized (a write is all or nothing), then the top
+    /// page answers: unmapped in the base is `UnmappedMemory`, as on
+    /// `OwnedMemory`. A base that does map it — only a custom one can — stays
+    /// refused by name, since copy-on-write has nowhere to put the page.
+    fn refuse_write_to_the_top(&self, addr: u64, len: usize) -> Result<()> {
+        let from = addr.max(Self::TOP_PAGE);
+        let remaining = |at: u64| len - (at - addr) as usize;
+        let mut at = addr;
+        while at < from {
+            let (next, permissions) = match self.permission_span(at) {
+                PermissionSpan::Mapped { end, permissions } => (end.min(from), Some(permissions)),
+                PermissionSpan::Unmapped { .. } => (at, None),
+                PermissionSpan::Unknown => (at + 1, self.permissions(at).ok()),
+            };
+            match permissions {
+                Some(permissions) if permissions.contains(Permission::WRITE) => at = next,
+                Some(_) => {
+                    return Err(EmulatorError::PermissionDenied {
+                        address: at,
+                        size: remaining(at),
+                        kind: AccessKind::Write,
+                    });
+                }
+                None => {
+                    return Err(EmulatorError::UnmappedMemory {
+                        address: at,
+                        size: remaining(at),
+                        kind: AccessKind::Write,
+                    });
+                }
+            }
+        }
+        if self.base.is_mapped(from) {
+            return Err(EmulatorError::InvalidArgument(format!(
+                "write() at {addr:#x}+{len:#x} reaches the top page, which the base maps and copy-on-write cannot copy: no overlay region can end at 2^64"
+            )));
+        }
+        Err(EmulatorError::UnmappedMemory {
+            address: from,
+            size: remaining(from),
+            kind: AccessKind::Write,
+        })
+    }
+
     fn write_guest_with(
         &mut self,
         addr: u64,
         len: usize,
         fill: impl Fn(usize, &mut [u8]),
     ) -> Result<()> {
-        let access_end = region_end(addr, len, "write")?;
+        let Some(access_end) = addr.checked_add(len as u64) else {
+            return self.refuse_write_to_the_top(addr, len);
+        };
         self.commit_guest_write(addr, access_end, len, fill)?;
         self.mark_watch(addr, access_end, true);
         Ok(())
@@ -2308,8 +2402,12 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         // Checked: an access whose end is past `u64::MAX` is refused by name
         // rather than wrapped (release) or panicked on (debug). The engine
         // passes a guest's address and length through unchanged, so this is
-        // the first place that can refuse it.
-        let read_end = region_end(addr, buf.len(), "read")?;
+        // the first place that can refuse it. The one end it cannot represent
+        // is 2^64 itself, an access that ends on the top byte, and that is
+        // not a refusal but a read of the top page (`read_to_the_top`).
+        let Some(read_end) = addr.checked_add(buf.len() as u64) else {
+            return self.read_to_the_top(addr, buf);
+        };
 
         while offset < buf.len() {
             // First check overlay

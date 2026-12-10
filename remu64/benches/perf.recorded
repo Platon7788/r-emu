@@ -740,7 +740,17 @@
 
 host: AMD Ryzen 9 9950X3D, 16 cores / 32 threads, Windows 11 Pro 26300, run with the whole `cargo xtask bench` process tree pinned to logical CPUs 0-15 (the 96 MiB V-cache CCD); see the 2026-12-02 note below
 measured: 2026-12-10, engine 03e3f1d5 + the MMX #MF fix for the CVTPI2PS/PD memory forms (task MMX 1.3), rustc 1.100.1 (20ddd0171 2026-11-25); re-taken, see the 2026-12-10 note
-engine-digest: f7ac70b903da3981 57
+engine-digest: d7adfd28d52ab636 57
+note: **2026-12-10, review of task 1.2: digest moved, record kept.** The
+note: engine change is on fault and refusal paths the bench never executes:
+note: ENTER's display copy restores RBP when it faults, CowMemory reads and
+note: refuses an access ending on u64::MAX instead of an early InvalidArgument,
+note: the masked-store rights probe walks permission runs, plus unit tests in
+note: mmx.rs. One pinned `cargo xtask bench` on this tree: every ratio inside
+note: its 4% band (decode_share 0.5872, straight_vs_hot 1.0050, cold_vs_hot
+note: 1.6257, modelled_share 1.1871); absolute drift -2.9% to +1.5%, hot_loop
+note: 28.66 against 29.52. Nothing to re-take.
+note: (previous digest f7ac70b903da3981, whose notes follow.)
 note: **Re-taken 2026-12-10, and what moved is placement, not work.** The
 note: engine change is one branch in `execute_mmx` (the CVTPI2PS/PD memory
 note: forms skip the #MF wait), on a path the bench never executes. hot_loop

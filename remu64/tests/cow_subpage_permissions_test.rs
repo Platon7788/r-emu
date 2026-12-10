@@ -213,3 +213,51 @@ fn cow_preserves_permission_seams_without_borrowed_regions() {
         assert_eq!(memory.base().0.read_u8(PAGE).unwrap(), PREFIX_BYTE);
     }
 }
+
+/// A masked store proves write rights to every byte it will write before it
+/// writes any. The probe used to step by page, on the belief that regions are
+/// whole pages, so an element whose first byte sat in the writable run and
+/// whose tail crossed into the read-only one passed it. The commit then landed
+/// element 0 and failed on element 1 (independent review of task 1.2,
+/// 2026-12-10). `vpmaskmovq [rdi], ymm1, ymm2` with elements 0 and 1 selected:
+/// element 0 is `[SEAM-12, SEAM-4)`, element 1 is `[SEAM-4, SEAM+4)`.
+#[test]
+fn a_masked_store_across_a_subpage_seam_writes_nothing_and_names_the_seam() {
+    use iced_x86::code_asm::{CodeAssembler, rdi, ymm1, ymm2, ymmword_ptr};
+    use remu64::{Engine, EngineMode, Register};
+
+    const CODE: u64 = 0x10_0000;
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.vpmaskmovq(ymmword_ptr(rdi), ymm1, ymm2).unwrap();
+    let code = a.assemble(CODE).unwrap();
+
+    let memory = CowMemory::new(SplitPermBase::new(PAGE + 0x1000));
+    let mut engine = Engine::new_memory(EngineMode::Mode64, memory);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    engine.memory.write(CODE, &code).unwrap();
+    let target = SEAM - 12;
+    engine.reg_write(Register::RDI, target);
+    let selected = 1u128 << 63 | 1u128 << 127;
+    engine.ymm_write(Register::YMM1, [selected, 0]);
+    engine.ymm_write(Register::YMM2, [u128::MAX, u128::MAX]);
+
+    let result = engine.emu_start(CODE, 0, 0, 1);
+
+    assert!(
+        matches!(
+            result,
+            Err(EmulatorError::PermissionDenied { address, kind: AccessKind::Write, .. })
+                if address == SEAM
+        ),
+        "the first byte refused is the seam: {result:?}"
+    );
+    let mut after = [0u8; 16];
+    engine.memory.read(target, &mut after).unwrap();
+    assert_eq!(
+        after[..12],
+        [PREFIX_BYTE; 12],
+        "element 0 and the writable half of element 1 must not land"
+    );
+    assert_eq!(after[12..], [TAIL_BYTE; 4]);
+    assert_eq!(engine.reg_read(Register::RIP), CODE, "the store restarts");
+}

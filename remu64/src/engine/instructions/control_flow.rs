@@ -625,23 +625,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let mut sp = frame_temp;
 
         if nesting_level > 0 {
-            // Copy `level - 1` saved frame pointers out of the enclosing
-            // frame. Each is found by stepping the caller's frame pointer down
-            // one slot *first* and reading there — and the step is a write
-            // through the register of the operand-selected width, so a
-            // `66h`-prefixed ENTER walks BP and leaves RBP's upper bits alone
-            // exactly as its push and its frame-pointer transfer do.
-            for _ in 1..nesting_level {
-                let walked = self.engine.cpu.read_reg(Register::RBP);
-                self.write_stack_reg(Register::RBP, walked.wrapping_sub(slot as u64), slot);
-                let addr = self.engine.cpu.read_reg(Register::RBP);
-                let entry = self.read_memory_sized(addr, slot)?;
-                sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
-                self.write_memory_sized(sp, entry, slot)?;
+            // The display copy walks RBP down before reading through it, and
+            // both the read and the push after it can fault. A fault leaves
+            // every register as it found it (the SDM's #PF is a fault, so the
+            // ENTER restarts), and RSP is only written at the end, so RBP is
+            // the one register the walk has to put back.
+            if let Err(error) =
+                self.enter_display(nesting_level, slot, sp_width, frame_temp, &mut sp)
+            {
+                self.engine.cpu.write_reg(Register::RBP, rbp_value);
+                return Err(error);
             }
-            // And the new frame's own pointer on top of them.
-            sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
-            self.write_memory_sized(sp, frame_temp, slot)?;
         }
 
         // Set (E/R)BP to the frame pointer, at the same operand-selected width.
@@ -652,6 +646,35 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.write_stack_reg(Register::RSP, final_rsp, sp_width);
 
         Ok(())
+    }
+
+    /// ENTER's display: `level - 1` saved frame pointers copied out of the
+    /// enclosing frame, then the new frame's own pointer. Moves RBP as it walks;
+    /// [`Self::execute_enter`] puts RBP back if this fails.
+    fn enter_display(
+        &mut self,
+        nesting_level: u8,
+        slot: usize,
+        sp_width: usize,
+        frame_temp: u64,
+        sp: &mut u64,
+    ) -> Result<()> {
+        // Each saved pointer is found by stepping the caller's frame pointer
+        // down one slot *first* and reading there — and the step is a write
+        // through the register of the operand-selected width, so a
+        // `66h`-prefixed ENTER walks BP and leaves RBP's upper bits alone
+        // exactly as its push and its frame-pointer transfer do.
+        for _ in 1..nesting_level {
+            let walked = self.engine.cpu.read_reg(Register::RBP);
+            self.write_stack_reg(Register::RBP, walked.wrapping_sub(slot as u64), slot);
+            let addr = self.engine.cpu.read_reg(Register::RBP);
+            let entry = self.read_memory_sized(addr, slot)?;
+            *sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
+            self.write_memory_sized(*sp, entry, slot)?;
+        }
+        // And the new frame's own pointer on top of them.
+        *sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
+        self.write_memory_sized(*sp, frame_temp, slot)
     }
 
     /// `LEAVE` — tear the frame down, at the **two different widths** the SDM
