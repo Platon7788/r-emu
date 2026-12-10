@@ -1,0 +1,338 @@
+toolchain	arch	export	convention	return	params
+mingw	x86	cdecl_v0	cdecl	int	-
+mingw	x86	cdecl_i1	cdecl	int	int
+mingw	x86	cdecl_i2	cdecl	int	int,int
+mingw	x86	cdecl_i3	cdecl	int	int,int,int
+mingw	x86	cdecl_i5	cdecl	int	int,int,int,int,int
+mingw	x86	cdecl_q2	cdecl	long long	long long,int
+mingw	x86	cdecl_d2	cdecl	double	double,int
+mingw	x86	cdecl_f2	cdecl	float	float,float
+mingw	x86	cdecl_p2	cdecl	void*	void*,int
+mingw	x86	cdecl_n2	cdecl	void	int*,int
+mingw	x86	cdecl_m4	cdecl	int	char,short,int,long long
+mingw	x86	cdecl_dmix	cdecl	double	int,double,float,int
+mingw	x86	cdecl_s8	cdecl	struct S8	int,int
+mingw	x86	cdecl_s24	cdecl	struct S24	int,int,int
+mingw	x86	stdcall_v0	stdcall	int	-
+mingw	x86	stdcall_i1	stdcall	int	int
+mingw	x86	stdcall_i2	stdcall	int	int,int
+mingw	x86	stdcall_i3	stdcall	int	int,int,int
+mingw	x86	stdcall_i5	stdcall	int	int,int,int,int,int
+mingw	x86	stdcall_q2	stdcall	long long	long long,int
+mingw	x86	stdcall_d2	stdcall	double	double,int
+mingw	x86	stdcall_f2	stdcall	float	float,float
+mingw	x86	stdcall_p2	stdcall	void*	void*,int
+mingw	x86	stdcall_n2	stdcall	void	int*,int
+mingw	x86	stdcall_m4	stdcall	int	char,short,int,long long
+mingw	x86	stdcall_dmix	stdcall	double	int,double,float,int
+mingw	x86	stdcall_s8	stdcall	struct S8	int,int
+mingw	x86	stdcall_s24	stdcall	struct S24	int,int,int
+mingw	x86	fastcall_v0	fastcall	int	-
+mingw	x86	fastcall_i1	fastcall	int	int
+mingw	x86	fastcall_i2	fastcall	int	int,int
+mingw	x86	fastcall_i3	fastcall	int	int,int,int
+mingw	x86	fastcall_i5	fastcall	int	int,int,int,int,int
+mingw	x86	fastcall_q2	fastcall	long long	long long,int
+mingw	x86	fastcall_d2	fastcall	double	double,int
+mingw	x86	fastcall_f2	fastcall	float	float,float
+mingw	x86	fastcall_p2	fastcall	void*	void*,int
+mingw	x86	fastcall_n2	fastcall	void	int*,int
+mingw	x86	fastcall_m4	fastcall	int	char,short,int,long long
+mingw	x86	fastcall_dmix	fastcall	double	int,double,float,int
+mingw	x86	fastcall_s8	fastcall	struct S8	int,int
+mingw	x86	fastcall_s24	fastcall	struct S24	int,int,int
+mingw	x86	thiscall_v0	thiscall	int	-
+mingw	x86	thiscall_i1	thiscall	int	int
+mingw	x86	thiscall_i2	thiscall	int	int,int
+mingw	x86	thiscall_i3	thiscall	int	int,int,int
+mingw	x86	thiscall_i5	thiscall	int	int,int,int,int,int
+mingw	x86	thiscall_q2	thiscall	long long	long long,int
+mingw	x86	thiscall_d2	thiscall	double	double,int
+mingw	x86	thiscall_f2	thiscall	float	float,float
+mingw	x86	thiscall_p2	thiscall	void*	void*,int
+mingw	x86	thiscall_n2	thiscall	void	int*,int
+mingw	x86	thiscall_m4	thiscall	int	char,short,int,long long
+mingw	x86	thiscall_dmix	thiscall	double	int,double,float,int
+mingw	x86	thiscall_s8	thiscall	struct S8	int,int
+mingw	x86	thiscall_s24	thiscall	struct S24	int,int,int
+mingw	x86	regparm3_v0	regparm3	int	-
+mingw	x86	regparm3_i1	regparm3	int	int
+mingw	x86	regparm3_i2	regparm3	int	int,int
+mingw	x86	regparm3_i3	regparm3	int	int,int,int
+mingw	x86	regparm3_i5	regparm3	int	int,int,int,int,int
+mingw	x86	regparm3_q2	regparm3	long long	long long,int
+mingw	x86	regparm3_d2	regparm3	double	double,int
+mingw	x86	regparm3_f2	regparm3	float	float,float
+mingw	x86	regparm3_p2	regparm3	void*	void*,int
+mingw	x86	regparm3_n2	regparm3	void	int*,int
+mingw	x86	regparm3_m4	regparm3	int	char,short,int,long long
+mingw	x86	regparm3_dmix	regparm3	double	int,double,float,int
+mingw	x86	regparm3_s8	regparm3	struct S8	int,int
+mingw	x86	regparm3_s24	regparm3	struct S24	int,int,int
+mingw	x86	cdecl_va	cdecl	int	int,...
+mingw	x64	win64_v0	win64	int	-
+mingw	x64	win64_i1	win64	int	int
+mingw	x64	win64_i2	win64	int	int,int
+mingw	x64	win64_i3	win64	int	int,int,int
+mingw	x64	win64_i5	win64	int	int,int,int,int,int
+mingw	x64	win64_q2	win64	long long	long long,int
+mingw	x64	win64_d2	win64	double	double,int
+mingw	x64	win64_f2	win64	float	float,float
+mingw	x64	win64_p2	win64	void*	void*,int
+mingw	x64	win64_n2	win64	void	int*,int
+mingw	x64	win64_m4	win64	int	char,short,int,long long
+mingw	x64	win64_dmix	win64	double	int,double,float,int
+mingw	x64	win64_s8	win64	struct S8	int,int
+mingw	x64	win64_s24	win64	struct S24	int,int,int
+mingw	x64	sysv_v0	sysv	int	-
+mingw	x64	sysv_i1	sysv	int	int
+mingw	x64	sysv_i2	sysv	int	int,int
+mingw	x64	sysv_i3	sysv	int	int,int,int
+mingw	x64	sysv_i5	sysv	int	int,int,int,int,int
+mingw	x64	sysv_q2	sysv	long long	long long,int
+mingw	x64	sysv_d2	sysv	double	double,int
+mingw	x64	sysv_f2	sysv	float	float,float
+mingw	x64	sysv_p2	sysv	void*	void*,int
+mingw	x64	sysv_n2	sysv	void	int*,int
+mingw	x64	sysv_m4	sysv	int	char,short,int,long long
+mingw	x64	sysv_dmix	sysv	double	int,double,float,int
+mingw	x64	sysv_s8	sysv	struct S8	int,int
+mingw	x64	sysv_s24	sysv	struct S24	int,int,int
+mingw	x64	cdecl_va	win64	int	int,...
+clang	x86	cdecl_v0	cdecl	int	-
+clang	x86	cdecl_i1	cdecl	int	int
+clang	x86	cdecl_i2	cdecl	int	int,int
+clang	x86	cdecl_i3	cdecl	int	int,int,int
+clang	x86	cdecl_i5	cdecl	int	int,int,int,int,int
+clang	x86	cdecl_q2	cdecl	long long	long long,int
+clang	x86	cdecl_d2	cdecl	double	double,int
+clang	x86	cdecl_f2	cdecl	float	float,float
+clang	x86	cdecl_p2	cdecl	void*	void*,int
+clang	x86	cdecl_n2	cdecl	void	int*,int
+clang	x86	cdecl_m4	cdecl	int	char,short,int,long long
+clang	x86	cdecl_dmix	cdecl	double	int,double,float,int
+clang	x86	cdecl_s8	cdecl	struct S8	int,int
+clang	x86	cdecl_s24	cdecl	struct S24	int,int,int
+clang	x86	stdcall_v0	stdcall	int	-
+clang	x86	stdcall_i1	stdcall	int	int
+clang	x86	stdcall_i2	stdcall	int	int,int
+clang	x86	stdcall_i3	stdcall	int	int,int,int
+clang	x86	stdcall_i5	stdcall	int	int,int,int,int,int
+clang	x86	stdcall_q2	stdcall	long long	long long,int
+clang	x86	stdcall_d2	stdcall	double	double,int
+clang	x86	stdcall_f2	stdcall	float	float,float
+clang	x86	stdcall_p2	stdcall	void*	void*,int
+clang	x86	stdcall_n2	stdcall	void	int*,int
+clang	x86	stdcall_m4	stdcall	int	char,short,int,long long
+clang	x86	stdcall_dmix	stdcall	double	int,double,float,int
+clang	x86	stdcall_s8	stdcall	struct S8	int,int
+clang	x86	stdcall_s24	stdcall	struct S24	int,int,int
+clang	x86	fastcall_v0	fastcall	int	-
+clang	x86	fastcall_i1	fastcall	int	int
+clang	x86	fastcall_i2	fastcall	int	int,int
+clang	x86	fastcall_i3	fastcall	int	int,int,int
+clang	x86	fastcall_i5	fastcall	int	int,int,int,int,int
+clang	x86	fastcall_q2	fastcall	long long	long long,int
+clang	x86	fastcall_d2	fastcall	double	double,int
+clang	x86	fastcall_f2	fastcall	float	float,float
+clang	x86	fastcall_p2	fastcall	void*	void*,int
+clang	x86	fastcall_n2	fastcall	void	int*,int
+clang	x86	fastcall_m4	fastcall	int	char,short,int,long long
+clang	x86	fastcall_dmix	fastcall	double	int,double,float,int
+clang	x86	fastcall_s8	fastcall	struct S8	int,int
+clang	x86	fastcall_s24	fastcall	struct S24	int,int,int
+clang	x86	vectorcall_v0	vectorcall	int	-
+clang	x86	vectorcall_i1	vectorcall	int	int
+clang	x86	vectorcall_i2	vectorcall	int	int,int
+clang	x86	vectorcall_i3	vectorcall	int	int,int,int
+clang	x86	vectorcall_i5	vectorcall	int	int,int,int,int,int
+clang	x86	vectorcall_q2	vectorcall	long long	long long,int
+clang	x86	vectorcall_d2	vectorcall	double	double,int
+clang	x86	vectorcall_f2	vectorcall	float	float,float
+clang	x86	vectorcall_p2	vectorcall	void*	void*,int
+clang	x86	vectorcall_n2	vectorcall	void	int*,int
+clang	x86	vectorcall_m4	vectorcall	int	char,short,int,long long
+clang	x86	vectorcall_dmix	vectorcall	double	int,double,float,int
+clang	x86	vectorcall_s8	vectorcall	struct S8	int,int
+clang	x86	vectorcall_s24	vectorcall	struct S24	int,int,int
+clang	x86	cdecl_va	cdecl	int	int,...
+clang	x64	win64_v0	win64	int	-
+clang	x64	win64_i1	win64	int	int
+clang	x64	win64_i2	win64	int	int,int
+clang	x64	win64_i3	win64	int	int,int,int
+clang	x64	win64_i5	win64	int	int,int,int,int,int
+clang	x64	win64_q2	win64	long long	long long,int
+clang	x64	win64_d2	win64	double	double,int
+clang	x64	win64_f2	win64	float	float,float
+clang	x64	win64_p2	win64	void*	void*,int
+clang	x64	win64_n2	win64	void	int*,int
+clang	x64	win64_m4	win64	int	char,short,int,long long
+clang	x64	win64_dmix	win64	double	int,double,float,int
+clang	x64	win64_s8	win64	struct S8	int,int
+clang	x64	win64_s24	win64	struct S24	int,int,int
+clang	x64	vectorcall_v0	vectorcall	int	-
+clang	x64	vectorcall_i1	vectorcall	int	int
+clang	x64	vectorcall_i2	vectorcall	int	int,int
+clang	x64	vectorcall_i3	vectorcall	int	int,int,int
+clang	x64	vectorcall_i5	vectorcall	int	int,int,int,int,int
+clang	x64	vectorcall_q2	vectorcall	long long	long long,int
+clang	x64	vectorcall_d2	vectorcall	double	double,int
+clang	x64	vectorcall_f2	vectorcall	float	float,float
+clang	x64	vectorcall_p2	vectorcall	void*	void*,int
+clang	x64	vectorcall_n2	vectorcall	void	int*,int
+clang	x64	vectorcall_m4	vectorcall	int	char,short,int,long long
+clang	x64	vectorcall_dmix	vectorcall	double	int,double,float,int
+clang	x64	vectorcall_s8	vectorcall	struct S8	int,int
+clang	x64	vectorcall_s24	vectorcall	struct S24	int,int,int
+clang	x64	cdecl_va	win64	int	int,...
+watcom	x86	watcall_v0	watcall	int	-
+watcom	x86	watcall_i1	watcall	int	int
+watcom	x86	watcall_i2	watcall	int	int,int
+watcom	x86	watcall_i3	watcall	int	int,int,int
+watcom	x86	watcall_i5	watcall	int	int,int,int,int,int
+watcom	x86	watcall_q2	watcall	long long	long long,int
+watcom	x86	watcall_d2	watcall	double	double,int
+watcom	x86	watcall_f2	watcall	float	float,float
+watcom	x86	watcall_p2	watcall	void*	void*,int
+watcom	x86	watcall_n2	watcall	void	int*,int
+watcom	x86	watcall_m4	watcall	int	char,short,int,long long
+watcom	x86	watcall_dmix	watcall	double	int,double,float,int
+watcom	x86	cdecl_v0	cdecl	int	-
+watcom	x86	cdecl_i1	cdecl	int	int
+watcom	x86	cdecl_i2	cdecl	int	int,int
+watcom	x86	cdecl_i3	cdecl	int	int,int,int
+watcom	x86	cdecl_i5	cdecl	int	int,int,int,int,int
+watcom	x86	cdecl_q2	cdecl	long long	long long,int
+watcom	x86	cdecl_d2	cdecl	double	double,int
+watcom	x86	cdecl_f2	cdecl	float	float,float
+watcom	x86	cdecl_p2	cdecl	void*	void*,int
+watcom	x86	cdecl_n2	cdecl	void	int*,int
+watcom	x86	cdecl_m4	cdecl	int	char,short,int,long long
+watcom	x86	cdecl_dmix	cdecl	double	int,double,float,int
+watcom	x86	cdecl_s8	cdecl	struct S8	int,int
+watcom	x86	cdecl_s24	cdecl	struct S24	int,int,int
+watcom	x86	stdcall_v0	stdcall	int	-
+watcom	x86	stdcall_i1	stdcall	int	int
+watcom	x86	stdcall_i2	stdcall	int	int,int
+watcom	x86	stdcall_i3	stdcall	int	int,int,int
+watcom	x86	stdcall_i5	stdcall	int	int,int,int,int,int
+watcom	x86	stdcall_q2	stdcall	long long	long long,int
+watcom	x86	stdcall_d2	stdcall	double	double,int
+watcom	x86	stdcall_f2	stdcall	float	float,float
+watcom	x86	stdcall_p2	stdcall	void*	void*,int
+watcom	x86	stdcall_n2	stdcall	void	int*,int
+watcom	x86	stdcall_m4	stdcall	int	char,short,int,long long
+watcom	x86	stdcall_dmix	stdcall	double	int,double,float,int
+watcom	x86	stdcall_s8	stdcall	struct S8	int,int
+watcom	x86	stdcall_s24	stdcall	struct S24	int,int,int
+watcom	x86	pascal_v0	pascal	int	-
+watcom	x86	pascal_i1	pascal	int	int
+watcom	x86	pascal_i2	pascal	int	int,int
+watcom	x86	pascal_i3	pascal	int	int,int,int
+watcom	x86	pascal_i5	pascal	int	int,int,int,int,int
+watcom	x86	pascal_q2	pascal	long long	long long,int
+watcom	x86	pascal_d2	pascal	double	double,int
+watcom	x86	pascal_f2	pascal	float	float,float
+watcom	x86	pascal_p2	pascal	void*	void*,int
+watcom	x86	pascal_n2	pascal	void	int*,int
+watcom	x86	pascal_m4	pascal	int	char,short,int,long long
+watcom	x86	pascal_dmix	pascal	double	int,double,float,int
+watcom	x86	fortran_v0	fortran	int	-
+watcom	x86	fortran_i1	fortran	int	int
+watcom	x86	fortran_i2	fortran	int	int,int
+watcom	x86	fortran_i3	fortran	int	int,int,int
+watcom	x86	fortran_i5	fortran	int	int,int,int,int,int
+watcom	x86	fortran_q2	fortran	long long	long long,int
+watcom	x86	fortran_d2	fortran	double	double,int
+watcom	x86	fortran_f2	fortran	float	float,float
+watcom	x86	fortran_p2	fortran	void*	void*,int
+watcom	x86	fortran_n2	fortran	void	int*,int
+watcom	x86	fortran_m4	fortran	int	char,short,int,long long
+watcom	x86	fortran_dmix	fortran	double	int,double,float,int
+watcom	x86	syscall_v0	syscall	int	-
+watcom	x86	syscall_i1	syscall	int	int
+watcom	x86	syscall_i2	syscall	int	int,int
+watcom	x86	syscall_i3	syscall	int	int,int,int
+watcom	x86	syscall_i5	syscall	int	int,int,int,int,int
+watcom	x86	syscall_q2	syscall	long long	long long,int
+watcom	x86	syscall_d2	syscall	double	double,int
+watcom	x86	syscall_f2	syscall	float	float,float
+watcom	x86	syscall_p2	syscall	void*	void*,int
+watcom	x86	syscall_n2	syscall	void	int*,int
+watcom	x86	syscall_m4	syscall	int	char,short,int,long long
+watcom	x86	syscall_dmix	syscall	double	int,double,float,int
+watcom	x86	syscall_s8	syscall	struct S8	int,int
+watcom	x86	syscall_s24	syscall	struct S24	int,int,int
+watcom	x86	fastcall_v0	fastcall	int	-
+watcom	x86	fastcall_i1	fastcall	int	int
+watcom	x86	fastcall_i2	fastcall	int	int,int
+watcom	x86	fastcall_i3	fastcall	int	int,int,int
+watcom	x86	fastcall_i5	fastcall	int	int,int,int,int,int
+watcom	x86	fastcall_q2	fastcall	long long	long long,int
+watcom	x86	fastcall_d2	fastcall	double	double,int
+watcom	x86	fastcall_f2	fastcall	float	float,float
+watcom	x86	fastcall_p2	fastcall	void*	void*,int
+watcom	x86	fastcall_n2	fastcall	void	int*,int
+watcom	x86	fastcall_m4	fastcall	int	char,short,int,long long
+watcom	x86	fastcall_dmix	fastcall	double	int,double,float,int
+watcom	x86	cdecl_va	cdecl	int	int,...
+fpc	x86	register_v0	register	int	-
+fpc	x86	register_i1	register	int	int
+fpc	x86	register_i2	register	int	int,int
+fpc	x86	register_i3	register	int	int,int,int
+fpc	x86	register_i5	register	int	int,int,int,int,int
+fpc	x86	register_q2	register	long long	long long,int
+fpc	x86	register_d2	register	double	double,int
+fpc	x86	register_f2	register	float	float,float
+fpc	x86	register_p2	register	void*	void*,int
+fpc	x86	register_dmix	register	double	int,double,float,int
+fpc	x86	pascal_v0	pascal	int	-
+fpc	x86	pascal_i1	pascal	int	int
+fpc	x86	pascal_i2	pascal	int	int,int
+fpc	x86	pascal_i3	pascal	int	int,int,int
+fpc	x86	pascal_i5	pascal	int	int,int,int,int,int
+fpc	x86	pascal_q2	pascal	long long	long long,int
+fpc	x86	pascal_d2	pascal	double	double,int
+fpc	x86	pascal_f2	pascal	float	float,float
+fpc	x86	pascal_p2	pascal	void*	void*,int
+fpc	x86	pascal_dmix	pascal	double	int,double,float,int
+fpc	x86	cdecl_v0	cdecl	int	-
+fpc	x86	cdecl_i1	cdecl	int	int
+fpc	x86	cdecl_i2	cdecl	int	int,int
+fpc	x86	cdecl_i3	cdecl	int	int,int,int
+fpc	x86	cdecl_i5	cdecl	int	int,int,int,int,int
+fpc	x86	cdecl_q2	cdecl	long long	long long,int
+fpc	x86	cdecl_d2	cdecl	double	double,int
+fpc	x86	cdecl_f2	cdecl	float	float,float
+fpc	x86	cdecl_p2	cdecl	void*	void*,int
+fpc	x86	cdecl_dmix	cdecl	double	int,double,float,int
+fpc	x86	stdcall_v0	stdcall	int	-
+fpc	x86	stdcall_i1	stdcall	int	int
+fpc	x86	stdcall_i2	stdcall	int	int,int
+fpc	x86	stdcall_i3	stdcall	int	int,int,int
+fpc	x86	stdcall_i5	stdcall	int	int,int,int,int,int
+fpc	x86	stdcall_q2	stdcall	long long	long long,int
+fpc	x86	stdcall_d2	stdcall	double	double,int
+fpc	x86	stdcall_f2	stdcall	float	float,float
+fpc	x86	stdcall_p2	stdcall	void*	void*,int
+fpc	x86	stdcall_dmix	stdcall	double	int,double,float,int
+fpc	x64	win64_v0	win64	int	-
+fpc	x64	win64_i1	win64	int	int
+fpc	x64	win64_i2	win64	int	int,int
+fpc	x64	win64_i3	win64	int	int,int,int
+fpc	x64	win64_i5	win64	int	int,int,int,int,int
+fpc	x64	win64_q2	win64	long long	long long,int
+fpc	x64	win64_d2	win64	double	double,int
+fpc	x64	win64_f2	win64	float	float,float
+fpc	x64	win64_p2	win64	void*	void*,int
+fpc	x64	win64_dmix	win64	double	int,double,float,int
+fpc	x64	vectorcall_v0	vectorcall	int	-
+fpc	x64	vectorcall_i1	vectorcall	int	int
+fpc	x64	vectorcall_i2	vectorcall	int	int,int
+fpc	x64	vectorcall_i3	vectorcall	int	int,int,int
+fpc	x64	vectorcall_i5	vectorcall	int	int,int,int,int,int
+fpc	x64	vectorcall_q2	vectorcall	long long	long long,int
+fpc	x64	vectorcall_d2	vectorcall	double	double,int
+fpc	x64	vectorcall_f2	vectorcall	float	float,float
+fpc	x64	vectorcall_p2	vectorcall	void*	void*,int
+fpc	x64	vectorcall_dmix	vectorcall	double	int,double,float,int

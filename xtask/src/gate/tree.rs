@@ -84,6 +84,10 @@ const DIGESTED_EXTENSIONS: &[&str] = &[
     // `remu64/tests/testfloat/extF80.witness`: Berkeley TestFloat's cases, which
     // `tests/x87_testfloat_test.rs` reads at run time (task x87 4.2).
     "witness",
+    // `rdex/tests/conventions/*.dll`: the calling-convention witness corpus,
+    // which `tests/calling_convention_corpus_test.rs` reads at run time
+    // beside its `truth.tsv` (x86-parity B.10).
+    "dll",
 ];
 
 /// The inputs that decide the result and sit **outside** [`DIGESTED_ROOTS`], as
@@ -371,7 +375,7 @@ pub(crate) fn tree_digest(workspace: &Path) -> Result<Tree, String> {
 /// Every other digested file is text, and is hashed with every CRLF read as
 /// LF ([`lf`]), the rule `rdex`'s `PRODUCER_DIGEST` uses. The test
 /// `the_digests_binary_rule_is_gits` holds this list to `git ls-files --eol`.
-pub(crate) const BINARY_EXTENSIONS: &[&str] = &["bin", "root"];
+pub(crate) const BINARY_EXTENSIONS: &[&str] = &["bin", "root", "dll"];
 
 /// Whether git normalises a file's line endings on commit, from its
 /// `git ls-files --eol` index class (`i/…`) and attribute (`attr/…`): an
