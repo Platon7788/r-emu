@@ -3856,7 +3856,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fneni | Mnemonic::Fndisi | Mnemonic::Fnsetpm => {
                 self.execute_x87_obsolete_noop()
             }
-            Mnemonic::Rdsspq => self.execute_rdsspq(inst),
+            // Shadow stack off (CET_SS clear): RDSSP is a NOP. See `execute_rdssp`.
+            Mnemonic::Rdsspd | Mnemonic::Rdsspq => self.execute_rdssp(inst),
             Mnemonic::Clflushopt => self.execute_clflush(inst), // Same as CLFLUSH for emulation
             Mnemonic::Adc => self.execute_adc(inst),
             // ADX. Same addition as ADC, but each carries through one flag and

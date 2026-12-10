@@ -1029,35 +1029,25 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    pub(crate) fn execute_rdsspq(&mut self, inst: &Instruction) -> Result<()> {
-        // RDSSPQ: Read Shadow Stack Pointer (64-bit)
-        // CET (Control-flow Enforcement Technology) instruction
-        // Reads the current shadow stack pointer and stores it in the destination register
-        // Format: RDSSPQ reg64
-
-        if inst.op_count() != 1 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "RDSSPQ requires exactly 1 operand".to_string(),
-            ));
+    /// RDSSPD/RDSSPQ on a processor whose shadow stack is off: a NOP.
+    ///
+    /// The SDM's operation for RDSSP writes SSP to the destination only when
+    /// CR4.CET and the shadow-stack enable of the current privilege level are
+    /// both set, and otherwise executes it as a NOP: the encoding sits in the
+    /// NOP-hint space precisely so that code can run it unconditionally. This
+    /// engine models no shadow stack and its CPUID clears CET_SS
+    /// (leaf 7, ECX bit 7), so the destination keeps its value. That is the
+    /// detection idiom's answer: `xor eax, eax; rdsspq rax` leaves 0, which
+    /// is how code learns there is no shadow stack. Until 2026-12-10 this
+    /// wrote `RSP + 0x10000`, telling every such guest that one was active.
+    pub(crate) fn execute_rdssp(&mut self, inst: &Instruction) -> Result<()> {
+        if inst.op_count() != 1 || inst.op_kind(0) != OpKind::Register {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{:?} requires one register operand",
+                inst.mnemonic()
+            )));
         }
-
-        match inst.op_kind(0) {
-            OpKind::Register => {
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-
-                // In emulation, we don't have a real shadow stack
-                // For compatibility, we'll return a reasonable dummy value
-                // Typically this would be close to but separate from the main stack
-                let rsp = self.engine.cpu.read_reg(Register::RSP);
-                let shadow_stack_ptr = rsp.wrapping_add(0x10000); // Offset from main stack
-
-                self.engine.cpu.try_write_reg(dst_reg, shadow_stack_ptr)?;
-                Ok(())
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(
-                "RDSSPQ requires register operand".to_string(),
-            )),
-        }
+        Ok(())
     }
 
     pub(crate) fn execute_endbr64(&mut self, _inst: &Instruction) -> Result<()> {

@@ -499,3 +499,89 @@ fn xgetbv_faults_on_an_unsupported_xcr_index() {
         other => panic!("expected a user-mode fault, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------- rdssp
+
+/// `F3 48 0F 1E C8` -> `rdsspq rax`; `F3 0F 1E C8` -> `rdsspd eax`.
+const RDSSPQ_RAX: [u8; 5] = [0xF3, 0x48, 0x0F, 0x1E, 0xC8];
+const RDSSPD_EAX: [u8; 4] = [0xF3, 0x0F, 0x1E, 0xC8];
+/// `0F A2` -> `cpuid`.
+const CPUID: [u8; 2] = [0x0F, 0xA2];
+
+/// RDSSP is the shadow-stack probe, a redpill like the stores above. The SDM
+/// writes SSP to the destination only while the shadow stack is enabled and
+/// otherwise executes RDSSP as a NOP; it sits in the NOP-hint space so code
+/// can run it unconditionally. This engine advertises no shadow stack
+/// (CPUID.(07H,0):ECX bit 7 clear), so the destination keeps its value: the
+/// idiom `xor eax, eax; rdsspq rax; test rax, rax` reads "no shadow stack".
+/// Until 2026-12-10 the engine wrote `RSP + 0x10000` there, so every guest
+/// that asked was told one was active.
+#[test]
+fn rdssp_is_a_nop_on_a_processor_that_advertises_no_shadow_stack() {
+    let mut cpu = engine(EngineMode::Mode64);
+    cpu.reg_write(Register::RAX, 7);
+    cpu.reg_write(Register::RCX, 0);
+    run(&mut cpu, &CPUID, 1);
+    assert_eq!(
+        cpu.reg_read(Register::RCX) & (1 << 7),
+        0,
+        "CET_SS is advertised: RDSSP then owes the shadow-stack pointer, not a NOP"
+    );
+
+    const SENTINEL: u64 = 0x1234_5678_9ABC_DEF0;
+    for (label, code) in [
+        ("rdsspq rax", &RDSSPQ_RAX[..]),
+        ("rdsspd eax", &RDSSPD_EAX[..]),
+    ] {
+        let mut cpu = engine(EngineMode::Mode64);
+        cpu.reg_write(Register::RAX, SENTINEL);
+        run(&mut cpu, code, 1);
+        assert_eq!(
+            cpu.reg_read(Register::RAX),
+            SENTINEL,
+            "{label} in 64-bit mode"
+        );
+        assert_eq!(
+            cpu.reg_read(Register::RIP),
+            CODE + code.len() as u64,
+            "{label}"
+        );
+    }
+    let mut cpu = engine(EngineMode::Mode32);
+    cpu.reg_write(Register::RAX, 0x9ABC_DEF0);
+    run(&mut cpu, &RDSSPD_EAX, 1);
+    assert_eq!(
+        cpu.reg_read(Register::RAX),
+        0x9ABC_DEF0,
+        "rdsspd eax in 32-bit mode"
+    );
+}
+
+/// The same probe on this host, as a witness for the rule above: a test
+/// binary is not built CETCOMPAT, so Windows gives it no user shadow stack
+/// and the host's RDSSPQ leaves RAX alone too. Should a host ever run this
+/// with a shadow stack on, the host answer is a real SSP and says nothing
+/// about a processor without one, so the comparison is skipped by name.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn this_hosts_rdsspq_leaves_rax_alone_without_a_shadow_stack() {
+    const SENTINEL: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut rax = SENTINEL;
+    // SAFETY: RDSSPQ reads the shadow-stack pointer into RAX or, with no
+    // shadow stack, does nothing; it touches no memory and no other register.
+    unsafe {
+        std::arch::asm!(".byte 0xF3, 0x48, 0x0F, 0x1E, 0xC8", inout("rax") rax, options(nomem, nostack, preserves_flags));
+    }
+    if rax != SENTINEL {
+        eprintln!("this host runs the test with a shadow stack on (SSP {rax:#x}): no witness here");
+        return;
+    }
+    let mut cpu = engine(EngineMode::Mode64);
+    cpu.reg_write(Register::RAX, SENTINEL);
+    run(&mut cpu, &RDSSPQ_RAX, 1);
+    assert_eq!(
+        cpu.reg_read(Register::RAX),
+        rax,
+        "the engine and the host differ on RDSSPQ"
+    );
+}
