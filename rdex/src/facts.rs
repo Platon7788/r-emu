@@ -550,8 +550,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 53);`.
-pub const FACTS_VERSION: u32 = 53;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 54);`.
+pub const FACTS_VERSION: u32 = 54;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -560,6 +560,24 @@ pub use crate::pe_image::{
     mapped_data_directory, mapped_headers,
 };
 pub use crate::pe_inspect::PeInspect;
+// What PeInspect's methods answer, nameable here (VectRE W1, 2026-12-10)
+pub use crate::pe_anomalies::Anomaly;
+pub use crate::pe_clr::ClrHeader;
+pub use crate::pe_dvrt::{
+    DvrtFixup, DvrtKind, DvrtPage, DynamicRelocation, DynamicRelocationTable,
+};
+pub use crate::pe_identity::DigestAlgorithm;
+pub use crate::pe_rich::{MsvcBuild, RichEntry, RichHeader, RichToolKind};
+pub use crate::pe_security::SecurityFeatures;
+
+// ── Certificates and the load config with its guard tables (VectRE W5) ────
+pub use crate::pe_certificates::{PeCertificate, read_pe_certificates};
+pub use crate::pe_load_config::{
+    GuardTable, GuardTableEntry, PeLoadConfig, read_guard_address_taken_iat_entry_table,
+    read_guard_cf_function_table, read_guard_eh_continuation_table,
+    read_guard_long_jump_target_table, read_guard_table, read_pe_load_config,
+    read_se_handler_table,
+};
 pub use crate::sparse_image::SparseImage;
 // How to read an image's bytes, whatever holds them (FUZZ-F1 fix round 1)
 pub use crate::byte_source::{
@@ -618,6 +636,12 @@ pub use crate::pe_resources::{
     LanguageCount, PeResourceError, ResourceCeiling, ResourceFacts, ResourceId, ResourcePart,
     Translation, Translations, TypeCount, VersionInfo, VersionInfoState, resource_facts,
     resource_facts_from,
+};
+// The tree itself, a resource by id, string tables and images embedded in
+// resources (VectRE W5, 2026-12-10)
+pub use crate::pe_resources::{
+    EmbeddedImage, EmbeddedKind, PeResource, PeResourceDataError, StringTable, embedded_images,
+    find_resource, read_pe_resources_typed, string_tables, string_tables_with_diagnostics,
 };
 
 // ── Exception directory: `.pdata`, chains, handler names ───────────────────
