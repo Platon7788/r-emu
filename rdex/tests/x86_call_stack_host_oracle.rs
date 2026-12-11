@@ -12,9 +12,10 @@
 //!   frame is one of `StackWalk64`'s, the same `eip` and `esp`, in the same
 //!   order. A frame the host does not have is a failure: a wrong frame is
 //!   worse than a stop.
-//! - **Recall is measured and floored.** With frame pointers forced, every
-//!   frame of the fixture's own chain is found. Without them, the count is
-//!   printed and floored at what was measured.
+//! - **Recall is measured and floored.** In the full dumps every frame of
+//!   the fixture's own chain is found, with frame pointers forced, without
+//!   them, and in MSVC `/O2` code. In the normal dumps the count is floored
+//!   at what was measured.
 //!
 //! The host-free rules are `x86_call_stack_test.rs`.
 //!
@@ -25,6 +26,8 @@
 //! sets it.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod cxx_fixture;
 
 static ORACLE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
 
@@ -128,7 +131,12 @@ mod oracle {
         parts.join(";")
     }
 
-    fn run_one(directory: &Path, label: &'static str, frame_pointers: bool) -> Result<Run, String> {
+    fn run_one(
+        directory: &Path,
+        label: &'static str,
+        frame_pointers: bool,
+        chain: Option<&Path>,
+    ) -> Result<Run, String> {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("win32_fixture")
@@ -161,10 +169,19 @@ mod oracle {
         }
         let full = directory.join(format!("stack32_{label}_full.dmp"));
         let normal = directory.join(format!("stack32_{label}_normal.dmp"));
-        let output = Command::new(&exe)
-            .arg(&full)
-            .arg(&normal)
-            .env("STACK32_SYMBOL_PATH", symbol_path(directory))
+        let mut fixture = Command::new(&exe);
+        fixture.arg(&full).arg(&normal);
+        let mut symbols = symbol_path(directory);
+        if let Some(dll) = chain {
+            fixture.arg(dll);
+            // The DLL's PDB is beside it: dbghelp's FPO and FrameData for
+            // the frameless chain come from there.
+            if let Some(beside) = dll.parent() {
+                symbols = format!("{};{symbols}", beside.display());
+            }
+        }
+        let output = fixture
+            .env("STACK32_SYMBOL_PATH", symbols)
             .output()
             .map_err(|error| format!("the fixture could not start: {error}"))?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -223,9 +240,17 @@ mod oracle {
                 .join("x86-call-stack-oracle")
                 .join(format!("run-{}", std::process::id()));
             std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+            // The MSVC chain: cl.exe x86 at /O2 (frame pointers omitted),
+            // with SEH, C++ EH, a jump table, `_alloca` and stdcall.
+            let built = crate::cxx_fixture::build(
+                "stack32_chain.cpp",
+                crate::cxx_fixture::Target::MSVC_X86.optimized(),
+            )
+            .map_err(|skip| format!("the MSVC chain did not build: {skip:?}"))?;
             Ok(vec![
-                run_one(&directory, "fp", true)?,
-                run_one(&directory, "nofp", false)?,
+                run_one(&directory, "fp", true, None)?,
+                run_one(&directory, "nofp", false, None)?,
+                run_one(&directory, "msvc", false, Some(&built.dll))?,
             ])
         });
         match runs {
@@ -247,11 +272,25 @@ mod oracle {
             .expect("the dump the fixture wrote must load")
     }
 
-    /// The fixture's own chain, by `dbghelp`'s names.
-    fn is_chain(name: &str) -> bool {
-        ["level_a", "level_b", "level_c", "level_d", "callback"]
-            .iter()
-            .any(|function| name.contains(function))
+    /// The fixture's own chain, by `dbghelp`'s names: the Rust one, or
+    /// for the `msvc` run the DLL's.
+    fn is_chain(label: &str, name: &str) -> bool {
+        let names: &[&str] = if label == "msvc" {
+            &[
+                "msvc_chain",
+                "m_entry",
+                "m_seh",
+                "m_switch",
+                "m_alloca",
+                "m_stdcall",
+                "m_leaf",
+                "park",
+                "level_d",
+            ]
+        } else {
+            &["level_a", "level_b", "level_c", "level_d", "callback"]
+        };
+        names.iter().any(|function| name.contains(function))
     }
 
     /// Precision: `ours[1..]` is an ordered subsequence of `host`, by `(pc,
@@ -306,7 +345,7 @@ mod oracle {
         let chain: Vec<_> = run
             .host
             .iter()
-            .filter(|host| is_chain(&host.name))
+            .filter(|host| is_chain(run.label, &host.name))
             .collect();
         let found = chain
             .iter()
@@ -336,7 +375,11 @@ mod oracle {
         let Some(runs) = runs() else { return };
         for run in runs {
             assert!(
-                run.host.iter().filter(|host| is_chain(&host.name)).count() >= 5,
+                run.host
+                    .iter()
+                    .filter(|host| is_chain(run.label, &host.name))
+                    .count()
+                    >= 5,
                 "{}: StackWalk64 found the fixture's chain with its symbols: {:#x?}",
                 run.label,
                 run.host
@@ -352,23 +395,22 @@ mod oracle {
                     .call_stack_of(run.tid, 64)
                     .expect("an x86 thread is walked");
                 let (found, chain) = compare(run, which, &frames);
-                if run.label == "fp" {
-                    assert_eq!(
-                        found, chain,
-                        "{} {which}: with frame pointers forced every chain frame is found",
-                        run.label
-                    );
-                } else {
-                    // A floor, not the target: 2 of 5 measured on 2026-12-10
-                    // without frame pointers (the EBP chain alone). The
-                    // proven tiers (FrameData, stack height) raise it; it
-                    // must not fall silently meanwhile.
-                    assert!(
-                        found >= 2,
-                        "{} {which}: chain frames found without frame pointers fell below the floor of 2: {found}/{chain}",
-                        run.label
-                    );
-                }
+                // Floors measured on 2026-12-10 with tier 2 (stack height
+                // from code, entry and forward): the full dumps give every
+                // chain frame with frame pointers or without, MSVC `/O2`
+                // included. The normal dumps carry no module pages and fewer
+                // are found there (3 of 5 and 5 of 9); they must not fall
+                // silently.
+                let floor = match (run.label, which) {
+                    (_, "full") | ("fp", _) => chain,
+                    ("nofp", _) => 3,
+                    _ => 5,
+                };
+                assert!(
+                    found >= floor,
+                    "{} {which}: chain frames found fell below the floor of {floor}: {found}/{chain}",
+                    run.label
+                );
                 let all = loader.thread_stacks_all(64);
                 let mine = all.iter().find(|(tid, _)| *tid == run.tid);
                 assert_eq!(

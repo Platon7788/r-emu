@@ -17,7 +17,11 @@
 //! done
 //! ```
 //!
-//! Arguments: the full dump's path, then the normal dump's.
+//! Arguments: the full dump's path, then the normal dump's, then
+//! optionally an MSVC DLL (`cxx_fixture/src/stack32_chain.cpp`, `/O2`, so
+//! frame pointers omitted): with it, the worker runs that DLL's chain
+//! instead, `msvc_chain` -> `m_entry` -> `m_seh` -> `m_switch` ->
+//! `m_alloca` -> `m_stdcall` -> `m_leaf` -> `park` (here) -> `level_d`.
 #[cfg(not(all(target_os = "windows", target_arch = "x86")))]
 compile_error!("the x86 call-stack witness must be a 32-bit Windows executable");
 
@@ -48,6 +52,16 @@ unsafe extern "system" {
     fn CloseHandle(handle: Handle) -> i32;
     fn EnumSystemCodePagesW(callback: extern "system" fn(*const u16) -> i32, flags: u32) -> i32;
     fn Sleep(milliseconds: u32);
+    fn LoadLibraryW(name: *const u16) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const u8) -> usize;
+}
+
+/// `msvc_chain`'s signature.
+type MsvcChain = unsafe extern "C" fn(extern "system" fn(i32), i32) -> i32;
+
+/// The callback the MSVC chain parks through.
+extern "system" fn park(n: i32) {
+    black_box(level_d(black_box(n as u32)));
 }
 
 #[link(name = "dbghelp")]
@@ -171,10 +185,32 @@ fn dump(process: Handle, path: &str, dump_type: u32) {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    assert_eq!(arguments.len(), 2, "the full and the normal dump's paths");
+    assert!(
+        matches!(arguments.len(), 2 | 3),
+        "the full and the normal dump's paths, then optionally the MSVC chain's DLL"
+    );
     // SAFETY: an unnamed manual-reset event, never signalled.
     EVENT.store(unsafe { CreateEventW(0, 1, 0, 0) }, Ordering::SeqCst);
-    std::thread::spawn(|| level_a(black_box(3)));
+    match arguments.get(2) {
+        Some(dll) => {
+            let name = wide(dll);
+            // SAFETY: a terminated path.
+            let module = unsafe { LoadLibraryW(name.as_ptr()) };
+            assert!(module != 0, "the MSVC chain {dll} could not be loaded");
+            // SAFETY: a loaded module and a terminated export name.
+            let address = unsafe { GetProcAddress(module, c"msvc_chain".as_ptr().cast()) };
+            assert!(address != 0, "{dll} exports no msvc_chain");
+            // SAFETY: the export has this signature (stack32_chain.cpp).
+            let chain: MsvcChain = unsafe { std::mem::transmute::<usize, MsvcChain>(address) };
+            std::thread::spawn(move || {
+                // SAFETY: the DLL stays loaded for the life of the process.
+                black_box(unsafe { chain(park, black_box(3)) })
+            });
+        }
+        None => {
+            std::thread::spawn(|| level_a(black_box(3)));
+        }
+    }
     while PARKED.load(Ordering::SeqCst) == 0 {
         // SAFETY: no arguments.
         unsafe { Sleep(10) };

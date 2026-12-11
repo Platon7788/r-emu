@@ -476,7 +476,7 @@ Fuzzing uses the separate `rdex/fuzz` workspace and requires `cargo-fuzz` and ni
 `[[bin]]` entries of `rdex/fuzz/Cargo.toml`: `clr_metadata`, `pointer_tables`,
 `pe_relocations`, `minidump_streams`, `demangle`, `pe_image`, `data_map`,
 `dump_folder_manifest`, `pe_resources`, `frame_facts`, `mapped_sections`,
-`crt_helpers` and `x86_discovery`.
+`crt_helpers`, `x86_discovery` and `x86_call_stack`.
 Fuzzing is off-line; the stable gate replays committed findings and seeds from
 `rdex/tests/fuzz_regressions/` and `rdex/tests/fuzz_seeds/`.
 

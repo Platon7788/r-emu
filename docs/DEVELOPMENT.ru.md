@@ -482,7 +482,7 @@ PDB-ветки трёх оракулов `rdex` (`function_map_host_oracle.rs`, 
 `[[bin]]` в `rdex/fuzz/Cargo.toml`: `clr_metadata`, `pointer_tables`,
 `pe_relocations`, `minidump_streams`, `demangle`, `pe_image`, `data_map`,
 `dump_folder_manifest`, `pe_resources`, `frame_facts`, `mapped_sections`,
-`crt_helpers` и `x86_discovery`.
+`crt_helpers`, `x86_discovery` и `x86_call_stack`.
 Фаззинг выполняется офлайн; стабильный gate повторяет сохранённые находки и семена из
 `rdex/tests/fuzz_regressions/` и `rdex/tests/fuzz_seeds/`.
 

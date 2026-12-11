@@ -138,3 +138,10 @@ path = "fuzz_targets/x86_discovery.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "x86_call_stack"
+path = "fuzz_targets/x86_call_stack.rs"
+test = false
+doc = false
+bench = false

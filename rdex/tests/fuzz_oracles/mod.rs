@@ -34,6 +34,8 @@ pub mod thread_clock;
 
 pub mod secondary;
 
+pub mod stack32;
+
 pub mod work;
 
 pub mod x86_discovery;

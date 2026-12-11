@@ -1094,6 +1094,62 @@ fn every_frame_facts_finding_and_seed_holds_to_its_oracle() {
     eprintln!("frame_facts: {regressions} regression(s) and {seeds} seed(s) replayed");
 }
 
+/// `x86_call_stack` (task x86-call-stack 1.4): each finding and seed
+/// through `fuzz_oracles::stack32::x86_call_stack`. The seeds hold both
+/// answers — callers found from the code's stack height, and heights it
+/// could not prove left to the chain — and are the ones `seeds()` builds.
+#[test]
+fn every_x86_call_stack_finding_and_seed_holds_to_its_oracle() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let proven = AtomicUsize::new(0);
+    let chained = AtomicUsize::new(0);
+    let (regressions, seeds) = replay("x86_call_stack", |bytes| {
+        fuzz_oracles::stack32::x86_call_stack(bytes).map(|(usage, reached)| {
+            if reached.contains("StackHeight") {
+                proven.fetch_add(1, Ordering::Relaxed);
+            }
+            if reached.contains("FramePointerChain") {
+                chained.fetch_add(1, Ordering::Relaxed);
+            }
+            format!("{reached}; peak {} B", usage.peak)
+        })
+    });
+    let committed = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/x86_call_stack");
+    for (name, bytes) in fuzz_oracles::stack32::seeds() {
+        let on_disk = std::fs::read(committed.join(name)).unwrap_or_else(|error| {
+            panic!(
+                "the seed {name} is not committed ({error}); bless_the_x86_call_stack_seeds writes it"
+            )
+        });
+        assert_eq!(
+            on_disk, bytes,
+            "the committed seed {name} is not what seeds() builds"
+        );
+    }
+    assert!(seeds >= fuzz_oracles::stack32::seeds().len());
+    // The seed named `unknown-height-falls-back-to-the-chain` now ends in
+    // stack-height frames: the forward step proves from F2's `leave; ret`
+    // what the entry analysis cannot. One chain frame remains.
+    assert!(
+        proven.load(Ordering::Relaxed) >= 4 && chained.load(Ordering::Relaxed) >= 1,
+        "{} with a stack-height frame, {} with a chain frame",
+        proven.load(Ordering::Relaxed),
+        chained.load(Ordering::Relaxed)
+    );
+    eprintln!("x86_call_stack: {regressions} regression(s) and {seeds} seed(s) replayed");
+}
+
+/// Writes `fuzz_oracles::stack32::seeds()` to `tests/fuzz_seeds/x86_call_stack`.
+#[test]
+#[ignore = "writes the committed seeds"]
+fn bless_the_x86_call_stack_seeds() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/x86_call_stack");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in fuzz_oracles::stack32::seeds() {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
 /// `mapped_sections` (task FACADE4 fix round 1, review M6): each finding and
 /// seed through `fuzz_oracles::sections::mapped_sections`. The seeds hold
 /// both answers — tables read and tables refused by code.

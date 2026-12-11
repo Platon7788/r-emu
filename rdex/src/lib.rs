@@ -132,7 +132,18 @@ pub mod data_map;
 // Wave 6 task 8: dumps — call stacks, hidden modules, module images from disk,
 // comment and misc-info streams (one hunk, after task 6's).
 pub mod call_stack;
+// The x86 frame-data program evaluator (task x86-call-stack, tier 1).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the call-stack walk's tier 1 calls it next; built and tested alone first"
+    )
+)]
+pub(crate) mod frame_program;
+// Stack height from 32-bit code (task x86-call-stack, tier 2).
 pub mod minidump_modules;
+pub(crate) mod stack_height;
 // Task ARCH-AUDIT-2a1: the disk-image search and its vocabulary, moved down
 // from `minidump_modules` (layer 2) to layer 1; every public item keeps its
 // path there through a `pub use`.

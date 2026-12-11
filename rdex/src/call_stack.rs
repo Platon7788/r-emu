@@ -156,6 +156,32 @@ pub enum FrameKind {
     /// (`/Oy`) between two that keep one is passed over, not shown, so a
     /// frame can be missing between two that are real.
     FramePointerChain,
+    /// x86 only: the caller computed from the code. A slot above the frame
+    /// holds a return address that directly follows a `call` whose target
+    /// the bytes give (the caller's entry); decoding every path from that
+    /// entry to the frame's call site gives one stack height, and the slot
+    /// is exactly that height above the frame's own exact stack pointer.
+    /// Where ESP's height is not known (a frame built by `__SEH_prolog4`,
+    /// an `_alloca`) EBP's height is used instead, when EBP is exact and
+    /// every path makes it the frame pointer. Works where no frame pointer
+    /// is kept (`/Oy`). When the caller's entry is not in the bytes (a
+    /// virtual call, a callback), every path from the frame's call site to
+    /// its `ret`s is decoded instead, and all of them must agree on one
+    /// slot. Called functions are summarised from their own code a bounded
+    /// number of levels deep; past that a call keeps EBP and leaves ESP
+    /// unknown, as the calling convention says.
+    ///
+    /// Applied below a frame whose ESP at its call site is known: the
+    /// thread's context, a `ret` frame that returns exactly as its function
+    /// does, one of these, or a [`FramePointerChain`] frame. Below a chain
+    /// frame it is as exact as the chain, and no more: a wrong chain frame
+    /// is already wrong, and a frame found from it here is checked the same
+    /// way as any other (measured: without it, code with no frame pointer
+    /// below framed system code loses a fifth of its frames).
+    /// **Heuristic**: a `switch` jump table's cases are not followed (see
+    /// [`is_heuristic`](Self::is_heuristic)); measured against StackWalk64
+    /// and a generated-program truth oracle with no wrong frame.
+    StackHeight,
 }
 
 impl FrameKind {
@@ -166,7 +192,10 @@ impl FrameKind {
     /// [`ScannedReturnAddress`]: Self::ScannedReturnAddress
     /// [`FramePointerChain`]: Self::FramePointerChain
     pub fn is_heuristic(self) -> bool {
-        matches!(self, Self::ScannedReturnAddress | Self::FramePointerChain)
+        matches!(
+            self,
+            Self::ScannedReturnAddress | Self::FramePointerChain | Self::StackHeight
+        )
     }
 }
 
@@ -671,6 +700,19 @@ fn walk_x86(
     }
     let mut current = context.clone();
     let mut how = FrameKind::Context;
+    // Where the frame's ESP is exact, and the instruction it is exact at:
+    // the thread's PC and ESP; for a frame below, the call site before its
+    // return address and the ESP just before that call (the slot the return
+    // address was read from, plus 4), which holds below a chain frame too:
+    // the call site's ESP does not depend on what the callee's `ret N`
+    // pops. Below a chain frame it is as exact as the chain. The third
+    // part is EBP when it is exact too (the context's, or one read back
+    // from the slot the code says it was saved to).
+    let mut heights = crate::stack_height::HeightAnalysis::new(memory);
+    let mut exact: Option<(u32, u32, Option<u32>)> = u32::try_from(context.rip)
+        .ok()
+        .zip(u32::try_from(context.gpr[GPR_RSP]).ok())
+        .map(|(point, esp)| (point, esp, u32::try_from(context.gpr[GPR_RBP]).ok()));
     loop {
         let pc = current.rip;
         let esp = current.gpr[GPR_RSP];
@@ -694,13 +736,56 @@ fn walk_x86(
         } else {
             None
         };
+        let mut next_exact = None;
         let (step, step_how) = match returning {
-            Some(Ok(next)) => (Ok(next), FrameKind::LeafReturn),
+            Some(Ok(next)) => {
+                // The `ret` frame's return address is where its `call` put
+                // it only when the function returns with exactly this
+                // `ret N`: `__SEH_prolog4`, `_chkstk` and their kind move
+                // their return address, and summarise as unknown.
+                let popped = (next.gpr[GPR_RSP].wrapping_sub(esp + 4)) as u32;
+                let ebp = u32::try_from(current.gpr[GPR_RBP]).ok();
+                next_exact = below(memory, esp as u32, ebp).filter(|&(site, _, _)| {
+                    crate::stack_height::call_before(memory, (next.rip) as u32)
+                        .filter(|call| call.at == site)
+                        .and_then(|call| call.target)
+                        .is_some_and(|target| heights.callee(target).pops() == Some(popped))
+                });
+                (Ok(next), FrameKind::LeafReturn)
+            }
             Some(Err(stop)) => (Err(stop), FrameKind::LeafReturn),
-            None => (
-                frame_pointer_step(memory, modules, &current, how, options.stack),
-                FrameKind::FramePointerChain,
-            ),
+            None => match exact.and_then(|(point, at, ebp)| {
+                height_step(
+                    &mut heights,
+                    memory,
+                    modules,
+                    &current,
+                    point,
+                    at,
+                    ebp,
+                    options.stack,
+                )
+            }) {
+                Some((next, slot, ebp)) => {
+                    next_exact = below(memory, slot, ebp);
+                    (Ok(next), FrameKind::StackHeight)
+                }
+                None => {
+                    let next = frame_pointer_step(memory, modules, &current, how, options.stack);
+                    // The chain read the return address from `ebp + 4`: the
+                    // caller's ESP at its call site is that slot plus 4,
+                    // whatever the callee's `ret N` pops, and its EBP the
+                    // word the chain read from `[ebp]`.
+                    if let Ok(next) = &next {
+                        next_exact = u32::try_from(next.gpr[GPR_RSP].wrapping_sub(4))
+                            .ok()
+                            .and_then(|slot| {
+                                below(memory, slot, u32::try_from(next.gpr[GPR_RBP]).ok())
+                            });
+                    }
+                    (next, FrameKind::FramePointerChain)
+                }
+            },
         };
         let step = step.and_then(|next| check_progress(esp, &next, options.stack).map(|()| next));
         let next = match step {
@@ -732,6 +817,14 @@ fn walk_x86(
             Some((next, next_how)) => {
                 frames.push(frame);
                 current = next;
+                exact = if matches!(
+                    next_how,
+                    FrameKind::LeafReturn | FrameKind::StackHeight | FrameKind::FramePointerChain
+                ) {
+                    next_exact
+                } else {
+                    None
+                };
                 how = next_how;
             }
             None => {
@@ -740,6 +833,223 @@ fn walk_x86(
             }
         }
     }
+}
+
+/// The exact point of the frame whose return address was read from
+/// `slot`: the call instruction before it, and the ESP just before that
+/// call (`slot + 4`). `None` when no call ends at the return address.
+fn below(memory: &dyn MemoryTrait, slot: u32, ebp: Option<u32>) -> Option<(u32, u32, Option<u32>)> {
+    let return_address = memory.read_u32(u64::from(slot)).ok()?;
+    let site = crate::stack_height::call_before(memory, return_address)?;
+    Some((site.at, slot.checked_add(4)?, ebp))
+}
+
+/// Tier 2: the caller of a frame whose ESP is exact at `point`, computed
+/// from the code (see [`FrameKind::StackHeight`]). Each slot from `esp`
+/// up is a candidate when it holds a return address in a module right
+/// after a `call` whose target the bytes give; it is the caller only when
+/// the code from that target to `point` puts the return address exactly
+/// there: ESP's height above `esp`, or, where ESP's height is not known
+/// (a frame built by `__SEH_prolog4`, an `_alloca`), EBP's height above
+/// `ebp` when EBP is exact and every path makes it the frame pointer.
+/// Returns the caller, the slot, and the caller's EBP when it is exact:
+/// the frame's own when the paths leave it untouched, the saved entry
+/// value when the code says where it is. Otherwise the caller's EBP is
+/// zero: the frame's own EBP is not the caller's once the function wrote
+/// it, so the chain below refuses it by name rather than following a
+/// guess.
+#[allow(clippy::too_many_arguments)]
+fn height_step(
+    analysis: &mut crate::stack_height::HeightAnalysis<'_>,
+    memory: &dyn MemoryTrait,
+    modules: &dyn Fn(u64) -> Option<ModuleHit>,
+    current: &ThreadContext,
+    point: u32,
+    esp: u32,
+    ebp: Option<u32>,
+    stack: Option<(u64, u64)>,
+) -> Option<(ThreadContext, u32, Option<u32>)> {
+    // Each way gets its own slice of the walk's budget: a scan that proves
+    // nothing must not spend what the frames below need.
+    analysis
+        .with_slice(|analysis| {
+            entry_height_step(analysis, memory, modules, current, point, esp, ebp, stack)
+        })
+        .or_else(|| {
+            analysis.with_slice(|analysis| {
+                forward_step(analysis, memory, modules, current, point, esp, ebp, stack)
+            })
+        })
+}
+
+/// The caller's EBP when the code does not say it but the frame's exact
+/// EBP sits right below the return slot: `[ebp]` is then the saved one, as
+/// the chain reads it. A guess the chain would make, so it is shown in the
+/// frame and never passed on as exact.
+fn frame_pointer_word(memory: &dyn MemoryTrait, ebp: Option<u32>, slot: u32) -> Option<u32> {
+    let ebp = ebp.filter(|&ebp| ebp.checked_add(4) == Some(slot))?;
+    memory.read_u32(u64::from(ebp)).ok()
+}
+
+/// Tier 2 without the function's entry: every path from `point` decoded
+/// forward to its `ret`s; when they all read the return address from one
+/// slot (ESP's offset from `esp`, or EBP's from `ebp` after `mov esp, ebp`)
+/// that holds a return address in a module right after a `call`, that is
+/// the caller. This is what finds a frameless function reached through a
+/// call the bytes do not resolve (a virtual call, a callback), whose entry
+/// the slot scan cannot name. The caller's EBP is what the paths restore,
+/// read from the stack where they pop it, when they agree.
+#[allow(clippy::too_many_arguments)]
+fn forward_step(
+    analysis: &mut crate::stack_height::HeightAnalysis<'_>,
+    memory: &dyn MemoryTrait,
+    modules: &dyn Fn(u64) -> Option<ModuleHit>,
+    current: &ThreadContext,
+    point: u32,
+    esp: u32,
+    ebp: Option<u32>,
+    stack: Option<(u64, u64)>,
+) -> Option<(ThreadContext, u32, Option<u32>)> {
+    use crate::stack_height::{Ebp, ReturnEsp};
+    let read = |address: i64| {
+        u32::try_from(address)
+            .ok()
+            .and_then(|a| memory.read_u32(u64::from(a)).ok())
+    };
+    let mut answer: Option<(i64, Option<u32>)> = None;
+    for at in analysis.returns_from(point)? {
+        let slot = match at.esp {
+            ReturnEsp::BelowPointEsp(h) => i64::from(esp) - h,
+            ReturnEsp::AbovePointEbp(o) => i64::from(ebp?) + o,
+            ReturnEsp::Unknown => return None,
+        };
+        let caller_ebp = match at.ebp {
+            Ebp::Entry => ebp,
+            Ebp::Height(h) => u32::try_from(i64::from(esp) - h).ok(),
+            Ebp::CallersSaved => ebp.and_then(|ebp| read(i64::from(ebp))),
+            // A word popped from above `esp` is one the dump holds; one
+            // below it is pushed after the point, and the dump's copy is
+            // stale.
+            Ebp::Word(h) if h <= 0 => read(i64::from(esp) - h),
+            Ebp::Word(_) => None,
+            Ebp::Unknown => None,
+        };
+        answer = match answer {
+            None => Some((slot, caller_ebp)),
+            Some((known, _)) if known != slot => return None,
+            Some((known, known_ebp)) => Some((
+                known,
+                if known_ebp == caller_ebp {
+                    known_ebp
+                } else {
+                    None
+                },
+            )),
+        };
+    }
+    let (slot, caller_ebp) = answer?;
+    let slot = u32::try_from(slot).ok().filter(|&slot| slot >= esp)?;
+    if let Some((low, high)) = stack
+        && !(low <= u64::from(slot) && u64::from(slot) + 4 <= high)
+    {
+        return None;
+    }
+    let value = memory.read_u32(u64::from(slot)).ok()?;
+    if value == 0 || modules(u64::from(value)).is_none() {
+        return None;
+    }
+    // When the call names the function it reached, the code must not show
+    // that function to be a frame helper: a helper that
+    // moved its return address (`__SEH_prolog4` re-pushes it, `_chkstk`
+    // returns below it) reads its `ret` from a copy, not from the slot the
+    // caller's `call` wrote, so the slot proves nothing about the caller's
+    // ESP. A call through a register names none; helpers are called
+    // directly.
+    // Fail closed: a callee the code shows nothing about (decoded without
+    // an answer, or cut by the budget) is not taken as ordinary either.
+    let site = crate::stack_height::call_before(memory, value)?;
+    if let Some(target) = site.target {
+        match analysis.callee_within_budget(target) {
+            None | Some(crate::stack_height::Callee::Opaque) => return None,
+            Some(callee) if callee.is_frame_helper() => return None,
+            Some(_) => {}
+        }
+    }
+    let mut next = current.clone();
+    next.rip = u64::from(value);
+    next.gpr[GPR_RSP] = u64::from(slot) + 4;
+    // The chain's `[ebp]` when the code does not say: shown, never exact.
+    next.gpr[GPR_RBP] = caller_ebp
+        .or_else(|| frame_pointer_word(memory, ebp, slot))
+        .map_or(0, u64::from);
+    Some((next, slot, caller_ebp))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn entry_height_step(
+    analysis: &mut crate::stack_height::HeightAnalysis<'_>,
+    memory: &dyn MemoryTrait,
+    modules: &dyn Fn(u64) -> Option<ModuleHit>,
+    current: &ThreadContext,
+    point: u32,
+    esp: u32,
+    ebp: Option<u32>,
+    stack: Option<(u64, u64)>,
+) -> Option<(ThreadContext, u32, Option<u32>)> {
+    use crate::stack_height::{Ebp, call_before};
+    for index in 0..MAX_SCAN_SLOTS as u32 {
+        let slot = esp.checked_add(index.checked_mul(4)?)?;
+        if let Some((_, high)) = stack
+            && u64::from(slot) + 4 > high
+        {
+            return None;
+        }
+        let Ok(value) = memory.read_u32(u64::from(slot)) else {
+            return None;
+        };
+        if value == 0 || modules(u64::from(value)).is_none() {
+            continue;
+        }
+        let Some(target) = call_before(memory, value).and_then(|site| site.target) else {
+            continue;
+        };
+        // A stale return address's function is passed over on control flow
+        // alone, before any callee of it is summarised.
+        if !analysis.reaches(target, point) {
+            continue;
+        }
+        // Each function is decoded once per walk; the analysis keeps it.
+        let Some(at) = analysis.height_at(target, point) else {
+            continue;
+        };
+        let proven = match (at.height, at.ebp, ebp) {
+            (Some(height), _, _) => esp.checked_add(height) == Some(slot),
+            // EBP can sit above the entry's ESP (`__SEH_prolog4` points it
+            // into its caller's frame): the height is then negative.
+            (None, Ebp::Height(height), Some(ebp)) => i64::from(ebp) + height == i64::from(slot),
+            _ => false,
+        };
+        if !proven {
+            continue;
+        }
+        let caller_ebp = match (at.ebp, at.entry_ebp_saved_at) {
+            (Ebp::Entry, _) => ebp,
+            (_, Some(saved)) => i64::from(slot)
+                .checked_sub(saved + 4)
+                .and_then(|a| u32::try_from(a).ok())
+                .and_then(|a| memory.read_u32(u64::from(a)).ok()),
+            _ => None,
+        };
+        let mut next = current.clone();
+        next.rip = u64::from(value);
+        next.gpr[GPR_RSP] = u64::from(slot) + 4;
+        // The chain's `[ebp]` when the code does not say: shown, never exact.
+        next.gpr[GPR_RBP] = caller_ebp
+            .or_else(|| frame_pointer_word(memory, ebp, slot))
+            .map_or(0, u64::from);
+        return Some((next, slot, caller_ebp));
+    }
+    None
 }
 
 /// The caller of a context whose PC is at a 32-bit near `ret` (`ret`,
@@ -1043,24 +1353,26 @@ fn scan(
 /// `41 ff d3` (3), `ff 14 24` … (3–4), `e8 rel32` (5), `ff 15 disp32` (6),
 /// `ff 94 24 disp32` (7); the same lengths at x86, decoded at bitness 32.
 fn follows_a_call(memory: &dyn MemoryTrait, address: u64, x86: bool) -> bool {
-    let Some(start) = address.checked_sub(7) else {
-        return false;
-    };
-    let mut bytes = [0u8; 7];
-    if memory.read(start, &mut bytes).is_err() {
-        return false;
-    }
-    (2..=7usize).any(|length| {
-        let from = 7 - length;
+    // Each length reads only its own bytes, so a call at the very start of
+    // a mapped range is still seen.
+    (2..=7u64).any(|length| {
+        let Some(start) = address.checked_sub(length) else {
+            return false;
+        };
+        let mut bytes = [0u8; 7];
+        let bytes = &mut bytes[..length as usize];
+        if memory.read(start, bytes).is_err() {
+            return false;
+        }
         let mut decoder = iced_x86::Decoder::with_ip(
             if x86 { 32 } else { 64 },
-            &bytes[from..],
-            start + from as u64,
+            bytes,
+            start,
             iced_x86::DecoderOptions::NONE,
         );
         let instruction = decoder.decode();
         !instruction.is_invalid()
-            && instruction.len() == length
+            && instruction.len() as u64 == length
             && instruction.mnemonic() == iced_x86::Mnemonic::Call
     })
 }

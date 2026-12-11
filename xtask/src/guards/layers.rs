@@ -30,6 +30,12 @@ pub(super) const RDEX_LAYERS: &[(&str, usize)] = &[
     // Captured memory as pieces of files, mapped (task ARCH-AUDIT-2a1, R37.1).
     ("piece_memory", 0),
     ("byte_source", 0),
+    // The x86 frame-data postfix evaluator: text in, values out, memory
+    // only through the caller's closure (task x86-call-stack, tier 1).
+    ("frame_program", 0),
+    // Stack height from 32-bit code, decoded not run: memory in, heights out
+    // (task x86-call-stack, tier 2).
+    ("stack_height", 0),
     // The digest of the code that produced this rdex (task R39).
     ("producer", 0),
     // 1 readers: one format each, from bytes or from memory.

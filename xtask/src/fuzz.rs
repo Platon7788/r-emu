@@ -724,7 +724,8 @@ mod tests {
                 "frame_facts",
                 "mapped_sections",
                 "crt_helpers",
-                "x86_discovery"
+                "x86_discovery",
+                "x86_call_stack"
             ]
         );
         for target in &targets {

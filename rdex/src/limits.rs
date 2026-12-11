@@ -1032,6 +1032,57 @@ pub const MAX_DISK_IMAGE_FILE_SIZE: u64 = MAX_IMAGE_SIZE;
 /// Enforced by `minidump_modules.rs` (`store_directories`).
 pub const MAX_SYMBOL_STORES: usize = 64;
 
+/// The most tokens one x86 frame-data program may hold: 256. The programs
+/// MSVC writes are a few dozen tokens (one that restores four registers is
+/// about 40); the ceiling is to be checked against the corpus measurement
+/// (task x86-call-stack 1.5). A longer one is refused by name, not walked.
+///
+/// Enforced by `frame_program.rs` (`FrameProgram::parse`).
+pub const MAX_FRAME_PROGRAM_TOKENS: usize = 256;
+
+/// The deepest evaluation stack a frame-data program may build: 32. An MSVC
+/// program holds a handful of values at once (a name, an address, an
+/// operand); to be checked against the corpus like the token ceiling.
+///
+/// Enforced by `frame_program.rs` (`FrameProgram::evaluate`).
+pub const MAX_FRAME_PROGRAM_STACK: usize = 32;
+
+/// The most distinct names one evaluation may hold, inputs included: 32.
+/// A frame has eight registers, five walker values and a handful of
+/// temporaries.
+///
+/// Enforced by `frame_program.rs` (`FrameProgram::evaluate`).
+pub const MAX_FRAME_PROGRAM_VARIABLES: usize = 32;
+
+/// The most instructions one stack-height analysis decodes: 262,144. One
+/// analysis serves a whole x86 stack walk and keeps every function it
+/// decoded, callees included, so this bounds the walk's tier-2 work at
+/// about one decode per instruction of every function it touches. Past
+/// it, every later frame falls back to the frame-pointer chain (task
+/// x86-call-stack 1.4).
+///
+/// Enforced by `stack_height.rs` (`HeightAnalysis::walk`).
+pub const MAX_STACK_HEIGHT_STEPS: usize = 262_144;
+
+/// The most instructions one frame's stack-height step decodes: 32,768,
+/// within [`MAX_STACK_HEIGHT_STEPS`]. The step tries every return address
+/// above the frame, and where none is proven it decodes the function of
+/// each stale one: measured on 2026-12-10 on a 124-thread game dump, those
+/// failed scans took 97% of the work and spent the whole walk's budget on
+/// 71 threads, so the frames below lost tier 2. Past the slice the frame's
+/// step gives up and the walk goes on (task x86-call-stack 1.4).
+///
+/// Enforced by `stack_height.rs` (`HeightAnalysis::with_slice`).
+pub const MAX_STACK_HEIGHT_STEPS_PER_FRAME: usize = 32_768;
+
+/// How deep callee summaries nest in one stack-height analysis: 4. A call
+/// on a path needs its callee's `ret N`; that callee's own calls need theirs.
+/// One level deeper a callee is summarised only when it makes no call (a
+/// leaf such as `__SEH_prolog4`); past that, a call's effect is unknown.
+///
+/// Enforced by `stack_height.rs` (`HeightAnalysis::callee`).
+pub const MAX_STACK_HEIGHT_CALLEE_DEPTH: usize = 4;
+
 /// The largest MSF 7.00 block size a PDB's identity reader accepts: 4,096,
 /// the largest of the four a superblock may name (512, 1024, 2048, 4096).
 /// Every block is read into a fixed buffer of this size, never into one the
@@ -3294,6 +3345,14 @@ mod tests {
             // PDB-STORE: the identity reader's two ceilings.
             "MAX_PDB_BLOCK_SIZE",
             "MAX_PDB_STREAMS",
+            // x86-call-stack tier 1: the frame-data program evaluator.
+            "MAX_FRAME_PROGRAM_TOKENS",
+            "MAX_FRAME_PROGRAM_STACK",
+            "MAX_FRAME_PROGRAM_VARIABLES",
+            // x86-call-stack tier 2: stack height from code.
+            "MAX_STACK_HEIGHT_STEPS",
+            "MAX_STACK_HEIGHT_STEPS_PER_FRAME",
+            "MAX_STACK_HEIGHT_CALLEE_DEPTH",
             // Wave 6 task 6b (pointer tables).
             "MAX_POINTER_TABLES",
             "MAX_POINTER_TABLE_SLOTS_PER_IMAGE",
